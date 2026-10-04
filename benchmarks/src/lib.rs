@@ -13,6 +13,7 @@ pub use cubek_matmul::multi_level::eval::gemv;
 pub use cubek_matmul::multi_level::eval::quantized_matmul;
 pub use cubek_matmul::tiled::eval::tiled_matmul;
 pub use cubek_pool::eval::benchmarks as pool;
+pub use cubek_prefix_scan::eval::benchmark as prefix_scan;
 pub use cubek_quant::eval::benchmarks as quant;
 pub use cubek_random::eval::benchmarks as random;
 pub use cubek_reduce::eval::benchmarks as reduce;
@@ -44,6 +45,7 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::interpolate::CpuCategory,
         &crate::memcpy_async::Category,
         &crate::pool::Category,
+        &crate::prefix_scan::Category,
         &crate::quant::Category,
         &crate::quantized_matmul::Category,
         &crate::random::Category,
