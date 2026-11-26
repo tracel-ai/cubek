@@ -4,8 +4,10 @@ use crate::kernels::{
     MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Prefetch;
 use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
@@ -15,7 +17,7 @@ use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel, StageFill};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
 use cubek_std::selector::divisor_at_most;
 
@@ -259,6 +261,9 @@ impl PlaneShuffleMatmulRoutine {
             stages: k.div_ceil(k_per_stage as u64),
             stages_in_flight: Self::STAGES_IN_FLIGHT,
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
     }
@@ -310,6 +315,9 @@ impl PlaneShuffleMatmulRoutine {
             stages: k.div_ceil(step_k) * walks,
             stages_in_flight: 1,
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
     }

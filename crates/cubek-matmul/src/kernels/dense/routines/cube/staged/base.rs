@@ -514,6 +514,9 @@ pub(crate) fn estimate_in_blocks(
         stages: k.div_ceil(stage_depth) as u64,
         stages_in_flight: microkernel.ring.stages_in_flight.get() as u32,
         drain_atomics: 0,
+        delivery: microkernel.fill.delivery.fills(),
+        prefetch: microkernel.ring.prefetch,
+        fill: microkernel.stage_fill(item, &stage),
     });
     let boxes = MatmulOperands {
         lhs: (rows * k) as u64,

@@ -1,3 +1,6 @@
+use crate::microkernel::StageFill;
+use cubecl::tile::launch::Delivery;
+use cubecl::tile::stage::Prefetch;
 use cubecl::tune::Work;
 
 /// A kernel's performance, estimated: what the kernel a routine prepared asks of a device,
@@ -59,6 +62,35 @@ pub struct CubeStaging {
     /// Bytes one cube writes into shared memory over its walk: what it stages there, and what
     /// its units exchange through it.
     pub shared_writes: u64,
+    /// The engine that moves what the cube reads into its stages, or into its units' registers
+    /// where it stages nothing: the units' own loads for every kernel that does not choose.
+    pub delivery: Delivery,
+    /// Where the next stage waits while this one computes.
+    pub prefetch: Prefetch,
+    /// What the fill computes on what it reads before the stage holds it, its operands' costliest
+    /// ([`StageFill::of_stage`]): as stored for every kernel that stages nothing.
+    pub fill: StageFill,
+}
+
+impl CubeStaging {
+    /// The share of the time a worker's streams of work could hide behind one another that this
+    /// walk's loads let them hide ([`delivery`](Self::delivery), [`prefetch`](Self::prefetch)):
+    /// an engine moving memory to memory runs beside the units' arithmetic; the units' own loads
+    /// overlap only as far as the scheduler and the compiler interleave them, and a stage
+    /// prefetched into registers, or a step's loads issued a step ahead, is one the compiler is
+    /// told to load ahead.
+    ///
+    /// Provisional: the two loads by units are fit on f16 matmuls of one NVIDIA (L4) and one AMD
+    /// (Radeon 8060S) device, a step ahead standing with registers and every
+    /// [`fill`](Self::fill) with the one stored as it is; the engines are not yet measured and
+    /// stand at full overlap.
+    pub fn overlap(&self) -> f64 {
+        match (self.delivery, self.prefetch) {
+            (Delivery::SyncPerUnit, Prefetch::InSlots) => 0.3,
+            (Delivery::SyncPerUnit, Prefetch::InRegisters | Prefetch::StepAhead) => 0.9,
+            (Delivery::AsyncPerUnit | Delivery::Tma, _) => 1.0,
+        }
+    }
 }
 
 /// Bytes one cube moves through one operand, and the stretch of them a plane touches contiguously.
@@ -102,4 +134,45 @@ pub enum ArithmeticInstruction {
     Vector,
     /// A matrix instruction a plane issues together.
     Matrix,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staging(delivery: Delivery, prefetch: Prefetch) -> CubeStaging {
+        CubeStaging {
+            operations: 0.0,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            stages: 1,
+            stages_in_flight: 1,
+            drain_atomics: 0,
+            shared_reads: 0,
+            shared_writes: 0,
+            delivery,
+            prefetch,
+            fill: StageFill::AsStored,
+        }
+    }
+
+    #[test]
+    fn loads_by_units_into_slots_overlap_least() {
+        let slots = staging(Delivery::SyncPerUnit, Prefetch::InSlots).overlap();
+        let registers = staging(Delivery::SyncPerUnit, Prefetch::InRegisters).overlap();
+        assert!(slots < registers);
+    }
+
+    #[test]
+    fn a_step_ahead_overlaps_as_registers_do() {
+        assert_eq!(
+            staging(Delivery::SyncPerUnit, Prefetch::StepAhead).overlap(),
+            staging(Delivery::SyncPerUnit, Prefetch::InRegisters).overlap()
+        );
+    }
+
+    #[test]
+    fn an_engine_overlaps_fully() {
+        assert_eq!(staging(Delivery::Tma, Prefetch::InSlots).overlap(), 1.0);
+    }
 }

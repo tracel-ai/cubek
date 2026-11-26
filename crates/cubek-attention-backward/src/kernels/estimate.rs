@@ -3,12 +3,14 @@
 
 use crate::kernels::AttentionBackwardProblem;
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::space::ComputeScope;
+use cubecl::tile::stage::Prefetch;
 use cubecl::tile::{Dimension, Partitioning, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::attention::{D, DV, G, Q, S};
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, StageRing};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, StageFill, StageRing};
 use cubek_std::routine::EstimatedProblem;
 
 /// The problem's arithmetic is its five products on every pair of a query and a key — the score
@@ -371,6 +373,9 @@ impl WalkCount {
             drain_atomics,
             shared_reads,
             shared_writes,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         });
     }
 }

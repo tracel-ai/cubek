@@ -2,11 +2,13 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::Space;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::stage::Prefetch;
 use cubecl::tune::Work;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::{H, R, SwigluOperands, SwigluWorkItem};
-use cubek_std::microkernel::{CubeStaging, GlobalStream};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, StageFill};
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[r] = silu(gate[r]) ⊙ up[r]` over `rows` rows of `dim` elements, the gate and the up the
@@ -72,6 +74,9 @@ impl SwigluRoutineProblem {
             stages: 1,
             stages_in_flight: 1,
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         }
     }
 

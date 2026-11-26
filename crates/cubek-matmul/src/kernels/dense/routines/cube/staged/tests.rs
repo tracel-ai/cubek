@@ -1721,6 +1721,69 @@ mod base {
         assert!(estimated > 0, "no packed setting prepared");
     }
 
+    /// A packed input its stages decode states that fill and the ring its microkernel resolved:
+    /// the register prefetch that carries a decoding fill is what lets its loads hide behind the
+    /// contraction, and an estimate that took every packed ring for one filled in its slots would
+    /// rank them all as overlapping alike.
+    #[test]
+    fn a_decoded_input_states_its_fill_and_its_ring() {
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+        use cubek_std::microkernel::{KernelEstimate, StageFill};
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
+        let hw = devices::offering_cmma(
+            devices::m2_pro(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 8,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            128,
+            256,
+            1024,
+            f16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let mut estimated = 0;
+        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+            else {
+                continue;
+            };
+            let microkernel = blueprint.microkernel;
+            let fill = match microkernel.stages(MatmulOperand::Rhs) {
+                true => StageFill::Decoded { value_bits: 4 },
+                false => StageFill::AsStored,
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+            let staging = estimate.staging.expect("a staged estimate");
+            assert_eq!(
+                (staging.fill, staging.prefetch),
+                (fill, microkernel.ring.prefetch),
+                "{settings}"
+            );
+            estimated += 1;
+        }
+        assert!(estimated > 0, "no packed setting prepared");
+    }
+
     /// A stage decoding an MXFP4 weight holds the steps its settings count, each one 32-wide
     /// block of `K`, the weight's finest read: four are a word of its scales, 128 of `K`, which
     /// on an RTX PRO 6000 the box with a second stage in flight that leads NVFP4 at a prompt's

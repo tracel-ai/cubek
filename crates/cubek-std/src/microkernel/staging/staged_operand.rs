@@ -45,6 +45,25 @@ pub enum StageFill {
     Decoded { value_bits: usize },
 }
 
+impl StageFill {
+    /// The fill of a stage of `operands`: one that decodes where any operand's fill decodes, the
+    /// first such operand's, else one that converts where any converts, else one that copies.
+    pub fn of_stage(operands: &[StagedOperand]) -> Self {
+        let decoded = operands
+            .iter()
+            .map(|operand| operand.fill)
+            .find(|fill| matches!(fill, StageFill::Decoded { .. }));
+        let converted = operands
+            .iter()
+            .any(|operand| operand.fill == StageFill::Converted);
+        match (decoded, converted) {
+            (Some(fill), _) => fill,
+            (None, true) => StageFill::Converted,
+            (None, false) => StageFill::AsStored,
+        }
+    }
+}
+
 impl StagedOperand {
     /// An operand stored in `element` whose fill converts it only where no buffer stores
     /// `element`, e2m1 or tf32.
@@ -182,5 +201,41 @@ impl StagedOperand {
     /// Every width it could bind at on `hw`: the powers of two up to the widest line `hw` reads.
     fn widths(&self, hw: &Hardware) -> impl Iterator<Item = usize> {
         (0..=hw.vector_ceiling(self.element).ilog2()).map(|power| 1 << power)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul_dimensions::{K, M};
+
+    fn operand(fill: StageFill) -> StagedOperand {
+        StagedOperand {
+            fill,
+            ..StagedOperand::new(
+                ElemType::Float(FloatKind::F16),
+                Space::new(&[(M, 16), (K, 32)]),
+                K,
+            )
+        }
+    }
+
+    #[test]
+    fn a_stage_of_copies_is_filled_as_stored() {
+        let operands = [operand(StageFill::AsStored), operand(StageFill::AsStored)];
+        assert_eq!(StageFill::of_stage(&operands), StageFill::AsStored);
+    }
+
+    #[test]
+    fn a_stage_with_a_converted_operand_is_converted() {
+        let operands = [operand(StageFill::AsStored), operand(StageFill::Converted)];
+        assert_eq!(StageFill::of_stage(&operands), StageFill::Converted);
+    }
+
+    #[test]
+    fn a_decoded_operand_outweighs_a_converted_one() {
+        let decoded = StageFill::Decoded { value_bits: 4 };
+        let operands = [operand(StageFill::Converted), operand(decoded)];
+        assert_eq!(StageFill::of_stage(&operands), decoded);
     }
 }

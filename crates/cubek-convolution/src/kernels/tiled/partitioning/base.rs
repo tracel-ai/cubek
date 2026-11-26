@@ -1,14 +1,16 @@
 use super::{ConvBlock, ConvTiles};
 use crate::kernels::tiled::{ConvProblem, ConvRoles};
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
+use cubecl::tile::stage::Prefetch;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Dimension, Partitioning, Space, StageOrder, StageStorage};
 use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubeStaging, GlobalStream, StageRing};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, StageFill, StageRing};
 
 /// How a launch's boxes lie over its problem, along the rows, the positions across and the
 /// columns: what a caller measuring the settings judges a setting's waste by.
@@ -186,6 +188,9 @@ impl ConvPartitioning {
             stages: self.stages() as u64,
             stages_in_flight: ring.stages_in_flight.get() as u32,
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         }
     }
 

@@ -22,7 +22,9 @@ use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, OuterScale, Packing};
 use cubek_std::matmul_dimensions::{K, KB, M, N};
-use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout, StageRing};
+use cubek_std::microkernel::{
+    CubePlanes, KernelEstimate, Microkernel, StageFill, StageLayout, StageRing,
+};
 
 /// A box of the output one cube owns: it stages the box's rows of the lhs and columns of the rhs
 /// a step of `K` at a time, and its planes each run a [`PlaneFragmentMicrokernel`] out of every
@@ -969,13 +971,17 @@ impl Microkernel for CubeStagedMicrokernel {
             CubeStagedDrain::EachPlane => self.plane.tile_extent(N),
             CubeStagedDrain::Merged { .. } => extents.extent(N),
         };
-        let mut staging = MatmulStagingCount::new(
-            &cube_space.space,
-            stage,
-            self.plane.orders,
-            &self.ring,
-            out_run,
-        );
+        let mut staging = MatmulStagingCount {
+            delivery: self.fill.delivery.fills(),
+            fill: self.stage_fill(item, stage),
+            ..MatmulStagingCount::new(
+                &cube_space.space,
+                stage,
+                self.plane.orders,
+                &self.ring,
+                out_run,
+            )
+        };
         // An input read where it lies is read by every plane that contracts it.
         staging.readers.lhs = self.readers(MatmulOperand::Lhs, staging.readers.lhs);
         staging.readers.rhs = self.readers(MatmulOperand::Rhs, staging.readers.rhs);
@@ -986,6 +992,18 @@ impl Microkernel for CubeStagedMicrokernel {
 }
 
 impl CubeStagedMicrokernel {
+    /// What its fill computes on `item`'s inputs on their way into `stage`
+    /// ([`StageFill::of_stage`]), each read as its planes read it.
+    pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> StageFill {
+        StageFill::of_stage(&stage.operands(
+            self.staged,
+            item.elements,
+            self.plane.orders,
+            self.walk().reads,
+            item.packings(),
+        ))
+    }
+
     /// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of
     /// each input of `item`: the cube writes its box of every input it stages once, as its stages
     /// hold it, and each of its planes reads its own rows of the lhs and columns of the rhs, so a
@@ -1326,6 +1344,9 @@ mod tests {
                 drain_atomics: 0,
                 shared_reads: 0,
                 shared_writes: 0,
+                delivery: Delivery::SyncPerUnit,
+                prefetch: cubecl::tile::stage::Prefetch::InSlots,
+                fill: StageFill::AsStored,
             }),
             work: None,
         }
