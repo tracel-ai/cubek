@@ -28,6 +28,7 @@ pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
+pub use roles::ConvRows;
 pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
@@ -37,7 +38,7 @@ pub(crate) use binding::ConvBinding;
 pub(crate) use blueprint::TileConvBlueprint;
 pub(crate) use launch::ConvRoutine;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
-pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, SpatialDimCount};
+pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };

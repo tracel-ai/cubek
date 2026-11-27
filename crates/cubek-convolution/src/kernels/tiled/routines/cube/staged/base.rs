@@ -1,8 +1,8 @@
 use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging, ConvTiles,
-    CubeStagedConvSettings, TileConvBlueprint,
+    ConvBinding, ConvDecline, ConvPartitioning, ConvProblem, ConvRoutine, ConvRows, ConvStaging,
+    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
@@ -71,6 +71,9 @@ impl Routine for CubeStagedConvRoutine {
         problem: &ConvProblem,
         settings: &CubeStagedConvSettings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        if problem.rows != settings.along {
+            return Err(ConvDecline::RowsElsewhere.into());
+        }
         let plane = settings.plane(hw, problem)?;
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
@@ -115,6 +118,10 @@ impl Routine for CubeStagedConvRoutine {
 }
 
 impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
+    fn rows(settings: &CubeStagedConvSettings) -> ConvRows {
+        settings.along
+    }
+
     /// Every cube staging for its planes, which read the stage.
     fn dispatch(
         &self,

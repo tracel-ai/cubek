@@ -195,15 +195,15 @@ impl ConvTensors {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
-        let free = roles.free.in_order();
         let out = launcher.arg(self.out, problem.elements.out);
+        let out_axes = roles.out_axes();
         let mut out = match phased {
             true => out.gathered(problem.phased_output_projection()),
-            false => out.dimensions(&free),
+            false => out.dimensions(&out_axes),
         }
         .vectorize(widths.out)
         .build()?;
-        let masked: Vec<_> = (roles.out_axes().into_iter())
+        let masked: Vec<_> = (out_axes.into_iter())
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
         out.spec = match blueprint.masks_out && !out.spec.is_checked() {

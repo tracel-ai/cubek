@@ -3,9 +3,10 @@ use super::extents::{ConvExtents, ViewDim};
 use super::gather::ConvGather;
 use super::groups::{ConvChannelOperands, ConvGrouping};
 use super::phases::ConvPhasing;
+use super::rows::ConvRows;
 use super::views::ViewOrder;
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, SpatialDimCount};
+use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, P, SpatialDimCount};
 use crate::launch::SpatialWindow;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
@@ -24,6 +25,8 @@ pub struct ConvRoles {
     /// Whether the strided dims are split into phases: each phase is then a free dimension, after
     /// the group, that the rhs and the output are bound over and the gathered input is not.
     pub phasing: ConvPhasing,
+    /// The free dimension the instruction rows run along ([`folded`](Self::folded)).
+    pub rows: ConvRows,
     /// Where the group count is read from.
     pub channels: ConvChannelOperands,
     pub free: ConvFreeDimensions,
@@ -96,9 +99,70 @@ impl ConvRoles {
         self.without_phases(&self.rhs)
     }
 
-    /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases.
+    /// These forward roles with the output dimensions folded into one, [`P`]: the rows, the
+    /// gathered input and the space run along `P` in their place.
+    ///
+    /// # Panics
+    ///
+    /// For roles other than a forward's, which `ConvProblem::with_rows` declines first.
+    pub fn folded(mut self) -> Self {
+        assert_eq!(
+            self.operation,
+            ConvolutionOperation::Forward,
+            "ConvRoles::folded: only a forward folds its output positions"
+        );
+        let outs: Vec<Dimension> = self.spatial().map(|[out, _]| out).collect();
+        let fold = |dimensions: &[Dimension]| -> Vec<Dimension> {
+            let mut folded = Vec::with_capacity(dimensions.len());
+            for &dimension in dimensions {
+                match (dimension == outs[0], outs.contains(&dimension)) {
+                    (true, _) => folded.push(P),
+                    (false, true) => {}
+                    (false, false) => folded.push(dimension),
+                }
+            }
+            folded
+        };
+        self.free = ConvFreeDimensions::split(&fold(&self.free.in_order()));
+        self.space = fold(&self.space);
+        self.lhs = fold(&self.lhs);
+        self.rows = ConvRows::OutPositions;
+        self
+    }
+
+    /// `dimensions` with [`P`] back as the output dimensions it folds, where it is folded.
+    pub fn unfolded(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+        (dimensions.iter())
+            .flat_map(|&dimension| match dimension == P {
+                true => self.spatial().map(|[out, _]| out).collect(),
+                false => vec![dimension],
+            })
+            .collect()
+    }
+
+    /// The dimensions that address the gathered input's spatial axes: the outputs, or [`P`]
+    /// folding them, and the taps.
+    pub fn gathered(&self) -> Vec<Dimension> {
+        (self.lhs.iter().copied())
+            .filter(|&dimension| {
+                matches!(
+                    ConvDimension::of(dimension),
+                    ConvDimension::Out(_) | ConvDimension::Tap(_) | ConvDimension::Positions
+                )
+            })
+            .collect()
+    }
+
+    /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases, [`P`]
+    /// once for each output axis it folds, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {
-        self.without_phases(&self.free.in_order())
+        let pieces = |dimension: Dimension| match dimension == P {
+            true => vec![P; self.spatial_dims.0],
+            false => vec![dimension],
+        };
+        (self.without_phases(&self.free.in_order()).into_iter())
+            .flat_map(pieces)
+            .collect()
     }
 
     /// The spatial `[out, tap]` dimension pairs, one per spatial dim of the gathered input.
@@ -201,6 +265,7 @@ impl ConvRoles {
             spatial_dims: spatial.spatial_dims,
             grouping: spatial.grouping,
             phasing: ConvPhasing::Whole,
+            rows: ConvRows::OutWidth,
             channels,
             space: [&free[..], &contracted].concat(),
             free: ConvFreeDimensions::split(&free),
@@ -239,6 +304,7 @@ impl ConvRoles {
             spatial_dims: spatial.spatial_dims,
             grouping: spatial.grouping,
             phasing: ConvPhasing::Whole,
+            rows: ConvRows::OutWidth,
             channels,
             space: [&contracted[..], &free].concat(),
             free: ConvFreeDimensions::split(&free),
@@ -278,6 +344,7 @@ impl ConvRoles {
             spatial_dims: spatial.spatial_dims,
             grouping: spatial.grouping,
             phasing: spatial.phasing.clone(),
+            rows: ConvRows::OutWidth,
             channels,
             space: [&free[..], &contracted].concat(),
             free: ConvFreeDimensions::split(&free),
@@ -343,6 +410,27 @@ mod tests {
             ),
             Err(ConvDecline::Transposed.into())
         );
+    }
+
+    /// A folded forward runs its rows along the output positions and the batch across, as a 1D
+    /// forward does, while its output keeps an axis for each output dimension, a piece of `P`.
+    #[test]
+    fn a_folded_forward_runs_its_rows_along_the_positions() {
+        let roles = ConvRoles::of(Forward, ConvGrouping::Whole, &unit(2))
+            .expect("a served operation")
+            .folded();
+        let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
+            [
+                ConvDimension::Out(dim).dimension(),
+                ConvDimension::Tap(dim).dimension(),
+            ]
+        });
+        assert_eq!(roles.free.in_order(), [B, P, CO]);
+        assert_eq!((roles.free.across, roles.dimensions().m), (B, P));
+        assert_eq!(roles.lhs, [B, P, rh, rw, CI]);
+        assert_eq!(roles.unfolded(&roles.lhs), [B, oh, ow, rh, rw, CI]);
+        assert_eq!(roles.gathered(), [P, rh, rw]);
+        assert_eq!(roles.out_axes(), [B, P, P, CO]);
     }
 
     #[test]
