@@ -1162,13 +1162,24 @@ impl StoredTensor {
             Some(dimension) => Self::varying(blocks, dimension),
             None => (blocked(K).1, PhysicalAxisMap::broadcast(), 1),
         };
-        self.gathered_scales(launcher, (position, axis, count), values)
+        let scales = self
+            .block_scale_tensor()
+            .bound_as(Metadata::new([count, 1], ONE_COLUMN_STRIDES));
+        let scales = launcher
+            .arg(scales, self.block_scale_tensor().elem)
+            .gathered(Projection::new(
+                &[position],
+                &[axis, PhysicalAxisMap::broadcast()],
+            ))
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        Ok(values.scales(scales.arg()))
     }
 
     /// `values`, a producer's rows of 8-bit floats bound over [`MI`] and the row span, under this
-    /// matrix's one scale a row, as [`bind_scales_along`](Self::bind_scales_along) binds a
-    /// product's lhs: the producer's rows are the positions inside the product's one block of
-    /// rows.
+    /// matrix's one scale a row, which the producer writes: the scales bound over the rows alone,
+    /// where [`bind_scales_along`](Self::bind_scales_along) repeats them along the contraction for
+    /// a product that only reads them.
     ///
     /// # Panics
     ///
@@ -1187,29 +1198,15 @@ impl StoredTensor {
             StoredRead::ScalesAlong(Some(M)),
             "a producer's rows of 8-bit floats lie under one scale a row"
         );
+        // One scale a row over the rows alone: the producer writes them, and a scale repeated
+        // along the row span would alias under the write.
         let rows = self.matrix_extent(M);
-        self.gathered_scales(launcher, (MI, PhysicalAxisMap::of(MI), rows), values)
-    }
-}
-
-impl StoredTensor {
-    /// `values` under this matrix's one level of scales, `count` of them, gathered along
-    /// `position` through `axis`.
-    fn gathered_scales(
-        &self,
-        launcher: &Launcher,
-        (position, axis, count): (Dimension, PhysicalAxisMap, usize),
-        values: TileTensorLaunch,
-    ) -> Result<TileTensorLaunch, Decline> {
         let scales = self
             .block_scale_tensor()
-            .bound_as(Metadata::new([count, 1], ONE_COLUMN_STRIDES));
+            .bound_as(Metadata::new([rows], [1]));
         let scales = launcher
             .arg(scales, self.block_scale_tensor().elem)
-            .gathered(Projection::new(
-                &[position],
-                &[axis, PhysicalAxisMap::broadcast()],
-            ))
+            .dimensions(&[MI])
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok(values.scales(scales.arg()))

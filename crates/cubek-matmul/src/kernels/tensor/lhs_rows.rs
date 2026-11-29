@@ -141,19 +141,9 @@ impl EncodedRows {
     /// prepared.
     pub fn bind(&self, launcher: &Launcher, width: usize) -> Result<TileTensorLaunch, Decline> {
         match self.store {
-            RowStore::Scaled => self.encoded.bind_scales_of_rows(
-                launcher,
-                launcher
-                    .arg(
-                        self.encoded.values().binding.clone(),
-                        self.encoded.values().elem,
-                    )
-                    .dimensions(&[ROWS, WIDTH])
-                    .vectorize(width)
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)?
-                    .arg(),
-            ),
+            RowStore::Scaled => self
+                .encoded
+                .bind_scales_of_rows(launcher, self.scaled_values(launcher, width)?),
             _ => self.encoded.bind(
                 launcher,
                 self.encoded.operand(),
@@ -163,6 +153,25 @@ impl EncodedRows {
                 Delivery::SyncPerUnit,
             ),
         }
+    }
+}
+
+impl EncodedRows {
+    /// The scaled matrix's values bound under `launcher` over the rows and the row span, `width`
+    /// elements a line, through the tiles their binding states.
+    fn scaled_values(
+        &self,
+        launcher: &Launcher,
+        width: usize,
+    ) -> Result<TileTensorLaunch, Decline> {
+        let values = self.encoded.values();
+        launcher
+            .arg(values.binding.clone(), values.elem)
+            .dimensions(&[ROWS, WIDTH])
+            .vectorize(width)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)
+            .map(Bound::arg)
     }
 }
 
