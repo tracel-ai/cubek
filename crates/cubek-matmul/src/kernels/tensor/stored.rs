@@ -28,7 +28,7 @@ use cubek_std::launch::tma::{
 };
 use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_dimensions::{EXPERT, K, blocked};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
@@ -1162,6 +1162,45 @@ impl StoredTensor {
             Some(dimension) => Self::varying(blocks, dimension),
             None => (blocked(K).1, PhysicalAxisMap::broadcast(), 1),
         };
+        self.gathered_scales(launcher, (position, axis, count), values)
+    }
+
+    /// `values`, a producer's rows of 8-bit floats bound over [`MI`] and the row span, under this
+    /// matrix's one scale a row, as [`bind_scales_along`](Self::bind_scales_along) binds a
+    /// product's lhs: the producer's rows are the positions inside the product's one block of
+    /// rows.
+    ///
+    /// # Panics
+    ///
+    /// Where this matrix is not under one scale a row of `[M, K]`: a producer's encoded rows are.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses to gather the scales.
+    pub fn bind_scales_of_rows(
+        &self,
+        launcher: &Launcher,
+        values: TileTensorLaunch,
+    ) -> Result<TileTensorLaunch, Decline> {
+        assert_eq!(
+            self.read(),
+            StoredRead::ScalesAlong(Some(M)),
+            "a producer's rows of 8-bit floats lie under one scale a row"
+        );
+        let rows = self.matrix_extent(M);
+        self.gathered_scales(launcher, (MI, PhysicalAxisMap::of(MI), rows), values)
+    }
+}
+
+impl StoredTensor {
+    /// `values` under this matrix's one level of scales, `count` of them, gathered along
+    /// `position` through `axis`.
+    fn gathered_scales(
+        &self,
+        launcher: &Launcher,
+        (position, axis, count): (Dimension, PhysicalAxisMap, usize),
+        values: TileTensorLaunch,
+    ) -> Result<TileTensorLaunch, Decline> {
         let scales = self
             .block_scale_tensor()
             .bound_as(Metadata::new([count, 1], ONE_COLUMN_STRIDES));

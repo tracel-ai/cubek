@@ -1,4 +1,4 @@
-use crate::kernels::tensor::{Placement, PlainTensor, StoredTensor};
+use crate::kernels::tensor::{Placement, PlainTensor, StoredRead, StoredTensor};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Bound, Decline, Delivery};
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -13,16 +13,12 @@ pub const TILED_ROWS_UNSERVED: Decline = Decline::Unserved {
     why: "a tiled output is a float matrix of the producer's rows, stored in tiles, at its element",
 };
 
-/// What a packed launch declines before preparing anything: an output that is not a product's lhs
-/// (`[M, K]`) holding the producer's rows.
-pub const PACKED_ROWS_UNSERVED: Decline = Decline::Unserved {
-    why: "a packed output is a product's [M, K] lhs, the producer's rows by their width",
-};
-
-/// What a producer declines of an output of 8-bit floats under scales constant along the
-/// contraction: no producer writes one yet.
-pub const SCALED_ROWS_UNSERVED: Decline = Decline::Unserved {
-    why: "no producer writes its rows as 8-bit floats under scales constant along the contraction",
+/// What an encoding launch declines before preparing anything: an output that is not a product's
+/// lhs (`[M, K]`) holding the producer's rows, packed in blocks along each row or as 8-bit floats
+/// under one scale a row.
+pub const ENCODED_ROWS_UNSERVED: Decline = Decline::Unserved {
+    why: "an encoded output is a product's [M, K] lhs, the producer's rows by their width, packed \
+          in blocks along each row or 8-bit floats under one scale a row",
 };
 
 /// A float `[rows, width]` matrix stored in tiles that a producer writes its rows into, as a
@@ -76,33 +72,44 @@ impl From<&TiledRows> for Placement {
     }
 }
 
-/// A packed `[rows, width]` matrix a producer encodes its rows into, under one level of block
-/// scales along each row ([`RowStore::Packed`]): its words under their scales, as a product reads
-/// its packed lhs.
+/// A `[rows, width]` matrix a producer encodes its rows into, as the lhs of a product reads it:
+/// packed under one level of block scales along each row ([`RowStore::Packed`]), or 8-bit floats
+/// under one scale a row ([`RowStore::Scaled`]), in rows or in the tiles its binding states.
 #[derive(Debug, Clone)]
-pub struct PackedRows {
-    packed: StoredTensor,
+pub struct EncodedRows {
+    encoded: StoredTensor,
     store: RowStore,
 }
 
-impl PackedRows {
-    /// `out`, a packed matrix of `rows` rows of `width` elements over the product's lhs dimensions
-    /// (`[M, K]`).
+impl EncodedRows {
+    /// `out`, a quantized matrix of `rows` rows of `width` elements over the product's lhs
+    /// dimensions (`[M, K]`).
     ///
     /// # Errors
     ///
-    /// [`PACKED_ROWS_UNSERVED`] for an `out` not over `[M, K]` or not `rows` by `width`, and
-    /// [`PACKED_STORE_UNSERVED`](cubek_microkernel::row_store::PACKED_STORE_UNSERVED) for a scheme
+    /// [`ENCODED_ROWS_UNSERVED`] for an `out` neither packed in blocks nor scaled a row at a
+    /// time, not over `[M, K]` or not `rows` by `width`, and
+    /// [`PACKED_STORE_UNSERVED`](cubek_microkernel::row_store::PACKED_STORE_UNSERVED) for blocks
     /// the store does not write.
     pub fn new(out: StoredTensor, rows: usize, width: usize) -> Result<Self, Decline> {
-        if out.packing().is_none()
-            || out.dimensions() != [M, K]
+        let packed = match out.read() {
+            StoredRead::Blocks(_) => true,
+            StoredRead::ScalesAlong(Some(M)) => false,
+            StoredRead::Float | StoredRead::ScalesAlong(_) => return Err(ENCODED_ROWS_UNSERVED),
+        };
+        if out.dimensions() != [M, K]
             || [out.matrix_extent(M), out.matrix_extent(K)] != [rows, width]
         {
-            return Err(PACKED_ROWS_UNSERVED);
+            return Err(ENCODED_ROWS_UNSERVED);
         }
-        let store = RowStore::packed(&out.scheme(), width)?;
-        Ok(Self { packed: out, store })
+        let store = match packed {
+            true => RowStore::packed(&out.scheme(), width)?,
+            false => RowStore::Scaled,
+        };
+        Ok(Self {
+            encoded: out,
+            store,
+        })
     }
 
     /// The store that encodes the rows into the matrix.
@@ -110,22 +117,52 @@ impl PackedRows {
         self.store
     }
 
-    /// The matrix as one tile of its words under their scales under `launcher`, a load as wide as
-    /// a line of the producer's rows, `width`, or a word, whichever is wider: a line of the stage
-    /// the rows are encoded from lies inside one load.
+    /// Where the matrix lies for a producer of rows of `width` elements: packed words, which the
+    /// producer stages and encodes whole, as dense rows; scaled values as their binding lays
+    /// them, whose tiles narrow the width every operand of the producer binds at to one a stored
+    /// piece of a tile holds.
+    pub fn placement(&self, width: usize) -> Placement {
+        match self.store {
+            RowStore::Scaled => Placement::from(self.encoded.values()),
+            _ => Placement::dense_rows(width),
+        }
+    }
+
+    /// The matrix bound under `launcher`, its lines `width` elements of the producer's rows wide:
+    /// packed, as one tile of its words under their scales, a load a line or a word, whichever is
+    /// wider, so a line of the stage the rows are encoded from lies inside one load; scaled, its
+    /// values over the rows and the row span, through the tiles their binding states, under one
+    /// scale a row.
     ///
     /// # Errors
     ///
-    /// As [`StoredTensor::bind`](crate::kernels::tensor::StoredTensor::bind).
+    /// As [`StoredTensor::bind`](crate::kernels::tensor::StoredTensor::bind), and
+    /// [`Decline::Broken`] where the tile engine refuses to bind the scaled values the routine
+    /// prepared.
     pub fn bind(&self, launcher: &Launcher, width: usize) -> Result<TileTensorLaunch, Decline> {
-        self.packed.bind(
-            launcher,
-            self.packed.operand(),
-            self.packed.scheme().num_quants().max(width),
-            BlockScales::Fields,
-            OuterScale::Kept,
-            Delivery::SyncPerUnit,
-        )
+        match self.store {
+            RowStore::Scaled => self.encoded.bind_scales_of_rows(
+                launcher,
+                launcher
+                    .arg(
+                        self.encoded.values().binding.clone(),
+                        self.encoded.values().elem,
+                    )
+                    .dimensions(&[ROWS, WIDTH])
+                    .vectorize(width)
+                    .build()
+                    .or_broken(ADMITTED_PLAN_RUNS)?
+                    .arg(),
+            ),
+            _ => self.encoded.bind(
+                launcher,
+                self.encoded.operand(),
+                self.encoded.scheme().num_quants().max(width),
+                BlockScales::Fields,
+                OuterScale::Kept,
+                Delivery::SyncPerUnit,
+            ),
+        }
     }
 }
 
@@ -158,15 +195,28 @@ mod tests {
 
     #[test]
     fn a_packed_output_of_other_rows_declines() {
-        let declined = PackedRows::new(packed([M, K]), 8, 64).err();
+        let declined = EncodedRows::new(packed([M, K]), 8, 64).err();
 
-        assert_eq!(declined, Some(PACKED_ROWS_UNSERVED));
+        assert_eq!(declined, Some(ENCODED_ROWS_UNSERVED));
+    }
+
+    #[test]
+    fn a_float_output_declines() {
+        let float = StoredTensor::plain(PlainTensor::of_handle(TensorHandle::zeros(
+            &client(),
+            vec![16, 64],
+            ElemType::Float(cubecl::ir::FloatKind::F32),
+        )));
+
+        let declined = EncodedRows::new(float, 16, 64).err();
+
+        assert_eq!(declined, Some(ENCODED_ROWS_UNSERVED));
     }
 
     #[test]
     fn a_packed_output_over_other_dimensions_declines() {
-        let declined = PackedRows::new(packed([cubek_std::matmul_dimensions::N, K]), 16, 64).err();
+        let declined = EncodedRows::new(packed([cubek_std::matmul_dimensions::N, K]), 16, 64).err();
 
-        assert_eq!(declined, Some(PACKED_ROWS_UNSERVED));
+        assert_eq!(declined, Some(ENCODED_ROWS_UNSERVED));
     }
 }

@@ -12,7 +12,7 @@ use cubecl::tile::{
 };
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{
-    ELEMENT_NOT_ON_DEVICE, PackedRows, Placement, PlainTensor, StoredTensor, TiledRows,
+    ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
 use cubek_microkernel::rms_norm::{B, D, R, RmsNormOperands};
 use cubek_microkernel::row_store::RowStore;
@@ -39,7 +39,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 ///
 /// The output is `Out`: a [`RmsNormOutputBuffer`] the launch allocates, a [`Geometry`] the
 /// caller binds — a fused tail's block, laid out as the dense rows the buffer would hold — or a
-/// [`PackedRows`] or a [`TiledRows`] the caller allocates, which the launch encodes its rows into
+/// [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the launch encodes its rows into
 /// or writes them into the tiles of.
 ///
 /// [`RmsNormWorkItem::width`]: cubek_microkernel::rms_norm::RmsNormWorkItem::width
@@ -409,31 +409,31 @@ impl RmsNormTensors<Geometry> {
     }
 }
 
-impl RmsNormTensors<PackedRows> {
-    /// The norm of `input`'s last dim, scaled by `weight`, encoded into `out`, a packed `[rows,
-    /// dim]` matrix over a product's lhs dimensions the caller allocated under one level of block
-    /// scales along each row. The rows are staged in each cube's shared memory, dense, and encoded
-    /// from there.
+impl RmsNormTensors<EncodedRows> {
+    /// The norm of `input`'s last dim, scaled by `weight`, encoded into `out`, a quantized `[rows,
+    /// dim]` matrix over a product's lhs dimensions the caller allocated, packed under one level of
+    /// block scales along each row or 8-bit floats under one scale a row. The rows are staged in
+    /// each cube's shared memory, dense, and encoded from there.
     ///
     /// # Errors
     ///
     /// As [`RmsNormTensors::new`]; [`RMS_NORM_ROWS_IN_ENTRIES`]; and what
-    /// [`PackedRows::new`] declines of `out`.
-    pub fn packed(
+    /// [`EncodedRows::new`] declines of `out`.
+    pub fn encoded(
         client: &Client,
         input: PlainTensor,
         weight: PlainTensor,
         out: StoredTensor,
     ) -> Result<Self, Decline> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, true)?;
-        let out = PackedRows::new(out, admitted.rows, admitted.dim)?;
+        let out = EncodedRows::new(out, admitted.rows, admitted.dim)?;
         let operands = RmsNormInputs::new(client, input, weight, admitted);
-        let (placement, store) = (Placement::dense_rows(operands.dim), out.store());
+        let (placement, store) = (out.placement(operands.dim), out.store());
         Ok(operands.with_out(out, placement, store))
     }
 
-    /// The rows and the weight bound as `blueprint` states them, on `grid`, and the output as one
-    /// tile of its words under their scales ([`PackedRows::bind`]).
+    /// The rows and the weight bound as `blueprint` states them, on `grid`, and the output under
+    /// its scales ([`EncodedRows::bind`]).
     ///
     /// # Errors
     ///
