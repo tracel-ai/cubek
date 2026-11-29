@@ -321,8 +321,7 @@ impl StoredTensor {
     ///
     /// # Errors
     ///
-    /// [`SCALES_WITHIN_CONTRACTION`] for a scheme it does not read so ([`StoredRead::of_scheme`]),
-    /// and [`PACKED_FP8_TILES_UNREAD`].
+    /// [`SCALES_WITHIN_CONTRACTION`] for a scheme whose values are not 8-bit floats under scales constant along the contraction.
     fn scaled(
         client: &Client,
         values: TensorBinding,
@@ -331,7 +330,7 @@ impl StoredTensor {
         dimensions: [Dimension; 2],
     ) -> Result<Self, Decline> {
         let element = scaled::element(&scheme).ok_or(SCALES_WITHIN_CONTRACTION)?;
-        let values = scaled::bytes_of(values, &scheme, element)?;
+        let values = scaled::bytes_of(values, &scheme, element);
         let shape = values.logical_shape();
         let extents = [shape[shape.len() - 2], shape[shape.len() - 1]];
         let mut slots = [None, None, None, None];

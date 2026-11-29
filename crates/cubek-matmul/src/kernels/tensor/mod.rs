@@ -10,5 +10,5 @@ mod stored;
 
 pub use lhs_rows::*;
 pub use plain::*;
-pub use scaled::{PACKED_FP8_TILES_UNREAD, SCALES_WITHIN_CONTRACTION};
+pub use scaled::SCALES_WITHIN_CONTRACTION;
 pub use stored::*;

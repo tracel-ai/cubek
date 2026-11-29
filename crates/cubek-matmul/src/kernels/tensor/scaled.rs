@@ -16,12 +16,6 @@ pub const SCALES_WITHIN_CONTRACTION: Decline = Decline::Unserved {
           each over the whole contraction and over one position or all of the other dimension",
 };
 
-/// What [`StoredTensor::of_quantized`](super::StoredTensor::of_quantized) declines: 8-bit floats packed four to a word in tiles,
-/// whose strides count words where a tile's pieces count values.
-pub const PACKED_FP8_TILES_UNREAD: Decline = Decline::Unserved {
-    why: "8-bit floats stored in tiles are read a byte a value, not packed in words",
-};
-
 /// Whether `scheme` stores a matrix over `dimensions` as 8-bit floats under one level of scales
 /// constant along the contraction, but for how its values lie.
 pub(crate) fn reads(scheme: &QuantScheme, dimensions: [Dimension; 2]) -> bool {
@@ -51,23 +45,17 @@ pub(super) fn scaled_along(
     (scheme.levels().count() == 1).then(|| along.map(|position| dimensions[position]))
 }
 
-/// `values`, stored as `scheme` says, as the `element` their bytes are: a word of four counted
-/// as four values along the innermost dimension.
-///
-/// # Errors
-///
-/// [`PACKED_FP8_TILES_UNREAD`].
+/// `values`, stored as `scheme` says, as the `element` their bytes are. Packed four to a word in
+/// rows, a word counts as four values along the innermost dimension; in tiles, the binding is
+/// stated in values, as every tiled binding is, so the words are read as the bytes they hold.
 pub(super) fn bytes_of(
     values: TensorBinding,
     scheme: &QuantScheme,
     element: ElemType,
-) -> Result<PlainTensor, Decline> {
+) -> PlainTensor {
     match (scheme.store, values.tiling.is_tiled()) {
-        (QuantStore::PackedU32(_), true) => Err(PACKED_FP8_TILES_UNREAD),
-        (QuantStore::PackedU32(_), false) => {
-            Ok(PlainTensor::new(unpacked(values, scheme), element))
-        }
-        _ => Ok(PlainTensor::new(values, element)),
+        (QuantStore::PackedU32(_), false) => PlainTensor::new(unpacked(values, scheme), element),
+        _ => PlainTensor::new(values, element),
     }
 }
 

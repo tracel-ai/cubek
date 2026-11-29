@@ -23,6 +23,10 @@ pub(crate) enum Fp8Layout {
     /// Tiles of 16 rows by 8 of `K`, each row by row: `[m / 16][k / 8][m % 16][k % 8]`, as RDNA4's
     /// matrix instruction takes its first operand.
     Tiles,
+    /// The same tiles under a scheme that packs four values to a word, as a framework allocates an
+    /// activation quantized one scale a row: the tiled binding states them in values, so they are
+    /// read as the bytes they are.
+    WordsInTiles,
 }
 
 /// `rows` rows of `k` values of `e4m3`, each row under a scale of its own.
@@ -40,13 +44,17 @@ impl Fp8Rows {
     pub(crate) fn stored(&self, client: &Client, layout: Fp8Layout) -> StoredTensor {
         let values = match layout {
             Fp8Layout::Rows => upload(client, &[self.rows, self.k], &self.values()),
-            Fp8Layout::Tiles => self.tiles(client),
+            Fp8Layout::Tiles | Fp8Layout::WordsInTiles => self.tiles(client),
+        };
+        let store = match layout {
+            Fp8Layout::WordsInTiles => QuantStore::PackedU32(0),
+            Fp8Layout::Rows | Fp8Layout::Tiles => QuantStore::Native,
         };
         let scales: Vec<f32> = (0..self.rows).map(Self::scale).collect();
         StoredTensor::of_quantized(
             client,
             values.binding,
-            QuantScheme::fp8_per_row().with_store(QuantStore::Native),
+            QuantScheme::fp8_per_row().with_store(store),
             upload(client, &[self.rows, 1], &scales),
             None,
             [M, K],
@@ -121,6 +129,11 @@ fn tiles_of_fp8_answer_at_every_staged_setting() {
         tiles.clone().m(128).n(128).k(1024),
         tiles.m(48).n(96).k(512),
     ]);
+}
+
+#[test]
+fn tiles_of_fp8_packed_in_words_answer_as_tiles_of_bytes() {
+    check_staged(&[projection(Fp8Layout::WordsInTiles).m(48).n(96).k(512)]);
 }
 
 #[test]
