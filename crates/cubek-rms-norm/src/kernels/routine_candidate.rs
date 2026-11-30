@@ -9,7 +9,7 @@ use crate::kernels::{
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch};
-use cubek_matmul::kernels::tensor::{LhsOutput, PackedTensor, PlainTensor};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use cubek_microkernel::row_store::Encoded;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, PreparedLaunches, Routine};
@@ -117,32 +117,33 @@ where
         })
     }
 
-    /// The norm of [`launch`](Self::launch), encoded into `out`, a packed `[rows, dim]` matrix
-    /// the caller allocated under one level of block scales along each row: each block's scale
-    /// calibrated from the rows rounded to their
-    /// element, so the result is the norm's output quantized ([`RmsNormTensors::packed`]).
+    /// The norm of [`launch`](Self::launch), encoded into `out`, a quantized `[rows, dim]` matrix
+    /// the caller allocated, packed under one level of block scales along each row or 8-bit
+    /// floats under one scale a row: each scale calibrated from the rows rounded to their
+    /// element, so the result is the norm's output quantized ([`RmsNormTensors::encoded`]).
     ///
     /// # Errors
     ///
     /// Why this device cannot encode the norm at this setting, or why `out` cannot hold it.
-    pub fn launch_packed(&self, call: &RmsNormCall, out: PackedTensor) -> Result<(), Decline> {
+    pub fn launch_encoded(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
         let tensors =
-            RmsNormTensors::packed(&call.client, call.input.clone(), call.weight.clone(), out)?;
+            RmsNormTensors::encoded(&call.client, call.input.clone(), call.weight.clone(), out)?;
         self.launch_on::<Encoded, _>(call, &tensors, |blueprint, grid| {
             tensors.bind(blueprint, grid)
         })
     }
 
     /// The norm of [`launch`](Self::launch), written into `out` as a product reads its lhs:
-    /// [`launch_packed`](Self::launch_packed) or [`launch_tiled`](Self::launch_tiled).
+    /// [`launch_encoded`](Self::launch_encoded) for quantized values,
+    /// [`launch_tiled`](Self::launch_tiled) for floats.
     ///
     /// # Errors
     ///
     /// Those of the launch `out` names.
-    pub fn launch_into(&self, call: &RmsNormCall, out: LhsOutput) -> Result<(), Decline> {
-        match out {
-            LhsOutput::Packed(out) => self.launch_packed(call, out),
-            LhsOutput::Tiled(out) => self.launch_tiled(call, out),
+    pub fn launch_into(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
+        match out.read() {
+            StoredRead::Float => self.launch_tiled(call, out.into_values()),
+            StoredRead::Blocks(_) | StoredRead::ScalesAlong(_) => self.launch_encoded(call, out),
         }
     }
 

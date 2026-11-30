@@ -1,7 +1,5 @@
 use super::counters::ZeroedCounters;
-use crate::kernels::tensor::{
-    PACKED_STACK_UNREAD, PackedTensor, PlainTensor, ScaledTensor, StoredTensor,
-};
+use crate::kernels::tensor::{PACKED_STACK_UNREAD, PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
     MATMUL_GROUPED_ROWS_OVER_TILED_LHS, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
     MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
@@ -207,7 +205,8 @@ impl MatmulTensors {
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
         match (lhs, rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => {
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
                 Self::float(client, lhs, rhs, rows_kind)
             }
             (lhs, rhs) => {
@@ -250,7 +249,10 @@ impl MatmulTensors {
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
         let (lhs, rhs) = match (lhs, rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => (lhs, rhs),
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
+                (lhs, rhs)
+            }
             (lhs, rhs) => return Self::packed_into(client, lhs, rhs, out),
         };
         // The output is checked off the shapes before a launch copies an operand.
@@ -272,8 +274,8 @@ impl MatmulTensors {
         let bound = operands.bound_out(&out);
         Ok(Self {
             client: client.clone(),
-            lhs: StoredTensor::Plain(operands.lhs),
-            rhs: StoredTensor::Plain(operands.rhs),
+            lhs: StoredTensor::plain(operands.lhs),
+            rhs: StoredTensor::plain(operands.rhs),
             out: MatmulOutputBuffer {
                 tensor: None,
                 bound,
@@ -289,7 +291,7 @@ impl MatmulTensors {
     /// float input's element, which the caller allocated as its product lies: a grouped one's slabs
     /// side by side, say. The lhs's batch dims broadcast against the table's. Under
     /// [`MatmulIndex::Slab`] the rhs is the stack: a float one `[slabs, k, n]`, read where it lies;
-    /// a packed one read as its slabs ([`PackedTensor::stacked`]), every row of a batch then held
+    /// a packed one read as its slabs ([`StoredTensor::stacked`]), every row of a batch then held
     /// whole.
     ///
     /// # Errors
@@ -313,12 +315,12 @@ impl MatmulTensors {
             return Err(MATMUL_TABLE_NOT_U32);
         }
         Self::admit_grouped_rows(&lhs, &table)?;
-        match rhs {
-            StoredTensor::Plain(rhs) => {
-                Self::indexed_float(client, lhs, rhs, table, out, rows_kind)
+        match rhs.read() {
+            StoredRead::Float => {
+                Self::indexed_float(client, lhs, rhs.into_values(), table, out, rows_kind)
             }
-            StoredTensor::Scaled(_) => Err(MATMUL_SCALED_BESIDE_FLOAT),
-            StoredTensor::Packed(rhs) => Self::indexed_packed(client, lhs, rhs, table, out),
+            StoredRead::ScalesAlong(_) => Err(MATMUL_SCALED_BESIDE_FLOAT),
+            StoredRead::Blocks(_) => Self::indexed_packed(client, lhs, rhs, table, out),
         }
     }
 
@@ -367,7 +369,8 @@ impl MatmulTensors {
         grid: &Grid,
     ) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
         match (&self.lhs, &self.rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => {
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.values(), rhs.values());
                 self.bind_float(lhs, rhs, blueprint, grid)
             }
             _ => self.bind_packed(blueprint, grid),
@@ -390,7 +393,8 @@ impl MatmulTensors<Geometry> {
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
         match (lhs, rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => {
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
                 Self::float(client, lhs, rhs, rows_kind)
             }
             (lhs, rhs) => Self::packed(client, lhs, rhs),
@@ -410,7 +414,8 @@ impl MatmulTensors<Geometry> {
         grid: &Grid,
     ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
         match (&self.lhs, &self.rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => {
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.values(), rhs.values());
                 self.bind_float(lhs, rhs, blueprint, grid)
             }
             _ => self.bind_packed(blueprint, grid),
@@ -513,8 +518,8 @@ impl MatmulTensors {
             .into_parts();
         Ok(Self {
             client: client.clone(),
-            lhs: StoredTensor::Plain(lhs),
-            rhs: StoredTensor::Plain(rhs),
+            lhs: StoredTensor::plain(lhs),
+            rhs: StoredTensor::plain(rhs),
             out,
             rows_kind,
             table: Some(table),
@@ -526,7 +531,7 @@ impl MatmulTensors {
     fn indexed_packed(
         client: &Client,
         lhs: PlainTensor,
-        rhs: PackedTensor,
+        rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,
     ) -> Result<Self, Decline> {
@@ -536,13 +541,13 @@ impl MatmulTensors {
         if rhs.slabs() != Some(slabs) {
             return Err(MATMUL_STACK_NOT_THE_TABLES);
         }
-        let k = rhs.extent(K);
+        let k = rhs.matrix_extent(K);
         let lhs = Self::beside_packed(client, lhs, [M, K], k)?;
-        let out = Self::indexed_output(&lhs, k, rhs.extent(N), &table, out)?;
+        let out = Self::indexed_output(&lhs, k, rhs.matrix_extent(N), &table, out)?;
         Ok(Self {
             client: client.clone(),
-            lhs: StoredTensor::Plain(lhs),
-            rhs: StoredTensor::Packed(rhs),
+            lhs: StoredTensor::plain(lhs),
+            rhs,
             out,
             rows_kind: MatmulRowsKind::Whole,
             table: Some(table),
@@ -643,14 +648,13 @@ impl MatmulTensors {
         k: usize,
         block: Option<usize>,
     ) -> Result<StoredTensor, Decline> {
-        match operand {
-            StoredTensor::Plain(tensor) => {
-                Self::beside_packed(client, tensor, dimensions, k).map(StoredTensor::Plain)
+        match operand.read() {
+            StoredRead::Float => Self::beside_packed(client, operand.into_values(), dimensions, k)
+                .map(StoredTensor::plain),
+            StoredRead::ScalesAlong(_) => {
+                Self::scaled_beside_packed(client, operand, dimensions, k, block)
             }
-            StoredTensor::Scaled(tensor) => {
-                Self::scaled_beside_packed(client, tensor, dimensions, k, block)
-            }
-            StoredTensor::Packed(_) => Ok(operand),
+            StoredRead::Blocks(_) => Ok(operand),
         }
     }
 
@@ -670,16 +674,16 @@ impl MatmulTensors {
     /// Where `dimensions` lacks `K`, against its Assumption.
     fn scaled_beside_packed(
         client: &Client,
-        tensor: ScaledTensor,
+        tensor: StoredTensor,
         dimensions: [Dimension; 2],
         k: usize,
         block: Option<usize>,
     ) -> Result<StoredTensor, Decline> {
-        if !Self::contracts(&tensor.values.logical_shape(), dimensions, k) {
+        if !Self::contracts(&tensor.values().logical_shape(), dimensions, k) {
             return Err(MATMUL_CONTRACTIONS_DISAGREE);
         }
-        let values = tensor.values.readable_in_blocks(client, block);
-        Ok(StoredTensor::Scaled(ScaledTensor { values, ..tensor }))
+        let values = tensor.values().clone().readable_in_blocks(client, block);
+        Ok(tensor.with_values(values))
     }
 
     /// Whether a matrix of `shape`, its last two dims along `dimensions`, contracts `k` deep.
@@ -697,11 +701,9 @@ impl MatmulTensors {
 
     /// The rows of `lhs`, `k` deep, its leading dims merged into them.
     fn rows_of(lhs: &StoredTensor, k: usize) -> usize {
-        match lhs {
-            StoredTensor::Plain(_) | StoredTensor::Scaled(_) => {
-                lhs.values().shape().num_elements() / k.max(1)
-            }
-            StoredTensor::Packed(lhs) => lhs.extent(M),
+        match lhs.read().sums_values() {
+            true => lhs.values().shape().num_elements() / k.max(1),
+            false => lhs.extent([M, K], M),
         }
     }
 
@@ -709,10 +711,10 @@ impl MatmulTensors {
     /// neither input names one, the element their words unpack into
     /// ([`PACKED`](MatmulRoutineProblem::PACKED)).
     pub(super) fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-        match (lhs, rhs) {
-            (StoredTensor::Plain(input), _) | (_, StoredTensor::Plain(input)) => input.elem,
-            _ => MatmulRoutineProblem::PACKED,
-        }
+        [lhs, rhs]
+            .into_iter()
+            .find(|input| input.read() == StoredRead::Float)
+            .map_or(MatmulRoutineProblem::PACKED, |input| input.values().elem)
     }
 
     /// `lhs` against the float `rhs`, holding the rows as `rows_kind` says, the output allocated
@@ -730,8 +732,8 @@ impl MatmulTensors {
         let tensor = Some(tensor);
         Ok(Self {
             client: client.clone(),
-            lhs: StoredTensor::Plain(operands.lhs),
-            rhs: StoredTensor::Plain(operands.rhs),
+            lhs: StoredTensor::plain(operands.lhs),
+            rhs: StoredTensor::plain(operands.rhs),
             out: MatmulOutputBuffer { tensor, bound },
             rows_kind,
             table: None,
@@ -805,9 +807,9 @@ impl MatmulTensors {
         rhs: StoredTensor,
     ) -> Result<(StoredTensor, StoredTensor, Vec<usize>), Decline> {
         let (lhs, rhs, k) = Self::stored_inputs(client, lhs, rhs)?;
-        let mut shape = match &lhs {
-            StoredTensor::Plain(_) | StoredTensor::Scaled(_) => lhs.values().logical_shape(),
-            StoredTensor::Packed(lhs) => vec![lhs.extent(M), k],
+        let mut shape = match lhs.read().sums_values() {
+            true => lhs.values().logical_shape(),
+            false => vec![lhs.extent([M, K], M), k],
         };
         *shape.last_mut().expect("the lhs has a rank") = rhs.extent([K, N], N);
         Ok((lhs, rhs, shape))
@@ -826,12 +828,10 @@ impl MatmulTensors {
         rhs: StoredTensor,
     ) -> Result<(StoredTensor, StoredTensor, usize), Decline> {
         let k = rhs.extent([K, N], K);
-        let block = match (&rhs, &lhs) {
-            (StoredTensor::Packed(packed), _) | (_, StoredTensor::Packed(packed)) => {
-                packed.operand().grouping(K, k)
-            }
-            _ => return Err(MATMUL_SCALED_BESIDE_FLOAT),
+        let Some(packing) = rhs.packing().or_else(|| lhs.packing()) else {
+            return Err(MATMUL_SCALED_BESIDE_FLOAT);
         };
+        let block = packing.operand.grouping(K, k);
         Ok((
             Self::stored_beside_packed(client, lhs, [M, K], k, block)?,
             Self::stored_beside_packed(client, rhs, [K, N], k, block)?,
@@ -903,8 +903,8 @@ impl MatmulTensors<Geometry> {
         let out = Geometry::row_major(&operands.sink_shape());
         Ok(Self {
             client: client.clone(),
-            lhs: StoredTensor::Plain(operands.lhs),
-            rhs: StoredTensor::Plain(operands.rhs),
+            lhs: StoredTensor::plain(operands.lhs),
+            rhs: StoredTensor::plain(operands.rhs),
             out,
             rows_kind,
             table: None,
@@ -1036,41 +1036,33 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     fn decoded_element(&self) -> ElemType {
         [&self.lhs, &self.rhs]
             .into_iter()
-            .find_map(|input| match input {
-                StoredTensor::Plain(tensor) => Some(tensor.elem),
-                StoredTensor::Scaled(tensor) => Some(tensor.values.elem),
-                StoredTensor::Packed(_) => None,
-            })
+            .find(|input| input.read().sums_values())
+            .map(|input| input.values().elem)
             .unwrap_or_else(|| self.problem().elements.out)
     }
 
     /// The problem these tensors state, read off them.
     fn state_problem(&self) -> MatmulRoutineProblem {
         match (&self.lhs, &self.rhs) {
-            (StoredTensor::Plain(lhs), StoredTensor::Plain(rhs)) => match &self.table {
-                None => self.out.problem(lhs, rhs),
-                Some(table) => self.indexed_problem(lhs, rhs, table),
-            },
+            (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
+                let (lhs, rhs) = (lhs.values(), rhs.values());
+                match &self.table {
+                    None => self.out.problem(lhs, rhs),
+                    Some(table) => self.indexed_problem(lhs, rhs, table),
+                }
+            }
             (lhs, rhs) => {
                 let k = rhs.extent([K, N], K);
-                let packing = |operand: &StoredTensor| match operand {
-                    StoredTensor::Plain(_) | StoredTensor::Scaled(_) => None,
-                    StoredTensor::Packed(operand) => Some(operand.packing()),
-                };
                 let packings = MatmulOperands {
-                    lhs: packing(lhs),
-                    rhs: packing(rhs),
+                    lhs: lhs.packing(),
+                    rhs: rhs.packing(),
                     out: None,
-                };
-                let stored_tile = |operand: &StoredTensor| match operand {
-                    StoredTensor::Plain(_) | StoredTensor::Scaled(_) => None,
-                    StoredTensor::Packed(operand) => operand.stored_tile(),
                 };
                 // A float input is read at its own element, whatever the output is written in: an
                 // f16 activation into an f32 output is still an f16 activation.
-                let element = |operand: &StoredTensor| match operand {
-                    StoredTensor::Plain(_) | StoredTensor::Scaled(_) => operand.values().elem,
-                    StoredTensor::Packed(_) => MatmulRoutineProblem::PACKED,
+                let element = |operand: &StoredTensor| match operand.read().sums_values() {
+                    true => operand.values().elem,
+                    false => MatmulRoutineProblem::PACKED,
                 };
                 let out = self.out.element(lhs, rhs);
                 let packed = MatmulRoutineProblem::packed(
@@ -1080,20 +1072,22 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                     out,
                     packings,
                 );
-                let input = |operand: &StoredTensor, stated: StoredInput| match operand {
-                    StoredTensor::Plain(_) | StoredTensor::Scaled(_) => {
-                        StoredInput::plain(operand.values().elem)
-                    }
-                    StoredTensor::Packed(_) => stated,
+                let input = |operand: &StoredTensor, stated: StoredInput| match operand
+                    .read()
+                    .sums_values()
+                {
+                    true => StoredInput::plain(operand.values().elem),
+                    false => stated,
                 };
                 // A float input stored in tiles is read in the pieces it is stored in.
-                let alignment =
-                    |operand: &StoredTensor, dense: ElemAlignment| match packing(operand).is_none()
-                        && operand.values().is_tiled()
-                    {
-                        true => operand.values().elem_alignment(),
-                        false => dense,
-                    };
+                let alignment = |operand: &StoredTensor, dense: ElemAlignment| match operand
+                    .packing()
+                    .is_none()
+                    && operand.values().is_tiled()
+                {
+                    true => operand.values().elem_alignment(),
+                    false => dense,
+                };
                 let alignments = MatmulOperands {
                     lhs: alignment(lhs, packed.elem_alignments.lhs),
                     rhs: alignment(rhs, packed.elem_alignments.rhs),
@@ -1104,8 +1098,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                     elem_alignments: alignments,
                     buffer_alignments: alignments,
                     stored_tiles: MatmulOperands {
-                        lhs: stored_tile(lhs),
-                        rhs: stored_tile(rhs),
+                        lhs: lhs.stored_tile(),
+                        rhs: rhs.stored_tile(),
                         out: None,
                     },
                     elements: MatmulOperands {
@@ -1247,17 +1241,18 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     /// Its inputs read as `planned`, the space a microkernel planned on: every packed input at the
     /// reads it takes ([`MatmulMicrokernel::planned_space`]), whichever engine binds it; as stored
     /// where `planned` is `None`.
-    fn planned_inputs(&self, planned: Option<MatmulBlocks>) -> [StoredTensor; 2] {
+    fn planned_reads(&self, planned: Option<MatmulBlocks>) -> [StoredRead; 2] {
         [
             (&self.lhs, MatmulOperand::Lhs),
             (&self.rhs, MatmulOperand::Rhs),
         ]
         .map(|(operand, input)| {
-            match (operand, planned.and_then(|space| space.packings.get(input))) {
-                (StoredTensor::Packed(tensor), Some(packing)) => {
-                    StoredTensor::Packed(tensor.read_as(packing.operand))
-                }
-                _ => operand.clone(),
+            match (
+                operand.read(),
+                planned.and_then(|space| space.packings.get(input)),
+            ) {
+                (StoredRead::Blocks(_), Some(packing)) => StoredRead::Blocks(packing.operand),
+                (read, _) => read,
             }
         })
     }
@@ -1296,20 +1291,22 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         };
         let bind = |which: MatmulOperand,
                     operand: &StoredTensor,
+                    read: StoredRead,
                     dimensions: [Dimension; 2],
-                    width: usize| match operand {
-            StoredTensor::Plain(tensor) => values(which, tensor, dimensions, width),
-            StoredTensor::Scaled(tensor) => tensor.under_scales(
+                    width: usize| match read {
+            StoredRead::Float => values(which, operand.values(), dimensions, width),
+            StoredRead::ScalesAlong(_) => operand.bind_scales_along(
                 &launcher,
                 &blocks,
-                values(which, &tensor.values, dimensions, width)?,
+                values(which, operand.values(), dimensions, width)?,
             ),
             // A launch the TMA engine fills binds its packed inputs again through descriptors
             // (`tma_packed_operands`), scales and all, so the launcher states their scales as a
             // reader of fields takes them, which reads them where they lie, in tiles or in
             // rows.
-            StoredTensor::Packed(tensor) => tensor.bind(
+            StoredRead::Blocks(planned) => operand.bind(
                 &launcher,
+                planned,
                 width,
                 match blueprint.microkernel.fills_by_tma() {
                     true => BlockScales::Fields,
@@ -1319,9 +1316,21 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 blueprint.microkernel.words_delivery(),
             ),
         };
-        let [lhs, rhs] = self.planned_inputs(blueprint.microkernel.planned_space());
-        let lhs = bind(MatmulOperand::Lhs, &lhs, [M, K], blueprint.widths.lhs)?;
-        let rhs = bind(MatmulOperand::Rhs, &rhs, [K, N], blueprint.widths.rhs)?;
+        let [lhs_read, rhs_read] = self.planned_reads(blueprint.microkernel.planned_space());
+        let lhs = bind(
+            MatmulOperand::Lhs,
+            &self.lhs,
+            lhs_read,
+            [M, K],
+            blueprint.widths.lhs,
+        )?;
+        let rhs = bind(
+            MatmulOperand::Rhs,
+            &self.rhs,
+            rhs_read,
+            [K, N],
+            blueprint.widths.rhs,
+        )?;
         let lhs = self.read_through_table(MatmulOperand::Lhs, lhs)?;
         let rhs = self.read_through_table(MatmulOperand::Rhs, rhs)?;
         Ok(MatmulBinding {
@@ -1338,9 +1347,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     ///
     /// On a packed input or one under scales: both inputs are float.
     fn plain(&self) -> [&PlainTensor; 2] {
-        [&self.lhs, &self.rhs].map(|operand| match operand {
-            StoredTensor::Plain(tensor) => tensor,
-            StoredTensor::Scaled(_) | StoredTensor::Packed(_) => panic!("both inputs are float"),
+        [&self.lhs, &self.rhs].map(|operand| match operand.read() {
+            StoredRead::Float => operand.values(),
+            StoredRead::ScalesAlong(_) | StoredRead::Blocks(_) => panic!("both inputs are float"),
         })
     }
 
@@ -1431,14 +1440,14 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     /// holds its stage of `stage` and served `widths` wide: a float lhs through a descriptor over
     /// the matrix its blocks split; each packed input's
     /// words through one over the rows or the tiles they are stored in
-    /// ([`PackedTensor::bind_by_tma`]), its scales bound under `launcher` as `scales` says, for
+    /// ([`StoredTensor::bind_by_tma`]), its scales bound under `launcher` as `scales` says, for
     /// the copy engine to keep beside them. What a fill
     /// [`CubeStagedTmaDecline`](cubek_microkernel::matmul::cube::CubeStagedTmaDecline) admits.
     ///
     /// # Errors
     ///
     /// [`Decline::Broken`] on a float rhs, since a packed product's rhs is packed; as
-    /// [`PackedTensor::bind_by_tma`].
+    /// [`StoredTensor::bind_by_tma`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tma_packed_operands(
         &self,
@@ -1451,12 +1460,13 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         planned: Option<MatmulBlocks>,
     ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
         // Every packed input landed at the reads its microkernel planned on.
-        let [planned_lhs, planned_rhs] = self.planned_inputs(planned);
-        let StoredTensor::Packed(rhs) = &planned_rhs else {
+        let [lhs_read, rhs_read] = self.planned_reads(planned);
+        let StoredRead::Blocks(rhs_planned) = rhs_read else {
             return Breakable::broken(TMA_FILLS_A_PACKED_RHS);
         };
-        // A packed input `operand` across `across`, its words landing a word a cell.
-        let packed = |tensor: &PackedTensor, operand: MatmulOperand, across, width| {
+        // A packed input `operand` across `across`, read as `planned`, its words landing a word a
+        // cell.
+        let packed = |tensor: &StoredTensor, planned, operand: MatmulOperand, across, width| {
             let values_dimensions = tile_order::values_dimensions(across);
             let landed = stage.landed_space(operand, orders, &values_dimensions);
             let values_per_word = tensor.scheme().num_quants();
@@ -1469,6 +1479,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 .or_broken(TMA_FILLS_A_STAGE_A_BOX_LANDS)?;
             tensor.bind_by_tma(
                 launcher,
+                planned,
                 width,
                 landed.extent(values_dimensions[0]),
                 landed.extent(KB) * landed.extent(KI),
@@ -1476,18 +1487,20 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 scales,
             )
         };
-        let lhs = match &planned_lhs {
-            StoredTensor::Plain(lhs) => {
-                self.tma_float_lhs(lhs, stage, storage, orders, widths.lhs)?
+        let lhs = match lhs_read {
+            StoredRead::Float => {
+                self.tma_float_lhs(self.lhs.values(), stage, storage, orders, widths.lhs)?
             }
-            StoredTensor::Scaled(lhs) => lhs.under_scales(
+            StoredRead::ScalesAlong(_) => self.lhs.bind_scales_along(
                 launcher,
                 &self.blocks(),
-                self.tma_float_lhs(&lhs.values, stage, storage, orders, widths.lhs)?,
+                self.tma_float_lhs(self.lhs.values(), stage, storage, orders, widths.lhs)?,
             )?,
-            StoredTensor::Packed(lhs) => packed(lhs, MatmulOperand::Lhs, M, widths.lhs)?,
+            StoredRead::Blocks(planned) => {
+                packed(&self.lhs, planned, MatmulOperand::Lhs, M, widths.lhs)?
+            }
         };
-        let rhs = packed(rhs, MatmulOperand::Rhs, N, widths.rhs)?;
+        let rhs = packed(&self.rhs, rhs_planned, MatmulOperand::Rhs, N, widths.rhs)?;
         Ok((lhs, rhs))
     }
 
@@ -1795,10 +1808,7 @@ struct Operands {
 impl<Out> MatmulTensors<Out> {
     /// [`is_read_for`](Self::is_read_for).
     fn holds_rows_as(&self, rows_kind: MatmulRowsKind) -> bool {
-        let packed = !matches!(
-            (&self.lhs, &self.rhs),
-            (StoredTensor::Plain(_), StoredTensor::Plain(_))
-        );
+        let packed = self.lhs.read() != StoredRead::Float || self.rhs.read() != StoredRead::Float;
         packed || self.rows_kind == rows_kind
     }
 }
@@ -2009,8 +2019,8 @@ struct TmaLanding {
 mod tests {
     use super::*;
     use cubecl::ir::FloatKind;
+    use cubecl::quant::scheme::{QuantScheme, QuantStore};
     use cubecl::tile::layout::ElemAlignment;
-    use cubek_std::layout::stored::Operand;
     use cubek_test_utils::client;
 
     /// A stack's alignment over the order its buffer steps, as a problem derives it from the
@@ -2085,7 +2095,7 @@ mod tests {
         MatmulTensors::indexed(
             &client(),
             zeros(lhs, F32),
-            StoredTensor::Plain(zeros(rhs, F32)),
+            StoredTensor::plain(zeros(rhs, F32)),
             table,
             zeros(&[2, 1, 16], F32),
             MatmulRowsKind::Whole,
@@ -2143,26 +2153,82 @@ mod tests {
     }
 
     /// A packed `[k, n]` rhs of `k = 64` and `n = 16`, in rows of NVFP4 words along `k`.
-    fn packed_rhs() -> PackedTensor {
+    fn nvfp4_rhs_in_rows() -> StoredTensor {
         let scheme = crate::kernels::select::packed::nvfp4_scheme();
         let (n, k) = (16, 64);
         let words = zeros(&[n, k / scheme.num_quants()], U32);
         // A scale byte a block of sixteen values, four a word.
         let block_scales = zeros(&[n, k / 16 / 4], U32);
-        let operand = Operand::of_scheme(&scheme, K, [N, K]).expect("one block along k");
-        PackedTensor::new(
+        StoredTensor::new(
             words,
             block_scales,
             Some(zeros(&[1, 1], U32)),
             scheme,
-            operand,
+            K,
+            None,
             [(N, n), (K, k)],
         )
     }
 
-    /// [`packed_rhs`] read as a stack of two slabs along `n`.
-    fn packed_stack_of_two() -> PackedTensor {
-        packed_rhs()
+    /// A `[4, 64]` lhs of `e4m3` bytes under one `f32` scale a row.
+    fn fp8_lhs_per_row() -> StoredTensor {
+        let (m, k) = (4, 64);
+        StoredTensor::of_quantized(
+            &client(),
+            zeros(&[m, k], ElemType::Float(FloatKind::E4M3)).binding,
+            QuantScheme::fp8_per_row().with_store(QuantStore::Native),
+            zeros(&[m, 1], F32),
+            None,
+            [M, K],
+        )
+        .expect("one scale a row over 8-bit floats")
+    }
+
+    /// The problem a product of `lhs` and `rhs` states, holding every row whole, or its decline:
+    /// what decides which routines are admitted and how a tuned one is looked up.
+    fn stated(lhs: StoredTensor, rhs: StoredTensor) -> String {
+        match MatmulTensors::new(&client(), lhs, rhs, MatmulRowsKind::Whole) {
+            Ok(tensors) => format!("{:?} {:?}", tensors.problem(), tensors.lhs().kind()),
+            Err(decline) => format!("declined {decline:?}"),
+        }
+    }
+
+    /// The problems each kind of stored operand states, pinned: a change to how an operand is
+    /// stored states the same problem, or the change is made on purpose here.
+    #[test]
+    fn each_stored_kind_states_its_pinned_problem() {
+        let float_lhs = || StoredTensor::plain(zeros(&[4, 64], F32));
+        let float_rhs = || StoredTensor::plain(zeros(&[64, 16], F32));
+        let cases = [
+            (
+                "float x float",
+                stated(float_lhs(), float_rhs()),
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Row, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None } Float"#,
+            ),
+            (
+                "float x nvfp4 rows",
+                stated(float_lhs(), nvfp4_rhs_in_rows()),
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None } Float"#,
+            ),
+            (
+                "fp8 per row x nvfp4 rows",
+                stated(fp8_lhs_per_row(), nvfp4_rhs_in_rows()),
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(E4M3), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(E4M3)), element: Float(E4M3), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None } Quantized(QuantScheme { value: E4M3, store: Native, levels: [Some(BlockScale { size: BlockSize { extents: [WholeAxis, Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: F32 }), None, None, None] })"#,
+            ),
+            (
+                "fp8 per row x float",
+                stated(fp8_lhs_per_row(), float_rhs()),
+                r#"declined Unserved { why: "8-bit floats under scales are multiplied with a packed input, as one matrix" }"#,
+            ),
+        ];
+        for (case, stated, pinned) in cases {
+            assert_eq!(stated, pinned, "{case}");
+        }
+    }
+
+    /// [`nvfp4_rhs_in_rows`] read as a stack of two slabs along `n`.
+    fn packed_stack_of_two() -> StoredTensor {
+        nvfp4_rhs_in_rows()
             .stacked(2, N)
             .expect("two slabs split no read or block")
     }
@@ -2173,8 +2239,8 @@ mod tests {
 
         let declined = MatmulTensors::writing_into(
             &client(),
-            StoredTensor::Plain(zeros(&[4, 64], F32)),
-            StoredTensor::Packed(packed_rhs()),
+            StoredTensor::plain(zeros(&[4, 64], F32)),
+            nvfp4_rhs_in_rows(),
             out,
             MatmulRowsKind::Whole,
         )
@@ -2190,7 +2256,7 @@ mod tests {
         let declined = MatmulTensors::indexed(
             &client(),
             zeros(&[2, 1, 64], F32),
-            StoredTensor::Packed(packed_stack_of_two()),
+            packed_stack_of_two(),
             table,
             zeros(&[2, 1, 8], F32),
             MatmulRowsKind::Whole,
@@ -2224,8 +2290,8 @@ mod tests {
     ) -> Option<Decline> {
         MatmulTensors::new(
             &client(),
-            StoredTensor::Plain(zeros(lhs, F32)),
-            StoredTensor::Plain(zeros(rhs, F32)),
+            StoredTensor::plain(zeros(lhs, F32)),
+            StoredTensor::plain(zeros(rhs, F32)),
             rows_kind,
         )
         .err()
@@ -2259,8 +2325,8 @@ mod tests {
 
         let declined = MatmulTensors::writing_into(
             &client(),
-            StoredTensor::Plain(zeros(&[2, 4, 8], F32)),
-            StoredTensor::Plain(zeros(&[8, 16], F32)),
+            StoredTensor::plain(zeros(&[2, 4, 8], F32)),
+            StoredTensor::plain(zeros(&[8, 16], F32)),
             out,
             MatmulRowsKind::Whole,
         )
@@ -2276,8 +2342,8 @@ mod tests {
         let out = zeros(shape, F32).viewed(Metadata::new(shape.to_vec(), strides.to_vec()));
         MatmulTensors::writing_into(
             &client(),
-            StoredTensor::Plain(zeros(&lhs, F32)),
-            StoredTensor::Plain(zeros(&[8, 16], F32)),
+            StoredTensor::plain(zeros(&lhs, F32)),
+            StoredTensor::plain(zeros(&[8, 16], F32)),
             out,
             MatmulRowsKind::Whole,
         )

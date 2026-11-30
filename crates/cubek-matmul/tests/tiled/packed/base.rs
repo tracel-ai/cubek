@@ -6,7 +6,7 @@ use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::Scalar;
 use cubecl::prelude::TensorBinding;
 use cubecl::quant::scheme::{
-    BlockExtent, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+    BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
 };
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Dimension;
@@ -16,7 +16,7 @@ use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
 use cubecl_common::{e4m3, ue8m0};
 use cubek_matmul::kernels::select::packed::nvfp4_scheme;
-use cubek_matmul::kernels::tensor::{PackedTensor, PlainTensor, StoredTensor};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::tiled::storage;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
@@ -54,7 +54,7 @@ impl PackedFormat {
         let blocks_of_32 = |value| {
             QuantScheme::default()
                 .with_value(value)
-                .per_block([32], ScaleDtype::F32)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::F32)])
                 .with_store(QuantStore::PackedU32(0))
         };
         match self {
@@ -63,12 +63,12 @@ impl PackedFormat {
             Self::Nvfp4 => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
-                .per_block([32], ScaleDtype::UE8M0)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
-                .per_block([32], ScaleDtype::UE8M0)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
         }
     }
@@ -98,7 +98,7 @@ pub(crate) struct PackedSlabsSpec {
 /// each, as a checkpoint stores them whichever dimension the rows are.
 pub(crate) struct PackedSlabs {
     spec: PackedSlabsSpec,
-    tensor: PackedTensor,
+    tensor: StoredTensor,
     host: HostSlabs,
 }
 
@@ -136,12 +136,13 @@ impl PackedSlabs {
         let outer_scales =
             outer_scales(&scheme, rows).map(|scales| upload(client, &[scales.len(), 1], &scales));
         let across = across(spec.operand);
-        let tensor = PackedTensor::new(
+        let tensor = StoredTensor::new(
             PlainTensor::of_handle(quantized.handle),
             PlainTensor::of_handle(scales),
             outer_scales,
             scheme,
-            Operand::of_scheme(&scheme, K, [across, K]).expect("one block along k"),
+            K,
+            None,
             [(across, rows), (K, spec.k)],
         );
         let slabs = Self {
@@ -154,12 +155,12 @@ impl PackedSlabs {
     }
 
     /// The matrix whole, its slabs not yet read as such.
-    pub(crate) fn matrix(&self) -> PackedTensor {
+    pub(crate) fn matrix(&self) -> StoredTensor {
         self.tensor.clone()
     }
 
     /// The matrix whole, its words lying as `words` says.
-    pub(crate) fn stored(&self, client: &Client, words: PackedWords) -> PackedTensor {
+    pub(crate) fn stored(&self, client: &Client, words: PackedWords) -> StoredTensor {
         match words {
             PackedWords::InRows => self.matrix(),
             PackedWords::InTiles(words, tile) => self.in_tile_order(client, words, tile),
@@ -168,11 +169,9 @@ impl PackedSlabs {
 
     /// The matrix read as the stack of its slabs.
     pub(crate) fn stack(&self) -> StoredTensor {
-        let stack = self
-            .matrix()
+        self.matrix()
             .stacked(self.spec.slabs, across(self.spec.operand))
-            .expect("whole slabs of whole blocks");
-        StoredTensor::Packed(stack)
+            .expect("whole slabs of whole blocks")
     }
 
     /// The matrix whole, an NVFP4 `[k, rows]` weight, its values and block scales laid in tile
@@ -188,7 +187,7 @@ impl PackedSlabs {
         client: &Client,
         words: TileWords,
         tile: (usize, usize),
-    ) -> PackedTensor {
+    ) -> StoredTensor {
         assert!(
             matches!(self.spec.format, PackedFormat::Nvfp4)
                 && self.spec.operand == MatmulOperand::Rhs,
@@ -212,7 +211,7 @@ impl PackedSlabs {
                 .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
         // The values as the kernel names them, `[n, k/block, block]`, counted in values.
-        let packed = self.tensor.words();
+        let packed = self.tensor.values();
         let row_words = packed.binding.strides[0];
         let values = packed.bound_as(Metadata::new(
             [n, blocks, order.block()],
@@ -237,7 +236,7 @@ impl PackedSlabs {
             Some(storage) => PlainTensor::of_handle(relayout(
                 scales.bound_as(Metadata::new([n, blocks], [blocks, 1])),
                 &tile_order::scales_dimensions(N),
-                Field::of_scale(scheme.finest().dtype),
+                Field::of_scale(block_scales(&scheme).dtype),
                 storage,
             )),
         };
@@ -245,14 +244,15 @@ impl PackedSlabs {
             .viewed(tile_order::matrix_values(&values.metadata));
         let sized = [(K, k), (N, n)];
         let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 blocks k");
-        let operand = PackedTensor::read_in_tiles(&hw, sized, operand, &words.meta())
+        let tiles = StoredTensor::read_in_tiles(&hw, sized, operand, &words.meta())
             .expect("a matrix laid in tile order reads in its tiles");
-        PackedTensor::new(
+        StoredTensor::new(
             words,
             scales,
             self.tensor.scales().nth(1).cloned(),
             scheme,
-            operand,
+            K,
+            Some(tiles),
             sized,
         )
     }
@@ -326,7 +326,7 @@ impl PackedSlabsSpec {
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
                 let h = hashed(block_at, self.seed);
-                let mantissa = match scheme.finest().dtype {
+                let mantissa = match block_scales(scheme).dtype {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
                     _ => MANTISSAS[h % 4],
                 };
@@ -372,9 +372,17 @@ fn mostly_differ(a: &[f32], b: &[f32]) -> bool {
     a.iter().zip(b).filter(|(a, b)| a != b).count() * 4 > a.len()
 }
 
+/// `scheme`'s innermost level: the block scales laid beside its words.
+pub(crate) fn block_scales(scheme: &QuantScheme) -> BlockScale {
+    scheme
+        .levels()
+        .next()
+        .expect("a packed test scheme should state its block scales")
+}
+
 /// The values one of `scheme`'s block scales covers along a row.
 pub(crate) fn block_of(scheme: &QuantScheme) -> usize {
-    match scheme.finest().size.extents[0] {
+    match block_scales(scheme).size.extents[0] {
         BlockExtent::Values(values) => values.get() as usize,
         BlockExtent::WholeAxis => panic!("a block-scaled scheme"),
     }
@@ -406,7 +414,10 @@ fn across(operand: MatmulOperand) -> Dimension {
 fn block_level(scheme: &QuantScheme) -> QuantScheme {
     QuantScheme::default()
         .with_value(scheme.value)
-        .per_block([block_of(scheme) as u8], ScaleDtype::F32)
+        .with_levels([BlockScale::per_block(
+            [block_of(scheme) as u8],
+            ScaleDtype::F32,
+        )])
         .with_store(scheme.store)
 }
 
@@ -417,7 +428,7 @@ fn stored_scales(
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
 ) -> TensorHandle {
-    let stored = scheme.finest().dtype;
+    let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
         return scales;
     }
