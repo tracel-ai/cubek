@@ -259,6 +259,7 @@ mod cube {
         narrow_map: conv(2, (64, 64), [7, 7], [3, 3], SAME);
         odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
         no_padding: conv(2, (64, 32), [9, 9], [3, 3], VALID);
+        whole_tiles: conv(2, (64, 64), [8, 8], [3, 3], SAME);
         stride_2: conv(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
         stride_unequal: conv(2, (64, 32), [12, 15], [3, 3], window([1, 2], [1, 1], [1, 1]));
         dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);

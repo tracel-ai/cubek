@@ -154,6 +154,12 @@ impl ConvRoles {
             .collect()
     }
 
+    /// The dimensions the output is addressed by: [`Self::free`] without the phases, [`P`] once
+    /// where it flattens the output axes.
+    pub fn out_coordinates(&self) -> Vec<Dimension> {
+        self.without_phases(&self.free.in_order())
+    }
+
     /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases, [`P`]
     /// once for each output axis it flattens, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {

@@ -203,7 +203,7 @@ impl ConvTensors {
         }
         .vectorize(widths.out)
         .build()?;
-        let masked: Vec<_> = (out_axes.into_iter())
+        let masked: Vec<_> = (roles.out_coordinates().into_iter())
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
         out = match blueprint.masks_out && !out.spec().is_checked() {
