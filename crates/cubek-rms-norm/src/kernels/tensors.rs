@@ -428,7 +428,7 @@ impl RmsNormTensors<EncodedRows> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, true)?;
         let out = EncodedRows::new(out, admitted.rows, admitted.dim)?;
         let operands = RmsNormInputs::new(client, input, weight, admitted);
-        let (placement, store) = (out.placement(operands.dim), out.store());
+        let (placement, store) = (Placement::dense_rows(operands.dim), out.store());
         Ok(operands.with_out(out, placement, store))
     }
 

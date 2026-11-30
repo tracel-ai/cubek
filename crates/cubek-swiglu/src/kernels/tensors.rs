@@ -176,7 +176,7 @@ impl SwigluTensors<EncodedRows> {
         let [rows, dim] = rows_and_dim(&shape);
         let out = EncodedRows::new(out, rows, dim)?;
         let input = SwigluInput::new(client, both, shape);
-        let (placement, store) = (out.placement(input.dim), out.store());
+        let (placement, store) = (Placement::dense_rows(input.dim), out.store());
         Ok(input.with_out(out, placement, store))
     }
 

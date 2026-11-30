@@ -1,6 +1,7 @@
 use crate::kernels::tensor::{Placement, PlainTensor, StoredRead, StoredTensor};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Bound, Decline, Delivery};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::row_store::{ROWS, RowStore, WIDTH};
 use cubek_std::layout::stored::{BlockScales, OuterScale};
@@ -117,22 +118,14 @@ impl EncodedRows {
         self.store
     }
 
-    /// Where the matrix lies for a producer of rows of `width` elements: packed words, which the
-    /// producer stages and encodes whole, as dense rows; scaled values as their binding lays
-    /// them, whose tiles narrow the width every operand of the producer binds at to one a stored
-    /// piece of a tile holds.
-    pub fn placement(&self, width: usize) -> Placement {
-        match self.store {
-            RowStore::Scaled => Placement::from(self.encoded.values()),
-            _ => Placement::dense_rows(width),
-        }
-    }
-
-    /// The matrix bound under `launcher`, its lines `width` elements of the producer's rows wide:
-    /// packed, as one tile of its words under their scales, a load a line or a word, whichever is
-    /// wider, so a line of the stage the rows are encoded from lies inside one load; scaled, its
-    /// values over the rows and the row span, through the tiles their binding states, under one
-    /// scale a row.
+    /// The matrix bound under `launcher`, its producer's rows `width` elements a line: packed, as
+    /// one tile of its words under their scales, a load a line or a word, whichever is wider, so a
+    /// line of the stage the rows are encoded from lies inside one load; scaled, its values over
+    /// the rows and the row span, under one scale a row, a load a line in rows or, in tiles, the
+    /// piece the tiles store, which a reader takes whole.
+    ///
+    /// The cube encodes its stage into the matrix through the matrix's own loads, so how the matrix
+    /// lies narrows nothing the producer reads: it binds as dense rows would, whatever its tiles.
     ///
     /// # Errors
     ///
@@ -157,23 +150,40 @@ impl EncodedRows {
 }
 
 impl EncodedRows {
-    /// The scaled matrix's values bound under `launcher` over the rows and the row span, `width`
-    /// elements a line, through the tiles their binding states.
+    /// The scaled matrix's values bound under `launcher` over the rows and the row span: in rows,
+    /// `width` elements a load; in tiles, the piece the tiles store.
     fn scaled_values(
         &self,
         launcher: &Launcher,
         width: usize,
     ) -> Result<TileTensorLaunch, Decline> {
         let values = self.encoded.values();
+        let alignment = values.elem_alignment();
+        let load = match alignment.is_stored_piece() {
+            true => widest_line_of(alignment),
+            false => width,
+        };
         launcher
             .arg(values.binding.clone(), values.elem)
             .dimensions(&[ROWS, WIDTH])
-            .vectorize(width)
+            .vectorize(load)
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)
             .map(Bound::arg)
     }
 }
+
+/// The widest line, a power of two, that `alignment` takes: a tiled buffer's stored piece.
+fn widest_line_of(alignment: ElemAlignment) -> usize {
+    let mut width = WIDEST_PIECE;
+    while !alignment.admits(width) {
+        width /= 2;
+    }
+    width
+}
+
+/// A line wider than any piece a buffer is stored in.
+const WIDEST_PIECE: usize = 64;
 
 #[cfg(test)]
 mod tests {
