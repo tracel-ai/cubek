@@ -325,7 +325,7 @@ impl ConvProblem {
         let projection = Projection::new(&roles.unflattened(&roles.lhs), &maps);
         match roles.flatten {
             ConvFlatten::Unflattened => projection,
-            ConvFlatten::Flattened => projection.folded(P, &self.flattened_outputs()),
+            ConvFlatten::Flattened => projection.flattened(P, &self.flattened_outputs()),
         }
     }
 
