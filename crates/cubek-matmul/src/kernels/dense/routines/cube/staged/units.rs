@@ -80,6 +80,21 @@ impl CubeStagedMatmulRoutine {
         ((8, 1), (4, 2)),
     ];
 
+    /// Boxes against a packed input with the other read where it lies, `(steps, planes)` as
+    /// [`in_steps`](CubeStagedMicrokernelSettings::in_steps) takes them. Each plane loads its own
+    /// fragments of the unstaged input, so a plane at least two steps wide along `N` uses each load
+    /// for that many instructions, a box at least 64 columns wide reads each of its rows for that
+    /// many columns, and eight planes share the decode of the staged input. On an R9700, a tiled
+    /// FP8 lhs against an MXFP4 weight at 17408 x 5120 and 5120 x 17408, 2048 and 4096 rows: 202
+    /// to 213 TFLOP/s, against 180 to 196 for [`PACKED_BOXES`](Self::PACKED_BOXES) read the same
+    /// way.
+    const PACKED_IN_PLACE_BOXES: [((usize, usize), (usize, usize)); 4] = [
+        ((4, 4), (4, 2)),
+        ((8, 2), (4, 2)),
+        ((4, 4), (4, 1)),
+        ((8, 2), (4, 1)),
+    ];
+
     /// Boxes against a packed input one step of `M` and `N` a plane, which holds every row of a
     /// product of a handful of rows, on planes side by side along `N`. A box no taller than the
     /// rows leaves no instruction idle, and a narrow one puts many cubes on the rhs, which so
@@ -157,10 +172,13 @@ impl CubeStagedMatmulRoutine {
     /// steps tall the float routine races, one stage at a time, with a second in flight, and one
     /// stage with the next held in registers while it is contracted, each
     /// at every count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
-    /// the same boxes one stage at a time with the lhs read where it lies, on a device whose units
-    /// load the 8-bit values they contract themselves, then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
-    /// a device without a copy engine, the boxes staged as stored (`STORED`). Its cubes in the
-    /// grid's order.
+    /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
+    /// a device without a copy engine, the boxes staged as stored (`STORED`), all with their cubes in
+    /// the grid's order. Last, on a device whose units load the 8-bit values they contract
+    /// themselves, the boxes that read the lhs where it lies
+    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one stage at a time, at every
+    /// count of steps, in the grid's order and in strips along `M` ([`CUBE_STRIPS`]): cubes that run
+    /// together then share the lhs's rows.
     ///
     /// The instruction is the tile layer's, `cmma` for a sum written out: on an L4 the `mma`
     /// transport's boxes lead `cmma`'s on Qwen3-4B's down projection by a few percent, and lose a
@@ -186,23 +204,33 @@ impl CubeStagedMatmulRoutine {
             .into_iter()
             .map(|settings| settings.microkernel);
         let stored = Self::STORED.into_iter().filter(|_| !hw.unit_async_copy());
-        let lhs_in_place = Self::PACKED_BOXES
-            .map(|(steps, planes)| {
-                CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
-                    .staging(StagedOperands::Rhs)
-            })
-            .into_iter()
-            .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)))
-            .filter(|_| hw.contracts_fp8_in_registers());
-        let mut settings = vec![CubeStagedMicrokernelSettings::PACKED];
-        for candidate in boxed.chain(lhs_in_place).chain(one_step).chain(stored) {
-            if !settings.contains(&candidate) {
-                settings.push(candidate);
+        let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
+        for candidate in boxed.chain(one_step).chain(stored) {
+            if !staged.contains(&candidate) {
+                staged.push(candidate);
             }
         }
-        settings
+        let [along_m, _] = CUBE_STRIPS;
+        let lhs_in_place = Self::PACKED_IN_PLACE_BOXES
+            .into_iter()
+            .flat_map(|(steps, planes)| {
+                Self::PACKED_STAGE_STEPS.map(|stage_steps| {
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
+                        .staging(StagedOperands::Rhs)
+                        .stage_steps(stage_steps)
+                })
+            })
+            .flat_map(|microkernel| {
+                [CubeOrder::RowMajor, along_m].map(|cube_order| CubeStagedMatmulRoutineSettings {
+                    microkernel,
+                    cube_order,
+                })
+            })
+            .filter(|_| hw.contracts_fp8_in_registers());
+        staged
             .into_iter()
             .map(CubeStagedMatmulRoutineSettings::on_grid)
+            .chain(lhs_in_place)
             .collect()
     }
 }
