@@ -1,10 +1,9 @@
 use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
-use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows};
+use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows, TableRead};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::MatmulOperand;
 
 /// A product's two operands, on one device and of one element the routines are
 /// verified at: what every launch's tensors are read from, before a launch prepares them as it
@@ -93,14 +92,18 @@ pub enum MatmulIndexTable {
 ///
 /// # Assumptions
 ///
-/// Every `source_rows` entry is below the lhs's source count: an entry past it is a raw index into
-/// the lhs's buffer, not a declined row, and entries past a group's end are held to it too.
+/// Every `source_rows` entry of a row inside its group is below the lhs's source count: one past it
+/// reads the last source row. An entry past its group's end may hold anything, its row never
+/// written.
 #[derive(Debug, Clone)]
 pub struct RowGroups {
     pub ends: PlainTensor,
     pub max_rows: NonZeroUsize,
     pub source_rows: Option<PlainTensor>,
 }
+
+/// What a table whose index places an operand by its groups should hold.
+const GROUPS_PLACED: &str = "a table whose index reads its groups should hold them";
 
 impl MatmulIndexTable {
     /// How the entries place the inputs.
@@ -138,20 +141,27 @@ impl MatmulIndexTable {
         }
     }
 
-    /// The table of source rows each row of each group reads, where the lhs is gathered.
-    pub fn gathered_rows(&self) -> Option<&PlainTensor> {
-        self.groups()?.source_rows.as_ref()
-    }
-
-    /// The buffer `operand` reads: the ends for the output of grouped rows, and for an lhs of runs;
-    /// the source rows for a gathered lhs; the entries for any other.
-    pub fn read_by(&self, operand: MatmulOperand) -> &PlainTensor {
-        match (self.groups(), operand) {
-            (Some(groups), MatmulOperand::Out) => &groups.ends,
-            (Some(groups), MatmulOperand::Lhs) => {
-                groups.source_rows.as_ref().unwrap_or(&groups.ends)
-            }
-            _ => self.entries(),
+    /// The buffer an operand that reads `reads` of this table reads.
+    ///
+    /// # Assumptions
+    ///
+    /// `reads` is what a placement of this table's [`index`](Self::index) reads.
+    ///
+    /// # Panics
+    ///
+    /// Where `reads` names a buffer this table does not hold, breaking the assumption.
+    pub fn buffer(&self, reads: TableRead) -> &PlainTensor {
+        match reads {
+            TableRead::Entries => self.entries(),
+            TableRead::Ends => &self.groups().expect(GROUPS_PLACED).ends,
+            TableRead::SourceRows(_) => self.source_rows().expect(GROUPS_PLACED),
         }
+    }
+}
+
+impl MatmulIndexTable {
+    /// The table of source rows each row of each group reads, where the lhs is gathered.
+    fn source_rows(&self) -> Option<&PlainTensor> {
+        self.groups()?.source_rows.as_ref()
     }
 }

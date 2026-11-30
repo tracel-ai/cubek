@@ -95,30 +95,101 @@ pub enum GroupedLhs {
     /// its end table gives. Rows past a group's end read zero.
     Runs,
     /// The lhs is a buffer of source rows `[sources, k]` in any order, and a table
-    /// `[batches, max_rows]` names the source row each row of each group reads. Entries past a
-    /// group's end still name a source row, whose product is never written.
+    /// `[batches, max_rows]` names the source row each row of each group reads. An entry past
+    /// `sources` reads the last source row, so an entry past a group's end may hold anything: its
+    /// row is never written.
     Gathered,
 }
 
+/// How a table places one operand that reads it: how an entry places it, and what it reads of
+/// the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePlacement {
+    pub indexing: Indexing,
+    pub reads: TableRead,
+}
+
+/// What an operand reads of a product's table, which also says how the operand holds its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableRead {
+    /// The entries, one per batch, keyed by the batches.
+    Entries,
+    /// The ends of the row groups, one per batch, keyed by the batches: the operand is flat,
+    /// every group's rows end to end.
+    Ends,
+    /// The source row of each row of each group, keyed by both: the operand is a pool of one-row
+    /// pages.
+    SourceRows(PagedRows),
+}
+
+/// The dimensions a table of source rows is keyed by: the group, which also labels the pool's
+/// pages an entry picks, and the row within it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PagedRows {
+    pub page: Dimension,
+    pub row: Dimension,
+}
+
+impl TableRead {
+    /// The dimensions the axes of the buffer this reads are keyed by, `batches` being the table's
+    /// own.
+    pub fn keys(self, batches: Vec<Dimension>) -> Vec<Dimension> {
+        match self {
+            Self::Entries | Self::Ends => batches,
+            Self::SourceRows(paged) => paged.keys().to_vec(),
+        }
+    }
+}
+
 impl SlabRows {
-    /// How the table places the lhs: none for rows each batch holds itself.
-    fn lhs_placement(self, rows: Dimension) -> Option<Indexing> {
+    /// How the table places the lhs, whose rows lie along `rows`: not at all for rows each batch
+    /// holds itself.
+    fn lhs_placement(self, rows: Dimension) -> Option<TablePlacement> {
         match self {
             Self::PerBatch => None,
             Self::Grouped {
                 lhs: GroupedLhs::Runs,
-            } => Some(Indexing::Run(rows)),
+            } => Some(TablePlacement {
+                indexing: Indexing::Run(rows),
+                reads: TableRead::Ends,
+            }),
             Self::Grouped {
                 lhs: GroupedLhs::Gathered,
-            } => Some(Indexing::Coordinate(batch_dimension(0))),
+            } => Some(PagedRows::gathered(rows)),
         }
     }
 
-    /// How the table places the output: none for rows each batch holds itself.
-    fn out_placement(self, rows: Dimension) -> Option<Indexing> {
+    /// How the table places the output, whose rows lie along `rows`: not at all for rows each
+    /// batch holds itself.
+    fn out_placement(self, rows: Dimension) -> Option<TablePlacement> {
         match self {
             Self::PerBatch => None,
-            Self::Grouped { .. } => Some(Indexing::Run(rows)),
+            Self::Grouped { .. } => Some(TablePlacement {
+                indexing: Indexing::Run(rows),
+                reads: TableRead::Ends,
+            }),
+        }
+    }
+}
+
+impl PagedRows {
+    /// The keys in the order the table's axes hold them.
+    pub fn keys(self) -> [Dimension; 2] {
+        [self.page, self.row]
+    }
+}
+
+impl PagedRows {
+    /// The placement of a pool of one-row pages over groups that are the product's one batch
+    /// dimension, their rows along `rows`: each entry the page its row reads.
+    fn gathered(rows: Dimension) -> TablePlacement {
+        let paged = Self {
+            page: batch_dimension(0),
+            row: rows,
+        };
+        TablePlacement {
+            indexing: Indexing::Coordinate(paged.page),
+            reads: TableRead::SourceRows(paged),
         }
     }
 }
@@ -133,20 +204,29 @@ impl MatmulIndex {
         }
     }
 
-    /// How an entry places each operand that reads the table, none for one that does not. `rows`
-    /// is the dimension the product's rows lie along.
-    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<Indexing>> {
+    /// How the table places each operand that reads it, none for one that does not. `rows` is the
+    /// dimension the product's rows lie along.
+    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<TablePlacement>> {
         match self {
             Self::Slab {
                 rows: slab_rows, ..
             } => MatmulOperands {
                 lhs: slab_rows.lhs_placement(rows),
-                rhs: Some(Indexing::Coordinate(EXPERT)),
+                rhs: Some(TablePlacement {
+                    indexing: Indexing::Coordinate(EXPERT),
+                    reads: TableRead::Entries,
+                }),
                 out: slab_rows.out_placement(rows),
             },
             Self::RunOfK => MatmulOperands {
-                lhs: Some(Indexing::Run(K)),
-                rhs: Some(Indexing::Run(K)),
+                lhs: Some(TablePlacement {
+                    indexing: Indexing::Run(K),
+                    reads: TableRead::Entries,
+                }),
+                rhs: Some(TablePlacement {
+                    indexing: Indexing::Run(K),
+                    reads: TableRead::Entries,
+                }),
                 out: None,
             },
         }
@@ -504,7 +584,7 @@ impl MatmulRoutineProblem {
                 .placements()
                 .get_ref(operand)
                 .as_ref()
-                .is_some_and(|indexing| indexing.dimension() == innermost);
+                .is_some_and(|placement| placement.indexing.dimension() == innermost);
             if indexed_along_a_line {
                 vectorization.require(VectorRequirement::Elementwise { operand });
             }
@@ -593,7 +673,7 @@ impl MatmulRoutineProblem {
     }
 
     /// How the table places each operand, none for one that reads no table.
-    pub fn placements(&self) -> MatmulOperands<Option<Indexing>> {
+    pub fn placements(&self) -> MatmulOperands<Option<TablePlacement>> {
         match self.index {
             Some(index) => index.placements(self.dimensions().m),
             None => MatmulOperands {

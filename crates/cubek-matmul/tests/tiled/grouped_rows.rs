@@ -235,6 +235,15 @@ enum GatheredStack {
     Packed(PackedFormat),
 }
 
+/// What the table of source rows holds where a group ends before its tile does.
+#[derive(Debug, Clone, Copy)]
+enum SourcePadding {
+    /// A source row there is.
+    InRange,
+    /// `u32::MAX`, past every source row.
+    PastSources,
+}
+
 /// Row tiles of at most `max_rows` rows over a stack of slabs, one slab spanning three consecutive
 /// tiles, each tile's rows read from a buffer of source rows in shuffled order, a few of them
 /// read twice.
@@ -243,6 +252,7 @@ struct GatheredRowsProduct {
     stack: GatheredStack,
     k: usize,
     max_rows: usize,
+    padding: SourcePadding,
 }
 
 impl GatheredRowsProduct {
@@ -307,18 +317,26 @@ impl GatheredRowsProduct {
         (row * 5 + 2) % self.sources()
     }
 
-    /// The table of source rows: each group's rows as `source_of` says, and any valid source row
-    /// where the group ends before the tile does.
+    /// The table of source rows: each group's rows as `source_of` says, and `padding` where the
+    /// group ends before the tile does.
     fn source_rows(&self) -> Vec<u32> {
         self.groups()
             .iter()
             .flat_map(|&(start, end, _)| {
                 (0..self.max_rows).map(move |i| match start + i < end {
                     true => self.source_of(start + i) as u32,
-                    false => ((i * 11) % self.sources()) as u32,
+                    false => self.padding_at(i),
                 })
             })
             .collect()
+    }
+
+    /// The entry past a group's end at row `i` of its tile.
+    fn padding_at(&self, i: usize) -> u32 {
+        match self.padding {
+            SourcePadding::InRange => ((i * 11) % self.sources()) as u32,
+            SourcePadding::PastSources => u32::MAX,
+        }
     }
 
     fn values(&self, count: usize, salt: usize) -> Vec<f32> {
@@ -430,17 +448,24 @@ impl RoutineProduct for GatheredRowsProduct {
 }
 
 /// Every plane shuffle setting that serves the product writes the gathered rows of each row group
-/// and nothing else, a slab spanning several tiles included.
+/// and nothing else, a slab spanning several tiles included, and whatever the table holds past
+/// each group's end.
 #[test]
 fn plane_shuffle_gathers_the_rows_of_each_row_group() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shapes = [
+        (128, SourcePadding::InRange),
+        (160, SourcePadding::InRange),
+        (128, SourcePadding::PastSources),
+    ];
     let products = [GatheredElement::F32, GatheredElement::F16]
         .into_iter()
         .flat_map(|element| {
-            [(128, 4), (160, 4)].map(|(k, max_rows)| GatheredRowsProduct {
+            shapes.map(|(k, padding)| GatheredRowsProduct {
                 stack: GatheredStack::Float(element),
                 k,
-                max_rows,
+                max_rows: 4,
+                padding,
             })
         })
         .collect::<Vec<_>>();
@@ -466,6 +491,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
                 stack: GatheredStack::Float(element),
                 k: 128,
                 max_rows,
+                padding: SourcePadding::InRange,
             })
         })
         .collect::<Vec<_>>();
@@ -494,6 +520,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
                 stack: GatheredStack::Packed(format),
                 k,
                 max_rows: 4,
+                padding: SourcePadding::InRange,
             })
         })
         .collect::<Vec<_>>();
@@ -516,6 +543,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
         stack: GatheredStack::Packed(PackedFormat::Nvfp4),
         k: 128,
         max_rows,
+        padding: SourcePadding::InRange,
     });
     let settings = [CubeStagedMatmulRoutineSettings::PACKED];
     attempt_and_settle(
