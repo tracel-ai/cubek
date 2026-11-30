@@ -139,10 +139,7 @@ impl ConvPartitioning {
     /// Whether the tiles overhang a dimension the window gathers the input over, where a read past
     /// the real extents lands off the input whatever the padding.
     pub fn overhangs_gathered(&self, roles: &ConvRoles) -> bool {
-        roles
-            .spatial()
-            .flatten()
-            .any(|dimension| self.overhangs(dimension))
+        (roles.gathered().into_iter()).any(|dimension| self.overhangs(dimension))
     }
 
     /// How the stages hold their cells.

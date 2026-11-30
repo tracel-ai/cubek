@@ -1,8 +1,11 @@
-use super::{ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim};
+use super::{
+    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
+};
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::SpatialWindow;
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
@@ -18,6 +21,8 @@ pub const CO: Dimension = Dimension(1);
 pub const CI: Dimension = Dimension(2);
 /// The group a channel belongs to, a dimension only a grouped convolution has.
 pub const G: Dimension = Dimension(3);
+/// The output positions of one image flattened into one dimension ([`ConvFlatten::Flattened`]).
+pub const P: Dimension = Dimension(4);
 
 /// How many spatial dims a convolution has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub(crate) enum ConvDimension {
     ChannelsOut,
     ChannelsIn,
     Groups,
+    /// The output positions flattened into one dimension.
+    Positions,
     /// The output dimension of a spatial dim.
     Out(usize),
     /// The tap dimension of a spatial dim, which the window slides along with its output dimension.
@@ -40,8 +47,9 @@ pub(crate) enum ConvDimension {
 }
 
 impl ConvDimension {
-    /// The label of the first spatial dimension, which follows the three channel and batch labels.
-    const FIRST_SPATIAL: u8 = G.0 + 1;
+    /// The label of the first spatial dimension, which follows the channel, batch, group and
+    /// positions labels.
+    const FIRST_SPATIAL: u8 = P.0 + 1;
     /// A spatial dim takes three labels: its out, tap and phase dimensions.
     const PER_SPATIAL_DIM: u8 = 3;
     /// The most spatial dims whose labels, the last tap dimension included, fit in a label.
@@ -55,6 +63,7 @@ impl ConvDimension {
             Self::ChannelsOut => CO,
             Self::ChannelsIn => CI,
             Self::Groups => G,
+            Self::Positions => P,
             Self::Out(dim) => Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8),
             Self::Tap(dim) => {
                 Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8 + 1)
@@ -72,6 +81,7 @@ impl ConvDimension {
             CO => Self::ChannelsOut,
             CI => Self::ChannelsIn,
             G => Self::Groups,
+            P => Self::Positions,
             Dimension(label) if label >= Self::FIRST_SPATIAL => Self::of_spatial(label),
             _ => panic!("{dimension:?} is not a dimension of a convolution"),
         }
@@ -129,6 +139,8 @@ pub struct ConvProblem {
     pub start_bytes: MatmulOperands<u64>,
     /// Whether each output channel takes a value after the sum.
     pub bias: ConvBias,
+    /// Whether the instruction rows run along the output positions flattened into one dimension.
+    pub flatten: ConvFlatten,
 }
 
 impl ConvProblem {
@@ -169,7 +181,23 @@ impl ConvProblem {
             alignments,
             start_bytes,
             bias,
+            flatten: ConvFlatten::Unflattened,
         }
+    }
+
+    /// This problem with its output positions flattened or not, as `flatten` says.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvDecline::Unflattenable`] for flattened positions in an operation other than a forward,
+    /// or over one spatial dim, which has nothing to flatten.
+    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
+        let flattenable = self.operation == ConvolutionOperation::Forward && self.spatial.len() > 1;
+        if flatten == ConvFlatten::Flattened && !flattenable {
+            return Err(ConvDecline::Unflattenable.into());
+        }
+        self.flatten = flatten;
+        Ok(self)
     }
 
     /// The roles the operation gives the dimensions of the space.
@@ -180,8 +208,12 @@ impl ConvProblem {
     /// problem is stated.
     pub fn roles(&self) -> ConvRoles {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
-        ConvRoles::of(self.operation, ConvGrouping::of(self.groups), &windows)
-            .expect("a problem is stated by tensors that were checked")
+        let roles = ConvRoles::of(self.operation, ConvGrouping::of(self.groups), &windows)
+            .expect("a problem is stated by tensors that were checked");
+        match self.flatten {
+            ConvFlatten::Unflattened => roles,
+            ConvFlatten::Flattened => roles.flattened(),
+        }
     }
 
     /// Whether the strided dims of this problem are split into phases.
@@ -233,6 +265,7 @@ impl ConvProblem {
             ConvDimension::ChannelsOut => self.channels_out,
             ConvDimension::ChannelsIn => self.channels_in,
             ConvDimension::Groups => self.groups,
+            ConvDimension::Positions => self.spatial.iter().map(|dim| dim.out).product(),
             ConvDimension::Out(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_out(),
             ConvDimension::Out(dim) => self.spatial[dim].out,
             ConvDimension::Tap(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_taps(),
@@ -289,7 +322,18 @@ impl ConvProblem {
             .chain(groups)
             .chain([PhysicalAxisMap::of(roles.inner.lhs)])
             .collect();
-        Projection::new(&roles.lhs, &maps)
+        let projection = Projection::new(&roles.unflattened(&roles.lhs), &maps);
+        match roles.flatten {
+            ConvFlatten::Unflattened => projection,
+            ConvFlatten::Flattened => projection.flattened(P, &self.flattened_outputs()),
+        }
+    }
+
+    /// The output dimensions [`P`] flattens, outermost first, each with its extent.
+    fn flattened_outputs(&self) -> Vec<(Dimension, usize)> {
+        (self.spatial.iter().enumerate())
+            .map(|(dim, spatial_dim)| (ConvDimension::Out(dim).dimension(), spatial_dim.out))
+            .collect()
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each
@@ -408,6 +452,7 @@ mod tests {
                 ConvDimension::ChannelsOut,
                 ConvDimension::ChannelsIn,
                 ConvDimension::Groups,
+                ConvDimension::Positions,
             ]
             .into_iter()
             .chain(spatial);
@@ -418,7 +463,7 @@ mod tests {
             }
             labels.sort_unstable();
             labels.dedup();
-            assert_eq!(labels.len(), 4 + 3 * count);
+            assert_eq!(labels.len(), 5 + 3 * count);
         }
     }
 

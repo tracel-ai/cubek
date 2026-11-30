@@ -217,6 +217,17 @@ macro_rules! cube {
     };
 }
 
+/// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
+/// output positions flattened into the rows.
+macro_rules! cube_flattened {
+    ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
+        cases! {
+            $table, $pass;
+            $($name: pinned(settings::F2X2_P2X2_T16.flattened()), Instruction, $conv;)*
+        }
+    };
+}
+
 /// The cube staged routine, through the instruction the tile picks for the device.
 mod cube {
     use super::*;
@@ -240,6 +251,29 @@ mod cube {
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
         conv_3d_channels_first: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], SAME_3D).stored(Storage::ChannelsFirst);
+    }
+
+    // Row tiles spanning several output rows, over maps whose positions they overhang.
+    cube_flattened! {
+        forward_flattened, Forward;
+        narrow_map: conv(2, (64, 64), [7, 7], [3, 3], SAME);
+        odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
+        no_padding: conv(2, (64, 32), [9, 9], [3, 3], VALID);
+        stride_2: conv(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
+        stride_unequal: conv(2, (64, 32), [12, 15], [3, 3], window([1, 2], [1, 1], [1, 1]));
+        dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
+        groups_2: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2);
+        depthwise: conv(2, (16, 32), [9, 9], [3, 3], SAME).groups(16);
+        bias: conv(2, (64, 32), [7, 7], [3, 3], SAME).with_bias();
+        channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Gapped);
+        offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    cases! {
+        planes_across_forward_flattened, Forward;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
     }
 
     cube! {
