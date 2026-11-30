@@ -1,4 +1,4 @@
-use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRows};
+use crate::kernels::tiled::{ConvDecline, ConvFlatten, ConvProblem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
@@ -46,8 +46,8 @@ pub struct CubeStagedConvSettings {
     /// fewer, no divisor of its walk reaches this far, or the shared memory a cube holds is short.
     pub stage_steps: NonZeroUsize,
     pub vectors: CubeStagedConvVectors,
-    /// The free dimension the instruction rows run along.
-    pub along: ConvRows,
+    /// Whether the instruction rows run along the output positions flattened into one dimension.
+    pub flatten: ConvFlatten,
 }
 
 impl CubeStagedConvSettings {
@@ -70,13 +70,13 @@ impl CubeStagedConvSettings {
             across: NonZeroUsize::MIN,
             stage_steps: Self::STAGE_STEPS,
             vectors: CubeStagedConvVectors::Widest,
-            along: ConvRows::OutWidth,
+            flatten: ConvFlatten::Unflattened,
         }
     }
 
-    /// These settings with the rows along the output positions folded into one dimension.
-    pub const fn folded(mut self) -> Self {
-        self.along = ConvRows::OutPositions;
+    /// These settings with the instruction rows along the output positions flattened into one dimension.
+    pub const fn flattened(mut self) -> Self {
+        self.flatten = ConvFlatten::Flattened;
         self
     }
 
@@ -167,9 +167,9 @@ impl core::fmt::Display for CubeStagedConvSettings {
             CubeStagedConvVectors::One => write!(f, "_W1")?,
             CubeStagedConvVectors::Widest => {}
         }
-        match self.along {
-            ConvRows::OutWidth => Ok(()),
-            ConvRows::OutPositions => write!(f, "_F"),
+        match self.flatten {
+            ConvFlatten::Unflattened => Ok(()),
+            ConvFlatten::Flattened => write!(f, "_FLAT"),
         }
     }
 }

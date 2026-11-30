@@ -1,4 +1,6 @@
-use super::{ConvDecline, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, ConvRows, SpatialDim};
+use super::{
+    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
+};
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::SpatialWindow;
@@ -19,7 +21,7 @@ pub const CO: Dimension = Dimension(1);
 pub const CI: Dimension = Dimension(2);
 /// The group a channel belongs to, a dimension only a grouped convolution has.
 pub const G: Dimension = Dimension(3);
-/// The output positions of one image folded into one dimension ([`ConvRows::OutPositions`]).
+/// The output positions of one image flattened into one dimension ([`ConvFlatten::Flattened`]).
 pub const P: Dimension = Dimension(4);
 
 /// How many spatial dims a convolution has.
@@ -33,7 +35,7 @@ pub(crate) enum ConvDimension {
     ChannelsOut,
     ChannelsIn,
     Groups,
-    /// The output positions folded into one dimension.
+    /// The output positions flattened into one dimension.
     Positions,
     /// The output dimension of a spatial dim.
     Out(usize),
@@ -137,8 +139,8 @@ pub struct ConvProblem {
     pub start_bytes: MatmulOperands<u64>,
     /// Whether each output channel takes a value after the sum.
     pub bias: ConvBias,
-    /// The free dimension the instruction rows run along.
-    pub rows: ConvRows,
+    /// Whether the instruction rows run along the output positions flattened into one dimension.
+    pub flatten: ConvFlatten,
 }
 
 impl ConvProblem {
@@ -179,22 +181,22 @@ impl ConvProblem {
             alignments,
             start_bytes,
             bias,
-            rows: ConvRows::OutWidth,
+            flatten: ConvFlatten::Unflattened,
         }
     }
 
-    /// This problem with its instruction rows along `rows`.
+    /// This problem with its output positions flattened or not, as `flatten` says.
     ///
     /// # Errors
     ///
-    /// [`ConvDecline::FoldedPositions`] for folded positions in an operation other than a forward,
-    /// or over one spatial dim, which has nothing to fold.
-    pub fn with_rows(mut self, rows: ConvRows) -> Result<Self, Decline> {
-        let foldable = self.operation == ConvolutionOperation::Forward && self.spatial.len() > 1;
-        if rows == ConvRows::OutPositions && !foldable {
-            return Err(ConvDecline::FoldedPositions.into());
+    /// [`ConvDecline::Unflattenable`] for flattened positions in an operation other than a forward,
+    /// or over one spatial dim, which has nothing to flatten.
+    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
+        let flattenable = self.operation == ConvolutionOperation::Forward && self.spatial.len() > 1;
+        if flatten == ConvFlatten::Flattened && !flattenable {
+            return Err(ConvDecline::Unflattenable.into());
         }
-        self.rows = rows;
+        self.flatten = flatten;
         Ok(self)
     }
 
@@ -208,9 +210,9 @@ impl ConvProblem {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
         let roles = ConvRoles::of(self.operation, ConvGrouping::of(self.groups), &windows)
             .expect("a problem is stated by tensors that were checked");
-        match self.rows {
-            ConvRows::OutWidth => roles,
-            ConvRows::OutPositions => roles.folded(),
+        match self.flatten {
+            ConvFlatten::Unflattened => roles,
+            ConvFlatten::Flattened => roles.flattened(),
         }
     }
 
@@ -320,15 +322,15 @@ impl ConvProblem {
             .chain(groups)
             .chain([PhysicalAxisMap::of(roles.inner.lhs)])
             .collect();
-        let projection = Projection::new(&roles.unfolded(&roles.lhs), &maps);
-        match roles.rows {
-            ConvRows::OutWidth => projection,
-            ConvRows::OutPositions => projection.folded(P, &self.fold()),
+        let projection = Projection::new(&roles.unflattened(&roles.lhs), &maps);
+        match roles.flatten {
+            ConvFlatten::Unflattened => projection,
+            ConvFlatten::Flattened => projection.folded(P, &self.flattened_outputs()),
         }
     }
 
-    /// The output dimensions [`P`] folds, outermost first, each with its extent.
-    fn fold(&self) -> Vec<(Dimension, usize)> {
+    /// The output dimensions [`P`] flattens, outermost first, each with its extent.
+    fn flattened_outputs(&self) -> Vec<(Dimension, usize)> {
         (self.spatial.iter().enumerate())
             .map(|(dim, spatial_dim)| (ConvDimension::Out(dim).dimension(), spatial_dim.out))
             .collect()

@@ -218,12 +218,12 @@ macro_rules! cube {
 }
 
 /// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
-/// output positions folded into the rows.
-macro_rules! cube_folded {
+/// output positions flattened into the rows.
+macro_rules! cube_flattened {
     ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
         cases! {
             $table, $pass;
-            $($name: pinned(settings::F2X2_P2X2_T16.folded()), Instruction, $conv;)*
+            $($name: pinned(settings::F2X2_P2X2_T16.flattened()), Instruction, $conv;)*
         }
     };
 }
@@ -254,8 +254,8 @@ mod cube {
     }
 
     // Row tiles spanning several output rows, over maps whose positions they overhang.
-    cube_folded! {
-        forward_folded, Forward;
+    cube_flattened! {
+        forward_flattened, Forward;
         narrow_map: conv(2, (64, 64), [7, 7], [3, 3], SAME);
         odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
         no_padding: conv(2, (64, 32), [9, 9], [3, 3], VALID);
@@ -272,8 +272,8 @@ mod cube {
     }
 
     cases! {
-        planes_across_forward_folded, Forward;
-        two: pinned(settings::F1X2_P1X2_T16.across(2).folded()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
+        planes_across_forward_flattened, Forward;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
     }
 
     cube! {

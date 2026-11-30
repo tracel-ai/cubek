@@ -1,5 +1,5 @@
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, ConvBias, ConvProblem, ConvRows, ConvTensors, SpatialDim};
+use crate::kernels::tiled::{B, ConvBias, ConvFlatten, ConvProblem, ConvTensors, SpatialDim};
 use cubecl::ir::ElemType;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
@@ -131,7 +131,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
             alignments,
             start_bytes: MatmulOperands::all(0),
             bias: key.bias,
-            rows: ConvRows::OutWidth,
+            flatten: ConvFlatten::Unflattened,
         }
     }
 }

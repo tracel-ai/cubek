@@ -1,4 +1,4 @@
-use super::{ConvBinding, ConvProblem, ConvRows, ConvTensors, TileConvBlueprint};
+use super::{ConvBinding, ConvFlatten, ConvProblem, ConvTensors, TileConvBlueprint};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -12,9 +12,9 @@ use cubek_std::routine::{Grid, Routine};
 pub trait ConvRoutine<M: Microkernel>:
     Routine<Problem = ConvProblem, Microkernel = M, Blueprint = TileConvBlueprint<M>>
 {
-    /// The free dimension `settings` run the instruction rows along.
-    fn rows(_settings: &Self::Settings) -> ConvRows {
-        ConvRows::OutWidth
+    /// Whether `settings` flatten the output positions into the instruction rows.
+    fn flatten(_settings: &Self::Settings) -> ConvFlatten {
+        ConvFlatten::Unflattened
     }
 
     /// Launch the kernel `blueprint` compiles over `binding`.
@@ -37,7 +37,7 @@ pub trait ConvRoutine<M: Microkernel>:
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<(), Decline> {
-        let problem = tensors.problem().with_rows(Self::rows(settings))?;
+        let problem = tensors.problem().with_flatten(Self::flatten(settings))?;
         let prepared = Self::prepare(hw, &problem, settings)?;
         self.launch_prepared(&problem, tensors, prepared)
     }

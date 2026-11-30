@@ -28,7 +28,7 @@ pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
-pub use roles::ConvRows;
+pub use roles::ConvFlatten;
 pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
