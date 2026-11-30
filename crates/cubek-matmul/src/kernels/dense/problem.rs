@@ -82,10 +82,45 @@ pub enum MatmulIndex {
 pub enum SlabRows {
     /// Each batch has rows of its own, `[batches.., rows, k]` and `[batches.., rows, n]`.
     PerBatch,
-    /// The lhs and the output are flat, `[rows, k]` and `[rows, n]`, and a second table ends each
-    /// batch's group of rows, the end before it being where it starts. Rows past a group's end
-    /// read zero and are never written, and no group is longer than the table's `max_rows`.
-    Grouped,
+    /// The output is flat, `[rows, n]`, and a table ends each batch's group of rows, the end
+    /// before it being where it starts. Rows past a group's end are never written, and no group is
+    /// longer than the table's `max_rows`. `lhs` says how the lhs finds each group's rows.
+    Grouped { lhs: GroupedLhs },
+}
+
+/// How the lhs of [`SlabRows::Grouped`] rows finds each group's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupedLhs {
+    /// The lhs is flat, `[rows, k]`, in the order of the groups: each group's rows are the run
+    /// its end table gives. Rows past a group's end read zero.
+    Runs,
+    /// The lhs is a buffer of source rows `[sources, k]` in any order, and a table
+    /// `[batches, max_rows]` names the source row each row of each group reads. Entries past a
+    /// group's end still name a source row, whose product is never written.
+    Gathered,
+}
+
+impl SlabRows {
+    /// How the table places the lhs: none for rows each batch holds itself.
+    fn lhs_placement(self, rows: Dimension) -> Option<Indexing> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped {
+                lhs: GroupedLhs::Runs,
+            } => Some(Indexing::Run(rows)),
+            Self::Grouped {
+                lhs: GroupedLhs::Gathered,
+            } => Some(Indexing::Coordinate(batch_dimension(0))),
+        }
+    }
+
+    /// How the table places the output: none for rows each batch holds itself.
+    fn out_placement(self, rows: Dimension) -> Option<Indexing> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped { .. } => Some(Indexing::Run(rows)),
+        }
+    }
 }
 
 impl MatmulIndex {
@@ -103,20 +138,11 @@ impl MatmulIndex {
     pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<Indexing>> {
         match self {
             Self::Slab {
-                rows: SlabRows::PerBatch,
-                ..
+                rows: slab_rows, ..
             } => MatmulOperands {
-                lhs: None,
+                lhs: slab_rows.lhs_placement(rows),
                 rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: None,
-            },
-            Self::Slab {
-                rows: SlabRows::Grouped,
-                ..
-            } => MatmulOperands {
-                lhs: Some(Indexing::Run(rows)),
-                rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: Some(Indexing::Run(rows)),
+                out: slab_rows.out_placement(rows),
             },
             Self::RunOfK => MatmulOperands {
                 lhs: Some(Indexing::Run(K)),
@@ -529,7 +555,7 @@ impl MatmulRoutineProblem {
     }
 
     /// This problem of flat rows restated as `batches` of `max_rows` rows, each a group of rows of
-    /// the lhs and of the output ([`SlabRows::Grouped`]).
+    /// the output and, for [`GroupedLhs::Runs`], of the lhs ([`SlabRows::Grouped`]).
     pub fn batched_by_groups(self, max_rows: NonZeroUsize, batches: Vec<usize>) -> Self {
         let held = batches.iter().product();
         Self {
@@ -559,7 +585,7 @@ impl MatmulRoutineProblem {
         matches!(
             self.index,
             Some(MatmulIndex::Slab {
-                rows: SlabRows::Grouped,
+                rows: SlabRows::Grouped { .. },
                 ..
             })
         )
@@ -647,6 +673,18 @@ pub const MATMUL_GROUPED_ROWS_SWIZZLED: Decline = Decline::Unserved {
 /// row group is not placed over.
 pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
     why: "grouped rows are read in rows, which an lhs stored in tiles is not",
+};
+
+/// What a launch declines whatever the device: gathered rows over an lhs whose rows are not
+/// contiguous, which a row read through a table is.
+pub const MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
+    why: "gathered rows are read a whole row at a time, which needs an lhs whose rows are contiguous",
+};
+
+/// What a launch declines whatever the device: gathered rows whose table is not one source row per
+/// row of each group.
+pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved {
+    why: "the table of source rows holds one `u32` per row of each group, `[groups, max_rows]`",
 };
 
 /// What a launch declines whatever the device: grouped rows written anywhere but a buffer.

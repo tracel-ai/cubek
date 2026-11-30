@@ -1,7 +1,8 @@
 use super::counters::ZeroedCounters;
 use crate::kernels::tensor::{PACKED_STACK_UNREAD, PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
-    MATMUL_GROUPED_ROWS_OVER_TILED_LHS, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
+    MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
+    MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
     MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
     MatmulRoutineProblem, MatmulView,
 };
@@ -29,7 +30,7 @@ use cubek_std::launch::tma::{swizzle_span_bytes, tma_meta_tiled, tma_operand, tm
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, StoredInput};
 use cubek_std::layout::{contiguous, tile_order};
-use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N, batch_dimension};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
 
 /// What a launch writing into its caller's output declines: an output of another shape than the
@@ -303,7 +304,8 @@ impl MatmulTensors {
     /// another shape or element, or stored in tiles. [`MATMUL_TABLE_NOT_U32`],
     /// [`MATMUL_STACK_NOT_THE_TABLES`], [`MATMUL_CONTRACTIONS_DISAGREE`],
     /// [`MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP`] and, for grouped rows over an lhs stored in tiles,
-    /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`].
+    /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`]; for gathered rows,
+    /// [`MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS`] and [`MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW`].
     pub fn indexed(
         client: &Client,
         lhs: PlainTensor,
@@ -474,12 +476,14 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
 
 impl MatmulTensors {
     /// Whether `table`, where it ends row groups, ends each in one `u32`, as its entries are one
-    /// slab, over an lhs in rows.
+    /// slab, and, where it gathers rows, holds one `u32` source row per row of each group, over an
+    /// lhs in rows.
     ///
     /// # Errors
     ///
-    /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`], [`MATMUL_TABLE_NOT_U32`] and
-    /// [`MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP`].
+    /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`], [`MATMUL_TABLE_NOT_U32`],
+    /// [`MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP`], [`MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW`] and
+    /// [`MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS`].
     fn admit_grouped_rows(lhs: &PlainTensor, table: &MatmulIndexTable) -> Result<(), Decline> {
         let MatmulIndexTable::Slab {
             entries,
@@ -495,9 +499,24 @@ impl MatmulTensors {
         }
         let ends = &groups.ends;
         match (ends.elem, ends.shape() == entries.shape()) {
-            (ElemType::UInt(UIntKind::U32), true) if entries.shape().rank() == 1 => Ok(()),
-            (ElemType::UInt(UIntKind::U32), _) => Err(MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP),
-            _ => Err(MATMUL_TABLE_NOT_U32),
+            (ElemType::UInt(UIntKind::U32), true) if entries.shape().rank() == 1 => {}
+            (ElemType::UInt(UIntKind::U32), _) => return Err(MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP),
+            _ => return Err(MATMUL_TABLE_NOT_U32),
+        }
+        let Some(source_rows) = &groups.source_rows else {
+            return Ok(());
+        };
+        if source_rows.elem != ElemType::UInt(UIntKind::U32) {
+            return Err(MATMUL_TABLE_NOT_U32);
+        }
+        let shape = [entries.shape()[0], groups.max_rows.get()];
+        if source_rows.shape().as_slice() != shape.as_slice() {
+            return Err(MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW);
+        }
+        // A row is read as lines along `k`, which only a row whose elements are adjacent serves.
+        match lhs.binding.strides.last() {
+            Some(1) => Ok(()),
+            _ => Err(MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS),
         }
     }
 
@@ -576,6 +595,9 @@ impl MatmulTensors {
             return Err(MATMUL_CONTRACTIONS_DISAGREE);
         }
         let out_shape = match table.groups() {
+            Some(_) if table.gathered_rows().is_some() => {
+                Self::gathered_output_shape(shape.as_slice(), &out, n)?
+            }
             Some(_) => Self::flat_output_shape(shape.as_slice(), n)?,
             None => [table.entries().shape().as_slice(), &[shape[rank - 2], n]].concat(),
         };
@@ -597,6 +619,25 @@ impl MatmulTensors {
     fn flat_output_shape(shape: &[usize], n: usize) -> Result<Vec<usize>, Decline> {
         match shape {
             [rows, _] => Ok(vec![*rows, n]),
+            _ => Err(MATMUL_CONTRACTIONS_DISAGREE),
+        }
+    }
+
+    /// The `[rows, n]` output of gathered rows over a `[sources, k]` lhs of `shape`: as many rows
+    /// as `out` holds, which no source count bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_CONTRACTIONS_DISAGREE`] for an lhs that is no `[sources, k]`, and
+    /// [`MATMUL_OUTPUT_UNREAD`] for an `out` that is no `[rows, n]`.
+    fn gathered_output_shape(
+        shape: &[usize],
+        out: &PlainTensor,
+        n: usize,
+    ) -> Result<Vec<usize>, Decline> {
+        match (shape, out.shape().as_slice()) {
+            ([_, _], [rows, _]) => Ok(vec![*rows, n]),
+            ([_, _], _) => Err(MATMUL_OUTPUT_UNREAD),
             _ => Err(MATMUL_CONTRACTIONS_DISAGREE),
         }
     }
@@ -1282,8 +1323,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                       [rows, columns]: [Dimension; 2],
                       width: usize| {
             let batches = self.batches_of(operand, self.table_batches());
-            let read = self.blocks_of(operand, tensor, blocks);
-            let (tensor, dimensions) = tensor.restated(&read, rows, columns, &batches);
+            let (tensor, dimensions) =
+                self.restated_input(operand, tensor, blocks, [rows, columns], &batches);
             launcher
                 .arg(tensor.binding, tensor.elem)
                 .dimensions(&dimensions)
@@ -1656,11 +1697,17 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             }
             None => source(rhs, &[K, N]).batches(&batch_dimensions),
         };
-        let lhs = orders
-            .lhs
-            .applied(source(lhs, &[M, K]).batches(&lhs_batches))
-            .vectorize(widths.lhs)
-            .build()?;
+        let lhs = if self.gathers(MatmulOperand::Lhs) {
+            source(&lhs.pool_of_rows(), &Self::POOL_OF_ROWS)
+                .vectorize(widths.lhs)
+                .build()?
+        } else {
+            orders
+                .lhs
+                .applied(source(lhs, &[M, K]).batches(&lhs_batches))
+                .vectorize(widths.lhs)
+                .build()?
+        };
         let rhs = orders
             .rhs
             .applied(rhs_source)
@@ -1670,6 +1717,10 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         let rhs = self.read_through_table(MatmulOperand::Rhs, rhs.arg())?;
         Ok((launcher, [lhs, rhs]))
     }
+
+    /// The dimensions of a pool of one-row pages: the batch whose table row lists the pages, the
+    /// row within it, and `K`.
+    const POOL_OF_ROWS: [Dimension; 3] = [batch_dimension(0), M, K];
 
     /// A float input's argument under `launcher`: at its own element, or, where the stages it is
     /// read through hold `decoded`, another element than it is stored in, as its `u32` words, each
@@ -1699,7 +1750,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         bound: TileTensorLaunch,
     ) -> Result<TileTensorLaunch, Decline> {
         match self.table_placing(operand) {
-            Some((table, indexing)) => bound.indexed(table, indexing).or_broken(ADMITTED_PLAN_RUNS),
+            Some((table, indexing)) => bound
+                .indexed_covering(table, indexing)
+                .or_broken(ADMITTED_PLAN_RUNS),
             None => Ok(bound),
         }
     }
@@ -1718,12 +1771,18 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     fn table_placing(&self, operand: MatmulOperand) -> Option<(TileTensorLaunch, Indexing)> {
         let table = self.table.as_ref()?;
         let indexing = self.problem().placements().get_ref(operand).clone()?;
-        let buffer = table.read_by(&indexing);
+        let buffer = table.read_by(operand);
+        // Source rows are keyed by the batch and the row within it, which is how a pool of
+        // one-row pages is paged.
+        let keys = match self.gathers(operand) {
+            true => vec![batch_dimension(0), self.problem().dimensions().m],
+            false => self.table_batches(),
+        };
         let launch = TileTensorLaunch::new(
             buffer.binding.clone().into_tensor_arg(),
             buffer.elem,
             1,
-            TileSpec::direct(&self.table_batches()),
+            TileSpec::direct(&keys),
         );
         Some((launch, indexing))
     }
@@ -1738,11 +1797,42 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 .is_some_and(|table| table.groups().is_some())
     }
 
+    /// Whether `operand` is the lhs of grouped rows read through a table of source rows.
+    fn gathers(&self, operand: MatmulOperand) -> bool {
+        operand == MatmulOperand::Lhs
+            && self
+                .table
+                .as_ref()
+                .is_some_and(|table| table.gathered_rows().is_some())
+    }
+
     /// The batch dimensions `operand` is bound over: `batches`, or none for a flat one.
     fn batches_of(&self, operand: MatmulOperand, batches: Vec<Dimension>) -> Vec<Dimension> {
         match self.flat(operand) {
             true => Vec::new(),
             false => batches,
+        }
+    }
+
+    /// `tensor`, an input, restated over the block-split space `blocks` as `operand` reads it: a
+    /// gathered lhs as a pool of one-row pages, any other with its `batches` kept apart.
+    fn restated_input(
+        &self,
+        operand: MatmulOperand,
+        tensor: &PlainTensor,
+        blocks: MatmulBlocks,
+        [rows, columns]: [Dimension; 2],
+        batches: &[Dimension],
+    ) -> (PlainTensor, Vec<Dimension>) {
+        if self.gathers(operand) {
+            tensor.restated_pool(&blocks, [rows, columns], batch_dimension(0))
+        } else {
+            tensor.restated(
+                &self.blocks_of(operand, tensor, blocks),
+                rows,
+                columns,
+                batches,
+            )
         }
     }
 
@@ -2197,6 +2287,43 @@ mod tests {
         let declined = declined_indexed(&[8], &[4, 8, 16], four_slabs, U32);
 
         assert_eq!(declined, Some(MATMUL_CONTRACTIONS_DISAGREE));
+    }
+
+    /// What two groups of at most four rows each decline, over `lhs` read through `source_rows`.
+    fn declined_gathered(source_rows: PlainTensor, lhs: PlainTensor) -> Option<Decline> {
+        let table = MatmulIndexTable::Slab {
+            slabs: 4,
+            entries: zeros(&[2], U32),
+            groups: Some(crate::kernels::RowGroups {
+                ends: zeros(&[2], U32),
+                max_rows: core::num::NonZeroUsize::new(4).expect("groups hold rows"),
+                source_rows: Some(source_rows),
+            }),
+        };
+        MatmulTensors::indexed(
+            &client(),
+            lhs,
+            StoredTensor::plain(zeros(&[4, 8, 16], F32)),
+            table,
+            zeros(&[8, 16], F32),
+            MatmulRowsKind::Whole,
+        )
+        .err()
+    }
+
+    #[test]
+    fn a_table_of_source_rows_of_another_shape_declines() {
+        let declined = declined_gathered(zeros(&[2, 3], U32), zeros(&[6, 8], F32));
+
+        assert_eq!(declined, Some(MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW));
+    }
+
+    #[test]
+    fn gathered_rows_of_an_lhs_laid_along_m_decline() {
+        let along_m = zeros(&[8, 6], F32).viewed(Metadata::new(vec![6, 8], vec![1, 6]));
+        let declined = declined_gathered(zeros(&[2, 4], U32), along_m);
+
+        assert_eq!(declined, Some(MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS));
     }
 
     /// A packed `[k, n]` rhs of `k = 64` and `n = 16`, in rows of NVFP4 words along `k`.

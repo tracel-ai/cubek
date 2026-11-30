@@ -1,11 +1,10 @@
 use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
-use crate::kernels::{MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows};
+use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
-use cubecl::tile::Indexing;
 use cubecl::tile::launch::Decline;
-use cubek_std::matmul_dimensions::{M, MI};
+use cubek_microkernel::matmul::MatmulOperand;
 
 /// A product's two operands, on one device and of one element the routines are
 /// verified at: what every launch's tensors are read from, before a launch prepares them as it
@@ -87,10 +86,20 @@ pub enum MatmulIndexTable {
 /// Where each batch's row group ends, nondecreasing and at most the flat rows, the one before it
 /// being where it starts; and the most rows any row group holds, past which its later output rows
 /// are left unwritten.
+///
+/// Where the lhs is a buffer of source rows rather than the flat rows themselves,
+/// `source_rows` is `[groups, max_rows]` `u32` entries: row `i` of group `g` reads source row
+/// `source_rows[g, i]` ([`GroupedLhs::Gathered`]).
+///
+/// # Assumptions
+///
+/// Every `source_rows` entry is below the lhs's source count: an entry past it is a raw index into
+/// the lhs's buffer, not a declined row, and entries past a group's end are held to it too.
 #[derive(Debug, Clone)]
 pub struct RowGroups {
     pub ends: PlainTensor,
     pub max_rows: NonZeroUsize,
+    pub source_rows: Option<PlainTensor>,
 }
 
 impl MatmulIndexTable {
@@ -100,7 +109,12 @@ impl MatmulIndexTable {
             Self::Slab { slabs, groups, .. } => MatmulIndex::Slab {
                 slabs: *slabs,
                 rows: match groups {
-                    Some(_) => SlabRows::Grouped,
+                    Some(groups) => SlabRows::Grouped {
+                        lhs: match groups.source_rows {
+                            Some(_) => GroupedLhs::Gathered,
+                            None => GroupedLhs::Runs,
+                        },
+                    },
                     None => SlabRows::PerBatch,
                 },
             },
@@ -124,11 +138,19 @@ impl MatmulIndexTable {
         }
     }
 
-    /// The buffer an operand placed by `indexing` reads: the ends for a group of rows, the
-    /// entries for any other placement.
-    pub fn read_by(&self, indexing: &Indexing) -> &PlainTensor {
-        match (self.groups(), indexing) {
-            (Some(groups), Indexing::Run(rows)) if [M, MI].contains(rows) => &groups.ends,
+    /// The table of source rows each row of each group reads, where the lhs is gathered.
+    pub fn gathered_rows(&self) -> Option<&PlainTensor> {
+        self.groups()?.source_rows.as_ref()
+    }
+
+    /// The buffer `operand` reads: the ends for the output of grouped rows, and for an lhs of runs;
+    /// the source rows for a gathered lhs; the entries for any other.
+    pub fn read_by(&self, operand: MatmulOperand) -> &PlainTensor {
+        match (self.groups(), operand) {
+            (Some(groups), MatmulOperand::Out) => &groups.ends,
+            (Some(groups), MatmulOperand::Lhs) => {
+                groups.source_rows.as_ref().unwrap_or(&groups.ends)
+            }
             _ => self.entries(),
         }
     }
