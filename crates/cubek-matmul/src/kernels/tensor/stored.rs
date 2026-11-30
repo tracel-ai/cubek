@@ -16,7 +16,7 @@ use cubecl::tile::launch::{Arg, Decline, Delivery, Labelled, TmaCoordinates, Tma
 use cubecl::tile::{
     Dimension, Launcher, Projection, TileTensorLaunch,
     kind::Field,
-    layout::{AxesBuilder, Offset, PhysicalAxisMap, split},
+    layout::{AxesBuilder, Offset, PhysicalAxisMap},
 };
 use cubecl::zspace::SmallVec;
 use cubecl::zspace::metadata::Metadata;
@@ -1788,7 +1788,7 @@ impl StoredTensor {
     /// `dimension` of the matrix as one dim over the two dimensions it is split into, the blocks
     /// and the position inside one.
     fn dim(&self, dimension: Dimension) -> PhysicalAxisMap {
-        split(
+        PhysicalAxisMap::split(
             &self
                 .operand()
                 .dimensions(dimension, self.matrix_extent(dimension)),

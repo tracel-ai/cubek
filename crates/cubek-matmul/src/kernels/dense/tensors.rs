@@ -865,7 +865,7 @@ impl MatmulTensors {
         let out = self.output_through_table(out)?;
         blueprint
             .partitioning
-            .check_masked_where_overhanging(&out.spec)?;
+            .check_masked_where_overhanging(out.spec())?;
         Ok(MatmulBinding {
             launcher,
             lhs,

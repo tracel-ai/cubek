@@ -630,7 +630,7 @@ mod tests {
         let (tensors, blueprint, grid) = across();
         let (_, binding) = tensors.bind(&blueprint, &grid).expect(BINDS);
         assert_eq!(
-            [binding.input.vector_size, binding.out.vector_size],
+            [binding.input.vector_size(), binding.out.vector_size()],
             [blueprint.lane_count; 2]
         );
     }
@@ -639,13 +639,13 @@ mod tests {
     fn an_output_alone_is_bound_at_the_blueprints_lanes() {
         let (tensors, blueprint, grid) = across();
         let (_, out) = tensors.bind_out(&blueprint, &grid).expect(BINDS);
-        assert_eq!(out.vector_size, blueprint.lane_count);
+        assert_eq!(out.vector_size(), blueprint.lane_count);
     }
 
     #[test]
     fn a_binding_is_made_into_what_its_operands_are() {
         let (tensors, blueprint, grid) = across();
-        let lanes = |operand: Bound| operand.vector_size;
+        let lanes = |operand: Bound| operand.vector_size();
         let (_, binding) = tensors.bind(&blueprint, &grid).expect(BINDS);
         let made = bound_as(binding, lanes, lanes);
         assert_eq!([made.input, made.out], [blueprint.lane_count; 2]);
@@ -665,7 +665,7 @@ mod tests {
             1,
         )
         .expect(BINDS);
-        assert_eq!(bound.vector_size, 1);
+        assert_eq!(bound.vector_size(), 1);
     }
 
     #[test]
