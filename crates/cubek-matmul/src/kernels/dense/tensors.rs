@@ -1317,8 +1317,20 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             ),
         };
         let [lhs_read, rhs_read] = self.planned_reads(blueprint.microkernel.planned_space());
-        let lhs = bind(MatmulOperand::Lhs, &self.lhs, lhs_read, [M, K], blueprint.widths.lhs)?;
-        let rhs = bind(MatmulOperand::Rhs, &self.rhs, rhs_read, [K, N], blueprint.widths.rhs)?;
+        let lhs = bind(
+            MatmulOperand::Lhs,
+            &self.lhs,
+            lhs_read,
+            [M, K],
+            blueprint.widths.lhs,
+        )?;
+        let rhs = bind(
+            MatmulOperand::Rhs,
+            &self.rhs,
+            rhs_read,
+            [K, N],
+            blueprint.widths.rhs,
+        )?;
         let lhs = self.read_through_table(MatmulOperand::Lhs, lhs)?;
         let rhs = self.read_through_table(MatmulOperand::Rhs, rhs)?;
         Ok(MatmulBinding {
