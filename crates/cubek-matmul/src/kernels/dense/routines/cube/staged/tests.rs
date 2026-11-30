@@ -9,6 +9,7 @@ mod base {
     use core::num::NonZeroUsize;
     use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::StageOrder;
     use cubecl::tile::launch::{Decline, Delivery};
     use cubecl::tile::layout::ElemAlignment;
     use cubecl::tile::space::{ComputeScope, CubeOrder};
@@ -17,9 +18,8 @@ mod base {
     use cubecl::tile::{Scratch, StageStorage};
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
-        CubeStagedDelivery, CubeStagedFillingDecline, CubeStagedMicrokernel,
-        CubeStagedMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
-        CubeStagedTmaStoreDecline,
+        CubeStagedDelivery, CubeStagedFillingDecline, CubeStagedMicrokernelSettings,
+        CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
     };
     use cubek_microkernel::matmul::plane::{
         PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
@@ -556,6 +556,7 @@ mod base {
             problem.elements,
             &single.shared_memory,
             single.microkernel.plane.orders,
+            single.microkernel.fill.delivery.fills(),
         );
         assert_eq!(double_grid.shared_memory - single_grid.shared_memory, stage);
         assert_eq!(double.microkernel.ring, StageRing::DOUBLE);
@@ -642,7 +643,7 @@ mod base {
                     let held = fetched(stage.extent(M) * stage.extent(K), blueprint.widths.lhs)
                         + fetched(stage.extent(K) * stage.extent(N), blueprint.widths.rhs);
                     assert!(
-                        Prefetch::fits(held),
+                        Prefetch::fits_registers(held),
                         "{settings} on {hw:?}, {problem:?}: {held} registers a unit"
                     );
                 }
@@ -949,7 +950,7 @@ mod base {
             assert!(
                 matches!(
                     &blueprint.shared_memory,
-                    StageStorage::Tiled { block, chunks: held }
+                    StageStorage::Tiled { block, chunks: held, .. }
                         if *held == chunks && block.contains(&(K, depth))
                 ),
                 "{:?}",
@@ -1299,6 +1300,7 @@ mod base {
             let tiled = |chunks| StageStorage::Tiled {
                 block: block.clone(),
                 chunks,
+                order: StageOrder::AsSource,
             };
             let bytes = |storage: &StageStorage| {
                 blueprint.partitioning.stage().bytes(
@@ -1307,6 +1309,7 @@ mod base {
                     problem.elements,
                     storage,
                     blueprint.microkernel.plane.orders,
+                    blueprint.microkernel.fill.delivery.fills(),
                 )
             };
             assert_eq!(bytes(&tiled(RowChunks::Padded)), 12288 + (128 + 256) * 16);
@@ -1350,6 +1353,7 @@ mod base {
             problem().elements,
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
+            blueprint.microkernel.fill.delivery.fills(),
         );
         assert_eq!(bytes, 12288);
     }
@@ -1382,19 +1386,14 @@ mod base {
         ));
     }
 
-    /// The planes meet in shared memory, so a device that cannot add an `f32` there declines,
-    /// whatever instruction it offers.
+    /// The planes meet in slots of shared memory they each replace, so a device that cannot add
+    /// an `f32` there still prepares them.
     #[test]
-    fn declines_without_an_atomic_add_in_shared_memory() {
+    fn a_split_along_k_prepares_without_an_atomic_add_in_shared_memory() {
         let mut hw = offering(devices::strix_halo());
         devices::features(&mut hw).types.shared_atomic.clear();
         let settings = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
-        assert_eq!(
-            CubeStagedMatmulRoutine::prepare(&hw, &problem(), &settings).err(),
-            Some(Decline::Unserved {
-                why: CubeStagedMicrokernel::DECLINE
-            })
-        );
+        assert!(CubeStagedMatmulRoutine::prepare(&hw, &problem(), &settings).is_ok());
     }
 
     /// A fragment cannot add into the accumulator through its own store, so a setting asking for
@@ -1407,24 +1406,40 @@ mod base {
             .expect("the routine runs here");
         assert_eq!(blueprint.microkernel.scratch, Scratch::OneTile);
     }
-    /// Planes split along `K` read their stages as wide as the device reads `f16`; the output is
-    /// copied out of the atomics one element at a time.
+    /// The widths of the lhs, rhs and output `settings` bind for a dense `f16` product of `m`,
+    /// `n` and `k` on `hw`.
+    fn widths(
+        hw: &Hardware,
+        settings: CubeStagedMatmulRoutineSettings,
+        (m, n, k): (usize, usize, usize),
+    ) -> (usize, usize, usize) {
+        let problem = MatmulRoutineProblem::dense(m, n, k, F16);
+        let (blueprint, _) = CubeStagedMatmulRoutine::prepare(hw, &problem, &settings)
+            .expect("the settings prepare here");
+        let widths = blueprint.widths;
+        (widths.lhs, widths.rhs, widths.out)
+    }
+
+    /// The output is copied out of the planes' slots as wide as an unsplit box writes it.
     #[test]
-    fn a_split_along_k_writes_its_output_one_element_at_a_time() {
+    fn a_split_along_k_writes_its_output_as_wide_as_an_unsplit_box() {
+        let hw = offering(devices::strix_halo());
+        let shape = (256, 512, 64);
+        let split = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
+        let unsplit = CubeStagedMatmulRoutineSettings::DEFAULT;
+        assert_eq!(widths(&hw, split, shape).2, widths(&hw, unsplit, shape).2);
+    }
+
+    /// Planes split along `K` read their stages as wide as the device reads `f16`, even where a
+    /// `k` the stages overhang masks the lhs, whose contiguous dimension it is.
+    #[test]
+    fn a_split_along_k_reads_its_inputs_as_wide_as_the_device_reads_f16() {
         let hw = offering(devices::strix_halo());
         let widest = hw.vector_ceiling(F16);
-        let widths = |m, n, k| {
-            let problem = MatmulRoutineProblem::dense(m, n, k, F16);
-            let settings = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
-            let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
-                .expect("the default prepares here");
-            let widths = blueprint.widths;
-            (widths.lhs, widths.rhs, widths.out)
-        };
-        assert_eq!(widths(256, 512, 64), (widest, widest, 1));
-        // A `k` the stages overhang masks the lhs, whose contiguous dimension it is, at a width
-        // that divides it.
-        assert_eq!(widths(256, 512, 72), (widest, widest, 1));
+        let split = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
+        let (lhs, rhs, _) = widths(&hw, split, (256, 512, 64));
+        assert_eq!((lhs, rhs), (widest, widest));
+        assert_eq!(widths(&hw, split, (256, 512, 72)).0, widest);
     }
 
     /// Two NVFP4 inputs the block-scaled instruction reads as stored are estimated like any staged
@@ -1639,6 +1654,73 @@ mod base {
         }
         assert!(estimated > 0, "no packed setting prepared");
     }
+
+    /// A packed input its stages decode moves through shared memory as its stages hold it: an
+    /// NVFP4 weight beside an `f16` activation is written into its stages at two bytes a value,
+    /// not as its words and scales.
+    #[test]
+    fn a_decoded_input_is_written_into_its_stages_decoded() {
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+        use cubek_std::matmul_dimensions::{MI, NI};
+        use cubek_std::microkernel::KernelEstimate;
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
+        let hw = devices::offering_cmma(
+            devices::m2_pro(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 8,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let k = 1024;
+        let problem = MatmulRoutineProblem::packed(
+            128,
+            256,
+            k,
+            f16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let mut estimated = 0;
+        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+            else {
+                continue;
+            };
+            let cube = blueprint.partitioning.cube_space();
+            let microkernel = blueprint.microkernel;
+            let staged = |input, extent: usize| match microkernel.stages(input) {
+                true => (extent * k * f16.size()) as u64,
+                false => 0,
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+            let staging = estimate.staging.expect("a staged estimate");
+            assert_eq!(
+                staging.shared_writes,
+                staged(MatmulOperand::Lhs, cube.extent(MI))
+                    + staged(MatmulOperand::Rhs, cube.extent(NI)),
+                "{settings}"
+            );
+            estimated += 1;
+        }
+        assert!(estimated > 0, "no packed setting prepared");
+    }
+
     /// A stage decoding an MXFP4 weight holds the steps its settings count, each one 32-wide
     /// block of `K`, the weight's finest read: four are a word of its scales, 128 of `K`, which
     /// on an RTX PRO 6000 the box with a second stage in flight that leads NVFP4 at a prompt's

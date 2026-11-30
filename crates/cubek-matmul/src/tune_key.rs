@@ -3,7 +3,7 @@ use cubecl::{
     client::Client,
     ir::ElemType,
     quant::scheme::QuantScheme,
-    tune::anchor,
+    tune::Anchor,
     zspace::{Shape, Strides, Tiling, metadata::Metadata},
 };
 use cubek_std::{MatmulProblemSize, MatrixLayout, launch::tma::stride_align_bits};
@@ -216,9 +216,9 @@ impl MatmulAutotuneKey {
         // bucket shares the kernel choice benchmarked on one representative,
         // and the launch still derives the legal line size from the real
         // tensors.
-        let m_anchored = anchor(m, None, None, None);
-        let n_anchored = anchor(n, None, None, None);
-        let k_anchored = anchor(k, None, None, None);
+        let m_anchored = Anchor::default().round(m);
+        let n_anchored = Anchor::default().round(n);
+        let k_anchored = Anchor::default().round(k);
 
         let lhs_pow2_factor = match matrix_layout_lhs {
             MatrixBatchLayout::Contiguous => pow2_factor(k_anchored),

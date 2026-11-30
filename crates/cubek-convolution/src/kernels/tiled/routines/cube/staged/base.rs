@@ -5,7 +5,9 @@ use crate::kernels::tiled::{
     CubeStagedConvSettings, TileConvBlueprint,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::matmul::cube::{CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel};
+use cubek_microkernel::matmul::cube::{
+    CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
+};
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -39,7 +41,8 @@ impl Routine for CubeStagedConvRoutine {
         partitioning.vectorize(vectorization);
     }
 
-    /// The cube's staging, which its partitioning places, and its planes' work.
+    /// The cube's staging, which its partitioning places, staged through shared memory as its
+    /// microkernel reads it, and its planes' work.
     fn estimate(
         problem: &ConvProblem,
         blueprint: &Self::Blueprint,
@@ -51,10 +54,14 @@ impl Routine for CubeStagedConvRoutine {
                 .partitioning
                 .staging(&problem.elements, blueprint.microkernel.ring),
         );
+        let item = problem.work_item();
+        blueprint
+            .microkernel
+            .count_shared(&item, blueprint.partitioning.boxes(), estimate);
         blueprint
             .microkernel
             .plane
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// The cube microkernel over the instruction `settings` ask for, a cube a box of the output,
@@ -115,7 +122,10 @@ impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
         binding: ConvBinding,
         blueprint: TileConvBlueprint<CubeStagedMicrokernel>,
     ) {
-        let walk = blueprint.microkernel.walk();
+        let walk = CubeStagedWalk {
+            contracted: problem.roles().dimensions().k,
+            ..blueprint.microkernel.walk()
+        };
         let ConvBinding {
             launcher,
             input,
