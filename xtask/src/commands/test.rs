@@ -41,12 +41,13 @@ pub(crate) fn handle_command(
         )?;
 
         // The seam: cubek-matmul must build and pass with either architecture alone, or the
-        // cfg attributes rot. The tiled-only pass compiles every target and runs the unit
-        // tests: its integration tests are the default pass's, already run above. The
+        // cfg attributes rot. Tiled alone builds every target and runs the tests whose kernel
+        // the auto strategy picks; its routine tests are the default pass's. The
         // multi-level-only pass proves multi-level never grew a tile-DSL dependency.
         let tiled = format!("std,tiled,{backend}");
         for (scope, targets) in [
             ("unit tests", vec!["--lib"]),
+            ("auto strategy tests", vec!["--test", "lib", "matmul::"]),
             ("every target", vec!["--all-targets", "--no-run"]),
         ] {
             let mut args = vec!["--no-default-features", "--features", &tiled];
