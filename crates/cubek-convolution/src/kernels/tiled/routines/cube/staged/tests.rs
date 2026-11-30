@@ -8,7 +8,7 @@ use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::routines::test_support::{
     cmma_8x32_only, cmma_only, mma_only, nvidia, problems,
 };
-use crate::kernels::tiled::{ConvDecline, ConvProblem};
+use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
 use cubecl::tile::launch::Decline;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::KernelEstimate;
@@ -131,6 +131,16 @@ fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
 }
 
 /// The catalog problems as the launch states them.
+/// `problem` with its output positions flattened as `settings` run it, as a launch flattens it.
+fn flattened(
+    problem: &ConvProblem,
+    settings: &CubeStagedConvSettings,
+) -> Result<ConvProblem, Decline> {
+    problem
+        .clone()
+        .with_flatten(CubeStagedConvRoutine::flatten(settings))
+}
+
 fn staged_problems() -> Vec<(&'static str, ConvProblem)> {
     problems()
         .into_iter()
@@ -139,11 +149,12 @@ fn staged_problems() -> Vec<(&'static str, ConvProblem)> {
 }
 
 /// The refusals the routine states for a setting its device lists: an instruction the device
-/// lacks, and a stage past the device's shared memory.
+/// lacks, output positions with nothing to flatten, and a stage past the device's shared memory.
 fn named(refusal: &Decline) -> bool {
     [
         Decline::from(ConvDecline::InstructionUnoffered),
         Decline::from(ConvDecline::RowsNotPicked),
+        Decline::from(ConvDecline::Unflattenable),
     ]
     .contains(refusal)
         || matches!(refusal, Decline::SharedMemoryPastDevice { .. })
@@ -156,7 +167,9 @@ fn every_setting_prepares_or_declines_by_name() {
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for (name, problem) in staged_problems() {
             for settings in CubeStagedConvRoutine::settings(&hw) {
-                let Err(refusal) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings) else {
+                let Err(refusal) = flattened(&problem, &settings)
+                    .and_then(|problem| CubeStagedConvRoutine::prepare(&hw, &problem, &settings))
+                else {
                     continue;
                 };
                 assert!(named(&refusal), "{settings} on {name}: {refusal:?}");
@@ -177,6 +190,9 @@ fn every_setting_estimates_whole() {
     let mut prepared = 0;
     for settings in CubeStagedConvRoutine::settings(&hw) {
         for (name, problem) in staged_problems() {
+            let Ok(problem) = flattened(&problem, &settings) else {
+                continue;
+            };
             let Ok((blueprint, grid)) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             else {
                 continue;

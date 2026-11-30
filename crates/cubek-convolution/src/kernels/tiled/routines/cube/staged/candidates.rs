@@ -21,8 +21,8 @@ const OTHER_ROW_FRAGMENTS: [usize; 2] = [1, 4];
 /// The settings worth measuring on a device: a base setting and, around it, each setting moved off
 /// it one at a time (the rows' fragments crossed with the ring, which share one budget; the
 /// planes; a plane's fragments grown to the register budget down the rows; planes across the
-/// output rows over the instruction of fewest rows). Interactions between those moves are not
-/// listed. The device prunes the list; the problem only orders it.
+/// output rows over the instruction of fewest rows; the output positions flattened into the rows,
+/// on all its planes and on half of them). Interactions between those moves are not listed. The device prunes the list; the problem only orders it.
 #[derive(Debug)]
 pub struct CubeStagedConvCandidates<'a> {
     hw: &'a Hardware,
@@ -109,7 +109,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
 
     /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
-    /// register budget down the rows with its planes across the columns, and, where `across`, one
+    /// register budget down the rows with its planes across the columns, the output positions
+    /// flattened into the rows on the base's planes and on half of them, and, where `across`, one
     /// instruction a plane with the planes spent across the output rows.
     fn around(
         &self,
@@ -147,6 +148,9 @@ impl<'a> CubeStagedConvCandidates<'a> {
         }
         for planes in [MatmulPlaneLayout::new(1, 2), MatmulPlaneLayout::new(1, 1)] {
             around.push(with(fragments, planes));
+        }
+        for planes in [planes, MatmulPlaneLayout::new(1, 2)] {
+            around.push(with(fragments, planes).flattened());
         }
         let grown = PlaneFragmentMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
@@ -320,6 +324,19 @@ mod tests {
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
         assert!((15..=30).contains(&len), "{len} settings");
+    }
+
+    /// Each instruction's base is also listed with the output positions flattened into its rows.
+    #[test]
+    fn every_base_is_listed_flattened() {
+        let list = list(&nvidia());
+        let bases = list
+            .iter()
+            .map(|s| CubeStagedConvSettings::new(s.rows.get(), BASE_FRAGMENTS, BASE_PLANES))
+            .filter(|base| list.contains(base));
+        for base in bases {
+            assert!(list.contains(&base.flattened()), "{base}");
+        }
     }
 
     /// Every setting's planes fit in a cube of the device.
