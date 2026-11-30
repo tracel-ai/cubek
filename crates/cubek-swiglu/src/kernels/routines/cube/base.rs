@@ -372,7 +372,7 @@ mod tests {
                 let (blueprint, grid) = CubeSwigluRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
                 assert!(
-                    store.holds_cube_run(blueprint.microkernel.run()),
+                    store.holds_cube_run(blueprint.microkernel.run(), problem.dim),
                     "{settings}"
                 );
                 let stage =

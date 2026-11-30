@@ -21,27 +21,28 @@ pub const PACKED_STORE_UNSERVED: Decline = Decline::Unserved {
     why: "a packed store writes one level of block scales along each row, whole words of them a row",
 };
 
-/// What a routine declines a packed store with on a device without plane instructions: the
-/// encoding calibrates each word of block scales across the lanes holding its blocks.
-pub const PACKED_STORE_NEEDS_PLANES: Decline = Decline::Unserved {
-    why: "a packed store calibrates its block scales across a plane's lanes, and this device has no plane instructions",
+/// What a routine declines a store that encodes its rows with on a device without plane
+/// instructions: the encoding calibrates its scales across the lanes holding their values.
+pub const ENCODED_STORE_NEEDS_PLANES: Decline = Decline::Unserved {
+    why: "a store that encodes its rows calibrates their scales across a plane's lanes, and this \
+          device has no plane instructions",
 };
 
-/// What a routine whose owners meet in no cube declines a packed store with: the cube is where a
-/// stage of its rows is encoded.
-pub const PACKED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
-    why: "a packed store encodes a cube's stage once its owners have written it, and this routine \
-          walks the launch's planes, which no cube holds",
+/// What a routine whose owners meet in no cube declines a store that encodes its rows with: the
+/// cube is where a stage of its rows is encoded.
+pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
+    why: "a store that encodes its rows encodes a cube's stage once its owners have written it, \
+          and this routine walks the launch's planes, which no cube holds",
 };
 
-/// How a producer stores the rows it computes: as its element, or packed under one level of block
-/// scales of `block` elements along each row, `scales_per_word` of them a word, as the lhs of a
-/// product reads them.
+/// How a producer stores the rows it computes: as its element, packed under one level of block
+/// scales of `block` elements along each row, `scales_per_word` of them a word, or as 8-bit
+/// floats under one scale a row, each as the lhs of a product reads it.
 ///
-/// It decides the space the producer runs over: a plain store's rows and row span are [`ROWS`] and
-/// [`WIDTH`]; a packed one's are the dimensions a packed matrix binds over, [`M`] and [`K`] each
-/// split into its blocks and the position inside one, so its output binds as a product's packed lhs
-/// does and the producer's own operands are restated over the same space.
+/// It decides the space the producer runs over: a plain or a scaled store's rows and row span are
+/// [`ROWS`] and [`WIDTH`]; a packed one's are the dimensions a packed matrix binds over, [`M`] and
+/// [`K`] each split into its blocks and the position inside one, so its output binds as a
+/// product's packed lhs does and the producer's own operands are restated over the same space.
 ///
 /// [`M`]: cubek_std::matmul_dimensions::M
 /// [`K`]: cubek_std::matmul_dimensions::K
@@ -56,6 +57,10 @@ pub enum RowStore {
         block: usize,
         scales_per_word: usize,
     },
+    /// Each row encoded as 8-bit floats under one scale the store calibrates over the whole row,
+    /// which the product applies outside its sum: a cube encodes whole rows, since no two cubes
+    /// write one scale.
+    Scaled,
 }
 
 /// What one owner of a cube holds in shared memory under a packed store: the elements of its row
@@ -85,11 +90,14 @@ impl RowStore {
     ///
     /// [`PACKED_STORE_UNSERVED`].
     pub fn packed(scheme: &QuantScheme, width: usize) -> Result<Self, Decline> {
-        let finest = scheme.finest();
-        let block = match (finest.size.extents[0], scheme.packing_dim()) {
+        let mut levels = scheme.levels();
+        let (Some(blocks), None) = (levels.next(), levels.next()) else {
+            return Err(PACKED_STORE_UNSERVED);
+        };
+        let block = match (blocks.size.extents[0], scheme.packing_dim()) {
             (BlockExtent::VALUE, _) => return Err(PACKED_STORE_UNSERVED),
             (BlockExtent::Values(block), Some(0))
-                if finest.size == BlockSize::new([block.get()]) && scheme.levels().count() == 1 =>
+                if blocks.size == BlockSize::new([block.get()]) =>
             {
                 block.get() as usize
             }
@@ -97,9 +105,9 @@ impl RowStore {
         };
         let store = Self::Packed {
             block,
-            scales_per_word: Field::of_scale(finest.dtype).per_word(),
+            scales_per_word: Field::of_scale(blocks.dtype).per_word(),
         };
-        match store.holds_cube_run(width) {
+        match store.holds_cube_run(width, width) {
             true => Ok(store),
             false => Err(PACKED_STORE_UNSERVED),
         }
@@ -109,7 +117,7 @@ impl RowStore {
     /// and the rows inside it.
     pub fn rows_dimensions(&self, rows: usize) -> Vec<(Dimension, usize)> {
         match self {
-            Self::Plain => vec![(ROWS, rows)],
+            Self::Plain | Self::Scaled => vec![(ROWS, rows)],
             Self::Packed { .. } => vec![(MB, 1), (ROWS, rows)],
         }
     }
@@ -122,7 +130,7 @@ impl RowStore {
     /// Where `extent` is not whole blocks: a store's every run is.
     pub fn width_dimensions(&self, extent: usize) -> Vec<(Dimension, usize)> {
         match self {
-            Self::Plain => vec![(WIDTH, extent)],
+            Self::Plain | Self::Scaled => vec![(WIDTH, extent)],
             Self::Packed { block, .. } => {
                 assert!(
                     extent.is_multiple_of(*block),
@@ -136,26 +144,27 @@ impl RowStore {
     /// The dimension a row is cut along between owners or cubes: [`WIDTH`], or its blocks.
     pub fn cut(&self) -> Dimension {
         match self {
-            Self::Plain => WIDTH,
+            Self::Plain | Self::Scaled => WIDTH,
             Self::Packed { .. } => KB,
         }
     }
 
     /// Whether a run of `elements` of a row is one an owner may write into a cube's stage: any,
-    /// or whole blocks, which the stage states the row in.
+    /// or whole blocks, which a packed stage states the row in.
     pub fn holds_owner_run(&self, elements: usize) -> bool {
         match self {
-            Self::Plain => true,
+            Self::Plain | Self::Scaled => true,
             Self::Packed { block, .. } => elements.is_multiple_of(*block),
         }
     }
 
-    /// Whether a run of `elements` of a row is one a cube may encode: any, or whole words of
-    /// block scales, since a word of scales is bound, read and written whole and no two cubes
-    /// write one.
-    pub fn holds_cube_run(&self, elements: usize) -> bool {
+    /// Whether a run of `elements` of a row of `row` elements is one a cube may encode: any, whole
+    /// words of block scales, since a word of scales is bound, read and written whole and no two
+    /// cubes write one, or the whole row, whose one scale no two cubes write.
+    pub fn holds_cube_run(&self, elements: usize, row: usize) -> bool {
         match self {
             Self::Plain => true,
+            Self::Scaled => elements == row,
             Self::Packed {
                 block,
                 scales_per_word,
@@ -163,17 +172,17 @@ impl RowStore {
         }
     }
 
-    /// Whether `hw` runs this store: every device a plain one, and a packed one where the device
-    /// has plane instructions, which its encoding calibrates a word of scales with, the lanes
-    /// holding its blocks meeting through the plane.
+    /// Whether `hw` runs this store: every device a plain one, and one that encodes its rows
+    /// where the device has plane instructions, which its encoding calibrates scales with, the
+    /// lanes holding their values meeting through the plane.
     ///
     /// # Errors
     ///
-    /// [`PACKED_STORE_NEEDS_PLANES`].
+    /// [`ENCODED_STORE_NEEDS_PLANES`].
     pub fn runs_on(&self, hw: &Hardware) -> Result<(), Decline> {
         let planes = hw.properties.features.plane.contains(Plane::Ops);
         match (self, planes) {
-            (Self::Packed { .. }, false) => Err(PACKED_STORE_NEEDS_PLANES),
+            (Self::Packed { .. } | Self::Scaled, false) => Err(ENCODED_STORE_NEEDS_PLANES),
             _ => Ok(()),
         }
     }
@@ -184,23 +193,25 @@ impl RowStore {
     pub fn owners_staged(&self, hw: &Hardware, owner: OwnerMemory) -> usize {
         match self {
             Self::Plain => usize::MAX,
-            Self::Packed { .. } => (hw.shared_memory_budget() / owner.bytes().max(1)).max(1),
+            Self::Packed { .. } | Self::Scaled => {
+                (hw.shared_memory_budget() / owner.bytes().max(1)).max(1)
+            }
         }
     }
 
-    /// The dimensions a kernel leaves to the launch: the rows of a plain store. A packed store's
-    /// scales vary along the rows, and the tile engine windows them through extents it knows at
-    /// expansion, so its rows are compiled in, as a product's packed lhs's are.
+    /// The dimensions a kernel leaves to the launch: the rows of a plain store. An encoding
+    /// store's scales vary along the rows, and the tile engine windows them through extents it
+    /// knows at expansion, so its rows are compiled in, as a product's packed lhs's are.
     pub fn dynamic_dimensions(&self) -> &'static [Dimension] {
         match self {
             Self::Plain => &[ROWS],
-            Self::Packed { .. } => &[],
+            Self::Packed { .. } | Self::Scaled => &[],
         }
     }
 
     /// The mask `partitioning`'s tiles put on `operand`'s row where they overhang it anywhere along
-    /// the dimensions it is stated over, or none where they do not: a plain row's lines are tested
-    /// against its width, which a dividing width never straddles; a packed row's edge spans its
+    /// the dimensions it is stated over, or none where they do not: a plain or a scaled row's lines
+    /// are tested against its width, which a dividing width never straddles; a packed row's edge spans its
     /// blocks and the position inside one, two dimensions no line can be tested along whole, so it
     /// binds one element at a time.
     pub fn mask<O: Copy + Eq>(
@@ -209,7 +220,7 @@ impl RowStore {
         partitioning: &Partitioning,
     ) -> Option<VectorRequirement<O>> {
         match self {
-            Self::Plain => partitioning
+            Self::Plain | Self::Scaled => partitioning
                 .overhangs(WIDTH)
                 .then(|| VectorRequirement::masked(operand, partitioning.space(), WIDTH)),
             Self::Packed { .. } => (partitioning.overhangs(KB) || partitioning.overhangs(KI))
@@ -221,26 +232,17 @@ impl RowStore {
     }
 
     /// The stage a cube writes its rows into first: none for a plain store, which writes them
-    /// straight out, or the cube's box over the dimensions a packed matrix binds over — the blocks
-    /// of the rows and the rows inside them, the blocks of the row and the position inside one —
-    /// each at the cube's extent along it. A dimension of the cube's box the packed output does not
-    /// run along, a batch entry the partitioning walks apart or the halves of a gated row, is left
-    /// out, as the encoding's window, which the stage must be, leaves it out.
+    /// straight out, or the cube's box over the dimensions the encoded output binds over — for a
+    /// packed matrix the blocks of the rows and the rows inside them, the blocks of the row and
+    /// the position inside one; for scaled rows the rows and the row span — each at the cube's
+    /// extent along it. A dimension of the cube's box the output does not run along, a batch entry
+    /// the partitioning walks apart or the halves of a gated row, is left out, as the encoding's
+    /// window, which the stage must be, leaves it out.
     pub fn cube_stage(&self, cube_box: &Space) -> CubeStage {
         match self {
             Self::Plain => CubeStage::Direct,
-            Self::Packed { .. } => {
-                let dimensions: Vec<(Dimension, usize)> = [MB, MI, KB, KI]
-                    .into_iter()
-                    .map(|dimension| match cube_box.contains(dimension) {
-                        true => (dimension, cube_box.extent(dimension)),
-                        false => (dimension, 1),
-                    })
-                    .collect();
-                CubeStage::Encoded {
-                    cube_box: Space::new(&dimensions),
-                }
-            }
+            Self::Packed { .. } => CubeStage::encoded(cube_box, &[MB, MI, KB, KI]),
+            Self::Scaled => CubeStage::encoded(cube_box, &[ROWS, WIDTH]),
         }
     }
 
@@ -249,16 +251,16 @@ impl RowStore {
     pub fn stage_bytes(&self, elements: usize, element: ElemType) -> usize {
         match self {
             Self::Plain => 0,
-            Self::Packed { .. } => elements * element.size(),
+            Self::Packed { .. } | Self::Scaled => elements * element.size(),
         }
     }
 
     /// `meta`, dense rows of `width` elements whose leading dims `leading` names, as the store
-    /// binds them: as they lie over `leading` then [`WIDTH`], or with the last dim split into the
-    /// blocks and the position inside one.
+    /// binds them: as they lie over `leading` then [`WIDTH`], or, packed, with the last dim split
+    /// into the blocks and the position inside one.
     pub fn restated(&self, meta: &Metadata, leading: &[Dimension]) -> (Metadata, Vec<Dimension>) {
         match self {
-            Self::Plain => (meta.clone(), [leading, &[WIDTH]].concat()),
+            Self::Plain | Self::Scaled => (meta.clone(), [leading, &[WIDTH]].concat()),
             Self::Packed { block, .. } => {
                 let shape = meta.shape();
                 let strides = meta.strides();
@@ -285,10 +287,27 @@ pub enum CubeStage {
     Encoded { cube_box: Space },
 }
 
+impl CubeStage {
+    /// A stage over `dimensions`, each at `cube_box`'s extent along it, or one wide where the box
+    /// does not run along it.
+    fn encoded(cube_box: &Space, dimensions: &[Dimension]) -> Self {
+        let dimensions: Vec<(Dimension, usize)> = dimensions
+            .iter()
+            .map(|&dimension| match cube_box.contains(dimension) {
+                true => (dimension, cube_box.extent(dimension)),
+                false => (dimension, 1),
+            })
+            .collect();
+        Self::Encoded {
+            cube_box: Space::new(&dimensions),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::quant::scheme::{QuantStore, QuantValue, ScaleDtype};
+    use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::Levels;
 
     /// A plain row its tiles overhang is masked at its width, which a width dividing it never
@@ -352,11 +371,14 @@ mod tests {
         );
         // Three blocks of 8-bit scales are part of a word.
         assert_eq!(RowStore::packed(&mxfp8, 96), Err(PACKED_STORE_UNSERVED));
-        let nvfp4 = scheme(QuantValue::E2M1, 16, ScaleDtype::UE4M3).per_tensor(ScaleDtype::F32);
+        let nvfp4 = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(0)).with_levels([
+            BlockScale::per_block([16], ScaleDtype::UE4M3),
+            BlockScale::per_tensor(ScaleDtype::F32),
+        ]);
         assert_eq!(RowStore::packed(&nvfp4, 2560), Err(PACKED_STORE_UNSERVED));
         let across = QuantScheme::default()
             .with_value(QuantValue::E4M3)
-            .per_block([32, 32], ScaleDtype::UE8M0)
+            .with_levels([BlockScale::per_block([32, 32], ScaleDtype::UE8M0)])
             .with_store(QuantStore::PackedU32(0));
         assert_eq!(RowStore::packed(&across, 2560), Err(PACKED_STORE_UNSERVED));
     }
@@ -374,17 +396,35 @@ mod tests {
         assert_eq!(packed.width_dimensions(256), vec![(KB, 8), (KI, 32)]);
         assert_eq!(packed.cut(), KB);
         assert!(packed.dynamic_dimensions().is_empty());
-        assert!(packed.holds_cube_run(128) && !packed.holds_cube_run(96));
+        assert!(packed.holds_cube_run(128, 2560) && !packed.holds_cube_run(96, 2560));
         assert!(packed.holds_owner_run(96) && !packed.holds_owner_run(48));
         assert_eq!(RowStore::Plain.width_dimensions(256), vec![(K, 256)]);
         assert_eq!(RowStore::Plain.dynamic_dimensions(), &[ROWS]);
-        assert!(RowStore::Plain.holds_cube_run(3) && RowStore::Plain.holds_owner_run(3));
+        assert!(RowStore::Plain.holds_cube_run(3, 9) && RowStore::Plain.holds_owner_run(3));
+    }
+
+    /// A scaled store states its rows as a plain one does but compiles them in, holds any owner
+    /// run, and a cube run only as the whole row, under the row's one scale.
+    #[test]
+    fn a_scaled_store_encodes_whole_rows_over_the_plain_space() {
+        let scaled = RowStore::Scaled;
+        assert_eq!(scaled.rows_dimensions(3), vec![(ROWS, 3)]);
+        assert_eq!(scaled.width_dimensions(256), vec![(WIDTH, 256)]);
+        assert_eq!(scaled.cut(), WIDTH);
+        assert!(scaled.dynamic_dimensions().is_empty());
+        assert!(scaled.holds_owner_run(3));
+        assert!(scaled.holds_cube_run(256, 256) && !scaled.holds_cube_run(128, 256));
+        let cube_box = Space::new(&[(ROWS, 4), (WIDTH, 256)]);
+        assert_eq!(
+            scaled.cube_stage(&cube_box),
+            CubeStage::Encoded { cube_box }
+        );
     }
 
     fn scheme(value: QuantValue, block: u8, scale: ScaleDtype) -> QuantScheme {
         QuantScheme::default()
             .with_value(value)
-            .per_block([block], scale)
+            .with_levels([BlockScale::per_block([block], scale)])
             .with_store(QuantStore::PackedU32(0))
     }
 }

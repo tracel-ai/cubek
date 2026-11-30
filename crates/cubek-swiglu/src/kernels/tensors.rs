@@ -9,7 +9,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Launcher, launch::Bound};
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{
-    ELEMENT_NOT_ON_DEVICE, PackedRows, PackedTensor, Placement, PlainTensor, TiledRows,
+    ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::{D, H, R, SwigluOperands};
@@ -45,7 +45,7 @@ pub const SWIGLU_OUTPUT_UNREAD: Decline = Decline::Unserved {
 /// width a tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`SwigluOutputBuffer`] the launch allocates, dense in the input's shape
-/// at half its width, or a [`PackedRows`] or a [`TiledRows`] the caller allocates, which the
+/// at half its width, or a [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the
 /// launch encodes the gated rows into or writes them into the tiles of.
 ///
 /// [`SwigluWorkItem::width`]: cubek_microkernel::swiglu::SwigluWorkItem::width
@@ -162,25 +162,26 @@ impl SwigluTensors {
     }
 }
 
-impl SwigluTensors<PackedRows> {
-    /// The gate of `both`, encoded into `out`, a packed `[rows, d]` matrix over a product's lhs
-    /// dimensions the caller allocated under one level of block scales along each row. The gated
-    /// rows are staged in each cube's shared memory, dense, and encoded from there.
+impl SwigluTensors<EncodedRows> {
+    /// The gate of `both`, encoded into `out`, a quantized `[rows, d]` matrix over a product's lhs
+    /// dimensions the caller allocated, packed under one level of block scales along each row or
+    /// 8-bit floats under one scale a row. The gated rows are staged in each cube's shared
+    /// memory, dense, and encoded from there.
     ///
     /// # Errors
     ///
-    /// As [`SwigluTensors::new`], and what [`PackedRows::new`] declines of `out`.
-    pub fn packed(client: &Client, both: PlainTensor, out: PackedTensor) -> Result<Self, Decline> {
+    /// As [`SwigluTensors::new`], and what [`EncodedRows::new`] declines of `out`.
+    pub fn encoded(client: &Client, both: PlainTensor, out: StoredTensor) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
         let [rows, dim] = rows_and_dim(&shape);
-        let out = PackedRows::new(out, rows, dim)?;
+        let out = EncodedRows::new(out, rows, dim)?;
         let input = SwigluInput::new(client, both, shape);
         let (placement, store) = (Placement::dense_rows(input.dim), out.store());
         Ok(input.with_out(out, placement, store))
     }
 
-    /// The input bound as `blueprint` states it, on `grid`, and the output as one tile of its
-    /// words under their scales ([`PackedRows::bind`]).
+    /// The input bound as `blueprint` states it, on `grid`, and the output under its scales
+    /// ([`EncodedRows::bind`]).
     ///
     /// # Errors
     ///

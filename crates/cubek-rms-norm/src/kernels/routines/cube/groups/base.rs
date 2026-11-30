@@ -320,7 +320,7 @@ mod tests {
     /// instructions, which its encoding meets through, it declines.
     #[test]
     fn a_packed_store_takes_the_groups_its_stage_fits() {
-        use cubek_microkernel::row_store::{PACKED_STORE_NEEDS_PLANES, RowStore};
+        use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_PLANES, RowStore};
         let store = RowStore::Packed {
             block: 32,
             scales_per_word: 4,
@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(
             CubeGroupsRmsNormRoutine::prepare(&devices::wgpu_no_subgroups(), &problem, &settings)
                 .err(),
-            Some(PACKED_STORE_NEEDS_PLANES)
+            Some(ENCODED_STORE_NEEDS_PLANES)
         );
     }
 }
