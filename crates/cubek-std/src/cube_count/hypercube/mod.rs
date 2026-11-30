@@ -8,5 +8,5 @@ mod sm_allocation;
 pub use blueprint::HypercubeBlueprint;
 pub use cube_count::*;
 pub use cube_mapping::{CubeMapping, CubeMappingLaunch, cube_mapping_launch};
-pub use global_order::{GlobalOrder, swizzle};
+pub use global_order::GlobalOrder;
 pub use sm_allocation::SmAllocation;

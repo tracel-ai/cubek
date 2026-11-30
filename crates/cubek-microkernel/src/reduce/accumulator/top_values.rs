@@ -24,7 +24,7 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopValues<Acc, N, K
     }
 
     fn value_line(acc: &Self, slot: usize) -> Vector<Acc, N> {
-        acc.values[slot]
+        acc.value(slot)
     }
 
     fn index_line(_acc: &Self, _slot: usize) -> Vector<u32, N> {
@@ -32,7 +32,7 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopValues<Acc, N, K
     }
 
     fn set_line(acc: &mut Self, slot: usize, value: Vector<Acc, N>, _index: Vector<u32, N>) {
-        acc.values[slot] = value;
+        acc.set_slot(slot, value);
     }
 
     /// Every lane's list inserted into one one-lane list, best first.
@@ -44,14 +44,14 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopValues<Acc, N, K
         for lane in 0..N::value() {
             #[unroll(unrolled)]
             for slot in 0..k {
-                best.insert(Vector::new(acc.values[slot].extract(lane)), monoid);
+                best.insert(Vector::new(acc.value(slot).extract(lane)), monoid);
             }
         }
 
         let mut kept_values = Array::new(k);
         #[unroll]
         for slot in 0..k {
-            kept_values[slot] = Vector::new(best.values[slot].extract(0usize));
+            kept_values[slot] = Vector::new(best.value(slot).extract(0usize));
         }
         TopValues::<Acc, N, K>::new(kept_values)
     }

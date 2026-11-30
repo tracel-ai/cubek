@@ -206,9 +206,9 @@ impl ConvTensors {
         let masked: Vec<_> = (out_axes.into_iter())
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
-        out.spec = match blueprint.masks_out && !out.spec.is_checked() {
-            true => out.spec.boundaries(&masked),
-            false => out.spec,
+        out = match blueprint.masks_out && !out.spec().is_checked() {
+            true => out.with_boundaries(&masked)?,
+            false => out,
         };
         let (input, rhs) = (input.build()?, rhs.build()?);
         let bias = self

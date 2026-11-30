@@ -14,7 +14,7 @@ use cubek_std::layout::{
     Fragments, fragments, fragments_of, is_dense, is_nonoverlapping, one_matrix,
 };
 
-use cubek_microkernel::matmul::MatmulBlocks;
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulLayout};
 
 /// A float operand as the routines read it: cubecl's binding of its buffer, and the element it
 /// holds. Every view below reads the same buffer under other dims, so a launch states its problem
@@ -157,13 +157,27 @@ impl PlainTensor {
         Self::new(self.bound_as(meta), self.elem)
     }
 
-    /// This view at `rank` dims, the ones it lacks leading ones of one, which broadcast: the same
-    /// buffer. A view already as long is unchanged.
+    /// This view at `rank` logical dims, the ones it lacks leading ones of one, which broadcast:
+    /// the same buffer, in the tiles it is stored in. A view already as long is unchanged.
     pub fn broadcast_to(&self, rank: usize) -> Self {
-        let (shape, strides) = (&self.binding.shape, &self.binding.strides);
-        let missing = rank.saturating_sub(shape.len());
-        let lead = |dims: &[usize]| [&vec![1; missing][..], dims].concat();
-        self.viewed(Metadata::new(lead(shape), lead(strides)))
+        let mut meta = self.meta();
+        let held = meta
+            .logical_rank()
+            .expect("a binding's tiling describes its own rank");
+        let (leading, extent, stride) = (0, 1, 1);
+        for _ in held..rank {
+            meta.insert(leading, extent, stride);
+        }
+        self.viewed(meta)
+    }
+
+    /// Its alignment as a product reads it laid as `layout`: in tiles, the tile it is stored in,
+    /// which its strides, being the tiles', do not state.
+    pub fn buffer_alignment(&self, layout: MatmulLayout) -> ElemAlignment {
+        match self.is_tiled() {
+            true => self.elem_alignment(),
+            false => layout.buffer_alignment(&self.binding.shape, &self.binding.strides),
+        }
     }
 
     /// This view's last two dims swapped, over the same buffer.

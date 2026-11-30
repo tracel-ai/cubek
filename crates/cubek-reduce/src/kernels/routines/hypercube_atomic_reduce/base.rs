@@ -150,7 +150,7 @@ impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRo
     type Out = AtomicOut;
 
     fn out_arg(out: Bound) -> AtomicOut {
-        let (spec, lane_count) = (out.spec.clone(), out.vector_size);
+        let (spec, lane_count) = (out.spec().clone(), out.vector_size());
         AccumulateArgLaunch::new(out.tensor(), lane_count, spec)
     }
 

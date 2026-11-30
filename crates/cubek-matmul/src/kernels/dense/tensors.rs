@@ -91,10 +91,11 @@ pub const MATMUL_TABLE_NOT_U32: Decline = Decline::Unserved {
 };
 
 /// A stack a table does not fit: under [`MatmulIndex::Slab`], other than `[slabs, k, n]` for the
-/// table's slabs; under [`MatmulIndex::RunOfK`], other than one `[k, n]` matrix.
+/// table's slabs with its slab dim stored as one dim of its buffer; under
+/// [`MatmulIndex::RunOfK`], other than one `[k, n]` matrix.
 pub const MATMUL_STACK_NOT_THE_TABLES: Decline = Decline::Unserved {
-    why: "a product reading a table reads the stack its index names: the table's slabs, or one \
-          matrix it reads runs of",
+    why: "a product reading a table reads the stack its index names: the table's slabs, their dim \
+          stored as one dim of its buffer, or one matrix it reads runs of",
 };
 
 /// Row group ends that are not one `u32` end per row group, as the entries are one slab.
@@ -600,22 +601,26 @@ impl MatmulTensors {
         }
     }
 
-    /// Whether `rhs` is the stack `index` reads: `[slabs, k, n]`, or one `[k, n]` every batch
-    /// reads a run of.
+    /// Whether `rhs` is the stack `index` reads: `[slabs, k, n]`, its slab dim stored as one dim
+    /// of its buffer, or one `[k, n]` every batch reads a run of.
     ///
     /// # Errors
     ///
     /// [`MATMUL_STACK_NOT_THE_TABLES`].
     fn admit_stack(rhs: &PlainTensor, index: MatmulIndex) -> Result<(), Decline> {
         match (index, rhs.shape().as_slice()) {
-            (MatmulIndex::Slab { slabs, .. }, [stacked, _, _]) if *stacked == slabs => Ok(()),
+            (MatmulIndex::Slab { slabs, .. }, [stacked, _, _])
+                if *stacked == slabs && rhs.binding.tiling.fragments(3)[0] == 1 =>
+            {
+                Ok(())
+            }
             (MatmulIndex::RunOfK, [_, _]) => Ok(()),
             _ => Err(MATMUL_STACK_NOT_THE_TABLES),
         }
     }
 
     /// The one `[k, n]` matrix of `rhs` a batch contracts against: a stacked rhs's first slab,
-    /// at the slab's strides, or the rhs itself.
+    /// at the slab's strides and in the tiles it is stored in, or the rhs itself.
     ///
     /// # Assumptions
     ///
@@ -627,10 +632,11 @@ impl MatmulTensors {
         }
     }
 
-    /// A stacked rhs's first `[k, n]` slab, at the slab's strides.
+    /// A stacked rhs's first `[k, n]` slab, at the slab's strides and in the tiles it is stored in.
     fn first_slab(rhs: &PlainTensor) -> PlainTensor {
-        let (shape, strides) = (&rhs.binding.shape, &rhs.binding.strides);
-        rhs.viewed(Metadata::new(shape[1..].to_vec(), strides[1..].to_vec()))
+        let mut slab = rhs.meta();
+        slab.remove(0);
+        rhs.viewed(slab)
     }
 
     /// `operand` as a product beside a packed input reads it, along `dimensions` and `k` deep: a
@@ -859,7 +865,7 @@ impl MatmulTensors {
         let out = self.output_through_table(out)?;
         blueprint
             .partitioning
-            .check_masked_where_overhanging(&out.spec)?;
+            .check_masked_where_overhanging(out.spec())?;
         Ok(MatmulBinding {
             launcher,
             lhs,
@@ -1169,7 +1175,6 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         let problem = self
             .out
             .problem(&lhs.broadcast_to(rank), &matrix.broadcast_to(rank));
-        let (shape, strides) = (&rhs.binding.shape, &rhs.binding.strides);
         let rhs_layout = match problem.layouts.rhs {
             MatmulLayout::Strided => Self::stacked_layout(&matrix),
             layout => layout,
@@ -1190,7 +1195,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 ..problem.layouts
             },
             buffer_alignments: MatmulOperands {
-                rhs: rhs_layout.buffer_alignment(shape, strides),
+                rhs: rhs.buffer_alignment(rhs_layout),
                 ..problem.buffer_alignments
             },
             index: Some(table.index()),
@@ -2021,6 +2026,7 @@ mod tests {
     use cubecl::ir::FloatKind;
     use cubecl::quant::scheme::{QuantScheme, QuantStore};
     use cubecl::tile::layout::ElemAlignment;
+    use cubecl::zspace::Tiling;
     use cubek_test_utils::client;
 
     /// A stack's alignment over the order its buffer steps, as a problem derives it from the
@@ -2049,6 +2055,23 @@ mod tests {
             .buffer_alignment(&shape, &strides);
             assert_eq!(bound, derived, "slabs at {strides:?}");
         }
+    }
+
+    /// A matrix in tiles broadcast to more dims gains leading dims of one ahead of its tiles: a
+    /// `[128, 96]` matrix in `8 × 8` tiles, stored as four dims, is `[1, 1, 128, 96]` at rank four,
+    /// not left as it is for already holding four.
+    #[test]
+    fn a_matrix_in_tiles_broadcasts_by_its_logical_dims() {
+        let tiling = Tiling::from_physical_dims(&[&[0usize, 2][..], &[1, 3]]).expect("listed dims");
+        let in_tiles = zeros(&[128 * 96], F32).viewed(
+            Metadata::new(vec![16, 12, 8, 8], vec![768, 64, 8, 1])
+                .with_tiling(tiling)
+                .expect("a matrix in tiles"),
+        );
+        let broadcast = in_tiles.broadcast_to(4);
+
+        assert_eq!(broadcast.shape().to_vec(), [1, 1, 128, 96]);
+        assert!(broadcast.is_tiled());
     }
 
     /// A row rhs with a pitch along `K` has one alignment whichever order binds it: its buffer
@@ -2110,6 +2133,30 @@ mod tests {
             entries,
             groups: None,
         }
+    }
+
+    /// A stack whose slab dim is stored as two dims of its buffer, its slabs in pairs, declines:
+    /// no one stride steps from a slab to the next.
+    #[test]
+    fn a_stack_storing_its_slab_dim_in_two_dims_declines() {
+        let tiling =
+            Tiling::from_physical_dims(&[&[0usize, 3][..], &[1, 4], &[2]]).expect("listed dims");
+        let stack = zeros(&[4 * 8 * 16], F32).viewed(
+            Metadata::new(vec![2, 4, 16, 2, 2], vec![256, 64, 4, 2, 1])
+                .with_tiling(tiling)
+                .expect("a stack in pieces"),
+        );
+        let declined = MatmulTensors::indexed(
+            &client(),
+            zeros(&[2, 1, 8], F32),
+            StoredTensor::plain(stack),
+            four_slabs(zeros(&[2], U32)),
+            zeros(&[2, 1, 16], F32),
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_STACK_NOT_THE_TABLES));
     }
 
     #[test]
