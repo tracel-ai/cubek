@@ -14,7 +14,7 @@ use cubek_std::layout::{
     Fragments, fragments, fragments_of, is_dense, is_nonoverlapping, one_matrix,
 };
 
-use cubek_microkernel::matmul::MatmulBlocks;
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulLayout};
 
 /// A float operand as the routines read it: cubecl's binding of its buffer, and the element it
 /// holds. Every view below reads the same buffer under other dims, so a launch states its problem
@@ -160,10 +160,23 @@ impl PlainTensor {
     /// This view at `rank` logical dims, the ones it lacks leading ones of one, which broadcast:
     /// the same buffer, in the tiles it is stored in. A view already as long is unchanged.
     pub fn broadcast_to(&self, rank: usize) -> Self {
-        let meta = self.meta();
-        match meta.is_tiled() {
-            false => self.viewed(Self::led(&meta, rank)),
-            true => self.viewed(Self::led_in_tiles(&meta, rank)),
+        let mut meta = self.meta();
+        let held = meta
+            .logical_rank()
+            .expect("a binding's tiling describes its own rank");
+        let (leading, extent, stride) = (0, 1, 1);
+        for _ in held..rank {
+            meta.insert(leading, extent, stride);
+        }
+        self.viewed(meta)
+    }
+
+    /// Its alignment as a product reads it laid as `layout`: in tiles, the tile it is stored in,
+    /// which its strides, being the tiles', do not state.
+    pub fn buffer_alignment(&self, layout: MatmulLayout) -> ElemAlignment {
+        match self.is_tiled() {
+            true => self.elem_alignment(),
+            false => layout.buffer_alignment(&self.binding.shape, &self.binding.strides),
         }
     }
 
@@ -563,38 +576,6 @@ impl From<&PlainTensor> for Placement {
 pub const ELEMENT_NOT_ON_DEVICE: Decline = Decline::Unserved {
     why: "the device's runtime does not compute in this element and store it in a buffer",
 };
-
-impl PlainTensor {
-    /// `meta`, a view in rows, at `rank` dims, leading ones of one added.
-    fn led(meta: &Metadata, rank: usize) -> Metadata {
-        let missing = rank.saturating_sub(meta.shape.len());
-        let lead = |dims: &[usize]| [&vec![1; missing][..], dims].concat();
-        Metadata::new(lead(&meta.shape), lead(&meta.strides))
-    }
-
-    /// `meta`, a view in tiles, at `rank` logical dims, leading ones of one added ahead of its
-    /// pieces.
-    fn led_in_tiles(meta: &Metadata, rank: usize) -> Metadata {
-        let logical = meta
-            .logical_rank()
-            .expect("a binding's tiling describes its own rank");
-        let missing = rank.saturating_sub(logical);
-        let lead = |dims: &[usize]| [&vec![1; missing][..], dims].concat();
-        let pieces = meta.tiling.physical_dims(logical);
-        let dims: Vec<Vec<usize>> = (0..missing)
-            .map(|dim| vec![dim])
-            .chain(
-                pieces
-                    .iter()
-                    .map(|dim| dim.iter().map(|&piece| piece + missing).collect()),
-            )
-            .collect();
-        let tiling = Tiling::from_physical_dims(&dims).expect("leading dims ahead of its pieces");
-        Metadata::new(lead(&meta.shape), lead(&meta.strides))
-            .with_tiling(tiling)
-            .expect("the tiling lists every dim")
-    }
-}
 
 #[cfg(test)]
 mod tests {
