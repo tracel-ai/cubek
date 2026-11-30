@@ -4,7 +4,7 @@ use crate::kernels::space::{BATCH, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W};
 use cubecl::prelude::*;
 use cubecl::tile::procedural::{
     AffineCoordinate, Constant, DivGuard, Factors, Phase, Procedural, Reads, Recipe, Sum,
-    TapSupport, affine_along, sum_of,
+    TapSupport,
 };
 use cubecl::tile::{Dimension, Partitioning, Tile};
 use cubecl_common::Ratio;
@@ -89,8 +89,8 @@ fn tap_distance<E: Float>(
     #[comptime] source: Rational,
     #[comptime] radius: usize,
 ) -> TapDistance<E> {
-    sum_of(
-        affine_along(tap, E::new(-(radius as f64)), E::new(1.0)),
+    Sum::of(
+        AffineCoordinate::along(tap, E::new(-(radius as f64)), E::new(1.0)),
         Phase::<E> {
             coefficient: E::new(-1.0),
             numerator_scale: comptime!(source.scale as u32),

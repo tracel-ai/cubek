@@ -1,8 +1,3 @@
-/// The zigzag a swizzled order walks, which is a walk's own arithmetic and lives with the
-/// walk ([`cubecl::tile::space::swizzle`](fn@cubecl::tile::space::swizzle)). Re-exported here because [`GlobalOrder`]'s swizzle arms
-/// are its one caller in this crate.
-pub use cubecl::tile::space::swizzle;
-
 #[derive(Default, Copy, Clone, Debug, Hash, PartialEq, Eq)]
 /// Describes the global traversal order as flattened cube position increases.
 ///
