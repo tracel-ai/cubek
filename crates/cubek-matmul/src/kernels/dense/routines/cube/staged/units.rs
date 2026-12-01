@@ -95,6 +95,12 @@ impl CubeStagedMatmulRoutine {
         ((8, 2), (4, 1)),
     ];
 
+    /// The rings the boxes reading the other input where it lies race: one stage, and one
+    /// stage with each step's unstaged input loaded a step ahead of its contraction. The lead
+    /// gains on some boxes and loses on others ([`Prefetch::StepAhead`](cubecl::tile::stage::Prefetch::StepAhead)),
+    /// so neither is chosen ahead of a measurement.
+    const PACKED_IN_PLACE_RINGS: [StageRing; 2] = [StageRing::SINGLE, StageRing::SINGLE_STEP_AHEAD];
+
     /// Boxes against a packed input one step of `M` and `N` a plane, which holds every row of a
     /// product of a handful of rows, on planes side by side along `N`. A box no taller than the
     /// rows leaves no instruction idle, and a narrow one puts many cubes on the rhs, which so
@@ -176,7 +182,8 @@ impl CubeStagedMatmulRoutine {
     /// a device without a copy engine, the boxes staged as stored (`STORED`), all with their cubes in
     /// the grid's order. Last, on a device whose units load the 8-bit values they contract
     /// themselves, the boxes that read the lhs where it lies
-    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one stage at a time, at every
+    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one stage at a time, the unstaged
+    /// input loaded as it is contracted or a step ahead ([`PACKED_IN_PLACE_RINGS`](Self::PACKED_IN_PLACE_RINGS)), at every
     /// count of steps, in the grid's order and in strips along `M` ([`CUBE_STRIPS`]): cubes that run
     /// together then share the lhs's rows.
     ///
@@ -214,12 +221,12 @@ impl CubeStagedMatmulRoutine {
         let lhs_in_place = Self::PACKED_IN_PLACE_BOXES
             .into_iter()
             .flat_map(|(steps, planes)| {
-                Self::PACKED_STAGE_STEPS.map(|stage_steps| {
-                    CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
+                Self::PACKED_IN_PLACE_RINGS.map(|ring| {
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, ring)
                         .staging(StagedOperands::Rhs)
-                        .stage_steps(stage_steps)
                 })
             })
+            .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)))
             .flat_map(|microkernel| {
                 [CubeOrder::RowMajor, along_m].map(|cube_order| CubeStagedMatmulRoutineSettings {
                     microkernel,

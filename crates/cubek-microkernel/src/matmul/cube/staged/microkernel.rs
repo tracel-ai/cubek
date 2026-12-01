@@ -1,14 +1,20 @@
 use super::base::CubeStagedDrain;
 use crate::matmul::cube::CubeStagedStore;
 use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_fragment_microkernel};
+use crate::matmul::plane::{PlaneStep, plane_step};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
+use cubecl::ir::Scope;
 use cubecl::tile::launch::{
     OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
 };
-use cubecl::tile::stage::{AsyncStage, AsyncStageExpand, OperandPair, Role, StagedOperands};
+use cubecl::tile::ops::matmul::Side;
+use cubecl::tile::stage::{
+    AsyncStage, AsyncStageExpand, OperandPair, Role, SlotExpand, StagedOperands, StepContractor,
+};
 use cubecl::tile::{
-    Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
+    Dimension, Instruction, Region, RegionExpand, Scratch, Semiring, StageStorage, Stages, Tile,
+    TileExpand, Walk,
 };
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;
@@ -34,6 +40,21 @@ pub struct CubeStagedWalk {
 }
 
 impl CubeStagedWalk {
+    /// The side of the product its stages do not hold, read where it lies.
+    ///
+    /// # Panics
+    ///
+    /// Where its stages hold both inputs.
+    pub fn unstaged_side(&self) -> Side {
+        match self.staged {
+            StagedOperands::Lhs => Side::Rhs,
+            StagedOperands::Rhs => Side::Lhs,
+            StagedOperands::Both => {
+                panic!("CubeStagedWalk: a walk staging both inputs reads none where it lies")
+            }
+        }
+    }
+
     /// The element the fill decodes its packed inputs into, which their stages hold: `None` where
     /// it stages every input as it lies.
     pub fn decoded(&self) -> Option<ElemType> {
@@ -407,14 +428,140 @@ pub fn cube_staged_sum_microkernel(
         walk.decoded(),
     );
 
-    stages.walk(run, walk.ring.prefetch, |slot, stage| {
-        let sum_stage = sum.at(stage);
-        slot.consume(|a_stage, b_stage| {
-            CubeStagedWalk::contract_stage(stage, &sum_stage, a_stage, b_stage, walk);
-        });
-    });
+    let contractor = CubeStagedStepContractor::new(sum, walk);
+    stages.walk_steps(run, walk.ring.prefetch, contractor);
 
     stages.free();
+}
+
+/// What a cube's planes contract of each stage of the walk ([`StepContractor`]): the stage
+/// whole, each plane through the plane microkernel; or, where the stages hold one operand and
+/// the other is read where it lies, each plane's steps of `K` one at a time, unrolled, so the
+/// walk can load a step's unstaged factor into fragments a step ahead.
+#[derive(CubeType)]
+#[allow(dead_code)] // Read through its expand, by the walk.
+struct CubeStagedStepContractor {
+    sum: Tile,
+    #[cube(comptime)]
+    walk: CubeStagedWalk,
+}
+
+#[cube]
+impl CubeStagedStepContractor {
+    fn new(sum: &Tile, #[comptime] walk: CubeStagedWalk) -> CubeStagedStepContractor {
+        CubeStagedStepContractor {
+            sum: sum.clone(),
+            walk,
+        }
+    }
+
+    /// The stage at `stage`, `a_stage · b_stage`, contracted whole.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn contract_whole(&self, stage: &Region, a_stage: &Tile, b_stage: &Tile) {
+        let sum_stage = self.sum.at(stage);
+        CubeStagedWalk::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
+    }
+
+    /// The steps of `K` this unit's planes take of the stage at `stage`, in order.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn step_count(&self, stage: &Region) -> comptime_type!(usize) {
+        let mut count = comptime!(0usize);
+        for plane in stage.walk().unrolled() {
+            for _ in plane.walk().unrolled() {
+                comptime!(count += 1);
+            }
+        }
+        comptime!(count)
+    }
+
+    /// The steps [`step_count`](Self::step_count) counts, out of `a` and `b` placed at `stage`.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn steps_of(&self, stage: &Region, a: &Tile, b: &Tile) -> Sequence<PlaneStep> {
+        let sum_stage = self.sum.at(stage);
+        let mut steps = Sequence::<PlaneStep>::new();
+        for plane in stage.walk().unrolled() {
+            let (sum, a, b) = (sum_stage.at(&plane), a.at(&plane), b.at(&plane));
+            for step in plane.walk().unrolled() {
+                steps.push(plane_step(&step, &sum, &a, &b, self.walk.reads));
+            }
+        }
+        steps
+    }
+
+    /// The factor read where it lies of step `index`, loaded into its fragments.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn load_step(&self, stage: &Region, a: &Tile, b: &Tile, #[comptime] index: usize) -> Tile {
+        let steps = self.steps_of(stage, a, b);
+        let step = steps.index(index);
+        let unstaged = comptime!(self.walk.unstaged_side());
+        step.sum.factor_fragments(&step.lhs, &step.rhs, unstaged)
+    }
+
+    /// Step `index` contracted, its unstaged factor's fragments `held`.
+    #[allow(dead_code)] // Reached through its expand, from the walk.
+    fn contract_step(
+        &self,
+        stage: &Region,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] index: usize,
+        held: &Tile,
+    ) {
+        let steps = self.steps_of(stage, a, b);
+        let step = steps.index(index);
+        let unstaged = comptime!(self.walk.unstaged_side());
+        let mut sum = step.sum.clone();
+        match unstaged {
+            Side::Lhs => {
+                let rhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs);
+                sum.mma(held, &rhs)
+            }
+            Side::Rhs => {
+                let lhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs);
+                sum.mma(&lhs, held)
+            }
+        }
+    }
+}
+
+impl StepContractor for CubeStagedStepContractorExpand {
+    fn contract_stage(
+        &mut self,
+        scope: &Scope,
+        slot: &mut SlotExpand<OperandPair>,
+        region: &RegionExpand,
+    ) {
+        slot.__expand_consume_method(scope, |scope, a, b| {
+            self.__expand_contract_whole_method(scope, region, a, b)
+        });
+    }
+
+    fn steps(&mut self, scope: &Scope, region: &RegionExpand) -> usize {
+        self.__expand_step_count_method(scope, region)
+    }
+
+    fn load(
+        &mut self,
+        scope: &Scope,
+        lhs: &TileExpand,
+        rhs: &TileExpand,
+        region: &RegionExpand,
+        step: usize,
+    ) -> TileExpand {
+        self.__expand_load_step_method(scope, region, lhs, rhs, step)
+    }
+
+    fn contract(
+        &mut self,
+        scope: &Scope,
+        lhs: &TileExpand,
+        rhs: &TileExpand,
+        region: &RegionExpand,
+        step: usize,
+        held: TileExpand,
+    ) {
+        self.__expand_contract_step_method(scope, region, lhs, rhs, step, &held)
+    }
 }
 
 /// What a cube's compute planes issue on each stage of a plane group MMA's walk: every plane
