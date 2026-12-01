@@ -189,10 +189,14 @@ impl ConvProblem {
     ///
     /// # Errors
     ///
-    /// [`ConvDecline::Unflattenable`] for flattened positions in an operation other than a forward,
-    /// or over one spatial dim, which has nothing to flatten.
+    /// [`ConvDecline::Unflattenable`] for flattened positions in an operation other than a forward
+    /// or a weight backward, or over one spatial dim.
     pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
-        let flattenable = self.operation == ConvolutionOperation::Forward && self.spatial.len() > 1;
+        let flattens = matches!(
+            self.operation,
+            ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight
+        );
+        let flattenable = flattens && self.spatial.len() > 1;
         if flatten == ConvFlatten::Flattened && !flattenable {
             return Err(ConvDecline::Unflattenable.into());
         }

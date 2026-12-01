@@ -336,6 +336,25 @@ mod cube {
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 
+    // The batch and the output positions flattened into one contracted dimension, its last step
+    // cut short where they do not fill it.
+    cube_flattened! {
+        weight_grad_flattened, BackwardWeight;
+        whole_channels: conv(2, (64, 64), [4, 12], [3, 3], SAME);
+        stride_2: conv(2, (64, 32), [6, 20], [3, 3], STRIDE_2);
+        dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
+        no_padding: conv(2, (32, 32), [5, 12], [3, 3], VALID);
+        overhang_channels_and_filters: conv(2, (40, 48), [9, 11], [5, 3], window([1, 1], [2, 1], [1, 1]));
+        batch_3_odd_map: conv(3, (32, 16), [5, 7], [3, 3], SAME);
+        narrow_map: conv(2, (32, 16), [6, 3], [3, 3], SAME);
+        channels_first: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        padded_out_grad: conv(2, (64, 30), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Padded);
+        gapped_out_grad: conv(2, (64, 32), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Gapped);
+        offset: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::Offset);
+        groups_2: conv(2, (64, 64), [4, 12], [3, 3], SAME).groups(2);
+        conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
+    }
+
     cube! {
         weight_grad_groups, BackwardWeight;
         groups_2_of_32: conv(2, (64, 64), [4, 12], [3, 3], SAME).groups(2);

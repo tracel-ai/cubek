@@ -43,28 +43,33 @@ impl ConvFreeDimensions {
 }
 
 /// The contracted dimensions a box walks whole. `beside` fills a step of the contraction where `k`
-/// alone is shorter than the instruction's `k`.
+/// alone is shorter than the instruction's `k`. A weight backward that flattens its batch and
+/// output positions into `k` has none beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvContractedDimensions {
     pub outer: Vec<Dimension>,
-    pub beside: Dimension,
+    pub beside: Option<Dimension>,
     pub k: Dimension,
 }
 
 impl ConvContractedDimensions {
     /// The dimensions in the order a box walks them.
     pub fn in_order(&self) -> Vec<Dimension> {
-        [&self.outer[..], &[self.beside, self.k]].concat()
+        [&self.outer[..], self.beside.as_slice(), &[self.k]].concat()
     }
 
-    /// The last two of `dimensions` as the one beside `k` and `k`, the rest outer.
+    /// The last of `dimensions` as `k`, the one before it beside `k` and the rest outer.
     pub fn split(dimensions: &[Dimension]) -> Self {
-        let [outer @ .., beside, k] = dimensions else {
-            panic!("a convolution contracts a beside and a k dimension");
+        let [before @ .., k] = dimensions else {
+            panic!("a convolution contracts a k dimension");
+        };
+        let (outer, beside) = match before {
+            [outer @ .., beside] => (outer.to_vec(), Some(*beside)),
+            [] => (Vec::new(), None),
         };
         Self {
-            outer: outer.to_vec(),
-            beside: *beside,
+            outer,
+            beside,
             k: *k,
         }
     }

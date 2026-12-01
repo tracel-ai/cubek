@@ -94,14 +94,17 @@ impl ConvTiles {
     }
 
     /// The edge of the innermost box along each dimension.
-    fn leaf_block(&self) -> [(Dimension, usize); 4] {
+    fn leaf_block(&self) -> Vec<(Dimension, usize)> {
         let dimensions = self.roles.dimensions();
+        let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
         [
             (dimensions.m, self.instruction.rows),
             (dimensions.n, self.instruction.columns),
-            (self.roles.contracted.beside, self.step.beside()),
-            (dimensions.k, self.step.cells()),
         ]
+        .into_iter()
+        .chain(beside)
+        .chain([(dimensions.k, self.step.cells())])
+        .collect()
     }
 
     /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, in
@@ -174,7 +177,7 @@ impl ConvTiles {
             .iter()
             .map(|&dimension| {
                 let extent = problem.extent(dimension);
-                match (dimension == beside, dimension == k) {
+                match (Some(dimension) == beside, dimension == k) {
                     (true, _) => extent.next_multiple_of(self.step.beside()),
                     (_, true) => extent.next_multiple_of(self.step.cells()),
                     _ => extent,
