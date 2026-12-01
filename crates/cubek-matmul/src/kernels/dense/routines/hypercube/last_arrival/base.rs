@@ -104,7 +104,7 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// `partitioning` with one cube's box stretched to its run of the line: the tiles' steps of
     /// the walk, end to end, shared between `cubes`, the longest run as one tile's contraction.
     /// The walk steps `K`, or its blocks in a block-split space, whose blocks a cube holds whole.
-    fn one_run(partitioning: &MatmulPartitioning, cubes: usize) -> MatmulPartitioning {
+    pub(crate) fn one_run(partitioning: &MatmulPartitioning, cubes: usize) -> MatmulPartitioning {
         let space = partitioning.as_tile().space();
         let (boxes_m, boxes_n) = partitioning.cubes();
         let batches: usize = partitioning

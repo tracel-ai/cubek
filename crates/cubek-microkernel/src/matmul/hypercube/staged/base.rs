@@ -206,7 +206,13 @@ impl Microkernel for HypercubeStagedMicrokernel {
 impl HypercubeStagedMicrokernel {
     /// Add to `estimate`'s staging the carry its cubes meet at, one cube's box of it covering
     /// `cells` of the output: the cube reads them and writes them back, in the sum's element of
-    /// `item`, in its planes' runs of the output. Nothing where `estimate` has no staging.
+    /// `item`, in runs of its planes' tile edge along the output's columns, whichever dimension
+    /// states them.
+    ///
+    /// # Guarantees
+    ///
+    /// Appends one read and one write, after every stream already staged; leaves an `estimate`
+    /// with no staging unchanged.
     pub fn count_carry(&self, item: &MatmulWorkItem, cells: u64, estimate: &mut KernelEstimate) {
         let Some(staging) = estimate.staging.as_mut() else {
             return;
@@ -214,7 +220,7 @@ impl HypercubeStagedMicrokernel {
         let size = item.sum.size();
         let carry = GlobalStream {
             bytes: cells * size as u64,
-            run_bytes: self.cube.plane.tile_extent(N) * size,
+            run_bytes: self.cube.plane.tile_extent(self.cube.plane.dimensions.n) * size,
         };
         staging.reads.push(carry);
         staging.writes.push(carry);
