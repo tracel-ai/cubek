@@ -40,19 +40,34 @@ pub(crate) fn handle_command(
             &format!("Test on backend {backend:?}"),
         )?;
 
-        // The seam: cubek-matmul must pass with either architecture alone, or the cfg
-        // attributes rot. The tiled-only pass is the one that proves the goal; the
+        // The seam: cubek-matmul must build and pass with either architecture alone, or the
+        // cfg attributes rot. Tiled alone builds every target and runs the tests whose kernel
+        // the auto strategy picks; its routine tests are the default pass's. The
         // multi-level-only pass proves multi-level never grew a tile-DSL dependency.
-        for architecture in ["tiled", "multi-level"] {
-            let features = format!("std,{architecture},{backend}");
+        let tiled = format!("std,tiled,{backend}");
+        for (scope, targets) in [
+            ("unit tests", vec!["--lib"]),
+            ("auto strategy tests", vec!["--test", "lib", "matmul::"]),
+            ("every target", vec!["--all-targets", "--no-run"]),
+        ] {
+            let mut args = vec!["--no-default-features", "--features", &tiled];
+            args.extend(targets);
             build_helpers::custom_crates_tests(
                 vec!["cubek-matmul"],
-                vec!["--no-default-features", "--features", &features],
+                args,
                 None,
                 None,
-                &format!("Test cubek-matmul on {architecture:?} alone, backend {backend:?}"),
+                &format!("Test cubek-matmul's {scope} on tiled alone, backend {backend:?}"),
             )?;
         }
+        let multi_level = format!("std,multi-level,{backend}");
+        build_helpers::custom_crates_tests(
+            vec!["cubek-matmul"],
+            vec!["--no-default-features", "--features", &multi_level],
+            None,
+            None,
+            &format!("Test cubek-matmul on multi-level alone, backend {backend:?}"),
+        )?;
     }
     Ok(())
 }

@@ -460,10 +460,13 @@ mod packed_lhs {
 mod hypercube_last_arrival {
     use super::*;
     use crate::kernels::select::packed::nvfp4_scheme;
-    use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS};
+    use crate::kernels::{
+        HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS, MatmulRoutine, MatmulView,
+    };
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
-    use cubek_std::routine::Routine;
+    use cubek_std::microkernel::{GlobalStream, KernelEstimate};
+    use cubek_std::routine::{Grid, Routine};
 
     /// Two NVFP4 inputs, the block-scaled instruction's, are declined by the hypercube routine at
     /// every setting it lists, before anything is compiled: they bind a packed rhs beside a
@@ -515,13 +518,9 @@ mod hypercube_last_arrival {
         }
     }
 
-    /// Against a packed rhs the cubes sharing a box each walk whole blocks of `K`: every setting
-    /// that prepares cuts whole steps and its cube box spans whole blocks along `KI`. At a
-    /// prompt's rows some setting prepares on every scheme whose scales group `K`, and none on one
-    /// whose scales group `n`.
-    #[test]
-    fn cubes_sharing_a_box_walk_whole_blocks() {
-        let hw = devices::offering_mma(
+    /// A device whose cubes meet, offering the `f16` instruction the packed settings contract on.
+    fn meeting_device() -> Hardware {
+        devices::offering_mma(
             devices::h100(),
             [MmaConfig {
                 a_type: F16,
@@ -531,47 +530,140 @@ mod hypercube_last_arrival {
                 n: 8,
                 k: 16,
             }],
-        );
+        )
+    }
+
+    /// Every packed setting of last arrival that prepares `problem` on `hw`, with what it
+    /// prepares.
+    fn prepared(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+    ) -> Vec<(
+        <HypercubeLastArrivalMatmulRoutine as Routine>::Settings,
+        <HypercubeLastArrivalMatmulRoutine as Routine>::Blueprint,
+        Grid,
+    )> {
+        HypercubeLastArrivalMatmulRoutine
+            .packed_settings(hw)
+            .into_iter()
+            .filter_map(|settings| {
+                let (blueprint, grid) =
+                    HypercubeLastArrivalMatmulRoutine::prepare(hw, problem, &settings).ok()?;
+                Some((settings, blueprint, grid))
+            })
+            .collect()
+    }
+
+    /// Against a packed rhs the cubes sharing a box each walk whole blocks of `K`: every setting
+    /// that prepares cuts whole steps, its cube box spans whole blocks along `KI`, and a cube's
+    /// run of the walk keeps those blocks whole, steps whole stages along `KB`, and the runs
+    /// cover every tile's blocks. At a prompt's rows some setting prepares on every scheme whose
+    /// scales group `K`, and none on one whose scales group `n`.
+    #[test]
+    fn cubes_sharing_a_box_walk_whole_blocks() {
+        let hw = meeting_device();
         assert!(
             !HypercubeLastArrivalMatmulRoutine
                 .packed_settings(&hw)
                 .is_empty(),
             "a device whose cubes meet lists packed settings"
         );
+        let (kb, ki) = blocked(K);
         for m in [128, 300] {
             for (name, problem) in problems(m) {
                 let block = problem.inputs.rhs.operand.grouping(K, problem.k);
-                let mut prepared = 0;
-                for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(&hw) {
-                    let Ok((blueprint, _)) =
-                        HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
-                    else {
-                        continue;
-                    };
-                    prepared += 1;
-                    let cube_space = blueprint.partitioning.cube_space();
+                let prepared = prepared(&hw, &problem);
+                for (settings, blueprint, grid) in &prepared {
+                    let partitioning = &blueprint.partitioning;
+                    let cube_space = partitioning.cube_space();
+                    let cube = &cube_space.space;
                     assert!(
-                        whole_regions(vector_region(&hw, &problem).space(), &cube_space.space),
+                        whole_regions(vector_region(&hw, &problem).space(), cube),
                         "{name} at {settings}: {cube_space:?}"
                     );
                     assert_eq!(
                         blueprint.microkernel.cube.stage(&cube_space),
-                        blueprint.partitioning.stage(),
+                        partitioning.stage(),
                         "{name} at {settings}"
                     );
                     assert_eq!(
-                        Some(cube_space.extent(blocked(K).1)),
+                        Some(cube.extent(ki)),
                         block,
                         "{name} at {settings}: a cube's share cuts a block"
+                    );
+                    let cubes = grid.cubes().expect("a static grid") as usize;
+                    let run = HypercubeLastArrivalMatmulRoutine::one_run(partitioning, cubes)
+                        .cube_space()
+                        .space;
+                    let (boxes_m, boxes_n) = partitioning.cubes();
+                    assert_eq!(
+                        run.extent(ki),
+                        cube.extent(ki),
+                        "{name} at {settings}: a run keeps whole blocks"
+                    );
+                    assert!(
+                        run.extent(kb)
+                            .is_multiple_of(partitioning.stage().extent(kb)),
+                        "{name} at {settings}: a run steps whole stages"
+                    );
+                    assert!(
+                        run.extent(kb) * cubes >= boxes_m * boxes_n * cube.extent(kb),
+                        "{name} at {settings}: the runs cover every tile's blocks"
                     );
                 }
                 // Scales grouping `n` are not staged a block of `K` at a time, by any cube.
                 assert_eq!(
-                    prepared > 0,
+                    !prepared.is_empty(),
                     block.is_some(),
-                    "{name}, {m} rows: {prepared} settings prepared"
+                    "{name}, {m} rows: {} settings prepared",
+                    prepared.len()
                 );
             }
         }
+    }
+
+    /// Against a packed rhs every setting that prepares estimates each cube reading its box of
+    /// the carry the cubes meet at and writing it back, in the sum's element, in runs of its
+    /// planes' tile edge along the output's columns.
+    #[test]
+    fn a_cube_sharing_a_box_counts_its_carry() {
+        let hw = meeting_device();
+        let mut checked = 0;
+        for m in [128, 300] {
+            for (name, problem) in problems(m) {
+                for (settings, blueprint, grid) in prepared(&hw, &problem) {
+                    checked += 1;
+                    let mut estimate = KernelEstimate::from(&grid);
+                    HypercubeLastArrivalMatmulRoutine::estimate(
+                        &problem,
+                        &blueprint,
+                        &grid,
+                        &mut estimate,
+                    );
+                    let staging = estimate.staging.expect("a staged cube's estimate stages");
+                    let item =
+                        MatmulView::new(&problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)
+                            .expect(MatmulView::PREPARED)
+                            .work_item();
+                    let sum = item.sum.size();
+                    let plane = &blueprint.microkernel.cube.plane;
+                    let carry = GlobalStream {
+                        bytes: (blueprint.partitioning.cells() * sum) as u64,
+                        run_bytes: plane.tile_extent(item.dimensions.n) * sum,
+                    };
+                    assert_eq!(
+                        staging.reads.last(),
+                        Some(&carry),
+                        "{name} at {settings}: a cube reads its box of the carry"
+                    );
+                    assert_eq!(
+                        staging.writes.last(),
+                        Some(&carry),
+                        "{name} at {settings}: a cube writes its box of the carry back"
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "some packed setting prepares");
     }
 }
