@@ -109,6 +109,7 @@ impl StageRing {
         match (self.prefetch, admitted) {
             (Prefetch::InRegisters, false) => self.in_slots(),
             (Prefetch::InRegisters, true) | (Prefetch::InSlots, _) => self,
+            (Prefetch::StepAhead, _) => self.in_slots(),
         }
     }
 }
@@ -123,6 +124,7 @@ impl core::fmt::Display for StageRing {
         match self.prefetch {
             Prefetch::InSlots => Ok(()),
             Prefetch::InRegisters => write!(f, " prefetch=registers"),
+            Prefetch::StepAhead => write!(f, " prefetch=step-ahead"),
         }
     }
 }
