@@ -6,11 +6,12 @@ use cubecl::tile::Dimension;
 use cubek_microkernel::matmul::MatmulOperand;
 
 /// The output's dimensions by the part each plays. The outer dimensions and the one across take a
-/// tile each of a launch's cubes or planes, after the rows and the columns.
+/// tile each of a launch's cubes or planes, after the rows and the columns. A forward that flattens
+/// its batch into the rows and has no groups has no dimension across.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvFreeDimensions {
     pub outer: Vec<Dimension>,
-    pub across: Dimension,
+    pub across: Option<Dimension>,
     pub m: Dimension,
     pub n: Dimension,
 }
@@ -18,17 +19,23 @@ pub struct ConvFreeDimensions {
 impl ConvFreeDimensions {
     /// The dimensions in the order the instruction reads them.
     pub fn in_order(&self) -> Vec<Dimension> {
-        [&self.outer[..], &[self.across, self.m, self.n]].concat()
+        let across = self.across.as_slice();
+        [&self.outer[..], across, &[self.m, self.n]].concat()
     }
 
-    /// The last three of `dimensions` as the one across, the rows and the columns, the rest outer.
+    /// The last two of `dimensions` as the rows and the columns, the one before them across and
+    /// the rest outer.
     pub fn split(dimensions: &[Dimension]) -> Self {
-        let [outer @ .., across, m, n] = dimensions else {
-            panic!("a convolution's output has an across, a rows and a columns dimension");
+        let [before @ .., m, n] = dimensions else {
+            panic!("a convolution's output has a rows and a columns dimension");
+        };
+        let (outer, across) = match before {
+            [outer @ .., across] => (outer.to_vec(), Some(*across)),
+            [] => (Vec::new(), None),
         };
         Self {
-            outer: outer.to_vec(),
-            across: *across,
+            outer,
+            across,
             m: *m,
             n: *n,
         }

@@ -199,14 +199,22 @@ impl ConvTiles {
     pub(super) fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
         let dimensions = self.roles.dimensions();
         let planes = self.settings.microkernel.planes;
+        let across = self.roles.free.across;
+        let plane_tiles: Vec<_> = [
+            (dimensions.m, planes.along_m.get()),
+            (dimensions.n, planes.along_n.get()),
+        ]
+        .into_iter()
+        .chain(across.map(|across| (across, self.settings.across.get())))
+        .collect();
+        let cubes: Vec<_> = [dimensions.n, dimensions.m]
+            .into_iter()
+            .chain(across)
+            .collect();
         self.leaf(stage)
-            .planes(&[
-                (dimensions.m, planes.along_m.get()),
-                (dimensions.n, planes.along_n.get()),
-                (self.roles.free.across, self.settings.across.get()),
-            ])
+            .planes(&plane_tiles)
             .walk_every(&self.roles.contracted.in_order())
-            .cubes(&[dimensions.n, dimensions.m, self.roles.free.across])
+            .cubes(&cubes)
             .batches(&self.roles.free.outer)
             .build()
     }

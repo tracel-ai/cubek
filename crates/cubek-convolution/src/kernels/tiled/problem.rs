@@ -247,6 +247,11 @@ impl ConvProblem {
         Space::new(&dimensions)
     }
 
+    /// The cells of the output's dimension across, one where the roles have none.
+    pub fn across_extent(&self) -> usize {
+        (self.roles().free.across).map_or(1, |across| self.extent(across))
+    }
+
     /// The cells of the output's outer dimensions: the boxes of the output that a launch hands out
     /// one to each of its batches.
     pub fn outer_extent(&self) -> usize {
@@ -265,7 +270,9 @@ impl ConvProblem {
             ConvDimension::ChannelsOut => self.channels_out,
             ConvDimension::ChannelsIn => self.channels_in,
             ConvDimension::Groups => self.groups,
-            ConvDimension::Positions => self.spatial.iter().map(|dim| dim.out).product(),
+            ConvDimension::Positions => {
+                self.batch * self.spatial.iter().map(|dim| dim.out).product::<usize>()
+            }
             ConvDimension::Out(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_out(),
             ConvDimension::Out(dim) => self.spatial[dim].out,
             ConvDimension::Tap(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_taps(),
@@ -329,11 +336,12 @@ impl ConvProblem {
         }
     }
 
-    /// The output dimensions [`P`] flattens, outermost first, each with its extent.
+    /// The dimensions [`P`] flattens, outermost first, each with its extent: the batch and the
+    /// output dimensions.
     fn flattened_outputs(&self) -> Vec<(Dimension, usize)> {
-        (self.spatial.iter().enumerate())
-            .map(|(dim, spatial_dim)| (ConvDimension::Out(dim).dimension(), spatial_dim.out))
-            .collect()
+        let outs = (self.spatial.iter().enumerate())
+            .map(|(dim, spatial_dim)| (ConvDimension::Out(dim).dimension(), spatial_dim.out));
+        [(B, self.batch)].into_iter().chain(outs).collect()
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each

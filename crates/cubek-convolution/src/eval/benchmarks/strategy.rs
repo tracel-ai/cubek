@@ -13,8 +13,8 @@ const FIRST_SERVED_LABEL: &str = "Cube staged / first listed setting that serves
 /// The settings pinned, beside the row at the first setting that serves: the base setting at both
 /// widths, two tiles of rows over two planes, one tile of rows, the narrow instruction, and a grid
 /// held whole over a map of its width. The `T8` rows refuse where the tile picks no instruction of
-/// eight rows. The `_FLAT` rows flatten the output positions into the rows, beside the
-/// same grids unflattened.
+/// eight rows. The `_FLAT` rows flatten the batch and the output positions into the rows, on the
+/// base's grid and on the taller grids the list adds for them.
 const PINNED: [CubeStagedConvSettings; 12] = [
     settings::F2X2_P2X2_T16,
     settings::F2X2_P2X2_T16.width_one(),
@@ -25,8 +25,8 @@ const PINNED: [CubeStagedConvSettings; 12] = [
     settings::F7X1_P1X2_T8,
     settings::F1X1_P1X1_T8_A7,
     settings::F2X2_P2X2_T16.flattened(),
-    settings::F2X2_P1X2_T16.flattened(),
-    settings::F1X2_P1X2_T16.flattened(),
+    settings::F2X2_P4X2_T16.flattened(),
+    settings::F2X2_P4X4_T16.flattened(),
     settings::F1X2_P2X2_T16.flattened(),
 ];
 

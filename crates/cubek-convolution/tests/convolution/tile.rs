@@ -275,8 +275,8 @@ mod cube {
     }
 
     cases! {
-        planes_across_forward_flattened, Forward;
-        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
+        forward_flattened_across_images, Forward;
+        rows_cross_images: pinned(settings::F2X2_P2X2_T16.flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
     }
 
     cube! {

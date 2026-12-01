@@ -73,7 +73,7 @@ impl CubeStagedConvTuneKey {
     fn batch(problem: &ConvProblem, hw: &Hardware) -> usize {
         let free = problem.roles().free;
         let bucket = problem.batch.next_power_of_two();
-        let grid = || free.outer.iter().chain([&free.across]);
+        let grid = || free.outer.iter().chain(free.across.iter());
         let rides_grid = grid().any(|&dimension| dimension == B);
         let cubes = grid()
             .map(|&dimension| match dimension == B {

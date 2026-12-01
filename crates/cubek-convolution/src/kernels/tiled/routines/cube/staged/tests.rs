@@ -210,3 +210,16 @@ fn every_setting_estimates_whole() {
     }
     assert!(prepared > 0, "no setting prepares here");
 }
+
+/// A flattened forward without groups has no dimension across, so planes spread across one are
+/// declined by name.
+#[test]
+fn planes_across_a_flattened_forward_are_declined() {
+    let settings = settings::F1X2_P1X2_T16.across(2).flattened();
+    let (_, problem) = staged_problems().remove(0);
+    let problem = flattened(&problem, &settings).expect("a 2D forward flattens");
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::NothingAcross.into())
+    );
+}

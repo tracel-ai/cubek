@@ -33,6 +33,16 @@ impl AcrossCounts {
         self.rows * self.across
     }
 
+    /// The tile each plane takes along `roles`' rows, columns (`along_n`) and the dimension
+    /// across, where they have one.
+    pub fn tiles(self, roles: &ConvRoles, along_n: usize) -> Vec<(Dimension, usize)> {
+        let dimensions = roles.dimensions();
+        [(dimensions.m, self.rows), (dimensions.n, along_n)]
+            .into_iter()
+            .chain(roles.free.across.map(|across| (across, self.across)))
+            .collect()
+    }
+
     /// The cubes of these planes that cover `tiles`, a tile to each plane of a cube.
     pub fn cubes_over(self, tiles: AcrossCounts) -> usize {
         tiles.rows.div_ceil(self.rows) * tiles.across.div_ceil(self.across)
@@ -86,16 +96,8 @@ impl PlaneDeal {
     /// The order the launch's planes take the tiles of `roles`' plane dimensions in, a box's taken
     /// in `cube_order` with `along_n` planes along the columns.
     pub fn order(self, roles: &ConvRoles, along_n: usize, cube_order: CubeOrder) -> PlaneOrder {
-        let dimensions = roles.dimensions();
         match self {
-            Self::Boxed(split) => PlaneOrder::new(
-                &[
-                    (dimensions.m, split.rows),
-                    (dimensions.n, along_n),
-                    (roles.free.across, split.across),
-                ],
-                cube_order,
-            ),
+            Self::Boxed(split) => PlaneOrder::new(&split.tiles(roles, along_n), cube_order),
             Self::InTurns { units } => PlaneOrder::new(&[], CubeOrder::RowMajor).cubes_of(units),
         }
     }
@@ -158,7 +160,7 @@ impl PlaneWindowConvRoutine {
             // The resolved rows, which a work item holding its rows whole sets apart from the
             // settings'.
             rows: problem.extent(dimensions.m).div_ceil(microkernel.rows),
-            across: problem.extent(roles.free.across),
+            across: problem.across_extent(),
         };
         let columns = microkernel.settings.columns.get() * blocks;
         let launch_tiles =

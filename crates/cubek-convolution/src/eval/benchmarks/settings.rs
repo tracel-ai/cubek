@@ -8,12 +8,29 @@ use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings as Fragme
 const ROWS_16: usize = 16;
 const ROWS_8: usize = 8;
 const FRAGMENTS_7: usize = 7;
+const FRAGMENTS_2: usize = 2;
+const PLANES_2: usize = 2;
+const PLANES_4: usize = 4;
 
 /// 2x2 fragments of 16 rows on each of 2x2 planes.
 pub const F2X2_P2X2_T16: CubeStagedConvSettings = CubeStagedConvSettings::new(
     ROWS_16,
     Fragments::grid(2, 2, 1),
     MatmulPlaneLayout::new(2, 2),
+);
+
+/// 2x2 fragments of 16 rows on each of 4x2 planes: a cube of 128 rows by 64 columns.
+pub const F2X2_P4X2_T16: CubeStagedConvSettings = CubeStagedConvSettings::new(
+    ROWS_16,
+    Fragments::grid(FRAGMENTS_2, FRAGMENTS_2, 1),
+    MatmulPlaneLayout::new(PLANES_4, PLANES_2),
+);
+
+/// 2x2 fragments of 16 rows on each of 4x4 planes: a cube of 128 rows by 128 columns.
+pub const F2X2_P4X4_T16: CubeStagedConvSettings = CubeStagedConvSettings::new(
+    ROWS_16,
+    Fragments::grid(FRAGMENTS_2, FRAGMENTS_2, 1),
+    MatmulPlaneLayout::new(PLANES_4, PLANES_4),
 );
 
 /// 1x2 fragments of 16 rows on each of 1x2 planes: one tile of rows.

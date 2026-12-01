@@ -74,6 +74,9 @@ impl Routine for CubeStagedConvRoutine {
         if problem.flatten != settings.flatten {
             return Err(ConvDecline::FlattenElsewhere.into());
         }
+        if settings.across.get() > 1 && problem.roles().free.across.is_none() {
+            return Err(ConvDecline::NothingAcross.into());
+        }
         let plane = settings.plane(hw, problem)?;
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);

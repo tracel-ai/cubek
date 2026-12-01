@@ -64,6 +64,9 @@ pub enum ConvDecline {
     Unflattenable,
     /// A setting that flattens the output positions where the problem does not, or the reverse.
     FlattenElsewhere,
+    /// A setting that spreads planes across a dimension the problem does not have: a forward
+    /// that flattens its batch into the rows and has no groups.
+    NothingAcross,
 }
 
 impl ConvDecline {
@@ -131,6 +134,9 @@ impl ConvDecline {
             }
             Self::FlattenElsewhere => {
                 "the setting flattens the output positions where the problem does not, or the reverse"
+            }
+            Self::NothingAcross => {
+                "the setting spreads planes across a dimension the problem does not have"
             }
         }
     }
