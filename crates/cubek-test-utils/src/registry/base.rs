@@ -104,9 +104,9 @@ pub(super) fn peak_per_s(key: ThroughputKey) -> f64 {
         };
 
         match key.mode {
-            ThroughputMode::ComputeDirect { .. }
-            | ThroughputMode::ComputeCmma { .. }
-            | ThroughputMode::CubeRoundTrips { .. } => value.ops_per_s(),
+            ThroughputMode::ComputeDirect { .. } | ThroughputMode::ComputeCmma { .. } => {
+                value.ops_per_s()
+            }
             ThroughputMode::Memory(_)
             | ThroughputMode::CacheRead { .. }
             | ThroughputMode::SharedRead => value.bytes_per_s(&key),
