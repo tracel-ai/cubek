@@ -46,7 +46,7 @@ pub struct CubeStagedConvSettings {
     /// fewer, no divisor of its walk reaches this far, or the shared memory a cube holds is short.
     pub stage_steps: NonZeroUsize,
     pub vectors: CubeStagedConvVectors,
-    /// Whether the instruction rows run along the output positions flattened into one dimension.
+    /// Whether the batch and the output positions run flattened into one dimension.
     pub flatten: ConvFlatten,
 }
 
@@ -74,7 +74,7 @@ impl CubeStagedConvSettings {
         }
     }
 
-    /// These settings with the instruction rows along the output positions flattened into one dimension.
+    /// These settings with the batch and the output positions flattened into one dimension.
     pub const fn flattened(mut self) -> Self {
         self.flatten = ConvFlatten::Flattened;
         self

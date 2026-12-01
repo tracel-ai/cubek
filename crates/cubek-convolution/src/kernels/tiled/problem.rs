@@ -21,7 +21,7 @@ pub const CO: Dimension = Dimension(1);
 pub const CI: Dimension = Dimension(2);
 /// The group a channel belongs to, a dimension only a grouped convolution has.
 pub const G: Dimension = Dimension(3);
-/// The output positions of one image flattened into one dimension ([`ConvFlatten::Flattened`]).
+/// The batch and the output positions flattened into one dimension ([`ConvFlatten::Flattened`]).
 pub const P: Dimension = Dimension(4);
 
 /// How many spatial dims a convolution has.
@@ -35,7 +35,7 @@ pub(crate) enum ConvDimension {
     ChannelsOut,
     ChannelsIn,
     Groups,
-    /// The output positions flattened into one dimension.
+    /// The batch and the output positions flattened into one dimension.
     Positions,
     /// The output dimension of a spatial dim.
     Out(usize),
@@ -139,7 +139,7 @@ pub struct ConvProblem {
     pub start_bytes: MatmulOperands<u64>,
     /// Whether each output channel takes a value after the sum.
     pub bias: ConvBias,
-    /// Whether the instruction rows run along the output positions flattened into one dimension.
+    /// Whether the batch and the output positions run flattened into one dimension.
     pub flatten: ConvFlatten,
 }
 
@@ -185,7 +185,7 @@ impl ConvProblem {
         }
     }
 
-    /// This problem with its output positions flattened or not, as `flatten` says.
+    /// This problem with its batch and output positions flattened or not, as `flatten` says.
     ///
     /// # Errors
     ///
@@ -336,16 +336,15 @@ impl ConvProblem {
         let projection = Projection::new(&roles.unflattened(&roles.lhs), &maps);
         match roles.flatten {
             ConvFlatten::Unflattened => projection,
-            ConvFlatten::Flattened => projection.flattened(P, &self.flattened_outputs()),
+            ConvFlatten::Flattened => projection.flattened(P, &self.flattened_extents(&roles)),
         }
     }
 
-    /// The dimensions [`P`] flattens, outermost first, each with its extent: the batch and the
-    /// output dimensions.
-    fn flattened_outputs(&self) -> Vec<(Dimension, usize)> {
-        let outs = (self.spatial.iter().enumerate())
-            .map(|(dim, spatial_dim)| (ConvDimension::Out(dim).dimension(), spatial_dim.out));
-        [(B, self.batch)].into_iter().chain(outs).collect()
+    /// The dimensions [`P`] flattens, outermost first, each with its extent.
+    fn flattened_extents(&self, roles: &ConvRoles) -> Vec<(Dimension, usize)> {
+        (roles.flattened_dimensions().into_iter())
+            .map(|dimension| (dimension, self.extent(dimension)))
+            .collect()
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each

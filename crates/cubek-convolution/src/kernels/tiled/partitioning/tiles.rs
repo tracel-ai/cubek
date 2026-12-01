@@ -1,5 +1,5 @@
 use super::{ConvBlock, ConvStep};
-use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings};
+use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings, P};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Delivery;
 use cubecl::tile::stage::RowChunks;
@@ -210,10 +210,12 @@ impl ConvTiles {
         .into_iter()
         .chain(across.map(|across| (across, self.settings.across.get())))
         .collect();
-        let cubes: Vec<_> = [dimensions.n, dimensions.m]
-            .into_iter()
-            .chain(across)
-            .collect();
+        // Flattened rows hold the batch, so they take the grid's X, the widest axis.
+        let grid = match dimensions.m == P {
+            true => [dimensions.m, dimensions.n],
+            false => [dimensions.n, dimensions.m],
+        };
+        let cubes: Vec<_> = grid.into_iter().chain(across).collect();
         self.leaf(stage)
             .planes(&plane_tiles)
             .walk_every(&self.roles.contracted.in_order())

@@ -89,7 +89,7 @@ impl CubeStagedConvCandidate {
         self.candidate.estimate(&problem)
     }
 
-    /// `problem` with its output positions flattened as this candidate's settings run it.
+    /// `problem` with its batch and output positions flattened as this candidate's settings run it.
     fn problem(&self, problem: ConvProblem) -> Result<ConvProblem, Decline> {
         problem.with_flatten(CubeStagedConvRoutine::flatten(self.settings()))
     }

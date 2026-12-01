@@ -220,7 +220,7 @@ macro_rules! cube {
 }
 
 /// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
-/// output positions flattened into the rows.
+/// batch and the output positions flattened into one dimension.
 macro_rules! cube_flattened {
     ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
         cases! {
@@ -275,8 +275,8 @@ mod cube {
     }
 
     cases! {
-        forward_flattened_across_images, Forward;
-        rows_cross_images: pinned(settings::F2X2_P2X2_T16.flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
+        planes_across_grouped_forward_flattened, Forward;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
 
     cube! {

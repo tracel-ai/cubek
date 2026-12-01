@@ -25,7 +25,7 @@ pub struct ConvRoles {
     /// Whether the strided dims are split into phases: each phase is then a free dimension, after
     /// the group, that the rhs and the output are bound over and the gathered input is not.
     pub phasing: ConvPhasing,
-    /// Whether the instruction rows run along the output positions flattened into one dimension
+    /// Whether the batch and the output positions run flattened into one dimension
     /// ([`flattened`](Self::flattened)).
     pub flatten: ConvFlatten,
     /// Where the group count is read from.
@@ -171,6 +171,13 @@ impl ConvRoles {
     /// once for each output axis it flattens, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {
         self.pieces(&self.without_phases(&self.free.in_order()))
+    }
+
+    /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
+    pub fn flattened_dimensions(&self) -> Vec<Dimension> {
+        [B].into_iter()
+            .chain(self.spatial().map(|[out, _]| out))
+            .collect()
     }
 
     /// The spatial `[out, tap]` dimension pairs, one per spatial dim of the gathered input.
@@ -392,13 +399,6 @@ impl ConvRoles {
             false => vec![dimension],
         };
         dimensions.iter().copied().flat_map(pieces).collect()
-    }
-
-    /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
-    fn flattened_dimensions(&self) -> Vec<Dimension> {
-        [B].into_iter()
-            .chain(self.spatial().map(|[out, _]| out))
-            .collect()
     }
 }
 

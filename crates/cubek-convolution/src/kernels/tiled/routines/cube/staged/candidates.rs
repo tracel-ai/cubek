@@ -15,15 +15,16 @@ const BASE_FRAGMENTS: PlaneFragmentMicrokernelSettings =
     PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
 const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 
+/// Planes down the rows of a tall flattened setting.
+const TALL_PLANES: usize = 4;
+
 /// The planes a flattened setting holds besides the base's: four down the rows by two and by four
-/// across. Flattening the batch into the rows gives a small map enough rows for cubes this tall.
+/// along the columns. Flattening the batch into the rows gives a small map enough rows for cubes
+/// this tall.
 const FLATTENED_PLANES: [MatmulPlaneLayout; 2] = [
     MatmulPlaneLayout::new(TALL_PLANES, BASE_PLANES.along_n.get()),
     MatmulPlaneLayout::new(TALL_PLANES, TALL_PLANES),
 ];
-
-/// Planes down the rows of a tall flattened setting.
-const TALL_PLANES: usize = 4;
 
 /// The counts of row fragments tried besides the base's.
 const OTHER_ROW_FRAGMENTS: [usize; 2] = [FEWEST_ROW_FRAGMENTS, 4];

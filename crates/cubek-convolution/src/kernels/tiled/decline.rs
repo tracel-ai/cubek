@@ -60,10 +60,11 @@ pub enum ConvDecline {
     /// A setting that asks for a warpgroup MMA, whose stages only the TMA engine lands and which
     /// this convolution's fill never does.
     WgmmaUnserved,
-    /// Flattened output positions in an operation other than a forward or a weight backward, or
-    /// over one spatial dim.
+    /// A flattened batch and output positions in an operation other than a forward or a weight
+    /// backward, or over one spatial dim.
     Unflattenable,
-    /// A setting that flattens the output positions where the problem does not, or the reverse.
+    /// A setting that flattens the batch and the output positions where the problem does not, or
+    /// the reverse.
     FlattenElsewhere,
     /// A setting that spreads planes across a dimension the problem does not have: a forward
     /// that flattens its batch into the rows and has no groups.
@@ -131,10 +132,10 @@ impl ConvDecline {
             }
             Self::WgmmaUnserved => "a warpgroup MMA reads its stages as the TMA engine lands them",
             Self::Unflattenable => {
-                "the tiled convolution flattens the output positions of a forward or a weight backward of two spatial dims or more"
+                "the tiled convolution flattens the batch and the output positions of a forward or a weight backward of two spatial dims or more"
             }
             Self::FlattenElsewhere => {
-                "the setting flattens the output positions where the problem does not, or the reverse"
+                "the setting flattens the batch and the output positions where the problem does not, or the reverse"
             }
             Self::NothingAcross => {
                 "the setting spreads planes across a dimension the problem does not have"
