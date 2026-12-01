@@ -183,11 +183,20 @@ impl MatmulPartitioning {
         columns as u64
     }
 
-    /// Boxes of the output the cubes cover along `m` and along `n`, one batch of it.
+    /// Boxes of the output the cubes cover along `m` and along `n`, one batch of it, over both
+    /// dimensions each is split into in a block-split space.
     pub fn cubes(&self) -> (usize, usize) {
         let (space, cube) = (self.partitioning.space(), self.cube.clone());
-        let boxes = |dimension| space.extent(dimension).div_ceil(cube.extent(dimension));
-        (boxes(M), boxes(N))
+        let boxes = |dimensions: &[Dimension]| -> usize {
+            dimensions
+                .iter()
+                .map(|&dimension| space.extent(dimension).div_ceil(cube.extent(dimension)))
+                .product()
+        };
+        match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => (boxes(&[M]), boxes(&[N])),
+            MatmulDimensionsKind::BlockSplit => (boxes(&[MB, MI]), boxes(&[NB, NI])),
+        }
     }
 
     /// The order the cubes take their boxes in: where the planes span the launch, the order its

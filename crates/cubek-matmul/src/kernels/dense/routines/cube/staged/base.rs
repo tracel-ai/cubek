@@ -29,7 +29,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_dimensions::{K, KB, KI, MI, N, NI};
+use cubek_std::matmul_dimensions::{K, KB, KI, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use std::borrow::Cow;
@@ -323,7 +323,15 @@ pub(crate) fn estimate(
             grid.planes(),
             estimate,
         ),
-        Some(_) => estimate_in_blocks(problem, blueprint, grid, estimate),
+        Some(_) => estimate_in_blocks(
+            problem,
+            &item,
+            &blueprint.microkernel,
+            &blueprint.partitioning,
+            problem.k,
+            grid,
+            estimate,
+        ),
     }
 }
 
@@ -448,31 +456,36 @@ fn launch_through<D: DestinationLaunch, Out: MatmulOutput>(
     }
 }
 
-/// A cube staged routine's estimate over a block-split space: each cube reads its box's rows of the
-/// lhs and its columns of the rhs over the whole of `K`, a packed input its words and a float one
-/// its values, a stage's depth of `K` at a time, and writes its box of the output once; its
-/// stages hold each input as its fill writes them, a packed one decoded where it decodes it
-/// ([`CubeStagedMicrokernel::count_shared`]). Then its planes, for the work, on the item they contract: the packed inputs decoded where its stages
-/// decode them, read as stored where it stages them as they lie.
-fn estimate_in_blocks(
+/// A staged cube's estimate over a block-split space, `microkernel` walking `k` of the contraction
+/// over its box of `partitioning`: the whole of `K` for a cube staged routine, its run for one
+/// whose cubes share a box. Each cube reads its box's rows of the lhs and its columns of the rhs
+/// over that `k`, a packed input its words and a float one its values, a stage's depth of `K` at a
+/// time, and writes its box of the output once; its stages hold each input as its fill writes
+/// them, a packed one decoded where it decodes it ([`CubeStagedMicrokernel::count_shared`]). Then
+/// its planes, for the work, on the item they contract: the packed inputs decoded where its
+/// stages decode them, read as stored where it stages them as they lie.
+pub(crate) fn estimate_in_blocks(
     problem: &MatmulRoutineProblem,
-    blueprint: &CubeStagedMatmulRoutineBlueprint,
+    item: &MatmulWorkItem,
+    microkernel: &CubeStagedMicrokernel,
+    partitioning: &MatmulPartitioning,
+    k: usize,
     grid: &Grid,
     estimate: &mut KernelEstimate,
 ) {
-    let item = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)
-        .expect(MatmulView::PREPARED)
-        .work_item();
-    let contracted = blueprint.microkernel.contracted(&item);
-    let cube = blueprint.partitioning.cube_space().space;
-    let (rows, columns, block) = (cube.extent(MI), cube.extent(NI), cube.extent(KI));
-    let stage = blueprint.partitioning.stage();
+    let contracted = microkernel.contracted(item);
+    let cube = partitioning.cube_space().space;
+    let (rows, columns) = (
+        partitioning.rows() as usize,
+        partitioning.columns() as usize,
+    );
+    let block = cube.extent(KI);
+    let stage = partitioning.stage();
     let stage_depth: usize = [KB, KI]
         .into_iter()
         .filter(|&dimension| stage.space().contains(dimension))
         .map(|dimension| stage.extent(dimension))
         .product();
-    let k = problem.k;
     let size = |operand: MatmulOperand| item.elements.get(operand).size();
     let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
     {
@@ -499,7 +512,7 @@ fn estimate_in_blocks(
         }],
         // The stage spans every plane along `K`'s blocks already.
         stages: k.div_ceil(stage_depth) as u64,
-        stages_in_flight: blueprint.microkernel.ring.stages_in_flight.get() as u32,
+        stages_in_flight: microkernel.ring.stages_in_flight.get() as u32,
         drain_atomics: 0,
     });
     let boxes = MatmulOperands {
@@ -507,9 +520,8 @@ fn estimate_in_blocks(
         rhs: (columns * k) as u64,
         out: (rows * columns) as u64,
     };
-    blueprint.microkernel.count_shared(&item, boxes, estimate);
-    blueprint
-        .microkernel
+    microkernel.count_shared(item, boxes, estimate);
+    microkernel
         .plane
         .estimate(&contracted, &(), grid.planes(), estimate);
 }

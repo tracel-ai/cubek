@@ -162,6 +162,7 @@ impl core::fmt::Display for CubeStagedConvSettings {
         match ring.prefetch {
             Prefetch::InSlots => {}
             Prefetch::InRegisters => write!(f, "_regs")?,
+            Prefetch::StepAhead => write!(f, "_ahead")?,
         }
         match self.vectors {
             CubeStagedConvVectors::One => write!(f, "_W1")?,
