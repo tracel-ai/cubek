@@ -54,6 +54,13 @@ impl StageRing {
         prefetch: Prefetch::InRegisters,
     };
 
+    /// One stage of the one operand staged, the other operand, read where it lies, loaded a step
+    /// ahead of the contraction reading it.
+    pub const SINGLE_STEP_AHEAD: Self = Self {
+        stages_in_flight: NonZeroUsize::new(1).unwrap(),
+        prefetch: Prefetch::StepAhead,
+    };
+
     /// This ring with the next stage waiting in its own slot.
     pub fn in_slots(self) -> Self {
         Self {
@@ -72,7 +79,7 @@ impl StageRing {
     /// once a slot in the last, except for one slot filled in place, which has no laps ahead.
     pub fn bodies(&self) -> usize {
         match (self.prefetch, self.stages_in_flight.get()) {
-            (Prefetch::InSlots, 1) => 1,
+            (Prefetch::InSlots | Prefetch::StepAhead, 1) => 1,
             (_, slots) => 2 * slots,
         }
     }
@@ -93,7 +100,9 @@ impl StageRing {
     ///
     /// The tile DSL holds one stage ahead in registers, so a ring of more than two stages would
     /// leave the slots past the second idle; and it holds at most [`Prefetch::fits_registers`] registers a
-    /// unit of every operand's stage ([`StagedOperand::most_prefetched`]).
+    /// unit of every operand's stage ([`StagedOperand::most_prefetched`]). It holds the next stage
+    /// in registers only of stages of both operands, and leads the steps of the operand read
+    /// where it lies only out of one stage of the other.
     pub fn resolve(self, hw: &Hardware, operands: &[StagedOperand], units: usize) -> Self {
         if operands
             .iter()
@@ -105,10 +114,16 @@ impl StageRing {
             .iter()
             .map(|operand| operand.most_prefetched(hw, units))
             .sum();
-        let admitted = self.stages_in_flight.get() <= 2 && Prefetch::fits_registers(held);
-        match (self.prefetch, admitted) {
-            (Prefetch::InRegisters, false) => self.in_slots(),
-            (Prefetch::InRegisters, true) | (Prefetch::InSlots, _) => self,
+        let fits = Prefetch::fits_registers(held);
+        let (depth, staged) = (self.stages_in_flight.get(), operands.len());
+        let admitted = match self.prefetch {
+            Prefetch::InSlots => true,
+            Prefetch::InRegisters => depth <= 2 && staged == 2 && fits,
+            Prefetch::StepAhead => depth == 1 && staged == 1 && fits,
+        };
+        match admitted {
+            true => self,
+            false => self.in_slots(),
         }
     }
 }
@@ -123,6 +138,7 @@ impl core::fmt::Display for StageRing {
         match self.prefetch {
             Prefetch::InSlots => Ok(()),
             Prefetch::InRegisters => write!(f, " prefetch=registers"),
+            Prefetch::StepAhead => write!(f, " prefetch=step-ahead"),
         }
     }
 }
@@ -222,5 +238,62 @@ mod tests {
         assert_eq!(StageRing::SINGLE_THROUGH_REGISTERS.bodies(), 2);
         assert_eq!(StageRing::DOUBLE.bodies(), 4);
         assert_eq!(StageRing::DOUBLE_THROUGH_REGISTERS.bodies(), 4);
+    }
+
+    /// The tile DSL leads the steps of the operand read where it lies only out of one stage of the
+    /// other, decoded or as stored: the ring keeps its lead for one staged operand and fills its
+    /// slot for two.
+    #[test]
+    fn a_step_ahead_ring_leads_one_staged_operand() {
+        let [lhs, rhs] = small_stage();
+        let hw = devices::strix_halo();
+        assert_eq!(
+            StageRing::SINGLE_STEP_AHEAD.resolve(&hw, &[rhs.clone().decoded_by_fill(4)], 128),
+            StageRing::SINGLE_STEP_AHEAD
+        );
+        assert_eq!(
+            StageRing::SINGLE_STEP_AHEAD.resolve(&hw, &[lhs, rhs], 128),
+            StageRing::SINGLE
+        );
+    }
+
+    /// A lead of steps holds one stage: a deeper ring fills its slots.
+    #[test]
+    fn a_step_ahead_ring_deeper_than_one_fills_its_slots() {
+        let [_, rhs] = small_stage();
+        let deep = StageRing {
+            stages_in_flight: NonZeroUsize::new(2).unwrap(),
+            prefetch: Prefetch::StepAhead,
+        };
+        assert_eq!(
+            deep.resolve(&devices::strix_halo(), &[rhs], 128),
+            StageRing::DOUBLE
+        );
+    }
+
+    /// The tile DSL holds the next stage in registers only of stages of both operands: with one
+    /// read where it lies, the ring fills its slots.
+    #[test]
+    fn a_register_ring_of_one_staged_operand_fills_its_slots() {
+        let [_, rhs] = small_stage();
+        assert_eq!(
+            StageRing::SINGLE_THROUGH_REGISTERS.resolve(&devices::strix_halo(), &[rhs], 128),
+            StageRing::SINGLE
+        );
+    }
+
+    /// A lead of steps expands its body once, as its one slot filled in place does.
+    #[test]
+    fn a_step_ahead_ring_expands_its_body_once() {
+        assert_eq!(StageRing::SINGLE_STEP_AHEAD.bodies(), 1);
+    }
+
+    /// A setting names its lead of steps.
+    #[test]
+    fn a_step_ahead_ring_names_its_lead() {
+        assert_eq!(
+            StageRing::SINGLE_STEP_AHEAD.to_string(),
+            " prefetch=step-ahead"
+        );
     }
 }

@@ -71,27 +71,31 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
         None,
     );
 
-    stages.walk(walk, ring.prefetch, |slot, stage| {
-        let bias = bias.at(stage);
-        slot.consume(|key, value| {
-            PlaneQueryGradientMicrokernel::step::<EA, ES>(
-                stage,
-                &sum,
-                &windows,
-                &staged_query,
-                &staged_out_gradient,
-                key,
-                value,
-                &bias,
-                logsumexp,
-                &delta,
-                scale,
-                microkernel,
-                microkernel.score_levels(&[(Q, planes)]),
-                microkernel.score_gradient_levels(&[(Q, planes)]),
-            );
-        });
-    });
+    stages.walk(
+        walk,
+        ring.prefetch,
+        WholeStage::new(|slot, stage| {
+            let bias = bias.at(stage);
+            slot.consume(|key, value| {
+                PlaneQueryGradientMicrokernel::step::<EA, ES>(
+                    stage,
+                    &sum,
+                    &windows,
+                    &staged_query,
+                    &staged_out_gradient,
+                    key,
+                    value,
+                    &bias,
+                    logsumexp,
+                    &delta,
+                    scale,
+                    microkernel,
+                    microkernel.score_levels(&[(Q, planes)]),
+                    microkernel.score_gradient_levels(&[(Q, planes)]),
+                );
+            });
+        }),
+    );
 
     drain_scaled::<EA>(&sum, query_gradient, scale, microkernel.seq_q());
 }

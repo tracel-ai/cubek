@@ -128,9 +128,31 @@ impl KWalk {
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
     ) {
-        let mut sum_step = sum.at(step);
-        let b_step = MatmulRead::leaf(&sum_step, &b.at(step), reads.rhs);
-        let a_step = MatmulRead::leaf(&sum_step, &a.at(step), reads.lhs);
-        sum_step.mma(&a_step, &b_step)
+        let mut step = plane_step(step, sum, a, b, reads);
+        step.sum.mma(&step.lhs, &step.rhs)
     }
+}
+
+/// One step of a plane's walk of `K`: the accumulator's window at it and the factors it
+/// contracts, each read as `reads` says.
+#[derive(CubeType)]
+pub(crate) struct PlaneStep {
+    pub sum: Tile,
+    pub lhs: Tile,
+    pub rhs: Tile,
+}
+
+/// The [`PlaneStep`] at `step` of a plane contracting `a · b` into `sum`.
+#[cube]
+pub(crate) fn plane_step(
+    step: &Region,
+    sum: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+) -> PlaneStep {
+    let sum = sum.at(step);
+    let rhs = MatmulRead::leaf(&sum, &b.at(step), reads.rhs);
+    let lhs = MatmulRead::leaf(&sum, &a.at(step), reads.lhs);
+    PlaneStep { sum, lhs, rhs }
 }

@@ -78,28 +78,32 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
         None,
     );
 
-    stages.walk(walk, ring.prefetch, |slot, stage| {
-        slot.consume(|key, value| {
-            for plane in stage {
-                PlaneQueryGradientMicrokernel::step::<EA, ES>(
-                    &plane,
-                    &sum.at(&plane),
-                    &ScoreWindows::held_at(&windows, &plane),
-                    &staged_query.at(&plane),
-                    &staged_out_gradient.at(&plane),
-                    &key.at(&plane),
-                    &value.at(&plane),
-                    &bias.at(&plane),
-                    &logsumexp.at(&plane),
-                    &delta.at(&plane),
-                    scale,
-                    microkernel.plane,
-                    microkernel.score_levels(),
-                    microkernel.score_gradient_levels(),
-                );
-            }
-        });
-    });
+    stages.walk(
+        walk,
+        ring.prefetch,
+        WholeStage::new(|slot, stage| {
+            slot.consume(|key, value| {
+                for plane in stage {
+                    PlaneQueryGradientMicrokernel::step::<EA, ES>(
+                        &plane,
+                        &sum.at(&plane),
+                        &ScoreWindows::held_at(&windows, &plane),
+                        &staged_query.at(&plane),
+                        &staged_out_gradient.at(&plane),
+                        &key.at(&plane),
+                        &value.at(&plane),
+                        &bias.at(&plane),
+                        &logsumexp.at(&plane),
+                        &delta.at(&plane),
+                        scale,
+                        microkernel.plane,
+                        microkernel.score_levels(),
+                        microkernel.score_gradient_levels(),
+                    );
+                }
+            });
+        }),
+    );
 
     for plane in cube.planes() {
         drain_scaled::<EA>(

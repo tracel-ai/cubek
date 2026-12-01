@@ -11,6 +11,7 @@ use crate::split_keys_merge::plane::{
 };
 use crate::split_keys_merge::{SlotBox, SlotShape};
 use cubecl::tile::layout::PageEntry;
+use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -532,24 +533,32 @@ impl CubeAttentionMicrokernel {
         #[comptime]
         match unmasked {
             ComptimeOption::Some(unmasked) => {
-                stages.walk(unmasked, prefetch, |slot, stage| {
-                    slot.consume(|key, value| {
-                        for plane in stage {
-                            planes.step(&plane, key, value, &bias.unmasked, scale);
-                        }
-                    });
-                });
+                stages.walk(
+                    unmasked,
+                    prefetch,
+                    WholeStage::new(|slot, stage| {
+                        slot.consume(|key, value| {
+                            for plane in stage {
+                                planes.step(&plane, key, value, &bias.unmasked, scale);
+                            }
+                        });
+                    }),
+                );
             }
             ComptimeOption::None => {}
         }
 
-        stages.walk(walk, prefetch, |slot, stage| {
-            slot.consume(|key, value| {
-                for plane in stage {
-                    planes.step(&plane, key, value, &bias.masked, scale);
-                }
-            });
-        });
+        stages.walk(
+            walk,
+            prefetch,
+            WholeStage::new(|slot, stage| {
+                slot.consume(|key, value| {
+                    for plane in stage {
+                        planes.step(&plane, key, value, &bias.masked, scale);
+                    }
+                });
+            }),
+        );
 
         // Nothing reads a stage once the walk is over: what the cube declares after it takes their
         // bytes, once every unit is past its last read

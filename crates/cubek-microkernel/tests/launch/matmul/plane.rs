@@ -3,7 +3,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Delivery, Grid, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
-use cubecl::tile::stage::StagedOperands;
+use cubecl::tile::stage::{StagedOperands, WholeStage};
 use cubecl::tile::{
     Launcher, Partitioning, Region, Scratch, Semiring, SoftwareMatmul, Space, StageStorage, Stages,
     Tile, TileTensor,
@@ -203,19 +203,23 @@ fn plane_fragment_staged_microkernel(
     let in_flight = ring.stages_in_flight.get();
     let mut stages = Stages::smem(&walk, a, b, stage, in_flight, None);
 
-    stages.walk(walk, ring.prefetch, |slot, step| {
-        let sum_step = sum.at(step);
-        slot.consume(|a_step, b_step| {
-            plane_fragment_microkernel(
-                step,
-                &sum_step,
-                a_step,
-                b_step,
-                None,
-                MatmulOperands::AS_BOUND,
-            );
-        });
-    });
+    stages.walk(
+        walk,
+        ring.prefetch,
+        WholeStage::new(|slot, step| {
+            let sum_step = sum.at(step);
+            slot.consume(|a_step, b_step| {
+                plane_fragment_microkernel(
+                    step,
+                    &sum_step,
+                    a_step,
+                    b_step,
+                    None,
+                    MatmulOperands::AS_BOUND,
+                );
+            });
+        }),
+    );
 }
 
 /// One plane shuffle microkernel ready to launch on one plane's box, every row held whole: the

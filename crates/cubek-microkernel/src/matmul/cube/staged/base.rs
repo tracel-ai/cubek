@@ -540,9 +540,9 @@ impl CubeStagedMicrokernel {
             packings,
         );
         let ring = match (self.staged, self.fill.delivery) {
-            (StagedOperands::Both, _) => self.ring.resolve(hw, &operands, units),
-            (StagedOperands::Lhs | StagedOperands::Rhs, CubeStagedDelivery::Copy) => {
-                self.ring.in_slots()
+            (StagedOperands::Both, _)
+            | (StagedOperands::Lhs | StagedOperands::Rhs, CubeStagedDelivery::Copy) => {
+                self.ring.resolve(hw, &operands, units)
             }
             (StagedOperands::Lhs | StagedOperands::Rhs, _) => {
                 return Err(Self::IN_PLACE_BY_ENGINE);
