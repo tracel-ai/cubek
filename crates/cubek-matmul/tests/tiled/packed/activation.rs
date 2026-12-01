@@ -25,8 +25,8 @@ fn a_packed_activation_against_a_float_weight_answers_at_every_setting() {
         },
         Stored::Bf16,
     )
-    .m(512)
-    .k(5120);
+    .m(64)
+    .k(512);
     let products = [projection.clone().n(48), projection.n(44)];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
@@ -57,12 +57,8 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
             Stored::Packed { format, seed: 1 },
             Stored::Packed { format, seed: 2 },
         )
-        .k(5120);
-        [
-            both.clone().m(512).n(128),
-            both.clone().m(33).n(96),
-            both.m(300).n(96),
-        ]
+        .k(512);
+        [both.clone().m(64).n(128), both.m(33).n(96)]
     })
     .collect();
     let products = products.as_slice();

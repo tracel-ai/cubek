@@ -74,7 +74,7 @@ impl<T: Numeric, N: Size> Pool2dDirectStrategy<T, N> for AvgPoolStrategy {
     ) {
         // When count_include_pad=true, count positions within padded bounds
         // (excludes ceil_mode extensions beyond the padded input)
-        if comptime![config.count_include_pad] && ih < config.padded_h && iw < config.padded_w {
+        if config.count_include_pad && ih < config.padded_h && iw < config.padded_w {
             let count = &mut accumulator.1;
             *count += 1;
         }

@@ -17,7 +17,7 @@ mod wgmma;
 
 pub use async_copy::*;
 pub use base::CubeStagedMatmulRoutineBlueprint;
-pub(crate) use base::widths_in_blocks;
+pub(crate) use base::{estimate_in_blocks, widths_in_blocks};
 pub use tma::*;
 pub use tma_filler::*;
 pub use tma_stored::*;
