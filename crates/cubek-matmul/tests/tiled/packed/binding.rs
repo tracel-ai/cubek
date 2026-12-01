@@ -1,4 +1,4 @@
-//! How a packed tensor binds: what it counts, and the stacks of slabs it refuses.
+//! How a tensor binds: what it counts, and the stacks of slabs it refuses.
 
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::std::tensor::TensorHandle;
@@ -10,6 +10,28 @@ use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::{K, N};
 
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec, block_of};
+
+/// A plain tensor counts the bytes it binds, not the buffer it lies in: an allocation is rounded up
+/// to the allocator's alignment, and a tensor carved from a shared one binds only its region.
+#[test]
+fn a_plain_tensor_binds_its_region_not_the_buffer_it_lies_in() {
+    let client = cubek_test_utils::client();
+    let u32 = ElemType::UInt(UIntKind::U32);
+    let (rows, columns) = (2, 4);
+    let bytes = rows * columns * u32.size();
+    let total = 4 * bytes;
+    let handle = client
+        .empty(total)
+        .offset_start(bytes as u64)
+        .offset_end((total - 2 * bytes) as u64);
+    let plain = PlainTensor::of_handle(TensorHandle::new_contiguous(
+        Shape::from(vec![rows, columns]),
+        handle,
+        u32,
+    ));
+
+    assert_eq!(plain.bytes(), bytes);
+}
 
 /// A packed tensor counts the bytes its words and scales bind, not the buffer they share: a
 /// framework stores the three in one, each bound over its own region of it. An autotune's
