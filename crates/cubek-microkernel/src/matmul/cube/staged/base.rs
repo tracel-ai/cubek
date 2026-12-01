@@ -486,8 +486,9 @@ impl CubeStagedMicrokernel {
     /// where they cannot be ([`CubeStagedFillingDecline`]); a plane group MMA its fill and drain do
     /// not serve (`CubeStagedWgmmaDecline`).
     ///
-    /// `packings` are the packed inputs of the item as stated, before [`contracted`]
-    /// (Self::contracted) decodes them away: a fill decoding one is what a ring holds in registers.
+    /// `packings` are the packed inputs of the item as stated, before
+    /// [`contracted`](Self::contracted) decodes them away: a fill decoding one is what a ring holds
+    /// in registers.
     pub fn resolve(
         self,
         hw: &Hardware,
