@@ -2159,6 +2159,25 @@ mod tests {
         assert_eq!(declined, Some(MATMUL_STACK_NOT_THE_TABLES));
     }
 
+    /// A slab of a stack in tiles is aligned to the tile it is stored in, which the tiles'
+    /// strides do not state, and is as deep and as wide as one slab.
+    #[test]
+    fn a_slab_of_a_stack_in_tiles_aligns_to_its_tile() {
+        // Two slabs of 8 by 16, each in 4 by 4 tiles: slab, k tile, n tile, k within, n within.
+        let tiling =
+            Tiling::from_physical_dims(&[&[0usize][..], &[1, 3], &[2, 4]]).expect("listed dims");
+        let slabs = zeros(&[2 * 8 * 16], F32).viewed(
+            Metadata::new(vec![2, 2, 4, 4, 4], vec![128, 64, 16, 4, 1])
+                .with_tiling(tiling)
+                .expect("a stack in tiles"),
+        );
+
+        let problem = MatmulRoutineProblem::slab(3, F32, &slabs);
+
+        assert_eq!((problem.k, problem.n), (8, 16));
+        assert_eq!(problem.buffer_alignments.rhs, slabs.elem_alignment());
+    }
+
     #[test]
     fn a_float_table_declines() {
         let declined = declined_indexed(&[2, 1, 8], &[4, 8, 16], four_slabs, F32);

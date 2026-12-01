@@ -337,35 +337,34 @@ impl MatmulRoutineProblem {
         self
     }
 
-    /// `rows` rows of `element` against one slab of `stack`, its slabs `[slabs, k, n]` at
-    /// `slab_strides`, the rhs laid as `rhs_layout`: what one slab of a grouped or routed product
-    /// states. The rows and the output are dense rows a launch allocates; the slab is aligned as a
-    /// slab of the stack is, so a line never reads across two slabs, and read where the stack's
-    /// view starts.
-    pub fn slab(
-        rows: usize,
-        element: ElemType,
-        stack: &PlainTensor,
-        (slab_shape, slab_strides): ([usize; 3], [usize; 3]),
-        rhs_layout: MatmulLayout,
-    ) -> Self {
-        let [_, k, n] = slab_shape;
+    /// `rows` rows of `element` against one slab of `slabs`, a stack viewed `[slabs, k, n]` one
+    /// slab a batch: what one slab of a grouped or routed product states. The rows and the output
+    /// are dense rows a launch allocates; the slab is read where the view starts, aligned as a slab
+    /// of the stack is so a line never reads across two, and in tiles to the tile it is stored in.
+    ///
+    /// # Panics
+    ///
+    /// On a view of another rank than three.
+    pub fn slab(rows: usize, element: ElemType, slabs: &PlainTensor) -> Self {
+        let rhs_layout = MatmulLayout::new(&slabs.meta(), MatmulOperand::Rhs);
+        let [_, k, n] = <[usize; 3]>::try_from(slabs.logical_shape())
+            .expect("a stack viewed as its slabs is [slabs, k, n]");
         let dense = Self::dense(rows, n, k, element).laid(MatmulOperand::Rhs, rhs_layout);
         Self {
             elements: MatmulOperands {
-                rhs: stack.elem,
+                rhs: slabs.elem,
                 ..dense.elements
             },
             elem_alignments: MatmulOperands {
-                rhs: ElemAlignment::new(&slab_shape, &slab_strides),
+                rhs: slabs.elem_alignment(),
                 ..dense.elem_alignments
             },
             start_bytes: MatmulOperands {
-                rhs: stack.start_bytes(),
+                rhs: slabs.start_bytes(),
                 ..dense.start_bytes
             },
             buffer_alignments: MatmulOperands {
-                rhs: rhs_layout.buffer_alignment(&slab_shape, &slab_strides),
+                rhs: slabs.buffer_alignment(rhs_layout),
                 ..dense.buffer_alignments
             },
             ..dense
