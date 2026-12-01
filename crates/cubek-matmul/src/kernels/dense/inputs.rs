@@ -159,7 +159,7 @@ impl MatmulIndexTable {
                     .expect(TABLE_HOLDS_THE_GROUPS_ITS_INDEX_READS)
                     .ends
             }
-            TableBuffer::SourceRows(_) => self
+            TableBuffer::SourceRows => self
                 .source_rows()
                 .expect(TABLE_HOLDS_THE_GROUPS_ITS_INDEX_READS),
         }

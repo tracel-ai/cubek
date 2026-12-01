@@ -4,7 +4,7 @@ use crate::kernels::{
     GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
     MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
-    MatmulRoutineProblem, MatmulView, SourceRowKeys, TableBuffer, TablePlacement,
+    MatmulRoutineProblem, MatmulView, TablePlacement,
 };
 use core::marker::PhantomData;
 use cubecl::client::Client;
@@ -1698,9 +1698,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             }
             None => source(rhs, &[K, N]).batches(&batch_dimensions),
         };
-        let lhs = match self.table_buffer(MatmulOperand::Lhs) {
-            Some(TableBuffer::SourceRows(keys)) => {
-                Self::pool_of_rows_arg(&launcher, lhs, keys, blueprint)?
+        let lhs = match self.placement(MatmulOperand::Lhs) {
+            Some(TablePlacement::RowPages { rows }) => {
+                Self::pool_of_rows_arg(&launcher, lhs, rows, blueprint)?
             }
             _ => orders
                 .lhs
@@ -1724,11 +1724,10 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     fn pool_of_rows_arg<Mk: MatmulMicrokernel, SM>(
         launcher: &Launcher,
         lhs: &PlainTensor,
-        keys: SourceRowKeys,
+        rows: Dimension,
         blueprint: &MatmulBlueprint<Mk, SM>,
     ) -> Result<TileTensorLaunch, Decline> {
-        let SourceRowKeys { group, row } = keys;
-        let dimensions = [group, row, K];
+        let dimensions = [TablePlacement::page_group(), rows, K];
         let decoded = blueprint.microkernel.decoded_stage();
         Ok(
             Self::float_arg(launcher, &lhs.pool_of_rows(), &dimensions, decoded)
@@ -1787,34 +1786,28 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     /// operand no table places.
     fn table_placing(&self, operand: MatmulOperand) -> Option<(TileTensorLaunch, Indexing)> {
         let table = self.table.as_ref()?;
-        let TablePlacement { indexing, buffer } = self.placement(operand)?;
-        let tensor = table.buffer(buffer);
+        let placement = self.placement(operand)?;
+        let tensor = table.buffer(placement.buffer());
         let launch = TileTensorLaunch::new(
             tensor.binding.clone().into_tensor_arg(),
             tensor.elem,
             1,
-            TileSpec::direct(&buffer.keys(self.table_batches())),
+            TileSpec::direct(&placement.keys(self.table_batches())),
         );
-        Some((launch, indexing))
+        Some((launch, placement.indexing()))
     }
 
     /// How the table places `operand`, none for one no table places.
     fn placement(&self, operand: MatmulOperand) -> Option<TablePlacement> {
-        self.problem().placements().get_ref(operand).clone()
-    }
-
-    /// What `operand` reads of the table, which says how it holds its rows; none for one no table
-    /// places.
-    fn table_buffer(&self, operand: MatmulOperand) -> Option<TableBuffer> {
-        self.placement(operand).map(|placement| placement.buffer)
+        *self.problem().placements().get_ref(operand)
     }
 
     /// The batch dimensions `operand` is bound over: `batches`, or none for one whose rows are
     /// flat or a pool of pages, whose groups a table places.
     fn batches_of(&self, operand: MatmulOperand, batches: Vec<Dimension>) -> Vec<Dimension> {
-        match self.table_buffer(operand) {
-            Some(TableBuffer::Ends | TableBuffer::SourceRows(_)) => Vec::new(),
-            Some(TableBuffer::Entries) | None => batches,
+        match self.placement(operand) {
+            Some(TablePlacement::RowRuns { .. } | TablePlacement::RowPages { .. }) => Vec::new(),
+            Some(TablePlacement::SlabPerEntry | TablePlacement::RunsOfK) | None => batches,
         }
     }
 
@@ -1828,9 +1821,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         [rows, columns]: [Dimension; 2],
         batches: &[Dimension],
     ) -> (PlainTensor, Vec<Dimension>) {
-        match self.table_buffer(operand) {
-            Some(TableBuffer::SourceRows(SourceRowKeys { group, .. })) => {
-                tensor.restated_pool(&blocks, [rows, columns], group)
+        match self.placement(operand) {
+            Some(TablePlacement::RowPages { .. }) => {
+                tensor.restated_pool(&blocks, [rows, columns], TablePlacement::page_group())
             }
             _ => tensor.restated(
                 &self.blocks_of(operand, tensor, blocks),
@@ -1849,8 +1842,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         tensor: &PlainTensor,
         blocks: MatmulBlocks,
     ) -> MatmulBlocks {
-        match self.table_buffer(operand) {
-            Some(TableBuffer::Ends) => MatmulBlocks {
+        match self.placement(operand) {
+            Some(TablePlacement::RowRuns { .. }) => MatmulBlocks {
                 m: tensor.shape()[0],
                 ..blocks
             },
