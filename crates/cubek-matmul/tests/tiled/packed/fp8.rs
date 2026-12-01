@@ -157,3 +157,148 @@ fn check_staged(products: &[PackedProduct]) {
         Some(_) => staged.check_some(cases),
     }
 }
+
+/// Spike (report R6, E1), not a test: times every staged setting that reads the lhs where it lies
+/// (the weight staged alone) on the tiled lhs, at the shapes `FP8_TIMING` lists as
+/// `n:k:m,n:k:m` (default gate/up and down of the 27B at 2048 and 4096 rows). Prints one line a
+/// setting with the median over `FP8_TIMING_ITERS` profile windows (default 30) of the device time
+/// of one launch, each window ten launches.
+#[test]
+#[ignore = "timing spike, run by hand"]
+fn fp8_tiled_lhs_timing() {
+    use cubecl::future;
+    use cubecl::tile::stage::StagedOperands;
+    use cubek_matmul::kernels::MatmulRoutine;
+    
+    let client = cubecl::test_device().client();
+    let hw = cubek_std::Hardware::from_client(&client);
+    let shapes = std::env::var("FP8_TIMING")
+        .unwrap_or_else(|_| "17408:5120:2048,17408:5120:4096,5120:17408:2048,5120:17408:4096".into());
+    let iters: usize = std::env::var("FP8_TIMING_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let settings: Vec<_> = match spike_boxes() {
+        Some(boxes) => boxes,
+        None => CubeStagedMatmulRoutine
+            .packed_settings(&hw)
+            .into_iter()
+            .filter(|s| s.microkernel.staged == StagedOperands::Rhs)
+            .collect(),
+    };
+    assert!(!settings.is_empty(), "no setting reads the lhs where it lies on this device");
+    for shape in shapes.split(',') {
+        let [n, k, m]: [usize; 3] = shape
+            .split(':')
+            .map(|v| v.parse().expect("n:k:m"))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("n:k:m");
+        let product = projection(Fp8Layout::Tiles).m(m).n(n).k(k);
+        let (lhs, rhs, out) = product.operands(&client);
+        for setting in &settings {
+            let launch = || {
+                CubeStagedMatmulRoutine.launch_into(
+                    &hw,
+                    &client,
+                    lhs.clone(),
+                    rhs.clone(),
+                    out.clone(),
+                    setting,
+                )
+            };
+            if let Err(decline) = launch() {
+                println!("e1 n={n} k={k} m={m} {setting} declined: {decline:?}");
+                continue;
+            }
+            for _ in 0..3 {
+                launch().expect("launched once");
+            }
+            future::block_on(client.sync()).unwrap();
+            // Device time of `ROUND` launches in one profile window, `iters` windows; a launch is
+            // a window's time over `ROUND`.
+            const ROUND: usize = 10;
+            let mut micros: Vec<f64> = (0..iters)
+                .map(|_| {
+                    let ((), duration) = client
+                        .profile(
+                            || {
+                                for _ in 0..ROUND {
+                                    launch().expect("launched once");
+                                }
+                            },
+                            "e1",
+                        )
+                        .expect("profile");
+                    let ticks = future::block_on(duration.resolve()).expect("device ticks");
+                    ticks.duration().as_secs_f64() * 1e6 / ROUND as f64
+                })
+                .collect();
+            micros.sort_by(f64::total_cmp);
+            let median = micros[iters / 2];
+            let tflops = 2.0 * (m * n * k) as f64 / (median * 1e-6) / 1e12;
+            println!(
+                "e1 n={n} k={k} m={m} median {median:.1} us (min {:.1}, max {:.1}) {tflops:.1} TFLOP/s  {setting}",
+                micros[0],
+                micros[iters - 1],
+            );
+        }
+    }
+}
+
+/// Spike (gap-reuse): `FP8_BOXES=pm.pn.PM.PN.steps[:order],...` (order `grid`, `row4`, `col4`),, boxes autotune does not race, the weight
+/// staged alone, one stage at a time.
+fn spike_boxes() -> Option<Vec<cubek_matmul::kernels::CubeStagedMatmulRoutineSettings>> {
+    let boxes = std::env::var("FP8_BOXES").ok()?;
+    Some(
+        boxes
+            .split(',')
+            .map(|b| {
+                let mut parts = b.split(':');
+                let b = parts.next().expect("a box");
+                let order = parts.next().unwrap_or("grid");
+                let ring = match parts.next().unwrap_or("single") {
+                    "single" => cubek_std::microkernel::StageRing::SINGLE,
+                    "reg" => cubek_std::microkernel::StageRing::SINGLE_THROUGH_REGISTERS,
+                    "ahead" => cubek_std::microkernel::StageRing::SINGLE_STEP_AHEAD,
+                    other => panic!("ring {other}"),
+                };
+                let v: Vec<usize> = b
+                    .split('.')
+                    .map(|x| x.parse().expect("pm.pn.PM.PN.steps"))
+                    .collect();
+                let cube_order = match order {
+                    "grid" => cubecl::tile::space::CubeOrder::RowMajor,
+                    "row4" => cubecl::tile::space::CubeOrder::SwizzleRow(4),
+                    "col4" => cubecl::tile::space::CubeOrder::SwizzleCol(4),
+                    "row1" => cubecl::tile::space::CubeOrder::SwizzleRow(1),
+                    other => panic!("cube order {other}"),
+                };
+                cubek_matmul::kernels::CubeStagedMatmulRoutineSettings {
+                    microkernel:
+                        cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings::in_steps(
+                            (v[0], v[1]),
+                            (v[2], v[3]),
+                            ring,
+                        )
+                        .staging(cubecl::tile::stage::StagedOperands::Rhs)
+                        .stage_steps(v[4]),
+                    cube_order,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Spike (gap-reuse): the `FP8_BOXES` boxes answer on the tiled lhs.
+#[test]
+#[ignore = "spike, run by hand with FP8_BOXES"]
+fn fp8_spike_boxes_answer() {
+    let tiles = projection(Fp8Layout::Tiles);
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let boxes = spike_boxes().expect("FP8_BOXES");
+    staged.check(staged.at(
+        boxes,
+        &[tiles.clone().m(512).n(256).k(1024), tiles.m(272).n(160).k(512)],
+    ));
+}

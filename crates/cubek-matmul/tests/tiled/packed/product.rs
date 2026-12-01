@@ -170,6 +170,21 @@ impl PackedProduct {
         }
     }
 
+    /// Spike (report R6, E1): the two operands and the poisoned output, built once to be launched
+    /// many times by a timing loop.
+    pub(crate) fn operands(&self, client: &Client) -> (StoredTensor, StoredTensor, PlainTensor) {
+        let (_, out) = Self::poisoned(
+            client,
+            Shape::from(vec![self.m, self.n]),
+            bf16::elem_type_native(),
+        );
+        (
+            self.stored(client, MatmulOperand::Lhs, self.lhs),
+            self.stored(client, MatmulOperand::Rhs, self.rhs),
+            out,
+        )
+    }
+
     /// `matrix`, `[n, k]` packed along `k`, as a framework's transpose restates it: bound as
     /// `[k, n]` under swapped strides, its blocks and words along its first dimension.
     fn viewed_transposed(client: &Client, matrix: StoredTensor, k: usize) -> StoredTensor {
