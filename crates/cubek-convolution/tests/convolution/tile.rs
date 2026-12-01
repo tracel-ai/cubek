@@ -141,7 +141,9 @@ impl Accepts {
     /// The refusals only a listed setting meets: a holder other than a plane, and a stage past
     /// the device's shared memory.
     fn listed_alone(error: &ConvSetupError) -> bool {
-        format!("{error:?}").contains(why(ConvDecline::WgmmaUnserved))
+        let message = format!("{error:?}");
+        message.contains(why(ConvDecline::WgmmaUnserved))
+            || message.contains(why(ConvDecline::Unflattenable))
             || matches!(
                 error,
                 ConvSetupError::Matmul(MatmulSetupError::Unavailable(

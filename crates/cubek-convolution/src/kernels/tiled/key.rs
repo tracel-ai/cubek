@@ -142,7 +142,7 @@ mod tests {
     use crate::eval::benchmarks::Conv2dProblem;
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
     use crate::kernels::tiled::{
-        CubeStagedConvCandidate, CubeStagedConvPrepared, CubeStagedConvRoutine,
+        ConvRoutine, CubeStagedConvCandidate, CubeStagedConvPrepared, CubeStagedConvRoutine,
     };
     use cubek_std::devices::topology;
     use cubek_std::routine::Routine;
@@ -167,11 +167,19 @@ mod tests {
         assert_ne!(aligned_key, shifted_key);
         for (problem, key) in [(&aligned, &aligned_key), (&shifted, &shifted_key)] {
             for candidate in CubeStagedConvCandidate::list(&hw) {
-                let real = CubeStagedConvRoutine::prepare(&hw, problem, candidate.settings())
-                    .ok()
-                    .map(|(blueprint, grid)| {
-                        CubeStagedConvPrepared::new(problem, blueprint, grid.launch.cube_dim)
-                    });
+                let settings = candidate.settings();
+                let flattened = problem
+                    .clone()
+                    .with_flatten(CubeStagedConvRoutine::flatten(settings));
+                let real = flattened.ok().and_then(|problem| {
+                    let (blueprint, grid) =
+                        CubeStagedConvRoutine::prepare(&hw, &problem, settings).ok()?;
+                    Some(CubeStagedConvPrepared::new(
+                        &problem,
+                        blueprint,
+                        grid.launch.cube_dim,
+                    ))
+                });
                 assert_eq!(real, candidate.prepared(key), "{}", candidate.settings());
             }
         }

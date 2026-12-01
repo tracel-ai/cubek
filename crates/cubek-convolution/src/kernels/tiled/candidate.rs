@@ -50,7 +50,7 @@ impl CubeStagedConvCandidate {
     ///
     /// Why the device cannot run it at these settings, as [`serves`](Self::serves) says.
     pub fn launch(&self, tensors: ConvTensors) -> Result<(), Decline> {
-        let problem = tensors.problem();
+        let problem = self.problem(tensors.problem())?;
         let prepared = self.candidate.prepare(&problem)?;
         CubeStagedConvRoutine.launch_prepared(&problem, tensors, prepared)
     }
@@ -62,7 +62,7 @@ impl CubeStagedConvCandidate {
     /// The refusal of the routine's preparation, or of the binding at a width its operands cannot
     /// serve.
     pub fn serves(&self, tensors: &ConvTensors) -> Result<(), Decline> {
-        let problem = tensors.problem();
+        let problem = self.problem(tensors.problem())?;
         let (blueprint, grid) = self.candidate.prepare(&problem)?;
         tensors.clone().bind(&problem, &blueprint, &grid).map(drop)
     }
@@ -76,7 +76,7 @@ impl CubeStagedConvCandidate {
     ///   keys.
     /// - Where it is `None`, [`launch`](Self::launch) declines before compiling anything.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
-        let problem = ConvProblem::from(key);
+        let problem = self.problem(ConvProblem::from(key)).ok()?;
         let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
         Some(CubeStagedConvPrepared::new(&problem, blueprint, cube_dim))
     }
@@ -85,7 +85,13 @@ impl CubeStagedConvCandidate {
     /// demand the problem's, or `None` where the routine declines it: what a caller that measures
     /// the settings places the candidate by before timing it.
     pub fn estimate(&self, key: &CubeStagedConvTuneKey) -> Option<KernelEstimate> {
-        self.candidate.estimate(&ConvProblem::from(key))
+        let problem = self.problem(ConvProblem::from(key)).ok()?;
+        self.candidate.estimate(&problem)
+    }
+
+    /// `problem` with its output positions flattened as this candidate's settings run it.
+    fn problem(&self, problem: ConvProblem) -> Result<ConvProblem, Decline> {
+        problem.with_flatten(CubeStagedConvRoutine::flatten(self.settings()))
     }
 }
 
@@ -137,6 +143,14 @@ mod tests {
         CubeStagedConvCandidate::new(settings, hw)
             .prepared(key)
             .expect("the candidate prepares the key")
+    }
+
+    /// A flattened candidate prepares a forward of two spatial dims, as its launch flattens it.
+    #[test]
+    fn a_flattened_candidate_prepares_a_forward() {
+        let flattened = settings::F2X2_P2X2_T16.flattened();
+        let candidate = CubeStagedConvCandidate::new(flattened, &nvidia());
+        assert!(candidate.prepared(&key(wide_map_7())).is_some());
     }
 
     /// Seven 8-row instructions cover a map 56 wide whole, and the base's boxes overhang it
