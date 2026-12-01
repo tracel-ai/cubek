@@ -15,6 +15,7 @@ on:
 jobs:
   publish-cubek-random:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-std
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
@@ -132,6 +133,7 @@ jobs:
 
   publish-cubek-interpolate:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-test-utils
       - publish-cubek-std
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
@@ -143,6 +145,8 @@ jobs:
 
   publish-cubek-pool:
     needs:
+      - publish-cubek-microkernel
+      - publish-cubek-std
       - publish-cubek-test-utils
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:

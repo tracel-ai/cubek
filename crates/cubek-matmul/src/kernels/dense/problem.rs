@@ -246,13 +246,6 @@ impl MatmulRoutineProblem {
             rhs: MatmulLayout::new(&rhs.meta(), MatmulOperand::Rhs),
             out: MatmulLayout::new(&Metadata::new(out.shape, out.strides), MatmulOperand::Out),
         };
-        // An operand stored in tiles is aligned to the tile it is stored in, which its strides,
-        // being the tiles', do not state.
-        let buffer_alignment = |tensor: &PlainTensor, layout: MatmulLayout| match tensor.is_tiled()
-        {
-            true => tensor.elem_alignment(),
-            false => layout.buffer_alignment(&tensor.binding.shape, &tensor.binding.strides),
-        };
         Self {
             batches: out.shape[..rank - 2].to_vec(),
             stated_rows: lhs_shape[rank - 2],
@@ -280,8 +273,8 @@ impl MatmulRoutineProblem {
             },
             layouts,
             buffer_alignments: MatmulOperands {
-                lhs: buffer_alignment(lhs, layouts.lhs),
-                rhs: buffer_alignment(rhs, layouts.rhs),
+                lhs: lhs.buffer_alignment(layouts.lhs),
+                rhs: rhs.buffer_alignment(layouts.rhs),
                 out: layouts.out.buffer_alignment(out.shape, out.strides),
             },
             stored_tiles: MatmulOperands::all(None),

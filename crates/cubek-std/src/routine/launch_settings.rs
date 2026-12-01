@@ -1,5 +1,5 @@
 use crate::Hardware;
-use cubecl::tile::launch::{Decline, spawnable};
+use cubecl::tile::{Launcher, launch::Decline};
 use cubecl::{CubeCount, CubeDim};
 
 /// The half of a routine's `prepare` the blueprint does not hold as a field:
@@ -26,14 +26,14 @@ impl<V> LaunchSettings<V> {
         self.cube_dim.num_elems()
     }
 
-    /// Reject a cube or a grid the device cannot spawn ([`spawnable`]). Call this from `prepare`
+    /// Reject a cube or a grid the device cannot spawn ([`Launcher::spawnable`]). Call this from `prepare`
     /// rather than trusting the sizing arithmetic.
     ///
     /// # Errors
     ///
     /// The cap the cube or the grid passes.
     pub fn validate(self, hw: &Hardware) -> Result<Self, Decline> {
-        spawnable(&hw.properties.hardware, self.cube_dim, &self.cube_count)?;
+        Launcher::spawnable(&hw.properties.hardware, self.cube_dim, &self.cube_count)?;
         Ok(self)
     }
 }

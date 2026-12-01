@@ -146,7 +146,10 @@ impl Microkernel for CubeSwigluMicrokernel {
         let width = item.width(hw);
         let divisor = (1..=(units * lines).min(row_lines))
             .rev()
-            .find(|&run| row_lines.is_multiple_of(run) && item.store.holds_cube_run(run * width))
+            .find(|&run| {
+                row_lines.is_multiple_of(run)
+                    && item.store.holds_cube_run(run * width, row_lines * width)
+            })
             .unwrap_or(row_lines);
         let run_lines = match divisor < units.min(row_lines) {
             true => row_lines,

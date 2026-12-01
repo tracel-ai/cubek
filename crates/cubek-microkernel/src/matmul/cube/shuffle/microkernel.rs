@@ -33,7 +33,7 @@ pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     match meet {
         CubeMeet::Atomic => {
             let mut accumulator = c.smem_accumulation::<EA>();
-            let mut sum = open_sum::<EA>(&accumulator.sink, &a, &b, block);
+            let mut sum = open_sum::<EA>(accumulator.sink(), &a, &b, block);
             sum.zero();
 
             for step in cube {
@@ -41,12 +41,12 @@ pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
             }
 
             accumulator
-                .sink
+                .sink_mut()
                 .dequantize_from(&sum.mul(&a_scale).mul(&b_scale));
 
             sync_cube();
 
-            accumulator.source.consumed_by::<D>(dest, cube);
+            accumulator.source().consumed_by::<D>(dest, cube);
         }
         CubeMeet::InSlots => {
             let accumulator = c.smem_slots_accumulation::<EA>(planes);
@@ -62,7 +62,7 @@ pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
             }
 
             accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
-            accumulator.source.consumed_by::<D>(dest, cube);
+            accumulator.source().consumed_by::<D>(dest, cube);
         }
     }
 }

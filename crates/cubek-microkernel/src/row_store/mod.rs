@@ -1,11 +1,11 @@
-//! Where a producer of rows writes them: as computed, or packed under block scales along each row,
-//! in the form the lhs of a product reads ([`RowStore`]).
+//! Where a producer of rows writes them: as computed, packed under block scales along each row, or
+//! as 8-bit floats under one scale a row, in the form the lhs of a product reads ([`RowStore`]).
 //!
 //! The RMS norm and the SwiGLU gate are the producers. Both write a row a line at a time from the
 //! registers of the units that own it ([`OwnerLines`]), and a cube's owners write through one
 //! [`CubeStore`]: straight into the output, or into a stage of the cube's box that the cube encodes
-//! into the packed output once every owner has written ([`Encoded`]). So a producer has no
-//! packed twin: the same walk writes either, and what the output is decides which.
+//! into the encoded output once every owner has written ([`Encoded`]). So a producer has no
+//! encoding twin: the same walk writes any of them, and what the output is decides which.
 //!
 //! A plain store writes its rows wherever its output's binding lays them: in rows, or in the
 //! storage tiles a product reads its operand from, the tiling riding the binding, so nothing is

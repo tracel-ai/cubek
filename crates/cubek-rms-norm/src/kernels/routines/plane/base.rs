@@ -13,7 +13,7 @@ use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
 };
 use cubek_microkernel::rms_norm::{D, R, RmsNormOperand, RmsNormPartitioning};
-use cubek_microkernel::row_store::{PACKED_STORE_NEEDS_A_CUBE, RowStore};
+use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_A_CUBE, RowStore};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -107,7 +107,7 @@ impl Routine for PlaneRmsNormRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         if problem.store != RowStore::Plain {
-            return Err(PACKED_STORE_NEEDS_A_CUBE);
+            return Err(ENCODED_STORE_NEEDS_A_CUBE);
         }
         let microkernel =
             PlaneRmsNormMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;

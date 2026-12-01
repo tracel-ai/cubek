@@ -131,6 +131,18 @@ pub fn problems() -> Vec<CatalogEntry<Conv2dProblem>> {
             ([4 * batch, 64, 7, 7], [64, 64, 3, 3], 1, 1),
             Forward,
         ),
+        half_problem(
+            "resnet_3x3_14",
+            "ResNet 3x3 at 14x14 (b=16 in=256x14x14 w=256x256x3x3 p=1)",
+            ([batch, 256, 14, 14], [256, 256, 3, 3], 1, 1),
+            Forward,
+        ),
+        half_problem(
+            "resnet_3x3_7",
+            "ResNet 3x3 at 7x7 (b=16 in=512x7x7 w=512x512x3x3 p=1)",
+            ([batch, 512, 7, 7], [512, 512, 3, 3], 1, 1),
+            Forward,
+        ),
         biased(half_problem(
             "conv3x3_c64_bias",
             "3x3 stride 1 with a bias (b=16 in=64x56x56 w=64x64x3x3 p=1)",

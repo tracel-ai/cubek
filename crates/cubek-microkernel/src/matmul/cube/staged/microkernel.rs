@@ -250,7 +250,7 @@ impl CubeStagedWalk {
         for plane in stage {
             accumulator.drain(&sum.sum, plane.coord(along));
         }
-        accumulator.source.consumed_by::<D>(dest, cube);
+        accumulator.source().consumed_by::<D>(dest, cube);
     }
 
     /// `c = a · b` over `run`, drained into a box in shared memory laid as `c` and handed to
