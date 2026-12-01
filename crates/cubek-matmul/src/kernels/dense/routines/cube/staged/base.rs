@@ -29,7 +29,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_dimensions::{K, KB, KI, MI, N, NI};
+use cubek_std::matmul_dimensions::{K, KB, KI, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use std::borrow::Cow;
@@ -475,7 +475,11 @@ pub(crate) fn estimate_in_blocks(
 ) {
     let contracted = microkernel.contracted(item);
     let cube = partitioning.cube_space().space;
-    let (rows, columns, block) = (cube.extent(MI), cube.extent(NI), cube.extent(KI));
+    let (rows, columns) = (
+        partitioning.rows() as usize,
+        partitioning.columns() as usize,
+    );
+    let block = cube.extent(KI);
     let stage = partitioning.stage();
     let stage_depth: usize = [KB, KI]
         .into_iter()

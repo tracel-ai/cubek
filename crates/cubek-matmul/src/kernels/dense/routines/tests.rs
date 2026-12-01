@@ -460,9 +460,12 @@ mod packed_lhs {
 mod hypercube_last_arrival {
     use super::*;
     use crate::kernels::select::packed::nvfp4_scheme;
-    use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS};
+    use crate::kernels::{
+        HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS, MatmulRoutine, MatmulView,
+    };
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
+    use cubek_std::microkernel::KernelEstimate;
     use cubek_std::routine::Routine;
 
     /// Two NVFP4 inputs, the block-scaled instruction's, are declined by the hypercube routine at
@@ -516,7 +519,8 @@ mod hypercube_last_arrival {
     }
 
     /// Against a packed rhs the cubes sharing a box each walk whole blocks of `K`: every setting
-    /// that prepares cuts whole steps and its cube box spans whole blocks along `KI`. At a
+    /// that prepares cuts whole steps, its cube box spans whole blocks along `KI`, and its
+    /// estimate counts each cube reading its box of the carry and writing it back. At a
     /// prompt's rows some setting prepares on every scheme whose scales group `K`, and none on one
     /// whose scales group `n`.
     #[test]
@@ -543,12 +547,37 @@ mod hypercube_last_arrival {
                 let block = problem.inputs.rhs.operand.grouping(K, problem.k);
                 let mut prepared = 0;
                 for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(&hw) {
-                    let Ok((blueprint, _)) =
+                    let Ok((blueprint, grid)) =
                         HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
                     else {
                         continue;
                     };
                     prepared += 1;
+                    let mut estimate = KernelEstimate::from(&grid);
+                    HypercubeLastArrivalMatmulRoutine::estimate(
+                        &problem,
+                        &blueprint,
+                        &grid,
+                        &mut estimate,
+                    );
+                    let staging = estimate.staging.expect("a staged cube's estimate stages");
+                    let sum =
+                        MatmulView::new(&problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)
+                            .expect(MatmulView::PREPARED)
+                            .work_item()
+                            .sum
+                            .size();
+                    let carry = staging.reads.last().map(|read| read.bytes);
+                    assert_eq!(
+                        carry,
+                        Some((blueprint.partitioning.cells() * sum) as u64),
+                        "{name} at {settings}: a cube reads its box of the carry"
+                    );
+                    assert_eq!(
+                        staging.writes.last().map(|write| write.bytes),
+                        carry,
+                        "{name} at {settings}: a cube writes its box of the carry back"
+                    );
                     let cube_space = blueprint.partitioning.cube_space();
                     assert!(
                         whole_regions(vector_region(&hw, &problem).space(), &cube_space.space),

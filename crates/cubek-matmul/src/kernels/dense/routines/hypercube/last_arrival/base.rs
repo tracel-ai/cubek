@@ -202,7 +202,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
     /// reads as many steps of the operands as that, whichever tiles they lie in, and drains once
     /// for each tile it touches, which is at most one more. The launch zeroing the arrival counters
     /// is the launch's, outside the kernel's estimate. Over a block-split space, the cube staged
-    /// routines' staging and planes' work, over the run's blocks of `K`.
+    /// routines' staging and planes' work, over the run's blocks of `K`, with the same carry.
     fn estimate(
         problem: &MatmulRoutineProblem,
         blueprint: &HypercubeLastArrivalMatmulRoutineBlueprint,
@@ -221,15 +221,20 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
                     .microkernel
                     .estimate(&item, &run.cube_space(), grid.planes(), estimate)
             }
-            Some(_) => estimate_in_blocks(
-                problem,
-                &item,
-                &blueprint.microkernel.cube,
-                &run,
-                run_space.along(KB) * run_space.along(KI),
-                grid,
-                estimate,
-            ),
+            Some(_) => {
+                estimate_in_blocks(
+                    problem,
+                    &item,
+                    &blueprint.microkernel.cube,
+                    &run,
+                    run_space.along(KB) * run_space.along(KI),
+                    grid,
+                    estimate,
+                );
+                blueprint
+                    .microkernel
+                    .count_carry(&item, run.cells() as u64, estimate);
+            }
         }
     }
 
@@ -406,13 +411,11 @@ mod tests {
         CoordinatePart, ElemType, ElementIndex, ElementPositions, FloatKind, FragmentPositions,
         OperandFact,
     };
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::space::ComputeScope;
+    use cubek_microkernel::matmul::MatmulLayout;
     use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
     use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
-    use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::matmul_dimensions::{K, M, N};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -578,68 +581,6 @@ mod tests {
             (run.extent(M), run.extent(N), run.extent(K)),
             (128, 256, 103 * 16)
         );
-    }
-
-    /// Against a packed rhs a cube is estimated by its run of the block-split walk: every packed
-    /// setting that prepares against an NVFP4 rhs packed along `k` stretches its box along `KB`
-    /// alone, whole blocks of `KI` a cube, and the grid's runs cover every tile's blocks.
-    #[test]
-    fn a_cube_against_a_packed_rhs_is_estimated_by_its_run_of_blocks() {
-        let hw = devices::offering_mma(
-            devices::h100(),
-            [MmaConfig {
-                a_type: F16,
-                b_type: F16,
-                cd_type: ElemType::Float(FloatKind::F32),
-                m: 16,
-                n: 8,
-                k: 16,
-            }],
-        );
-        let scheme = QuantScheme::default()
-            .with_value(QuantValue::E2M1)
-            .per_block(vec![16, 1], ScaleDtype::UE4M3)
-            .with_store(QuantStore::PackedU32(1));
-        let packing = Packing {
-            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("one dimension a block"),
-            scheme,
-        };
-        let problem = MatmulRoutineProblem::packed(
-            2048,
-            2048,
-            4096,
-            F16,
-            MatmulOperands {
-                rhs: Some(packing),
-                ..MatmulOperands::all(None)
-            },
-        );
-        let mut prepared = 0;
-        for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(&hw) {
-            let Ok((blueprint, grid)) =
-                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
-            else {
-                continue;
-            };
-            prepared += 1;
-            let partitioning = &blueprint.partitioning;
-            let cube = partitioning.cube_space().space;
-            let cubes = grid.cubes().expect("a static grid") as usize;
-            let run = HypercubeLastArrivalMatmulRoutine::one_run(partitioning, cubes)
-                .cube_space()
-                .space;
-            let (boxes_m, boxes_n) = partitioning.cubes();
-            let depth = partitioning.stage().extent(KB);
-            assert_eq!(run.extent(KI), cube.extent(KI), "{settings}");
-            assert!(run.extent(KB).is_multiple_of(depth), "{settings}");
-            assert!(
-                run.extent(KB) * cubes >= boxes_m * boxes_n * cube.extent(KB),
-                "{settings}: the runs cover every tile's blocks"
-            );
-            let mut estimate = KernelEstimate::from(&grid);
-            HypercubeLastArrivalMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
-        }
-        assert!(prepared > 0, "some packed setting prepares");
     }
 
     /// `hw` with its target's lanes holding an accumulator's cells where `positions` places them,
