@@ -1,10 +1,10 @@
 use super::counters::ZeroedCounters;
 use crate::kernels::tensor::{PACKED_STACK_UNREAD, PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
-    GroupedLhs, MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
+    GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
     MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
-    MatmulRoutineProblem, MatmulView, PagedRows, SlabRows, TablePlacement, TableRead,
+    MatmulRoutineProblem, MatmulView, SourceRowKeys, TableBuffer, TablePlacement,
 };
 use core::marker::PhantomData;
 use cubecl::client::Client;
@@ -305,7 +305,8 @@ impl MatmulTensors {
     /// [`MATMUL_STACK_NOT_THE_TABLES`], [`MATMUL_CONTRACTIONS_DISAGREE`],
     /// [`MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP`] and, for grouped rows over an lhs stored in tiles,
     /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`]; for gathered rows,
-    /// [`MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS`] and [`MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW`].
+    /// [`MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS`] and
+    /// [`MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW`].
     pub fn indexed(
         client: &Client,
         lhs: PlainTensor,
@@ -483,7 +484,7 @@ impl MatmulTensors {
     ///
     /// [`MATMUL_GROUPED_ROWS_OVER_TILED_LHS`], [`MATMUL_TABLE_NOT_U32`],
     /// [`MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP`], [`MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW`] and
-    /// [`MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS`].
+    /// [`MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS`].
     fn admit_grouped_rows(lhs: &PlainTensor, table: &MatmulIndexTable) -> Result<(), Decline> {
         let MatmulIndexTable::Slab {
             entries,
@@ -517,7 +518,7 @@ impl MatmulTensors {
         // so a width chosen for that order fits only a `K` that steps by one element.
         match lhs.binding.strides.last() {
             Some(1) => Ok(()),
-            _ => Err(MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS),
+            _ => Err(MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS),
         }
     }
 
@@ -595,22 +596,10 @@ impl MatmulTensors {
         if rank < 2 || shape[rank - 1] != k {
             return Err(MATMUL_CONTRACTIONS_DISAGREE);
         }
-        let out_shape = match table.index() {
-            MatmulIndex::Slab {
-                rows:
-                    SlabRows::Grouped {
-                        lhs: GroupedLhs::Gathered,
-                    },
-                ..
-            } => Self::gathered_output_shape(shape.as_slice(), &out, n)?,
-            MatmulIndex::Slab {
-                rows:
-                    SlabRows::Grouped {
-                        lhs: GroupedLhs::Runs,
-                    },
-                ..
-            } => Self::flat_output_shape(shape.as_slice(), n)?,
-            _ => [table.entries().shape().as_slice(), &[shape[rank - 2], n]].concat(),
+        let out_shape = match table.index().grouped_lhs() {
+            Some(GroupedLhs::Gathered) => Self::gathered_output_shape(shape.as_slice(), &out, n)?,
+            Some(GroupedLhs::Runs) => Self::flat_output_shape(shape.as_slice(), n)?,
+            None => [table.entries().shape().as_slice(), &[shape[rank - 2], n]].concat(),
         };
         if out.shape().as_slice() != out_shape.as_slice() || out.elem != lhs.elem || out.is_tiled()
         {
@@ -1709,9 +1698,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             }
             None => source(rhs, &[K, N]).batches(&batch_dimensions),
         };
-        let lhs = match self.table_read(MatmulOperand::Lhs) {
-            Some(TableRead::SourceRows(paged)) => {
-                Self::pool_of_rows_arg(&launcher, lhs, paged, blueprint)?
+        let lhs = match self.table_buffer(MatmulOperand::Lhs) {
+            Some(TableBuffer::SourceRows(keys)) => {
+                Self::pool_of_rows_arg(&launcher, lhs, keys, blueprint)?
             }
             _ => orders
                 .lhs
@@ -1735,11 +1724,11 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     fn pool_of_rows_arg<Mk: MatmulMicrokernel, SM>(
         launcher: &Launcher,
         lhs: &PlainTensor,
-        paged: PagedRows,
+        keys: SourceRowKeys,
         blueprint: &MatmulBlueprint<Mk, SM>,
     ) -> Result<TileTensorLaunch, Decline> {
-        let [page, row] = paged.keys();
-        let dimensions = [page, row, K];
+        let SourceRowKeys { group, row } = keys;
+        let dimensions = [group, row, K];
         let decoded = blueprint.microkernel.decoded_stage();
         Ok(
             Self::float_arg(launcher, &lhs.pool_of_rows(), &dimensions, decoded)
@@ -1798,13 +1787,13 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     /// operand no table places.
     fn table_placing(&self, operand: MatmulOperand) -> Option<(TileTensorLaunch, Indexing)> {
         let table = self.table.as_ref()?;
-        let TablePlacement { indexing, reads } = self.placement(operand)?;
-        let buffer = table.buffer(reads);
+        let TablePlacement { indexing, buffer } = self.placement(operand)?;
+        let tensor = table.buffer(buffer);
         let launch = TileTensorLaunch::new(
-            buffer.binding.clone().into_tensor_arg(),
-            buffer.elem,
+            tensor.binding.clone().into_tensor_arg(),
+            tensor.elem,
             1,
-            TileSpec::direct(&reads.keys(self.table_batches())),
+            TileSpec::direct(&buffer.keys(self.table_batches())),
         );
         Some((launch, indexing))
     }
@@ -1816,16 +1805,16 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
 
     /// What `operand` reads of the table, which says how it holds its rows; none for one no table
     /// places.
-    fn table_read(&self, operand: MatmulOperand) -> Option<TableRead> {
-        self.placement(operand).map(|placement| placement.reads)
+    fn table_buffer(&self, operand: MatmulOperand) -> Option<TableBuffer> {
+        self.placement(operand).map(|placement| placement.buffer)
     }
 
     /// The batch dimensions `operand` is bound over: `batches`, or none for one whose rows are
     /// flat or a pool of pages, whose groups a table places.
     fn batches_of(&self, operand: MatmulOperand, batches: Vec<Dimension>) -> Vec<Dimension> {
-        match self.table_read(operand) {
-            Some(TableRead::Ends | TableRead::SourceRows(_)) => Vec::new(),
-            Some(TableRead::Entries) | None => batches,
+        match self.table_buffer(operand) {
+            Some(TableBuffer::Ends | TableBuffer::SourceRows(_)) => Vec::new(),
+            Some(TableBuffer::Entries) | None => batches,
         }
     }
 
@@ -1839,9 +1828,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         [rows, columns]: [Dimension; 2],
         batches: &[Dimension],
     ) -> (PlainTensor, Vec<Dimension>) {
-        match self.table_read(operand) {
-            Some(TableRead::SourceRows(paged)) => {
-                tensor.restated_pool(&blocks, [rows, columns], paged.page)
+        match self.table_buffer(operand) {
+            Some(TableBuffer::SourceRows(SourceRowKeys { group, .. })) => {
+                tensor.restated_pool(&blocks, [rows, columns], group)
             }
             _ => tensor.restated(
                 &self.blocks_of(operand, tensor, blocks),
@@ -1860,8 +1849,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         tensor: &PlainTensor,
         blocks: MatmulBlocks,
     ) -> MatmulBlocks {
-        match self.table_read(operand) {
-            Some(TableRead::Ends) => MatmulBlocks {
+        match self.table_buffer(operand) {
+            Some(TableBuffer::Ends) => MatmulBlocks {
                 m: tensor.shape()[0],
                 ..blocks
             },
@@ -2339,7 +2328,7 @@ mod tests {
         let along_m = zeros(&[8, 6], F32).viewed(Metadata::new(vec![6, 8], vec![1, 6]));
         let declined = declined_gathered(zeros(&[2, 4], U32), along_m);
 
-        assert_eq!(declined, Some(MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS));
+        assert_eq!(declined, Some(MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS));
     }
 
     /// A packed `[k, n]` rhs of `k = 64` and `n = 16`, in rows of NVFP4 words along `k`.

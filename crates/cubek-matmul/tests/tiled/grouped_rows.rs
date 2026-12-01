@@ -56,16 +56,9 @@ impl GroupedRowsProduct {
         ]
     }
 
-    /// Each row tile's `(start, end, slab)`.
+    /// Each row group's `(start, end, slab)`.
     fn groups(&self) -> Vec<(usize, usize, u32)> {
-        let sizes = self.sizes();
-        let ends = sizes.iter().scan(0, |end, &(rows, _)| {
-            *end += rows;
-            Some(*end)
-        });
-        ends.zip(sizes)
-            .map(|(end, (rows, slab))| (end - rows, end, slab as u32))
-            .collect()
+        groups_of(&self.sizes())
     }
 
     fn rows(&self) -> usize {
@@ -90,6 +83,43 @@ impl GroupedRowsProduct {
     }
 }
 
+/// Each row group's `(start, end, slab)`, from its `(rows, slab)`.
+fn groups_of(sizes: &[(usize, usize)]) -> Vec<(usize, usize, u32)> {
+    let ends = sizes.iter().scan(0, |end, &(rows, _)| {
+        *end += rows;
+        Some(*end)
+    });
+    ends.zip(sizes)
+        .map(|(end, &(rows, slab))| (end - rows, end, slab as u32))
+        .collect()
+}
+
+/// The table of `groups` over the stack of slabs: each group's slab and end, and the table of
+/// source rows where the lhs is gathered.
+fn slab_table(
+    client: &Client,
+    groups: &[(usize, usize, u32)],
+    max_rows: usize,
+    source_rows: Option<PlainTensor>,
+) -> MatmulIndexTable {
+    let column = |at: fn(&(usize, usize, u32)) -> u32| {
+        upload(
+            client,
+            &[groups.len()],
+            &groups.iter().map(at).collect::<Vec<_>>(),
+        )
+    };
+    MatmulIndexTable::Slab {
+        slabs: SLABS,
+        entries: column(|group| group.2),
+        groups: Some(RowGroups {
+            ends: column(|group| group.1 as u32),
+            max_rows: NonZeroUsize::new(max_rows).expect("row groups hold rows"),
+            source_rows,
+        }),
+    }
+}
+
 impl RoutineProduct for GroupedRowsProduct {
     fn launch<R, M, SM>(
         &self,
@@ -105,23 +135,7 @@ impl RoutineProduct for GroupedRowsProduct {
         let rows = self.rows();
         let lhs = upload(client, &[rows, self.k], &self.activation());
         let rhs = PackedSlabs::new(client, self.stack()).stack();
-        let groups = self.groups();
-        let column = |at: fn(&(usize, usize, u32)) -> u32| {
-            upload(
-                client,
-                &[groups.len()],
-                &groups.iter().map(at).collect::<Vec<_>>(),
-            )
-        };
-        let table = MatmulIndexTable::Slab {
-            slabs: SLABS,
-            entries: column(|group| group.2),
-            groups: Some(RowGroups {
-                ends: column(|group| group.1 as u32),
-                max_rows: NonZeroUsize::new(self.max_rows).expect("row groups hold rows"),
-                source_rows: None,
-            }),
-        };
+        let table = slab_table(client, &self.groups(), self.max_rows, None);
         let (out, bound) = Self::poisoned(client, Shape::from(vec![rows, N]), lhs.elem);
         routine.launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)
@@ -291,16 +305,9 @@ impl GatheredRowsProduct {
         ]
     }
 
-    /// Each row tile's `(start, end, slab)`.
+    /// Each row group's `(start, end, slab)`.
     fn groups(&self) -> Vec<(usize, usize, u32)> {
-        let sizes = self.sizes();
-        let ends = sizes.iter().scan(0, |end, &(rows, _)| {
-            *end += rows;
-            Some(*end)
-        });
-        ends.zip(sizes)
-            .map(|(end, (rows, slab))| (end - rows, end, slab as u32))
-            .collect()
+        groups_of(&self.sizes())
     }
 
     fn rows(&self) -> usize {
@@ -401,26 +408,8 @@ impl RoutineProduct for GatheredRowsProduct {
             .upload(client, &[self.sources(), self.k], &self.activation());
         let rhs = self.stack(client);
         let groups = self.groups();
-        let column = |at: fn(&(usize, usize, u32)) -> u32| {
-            upload(
-                client,
-                &[groups.len()],
-                &groups.iter().map(at).collect::<Vec<_>>(),
-            )
-        };
-        let table = MatmulIndexTable::Slab {
-            slabs: SLABS,
-            entries: column(|group| group.2),
-            groups: Some(RowGroups {
-                ends: column(|group| group.1 as u32),
-                max_rows: NonZeroUsize::new(self.max_rows).expect("row groups hold rows"),
-                source_rows: Some(upload(
-                    client,
-                    &[groups.len(), self.max_rows],
-                    &self.source_rows(),
-                )),
-            }),
-        };
+        let source_rows = upload(client, &[groups.len(), self.max_rows], &self.source_rows());
+        let table = slab_table(client, &groups, self.max_rows, Some(source_rows));
         let element = lhs.elem;
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), N]), element);
         routine.launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
@@ -562,21 +551,8 @@ fn attempt_and_settle<S: ScopeChecker>(
     lacking: fn(&Decline) -> bool,
     expected: fn(&Decline) -> bool,
 ) {
-    let client = cubecl::test_device().client();
-    let (mut launched, mut refused) = (0, Vec::new());
-    for case in cases {
-        match scope.attempt(&client, &case) {
-            Ok(outcome) => launched += enforced(outcome),
-            Err(why) => refused.push(why),
-        }
-    }
+    let (launched, refused) = scope.attempt_all(cases);
     settle(launched, &refused, lacking, expected);
-}
-
-/// One for a case that launched, its outcome enforced.
-fn enforced(outcome: TestOutcome) -> usize {
-    outcome.enforce();
-    1
 }
 
 /// Checks every refusal is for what the device lacks, which `lacking` adds to, or one `expected`

@@ -182,9 +182,8 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     ///
     /// # Assumptions
     ///
-    /// For gathered rows, every entry of the table of source rows for a row inside its group is
-    /// below `sources`: one past it reads the last source row. An entry past its group's end may
-    /// hold anything, its row never written.
+    /// For gathered rows, the entries for the rows inside each group name source rows below
+    /// `sources`; the others are as [`RowGroups`](crate::kernels::RowGroups) says.
     ///
     /// # Errors
     ///

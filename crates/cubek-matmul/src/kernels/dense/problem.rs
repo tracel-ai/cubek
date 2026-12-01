@@ -95,9 +95,8 @@ pub enum GroupedLhs {
     /// its end table gives. Rows past a group's end read zero.
     Runs,
     /// The lhs is a buffer of source rows `[sources, k]` in any order, and a table
-    /// `[batches, max_rows]` names the source row each row of each group reads. An entry past
-    /// `sources` reads the last source row, so an entry past a group's end may hold anything: its
-    /// row is never written.
+    /// `[batches, max_rows]` names the source row each row of each group reads, as
+    /// [`RowGroups`](crate::kernels::RowGroups) states.
     Gathered,
 }
 
@@ -106,12 +105,12 @@ pub enum GroupedLhs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TablePlacement {
     pub indexing: Indexing,
-    pub reads: TableRead,
+    pub buffer: TableBuffer,
 }
 
 /// What an operand reads of a product's table, which also says how the operand holds its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TableRead {
+pub enum TableBuffer {
     /// The entries, one per batch, keyed by the batches.
     Entries,
     /// The ends of the row groups, one per batch, keyed by the batches: the operand is flat,
@@ -119,24 +118,24 @@ pub enum TableRead {
     Ends,
     /// The source row of each row of each group, keyed by both: the operand is a pool of one-row
     /// pages.
-    SourceRows(PagedRows),
+    SourceRows(SourceRowKeys),
 }
 
 /// The dimensions a table of source rows is keyed by: the group, which also labels the pool's
 /// pages an entry picks, and the row within it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PagedRows {
-    pub page: Dimension,
+pub struct SourceRowKeys {
+    pub group: Dimension,
     pub row: Dimension,
 }
 
-impl TableRead {
+impl TableBuffer {
     /// The dimensions the axes of the buffer this reads are keyed by, `batches` being the table's
     /// own.
     pub fn keys(self, batches: Vec<Dimension>) -> Vec<Dimension> {
         match self {
             Self::Entries | Self::Ends => batches,
-            Self::SourceRows(paged) => paged.keys().to_vec(),
+            Self::SourceRows(SourceRowKeys { group, row }) => vec![group, row],
         }
     }
 }
@@ -149,13 +148,10 @@ impl SlabRows {
             Self::PerBatch => None,
             Self::Grouped {
                 lhs: GroupedLhs::Runs,
-            } => Some(TablePlacement {
-                indexing: Indexing::Run(rows),
-                reads: TableRead::Ends,
-            }),
+            } => Some(TablePlacement::ends(rows)),
             Self::Grouped {
                 lhs: GroupedLhs::Gathered,
-            } => Some(PagedRows::gathered(rows)),
+            } => Some(TablePlacement::gathered(rows)),
         }
     }
 
@@ -164,32 +160,35 @@ impl SlabRows {
     fn out_placement(self, rows: Dimension) -> Option<TablePlacement> {
         match self {
             Self::PerBatch => None,
-            Self::Grouped { .. } => Some(TablePlacement {
-                indexing: Indexing::Run(rows),
-                reads: TableRead::Ends,
-            }),
+            Self::Grouped { .. } => Some(TablePlacement::ends(rows)),
         }
     }
 }
 
-impl PagedRows {
-    /// The keys in the order the table's axes hold them.
-    pub fn keys(self) -> [Dimension; 2] {
-        [self.page, self.row]
+impl TablePlacement {
+    /// The placement of an operand whose `rows` run in groups the table ends.
+    fn ends(rows: Dimension) -> Self {
+        Self {
+            indexing: Indexing::Run(rows),
+            buffer: TableBuffer::Ends,
+        }
     }
-}
 
-impl PagedRows {
     /// The placement of a pool of one-row pages over groups that are the product's one batch
     /// dimension, their rows along `rows`: each entry the page its row reads.
-    fn gathered(rows: Dimension) -> TablePlacement {
-        let paged = Self {
-            page: batch_dimension(0),
-            row: rows,
-        };
-        TablePlacement {
-            indexing: Indexing::Coordinate(paged.page),
-            reads: TableRead::SourceRows(paged),
+    fn gathered(rows: Dimension) -> Self {
+        let group = batch_dimension(0);
+        Self {
+            indexing: Indexing::Coordinate(group),
+            buffer: TableBuffer::SourceRows(SourceRowKeys { group, row: rows }),
+        }
+    }
+
+    /// The placement of an operand read one entry per batch, as `indexing` places it.
+    fn entries(indexing: Indexing) -> Self {
+        Self {
+            indexing,
+            buffer: TableBuffer::Entries,
         }
     }
 }
@@ -204,6 +203,17 @@ impl MatmulIndex {
         }
     }
 
+    /// How the lhs finds each group's rows, none where the rows are not grouped.
+    pub fn grouped_lhs(self) -> Option<GroupedLhs> {
+        match self {
+            Self::Slab {
+                rows: SlabRows::Grouped { lhs },
+                ..
+            } => Some(lhs),
+            _ => None,
+        }
+    }
+
     /// How the table places each operand that reads it, none for one that does not. `rows` is the
     /// dimension the product's rows lie along.
     pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<TablePlacement>> {
@@ -212,21 +222,12 @@ impl MatmulIndex {
                 rows: slab_rows, ..
             } => MatmulOperands {
                 lhs: slab_rows.lhs_placement(rows),
-                rhs: Some(TablePlacement {
-                    indexing: Indexing::Coordinate(EXPERT),
-                    reads: TableRead::Entries,
-                }),
+                rhs: Some(TablePlacement::entries(Indexing::Coordinate(EXPERT))),
                 out: slab_rows.out_placement(rows),
             },
             Self::RunOfK => MatmulOperands {
-                lhs: Some(TablePlacement {
-                    indexing: Indexing::Run(K),
-                    reads: TableRead::Entries,
-                }),
-                rhs: Some(TablePlacement {
-                    indexing: Indexing::Run(K),
-                    reads: TableRead::Entries,
-                }),
+                lhs: Some(TablePlacement::entries(Indexing::Run(K))),
+                rhs: Some(TablePlacement::entries(Indexing::Run(K))),
                 out: None,
             },
         }
@@ -662,14 +663,9 @@ impl MatmulRoutineProblem {
     /// The dimension the rows lie along where a table ends groups of them
     /// ([`SlabRows::Grouped`]), which no level cuts.
     pub fn grouped_rows(&self) -> Option<Dimension> {
-        matches!(
-            self.index,
-            Some(MatmulIndex::Slab {
-                rows: SlabRows::Grouped { .. },
-                ..
-            })
-        )
-        .then(|| self.dimensions().m)
+        self.index
+            .and_then(MatmulIndex::grouped_lhs)
+            .map(|_| self.dimensions().m)
     }
 
     /// How the table places each operand, none for one that reads no table.
@@ -757,7 +753,7 @@ pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
 
 /// What a launch declines whatever the device: gathered rows over an lhs whose rows are not
 /// contiguous, which a row read through a table is.
-pub const MATMUL_GATHERED_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
+pub const MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
     why: "gathered rows are read a whole row at a time, which needs an lhs whose rows are contiguous",
 };
 

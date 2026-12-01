@@ -88,7 +88,7 @@ pub trait ScopeChecker {
     /// Where an Assumption of [`ScopeChecker`] is broken.
     #[track_caller]
     fn check_some(&self, cases: impl IntoIterator<Item = Self::Case>) {
-        let (launched, refused) = enforce_launched(self, cases);
+        let (launched, refused) = self.attempt_all(cases);
         if launched == 0 {
             TestOutcome::Validated(ValidationResult::Skipped(format!(
                 "no case launched; refused: {refused:?}"
@@ -97,21 +97,23 @@ pub trait ScopeChecker {
         }
     }
 
-    /// [`check_some`](Self::check_some), for a scope some case of which must launch on every
-    /// device the test runs on: where none does, the test fails, listing every refusal.
-    ///
-    /// # Panics
-    ///
-    /// Where an Assumption of [`ScopeChecker`] is broken.
+    /// Launches every case, enforces each outcome of a case that launched, and returns how many
+    /// launched and why the others were refused.
     #[track_caller]
-    fn check_launching(&self, cases: impl IntoIterator<Item = Self::Case>) {
-        let (launched, refused) = enforce_launched(self, cases);
-        if launched == 0 {
-            TestOutcome::Validated(ValidationResult::Fail(format!(
-                "no case launched; refused: {refused:?}"
-            )))
-            .enforce();
+    fn attempt_all(&self, cases: impl IntoIterator<Item = Self::Case>) -> (usize, Vec<Decline>) {
+        let client = cubecl::test_device().client();
+        let mut refused = Vec::new();
+        let mut launched = 0;
+        let outcomes = cases.into_iter().filter_map(|case| {
+            self.attempt(&client, &case)
+                .map_err(|why| refused.push(why))
+                .ok()
+        });
+        for outcome in outcomes {
+            launched += 1;
+            outcome.enforce();
         }
+        (launched, refused)
     }
 
     /// The outcome of one case, its failure naming the case and the output.
@@ -165,29 +167,6 @@ pub trait ScopeChecker {
         }
         Ok(TestOutcome::Validated(ValidationResult::Pass))
     }
-}
-
-/// Launches `scope` on every case, enforces each outcome of a case it launched, and returns how
-/// many launched and why the others were refused.
-#[track_caller]
-fn enforce_launched<S: ScopeChecker + ?Sized>(
-    scope: &S,
-    cases: impl IntoIterator<Item = S::Case>,
-) -> (usize, Vec<Decline>) {
-    let client = cubecl::test_device().client();
-    let mut refused = Vec::new();
-    let mut launched = 0;
-    let outcomes = cases.into_iter().filter_map(|case| {
-        scope
-            .attempt(&client, &case)
-            .map_err(|why| refused.push(why))
-            .ok()
-    });
-    for outcome in outcomes {
-        launched += 1;
-        outcome.enforce();
-    }
-    (launched, refused)
 }
 
 #[cfg(test)]

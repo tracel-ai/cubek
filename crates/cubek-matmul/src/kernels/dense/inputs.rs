@@ -1,5 +1,5 @@
 use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
-use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows, TableRead};
+use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows, TableBuffer};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
@@ -92,9 +92,8 @@ pub enum MatmulIndexTable {
 ///
 /// # Assumptions
 ///
-/// Every `source_rows` entry of a row inside its group is below the lhs's source count: one past it
-/// reads the last source row. An entry past its group's end may hold anything, its row never
-/// written.
+/// Every `source_rows` entry of a row inside its group is below the lhs's source count. An entry
+/// past its group's end may hold anything, its row never written.
 #[derive(Debug, Clone)]
 pub struct RowGroups {
     pub ends: PlainTensor,
@@ -102,8 +101,9 @@ pub struct RowGroups {
     pub source_rows: Option<PlainTensor>,
 }
 
-/// What a table whose index places an operand by its groups should hold.
-const GROUPS_PLACED: &str = "a table whose index reads its groups should hold them";
+/// What a table holds whose index reads its groups.
+const TABLE_HOLDS_THE_GROUPS_ITS_INDEX_READS: &str =
+    "a table whose index reads its groups should hold them";
 
 impl MatmulIndexTable {
     /// How the entries place the inputs.
@@ -141,20 +141,27 @@ impl MatmulIndexTable {
         }
     }
 
-    /// The buffer an operand that reads `reads` of this table reads.
+    /// The buffer an operand that reads `buffer` of this table reads.
     ///
     /// # Assumptions
     ///
-    /// `reads` is what a placement of this table's [`index`](Self::index) reads.
+    /// `buffer` is what a placement of this table's [`index`](Self::index) reads.
     ///
     /// # Panics
     ///
-    /// Where `reads` names a buffer this table does not hold, breaking the assumption.
-    pub fn buffer(&self, reads: TableRead) -> &PlainTensor {
-        match reads {
-            TableRead::Entries => self.entries(),
-            TableRead::Ends => &self.groups().expect(GROUPS_PLACED).ends,
-            TableRead::SourceRows(_) => self.source_rows().expect(GROUPS_PLACED),
+    /// Where `buffer` names one this table does not hold, breaking the assumption.
+    pub fn buffer(&self, buffer: TableBuffer) -> &PlainTensor {
+        match buffer {
+            TableBuffer::Entries => self.entries(),
+            TableBuffer::Ends => {
+                &self
+                    .groups()
+                    .expect(TABLE_HOLDS_THE_GROUPS_ITS_INDEX_READS)
+                    .ends
+            }
+            TableBuffer::SourceRows(_) => self
+                .source_rows()
+                .expect(TABLE_HOLDS_THE_GROUPS_ITS_INDEX_READS),
         }
     }
 }
