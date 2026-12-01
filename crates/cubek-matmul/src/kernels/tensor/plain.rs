@@ -56,9 +56,10 @@ impl PlainTensor {
         (handle, plain)
     }
 
-    /// The bytes of the buffer it binds.
+    /// The bytes of the region it binds: the handle's range, not the allocation it lies in.
     pub fn bytes(&self) -> usize {
-        self.binding.handle.size as usize
+        let range = self.binding.handle.range();
+        (range.end - range.start) as usize
     }
 
     /// A zero-filled tensor shaped `shape` in `elem` at `strides`, uploaded rather than filled: an

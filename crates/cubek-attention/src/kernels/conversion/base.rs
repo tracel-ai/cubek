@@ -106,13 +106,8 @@ mod tests {
             [0, head, heads * head, 1],
         ));
         let out = converted(&client, &view, f32);
-        // The packed queries' bytes, up to the allocator's alignment: never one copy a sequence.
-        let packed_bytes = queries * heads * head * f32.size();
-        assert!(
-            (packed_bytes..2 * packed_bytes).contains(&out.bytes()),
-            "{} bytes converted, the packed queries being {packed_bytes}",
-            out.bytes()
-        );
+        // The packed queries' bytes: never one copy a sequence.
+        assert_eq!(out.bytes(), queries * heads * head * f32.size());
         assert_eq!(
             out.binding.shape.as_slice(),
             [sequences, heads, queries, head]
