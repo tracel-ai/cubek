@@ -88,6 +88,19 @@ pub trait ScopeChecker {
     /// Where an Assumption of [`ScopeChecker`] is broken.
     #[track_caller]
     fn check_some(&self, cases: impl IntoIterator<Item = Self::Case>) {
+        let (launched, refused) = self.attempt_all(cases);
+        if launched == 0 {
+            TestOutcome::Validated(ValidationResult::Skipped(format!(
+                "no case launched; refused: {refused:?}"
+            )))
+            .enforce();
+        }
+    }
+
+    /// Launches every case, enforces each outcome of a case that launched, and returns how many
+    /// launched and why the others were refused.
+    #[track_caller]
+    fn attempt_all(&self, cases: impl IntoIterator<Item = Self::Case>) -> (usize, Vec<Decline>) {
         let client = cubecl::test_device().client();
         let mut refused = Vec::new();
         let mut launched = 0;
@@ -100,12 +113,7 @@ pub trait ScopeChecker {
             launched += 1;
             outcome.enforce();
         }
-        if launched == 0 {
-            TestOutcome::Validated(ValidationResult::Skipped(format!(
-                "no case launched; refused: {refused:?}"
-            )))
-            .enforce();
-        }
+        (launched, refused)
     }
 
     /// The outcome of one case, its failure naming the case and the output.

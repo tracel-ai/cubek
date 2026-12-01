@@ -282,6 +282,32 @@ impl PlainTensor {
         )
     }
 
+    /// This `[sources, k]` tensor as a pool `[sources, 1, k]` of one-row pages: each source row is
+    /// a page a table entry names.
+    pub fn pool_of_rows(&self) -> Self {
+        const ROW_AXIS: usize = 1;
+        const ONE_ROW: usize = 1;
+        let mut meta = self.meta();
+        meta.insert(ROW_AXIS, ONE_ROW, self.binding.strides[0]);
+        self.viewed(meta)
+    }
+
+    /// This `[sources, k]` tensor as [`pool_of_rows`](Self::pool_of_rows), restated over `blocks`
+    /// as [`restated`](Self::restated) restates it with one row to a block, its axes led by
+    /// `page_axis`, the one the pages are along.
+    pub fn restated_pool(
+        &self,
+        blocks: &MatmulBlocks,
+        [rows, columns]: [Dimension; 2],
+        page_axis: Dimension,
+    ) -> (Self, Vec<Dimension>) {
+        let one_row = MatmulBlocks { m: 1, ..*blocks };
+        let (pool, axes) = self
+            .pool_of_rows()
+            .restated(&one_row, rows, columns, &[page_axis]);
+        (pool, [page_axis].into_iter().chain(axes).collect())
+    }
+
     /// The logical shape, whatever pieces the buffer is stored in.
     pub fn logical_shape(&self) -> Vec<usize> {
         self.meta()

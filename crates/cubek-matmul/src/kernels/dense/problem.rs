@@ -82,10 +82,109 @@ pub enum MatmulIndex {
 pub enum SlabRows {
     /// Each batch has rows of its own, `[batches.., rows, k]` and `[batches.., rows, n]`.
     PerBatch,
-    /// The lhs and the output are flat, `[rows, k]` and `[rows, n]`, and a second table ends each
-    /// batch's group of rows, the end before it being where it starts. Rows past a group's end
-    /// read zero and are never written, and no group is longer than the table's `max_rows`.
-    Grouped,
+    /// The output is flat, `[rows, n]`, and a table ends each batch's group of rows, the end
+    /// before it being where it starts. Rows past a group's end are never written, and no group is
+    /// longer than the table's `max_rows`. `lhs` says how the lhs finds each group's rows.
+    Grouped { lhs: GroupedLhs },
+}
+
+/// How the lhs of [`SlabRows::Grouped`] rows finds each group's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupedLhs {
+    /// The lhs is flat, `[rows, k]`, in the order of the groups: each group's rows are the run
+    /// its end table gives. Rows past a group's end read zero.
+    Runs,
+    /// The lhs is a buffer of source rows `[sources, k]` in any order, and a table
+    /// `[batches, max_rows]` names the source row each row of each group reads, as
+    /// [`RowGroups`](crate::kernels::RowGroups) states.
+    Gathered,
+}
+
+/// How a table places one operand that reads it: how an entry places it, and what it reads of
+/// the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TablePlacement {
+    /// A flat operand whose group rows, along `rows`, run end to end, each group ending where the
+    /// table's ends say.
+    RowRuns { rows: Dimension },
+    /// One slab per entry of the table, each entry picking a slab along the stack's dimension.
+    SlabPerEntry,
+    /// Entries that are run ends along `K`.
+    RunsOfK,
+    /// A pool of one-row pages over the groups, which are the product's one batch dimension, their
+    /// rows along `rows`: each entry the page its row reads.
+    RowPages { rows: Dimension },
+}
+
+/// Which tensor of a product's table an operand reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableBuffer {
+    /// The entries, one per batch, keyed by the batches.
+    Entries,
+    /// The ends of the row groups, one per batch, keyed by the batches.
+    Ends,
+    /// The source row of each row of each group, keyed by the group and the row.
+    SourceRows,
+}
+
+impl TablePlacement {
+    /// The dimension a pool of pages labels its pages by, the product's one batch dimension.
+    pub fn page_group() -> Dimension {
+        batch_dimension(0)
+    }
+
+    /// How an entry places the operand.
+    pub fn indexing(&self) -> Indexing {
+        match *self {
+            Self::RowRuns { rows } => Indexing::Run(rows),
+            Self::SlabPerEntry => Indexing::Coordinate(EXPERT),
+            Self::RunsOfK => Indexing::Run(K),
+            Self::RowPages { .. } => Indexing::Coordinate(Self::page_group()),
+        }
+    }
+
+    /// What the operand reads of the table.
+    pub fn buffer(&self) -> TableBuffer {
+        match self {
+            Self::RowRuns { .. } => TableBuffer::Ends,
+            Self::SlabPerEntry | Self::RunsOfK => TableBuffer::Entries,
+            Self::RowPages { .. } => TableBuffer::SourceRows,
+        }
+    }
+
+    /// The dimensions the axes of the buffer it reads are keyed by, `batches` being the table's
+    /// own.
+    pub fn keys(&self, batches: Vec<Dimension>) -> Vec<Dimension> {
+        match *self {
+            Self::RowPages { rows } => vec![Self::page_group(), rows],
+            _ => batches,
+        }
+    }
+}
+
+impl SlabRows {
+    /// How the table places the lhs, whose rows lie along `rows`: not at all for rows each batch
+    /// holds itself.
+    fn lhs_placement(self, rows: Dimension) -> Option<TablePlacement> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped {
+                lhs: GroupedLhs::Runs,
+            } => Some(TablePlacement::RowRuns { rows }),
+            Self::Grouped {
+                lhs: GroupedLhs::Gathered,
+            } => Some(TablePlacement::RowPages { rows }),
+        }
+    }
+
+    /// How the table places the output, whose rows lie along `rows`: not at all for rows each
+    /// batch holds itself.
+    fn out_placement(self, rows: Dimension) -> Option<TablePlacement> {
+        match self {
+            Self::PerBatch => None,
+            Self::Grouped { .. } => Some(TablePlacement::RowRuns { rows }),
+        }
+    }
 }
 
 impl MatmulIndex {
@@ -98,29 +197,31 @@ impl MatmulIndex {
         }
     }
 
-    /// How an entry places each operand that reads the table, none for one that does not. `rows`
-    /// is the dimension the product's rows lie along.
-    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<Indexing>> {
+    /// How the lhs finds each group's rows, none where the rows are not grouped.
+    pub fn grouped_lhs(self) -> Option<GroupedLhs> {
         match self {
             Self::Slab {
-                rows: SlabRows::PerBatch,
+                rows: SlabRows::Grouped { lhs },
                 ..
-            } => MatmulOperands {
-                lhs: None,
-                rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: None,
-            },
+            } => Some(lhs),
+            _ => None,
+        }
+    }
+
+    /// How the table places each operand that reads it, none for one that does not. `rows` is the
+    /// dimension the product's rows lie along.
+    pub fn placements(self, rows: Dimension) -> MatmulOperands<Option<TablePlacement>> {
+        match self {
             Self::Slab {
-                rows: SlabRows::Grouped,
-                ..
+                rows: slab_rows, ..
             } => MatmulOperands {
-                lhs: Some(Indexing::Run(rows)),
-                rhs: Some(Indexing::Coordinate(EXPERT)),
-                out: Some(Indexing::Run(rows)),
+                lhs: slab_rows.lhs_placement(rows),
+                rhs: Some(TablePlacement::SlabPerEntry),
+                out: slab_rows.out_placement(rows),
             },
             Self::RunOfK => MatmulOperands {
-                lhs: Some(Indexing::Run(K)),
-                rhs: Some(Indexing::Run(K)),
+                lhs: Some(TablePlacement::RunsOfK),
+                rhs: Some(TablePlacement::RunsOfK),
                 out: None,
             },
         }
@@ -478,7 +579,7 @@ impl MatmulRoutineProblem {
                 .placements()
                 .get_ref(operand)
                 .as_ref()
-                .is_some_and(|indexing| indexing.dimension() == innermost);
+                .is_some_and(|placement| placement.indexing().dimension() == innermost);
             if indexed_along_a_line {
                 vectorization.require(VectorRequirement::Elementwise { operand });
             }
@@ -529,7 +630,7 @@ impl MatmulRoutineProblem {
     }
 
     /// This problem of flat rows restated as `batches` of `max_rows` rows, each a group of rows of
-    /// the lhs and of the output ([`SlabRows::Grouped`]).
+    /// the output and, for [`GroupedLhs::Runs`], of the lhs ([`SlabRows::Grouped`]).
     pub fn batched_by_groups(self, max_rows: NonZeroUsize, batches: Vec<usize>) -> Self {
         let held = batches.iter().product();
         Self {
@@ -556,18 +657,13 @@ impl MatmulRoutineProblem {
     /// The dimension the rows lie along where a table ends groups of them
     /// ([`SlabRows::Grouped`]), which no level cuts.
     pub fn grouped_rows(&self) -> Option<Dimension> {
-        matches!(
-            self.index,
-            Some(MatmulIndex::Slab {
-                rows: SlabRows::Grouped,
-                ..
-            })
-        )
-        .then(|| self.dimensions().m)
+        self.index
+            .and_then(MatmulIndex::grouped_lhs)
+            .map(|_| self.dimensions().m)
     }
 
     /// How the table places each operand, none for one that reads no table.
-    pub fn placements(&self) -> MatmulOperands<Option<Indexing>> {
+    pub fn placements(&self) -> MatmulOperands<Option<TablePlacement>> {
         match self.index {
             Some(index) => index.placements(self.dimensions().m),
             None => MatmulOperands {
@@ -647,6 +743,18 @@ pub const MATMUL_GROUPED_ROWS_SWIZZLED: Decline = Decline::Unserved {
 /// row group is not placed over.
 pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
     why: "grouped rows are read in rows, which an lhs stored in tiles is not",
+};
+
+/// What a launch declines whatever the device: gathered rows over an lhs whose rows are not
+/// contiguous, which a row read through a table is.
+pub const MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
+    why: "gathered rows are read a whole row at a time, which needs an lhs whose rows are contiguous",
+};
+
+/// What a launch declines whatever the device: gathered rows whose table is not one source row per
+/// row of each group.
+pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved {
+    why: "the table of source rows holds one `u32` per row of each group, `[groups, max_rows]`",
 };
 
 /// What a launch declines whatever the device: grouped rows written anywhere but a buffer.

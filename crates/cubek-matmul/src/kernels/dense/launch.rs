@@ -175,9 +175,15 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     /// `lhs · rhs` on `client`'s device, every batch reading its entry of `table`, written into
     /// `out`, `[batches.., rows, n]`, which the caller allocated as its product lies, prepared for
     /// `hw` at `settings` ([`MatmulTensors::indexed`]). Under
-    /// [`SlabRows::Grouped`](crate::kernels::SlabRows::Grouped) the lhs and `out` are the flat
-    /// `[rows, k]` and `[rows, n]`, and every row group must be at most the table's `max_rows`
-    /// rows, or its later output rows are left unwritten.
+    /// [`SlabRows::Grouped`](crate::kernels::SlabRows::Grouped) `out` is the flat `[rows, n]` and
+    /// the lhs the flat `[rows, k]`, or, [gathered](crate::kernels::GroupedLhs::Gathered), the
+    /// source rows `[sources, k]`; every row group must be at most the table's `max_rows` rows, or
+    /// its later output rows are left unwritten.
+    ///
+    /// # Assumptions
+    ///
+    /// For gathered rows, the entries for the rows inside each group name source rows below
+    /// `sources`; the others are as [`RowGroups`](crate::kernels::RowGroups) says.
     ///
     /// # Errors
     ///
