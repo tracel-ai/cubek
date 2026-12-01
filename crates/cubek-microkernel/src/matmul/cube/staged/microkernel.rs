@@ -429,7 +429,7 @@ pub fn cube_staged_sum_microkernel(
     );
 
     let contractor = CubeStagedStepContractor::new(sum, walk);
-    stages.walk(run, walk.ring.prefetch, contractor);
+    stages.walk_steps(run, walk.ring.prefetch, contractor);
 
     stages.free();
 }
@@ -534,10 +534,6 @@ impl StepContractor for CubeStagedStepContractorExpand {
         slot.__expand_consume_method(scope, |scope, a, b| {
             self.__expand_contract_whole_method(scope, region, a, b)
         });
-    }
-
-    fn leads_steps(&self) -> bool {
-        self.walk.staged != StagedOperands::Both
     }
 
     fn steps(&mut self, scope: &Scope, region: &RegionExpand) -> usize {

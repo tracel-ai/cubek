@@ -3,7 +3,6 @@ use crate::attention::{D, DV, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
-use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;
@@ -85,33 +84,28 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
             None,
         );
 
-        stages.walk(
-            queries.range(first, steps),
-            ring.prefetch,
-            WholeStage::new(|slot, stage| {
-                let (bias, logsumexp, delta) =
-                    (bias.at(stage), logsumexp.at(stage), delta.at(stage));
-                slot.consume(|query, out_gradient| {
-                    PlaneKeyGradientMicrokernel::step::<EA, ES>(
-                        stage,
-                        &sums,
-                        &windows,
-                        &ComptimeOption::new_None(),
-                        &staged_key,
-                        &staged_value,
-                        query,
-                        out_gradient,
-                        &bias,
-                        &logsumexp,
-                        &delta,
-                        scale,
-                        microkernel,
-                        microkernel.score_levels(&[(S, planes)]),
-                        microkernel.score_gradient_levels(&[(S, planes)]),
-                    );
-                });
-            }),
-        );
+        stages.walk(queries.range(first, steps), ring.prefetch, |slot, stage| {
+            let (bias, logsumexp, delta) = (bias.at(stage), logsumexp.at(stage), delta.at(stage));
+            slot.consume(|query, out_gradient| {
+                PlaneKeyGradientMicrokernel::step::<EA, ES>(
+                    stage,
+                    &sums,
+                    &windows,
+                    &ComptimeOption::new_None(),
+                    &staged_key,
+                    &staged_value,
+                    query,
+                    out_gradient,
+                    &bias,
+                    &logsumexp,
+                    &delta,
+                    scale,
+                    microkernel,
+                    microkernel.score_levels(&[(S, planes)]),
+                    microkernel.score_gradient_levels(&[(S, planes)]),
+                );
+            });
+        });
     }
 
     sums.store::<EA>(key_gradient, value_gradient, scale, microkernel);

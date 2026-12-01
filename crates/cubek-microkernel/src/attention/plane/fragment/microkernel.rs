@@ -4,7 +4,6 @@ use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
 use core::marker::PhantomData;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
-use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;
@@ -564,27 +563,23 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
         decoded,
     );
 
-    stages.walk(
-        walk,
-        ring.prefetch,
-        WholeStage::new(|slot, stage| {
-            let bias_stage = bias.at(stage);
-            slot.consume(|key, value| {
-                score.step::<EA, EV>(
-                    stage,
-                    &mut sum,
-                    &mut softmax,
-                    &query,
-                    key,
-                    &cache.key_scale,
-                    value,
-                    &bias_stage,
-                    scale,
-                    microkernel.score_levels(&[(Q, planes)]),
-                );
-            });
-        }),
-    );
+    stages.walk(walk, ring.prefetch, |slot, stage| {
+        let bias_stage = bias.at(stage);
+        slot.consume(|key, value| {
+            score.step::<EA, EV>(
+                stage,
+                &mut sum,
+                &mut softmax,
+                &query,
+                key,
+                &cache.key_scale,
+                value,
+                &bias_stage,
+                scale,
+                microkernel.score_levels(&[(Q, planes)]),
+            );
+        });
+    });
 
     score.rescale::<EA>(&sum, &softmax.recip_l());
     sum.mul(&cache.value_scale).drained_into(out);

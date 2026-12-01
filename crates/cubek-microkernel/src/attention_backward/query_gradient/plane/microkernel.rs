@@ -3,7 +3,6 @@ use crate::attention::{G, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
-use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;
@@ -72,31 +71,27 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
         None,
     );
 
-    stages.walk(
-        walk,
-        ring.prefetch,
-        WholeStage::new(|slot, stage| {
-            let bias = bias.at(stage);
-            slot.consume(|key, value| {
-                PlaneQueryGradientMicrokernel::step::<EA, ES>(
-                    stage,
-                    &sum,
-                    &windows,
-                    &staged_query,
-                    &staged_out_gradient,
-                    key,
-                    value,
-                    &bias,
-                    logsumexp,
-                    &delta,
-                    scale,
-                    microkernel,
-                    microkernel.score_levels(&[(Q, planes)]),
-                    microkernel.score_gradient_levels(&[(Q, planes)]),
-                );
-            });
-        }),
-    );
+    stages.walk(walk, ring.prefetch, |slot, stage| {
+        let bias = bias.at(stage);
+        slot.consume(|key, value| {
+            PlaneQueryGradientMicrokernel::step::<EA, ES>(
+                stage,
+                &sum,
+                &windows,
+                &staged_query,
+                &staged_out_gradient,
+                key,
+                value,
+                &bias,
+                logsumexp,
+                &delta,
+                scale,
+                microkernel,
+                microkernel.score_levels(&[(Q, planes)]),
+                microkernel.score_gradient_levels(&[(Q, planes)]),
+            );
+        });
+    });
 
     drain_scaled::<EA>(&sum, query_gradient, scale, microkernel.seq_q());
 }
