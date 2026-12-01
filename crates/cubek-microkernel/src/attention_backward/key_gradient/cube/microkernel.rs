@@ -5,6 +5,7 @@ use crate::attention_backward::key_gradient::plane::{
     KeyGradientSums, PlaneKeyGradientMicrokernel,
 };
 use crate::attention_backward::{ScoreWindows, stage_storage};
+use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;

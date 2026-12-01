@@ -511,7 +511,7 @@ impl CubeStagedStepContractor {
         let step = steps.index(index);
         let unstaged = comptime!(self.walk.unstaged_side());
         let mut sum = step.sum.clone();
-        match comptime!(unstaged) {
+        match unstaged {
             Side::Lhs => {
                 let rhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs);
                 sum.mma(held, &rhs)

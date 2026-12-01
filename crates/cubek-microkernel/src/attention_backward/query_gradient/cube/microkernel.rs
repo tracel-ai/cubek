@@ -2,6 +2,7 @@ use super::base::CubeQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use crate::attention_backward::{ScoreWindows, drain_scaled, stage_storage};
+use cubecl::tile::stage::WholeStage;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::microkernel::StageRing;
