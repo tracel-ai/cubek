@@ -296,8 +296,8 @@ impl Benchmark for QuantMatmulBench {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|error| error.to_string())
     }
 
     fn profile(&self, args: Self::Input) -> Result<cubecl::benchmark::ProfileDuration, String> {

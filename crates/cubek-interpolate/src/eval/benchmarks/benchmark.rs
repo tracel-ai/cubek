@@ -132,8 +132,8 @@ impl Benchmark for InterpolateBench {
         }
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|error| error.to_string())
     }
 
     /// Measure with device timestamps around the launch, so the reported duration is the
