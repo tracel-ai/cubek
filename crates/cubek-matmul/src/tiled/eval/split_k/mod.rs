@@ -53,7 +53,7 @@ use cubek_test_utils::{
 /// What this bench contracts through: a 64-cell unroll budget, no edge specialization, no unit
 /// fan-out. Held fixed across mappings so the numbers compare the partitioning, not the
 /// instruction.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(64);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
 
 /// The kernel under test for the one-level mappings: this cube's region, contracted whole at
 /// the leaf. The mapping is the only variable.

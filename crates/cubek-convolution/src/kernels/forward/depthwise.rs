@@ -39,7 +39,7 @@ use crate::{components::ConvSetupError, launch::ConvolutionArgs};
 /// window this wide leaves most instances clear of the padded border, and they should not pay a
 /// guard for the few that straddle it. Unit fan-out does not: the lines run along the channel,
 /// not along `K`.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(64).split_edge();
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64).split_edge();
 
 // Output positions, the channel dimension every operand shares, and the window taps.
 const B: Dimension = Dimension(0);

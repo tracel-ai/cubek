@@ -44,7 +44,7 @@ use cubek_test_utils::{
 };
 
 /// Held fixed across mappings so the numbers compare the partitioning and not the instruction.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(64);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
 
 /// Columns each cube owns. Held at one so the mappings differ only in what they do with `K`.
 const COLS: usize = 1;

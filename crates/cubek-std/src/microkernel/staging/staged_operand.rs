@@ -120,7 +120,7 @@ impl StagedOperand {
                     space: rows.clone(),
                     contracted: Some(contraction.contracted),
                     elem_bits: bits,
-                    vector_size: width,
+                    vector_value_count: width,
                     delivery: contraction.delivery,
                     // A fill that copies the operand as stored copies its values as they lie.
                     source: StageSource {

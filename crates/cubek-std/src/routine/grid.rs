@@ -78,7 +78,7 @@ impl Grid {
                         cube_dim: self.launch.cube_dim,
                     },
                 )
-                .and_then(|launcher| launcher.holding(self.shared_memory))
+                .and_then(|launcher| launcher.holding_shared_bytes(self.shared_memory))
                 .or_broken(ADMITTED_PLAN_RUNS)
             })
             .clone()

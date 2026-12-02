@@ -144,8 +144,8 @@ mod tests {
                 .launch_units(
                     &[ROWS],
                     UnitCube {
-                        plane_width: plane_width as usize,
-                        planes: 1,
+                        plane_unit_count: plane_width as usize,
+                        plane_count: 1,
                     },
                 )
                 .build(),

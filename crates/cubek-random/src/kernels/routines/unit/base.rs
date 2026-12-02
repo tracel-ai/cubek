@@ -89,8 +89,8 @@ impl Routine for UnitRandomRoutine {
                 .launch_units(
                     &[VALUES],
                     UnitCube {
-                        plane_width,
-                        planes: hw.full_cube_planes(),
+                        plane_unit_count: plane_width,
+                        plane_count: hw.full_cube_planes(),
                     },
                 )
                 .build(),

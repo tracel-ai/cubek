@@ -223,7 +223,12 @@ pub(crate) fn bound_back(mut input: TensorBinding) -> impl FnOnce(Unbound) -> Ti
     move |bound| {
         input.shape = bound.geometry.shape().iter().copied().collect();
         input.strides = bound.geometry.strides().iter().copied().collect();
-        TileTensorLaunch::new(input.into_tensor_arg(), F32, bound.vector_size, bound.spec)
+        TileTensorLaunch::new(
+            input.into_tensor_arg(),
+            F32,
+            bound.vector_value_count,
+            bound.spec,
+        )
     }
 }
 

@@ -89,8 +89,8 @@ impl LaunchedRows {
         self.whole_rows().launch_units(
             &[BATCH],
             UnitCube {
-                plane_width: self.plane_lane_count,
-                planes: 1,
+                plane_unit_count: self.plane_lane_count,
+                plane_count: 1,
             },
         )
     }

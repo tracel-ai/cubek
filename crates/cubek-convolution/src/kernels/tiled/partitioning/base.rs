@@ -46,7 +46,7 @@ impl ConvPartitioning {
         let partitioning = Partitioning::new(problem.space(), tiles.levels(stage));
         debug_assert_eq!(
             StageStorage::Tiled {
-                block: partitioning.leaf().extents(),
+                block: partitioning.leaf().extents().collect(),
                 chunks: RowChunks::InOrder,
                 order: StageOrder::AsSource,
             },

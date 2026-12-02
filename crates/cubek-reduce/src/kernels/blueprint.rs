@@ -106,8 +106,8 @@ pub(crate) fn unit_launch(
 ) -> Result<(Partitioning, Grid), Decline> {
     let plane_width = hw.dispatch_plane_size();
     let unit_cube = UnitCube {
-        plane_width: plane_width as usize,
-        planes: plane_count,
+        plane_unit_count: plane_width as usize,
+        plane_count,
     };
     let levels = Levels::leaf(&problem.owner_box_at_lane_count(lane_count))
         .launch_units(&[BATCH], unit_cube)

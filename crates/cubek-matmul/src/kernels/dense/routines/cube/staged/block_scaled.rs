@@ -173,7 +173,7 @@ impl CubeStagedMatmulRoutine {
             FloatKind::E5M2 => Some(QuantValue::E5M2),
             _ => None,
         };
-        let block = u8::try_from(form.block).ok()?;
+        let block = u8::try_from(form.block_value_count).ok()?;
         let scheme = |value: QuantValue, dims: &[u8], store: QuantStore| {
             let scheme = QuantScheme::new(value, store);
             let blocks = BlockScale::per_block(dims, scales);

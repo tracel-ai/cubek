@@ -508,7 +508,9 @@ impl BlockScaledMma {
             true => (self.shape.a_type, self.form.lhs),
             false => (self.shape.b_type, self.form.rhs),
         };
-        code == values && block == self.form.block && ElemType::Float(kind).size_bits() == 8
+        code == values
+            && block == self.form.block_value_count
+            && ElemType::Float(kind).size_bits() == 8
     }
 
     /// Whether the instruction reads, as the `lhs` input or the other, codes packed under
@@ -566,7 +568,7 @@ pub const NVFP4_FORM: BlockScaledOperands = BlockScaledOperands {
     lhs: FloatKind::E2M1x2,
     rhs: FloatKind::E2M1x2,
     scales: FloatKind::E4M3,
-    block: NVFP4_BLOCK,
+    block_value_count: NVFP4_BLOCK,
 };
 
 /// Whether `hw` offers NVFP4's block-scaled instruction ([`NVFP4_FORM`]): a preset of
@@ -876,7 +878,7 @@ mod tests {
         let offered: Vec<_> = block_scaled_mma(&hw).collect();
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].shape, MmaConfig { k: 64, ..unscaled });
-        assert_eq!(offered[0].form.block, 16);
+        assert_eq!(offered[0].form.block_value_count, 16);
     }
 
     /// Each format reaches the instruction of its own codes, scales and block, and only it: NVFP4
@@ -912,13 +914,13 @@ mod tests {
                     lhs: fp4,
                     rhs: fp4,
                     scales: FloatKind::E4M3,
-                    block: 16
+                    block_value_count: 16
                 },
                 64
             ))
         );
         assert_eq!(
-            form((&mxfp4, 32), (&mxfp4, 32)).map(|(f, k)| (f.scales, f.block, k)),
+            form((&mxfp4, 32), (&mxfp4, 32)).map(|(f, k)| (f.scales, f.block_value_count, k)),
             Some((FloatKind::UE8M0, 32, 64))
         );
         assert_eq!(
@@ -928,7 +930,7 @@ mod tests {
                     lhs: FloatKind::E4M3,
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
-                    block: 32
+                    block_value_count: 32
                 },
                 32
             ))

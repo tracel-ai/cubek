@@ -1069,8 +1069,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             map,
             &output,
             TmaBox {
-                rows: self.rows() as u32,
-                cols: self.problem().n as u32,
+                row_count: self.rows() as u32,
+                col_count: self.problem().n as u32,
                 batch: None,
                 transposed,
             },
@@ -1871,8 +1871,8 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             map,
             &[rows, columns],
             TmaBox {
-                rows: row_count as u32,
-                cols: column_count as u32,
+                row_count: row_count as u32,
+                col_count: column_count as u32,
                 batch: None,
                 transposed,
             },
