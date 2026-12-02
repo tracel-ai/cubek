@@ -24,7 +24,9 @@ use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestIn
 use crate::rms_norm::{EPSILON, F32, RmsNorm, Rows};
 
 /// The scale over the whole matrix the caller writes: far from one, so block scales calibrated
-/// without it decode a long way off the norm.
+/// without it decode a long way off the norm, and at least the norm's largest magnitude (about 2)
+/// over the largest `e2m1` value times the largest `ue4m3` scale (6 · 448), as the launch
+/// assumes.
 const TENSOR_SCALE: f32 = 1.0 / 256.0;
 
 /// Values under one `ue4m3` block scale.
@@ -33,9 +35,12 @@ const NVFP4_BLOCK: usize = 16;
 /// `e2m1` values a word holds.
 const VALUES_PER_WORD: usize = 8;
 
-/// The largest error an `e2m1` value under its block's scale leaves: half the widest step of its
-/// grid (4 to 6) over the largest code, a quarter of the block's largest magnitude, with the
-/// `ue4m3` scale's rounding up on top.
+/// The largest error left. A value of at least its block's scale is off by at most half its step
+/// of the `e2m1` grid, a quarter of itself, whatever the `ue4m3` rounding of the scale; the norm's
+/// block scales are below one (its largest magnitude about 2, over 6, rounded up by at most an
+/// eighth), so every value of one or more is one of them, and a value below one, held to an
+/// absolute error, is off by at most a quarter of its block scale, below 0.1. The quarter plus a
+/// margin is 0.3.
 const TOLERANCE: f32 = 0.3;
 
 /// The cases: a decode step's model row, and a prompt's few short rows, neither extent a power of

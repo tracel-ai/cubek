@@ -93,7 +93,8 @@ impl RowStore {
     /// # Assumptions
     ///
     /// Under a scheme with a scale over the whole tensor, the output holds that scale before the
-    /// launch.
+    /// launch, at least the rows' largest magnitude over the largest value its format holds times
+    /// the largest block scale (6 · 448 for NVFP4).
     ///
     /// # Errors
     ///

@@ -415,6 +415,12 @@ impl RmsNormTensors<EncodedRows> {
     /// scales along each row or 8-bit floats under one scale a row. The rows are staged in each
     /// cube's shared memory, dense, and encoded from there.
     ///
+    /// # Assumptions
+    ///
+    /// Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
+    /// at least the norm's largest magnitude over the largest value its format holds times the
+    /// largest block scale (6 · 448 for NVFP4).
+    ///
     /// # Errors
     ///
     /// As [`RmsNormTensors::new`]; [`RMS_NORM_ROWS_IN_ENTRIES`]; and what
