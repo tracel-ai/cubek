@@ -23,7 +23,7 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, OuterScale, Packing};
 use cubek_std::matmul_dimensions::{K, KB, M, N};
 use cubek_std::microkernel::{
-    CubePlanes, KernelEstimate, Microkernel, StageFill, StageLayout, StageRing,
+    CubePlanes, FillRegisters, KernelEstimate, Microkernel, StageFill, StageLayout, StageRing,
 };
 
 /// A box of the output one cube owns: it stages the box's rows of the lhs and columns of the rhs
@@ -988,7 +988,7 @@ impl Microkernel for CubeStagedMicrokernel {
         staging.count(item, &cube_space.space, estimate);
         self.count_shared(item, staging.boxes(&cube_space.space), estimate);
         self.plane.estimate(item, &(), planes, estimate);
-        self.count_prefetch(item, stage, planes.count * planes.width, estimate);
+        self.count_fill(item, stage, planes, estimate);
     }
 }
 
@@ -1005,20 +1005,19 @@ impl CubeStagedMicrokernel {
         ))
     }
 
-    /// Add to `estimate`'s work the registers one of `units` units keeps live beside its plane's
-    /// fragments for a ring holding the next stage of `item`'s inputs in registers
-    /// ([`StagedOperand::prefetch_registers`]): nothing for a ring prefetching into its slots, or
-    /// loading a step ahead, whose loads land as they are issued.
-    pub fn count_prefetch(
+    /// Set `estimate`'s work to the registers one unit of `planes` holds at its peak: its plane's
+    /// accumulators and a step's fragments, beside what its fill holds of every block of `K` the
+    /// stage spans ([`StagedOperand::fill_registers`]). Filling its stages through their slots, the
+    /// lines a fill has issued are live beside the fragments, each decoded as it lands. Prefetching
+    /// the next stage into registers, they stay live across the contraction with the address of
+    /// each load, and are decoded all at once after it, beside what they decode into.
+    pub fn count_fill(
         &self,
         item: &MatmulWorkItem,
         stage: &MatmulStage,
-        units: usize,
+        planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        if self.ring.prefetch != Prefetch::InRegisters {
-            return;
-        }
         let Some(work) = estimate.work.as_mut() else {
             return;
         };
@@ -1029,11 +1028,18 @@ impl CubeStagedMicrokernel {
             self.walk().reads,
             item.packings(),
         );
-        let held: usize = operands
+        let fill = operands
             .iter()
-            .map(|operand| operand.prefetch_registers(units))
-            .sum();
-        work.registers += held as u32;
+            .map(|operand| operand.fill_registers(planes.count * planes.width))
+            .fold(FillRegisters::default(), FillRegisters::beside)
+            .over_blocks(stage.blocks());
+        let accumulator = self.plane.accumulator_registers(item, planes.width);
+        let fragments = work.registers.saturating_sub(accumulator) as usize;
+        let held = match self.ring.prefetch {
+            Prefetch::InRegisters => fragments + fill.decoding() + fill.addresses,
+            Prefetch::InSlots | Prefetch::StepAhead => fragments + fill.fetched,
+        };
+        work.registers = accumulator + held as u32;
     }
 
     /// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of

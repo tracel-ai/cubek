@@ -7,6 +7,44 @@ use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage, sta
 /// are not yet known: the widest load every target issues.
 pub const PREFETCH_LOAD_BITS: usize = 128;
 
+/// 32-bit registers one unit holds while it fills its share of a stage
+/// ([`StagedOperand::fill_registers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FillRegisters {
+    /// The lines it loads, as they arrive: a decoding fill's packed words and scale words.
+    pub fetched: usize,
+    /// The values a decoding fill decodes them into before storing them, nothing for a copy.
+    pub decoded: usize,
+    /// One address per load, which a walk prefetching into registers hoists out of its loop.
+    pub addresses: usize,
+}
+
+impl FillRegisters {
+    /// This fill and `other` held by one unit at once, as a stage of two operands is filled.
+    pub fn beside(self, other: FillRegisters) -> FillRegisters {
+        FillRegisters {
+            fetched: self.fetched + other.fetched,
+            decoded: self.decoded + other.decoded,
+            addresses: self.addresses + other.addresses,
+        }
+    }
+
+    /// This fill repeated over `blocks` blocks of `K`, as a stage of several scale blocks is
+    /// filled one block's lines after another.
+    pub fn over_blocks(self, blocks: usize) -> FillRegisters {
+        FillRegisters {
+            fetched: self.fetched * blocks,
+            decoded: self.decoded * blocks,
+            addresses: self.addresses * blocks,
+        }
+    }
+
+    /// Registers held at once while the stage is decoded: its lines and what they decode into.
+    pub fn decoding(&self) -> usize {
+        self.fetched + self.decoded
+    }
+}
+
 /// One operand's box of a stage, as the ring that holds it reads it: what a stage of it costs in
 /// shared memory, and in registers where the next one waits there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,21 +240,26 @@ impl StagedOperand {
         }
     }
 
-    /// 32-bit registers one of `units` units keeps live across the contraction for a stage of it
-    /// fetched into registers, each load a line of [`PREFETCH_LOAD_BITS`] of the element its stage
-    /// holds: the lines it fetches, as [`most_prefetched`](Self::most_prefetched) counts them, and
-    /// the address of each load, which the walk's steady laps hoist out of the loop. A decoding
-    /// fill loads a line's words and its block scale's word apart, two addresses a line.
-    pub fn prefetch_registers(&self, units: usize) -> usize {
+    /// What one of `units` units holds while it fills its share of a stage of it, each load a
+    /// line of [`PREFETCH_LOAD_BITS`] of the element its stage holds: the lines it loads, as
+    /// [`most_prefetched`](Self::most_prefetched) counts them; what a decoding fill turns them
+    /// into, every line at once before it stores them; and the address of each load, two a line
+    /// for a decoding fill, whose words and scale word load apart.
+    pub fn fill_registers(&self, units: usize) -> FillRegisters {
         let width = (PREFETCH_LOAD_BITS / self.element.size_bits()).max(1);
         let turns = Prefetch::turns(self.cells(), units.max(1), width);
+        let decoded = Prefetch::straight_registers(turns, width, self.element.size_bits());
         match self.fill {
-            StageFill::Decoded { value_bits } => {
-                Prefetch::decoded_registers(turns, width, value_bits, width) + 2 * turns
-            }
-            StageFill::AsStored | StageFill::Converted => {
-                Prefetch::straight_registers(turns, width, self.element.size_bits()) + turns
-            }
+            StageFill::Decoded { value_bits } => FillRegisters {
+                fetched: Prefetch::decoded_registers(turns, width, value_bits, width),
+                decoded,
+                addresses: 2 * turns,
+            },
+            StageFill::AsStored | StageFill::Converted => FillRegisters {
+                fetched: decoded,
+                decoded: 0,
+                addresses: turns,
+            },
         }
     }
 
@@ -264,16 +307,30 @@ mod tests {
     /// 512 `f16` values over 32 units, eight a 128-bit line: two loads a unit, each held whole and
     /// addressed.
     #[test]
-    fn a_copied_prefetch_holds_its_lines_and_their_addresses() {
-        let registers = operand(StageFill::AsStored).prefetch_registers(32);
-        assert_eq!(registers, 2 * 4 + 2);
+    fn a_copied_fill_holds_its_lines_and_their_addresses() {
+        let registers = operand(StageFill::AsStored).fill_registers(32);
+        assert_eq!(
+            registers,
+            FillRegisters {
+                fetched: 2 * 4,
+                decoded: 0,
+                addresses: 2,
+            }
+        );
     }
 
     /// The same stage decoded from 4-bit values: each line one packed word and one scale word,
-    /// each loaded, and addressed, apart.
+    /// each loaded, and addressed, apart, and decoded into the line a copy would hold.
     #[test]
-    fn a_decoded_prefetch_holds_its_words_and_two_addresses_a_line() {
-        let registers = operand(StageFill::Decoded { value_bits: 4 }).prefetch_registers(32);
-        assert_eq!(registers, 2 * (1 + 1) + 2 * 2);
+    fn a_decoded_fill_holds_its_words_what_they_decode_into_and_two_addresses_a_line() {
+        let registers = operand(StageFill::Decoded { value_bits: 4 }).fill_registers(32);
+        assert_eq!(
+            registers,
+            FillRegisters {
+                fetched: 2 * (1 + 1),
+                decoded: 2 * 4,
+                addresses: 2 * 2,
+            }
+        );
     }
 }

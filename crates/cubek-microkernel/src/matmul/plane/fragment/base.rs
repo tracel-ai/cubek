@@ -1277,6 +1277,24 @@ impl PlaneFragmentMicrokernel {
         bytes.div_ceil(4) as u32
     }
 
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of every
+    /// accumulator in: what [`registers_per_unit`](Self::registers_per_unit) counts besides one
+    /// step's operands, live through the whole walk.
+    pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        let bytes = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                let [tile_m, tile_n] = self.tile_edges();
+                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
+            }
+            PlaneFragmentInstruction::Wgmma { .. } => {
+                let [(_, m), (_, n), _] = self.shape();
+                let units = self.instruction.planes() * plane_width.max(1);
+                (m * n * item.sum.size()).div_ceil(units)
+            }
+        };
+        bytes.div_ceil(4) as u32
+    }
+
     /// Bytes of the window one plane's sum bounces through where `scratch` holds one: one call's
     /// cell or its whole tile of `item`'s sum ([`StepCost::scratch_cells`]). None where its units
     /// write their own cells.

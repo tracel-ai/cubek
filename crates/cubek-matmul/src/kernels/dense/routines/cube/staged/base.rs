@@ -535,7 +535,7 @@ pub(crate) fn estimate_in_blocks(
     microkernel
         .plane
         .estimate(&contracted, &(), planes, estimate);
-    microkernel.count_prefetch(item, &stage, planes.count * planes.width, estimate);
+    microkernel.count_fill(item, &stage, planes, estimate);
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its
