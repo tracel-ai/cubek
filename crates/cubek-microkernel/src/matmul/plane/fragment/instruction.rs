@@ -241,7 +241,7 @@ impl PlaneFragmentInstruction {
     pub fn scale_word_is_a_step(self, form: BlockScaledOperands) -> bool {
         let [_, _, (_, k)] = self.shape();
         let scales_per_word = u32::BITS as usize / ElemType::Float(form.scales).size_bits();
-        form.block * scales_per_word == k
+        form.block_value_count * scales_per_word == k
     }
 
     /// The plain manual-mma instruction of `shape`.

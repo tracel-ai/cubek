@@ -14,8 +14,8 @@ pub(super) fn unit_cube(hw: &Hardware, planes: NonZeroUsize) -> (UnitCube, CubeR
         .min(hw.dispatch_plane_size())
         .max(1);
     let cube = UnitCube {
-        plane_width: plane_width as usize,
-        planes,
+        plane_unit_count: plane_width as usize,
+        plane_count: planes,
     };
     let resources = CubeResources {
         plane_width,

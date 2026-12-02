@@ -396,7 +396,7 @@ impl PlaneShuffleMicrokernel {
 
     /// The software matmul a plane's sum opens as: all of one unit's accumulator.
     pub fn software_matmul(&self) -> SoftwareMatmul {
-        SoftwareMatmul::new(self.accumulator_scalars())
+        SoftwareMatmul::with_register_budget(self.accumulator_scalars())
     }
 }
 

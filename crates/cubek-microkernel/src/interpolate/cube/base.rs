@@ -45,8 +45,8 @@ impl Microkernel for CubeInterpolateMicrokernel {
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         let software_matmul = match hw.properties.hardware.num_cpu_cores {
-            Some(_) => SoftwareMatmul::new(256).split_edge(),
-            None => SoftwareMatmul::new(64).component_fanout(),
+            Some(_) => SoftwareMatmul::with_register_budget(256).split_edge(),
+            None => SoftwareMatmul::with_register_budget(64).component_fanout(),
         };
         core::iter::once(Self { software_matmul })
     }

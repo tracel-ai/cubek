@@ -96,8 +96,8 @@ impl AttentionLaunch for UnitAttentionLaunch {
                 .launch_units(
                     &[Q, G, B, KV],
                     UnitCube {
-                        plane_width: 1,
-                        planes: 1,
+                        plane_unit_count: 1,
+                        plane_count: 1,
                     },
                 )
                 .build(),

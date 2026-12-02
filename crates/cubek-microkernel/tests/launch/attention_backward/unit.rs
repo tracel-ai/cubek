@@ -25,8 +25,8 @@ use super::{
 
 /// The one unit a launch here holds.
 const ONE_UNIT: UnitCube = UnitCube {
-    plane_width: 1,
-    planes: 1,
+    plane_unit_count: 1,
+    plane_count: 1,
 };
 
 /// One unit query gradient microkernel ready to launch on one unit's queries over `steps` of its

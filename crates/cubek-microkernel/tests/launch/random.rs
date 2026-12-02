@@ -103,8 +103,8 @@ impl RandomLaunch {
             RandomMicrokernel::Unit(_) => run.launch_units(
                 &[VALUES],
                 UnitCube {
-                    plane_width: self.plane_width,
-                    planes: 1,
+                    plane_unit_count: self.plane_width,
+                    plane_count: 1,
                 },
             ),
             RandomMicrokernel::Plane(_) => run.launch_planes(

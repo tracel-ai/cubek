@@ -1506,7 +1506,7 @@ mod base {
                     lhs: code,
                     rhs: code,
                     scales: FloatKind::UE8M0,
-                    block: 32,
+                    block_value_count: 32,
                 },
                 k,
             )

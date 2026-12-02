@@ -101,7 +101,7 @@ impl UnitRegistersMicrokernel {
     /// The software matmul a memory window is accumulated under: unrolled while its cells fit a
     /// unit's registers.
     pub fn register_budget() -> SoftwareMatmul {
-        SoftwareMatmul::new(UNIT_REGISTERS as usize)
+        SoftwareMatmul::with_register_budget(UNIT_REGISTERS as usize)
     }
 
     /// What it asks of its reads whatever its block: a col rhs is lined with the lhs, any other

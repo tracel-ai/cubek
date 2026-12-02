@@ -146,8 +146,8 @@ impl Routine for UnitAttentionRoutine {
             problem.space(),
             microkernel.tiling(),
             UnitCube {
-                plane_width: plane_width as usize,
-                planes,
+                plane_unit_count: plane_width as usize,
+                plane_count: planes,
             },
         );
         let cube = CubeResources {

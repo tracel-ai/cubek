@@ -110,7 +110,7 @@ impl ConvTiles {
         let (dimension, _) = self.step.walk(&self.roles, problem);
         let partitioning = Partitioning::new(problem.space(), self.levels((dimension, 1)));
         StageStorage::Tiled {
-            block: partitioning.leaf().extents(),
+            block: partitioning.leaf().extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         }
