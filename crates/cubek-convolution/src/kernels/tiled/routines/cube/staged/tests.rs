@@ -6,9 +6,10 @@ use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::routines::test_support::{
-    cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
+    cell_stating_cmma, cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
 };
 use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
+use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubek_std::devices::{self, topology};
@@ -55,6 +56,33 @@ fn only_a_cmma_output_is_masked_to_bounce() {
     };
     assert!(masks_out(nvidia()));
     assert!(!masks_out(mma_only()));
+}
+
+/// Where the target states which unit holds which cell, a cmma fragment needs no scratch, and only
+/// an output whose rows its store cannot step through is masked: a weight backward's, laid with its
+/// rows innermost, and a strided data backward's, whose phases interleave.
+#[test]
+fn a_cmma_output_whose_rows_are_not_stored_in_turn_is_masked() {
+    let hw = cell_stating_cmma();
+    let masks_out = |operation, stride| {
+        let problem = ConvProblem::from(&Conv2dProblem {
+            operation,
+            args: ConvolutionArgs {
+                stride: [stride; 2],
+                ..dense().args
+            },
+            ..dense()
+        });
+        CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
+            .expect("the setting prepares")
+            .0
+            .masks_out
+    };
+    assert!(masks_out(ConvolutionOperation::BackwardWeight, 1));
+    assert!(masks_out(ConvolutionOperation::BackwardData, 2));
+    assert!(!masks_out(ConvolutionOperation::Forward, 1));
+    assert!(!masks_out(ConvolutionOperation::Forward, 2));
+    assert!(!masks_out(ConvolutionOperation::BackwardData, 1));
 }
 
 /// A device with no matrix instruction and no plane operations, as a CPU runtime, is declined by

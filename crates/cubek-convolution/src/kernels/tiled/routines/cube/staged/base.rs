@@ -1,14 +1,15 @@
 use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
-    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
+    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvPhasing, ConvProblem, ConvRoutine,
+    ConvStaging, ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
 };
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::plane::PlaneFragmentInstruction;
+use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -87,10 +88,12 @@ impl Routine for CubeStagedConvRoutine {
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
         );
-        // A cmma fragment's store is only correct through scratch here, so its output bounces.
         let bounces = microkernel.bounces_masked_output();
-        let staging = match bounces {
-            true => ConvStaging::Bounced,
+        let rows_stored =
+            roles.layouts().out == MatmulLayout::Row && roles.phasing == ConvPhasing::Whole;
+        let cmma = matches!(plane.instruction, PlaneFragmentInstruction::Cmma { .. });
+        let staging = match bounces || (cmma && !rows_stored) {
+            true => ConvStaging::Masked,
             false => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
