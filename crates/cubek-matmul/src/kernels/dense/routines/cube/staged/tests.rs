@@ -1784,6 +1784,62 @@ mod base {
         assert!(estimated > 0, "no packed setting prepared");
     }
 
+    /// A packed product's reads run as far as the cube walks them contiguously, not one scale
+    /// block: counted a block at a time, an NVFP4 weight's 8-byte runs cost a transaction each,
+    /// and its cache term outgrew the whole kernel's measured time.
+    #[test]
+    fn a_packed_read_runs_over_the_walk_not_one_block() {
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+        use cubek_std::microkernel::KernelEstimate;
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let hw = devices::offering_cmma(
+            devices::m2_pro(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 8,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        // One NVFP4 block: 16 values of 4 bits.
+        let block_bytes = weight.values_bytes(16);
+        let problem = MatmulRoutineProblem::packed(
+            128,
+            256,
+            1024,
+            f16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let mut estimated = 0;
+        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+            let staging = estimate.staging.expect("a staged estimate");
+            for read in &staging.reads {
+                assert!(read.run_bytes > block_bytes, "{settings}: {read:?}");
+            }
+            estimated += 1;
+        }
+        assert!(estimated > 0, "no packed setting prepared");
+    }
+
     /// A stage decoding an MXFP4 weight holds the steps its settings count, each one 32-wide
     /// block of `K`, the weight's finest read: four are a word of its scales, 128 of `K`, which
     /// on an RTX PRO 6000 the box with a second stage in flight that leads NVFP4 at a prompt's

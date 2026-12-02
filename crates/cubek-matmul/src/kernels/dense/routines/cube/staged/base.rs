@@ -479,7 +479,6 @@ pub(crate) fn estimate_in_blocks(
         partitioning.rows() as usize,
         partitioning.columns() as usize,
     );
-    let block = cube.extent(KI);
     let stage = partitioning.stage();
     let stage_depth: usize = [KB, KI]
         .into_iter()
@@ -487,15 +486,23 @@ pub(crate) fn estimate_in_blocks(
         .map(|dimension| stage.extent(dimension))
         .product();
     let size = |operand: MatmulOperand| item.elements.get(operand).size();
+    let orders = microkernel.plane.orders;
+    // Elements an operand's reads run contiguously over the cube's walk: the whole of `K` where
+    // it is bound innermost along `K`, since its stages continue each other's rows, one stage's
+    // extent otherwise.
+    let run = |operand: MatmulOperand| match operand.innermost(orders.get(operand)) {
+        MatmulDim::K => k,
+        _ => stage.walk_run(&cube, operand, orders),
+    };
     let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
     {
         Some(packing) => GlobalStream {
             bytes: packing.values_bytes(extent * k) as u64,
-            run_bytes: packing.values_bytes(block),
+            run_bytes: packing.values_bytes(run(operand)),
         },
         None => GlobalStream {
             bytes: (extent * k * size(operand)) as u64,
-            run_bytes: block * size(operand),
+            run_bytes: run(operand) * size(operand),
         },
     };
     estimate.staging = Some(CubeStaging {
