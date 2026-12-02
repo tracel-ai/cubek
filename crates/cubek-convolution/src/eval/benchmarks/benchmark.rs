@@ -167,8 +167,8 @@ impl<MP: MatmulPrecision> Benchmark for Conv2dBench<MP> {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {

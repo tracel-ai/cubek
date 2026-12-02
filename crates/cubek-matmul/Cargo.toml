@@ -53,6 +53,8 @@ cubek-quant = { workspace = true, features = ["kernels"] }
 num-complex = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }
+# The AMD matrix cores' lanes, which the geometry tests place a target's fragments in.
+cubecl-ir = { workspace = true, features = ["amd"] }
 
 [[example]]
 name = "nvfp4_gemv"
