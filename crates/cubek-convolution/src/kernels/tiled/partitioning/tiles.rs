@@ -1,5 +1,5 @@
 use super::{ConvBlock, ConvStep};
-use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings};
+use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings, P};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Delivery;
 use cubecl::tile::stage::RowChunks;
@@ -94,14 +94,17 @@ impl ConvTiles {
     }
 
     /// The edge of the innermost box along each dimension.
-    fn leaf_block(&self) -> [(Dimension, usize); 4] {
+    fn leaf_block(&self) -> Vec<(Dimension, usize)> {
         let dimensions = self.roles.dimensions();
+        let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
         [
             (dimensions.m, self.instruction.rows),
             (dimensions.n, self.instruction.columns),
-            (self.roles.contracted.beside, self.step.beside()),
-            (dimensions.k, self.step.cells()),
         ]
+        .into_iter()
+        .chain(beside)
+        .chain([(dimensions.k, self.step.cells())])
+        .collect()
     }
 
     /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, in
@@ -174,7 +177,7 @@ impl ConvTiles {
             .iter()
             .map(|&dimension| {
                 let extent = problem.extent(dimension);
-                match (dimension == beside, dimension == k) {
+                match (Some(dimension) == beside, dimension == k) {
                     (true, _) => extent.next_multiple_of(self.step.beside()),
                     (_, true) => extent.next_multiple_of(self.step.cells()),
                     _ => extent,
@@ -199,14 +202,24 @@ impl ConvTiles {
     pub(super) fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
         let dimensions = self.roles.dimensions();
         let planes = self.settings.microkernel.planes;
+        let across = self.roles.free.across;
+        let plane_tiles: Vec<_> = [
+            (dimensions.m, planes.along_m.get()),
+            (dimensions.n, planes.along_n.get()),
+        ]
+        .into_iter()
+        .chain(across.map(|across| (across, self.settings.across.get())))
+        .collect();
+        // Flattened rows hold the batch, so they take the grid's X, the widest axis.
+        let grid = match dimensions.m == P {
+            true => [dimensions.m, dimensions.n],
+            false => [dimensions.n, dimensions.m],
+        };
+        let cubes: Vec<_> = grid.into_iter().chain(across).collect();
         self.leaf(stage)
-            .planes(&[
-                (dimensions.m, planes.along_m.get()),
-                (dimensions.n, planes.along_n.get()),
-                (self.roles.free.across, self.settings.across.get()),
-            ])
+            .planes(&plane_tiles)
             .walk_every(&self.roles.contracted.in_order())
-            .cubes(&[dimensions.n, dimensions.m, self.roles.free.across])
+            .cubes(&cubes)
             .batches(&self.roles.free.outer)
             .build()
     }

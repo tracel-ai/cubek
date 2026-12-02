@@ -237,7 +237,7 @@ fn planes_of(
         .expect("the plane window routine launches planes");
     AcrossCounts {
         rows: order.block_along(roles.dimensions().m),
-        across: order.block_along(roles.free.across),
+        across: (roles.free.across).map_or(1, |across| order.block_along(across)),
     }
 }
 

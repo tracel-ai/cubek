@@ -12,7 +12,7 @@ use cubek_std::routine::{Grid, Routine};
 pub trait ConvRoutine<M: Microkernel>:
     Routine<Problem = ConvProblem, Microkernel = M, Blueprint = TileConvBlueprint<M>>
 {
-    /// Whether `settings` flatten the output positions into the instruction rows.
+    /// Whether `settings` flatten the batch and the output positions into one dimension.
     fn flatten(_settings: &Self::Settings) -> ConvFlatten {
         ConvFlatten::Unflattened
     }

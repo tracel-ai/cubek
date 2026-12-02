@@ -6,9 +6,10 @@ use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::routines::test_support::{
-    cmma_8x32_only, cmma_only, mma_only, nvidia, problems,
+    cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
 };
 use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
+use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::KernelEstimate;
@@ -209,4 +210,36 @@ fn every_setting_estimates_whole() {
         }
     }
     assert!(prepared > 0, "no setting prepares here");
+}
+
+/// A flattened forward without groups has no dimension across, so planes spread across one are
+/// declined by name.
+#[test]
+fn planes_across_a_flattened_forward_are_declined() {
+    let settings = settings::F1X2_P1X2_T16.across(2).flattened();
+    let problem = ConvProblem::from(&dense());
+    let problem = flattened(&problem, &settings).expect("a 2D forward flattens");
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::NothingAcross.into())
+    );
+}
+
+/// Flattened rows hold the batch, so a batch whose boxes outnumber the grid's `Y` still prepares:
+/// they ride `X`.
+#[test]
+fn flattened_rows_of_a_large_batch_ride_the_grid_x() {
+    const BATCH: usize = 2048;
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    let large = Conv2dProblem {
+        input_shape: [BATCH, 64, 58, 58],
+        ..dense()
+    };
+    let problem = flattened(&ConvProblem::from(&large), &settings).expect("a 2D forward flattens");
+    let (_, grid) = CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
+        .expect("the boxes fit the grid's X");
+    let CubeCount::Static(x, ..) = grid.launch.cube_count else {
+        panic!("a prepared grid states its cubes");
+    };
+    assert!(x as usize > u16::MAX as usize, "{x} cubes along X");
 }

@@ -184,10 +184,11 @@ impl ConvTensors {
             false => input.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
         let phased = roles.phasing != ConvPhasing::Whole;
+        let rhs_axes = roles.rhs_axes();
         let rhs = launcher.arg(self.rhs, problem.elements.rhs);
         let rhs = match phased {
             true => rhs.gathered(problem.phased_weight_projection()),
-            false => rhs.dimensions(&roles.rhs),
+            false => rhs.dimensions(&rhs_axes),
         }
         .vectorize(widths.rhs);
         // A tap past the weight's end reads zero, which only a checked axis does.

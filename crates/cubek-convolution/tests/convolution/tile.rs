@@ -220,7 +220,7 @@ macro_rules! cube {
 }
 
 /// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
-/// output positions flattened into the rows.
+/// batch and the output positions flattened into one dimension.
 macro_rules! cube_flattened {
     ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
         cases! {
@@ -275,8 +275,8 @@ mod cube {
     }
 
     cases! {
-        planes_across_forward_flattened, Forward;
-        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(3, (64, 64), [7, 7], [3, 3], SAME);
+        planes_across_grouped_forward_flattened, Forward;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
 
     cube! {
@@ -334,6 +334,25 @@ mod cube {
         conv_1d_short_output_beside_batch: conv(3, (32, 32), [7], [3], VALID_1D);
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    // The batch and the output positions flattened into one contracted dimension, its last step
+    // cut short where they do not fill it.
+    cube_flattened! {
+        weight_grad_flattened, BackwardWeight;
+        whole_channels: conv(2, (64, 64), [4, 12], [3, 3], SAME);
+        stride_2: conv(2, (64, 32), [6, 20], [3, 3], STRIDE_2);
+        dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
+        no_padding: conv(2, (32, 32), [5, 12], [3, 3], VALID);
+        overhang_channels_and_filters: conv(2, (40, 48), [9, 11], [5, 3], window([1, 1], [2, 1], [1, 1]));
+        batch_3_odd_map: conv(3, (32, 16), [5, 7], [3, 3], SAME);
+        narrow_map: conv(2, (32, 16), [6, 3], [3, 3], SAME);
+        channels_first: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        padded_out_grad: conv(2, (64, 30), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Padded);
+        gapped_out_grad: conv(2, (64, 32), [5, 12], [3, 3], SAME).out_grad_stored(Storage::Gapped);
+        offset: conv(2, (64, 32), [5, 12], [3, 3], SAME).stored(Storage::Offset);
+        groups_2: conv(2, (64, 64), [4, 12], [3, 3], SAME).groups(2);
+        conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
     }
 
     cube! {

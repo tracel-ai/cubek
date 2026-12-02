@@ -25,7 +25,7 @@ pub struct ConvRoles {
     /// Whether the strided dims are split into phases: each phase is then a free dimension, after
     /// the group, that the rhs and the output are bound over and the gathered input is not.
     pub phasing: ConvPhasing,
-    /// Whether the instruction rows run along the output positions flattened into one dimension
+    /// Whether the batch and the output positions run flattened into one dimension
     /// ([`flattened`](Self::flattened)).
     pub flatten: ConvFlatten,
     /// Where the group count is read from.
@@ -95,28 +95,33 @@ impl ConvRoles {
         [self.grouping.dimensions(), &[CO]].concat()
     }
 
-    /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases.
+    /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, [`P`] once
+    /// for each axis it flattens, each a stored piece of it.
     pub fn rhs_axes(&self) -> Vec<Dimension> {
-        self.without_phases(&self.rhs)
+        self.pieces(&self.without_phases(&self.rhs))
     }
 
-    /// These forward roles with the output dimensions flattened into one, [`P`]: the rows, the
-    /// gathered input and the space run along `P` in their place.
+    /// These roles with the batch and the output dimensions flattened into one, [`P`], run in their
+    /// place: a forward's rows, so a cube's rows cross from one image into the next, or a weight
+    /// backward's contraction, walked in whole steps rather than a row at a time.
     ///
     /// # Panics
     ///
-    /// For roles other than a forward's, which `ConvProblem::with_rows` declines first.
+    /// For roles other than a forward's or a weight backward's, which
+    /// [`ConvProblem::with_flatten`](super::super::ConvProblem::with_flatten) declines first.
     pub fn flattened(mut self) -> Self {
-        assert_eq!(
-            self.operation,
-            ConvolutionOperation::Forward,
-            "ConvRoles::flattened: only a forward flattens its output positions"
+        assert!(
+            matches!(
+                self.operation,
+                ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight
+            ),
+            "ConvRoles::flattened: only a forward or a weight backward flattens its output positions"
         );
-        let outs: Vec<Dimension> = self.spatial().map(|[out, _]| out).collect();
+        let merged = self.flattened_dimensions();
         let flatten = |dimensions: &[Dimension]| -> Vec<Dimension> {
             let mut flattened = Vec::with_capacity(dimensions.len());
             for &dimension in dimensions {
-                match (dimension == outs[0], outs.contains(&dimension)) {
+                match (dimension == merged[0], merged.contains(&dimension)) {
                     (true, _) => flattened.push(P),
                     (false, true) => {}
                     (false, false) => flattened.push(dimension),
@@ -125,17 +130,19 @@ impl ConvRoles {
             flattened
         };
         self.free = ConvFreeDimensions::split(&flatten(&self.free.in_order()));
+        self.contracted = ConvContractedDimensions::split(&flatten(&self.contracted.in_order()));
         self.space = flatten(&self.space);
         self.lhs = flatten(&self.lhs);
+        self.rhs = flatten(&self.rhs);
         self.flatten = ConvFlatten::Flattened;
         self
     }
 
-    /// `dimensions` with [`P`] back as the output dimensions it flattens, where it is flattened.
+    /// `dimensions` with [`P`] back as the dimensions it flattens, where it is flattened.
     pub fn unflattened(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
         (dimensions.iter())
             .flat_map(|&dimension| match dimension == P {
-                true => self.spatial().map(|[out, _]| out).collect(),
+                true => self.flattened_dimensions(),
                 false => vec![dimension],
             })
             .collect()
@@ -163,12 +170,13 @@ impl ConvRoles {
     /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases, [`P`]
     /// once for each output axis it flattens, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {
-        let pieces = |dimension: Dimension| match dimension == P {
-            true => vec![P; self.spatial_dims.0],
-            false => vec![dimension],
-        };
-        (self.without_phases(&self.free.in_order()).into_iter())
-            .flat_map(pieces)
+        self.pieces(&self.without_phases(&self.free.in_order()))
+    }
+
+    /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
+    pub fn flattened_dimensions(&self) -> Vec<Dimension> {
+        [B].into_iter()
+            .chain(self.spatial().map(|[out, _]| out))
             .collect()
     }
 
@@ -177,10 +185,14 @@ impl ConvRoles {
         ConvDimension::spatial(self.spatial_dims)
     }
 
-    /// The dimension a kernel leaves to its launch: the batch where it is a free dimension. The
-    /// weight backward contracts it, so it stays compiled in there.
+    /// The dimension a kernel leaves to its launch: the batch where it is a free dimension, or
+    /// [`P`] where the batch is flattened into it. The weight backward contracts the batch, so it
+    /// stays compiled in there.
     pub fn dynamic(&self) -> Option<Dimension> {
-        self.free.in_order().contains(&B).then_some(B)
+        let free = self.free.in_order();
+        [B, P]
+            .into_iter()
+            .find(|dimension| free.contains(dimension))
     }
 
     /// How each operand's buffer lies against the product's own `[m, k]`, `[k, n]` and `[m, n]`:
@@ -211,7 +223,7 @@ impl ConvRoles {
     /// across and the outer ones.
     pub fn plane_dimensions(&self) -> Vec<Dimension> {
         let free = &self.free;
-        [&[free.m, free.n, free.across], &free.outer[..]].concat()
+        [&[free.m, free.n], free.across.as_slice(), &free.outer[..]].concat()
     }
 
     /// `shapes`, the operation's operands in their own layouts and split by group where the roles
@@ -378,6 +390,16 @@ impl ConvRoles {
             extent_mismatch: ConvDecline::DataGradExtent,
         }
     }
+
+    /// `dimensions` with [`P`] once for each dimension it merges: a buffer's axes, each a stored
+    /// piece of it.
+    fn pieces(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+        let pieces = |dimension: Dimension| match dimension == P {
+            true => vec![P; self.flattened_dimensions().len()],
+            false => vec![dimension],
+        };
+        dimensions.iter().copied().flat_map(pieces).collect()
+    }
 }
 
 #[cfg(test)]
@@ -419,8 +441,9 @@ mod tests {
         );
     }
 
-    /// A flattened forward runs its rows along the output positions and the batch across, as a 1D
-    /// forward does, while its output keeps an axis for each output dimension, a piece of `P`.
+    /// A flattened forward runs its rows along the batch and the output positions, with nothing
+    /// across, while its output keeps an axis for the batch and each output dimension, a piece of
+    /// `P`.
     #[test]
     fn a_flattened_forward_runs_its_rows_along_the_positions() {
         let roles = ConvRoles::of(Forward, ConvGrouping::Whole, &unit(2))
@@ -432,12 +455,34 @@ mod tests {
                 ConvDimension::Tap(dim).dimension(),
             ]
         });
-        assert_eq!(roles.free.in_order(), [B, P, CO]);
-        assert_eq!((roles.free.across, roles.dimensions().m), (B, P));
-        assert_eq!(roles.lhs, [B, P, rh, rw, CI]);
+        assert_eq!(roles.free.in_order(), [P, CO]);
+        assert_eq!((roles.free.across, roles.dimensions().m), (None, P));
+        assert_eq!(roles.lhs, [P, rh, rw, CI]);
         assert_eq!(roles.unflattened(&roles.lhs), [B, oh, ow, rh, rw, CI]);
         assert_eq!(roles.gathered(), [P, rh, rw]);
-        assert_eq!(roles.out_axes(), [B, P, P, CO]);
+        assert_eq!(roles.out_axes(), [P, P, P, CO]);
+        assert_eq!(roles.dynamic(), Some(P));
+    }
+
+    /// A flattened weight backward contracts the batch and the output positions as one dimension,
+    /// with nothing beside it, which both operands it reads hold as pieces or digits of `P`.
+    #[test]
+    fn a_flattened_weight_backward_contracts_the_positions_as_one() {
+        let roles = ConvRoles::of(BackwardWeight, ConvGrouping::Whole, &unit(2))
+            .expect("a served operation")
+            .flattened();
+        let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
+            [
+                ConvDimension::Out(dim).dimension(),
+                ConvDimension::Tap(dim).dimension(),
+            ]
+        });
+        assert_eq!(roles.contracted.in_order(), [P]);
+        assert_eq!(roles.contracted.beside, None);
+        assert_eq!(roles.lhs, [rh, rw, P, CI]);
+        assert_eq!(roles.unflattened(&roles.lhs), [rh, rw, B, oh, ow, CI]);
+        assert_eq!(roles.rhs_axes(), [P, P, P, CO]);
+        assert_eq!(roles.dynamic(), None);
     }
 
     #[test]

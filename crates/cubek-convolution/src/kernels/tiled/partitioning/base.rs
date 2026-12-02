@@ -209,7 +209,7 @@ impl ConvPartitioning {
         let block = self.block;
         let extents = [
             problem.extent(dimensions.m),
-            problem.extent(roles.free.across),
+            problem.across_extent(),
             problem.extent(dimensions.n),
         ];
         let cuts = [block.rows, block.across, block.columns];

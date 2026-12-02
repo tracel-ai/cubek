@@ -15,14 +15,31 @@ const BASE_FRAGMENTS: PlaneFragmentMicrokernelSettings =
     PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
 const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 
+/// Planes down the rows of a tall flattened setting.
+const TALL_PLANES: usize = 4;
+
+/// The planes a flattened setting holds besides the base's: four down the rows by two and by four
+/// along the columns. Flattening the batch into the rows gives a small map enough rows for cubes
+/// this tall.
+const FLATTENED_PLANES: [MatmulPlaneLayout; 2] = [
+    MatmulPlaneLayout::new(TALL_PLANES, BASE_PLANES.along_n.get()),
+    MatmulPlaneLayout::new(TALL_PLANES, TALL_PLANES),
+];
+
 /// The counts of row fragments tried besides the base's.
-const OTHER_ROW_FRAGMENTS: [usize; 2] = [1, 4];
+const OTHER_ROW_FRAGMENTS: [usize; 2] = [FEWEST_ROW_FRAGMENTS, 4];
+
+/// One fragment down the rows: the shortest boxes, which double the cubes over an output too small
+/// to fill the device, such as a weight backward's.
+const FEWEST_ROW_FRAGMENTS: usize = 1;
 
 /// The settings worth measuring on a device: a base setting and, around it, each setting moved off
 /// it one at a time (the rows' fragments crossed with the ring, which share one budget; the
 /// planes; a plane's fragments grown to the register budget down the rows; planes across the
-/// output rows over the instruction of fewest rows; the output positions flattened into the rows,
-/// on all its planes and on half of them). Interactions between those moves are not listed. The device prunes the list; the problem only orders it.
+/// output rows over the instruction of fewest rows; the batch and the output positions flattened
+/// into the rows, on the base's planes, on taller grids of them and in the shortest boxes).
+/// Interactions between those moves are not listed. The device prunes the list; the problem only
+/// orders it.
 #[derive(Debug)]
 pub struct CubeStagedConvCandidates<'a> {
     hw: &'a Hardware,
@@ -109,9 +126,10 @@ impl<'a> CubeStagedConvCandidates<'a> {
 
     /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
-    /// register budget down the rows with its planes across the columns, the output positions
-    /// flattened into the rows on the base's planes and on half of them, and, where `across`, one
-    /// instruction a plane with the planes spent across the output rows.
+    /// register budget down the rows with its planes across the columns, the batch and the output
+    /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
+    /// fragments, and, where `across`, one instruction a plane with the planes spent across the
+    /// output rows.
     fn around(
         &self,
         base: CubeStagedConvSettings,
@@ -149,9 +167,10 @@ impl<'a> CubeStagedConvCandidates<'a> {
         for planes in [MatmulPlaneLayout::new(1, 2), MatmulPlaneLayout::new(1, 1)] {
             around.push(with(fragments, planes));
         }
-        for planes in [planes, MatmulPlaneLayout::new(1, 2)] {
+        for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
             around.push(with(fragments, planes).flattened());
         }
+        around.push(with_rows(FEWEST_ROW_FRAGMENTS).flattened());
         let grown = PlaneFragmentMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
