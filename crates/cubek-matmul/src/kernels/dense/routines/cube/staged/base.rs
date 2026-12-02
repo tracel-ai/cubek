@@ -531,9 +531,11 @@ pub(crate) fn estimate_in_blocks(
         out: (rows * columns) as u64,
     };
     microkernel.count_shared(item, boxes, estimate);
+    let planes = grid.planes();
     microkernel
         .plane
-        .estimate(&contracted, &(), grid.planes(), estimate);
+        .estimate(&contracted, &(), planes, estimate);
+    microkernel.count_prefetch(item, &stage, planes.count * planes.width, estimate);
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its

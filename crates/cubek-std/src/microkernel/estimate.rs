@@ -113,6 +113,15 @@ pub struct UnitWork {
 }
 
 impl UnitWork {
+    /// 32-bit registers one unit addresses: what it holds past them, the compiler spills to
+    /// memory.
+    pub const ADDRESSED_REGISTERS: u32 = 256;
+
+    /// Whether it holds more registers than a unit addresses, so that the compiler spills some.
+    pub fn spills(&self) -> bool {
+        self.registers > Self::ADDRESSED_REGISTERS
+    }
+
     /// This work and `other` held by one unit at once, as a microkernel built from two runs them
     /// one after the other within each step: their registers added, on the instruction both run.
     pub fn beside(self, other: UnitWork) -> UnitWork {

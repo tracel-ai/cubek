@@ -16,7 +16,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::space::Coverage;
-use cubecl::tile::stage::StagedOperands;
+use cubecl::tile::stage::{Prefetch, StagedOperands};
 use cubecl::tile::{BaseRegion, Dimension, FragmentSource, Levels, Scratch, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
@@ -988,6 +988,7 @@ impl Microkernel for CubeStagedMicrokernel {
         staging.count(item, &cube_space.space, estimate);
         self.count_shared(item, staging.boxes(&cube_space.space), estimate);
         self.plane.estimate(item, &(), planes, estimate);
+        self.count_prefetch(item, stage, planes.count * planes.width, estimate);
     }
 }
 
@@ -1002,6 +1003,37 @@ impl CubeStagedMicrokernel {
             self.walk().reads,
             item.packings(),
         ))
+    }
+
+    /// Add to `estimate`'s work the registers one of `units` units keeps live beside its plane's
+    /// fragments for a ring holding the next stage of `item`'s inputs in registers
+    /// ([`StagedOperand::prefetch_registers`]): nothing for a ring prefetching into its slots, or
+    /// loading a step ahead, whose loads land as they are issued.
+    pub fn count_prefetch(
+        &self,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        units: usize,
+        estimate: &mut KernelEstimate,
+    ) {
+        if self.ring.prefetch != Prefetch::InRegisters {
+            return;
+        }
+        let Some(work) = estimate.work.as_mut() else {
+            return;
+        };
+        let operands = stage.operands(
+            self.staged,
+            item.elements,
+            self.plane.orders,
+            self.walk().reads,
+            item.packings(),
+        );
+        let held: usize = operands
+            .iter()
+            .map(|operand| operand.prefetch_registers(units))
+            .sum();
+        work.registers += held as u32;
     }
 
     /// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of
