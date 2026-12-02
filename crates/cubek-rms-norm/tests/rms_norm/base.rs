@@ -33,8 +33,8 @@ pub(crate) enum Declines {
 /// `rows` rows of `dim`, scaled by one weight row, or by a weight row for each row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rows {
-    rows: usize,
-    dim: usize,
+    pub(crate) rows: usize,
+    pub(crate) dim: usize,
     weight: WeightRows,
 }
 
@@ -46,7 +46,7 @@ enum WeightRows {
 }
 
 impl Rows {
-    const fn new(rows: usize, dim: usize) -> Self {
+    pub(crate) const fn new(rows: usize, dim: usize) -> Self {
         Self {
             rows,
             dim,
@@ -83,13 +83,13 @@ impl Rows {
         ]
     }
 
-    fn input(&self) -> Vec<f32> {
+    pub(crate) fn input(&self) -> Vec<f32> {
         (0..self.rows * self.dim)
             .map(|i| Self::wobble(i, 1))
             .collect()
     }
 
-    fn weight(&self) -> Vec<f32> {
+    pub(crate) fn weight(&self) -> Vec<f32> {
         let rows = match self.weight {
             WeightRows::One => 1,
             WeightRows::EachRow => self.rows,
@@ -100,7 +100,7 @@ impl Rows {
     }
 
     /// The norm of the input's rows scaled by the weight, both as `element` holds them, in `f64`.
-    fn reference(&self, element: ElemType) -> HostData {
+    pub(crate) fn reference(&self, element: ElemType) -> HostData {
         let (input, weight) = (self.input(), self.weight());
         let rounded = |value: f32| match element {
             F16 => f16::from_f32(value).to_f32() as f64,
@@ -188,7 +188,12 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 
     /// `values` uploaded as `element`, row-major in `shape`.
-    fn tensor(client: &Client, values: Vec<f32>, shape: Shape, element: ElemType) -> PlainTensor {
+    pub(crate) fn tensor(
+        client: &Client,
+        values: Vec<f32>,
+        shape: Shape,
+        element: ElemType,
+    ) -> PlainTensor {
         let handle = TestInput::builder(client.clone(), shape)
             .dtype(element)
             .custom(values)
