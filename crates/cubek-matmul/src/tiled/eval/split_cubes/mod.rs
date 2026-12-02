@@ -22,7 +22,7 @@
 //! price of the atomics; the gap from `data_parallel` is what either of them buys. The split that
 //! wins at `splits = 1` is not a split at all, which is the control.
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 use cubecl::tile::{
     Launcher, Levels, Monoid, Partitioning, Projection, Semiring, SoftwareMatmul, Space, TileSpec,
     TileTensor, TileTensorLaunch,
@@ -675,6 +675,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
         Some(CategoryWork {
             compute: Some(ComputeWork {
