@@ -120,7 +120,6 @@ impl HypercubeLastArrivalMatmulRoutine {
         let run = line.div_ceil(cubes) * depth;
         let extents: Vec<(Dimension, usize)> = cube
             .extents()
-            .into_iter()
             .map(|(dimension, extent)| match dimension == walked {
                 true => (dimension, run),
                 false => (dimension, extent),

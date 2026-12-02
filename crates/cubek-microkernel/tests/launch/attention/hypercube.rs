@@ -115,7 +115,6 @@ impl HypercubeAttentionLaunch {
         Space::new(
             &step
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
                 .collect::<Vec<_>>(),
         )

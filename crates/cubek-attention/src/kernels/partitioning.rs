@@ -117,7 +117,6 @@ impl AttentionPartitioning {
         let cube_space = Space::new(
             &tile
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
                 .collect::<Vec<_>>(),
         );
@@ -180,7 +179,6 @@ impl AttentionPartitioning {
         let cube_space = Space::new(
             &instance
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| match dimension == Q {
                     true => (dimension, extent * per_cube),
                     false => (dimension, extent),
