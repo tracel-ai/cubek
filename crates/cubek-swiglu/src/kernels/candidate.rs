@@ -113,9 +113,14 @@ where
     }
 
     /// The gate of [`launch`](Self::launch), encoded into `out`, a quantized `[rows, d]` matrix the
-    /// caller allocated, packed under one level of block scales along each row or 8-bit floats
-    /// under one scale a row: each scale calibrated from the gated rows rounded to their element,
-    /// so the result is the gate's output quantized ([`SwigluTensors::encoded`]).
+    /// caller allocated, packed under block scales along each row or 8-bit floats under one scale
+    /// a row: each scale calibrated from the gated rows rounded to their element, so the result
+    /// is the gate's output quantized ([`SwigluTensors::encoded`]).
+    ///
+    /// # Assumptions
+    ///
+    /// Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
+    /// and the block scales are calibrated under it.
     ///
     /// # Errors
     ///

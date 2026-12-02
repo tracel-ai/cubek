@@ -164,8 +164,8 @@ impl SwigluTensors {
 
 impl SwigluTensors<EncodedRows> {
     /// The gate of `both`, encoded into `out`, a quantized `[rows, d]` matrix over a product's lhs
-    /// dimensions the caller allocated, packed under one level of block scales along each row or
-    /// 8-bit floats under one scale a row. The gated rows are staged in each cube's shared
+    /// dimensions the caller allocated, packed under block scales along each row or 8-bit floats
+    /// under one scale a row. The gated rows are staged in each cube's shared
     /// memory, dense, and encoded from there.
     ///
     /// # Errors

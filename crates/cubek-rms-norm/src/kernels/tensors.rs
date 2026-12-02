@@ -411,9 +411,9 @@ impl RmsNormTensors<Geometry> {
 
 impl RmsNormTensors<EncodedRows> {
     /// The norm of `input`'s last dim, scaled by `weight`, encoded into `out`, a quantized `[rows,
-    /// dim]` matrix over a product's lhs dimensions the caller allocated, packed under one level of
-    /// block scales along each row or 8-bit floats under one scale a row. The rows are staged in
-    /// each cube's shared memory, dense, and encoded from there.
+    /// dim]` matrix over a product's lhs dimensions the caller allocated, packed under block
+    /// scales along each row or 8-bit floats under one scale a row. The rows are staged in each
+    /// cube's shared memory, dense, and encoded from there.
     ///
     /// # Errors
     ///
