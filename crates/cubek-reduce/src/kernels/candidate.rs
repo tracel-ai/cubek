@@ -52,12 +52,16 @@ impl ReduceCandidate {
     /// # Guarantees
     ///
     /// - The output is zeroed first where the routine only adds into it, the atomic hypercube.
+    /// - Nothing is launched where the output is empty.
     ///
     /// # Errors
     ///
     /// Why the routine, or the zeroing before it, cannot run the problem at its setting, or a
     /// [`Decline::Broken`] where it breaks what it prepared.
     pub fn launch(&self, tensors: &ReduceTensors) -> Result<(), Decline> {
+        if tensors.is_empty() {
+            return Ok(());
+        }
         self.launcher.launch(tensors)
     }
 
@@ -89,6 +93,9 @@ impl ReduceCandidate {
         tensors: &ReduceTensors<Geometry>,
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
     ) -> Result<(), Decline> {
+        if tensors.is_empty() {
+            return Ok(());
+        }
         self.launcher.launch_unbound::<I>(tensors, input)
     }
 }
