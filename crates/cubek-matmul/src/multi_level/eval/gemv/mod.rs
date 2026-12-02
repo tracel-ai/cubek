@@ -8,7 +8,7 @@ pub use correctness::GemvCorrectness;
 pub use problem::{GemvProblem, ProblemKind, problems};
 pub use strategy::strategies;
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 use cubecl::prelude::*;
 use cubek_test_utils::{CatalogEntry, CategoryWork, ComputeWork, RunSamples, client};
 
@@ -69,6 +69,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
 
         let (bytes_read, bytes_written) = cost.traffic();

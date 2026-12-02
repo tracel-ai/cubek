@@ -6,7 +6,7 @@ pub use benchmark::bench;
 pub use problem::{Layout, Mode, QuantSide, QuantizedMatmulProblem, problems};
 pub use strategy::strategies;
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 use cubecl::prelude::*;
 use cubek_quant::scheme::QuantScheme;
 use cubek_test_utils::{CatalogEntry, CategoryWork, ComputeWork, RunSamples, client};
@@ -71,6 +71,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
 
         Some(CategoryWork {
