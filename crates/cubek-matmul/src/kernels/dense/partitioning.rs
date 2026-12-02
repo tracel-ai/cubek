@@ -90,7 +90,6 @@ impl MatmulPartitioning {
         let cube = Space::new(
             &plane
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| (dimension, extent * order.block_along(dimension)))
                 .collect::<Vec<_>>(),
         );
@@ -359,7 +358,6 @@ impl MatmulPartitioning {
                 Space::new(
                     &space
                         .extents()
-                        .into_iter()
                         .map(|(dimension, extent)| {
                             (
                                 dimension,
