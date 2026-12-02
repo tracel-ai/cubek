@@ -456,7 +456,8 @@ pub fn tile(
     Ok(TensorHandle::from_metadata(handle, layout.values, dtype))
 }
 
-/// Lay a storage-tiled tensor of plain values back out row-major, every logical dim in order.
+/// Lay a storage-tiled tensor of plain values back out row-major, every logical dim in order,
+/// into a tensor it allocates.
 ///
 /// # Errors
 ///
@@ -467,34 +468,47 @@ pub fn untile(
     src: TensorBinding,
     dtype: ElemType,
 ) -> Result<TensorHandle, MatmulSetupError> {
-    let refused = |why: String| MatmulSetupError::InvalidConfig(Box::new(format!("untile: {why}")));
-    if !src.tiling.is_tiled() {
-        return Err(refused("the source is not storage-tiled".to_string()));
-    }
-    let logical = Metadata::new(src.shape.clone(), src.strides.clone())
-        .with_tiling(src.tiling)
-        .and_then(|metadata| metadata.logical_shape())
-        .map_err(|e| refused(format!("{e:?}")))?;
-    // Leading dims stored in one piece, listed ahead, are batches; the rest are named, each dim's
-    // outermost stored tile its extent over its grid's count, the grid being its coarsest piece.
-    let dims = src.tiling.physical_dims(logical.len());
-    let batches = (0..dims.len())
-        .take_while(|&dim| dims[dim].as_slice() == [dim])
-        .count();
-    let extents: Vec<(Dimension, usize)> = (batches..logical.len())
-        .map(|d| (Dimension(d as u8), logical[d]))
-        .collect();
-    let tiles: Vec<(Dimension, usize)> = (batches..logical.len())
-        .map(|d| (Dimension(d as u8), logical[d] / src.shape[dims[d][0]]))
-        .collect();
-    let relayout = Relayout {
-        batches: logical[..batches].to_vec(),
-        extents,
-        tiles,
-    };
+    let (logical, relayout) = Relayout::untiling(&src)?;
     let dst = TensorHandle::empty(client, logical, dtype);
     relayout.launch(client, src, dst.clone().binding(), dtype)?;
     Ok(dst)
+}
+
+/// Lay a storage-tiled tensor of plain values back out row-major, every logical dim in order,
+/// into `dst`, a region the caller laid out, such as the values of a buffer that holds more.
+///
+/// # Assumptions
+///
+/// - `dst` is dense and row-major over `src`'s logical shape, at `dtype`.
+/// - `dst` does not overlap `src`.
+/// - `dst`'s offset is a multiple of the widest vector the device moves `dtype` in.
+///
+/// # Guarantees
+///
+/// `dst` holds `src`'s values in rows at any element size, a one-byte element included, and
+/// nothing outside `dst`'s extent is written.
+///
+/// # Errors
+///
+/// A source that is not storage-tiled.
+///
+/// # Panics
+///
+/// A `dst` whose shape is not `src`'s logical shape.
+#[allow(clippy::result_large_err)]
+pub fn untile_into(
+    client: &Client,
+    src: TensorBinding,
+    dst: TensorBinding,
+    dtype: ElemType,
+) -> Result<(), MatmulSetupError> {
+    let (logical, relayout) = Relayout::untiling(&src)?;
+    assert_eq!(
+        dst.shape.as_slice(),
+        logical.as_slice(),
+        "untile_into: the destination is the source's logical shape"
+    );
+    relayout.launch(client, src, dst, dtype)
 }
 
 /// The relayout both directions share: a space over the named dimensions (and one cell of each
@@ -509,6 +523,39 @@ struct Relayout {
 }
 
 impl Relayout {
+    /// The logical shape of `src`, a storage-tiled tensor, and the relayout that lays it out in
+    /// rows: its leading dims stored in one piece, listed ahead, are batches; the rest are named,
+    /// each dim's outermost stored tile its extent over its grid's count, the grid being its
+    /// coarsest piece.
+    #[allow(clippy::result_large_err)]
+    fn untiling(src: &TensorBinding) -> Result<(Vec<usize>, Self), MatmulSetupError> {
+        let refused =
+            |why: String| MatmulSetupError::InvalidConfig(Box::new(format!("untile: {why}")));
+        if !src.tiling.is_tiled() {
+            return Err(refused("the source is not storage-tiled".to_string()));
+        }
+        let logical = Metadata::new(src.shape.clone(), src.strides.clone())
+            .with_tiling(src.tiling)
+            .and_then(|metadata| metadata.logical_shape())
+            .map_err(|e| refused(format!("{e:?}")))?;
+        let dims = src.tiling.physical_dims(logical.len());
+        let batches = (0..dims.len())
+            .take_while(|&dim| dims[dim].as_slice() == [dim])
+            .count();
+        let extents = (batches..logical.len())
+            .map(|d| (Dimension(d as u8), logical[d]))
+            .collect();
+        let tiles = (batches..logical.len())
+            .map(|d| (Dimension(d as u8), logical[d] / src.shape[dims[d][0]]))
+            .collect();
+        let relayout = Self {
+            batches: logical[..batches].to_vec(),
+            extents,
+            tiles,
+        };
+        Ok((logical.to_vec(), relayout))
+    }
+
     /// Launch `dst = src`. Each side's binding says whether it is the tiled one, which decodes the
     /// levels inside that tile.
     fn launch(
