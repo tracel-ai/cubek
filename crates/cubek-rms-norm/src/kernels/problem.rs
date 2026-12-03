@@ -63,7 +63,10 @@ impl RmsNormRoutineProblem {
             reads: vec![stream(rows.rows * self.dim), stream(self.dim)],
             writes: vec![stream(rows.rows * self.dim)],
             stages: 1,
-            stages_in_flight: 1,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::StageFill::AsStored,
             drain_atomics: 0,
         }
     }

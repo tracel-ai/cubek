@@ -145,7 +145,6 @@ impl AttentionLaunch for CubeAttentionLaunch {
             .widths(&microkernel, &partitioning.box_of(ComputeScope::Cube));
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let served = microkernel.served(item);
-        let delivery = microkernel.delivery(&widths, item);
         let bound = |tensor: TensorBinding, element, width, dimensions: &'static [_]| {
             launcher
                 .arg(tensor, element)
@@ -158,14 +157,9 @@ impl AttentionLaunch for CubeAttentionLaunch {
             widths.query,
             &[B, KV, G, Q, D],
         )
-        .delivery(microkernel.query_delivery(&widths, item))
         .build()?;
-        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D])
-            .delivery(delivery)
-            .build()?;
-        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV])
-            .delivery(delivery)
-            .build()?;
+        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
+        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
         let out = bound(out, item.elements.out, widths.out, &[B, KV, G, Q, DV]).build()?;
         // A value a query, written by whoever holds its row.
         let logsumexp = logsumexp

@@ -1,48 +1,46 @@
-use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
-use super::tma::CubeStagedTmaBinding;
+use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedDelivery, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
-    CubeStagedStore, MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::microkernel::StageRing;
 use cubek_std::routine::{Grid, Routine};
 
 /// `out = lhs · rhs` with the TMA engine landing each stage, as
-/// [`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine) does, issued by
-/// planes set aside to do nothing else: those walk the slots filling each a lap ahead, and the
+/// [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine) does where it lands them,
+/// issued by planes set aside to do nothing else: those walk the slots filling each a lap ahead, and the
 /// rest walk them contracting, then each stores its own fragments. The two meet only on each
 /// slot's barriers.
 ///
-/// Declined where the TMA engine cannot land the stages, as the TMA routine is, and where planes
+/// Unsupported where the TMA engine cannot land the stages, and where planes
 /// cannot be set aside: one stage in flight, a fragment that can bounce through a scratch, or
 /// planes splitting `K`
 /// ([`CubeStagedFillingDecline`](cubek_microkernel::matmul::cube::CubeStagedFillingDecline)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CubeStagedTmaFillerMatmulRoutine;
+pub struct CubeStagedFillerMatmulRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeStagedTmaFillerMatmulRoutineSettings {
+pub struct CubeStagedFillerMatmulRoutineSettings {
     pub microkernel: CubeStagedMicrokernelSettings,
     /// Planes set aside to fill the stages, beside the ones that contract.
     pub filling_planes: NonZeroUsize,
     pub cube_order: CubeOrder,
 }
 
-impl CubeStagedTmaFillerMatmulRoutine {
+impl CubeStagedFillerMatmulRoutine {
     /// Boxes against a packed input staged as it is stored, in fragments of the decoding
     /// instruction a plane (along `m`, `n` and `k`) and planes a cube (along `m` and `n`), beside
     /// a plane set aside to fill: it issues the descriptors and hands the scales to the copy
@@ -58,24 +56,24 @@ impl CubeStagedTmaFillerMatmulRoutine {
     /// every projection. A TMA fill without a filling plane never was the fastest, nor its
     /// instruction's rows along `m`.
     const STORED: [CubeStagedMicrokernelSettings; 3] = [
-        CubeStagedMicrokernelSettings::stored((4, 2, 4), (2, 2), StageRing::TRIPLE)
+        CubeStagedMicrokernelSettings::stored((4, 2, 4), (2, 2), Pipelining::TRIPLE)
             .rows_along(PlaneFragmentRowsAlong::N),
-        CubeStagedMicrokernelSettings::stored((8, 2, 4), (2, 4), StageRing::TRIPLE)
+        CubeStagedMicrokernelSettings::stored((8, 2, 4), (2, 4), Pipelining::TRIPLE)
             .rows_along(PlaneFragmentRowsAlong::N),
         // Eight planes along `n`: no two planes decode the same rhs fragment.
-        CubeStagedMicrokernelSettings::stored((8, 1, 4), (1, 8), StageRing::TRIPLE)
+        CubeStagedMicrokernelSettings::stored((8, 1, 4), (1, 8), Pipelining::TRIPLE)
             .rows_along(PlaneFragmentRowsAlong::N),
     ];
 
     /// The settings a product against a packed input races on `hw`: the boxes staged as stored
     /// (`STORED`), one plane filling. None without a bulk tensor copy.
-    pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedTmaFillerMatmulRoutineSettings> {
+    pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedFillerMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
         Self::STORED
             .into_iter()
-            .map(|microkernel| CubeStagedTmaFillerMatmulRoutineSettings {
+            .map(|microkernel| CubeStagedFillerMatmulRoutineSettings {
                 microkernel,
                 filling_planes: NonZeroUsize::MIN,
                 cube_order: CubeOrder::RowMajor,
@@ -84,7 +82,7 @@ impl CubeStagedTmaFillerMatmulRoutine {
     }
 }
 
-impl core::fmt::Display for CubeStagedTmaFillerMatmulRoutineSettings {
+impl core::fmt::Display for CubeStagedFillerMatmulRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -96,10 +94,10 @@ impl core::fmt::Display for CubeStagedTmaFillerMatmulRoutineSettings {
     }
 }
 
-impl Routine for CubeStagedTmaFillerMatmulRoutine {
+impl Routine for CubeStagedFillerMatmulRoutine {
     type Problem = MatmulRoutineProblem;
     type Microkernel = CubeStagedMicrokernel;
-    type Settings = CubeStagedTmaFillerMatmulRoutineSettings;
+    type Settings = CubeStagedFillerMatmulRoutineSettings;
     type Blueprint = CubeStagedMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
@@ -121,11 +119,11 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
             )
         };
         [
-            ((2, 8, 2), (2, 2), StageRing::DOUBLE),
-            ((4, 4, 4), (2, 4), StageRing::TRIPLE),
+            ((2, 8, 2), (2, 2), Pipelining::DOUBLE),
+            ((4, 4, 4), (2, 4), Pipelining::TRIPLE),
         ]
         .map(|(grid, planes, ring)| Self::Settings {
-            microkernel: boxed(grid, planes).ringed(ring),
+            microkernel: boxed(grid, planes).pipelined(ring),
             filling_planes: NonZeroUsize::MIN,
             cube_order: CubeOrder::RowMajor,
         })
@@ -149,40 +147,28 @@ impl Routine for CubeStagedTmaFillerMatmulRoutine {
         base::estimate(problem, blueprint, grid, estimate);
     }
 
-    /// As [`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)'s, its planes
-    /// set aside where resolving admits them, launched beside the rest.
+    /// As [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)'s through the TMA
+    /// engine, its planes set aside where resolving admits them, launched beside the rest.
     fn prepare(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let fill = CubeStagedFill {
-            delivery: CubeStagedDelivery::Tma,
+            engine: CopyEngine::Tma,
             filling_planes: settings.filling_planes.get(),
         };
-        // The problem its microkernel plans on, every packed input read as it reads it.
-        let (read, picked) = CubeStagedPlacement::planned(
+        base::prepare_filled(
             hw,
             problem,
             &settings.microkernel,
-            fill,
-            CubeStagedStore::Fragments,
-        )?;
-        let placement = CubeStagedPlacement::new(
-            hw,
-            &read,
-            &settings.microkernel,
             settings.cube_order,
             fill,
-            CubeStagedStore::Fragments,
-            picked,
-        )?;
-        placement.check_tma_fill(hw)?;
-        placement.prepare(hw)
+        )
     }
 }
 
-impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedTmaFillerMatmulRoutine {
+impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedFillerMatmulRoutine {
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 

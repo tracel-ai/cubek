@@ -3,6 +3,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Launcher, Partitioning, Space, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::plane::{
@@ -14,7 +15,7 @@ use cubek_microkernel::attention::{
     VisibleKeys,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 use super::{AttentionElements, AttentionLaunch, AttentionLines};
 use crate::launch::Lines;
@@ -29,7 +30,7 @@ pub struct PlaneFragmentAttentionLaunch {
     /// The queries and the keys.
     pub seq: [usize; 2],
     lines: AttentionLines,
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -51,13 +52,7 @@ impl PlaneFragmentAttentionLaunch {
         let item = elements.work_item([head_dim, val_dim]);
         let microkernel = PlaneFragmentAttentionMicrokernel::best(hw, &item, settings)?;
         let plane_width = hw.plane_dim()?;
-        let ring = StageRing::SINGLE.resolve(
-            hw,
-            &microkernel
-                .served(&item)
-                .stage(microkernel.seq_kv(), microkernel.cache_order()),
-            plane_width as usize,
-        );
+        let ring = Pipelining::SINGLE;
         Ok(Self {
             lines: AttentionLines::new(hw, lines, &item),
             seq: [microkernel.seq_q(), microkernel.seq_kv() * steps],
@@ -122,7 +117,6 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
             .widths(&self.microkernel, &partitioning.box_of(ComputeScope::Plane));
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let served = self.microkernel.served(item);
-        let delivery = self.microkernel.delivery(&widths, item);
         let bound = |tensor: TensorBinding, element, width, dimensions: &'static [_]| {
             launcher
                 .arg(tensor, element)
@@ -135,14 +129,9 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
             widths.query,
             &[B, KV, G, Q, D],
         )
-        .delivery(self.microkernel.query_delivery(&widths, item))
         .build()?;
-        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D])
-            .delivery(delivery)
-            .build()?;
-        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV])
-            .delivery(delivery)
-            .build()?;
+        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
+        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
         let out = bound(out, item.elements.out, widths.out, &[B, KV, G, Q, DV]).build()?;
         // A value a query, written by whoever holds its row.
         let logsumexp = logsumexp
@@ -193,7 +182,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {

@@ -2,13 +2,13 @@ use crate::kernels::tiled::{ConvDecline, ConvFlatten, ConvProblem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::stage::Prefetch;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 /// The width the input and the rhs are read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,7 +93,7 @@ impl CubeStagedConvSettings {
 
     /// These settings holding two stages in flight.
     pub const fn double_ring(mut self) -> Self {
-        self.microkernel = self.microkernel.ringed(StageRing::DOUBLE);
+        self.microkernel = self.microkernel.pipelined(Pipelining::DOUBLE);
         self
     }
 
@@ -154,15 +154,9 @@ impl core::fmt::Display for CubeStagedConvSettings {
             Self::STAGE_STEPS => {}
             stage_steps => write!(f, "_S{stage_steps}")?,
         }
-        let ring = self.microkernel.ring;
-        match ring.stages_in_flight.get() {
+        match self.microkernel.pipelining.in_flight_stage_count.get() {
             1 => {}
             stages => write!(f, "_R{stages}")?,
-        }
-        match ring.prefetch {
-            Prefetch::InSlots => {}
-            Prefetch::InRegisters => write!(f, "_regs")?,
-            Prefetch::StepAhead => write!(f, "_ahead")?,
         }
         match self.vectors {
             CubeStagedConvVectors::One => write!(f, "_W1")?,

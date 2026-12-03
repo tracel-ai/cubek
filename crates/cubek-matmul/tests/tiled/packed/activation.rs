@@ -2,9 +2,8 @@
 //! one, through the cube staged routines that stage a packed input for a matrix instruction.
 
 use cubek_matmul::kernels::{
-    CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaFillerMatmulRoutine, CubeStagedTmaMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    PlaneShuffleMatmulRoutine,
+    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -66,29 +65,15 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
         CubeStagedMatmulRoutine.packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine.packed_one_step_settings(),
+        CubeStagedMatmulRoutine.block_scaled_settings(staged.hw()),
         vec![CubeStagedMatmulRoutineSettings::DEFAULT],
     ]
     .concat();
     staged.check(staged.at(settings, products));
 
-    let async_copy = ByRoutine::new(CubeStagedAsyncCopyMatmulRoutine, Declines::AsItStates);
-    let settings = [
-        CubeStagedAsyncCopyMatmulRoutine.packed_settings(async_copy.hw()),
-        CubeStagedAsyncCopyMatmulRoutine.block_scaled_settings(async_copy.hw()),
-    ]
-    .concat();
-    async_copy.check(async_copy.at(settings, products));
-
-    let filler = ByRoutine::new(CubeStagedTmaFillerMatmulRoutine, Declines::AsItStates);
+    let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
     filler.check(filler.at(
-        CubeStagedTmaFillerMatmulRoutine.packed_settings(filler.hw()),
-        products,
-    ));
-
-    let tma = ByRoutine::new(CubeStagedTmaMatmulRoutine, Declines::AsItStates);
-    tma.check(tma.at(
-        CubeStagedTmaMatmulRoutine.block_scaled_settings(tma.hw()),
+        CubeStagedFillerMatmulRoutine.packed_settings(filler.hw()),
         products,
     ));
 

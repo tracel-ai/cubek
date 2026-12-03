@@ -6,15 +6,14 @@ use crate::matmul::cube::{
 use crate::matmul::plane::PlaneFragmentMicrokernelSettings;
 use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Decline, Delivery, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Scratch};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::matmul_dimensions::{M, N};
-use cubek_std::microkernel::{
-    CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout, StageRing,
-};
+use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout};
 
 /// A box of the output several cubes own together: each cube runs a [`CubeStagedMicrokernel`]
 /// over its own run of `K`, and the parts reach the output once, as the routine's
@@ -75,10 +74,10 @@ impl HypercubeStagedMicrokernelSettings {
         Self::boxed(PlaneFragmentMicrokernelSettings::grid(2, 4, depth), planes)
     }
 
-    /// These settings with each cube holding its stages in `ring`.
-    pub const fn ringed(self, ring: StageRing) -> Self {
+    /// These settings with `pipelining` of each cube's stages in flight.
+    pub const fn pipelined(self, pipelining: Pipelining) -> Self {
         Self {
-            cube: self.cube.ringed(ring),
+            cube: self.cube.pipelined(pipelining),
         }
     }
 
@@ -120,8 +119,7 @@ impl Microkernel for HypercubeStagedMicrokernel {
          none set aside to fill";
 
     /// The boxes worth sharing between cubes: the default, the staged cube's box, the default's
-    /// box with its whole partition resident in the scratch, a second stage in flight, filled in
-    /// its slot and through registers; the square and deep boxes of four planes; the default's grid
+    /// box with its whole partition resident in the scratch, a second stage in flight; the square and deep boxes of four planes; the default's grid
     /// two and four fragments deep on two by two and two by one planes, and the deeper on two by
     /// two with its rows in order; the deep box along `m` with its rows in order; and the staged
     /// cube's box with a second stage in flight and two steps deep. None where one cube's stores
@@ -138,8 +136,7 @@ impl Microkernel for HypercubeStagedMicrokernel {
             lead,
             Self::Settings::CUBE_BOX,
             lead.with_scratch(Scratch::WholeGrid),
-            lead.ringed(StageRing::DOUBLE),
-            lead.ringed(StageRing::DOUBLE_THROUGH_REGISTERS),
+            lead.pipelined(Pipelining::DOUBLE),
             Self::Settings::SQUARE,
             Self::Settings::DEEP_ALONG_M,
         ]
@@ -148,7 +145,7 @@ impl Microkernel for HypercubeStagedMicrokernel {
         .chain([
             Self::Settings::deep(4, (2, 2)).rows_in_order(),
             Self::Settings::DEEP_ALONG_M.rows_in_order(),
-            Self::Settings::CUBE_BOX.ringed(StageRing::DOUBLE),
+            Self::Settings::CUBE_BOX.pipelined(Pipelining::DOUBLE),
             Self::Settings::CUBE_BOX_DEEP,
         ])
         .collect()
@@ -245,10 +242,6 @@ impl MatmulMicrokernel for HypercubeStagedMicrokernel {
         self.cube.orders()
     }
 
-    fn delivery(&self) -> Delivery {
-        self.cube.delivery()
-    }
-
     /// Its cubes': how they read a packed input's block scales.
     fn block_scales(&self) -> BlockScales {
         self.cube.block_scales()
@@ -282,6 +275,29 @@ mod tests {
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
     use cubek_std::matmul_dimensions::K;
+
+    /// The settings list each setting once on every device stub: a race never measures the same
+    /// candidate twice, which merging the rings that differed only in where a waiting stage sat
+    /// would otherwise do.
+    #[test]
+    fn the_settings_list_each_setting_once() {
+        for hw in [
+            devices::strix_halo(),
+            devices::rdna_range(),
+            devices::h100(),
+            devices::rtx_pro_6000(),
+            devices::m2_pro(),
+            devices::cpu_12(),
+        ] {
+            let listed = HypercubeStagedMicrokernel::settings(&hw);
+            for (index, settings) in listed.iter().enumerate() {
+                assert!(
+                    !listed[..index].contains(settings),
+                    "{settings} is listed twice on {hw:?}"
+                );
+            }
+        }
+    }
 
     /// A packed input stages decoded, as each of its cubes reads it: bound as it lies, the cubes'
     /// instruction never expands and the launch leaves the output unwritten.
@@ -335,7 +351,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hypercube.decoded_stage(), Some(f16));
-        assert_eq!(hypercube.words_delivery(), hypercube.cube.words_delivery());
         assert_eq!(hypercube.block_scales(), hypercube.cube.block_scales());
     }
 }

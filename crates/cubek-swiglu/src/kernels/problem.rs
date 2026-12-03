@@ -70,7 +70,10 @@ impl SwigluRoutineProblem {
             reads: vec![stream(), stream()],
             writes: vec![stream()],
             stages: 1,
-            stages_in_flight: 1,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::StageFill::AsStored,
             drain_atomics: 0,
         }
     }

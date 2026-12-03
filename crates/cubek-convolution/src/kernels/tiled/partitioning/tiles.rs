@@ -1,7 +1,7 @@
 use super::{ConvBlock, ConvStep};
 use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings, P};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::Delivery;
+use cubecl::tile::launch::CopyEngine;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, StageOrder, StageStorage};
@@ -136,7 +136,7 @@ impl ConvTiles {
                 elements,
                 storage,
                 self.orders,
-                Delivery::SyncPerUnit,
+                CopyEngine::Units,
             )
     }
 

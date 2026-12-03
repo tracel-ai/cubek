@@ -170,7 +170,9 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     ) {
         AttentionStagingCount {
             seq_kv: self.seq_kv(),
-            stages_in_flight: 1,
+            ring: AttentionStagingCount::UNPIPELINED,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::StageFill::AsStored,
             runs: AttentionOperands {
                 query: item.head_dim,
                 key: item.head_dim,

@@ -13,7 +13,7 @@ use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorArg;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::{Bound, Decline, Delivery};
+use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::layout::PhysicalAxisMap;
 use cubecl::tile::{
@@ -533,10 +533,6 @@ impl AttentionTensors {
             }
             _ => None,
         };
-        let delivery = |operand: AttentionOperand, planned: Delivery| match words(operand) {
-            Some(_) => Delivery::SyncPerUnit,
-            None => planned,
-        };
         let arg = |tensor: &PlainTensor,
                    dimensions: &'static [Dimension],
                    width: usize,
@@ -556,12 +552,6 @@ impl AttentionTensors {
                 }
                 None => arg(tensor, dimensions, width, read.get(operand)),
             };
-        let query_delivery = delivery(
-            AttentionOperand::Query,
-            blueprint
-                .microkernel
-                .query_delivery(&widths, &problem.work_item()),
-        );
         // Where the queries lie end to end, the query and the output each read the run of their
         // sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
         let runs = |bound: TileTensorLaunch| match &self.query_runs {
@@ -578,9 +568,6 @@ impl AttentionTensors {
                 .or_broken(ADMITTED_PLAN_RUNS),
             None => Ok(bound),
         };
-        let planned = blueprint
-            .microkernel
-            .delivery(&widths, &problem.work_item());
         // A side of a float cache bound under the launcher as its microkernel plans its moves.
         let read_side = |tensor: &PlainTensor,
                          dimensions: &'static [Dimension],
@@ -588,7 +575,6 @@ impl AttentionTensors {
                          operand: AttentionOperand|
          -> Result<TileTensorLaunch, Decline> {
             Ok(read_operand(tensor, dimensions, width, operand)
-                .delivery(delivery(operand, planned))
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)?
                 .arg())
@@ -650,7 +636,6 @@ impl AttentionTensors {
                 widths.query,
                 AttentionOperand::Query,
             )
-            .delivery(query_delivery)
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg(),

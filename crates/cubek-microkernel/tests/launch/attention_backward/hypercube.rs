@@ -6,6 +6,7 @@ use cubecl::features::AtomicUsage;
 use cubecl::ir::Type;
 use cubecl::prelude::*;
 use cubecl::tile::launch::{AccumulateArgLaunch, Decline, Output, OutputArgs};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileSpec, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, KV, Q, S, VisibleKeys};
@@ -17,7 +18,7 @@ use cubek_microkernel::attention_backward::key_gradient::hypercube::{
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 use super::{
     AttentionBackwardLaunch, AttentionBackwardOperandArgs, AttentionBackwardWrites, OneSequence,
@@ -30,7 +31,7 @@ pub struct HypercubeKeyGradientLaunch {
     pub microkernel: HypercubeKeyGradientMicrokernel,
     pub item: AttentionBackwardWorkItem,
     pub seq: [usize; 2],
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -62,7 +63,6 @@ impl HypercubeKeyGradientLaunch {
             microkernel.seq_q(),
             microkernel.window_bytes(&item),
             microkernel.share_bytes(&item),
-            plane_width * microkernel.plane_count() as u32,
         )?;
         Ok(Self {
             microkernel,
@@ -158,7 +158,7 @@ fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {

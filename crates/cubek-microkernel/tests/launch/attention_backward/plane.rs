@@ -5,6 +5,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
@@ -18,7 +19,7 @@ use cubek_microkernel::attention_backward::query_gradient::plane::{
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 use super::{
     AttentionBackwardLaunch, AttentionBackwardOperandArgs, AttentionBackwardWrites, OneSequence,
@@ -31,7 +32,7 @@ pub struct PlaneQueryGradientLaunch {
     pub microkernel: PlaneQueryGradientMicrokernel,
     pub item: AttentionBackwardWorkItem,
     pub seq: [usize; 2],
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -54,7 +55,6 @@ impl PlaneQueryGradientLaunch {
             microkernel.seq_kv(),
             microkernel.window_bytes(&item),
             0,
-            plane_width,
         )?;
         Ok(Self {
             microkernel,
@@ -134,7 +134,7 @@ pub struct PlaneKeyGradientLaunch {
     pub microkernel: PlaneKeyGradientMicrokernel,
     pub item: AttentionBackwardWorkItem,
     pub seq: [usize; 2],
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -157,7 +157,6 @@ impl PlaneKeyGradientLaunch {
             microkernel.seq_q(),
             microkernel.window_bytes(&item),
             0,
-            plane_width,
         )?;
         Ok(Self {
             microkernel,
@@ -243,7 +242,7 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneQueryGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
@@ -295,7 +294,7 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {

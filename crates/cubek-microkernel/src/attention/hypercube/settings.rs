@@ -3,10 +3,10 @@ use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, PlaneShuffleAttentionMicrokernelSettings,
     ScoreHolder,
 };
-use crate::matmul::cube::CubeStagedDelivery;
 use core::num::NonZeroUsize;
+use cubecl::tile::stage::Pipelining;
 use cubek_std::Hardware;
-use cubek_std::microkernel::{StageLayout, StageRing};
+use cubek_std::microkernel::StageLayout;
 
 /// The settings of the cube every cube of the hypercube runs: its own walk of its run of the keys
 /// is a cube's ([`CubeAttentionMicrokernel`](crate::attention::cube::CubeAttentionMicrokernel)),
@@ -26,10 +26,8 @@ impl HypercubeAttentionMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_queries: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::MIN,
-            ring: StageRing::SINGLE,
+            pipelining: Pipelining::SINGLE,
             layout: StageLayout::Strided,
-            delivery: CubeStagedDelivery::Copy,
-            query_as_keys: false,
         },
     };
 
@@ -47,10 +45,8 @@ impl HypercubeAttentionMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_queries: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::MIN,
-            ring: StageRing::SINGLE,
+            pipelining: Pipelining::SINGLE,
             layout: StageLayout::Strided,
-            delivery: CubeStagedDelivery::Copy,
-            query_as_keys: false,
         },
     };
 
@@ -149,15 +145,13 @@ impl HypercubeAttentionMicrokernelSettings {
                 ),
                 heads: count(heads),
                 planes_along_queries: count(planes),
-                ring: StageRing::DOUBLE,
+                pipelining: Pipelining::DOUBLE,
                 layout: StageLayout::SwizzledBlocks,
-                delivery: CubeStagedDelivery::AsyncCopy,
                 ..cube
             },
         });
         // The cube routine's fastest box on a long prompt: one by eight over four heads and two
-        // planes along their queries, its stages on two slots the copy engine fills, the query
-        // landed as the keys are.
+        // planes along their queries, two stages in flight.
         let wide = Self {
             cube: CubeAttentionMicrokernelSettings {
                 plane: CubeAttentionPlaneSettings::Fragment(
@@ -165,10 +159,8 @@ impl HypercubeAttentionMicrokernelSettings {
                 ),
                 heads: count(4),
                 planes_along_queries: count(2),
-                ring: StageRing::DOUBLE,
+                pipelining: Pipelining::DOUBLE,
                 layout: StageLayout::SwizzledBlocks,
-                delivery: CubeStagedDelivery::AsyncCopy,
-                query_as_keys: true,
                 ..cube
             },
         };
@@ -183,7 +175,7 @@ impl HypercubeAttentionMicrokernelSettings {
 }
 
 /// Its cube's plane, then what of the cube is not a plane of one head: the heads, the planes along
-/// a head's queries and along its keys, the ring and the layout.
+/// a head's queries and along its keys, the stages in flight and the layout.
 impl core::fmt::Display for HypercubeAttentionMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let cube = &self.cube;
@@ -197,7 +189,6 @@ impl core::fmt::Display for HypercubeAttentionMicrokernelSettings {
                 write!(f, " {name}={count}")?;
             }
         }
-        write!(f, "{}{}", cube.ring, cube.layout)?;
-        cube.fmt_delivery(f)
+        write!(f, "{}{}", cube.pipelining, cube.layout)
     }
 }

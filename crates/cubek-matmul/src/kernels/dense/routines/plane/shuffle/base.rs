@@ -120,10 +120,6 @@ impl PlaneShuffleMatmulRoutine {
               not say how many compute units it has",
     };
 
-    /// Steps of `K` a unit holds at once: its plane shuffles stage nothing in shared memory, and
-    /// load a step once the last is summed.
-    const STAGES_IN_FLIGHT: u32 = 1;
-
     /// The settings worth racing against a packed rhs: the lead
     /// ([`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED)), then the settings measured best, or
     /// within five percent of it, on the Qwen3-4B projections at one, four and eight rows on an
@@ -257,7 +253,10 @@ impl PlaneShuffleMatmulRoutine {
             ],
             writes: vec![stream(MatmulOperand::Out, rows * columns, columns)],
             stages: k.div_ceil(k_per_stage as u64),
-            stages_in_flight: Self::STAGES_IN_FLIGHT,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::StageFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
@@ -308,7 +307,10 @@ impl PlaneShuffleMatmulRoutine {
                 run_bytes: (box_columns * size(MatmulOperand::Out)) as usize,
             }],
             stages: k.div_ceil(step_k) * walks,
-            stages_in_flight: 1,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::StageFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);

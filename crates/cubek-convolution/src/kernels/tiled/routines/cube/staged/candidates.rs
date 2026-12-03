@@ -256,10 +256,11 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let rows = shape.rows * along_m * planes.along_m.get();
         let columns = shape.columns * along_n * planes.along_n.get();
         let positions = rows * settings.across.get();
-        let step = settings
-            .microkernel
-            .ring
-            .bytes((positions + columns) * shape.depth * Self::widest_element_bytes());
+        // Every stage in flight in a slot of its own: the most a ring of them holds.
+        let step = settings.microkernel.pipelining.stage_count()
+            * (positions + columns)
+            * shape.depth
+            * Self::widest_element_bytes();
         registers <= self.accumulator_register_budget()
             && settings.planes() <= self.hw.full_cube_planes()
             && step <= self.hw.shared_memory_budget()
@@ -270,8 +271,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
 mod tests {
     use super::*;
     use crate::kernels::tiled::routines::test_support::{cmma_only, nvidia};
+    use cubecl::tile::stage::Pipelining;
     use cubek_std::devices::topology;
-    use cubek_std::microkernel::StageRing;
 
     fn list(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
         CubeStagedConvCandidates::on(hw)
@@ -287,6 +288,20 @@ mod tests {
             .expect("the device lists settings")
     }
 
+    /// The list holds each setting once: a race never measures the same candidate twice.
+    #[test]
+    fn the_list_holds_each_setting_once() {
+        for hw in [nvidia(), cmma_only()] {
+            let listed = list(&hw);
+            for (index, settings) in listed.iter().enumerate() {
+                assert!(
+                    !listed[..index].contains(settings),
+                    "{settings} is listed twice"
+                );
+            }
+        }
+    }
+
     /// The base is the first of the list: the largest instruction over 2x2 fragments on 2x2 planes.
     #[test]
     fn the_base_comes_first() {
@@ -298,7 +313,7 @@ mod tests {
         );
         assert_eq!(microkernel.planes, MatmulPlaneLayout::new(2, 2));
         assert_eq!(base.across, NonZeroUsize::MIN);
-        assert_eq!(microkernel.ring, StageRing::SINGLE);
+        assert_eq!(microkernel.pipelining, Pipelining::SINGLE);
     }
 
     /// No setting is listed twice.

@@ -1,4 +1,5 @@
 use cubecl::ir::ElemType;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
@@ -9,7 +10,6 @@ use cubek_microkernel::attention_backward::key_gradient::plane::{
 use cubek_microkernel::attention_backward::query_gradient::plane::{
     PlaneQueryGradientMicrokernel, plane_fragment_query_gradient_microkernel,
 };
-use cubek_std::microkernel::StageRing;
 
 /// Every plane of the launch running its queries through stages of its own: their dot product of
 /// the output with its gradient, and their gradient, over the keys they see.
@@ -28,7 +28,7 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneQueryGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
@@ -62,7 +62,7 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
             steps,
             EA::cast_from(scale),
             microkernel,
-            ring,
+            pipelining,
             planes,
         );
     }
@@ -85,7 +85,7 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: PlaneKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
@@ -121,7 +121,7 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
             first_step,
             EA::cast_from(scale),
             microkernel,
-            ring,
+            pipelining,
             planes,
         );
     }

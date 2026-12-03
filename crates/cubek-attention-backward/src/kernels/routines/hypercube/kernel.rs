@@ -1,5 +1,6 @@
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Output;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
@@ -7,7 +8,6 @@ use cubek_microkernel::attention_backward::key_gradient::cube::{
     QueryGradientShare, cube_staged_key_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernel;
-use cubek_std::microkernel::StageRing;
 
 /// Every cube of the launch running its keys through stages of its own: their gradient and their
 /// values', and its share of the query's gradient added into `query_gradient`, which every cube
@@ -28,7 +28,7 @@ pub fn hypercube_key_gradient_query_sum_kernel<EA: Float, ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
@@ -47,7 +47,7 @@ pub fn hypercube_key_gradient_query_sum_kernel<EA: Float, ES: Float>(
         scale,
         &partitioning,
         microkernel,
-        ring,
+        pipelining,
         visibility,
     );
 }
@@ -71,7 +71,7 @@ pub fn hypercube_gradient_sum_kernel<ES: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[define(ES)] _element: ElemType,
 ) {
@@ -90,7 +90,7 @@ pub fn hypercube_gradient_sum_kernel<ES: Float>(
         scale,
         &partitioning,
         microkernel,
-        ring,
+        pipelining,
         visibility,
     );
 }
@@ -113,7 +113,7 @@ fn hypercube_key_gradient_walks<EA: Float, ES: Float>(
     scale: f32,
     partitioning: &Partitioning,
     #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
@@ -141,7 +141,7 @@ fn hypercube_key_gradient_walks<EA: Float, ES: Float>(
             first_step,
             EA::cast_from(scale),
             microkernel.cube,
-            ring,
+            pipelining,
         );
     }
 }
