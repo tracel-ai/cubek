@@ -301,7 +301,7 @@ impl Benchmark for ReduceBenchmark {
     }
 
     fn sync(&self) -> Result<(), String> {
-        future::block_on(self.client.sync()).map_err(|error| error.to_string())
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 }
 

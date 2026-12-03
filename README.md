@@ -1,13 +1,13 @@
 <div align="center">
-  <img src="assets/image.webp" alt="The CubeK illustration" height="200"/>
+  <img src="assets/logo.svg" alt="CubeK logo" height="200"/>
   <br /><br />
 
-[![Rust 1.92 or later](https://img.shields.io/badge/Rust-1.92%2B-6b8e23?style=flat-square&logo=rust&logoColor=white)](https://crates.io/crates/cubek)
-![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-6b8e23?style=flat-square)
-[![Current Crates.io Version](https://img.shields.io/crates/v/cubek.svg?style=flat-square&color=6b8e23)](https://crates.io/crates/cubek)
+[![Rust 1.92 or later](https://img.shields.io/badge/Rust-1.92%2B-1c74d4?style=flat-square&logo=rust&logoColor=white)](https://crates.io/crates/cubek)
+![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-1c74d4?style=flat-square)
+[![Current Crates.io Version](https://img.shields.io/crates/v/cubek.svg?style=flat-square&color=1c74d4)](https://crates.io/crates/cubek)
 [![Test Status](https://img.shields.io/github/actions/workflow/status/tracel-ai/cubek/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/tracel-ai/cubek/actions/workflows/ci.yml)
 <br />
-[![Discord](https://img.shields.io/discord/1038839012602941528.svg?label=Chat&style=flat-square&color=6b8e23&logo=discord&logoColor=white)](https://discord.gg/KSBSPhAUCc)
+[![Discord](https://img.shields.io/discord/1038839012602941528.svg?label=Chat&style=flat-square&color=1c74d4&logo=discord&logoColor=white)](https://discord.gg/KSBSPhAUCc)
 [![Documentation](https://img.shields.io/docsrs/cubek?style=flat-square)](https://docs.rs/cubek)
 
   <p><b>CubeK: high-performance multi-platform kernels in CubeCL</b></p>

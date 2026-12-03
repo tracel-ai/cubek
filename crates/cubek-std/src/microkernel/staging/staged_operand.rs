@@ -38,9 +38,9 @@ pub enum StageFill {
     /// Converts it: rounds tf32 or decodes e2m1 stored as its own element. The register prefetch
     /// does not carry that.
     Converted,
-    /// Decodes a packed input of `value_bits` a value under block scales stored as packed words,
-    /// which the register prefetch carries: it holds the packed loads and the word of each line's
-    /// block scale across a contraction and decodes them into the stage after
+    /// Decodes a packed input of `value_bits` a value under block scales stored as packed words
+    /// or a scale alone, which the register prefetch carries: it holds the packed loads and the
+    /// word of each line's block scale across a contraction and decodes them into the stage after
     /// ([`Prefetch::decoded_registers`]).
     Decoded { value_bits: usize },
 }
@@ -77,7 +77,7 @@ impl StagedOperand {
     }
 
     /// This operand with a fill that decodes it from values of `value_bits` packed into words,
-    /// under block scales stored as packed words.
+    /// under block scales stored as packed words or a scale alone.
     pub fn decoded_by_fill(self, value_bits: usize) -> Self {
         Self {
             fill: StageFill::Decoded { value_bits },
