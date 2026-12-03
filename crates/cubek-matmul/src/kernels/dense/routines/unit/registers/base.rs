@@ -33,9 +33,6 @@ use cubek_std::selector::divisor_at_most;
 pub struct UnitRegistersMatmulRoutine;
 
 impl UnitRegistersMatmulRoutine {
-    /// Steps a unit holds at once: it loads a step once the last is computed.
-    pub const STAGES_IN_FLIGHT: usize = 1;
-
     /// Blocks along `n` a plane's units take in turns under `partitioning`, as its units level
     /// states them.
     fn blocks_per_plane(partitioning: &MatmulPartitioning) -> usize {
@@ -245,7 +242,10 @@ impl Routine for UnitRegistersMatmulRoutine {
         let plane_row = block.extent(N) * Self::blocks_per_plane(partitioning);
         let staging = MatmulStagingCount {
             depth: block.extent(K),
-            stages_in_flight: Self::STAGES_IN_FLIGHT as u32,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: MatmulOperands {
                 lhs: cube.extent(K),
                 rhs: plane_row,

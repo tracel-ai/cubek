@@ -4,10 +4,10 @@
 use crate::kernels::plan::{Decoded, MatmulCall};
 use crate::kernels::tensor::{PlainTensor, StoredRead};
 use crate::kernels::{
-    CubeShuffleMatmulRoutineSettings, CubeStagedAsyncCopyMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaFillerMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, ListedFor, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, MatmulTuneKey, PlaneShuffleMatmulRoutineSettings,
+    CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings, ListedFor,
+    MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulTuneKey,
+    PlaneShuffleMatmulRoutineSettings,
 };
 use cubecl::std::tensor::TensorHandle;
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -45,13 +45,7 @@ impl PackedContraction for CubeStagedMatmulRoutineSettings {
     }
 }
 
-impl PackedContraction for CubeStagedAsyncCopyMatmulRoutineSettings {
-    fn on_matrix_instructions(&self) -> bool {
-        true
-    }
-}
-
-impl PackedContraction for CubeStagedTmaFillerMatmulRoutineSettings {
+impl PackedContraction for CubeStagedFillerMatmulRoutineSettings {
     fn on_matrix_instructions(&self) -> bool {
         true
     }

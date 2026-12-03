@@ -4,10 +4,9 @@
 mod fragment {
     use super::super::*;
     use crate::kernels::{AttentionRoutineProblem, QueryOrder};
-    use cubecl::tile::launch::{Decline, Delivery};
+    use cubecl::tile::launch::{CopyEngine, Decline};
     use cubek_microkernel::attention::AttentionRead;
     use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
-    use cubek_microkernel::matmul::cube::CubeStagedDelivery;
 
     use cubek_microkernel::attention::plane::BLOCK_ROW_BYTES;
     use cubek_std::routine::Routine;
@@ -16,6 +15,7 @@ mod fragment {
     use core::num::NonZeroUsize;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
     use cubek_microkernel::attention::cube::{CubeAttentionPlane, CubeAttentionPlaneSettings};
     use cubek_microkernel::attention::plane::{
@@ -23,7 +23,7 @@ mod fragment {
     };
     use cubek_microkernel::attention::{AttentionMicrokernel, CacheLines, D, G, Q, S};
     use cubek_microkernel::matmul::MatmulDim;
-    use cubek_std::microkernel::{KernelEstimate, StageLayout, StageRing};
+    use cubek_std::microkernel::{KernelEstimate, StageLayout};
 
     type Settings = CubeStagedAttentionRoutineSettings;
 
@@ -150,23 +150,27 @@ mod fragment {
         );
     }
 
-    /// Read as tf32, `f32` operands are bound as words, which the register prefetch does not
-    /// carry: a ring asked to prefetch through registers prefetches into its slots.
+    /// Read as tf32, `f32` operands are bound as words, which the units never hold in registers:
+    /// a second stage in flight waits in a slot of its own.
     #[test]
-    fn tf32_operands_prefetch_into_their_slots() {
+    fn tf32_operands_wait_in_their_slots() {
         let hw = offering_nvidia(devices::h100());
         let [_, _, _, f32] = problems();
         let lead = Settings::DEFAULT;
-        let through_registers = Settings {
+        let double = Settings {
             microkernel: CubeAttentionMicrokernelSettings {
-                ring: StageRing::SINGLE_THROUGH_REGISTERS,
+                pipelining: Pipelining::DOUBLE,
                 ..lead.microkernel
             },
             ..lead
         };
-        let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &f32, &through_registers)
-            .expect("f32 prepares on tf32");
-        assert_eq!(blueprint.microkernel.ring, StageRing::SINGLE);
+        let (blueprint, _) =
+            CubeStagedAttentionRoutine::prepare(&hw, &f32, &double).expect("f32 prepares on tf32");
+        assert_eq!(
+            blueprint.microkernel.settings.pipelining,
+            Pipelining::DOUBLE
+        );
+        assert!(!blueprint.microkernel.ring.held);
     }
 
     /// A padded stage costs one chunk a row of its keys and values, and of the query staged beside
@@ -488,52 +492,28 @@ mod fragment {
         );
     }
 
-    /// The copy engine fills a stage where the device has one and the ring lands the lines in
-    /// shared memory, and only lines of 4, 8 or 16 bytes, the copies it makes. A ring that
-    /// prefetches through the units' registers, or a device with no engine, has the units copy.
+    /// The tile fills the stages of keys and values by the copy engine where the device has one,
+    /// and by the units where it has none.
     #[test]
-    fn the_copy_engine_fills_the_stages_the_ring_lands_in_shared_memory() {
+    fn the_copy_engine_fills_the_stages_where_the_device_has_one() {
         let hw = offering_nvidia(devices::h100());
         let [_, _, problem, _] = problems();
-        let item = problem.work_item();
-        let prepared = |hw: &Hardware, ring| {
+        let prepared = |hw: &Hardware| {
             let settings = Settings {
                 microkernel: CubeAttentionMicrokernelSettings {
-                    ring,
-                    delivery: CubeStagedDelivery::AsyncCopy,
+                    pipelining: Pipelining::DOUBLE,
                     ..Settings::DEFAULT.microkernel
                 },
                 ..Settings::DEFAULT
             };
             let (blueprint, _) = CubeStagedAttentionRoutine::prepare(hw, &problem, &settings)
-                .expect("the lead prepares on any ring");
+                .expect("the lead prepares on two stages in flight");
             blueprint
         };
-        let blueprint = prepared(&hw, StageRing::DOUBLE);
-        assert_eq!(
-            blueprint.microkernel.delivery,
-            CubeStagedDelivery::AsyncCopy
-        );
-        assert_eq!(
-            blueprint.microkernel.delivery(&blueprint.widths, &item),
-            Delivery::AsyncPerUnit
-        );
-        let single_cells = blueprint.widths.map(|_, _| 1);
-        assert_eq!(
-            blueprint.microkernel.delivery(&single_cells, &item),
-            Delivery::SyncPerUnit
-        );
-        let through_registers = prepared(&hw, StageRing::DOUBLE_THROUGH_REGISTERS);
-        assert_eq!(
-            through_registers.microkernel.delivery,
-            CubeStagedDelivery::Copy
-        );
+        assert_eq!(prepared(&hw).microkernel.engine, CopyEngine::AsyncCopy);
         let mut no_engine = hw.clone();
         devices::features(&mut no_engine).copy_async = false;
-        assert_eq!(
-            prepared(&no_engine, StageRing::DOUBLE).microkernel.delivery,
-            CubeStagedDelivery::Copy
-        );
+        assert_eq!(prepared(&no_engine).microkernel.engine, CopyEngine::Units);
     }
 
     /// A cube's box is its heads over its queries, a plane each, and its stage is that box against

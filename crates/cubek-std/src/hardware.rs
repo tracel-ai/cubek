@@ -5,7 +5,7 @@ use core::cmp::Reverse;
 use std::sync::Arc;
 
 use crate::routine::LaunchSettings;
-use cubecl::tile::launch::{Decline, Delivery};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveDestination, MoveSource};
 use cubecl::tile::layout::Stagger;
 use cubecl::{
     CubeCount, CubeDim,
@@ -332,9 +332,9 @@ impl Hardware {
     }
 
     /// Whether a stage may be filled by the TMA engine: the bulk tensor copy, and the barriers its
-    /// copies land on, as the tile DSL asks ([`Delivery::runs_on`]).
+    /// copies land on, as the tile DSL asks ([`CopyEngine::runs_on`]).
     pub fn bulk_tensor_copy(&self) -> bool {
-        Delivery::Tma.runs_on(&self.properties).is_ok()
+        CopyEngine::Tma.runs_on(&self.properties).is_ok()
     }
 
     /// Whether the device contracts 8-bit floats through its manual matrix instruction, whose units
@@ -353,9 +353,16 @@ impl Hardware {
     }
 
     /// Whether a stage may be filled by the units' async copies: the copy engine, and the
-    /// barriers its copies land on, as the tile DSL asks ([`Delivery::runs_on`]).
+    /// barriers its copies land on, as the tile DSL asks ([`CopyEngine::runs_on`]).
     pub fn unit_async_copy(&self) -> bool {
-        Delivery::AsyncPerUnit.runs_on(&self.properties).is_ok()
+        CopyEngine::AsyncCopy.runs_on(&self.properties).is_ok()
+    }
+
+    /// The engine the tile's Lowering moves `source` into its stage with on this device: every
+    /// engine decision a kernel selection makes, the tensor maps a launch binds included, is this
+    /// one, so the two never disagree.
+    pub fn stage_engine(&self, source: &MoveSource, destination: &MoveDestination) -> CopyEngine {
+        CopyEngine::for_move(&self.properties, source, destination)
     }
 }
 

@@ -1,6 +1,6 @@
-use crate::matmul::cube::{CubeStagedDelivery, CubeStagedFill};
+use crate::matmul::cube::CubeStagedFill;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{CopyEngine, Decline};
 
 /// Why a cube does not run a plane group MMA its plane microkernel elected: what only the cube's
 /// fill and drain decide, beside the device and product rules the plane microkernel checked.
@@ -20,7 +20,7 @@ impl CubeStagedWgmmaDecline {
     /// Why a cube filled as `fill`, its planes split `planes_along_k` ways along `K` and its sum
     /// merged where `merges`, cannot run a plane group MMA; `None` where it can.
     pub fn new(fill: &CubeStagedFill, planes_along_k: NonZeroUsize, merges: bool) -> Option<Self> {
-        if fill.delivery != CubeStagedDelivery::Tma {
+        if fill.engine != CopyEngine::Tma {
             Some(Self::Unlanded)
         } else if fill.filling_planes == 0 {
             Some(Self::NoFillingPlanes)

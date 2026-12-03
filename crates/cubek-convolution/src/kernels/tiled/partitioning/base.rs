@@ -1,14 +1,16 @@
 use super::{ConvBlock, ConvTiles};
 use crate::kernels::tiled::{ConvProblem, ConvRoles};
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Dimension, Partitioning, Space, StageOrder, StageStorage};
 use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubeStaging, GlobalStream, StageRing};
+use cubek_std::microkernel::{CubeStaging, GlobalStream};
 
 /// How a launch's boxes lie over its problem, along the rows, the positions across and the
 /// columns: what a caller measuring the settings judges a setting's waste by.
@@ -153,9 +155,9 @@ impl ConvPartitioning {
     }
 
     /// `wanted` where the walk has a second stage to fill ahead, and one stage where it has not.
-    pub fn ring(&self, wanted: StageRing) -> StageRing {
+    pub fn pipelining(&self, wanted: Pipelining) -> Pipelining {
         match self.stages() {
-            0 | 1 => StageRing::SINGLE,
+            0 | 1 => Pipelining::SINGLE,
             _ => wanted,
         }
     }
@@ -166,9 +168,14 @@ impl ConvPartitioning {
     }
 
     /// What one cube moves and computes: the cube's box of the output read over the whole
-    /// contraction and written once, the cells its edge cuts short counted as spent, its stages
-    /// held in `ring`.
-    pub fn staging(&self, elements: &MatmulOperands<ElemType>, ring: StageRing) -> CubeStaging {
+    /// contraction and written once, the cells its edge cuts short counted as spent, `pipelining`
+    /// of its stages in flight, each in a slot of its own and filled by the units as stored: what
+    /// its microkernel knows of its ring and its fill is the caller's to set.
+    pub fn staging(
+        &self,
+        elements: &MatmulOperands<ElemType>,
+        pipelining: Pipelining,
+    ) -> CubeStaging {
         let boxes = self.boxes();
         let stream = |operand: MatmulOperand| {
             let size = elements.get(operand).size();
@@ -184,8 +191,11 @@ impl ConvPartitioning {
             reads: vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)],
             writes: vec![stream(MatmulOperand::Out)],
             stages: self.stages() as u64,
-            stages_in_flight: ring.stages_in_flight.get() as u32,
+            slot_count: pipelining.stage_count() as u32,
             drain_atomics: 0,
+            pipelining,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
         }
     }
 

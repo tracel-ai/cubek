@@ -790,6 +790,14 @@ pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
           element wide; the cube's units move them",
 };
 
+/// What a launch whose stages the TMA engine would fill declines where the tile, handed the tensor
+/// map the launch would bind over a plain input, would move that input by another engine: the
+/// launch binds tensor maps only where the tile reads them as it lands them.
+pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
+    why: "the tile moves this input by another engine than the TMA engine through the tensor map \
+          the launch would bind over it",
+};
+
 /// What a launch over a packed input declines where its levels reach past the end of `K`: the
 /// input is bound a whole read wide along `K`, and no mask checks a vector line of its words.
 pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {

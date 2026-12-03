@@ -10,7 +10,7 @@ use core::num::NonZeroUsize;
 use cubecl::features::MmaConfig;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::QuantValue;
-use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{
@@ -939,14 +939,14 @@ impl PlaneFragmentMicrokernel {
         }
     }
 
-    /// How a stage it reads holds its cells, laid out as `layout` and filled by `delivery`'s
+    /// How a stage it reads holds its cells, laid out as `layout` and filled by `engine`'s
     /// units: where it blocks the stage, in its instruction's tiles
     /// ([`PlaneFragmentInstruction::stage_tile`]), each one step deep along every dimension `K` is
     /// stated over, their rows arranged as its instruction reads them (`read_by`).
     pub fn stage_storage(
         &self,
         layout: StageLayout,
-        delivery: Delivery,
+        engine: CopyEngine,
         stage: &MatmulStage,
     ) -> StageStorage {
         let beside: Vec<Dimension> = stage.beside().collect();
@@ -955,7 +955,7 @@ impl PlaneFragmentMicrokernel {
                 .stage_tile(&beside, stage.dimensions(), self.settings.rows_along),
             &self.k_dimensions(1),
         );
-        self.read_by(layout.storage(stage.space(), tile), delivery)
+        self.read_by(layout.storage(stage.space(), tile), engine)
     }
 
     /// How a stage it reads holds its cells where one TMA box lands it whole
@@ -981,15 +981,15 @@ impl PlaneFragmentMicrokernel {
             chunks: RowChunks::Swizzled,
             order: StageOrder::AsSource,
         };
-        self.read_by(swizzled, Delivery::Tma)
+        self.read_by(swizzled, CopyEngine::Tma)
     }
 
-    /// `stated` as a stage this plane reads and `delivery` fills lays it, its rows arranged by the
+    /// `stated` as a stage this plane reads and `engine` fills lays it, its rows arranged by the
     /// tile for the instruction its fragments load through ([`StageStorage::read_by`]): the
     /// tile's pick for how its kernel opens the sum, a kept sum's included, which its Step alone
     /// would not say.
-    pub fn read_by(&self, stated: StageStorage, delivery: Delivery) -> StageStorage {
-        stated.read_by(self.tile_instruction(), delivery)
+    pub fn read_by(&self, stated: StageStorage, engine: CopyEngine) -> StageStorage {
+        stated.read_by(self.tile_instruction(), engine)
     }
 
     /// `tile` with its extents along `K` restated as `k_dimensions`: an instruction tiles `K` as
@@ -1297,6 +1297,24 @@ impl PlaneFragmentMicrokernel {
         bytes.div_ceil(4) as u32
     }
 
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of every
+    /// accumulator in: what [`registers_per_unit`](Self::registers_per_unit) counts besides one
+    /// step's operands, live through the whole walk.
+    pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        let bytes = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                let [tile_m, tile_n] = self.tile_edges();
+                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
+            }
+            PlaneFragmentInstruction::Wgmma { .. } => {
+                let [(_, m), (_, n), _] = self.shape();
+                let units = self.instruction.planes() * plane_width.max(1);
+                (m * n * item.sum.size()).div_ceil(units)
+            }
+        };
+        bytes.div_ceil(4) as u32
+    }
+
     /// Bytes of the window one plane's sum bounces through where `scratch` holds one: one call's
     /// cell or its whole tile of `item`'s sum ([`StepCost::scratch_cells`]). None where its units
     /// write their own cells.
@@ -1467,6 +1485,13 @@ impl MatmulMicrokernel for PlaneFragmentMicrokernel {
 
     fn orders(&self) -> MatmulOperands<BindingOrder> {
         self.orders
+    }
+
+    /// A cmma fragment's store writes its cells as contiguous rows of columns, so an output laid any
+    /// other way is written under the mask.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        matches!(self.instruction, PlaneFragmentInstruction::Cmma { .. })
+            && out != MatmulLayout::Row
     }
 
     fn outer_scale(&self) -> OuterScale {

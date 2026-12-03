@@ -26,9 +26,6 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 pub struct UnitWholeKMatmulRoutine;
 
 impl UnitWholeKMatmulRoutine {
-    /// Steps of `K` a unit holds at once: it loads a step once the last is summed.
-    const STAGES_IN_FLIGHT: u32 = 1;
-
     /// Blocks along `n` a plane's units take in turns under `partitioning`, as its units level
     /// states them.
     fn blocks_per_plane(partitioning: &MatmulPartitioning) -> usize {
@@ -191,7 +188,10 @@ impl Routine for UnitWholeKMatmulRoutine {
         };
         let staging = MatmulStagingCount {
             depth: block.extent(K),
-            stages_in_flight: Self::STAGES_IN_FLIGHT,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: MatmulOperands {
                 lhs: cube.extent(K),
                 rhs: rhs_run,

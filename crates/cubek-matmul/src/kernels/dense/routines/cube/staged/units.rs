@@ -1,31 +1,35 @@
-use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
-use super::tma::CubeStagedTmaBinding;
+use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
+use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
     CUBE_STRIPS, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, cube_order_name,
 };
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Launcher, Scratch, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
-    MatmulPlaneLayout,
+    CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{Grid, Routine};
 
-/// `out = lhs · rhs` with every cube owning a box of the output: its units fill each stage of the
-/// box, and its planes each own a tile of it, or split its contraction between them
-/// ([`CubeStagedMicrokernel`]); each plane stores its own fragments.
+/// `out = lhs · rhs` with every cube owning a box of the output: each stage of the box is filled
+/// by the TMA engine where the device has it and one box lands the stage as its instruction reads
+/// it, and otherwise by the engine the tile picks for each input, the copy engine for one copied
+/// as it is stored where the device has it, the units elsewhere; its planes each own a tile of the
+/// box, or split its contraction between them ([`CubeStagedMicrokernel`]); each plane stores its
+/// own fragments.
 ///
-/// The cubes cover the output, one batch each.
+/// The cubes cover the output, one batch each. The engine is never a setting: every setting runs
+/// on every device, and its list is the union of the boxes measured best on each engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedMatmulRoutine;
 
@@ -69,10 +73,11 @@ impl CubeStagedMatmulRoutine {
     /// [`in_steps`](CubeStagedMicrokernelSettings::in_steps) takes them. A cube decodes every
     /// block of the rhs it stages once, for all its rows, so the boxes more planes high give that
     /// decode more rows to serve, and the box four steps wide along `N` serves each row of the lhs
-    /// it stages to more columns. The last, the float product's widest box (`128 × 256` on
-    /// eight planes), reads a fragment of each input for every two instructions where the
-    /// `128 × 128` box on as many planes reads three for every two.
-    const PACKED_BOXES: [((usize, usize), (usize, usize)); 10] = [
+    /// it stages to more columns. The `(4, 4)` box on `(2, 4)` planes, the float product's widest
+    /// (`128 × 256` on eight planes), reads a fragment of each input for every two instructions
+    /// where the `128 × 128` box on as many planes reads three for every two. The last, one plane
+    /// high and four wide, serves a few dozen rows to the columns of four planes.
+    const PACKED_BOXES: [((usize, usize), (usize, usize)); 11] = [
         ((4, 2), (2, 4)),
         ((4, 4), (2, 2)),
         ((8, 1), (1, 2)),
@@ -83,6 +88,7 @@ impl CubeStagedMatmulRoutine {
         ((8, 1), (2, 2)),
         ((8, 1), (4, 2)),
         ((4, 4), (2, 4)),
+        ((4, 2), (1, 4)),
     ];
 
     /// Boxes against a packed input with the other read where it lies, `(steps, planes)` as
@@ -100,11 +106,11 @@ impl CubeStagedMatmulRoutine {
         ((8, 2), (4, 1)),
     ];
 
-    /// The rings the boxes reading the other input where it lies race: one stage, and one
-    /// stage with each step's unstaged input loaded a step ahead of its contraction. The lead
-    /// gains on some boxes and loses on others ([`Prefetch::StepAhead`](cubecl::tile::stage::Prefetch::StepAhead)),
-    /// so neither is chosen ahead of a measurement.
-    const PACKED_IN_PLACE_RINGS: [StageRing; 2] = [StageRing::SINGLE, StageRing::SINGLE_STEP_AHEAD];
+    /// The stages in flight the boxes reading the other input where it lies race: one, and
+    /// two, which loads each step's unstaged input ahead of its contraction as it loads the next
+    /// stage. The lead gains on some boxes and loses on others, so neither is chosen ahead of a
+    /// measurement.
+    const PACKED_IN_PLACE_PIPELININGS: [Pipelining; 2] = [Pipelining::SINGLE, Pipelining::DOUBLE];
 
     /// Boxes against a packed input one step of `M` and `N` a plane, which holds every row of a
     /// product of a handful of rows, on planes side by side along `N`. A box no taller than the
@@ -124,63 +130,54 @@ impl CubeStagedMatmulRoutine {
     /// a stage of `K` that many planes deep outgrows shared memory.
     const PACKED_ONE_STEP_PLANES_ALONG_K: [usize; 2] = [4, 8];
 
-    /// Boxes against a packed input staged as it is stored, which the copy engine's routine races
-    /// on a device with a copy engine
-    /// ([`CubeStagedAsyncCopyMatmulRoutine`](crate::kernels::CubeStagedAsyncCopyMatmulRoutine)),
-    /// and the units elsewhere.
+    /// Boxes against a packed input staged as it is stored, the fastest where the copy engine
+    /// fills them.
     pub(crate) const STORED: [CubeStagedMicrokernelSettings; 3] = [
-        CubeStagedMicrokernelSettings::stored((4, 4, 4), (1, 4), StageRing::TRIPLE),
-        CubeStagedMicrokernelSettings::stored((2, 4, 4), (2, 2), StageRing::TRIPLE),
-        CubeStagedMicrokernelSettings::stored((4, 2, 4), (1, 8), StageRing::DOUBLE),
+        CubeStagedMicrokernelSettings::stored((4, 4, 4), (1, 4), Pipelining::TRIPLE),
+        CubeStagedMicrokernelSettings::stored((2, 4, 4), (2, 2), Pipelining::TRIPLE),
+        CubeStagedMicrokernelSettings::stored((4, 2, 4), (1, 8), Pipelining::DOUBLE),
     ];
 
     /// The float product's widest box against a packed input its stages hold as it is stored, its
     /// planes decoding it as each fragment loads: four by four fragments on each of two by four
-    /// planes, `128 × 256` where a fragment is `16 × 16`, writing their own tiles, two stages with
-    /// the next held in registers, as the float box that leads on an R9700 holds them, and one
-    /// stage so. Each fragment is one, two or four of the decoding instruction's steps of `K`
-    /// deep. A stage holds the rhs's codes at a quarter of the bytes the decoded stage takes, so
-    /// two of them fit where two decoded stages do not.
-    pub(crate) const STORED_WIDEST: [CubeStagedMicrokernelSettings; 5] = [
-        Self::stored_widest(2, StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_widest(4, StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_widest(1, StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_widest(2, StageRing::SINGLE_THROUGH_REGISTERS),
-        Self::stored_widest(4, StageRing::SINGLE_THROUGH_REGISTERS),
+    /// planes, `128 × 256` where a fragment is `16 × 16`, writing their own tiles, two stages in
+    /// flight, as the float box that leads on an R9700 holds them. Each fragment is one, two or
+    /// four of the decoding instruction's steps of `K` deep. A stage holds the rhs's codes at a
+    /// quarter of the bytes the decoded stage takes, so two of them fit where two decoded stages
+    /// do not.
+    pub(crate) const STORED_WIDEST: [CubeStagedMicrokernelSettings; 3] = [
+        Self::stored_widest(2, Pipelining::DOUBLE),
+        Self::stored_widest(4, Pipelining::DOUBLE),
+        Self::stored_widest(1, Pipelining::DOUBLE),
     ];
 
     /// Boxes against a packed input staged as it is stored whose planes hold more fragments along
     /// `m` than along `n`. A plane decodes each fragment of the rhs it loads once and contracts it
     /// against each of its fragments along `m`, so eight by two fragments decode half of what the
     /// widest box's four by four decode an instruction, for twice its loads of the lhs. On one by
-    /// eight planes they are the widest box's `128 × 256`, its rhs decoded once a cube, two stages
-    /// with the next held in registers and one; on one by four `128 × 128`; on two by four
-    /// `256 × 128`. On an R9700 at 512 rows of an NVFP4 weight, one by four is the fastest NVFP4
+    /// eight planes they are the widest box's `128 × 256`, its rhs decoded once a cube; on one by
+    /// four `128 × 128`; on two by four `256 × 128`; each two stages in flight. On an R9700 at 512 rows of an NVFP4 weight, one by four is the fastest NVFP4
     /// box; one fragment deep, or sixteen by one, decodes less but loads the lhs too often to
     /// gain.
-    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 4] = [
-        Self::stored_draining((8, 2, 2), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_draining((8, 2, 2), (1, 8), StageRing::SINGLE_THROUGH_REGISTERS),
-        Self::stored_draining((8, 2, 2), (1, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_draining((8, 2, 2), (2, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
+    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 3] = [
+        Self::stored_draining((8, 2, 2), (1, 8), Pipelining::DOUBLE),
+        Self::stored_draining((8, 2, 2), (1, 4), Pipelining::DOUBLE),
+        Self::stored_draining((8, 2, 2), (2, 4), Pipelining::DOUBLE),
     ];
 
-    /// The decoded stages of the widest box one step of `K` deep, two of them with the next held
-    /// in registers: a stage decoded to 16 bits at a scale block of `K` fits twice where two
-    /// steps do not.
-    pub(crate) const DECODED_WIDEST_ONE_STEP: [CubeStagedMicrokernelSettings; 2] = [
-        CubeStagedMicrokernelSettings::in_steps(
+    /// The decoded stages of the widest box one step of `K` deep, two in flight: a stage decoded
+    /// to 16 bits at a scale block of `K` fits twice where two steps do not.
+    pub(crate) const DECODED_WIDEST_ONE_STEP: [CubeStagedMicrokernelSettings; 1] =
+        [CubeStagedMicrokernelSettings::in_steps(
             (4, 4),
             (2, 4),
-            StageRing::DOUBLE_THROUGH_REGISTERS,
-        ),
-        CubeStagedMicrokernelSettings::in_steps((4, 4), (2, 4), StageRing::DOUBLE),
-    ];
+            Pipelining::DOUBLE,
+        )];
 
     /// [`STORED_WIDEST`](Self::STORED_WIDEST)'s box, its fragments `depth` steps deep, its stages
-    /// held in `ring`, each plane draining its fragments straight to the output.
-    const fn stored_widest(depth: usize, ring: StageRing) -> CubeStagedMicrokernelSettings {
-        Self::stored_draining((4, 4, depth), (2, 4), ring)
+    /// `pipelining` in flight, each plane draining its fragments straight to the output.
+    const fn stored_widest(depth: usize, pipelining: Pipelining) -> CubeStagedMicrokernelSettings {
+        Self::stored_draining((4, 4, depth), (2, 4), pipelining)
     }
 
     /// A box staged as stored ([`CubeStagedMicrokernelSettings::stored`]), each plane draining
@@ -188,11 +185,11 @@ impl CubeStagedMatmulRoutine {
     const fn stored_draining(
         fragments: (usize, usize, usize),
         planes: (usize, usize),
-        ring: StageRing,
+        pipelining: Pipelining,
     ) -> CubeStagedMicrokernelSettings {
         CubeStagedMicrokernelSettings {
             scratch: Scratch::None,
-            ..CubeStagedMicrokernelSettings::stored(fragments, planes, ring)
+            ..CubeStagedMicrokernelSettings::stored(fragments, planes, pipelining)
         }
     }
 
@@ -213,7 +210,7 @@ impl CubeStagedMatmulRoutine {
     /// nothing takes. Its cubes in the grid's order.
     pub fn packed_one_step_settings(&self) -> Vec<CubeStagedMatmulRoutineSettings> {
         let mut settings = Vec::new();
-        for ring in [StageRing::SINGLE, StageRing::TRIPLE] {
+        for ring in [Pipelining::SINGLE, Pipelining::TRIPLE] {
             for (steps, planes) in Self::PACKED_ONE_STEP_BOXES {
                 for along_k in Self::PACKED_ONE_STEP_PLANES_ALONG_K {
                     settings.push(CubeStagedMatmulRoutineSettings::on_grid(
@@ -234,7 +231,7 @@ impl CubeStagedMatmulRoutine {
         Self::PACKED_GROUP_BOXES
             .map(|(steps, planes)| {
                 CubeStagedMatmulRoutineSettings::on_grid(
-                    CubeStagedMicrokernelSettings::in_steps(steps, planes, StageRing::SINGLE)
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, Pipelining::SINGLE)
                         .stage_steps(Self::PACKED_STAGE_STEPS[0]),
                 )
             })
@@ -242,21 +239,20 @@ impl CubeStagedMatmulRoutine {
     }
 
     /// The settings a product against a packed input races on `hw`: the lead, the boxes several
-    /// steps tall the float routine races, one stage at a time, with a second in flight, one
-    /// stage with the next held in registers while it is contracted, and two stages with the next
-    /// held in registers, which meet once a stage as the float product's widest box does, each
-    /// at every count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
-    /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), all
-    /// with their cubes in the grid's order. Then, on a device without a copy engine, the boxes
-    /// staged as stored ([`STORED`](Self::STORED)) and, where its planes also decode a packed rhs
-    /// as their fragments load ([`PlaneFragmentMicrokernel::decodes_on`]), the widest and tall
-    /// boxes staged so ([`STORED_WIDEST`](Self::STORED_WIDEST),
-    /// [`STORED_TALL`](Self::STORED_TALL)) and the decoded widest box beside them
-    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)). Last, on a device whose units load the 8-bit values they contract
-    /// themselves, the boxes that read the lhs where it lies
-    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one stage at a time, the unstaged
-    /// input loaded as it is contracted or a step ahead ([`PACKED_IN_PLACE_RINGS`](Self::PACKED_IN_PLACE_RINGS)), at every
-    /// count of steps, in the grid's order and in strips along `M` ([`CUBE_STRIPS`]): cubes that run
+    /// steps tall the float routine races, one, two and three stages in flight, each at every
+    /// count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
+    /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)),
+    /// then the boxes staged as stored ([`STORED`](Self::STORED)) and, on a device without a
+    /// copy engine whose planes also decode a packed rhs as their fragments load
+    /// ([`PlaneFragmentMicrokernel::decodes_on`]), the widest and tall boxes
+    /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL))
+    /// and the decoded widest box beside them
+    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once, all with
+    /// their cubes in the grid's order. Last, on a device whose units load the 8-bit
+    /// values they contract themselves, the boxes that read the lhs where it lies
+    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one and two stages in flight
+    /// ([`PACKED_IN_PLACE_PIPELININGS`](Self::PACKED_IN_PLACE_PIPELININGS)), at every count of
+    /// steps, in the grid's order and in strips along `M` ([`CUBE_STRIPS`]): cubes that run
     /// together then share the lhs's rows.
     ///
     /// The instruction is the tile layer's, `cmma` for a sum written out: on an L4 the `mma`
@@ -267,32 +263,25 @@ impl CubeStagedMatmulRoutine {
     /// A step of `K` is planned on the inputs' finest reads, one scale block where scales are
     /// bytes ([`CubeStagedMicrokernel::planned`](cubek_microkernel::matmul::cube::CubeStagedMicrokernel::planned)).
     pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
-        let boxed = [
-            StageRing::SINGLE,
-            StageRing::DOUBLE,
-            StageRing::SINGLE_THROUGH_REGISTERS,
-            StageRing::DOUBLE_THROUGH_REGISTERS,
-        ]
-        .into_iter()
-        .flat_map(|ring| {
-            Self::PACKED_BOXES
-                .map(|(steps, planes)| CubeStagedMicrokernelSettings::in_steps(steps, planes, ring))
-        })
-        .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
+        let boxed = [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE]
+            .into_iter()
+            .flat_map(|pipelining| {
+                Self::PACKED_BOXES.map(|(steps, planes)| {
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, pipelining)
+                })
+            })
+            .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
         let one_step = self
             .packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
-        let decodes = PlaneFragmentMicrokernel::decodes_on(hw);
+        let decodes = PlaneFragmentMicrokernel::decodes_on(hw) && !hw.unit_async_copy();
         let widest = Self::STORED_WIDEST
             .into_iter()
             .chain(Self::STORED_TALL)
             .chain(Self::DECODED_WIDEST_ONE_STEP)
             .filter(|_| decodes);
-        let stored = Self::STORED
-            .into_iter()
-            .chain(widest)
-            .filter(|_| !hw.unit_async_copy());
+        let stored = Self::STORED.into_iter().chain(widest);
         let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
         for candidate in boxed.chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
@@ -303,8 +292,8 @@ impl CubeStagedMatmulRoutine {
         let lhs_in_place = Self::PACKED_IN_PLACE_BOXES
             .into_iter()
             .flat_map(|(steps, planes)| {
-                Self::PACKED_IN_PLACE_RINGS.map(|ring| {
-                    CubeStagedMicrokernelSettings::in_steps(steps, planes, ring)
+                Self::PACKED_IN_PLACE_PIPELININGS.map(|pipelining| {
+                    CubeStagedMicrokernelSettings::in_steps(steps, planes, pipelining)
                         .staging(StagedOperands::Rhs)
                 })
             })
@@ -321,6 +310,58 @@ impl CubeStagedMatmulRoutine {
             .map(CubeStagedMatmulRoutineSettings::on_grid)
             .chain(lhs_in_place)
             .collect()
+    }
+
+    /// The settings a block-scaled product read as stored races on `hw` (`block_scaled`), the
+    /// shapes measured best where the copy engine fills the stages, then where the TMA engine
+    /// does, each listed once and only on a device with that engine. Where the copy engine: for a
+    /// prompt's rows, four by four steps on two by four planes, three stages in flight, and two by
+    /// four on four by two planes, two; for a decode's, as deep as `K` divides. Where the TMA
+    /// engine: for a prompt's rows, four by eight and two by eight steps on four by two planes
+    /// and two by four on two by two, two stages in flight, and four by four on two by four
+    /// planes and two by eight on four by two, three; for a decode's, a stage one step deep, the
+    /// most one box lands, three or four in flight.
+    pub fn block_scaled_settings(&self, hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
+        let shape = |steps, planes, planes_along_k, pipelining| StagedShape {
+            steps,
+            planes,
+            planes_along_k,
+            pipelining,
+        };
+        let (double, triple, quad) = (Pipelining::DOUBLE, Pipelining::TRIPLE, Pipelining::QUAD);
+        let copied = [
+            shape((4, 4, 1), (2, 4), 1, triple),
+            shape((2, 4, 1), (4, 2), 1, double),
+            shape((1, 1, 4), (1, 4), 1, double),
+            shape((1, 2, 4), (1, 4), 1, double),
+            shape((1, 1, 4), (1, 2), 4, double),
+            shape((1, 1, 1), (1, 1), 4, double),
+            shape((1, 2, 4), (1, 2), 2, double),
+        ];
+        // A box lands a stage row of at most a swizzle's 128 bytes, two steps of `K` sharing it
+        // at most.
+        let landed = [
+            shape((4, 8, 1), (4, 2), 1, double),
+            shape((2, 8, 1), (4, 2), 1, double),
+            shape((2, 4, 1), (2, 2), 1, double),
+            shape((1, 1, 1), (1, 4), 1, quad),
+            shape((1, 1, 1), (1, 4), 1, triple),
+            shape((1, 2, 1), (1, 4), 1, triple),
+            shape((1, 2, 1), (1, 2), 2, triple),
+            shape((1, 1, 1), (1, 2), 2, quad),
+            shape((4, 4, 1), (2, 4), 1, triple),
+            shape((2, 8, 1), (4, 2), 1, triple),
+        ];
+        let shapes: Vec<StagedShape> = copied
+            .into_iter()
+            .filter(|_| hw.unit_async_copy())
+            .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
+            .collect();
+        block_scaled::block_scaled_settings::<Self>(
+            hw,
+            &shapes,
+            CubeStagedMatmulRoutineSettings::on_grid,
+        )
     }
 }
 
@@ -343,9 +384,11 @@ impl Routine for CubeStagedMatmulRoutine {
     type Partitioning = MatmulPartitioning;
 
     /// Its microkernel's settings ([`CubeStagedMicrokernel::settings`]), its cubes in the grid's
-    /// order. Then its own knob around the
-    /// boxes it suits: the default, the default's grid on two by two planes with its stage's rows
-    /// in order, and the planes splitting `K`, in strips.
+    /// order. Then its own knob around the boxes it suits: the default, the default's grid on two
+    /// by two planes with its stage's rows in order, and the planes splitting `K`, in strips.
+    /// Then, on a device with a copy engine, the boxes measured best where it fills the stages
+    /// (`copied_settings`), and on one with a TMA engine, where that one lands them
+    /// (`landed_settings`). Each setting is listed once.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let [along_m, _] = CUBE_STRIPS;
         let on_grid = CubeStagedMicrokernel::settings(hw)
@@ -376,7 +419,19 @@ impl Routine for CubeStagedMatmulRoutine {
             cube_order,
             ..Self::Settings::SPLIT_ALONG_K
         }));
-        on_grid.chain(in_strips).collect()
+        let copied = Self::copied_settings()
+            .into_iter()
+            .filter(|_| hw.unit_async_copy());
+        let landed = Self::landed_settings()
+            .into_iter()
+            .filter(|_| hw.bulk_tensor_copy());
+        let mut listed = Vec::new();
+        for settings in on_grid.chain(in_strips).chain(copied).chain(landed) {
+            if !listed.contains(&settings) {
+                listed.push(settings);
+            }
+        }
+        listed
     }
 
     fn vectorize(
@@ -397,31 +452,15 @@ impl Routine for CubeStagedMatmulRoutine {
     }
 
     /// A plane is as many units as its instruction runs on. One cube a box of the output, over the
-    /// problem's space or, against packed inputs, its block-split space, its stages filled by its
-    /// units and its fragments stored by its planes (`CubeStagedPlacement`).
+    /// problem's space or, against packed inputs, its block-split space, its stages filled by the
+    /// TMA engine where it lands them, by the engine the tile picks otherwise, and its fragments
+    /// stored by its planes (`base::prepare_on_engine`).
     fn prepare(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        // The problem its microkernel plans on, every packed input read as it reads it.
-        let (read, picked) = CubeStagedPlacement::planned(
-            hw,
-            problem,
-            &settings.microkernel,
-            CubeStagedFill::BY_UNITS,
-            CubeStagedStore::Fragments,
-        )?;
-        CubeStagedPlacement::new(
-            hw,
-            &read,
-            &settings.microkernel,
-            settings.cube_order,
-            CubeStagedFill::BY_UNITS,
-            CubeStagedStore::Fragments,
-            picked,
-        )?
-        .prepare(hw)
+        base::prepare_on_engine(hw, problem, &settings.microkernel, settings.cube_order)
     }
 }
 
@@ -449,5 +488,59 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedMatmulRout
         grid: Grid,
     ) {
         base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)
+    }
+}
+
+impl CubeStagedMatmulRoutine {
+    /// The boxes measured best where the copy engine fills the stages: the units' lead and named
+    /// boxes, and the lead two stages in flight. Whether the engine beats the units' loads moves
+    /// with the box, by a few percent either way on an L4.
+    fn copied_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
+        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
+            CubeStagedMicrokernelSettings::boxed(
+                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
+                MatmulPlaneLayout::new(planes_m, planes_n),
+            )
+        };
+        let lead = CubeStagedMicrokernelSettings::DEFAULT;
+        [
+            lead,
+            boxed((4, 4, 2), (2, 4)),
+            boxed((4, 4, 2), (2, 2)),
+            boxed((4, 4, 2), (4, 2)),
+            boxed((2, 4, 2), (2, 1)),
+            boxed((2, 4, 2), (2, 2)),
+            lead.pipelined(Pipelining::DOUBLE),
+        ]
+        .map(CubeStagedMatmulRoutineSettings::on_grid)
+        .into()
+    }
+
+    /// The boxes measured best where the TMA engine lands the stages, through the tile DSL's
+    /// transport, whose `ldmatrix` reads the rows a box lands swizzled. Three stages in flight
+    /// keep the engine more than one stage ahead, which two cannot: its next fill waits on every
+    /// plane having read the stage before. The boxes won on the Qwen3 projections at 512 and 2048
+    /// rows on a 188-core Blackwell, each with the stages in flight it won with: the `128 × 128`
+    /// deep box, and the same on two by two planes of `64 × 64`, whose fragments reuse each
+    /// operand load twice as much; the `256 × 128` and `128 × 256` boxes, on eight planes, for
+    /// the long products. Every one fits two stages in 64 KB.
+    fn landed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
+        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
+            CubeStagedMicrokernelSettings::boxed(
+                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
+                MatmulPlaneLayout::new(planes_m, planes_n),
+            )
+        };
+        let (double, triple) = (Pipelining::DOUBLE, Pipelining::TRIPLE);
+        [
+            ((2, 16, 2), (4, 1), double),
+            ((4, 8, 2), (2, 2), triple),
+            ((2, 16, 2), (8, 1), double),
+            ((2, 16, 2), (4, 2), triple),
+        ]
+        .map(|(grid, planes, pipelining)| {
+            CubeStagedMatmulRoutineSettings::on_grid(boxed(grid, planes).pipelined(pipelining))
+        })
+        .into()
     }
 }

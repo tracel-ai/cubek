@@ -10,12 +10,13 @@ use core::num::NonZeroUsize;
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::{B, KV, Q, S};
 use cubek_microkernel::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// Every plane owns a box of keys of one key head and writes their gradient and their values',
 /// over every query of the group's heads that sees them. It reads the queries' dot products of
@@ -31,7 +32,7 @@ pub struct PlaneFragmentKeyGradientRoutineSettings {
     /// Planes the launch groups in one cube.
     pub planes: NonZeroUsize,
     /// How a plane holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
 }
 
 /// What [`PlaneFragmentKeyGradientRoutine`] launches.
@@ -66,8 +67,7 @@ impl PlaneFragmentKeyGradientRoutine {
         );
         let (grid, ring) = WalkStages {
             stage: problem.stage(Q, microkernel.seq_q()),
-            ring: settings.ring,
-            filling_planes: 1,
+            pipelining: settings.pipelining,
             copies: planes,
             window_bytes: microkernel.window_bytes(&item),
             body_bytes: 0,
@@ -79,7 +79,10 @@ impl PlaneFragmentKeyGradientRoutine {
             microkernel,
             partitioning,
             grid,
-            PlaneFragmentAttentionBackwardSharedMemory { ring, planes },
+            PlaneFragmentAttentionBackwardSharedMemory {
+                pipelining: ring,
+                planes,
+            },
         ))
     }
 
@@ -100,7 +103,7 @@ impl PlaneFragmentKeyGradientRoutine {
             KeyGradientElement::Stored,
         )
         .staged(
-            &walk.shared_memory.ring,
+            &walk.shared_memory.pipelining,
             WalkSharing::key_walk(1, microkernel.walk_bytes(&problem.work_item())),
         );
         walk.estimate(problem, &count)
@@ -146,7 +149,7 @@ impl PlaneFragmentKeyGradientRoutine {
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 walk.microkernel,
-                walk.shared_memory.ring,
+                walk.shared_memory.pipelining,
                 walk.shared_memory.planes,
                 problem.visibility,
                 [AttentionBackwardProblem::SUM, problem.element],

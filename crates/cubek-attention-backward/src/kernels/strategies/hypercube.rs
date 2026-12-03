@@ -9,12 +9,13 @@ use crate::kernels::{
     PlaneDeltaRoutine, PlaneDeltaRoutineSettings, QueryGradientSum,
 };
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernelSettings;
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// The backward pass that walks the tiles once, owned by the keys: [`PlaneDeltaRoutine`], then
 /// [`HypercubeKeyGradientQuerySumRoutine`] with the heads of a group together, or
@@ -29,7 +30,7 @@ pub struct HypercubeAttentionBackwardSettings {
     pub delta: PlaneDeltaMicrokernelSettings,
     pub key_gradient: HypercubeKeyGradientMicrokernelSettings,
     /// How a cube holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
     /// How the key walk's cubes take the heads of a group.
     pub key_heads: KeyHeads,
 }
@@ -38,7 +39,7 @@ impl HypercubeAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
         delta: PlaneDeltaMicrokernelSettings::DEFAULT,
         key_gradient: HypercubeKeyGradientMicrokernelSettings::DEFAULT,
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
         key_heads: KeyHeads::Together,
     };
 }
@@ -48,7 +49,7 @@ impl core::fmt::Display for HypercubeAttentionBackwardSettings {
         write!(
             f,
             "hypercube-attention-backward delta[{}] key-gradient[{}]{}{}",
-            self.delta, self.key_gradient, self.ring, self.key_heads
+            self.delta, self.key_gradient, self.pipelining, self.key_heads
         )
     }
 }
@@ -66,8 +67,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     type Settings = HypercubeAttentionBackwardSettings;
     type Blueprint = HypercubeAttentionBackwardBlueprint;
 
-    /// The key walk's microkernel's settings at the default ring, then each ring of stages through
-    /// registers, then each key walk holding its score on each of them, then some of those with the key walk's
+    /// The key walk's microkernel's settings at the default ring, then two stages in flight, then each key walk holding its score on them, then some of those with the key walk's
     /// heads apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = HypercubeAttentionBackwardSettings::DEFAULT;
@@ -78,29 +78,26 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
                 key_gradient,
                 ..lead
             });
-        let rings = [StageRing::DOUBLE, StageRing::SINGLE_THROUGH_REGISTERS]
-            .map(|ring| Self::Settings { ring, ..lead });
+        let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // A key walk holding its score in fragments runs nothing but its products between two
-        // fills, so its next stage lands under them: each such setting on each ring.
+        // fills, so its next stage lands under them: each such setting with two stages in flight.
         let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holds_its_score())
             .flat_map(|key_gradient| {
-                [StageRing::DOUBLE, StageRing::SINGLE_THROUGH_REGISTERS].map(|ring| {
-                    Self::Settings {
-                        key_gradient,
-                        ring,
-                        ..lead
-                    }
+                [Pipelining::DOUBLE].map(|pipelining| Self::Settings {
+                    key_gradient,
+                    pipelining,
+                    ..lead
                 })
             })
             .collect::<Vec<_>>();
-        // The key walk's heads apart, on the score-holding settings prefetching through registers: a
+        // The key walk's heads apart, on the score-holding settings with two stages in flight: a
         // launch of few cubes, each holding a whole group, leaves most of the device idle while
         // the last ones run.
         let apart = score_holding
             .iter()
-            .filter(|settings| settings.ring == StageRing::SINGLE_THROUGH_REGISTERS)
+            .filter(|settings| settings.pipelining == Pipelining::DOUBLE)
             .map(|settings| Self::Settings {
                 key_heads: KeyHeads::Apart,
                 ..*settings
@@ -126,7 +123,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     ) -> Result<Self::Blueprint, Decline> {
         let keys = HypercubeKeyWalkSettings {
             microkernel: settings.key_gradient,
-            ring: settings.ring,
+            pipelining: settings.pipelining,
         };
         // The key walk first: it is what declines a device without atomic adds.
         let keys = match settings.key_heads {
