@@ -1,6 +1,7 @@
 //! A packed weight against a float activation.
 
 use core::num::NonZeroUsize;
+use cubecl::tile::stage::Prefetch;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
@@ -10,6 +11,7 @@ use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlane
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::microkernel::StageRing;
+use cubek_std::routine::Routine;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
@@ -167,4 +169,29 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
     };
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     hypercube.check(hypercube.at([settings], &[product]));
+}
+
+/// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting that
+/// prefetches its next stage into registers: the weight's block scales are read one at a time,
+/// which the register fetch holds a word each. Such a fill was once taken for a converted one and
+/// filled its slots in place, so the setting compiled the kernel without a prefetch; this checks
+/// the kernel that holds the packed loads in registers answers.
+#[test]
+fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 7,
+        },
+    );
+    let products = [
+        weight.clone().m(33).n(96).k(1024),
+        weight.m(200).n(288).k(512),
+    ];
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let prefetching = CubeStagedMatmulRoutine::settings(staged.hw())
+        .into_iter()
+        .filter(|settings| settings.microkernel.ring.prefetch == Prefetch::InRegisters);
+    staged.check(staged.at(prefetching, &products));
 }

@@ -653,12 +653,12 @@ mod base {
     }
 
     /// A float setting reads a packed input a block at a time, its block scales bound a scale
-    /// alone, as bytes, which the register prefetch does not hold as words: every float setting
-    /// prefetching into registers, prepared on a q4 weight, prefetches into its slots. The packed
-    /// settings, whose reads bind the scales as words, keep it
+    /// alone, which the tile DSL's register fetch holds a word each: every float setting
+    /// prefetching into registers, prepared on a q4 weight, keeps its register prefetch, as the
+    /// packed settings do whose reads bind the scales as words
     /// (`a_packed_register_ring_is_kept_on_every_scheme_its_read_decodes`).
     #[test]
-    fn a_packed_input_read_a_scale_alone_keeps_no_register_prefetch() {
+    fn a_packed_input_read_a_scale_alone_keeps_its_register_prefetch() {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubecl::tile::stage::Prefetch;
         use cubek_std::layout::stored::{Operand, Packing};
@@ -689,7 +689,7 @@ mod base {
             prepared += 1;
             assert_eq!(
                 blueprint.microkernel.ring.prefetch,
-                Prefetch::InSlots,
+                Prefetch::InRegisters,
                 "{settings}"
             );
         }
