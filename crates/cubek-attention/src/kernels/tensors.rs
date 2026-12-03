@@ -25,7 +25,6 @@ use cubek_matmul::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, B, CacheLines, D, DV, G, KV, Q, S,
 };
-use cubek_std::layout::stored::OuterScale;
 use cubek_std::routine::Grid;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
@@ -890,8 +889,9 @@ impl AttentionTensors {
         ) -> Result<TileTensorLaunch, Decline>,
     ) -> Result<AttentionCacheBinding, Decline> {
         // A side's scale is one value over the whole side, read at no coordinate: bound over the
-        // side's head dim alone, which no page moves, it broadcasts to every value, and the
-        // microkernel applies it to the sums the side enters.
+        // side's head dim alone, which no page moves, it broadcasts to every value. The keys' is
+        // the softmax's to apply; the values' is applied where the microkernel's sum and its
+        // decode split it.
         let per_tensor = |scale: &PlainTensor, head: Dimension| {
             TileTensorLaunch::new(
                 scale.binding.clone().into_tensor_arg(),
@@ -908,20 +908,16 @@ impl AttentionTensors {
                     width: usize,
                     operand: AttentionOperand,
                     scale: Option<&PlainTensor>,
-                    head: Dimension,
-                    outer: OuterScale| {
+                    head: Dimension| {
             let arg = match operand.lines(order) {
                 CacheLines::AsStored => read_side(tensor, stored, width, operand)?,
                 CacheLines::AlongKeys => {
                     read_side(&tensor.transposed(), along_keys, width, operand)?
                 }
             };
-            let arg = match (scale, outer) {
-                (Some(scale), OuterScale::Factored) => arg.scales(per_tensor(scale, head)),
-                (Some(scale), OuterScale::Kept) => arg
-                    .scales(per_tensor(scale, head))
-                    .scales(TileTensorLaunch::one()),
-                (None, OuterScale::Factored | OuterScale::Kept) => arg,
+            let arg = match scale {
+                Some(scale) => arg.scales(per_tensor(scale, head)),
+                None => arg,
             };
             match &self.kv.pages {
                 Some(pages) => arg
@@ -939,7 +935,6 @@ impl AttentionTensors {
             AttentionOperand::Key,
             scales.key.as_ref(),
             D,
-            OuterScale::Factored,
         )?;
         let value = bind(
             value,
@@ -949,7 +944,6 @@ impl AttentionTensors {
             AttentionOperand::Value,
             scales.value.as_ref(),
             DV,
-            blueprint.microkernel.values_outer_scale(),
         )?;
         Ok(AttentionCacheBinding::Tiles { key, value })
     }
