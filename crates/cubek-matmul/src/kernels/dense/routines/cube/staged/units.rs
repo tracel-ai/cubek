@@ -147,6 +147,24 @@ impl CubeStagedMatmulRoutine {
         Self::stored_widest(4, StageRing::SINGLE_THROUGH_REGISTERS),
     ];
 
+    /// Boxes against a packed input staged as it is stored whose planes own distinct columns of
+    /// the rhs, and hold more fragments along `m` than along `n`. A plane decodes each fragment of
+    /// the rhs it loads once and contracts it against each of its fragments along `m`, so its
+    /// decoding per instruction falls as its fragments along `m` grow, while the lhs fragments it
+    /// loads per instruction grow with its fragments along `n`'s fall. Eight by two fragments on
+    /// one by eight planes are the widest box's `128 × 256`, its rhs decoded once a cube; on one
+    /// by four planes `128 × 128`; on two by four `256 × 128`, the rhs decoded once a plane row.
+    /// Sixteen by one on one by eight planes is `256 × 128`, one instruction deep, as a deeper
+    /// fragment's lhs takes more registers than the accumulators leave.
+    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 6] = [
+        Self::stored_draining((8, 2, 2), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_draining((8, 2, 1), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_draining((8, 2, 2), (1, 8), StageRing::SINGLE_THROUGH_REGISTERS),
+        Self::stored_draining((8, 2, 2), (1, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_draining((8, 2, 2), (2, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_draining((16, 1, 1), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
+    ];
+
     /// The decoded stages of the widest box one step of `K` deep, two of them with the next held
     /// in registers: a stage decoded to 16 bits at a scale block of `K` fits twice where two
     /// steps do not.
@@ -162,9 +180,19 @@ impl CubeStagedMatmulRoutine {
     /// [`STORED_WIDEST`](Self::STORED_WIDEST)'s box, its fragments `depth` steps deep, its stages
     /// held in `ring`, each plane draining its fragments straight to the output.
     const fn stored_widest(depth: usize, ring: StageRing) -> CubeStagedMicrokernelSettings {
+        Self::stored_draining((4, 4, depth), (2, 4), ring)
+    }
+
+    /// A box staged as stored ([`CubeStagedMicrokernelSettings::stored`]), each plane draining
+    /// its fragments straight to the output.
+    const fn stored_draining(
+        fragments: (usize, usize, usize),
+        planes: (usize, usize),
+        ring: StageRing,
+    ) -> CubeStagedMicrokernelSettings {
         CubeStagedMicrokernelSettings {
             scratch: Scratch::None,
-            ..CubeStagedMicrokernelSettings::stored((4, 4, depth), (2, 4), ring)
+            ..CubeStagedMicrokernelSettings::stored(fragments, planes, ring)
         }
     }
 
@@ -254,6 +282,7 @@ impl CubeStagedMatmulRoutine {
         let stored = Self::STORED
             .into_iter()
             .chain(Self::STORED_WIDEST)
+            .chain(Self::STORED_TALL)
             .filter(|_| !hw.unit_async_copy())
             .chain(Self::DECODED_WIDEST_ONE_STEP);
         let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
