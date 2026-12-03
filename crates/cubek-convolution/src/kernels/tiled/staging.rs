@@ -7,9 +7,8 @@ pub enum ConvStaging {
     /// masked only where its extent needs it.
     Staged,
     /// As [`Staged`](Self::Staged), the output always masked: a cmma fragment's store writes its
-    /// whole window a row at a time, adjacent rows adjacent in the buffer, so it can be neither cut
-    /// short, laid with its rows innermost nor split into phases, and the fragment's cells are
-    /// written under the mask, out of its units' registers or through a scratch.
+    /// whole window as contiguous rows, so a window cut short, or laid any other way, is written
+    /// under the mask, out of its units' registers or through a scratch.
     Masked,
     /// Every operand is read or written from global memory, at the widths its accesses admit.
     Direct,

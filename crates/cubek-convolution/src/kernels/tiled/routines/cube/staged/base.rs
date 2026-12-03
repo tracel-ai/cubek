@@ -1,15 +1,14 @@
 use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvPhasing, ConvProblem, ConvRoutine,
-    ConvStaging, ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
+    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
+    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentInstruction;
-use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -89,10 +88,8 @@ impl Routine for CubeStagedConvRoutine {
             MatmulOperands::AS_BOUND,
         );
         let bounces = microkernel.bounces_masked_output();
-        let rows_stored =
-            roles.layouts().out == MatmulLayout::Row && roles.phasing == ConvPhasing::Whole;
-        let cmma = matches!(plane.instruction, PlaneFragmentInstruction::Cmma { .. });
-        let staging = match bounces || (cmma && !rows_stored) {
+        let item = problem.work_item();
+        let staging = match bounces || microkernel.masks_output(item.layouts.out) {
             true => ConvStaging::Masked,
             false => ConvStaging::Staged,
         };
@@ -103,7 +100,6 @@ impl Routine for CubeStagedConvRoutine {
             storage: Some(partitioning.storage()),
         };
         microkernel.ring = partitioning.ring(settings.microkernel.ring);
-        let item = problem.work_item();
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);

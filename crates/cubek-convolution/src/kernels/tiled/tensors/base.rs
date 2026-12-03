@@ -152,6 +152,7 @@ impl ConvTensors {
             },
             bias,
         )
+        .with_out_strides(self.out.strides.to_vec())
     }
 
     /// These tensors of `problem` bound under the launcher `grid` spawns for `blueprint`, each

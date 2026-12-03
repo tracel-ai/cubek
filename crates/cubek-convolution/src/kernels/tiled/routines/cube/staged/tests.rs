@@ -85,6 +85,34 @@ fn a_cmma_output_whose_rows_are_not_stored_in_turn_is_masked() {
     assert!(!masks_out(ConvolutionOperation::BackwardData, 1));
 }
 
+/// The same target masks an output whose strides are not rows: its channels apart, or flattened
+/// positions that step unevenly from one row of the map to the next.
+#[test]
+fn a_cmma_output_bound_at_other_strides_than_rows_is_masked() {
+    let hw = cell_stating_cmma();
+    let problem = ConvProblem::from(&dense());
+    let masks_out = |settings: CubeStagedConvSettings, strides: [usize; 4]| {
+        let problem = problem.clone().with_out_strides(strides.to_vec());
+        let problem = flattened(&problem, &settings).expect("a forward flattens");
+        CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
+            .expect("the setting prepares")
+            .0
+            .masks_out
+    };
+    let whole = settings::F2X2_P2X2_T16;
+    let (dense, gapped_rows) = (
+        [56 * 56 * 64, 56 * 64, 64, 1],
+        [56 * 60 * 64, 60 * 64, 64, 1],
+    );
+    let channels_first = [64 * 56 * 56, 56, 1, 56 * 56];
+    for settings in [whole, whole.flattened()] {
+        assert!(!masks_out(settings, dense));
+        assert!(masks_out(settings, channels_first));
+    }
+    assert!(!masks_out(whole, gapped_rows));
+    assert!(masks_out(whole.flattened(), gapped_rows));
+}
+
 /// A device with no matrix instruction and no plane operations, as a CPU runtime, is declined by
 /// name before anything is placed.
 #[test]
