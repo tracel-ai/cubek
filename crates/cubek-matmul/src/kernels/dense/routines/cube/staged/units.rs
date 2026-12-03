@@ -67,8 +67,11 @@ impl CubeStagedMatmulRoutine {
     /// [`in_steps`](CubeStagedMicrokernelSettings::in_steps) takes them. A cube decodes every
     /// block of the rhs it stages once, for all its rows, so the boxes more planes high give that
     /// decode more rows to serve, and the box four steps wide along `N` serves each row of the lhs
-    /// it stages to more columns.
-    const PACKED_BOXES: [((usize, usize), (usize, usize)); 9] = [
+    /// it stages to more columns. The `(4, 4)` box on `(2, 4)` planes, the float product's widest
+    /// (`128 × 256` on eight planes), reads a fragment of each input for every two instructions
+    /// where the `128 × 128` box on as many planes reads three for every two. The last, one plane
+    /// high and four wide, serves a few dozen rows to the columns of four planes.
+    const PACKED_BOXES: [((usize, usize), (usize, usize)); 11] = [
         ((4, 2), (2, 4)),
         ((4, 4), (2, 2)),
         ((8, 1), (1, 2)),
@@ -78,6 +81,8 @@ impl CubeStagedMatmulRoutine {
         ((8, 2), (4, 1)),
         ((8, 1), (2, 2)),
         ((8, 1), (4, 2)),
+        ((4, 4), (2, 4)),
+        ((4, 2), (1, 4)),
     ];
 
     /// Boxes against a packed input with the other read where it lies, `(steps, planes)` as
@@ -175,8 +180,9 @@ impl CubeStagedMatmulRoutine {
     }
 
     /// The settings a product against a packed input races on `hw`: the lead, the boxes several
-    /// steps tall the float routine races, one stage at a time, with a second in flight, and one
-    /// stage with the next held in registers while it is contracted, each
+    /// steps tall the float routine races, one stage at a time, with a second in flight, one
+    /// stage with the next held in registers while it is contracted, and two stages with the next
+    /// held in registers, which meet once a stage as the float product's widest box does, each
     /// at every count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
     /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
     /// a device without a copy engine, the boxes staged as stored (`STORED`), all with their cubes in
@@ -199,6 +205,7 @@ impl CubeStagedMatmulRoutine {
             StageRing::SINGLE,
             StageRing::DOUBLE,
             StageRing::SINGLE_THROUGH_REGISTERS,
+            StageRing::DOUBLE_THROUGH_REGISTERS,
         ]
         .into_iter()
         .flat_map(|ring| {

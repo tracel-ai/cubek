@@ -7,7 +7,7 @@ use crate::matmul::plane::{
     PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
 };
 use crate::matmul::{
-    MatmulDestination, MatmulDim, MatmulDimensions, MatmulMicrokernel, MatmulOperand,
+    MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
     MatmulOperands, MatmulRead, MatmulStage, MatmulStagingCount, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
@@ -470,12 +470,13 @@ impl CubeStagedMicrokernel {
     ///
     /// Its fragments bounce through a scratch wherever they cannot land their cells on their own:
     /// into an output they add into, where the planes merge along `K`, and into one they cannot
-    /// address whole, a tile the output's edge cuts short or a sink. A manual fragment's cells
+    /// address whole, a tile the output's edge cuts short, an output not laid in rows or a sink. A
+    /// manual fragment's cells
     /// land on their own.
     ///
     /// Whether this problem's edge cuts a tile short reads the exact `m`, which a tune key
-    /// anchors: the problem a candidate is ranked on and the one it launches on can differ on it
-    /// alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
+    /// anchors, and an output's layout is not in the key: the problem a candidate is ranked on and the
+    /// one it launches on can differ on these alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
     /// the bounce itself reads the window wherever its fragments *can* bounce: the shared memory
     /// it holds charges that window, and planes set aside to fill a stage are refused wherever a
     /// fragment can bounce.
@@ -498,7 +499,7 @@ impl CubeStagedMicrokernel {
         let placed = CubeStagedBox {
             stage: self.stage(cube_space),
             contracting_planes: self.contracting_planes(),
-            masks_output: cube_space.overhangs_output,
+            masks_output: cube_space.overhangs_output || self.masks_output(item.layouts.out),
             storage: None,
         };
         self.resolve_in(hw, item, packings, &placed)
@@ -721,7 +722,8 @@ pub struct CubeStagedBox {
     /// Planes a cube holds that contract.
     pub contracting_planes: usize,
     /// Whether the output's writes are masked, as they are where the boxes overhang it
-    /// ([`MatmulCubeSpace::overhangs_output`]). A masked write is one a fragment's store
+    /// ([`MatmulCubeSpace::overhangs_output`]) or its layout asks it
+    /// ([`MatmulMicrokernel::masks_output`]). A masked write is one a fragment's store
     /// cannot make, so a fragment bounces through scratch
     /// ([`CubeStagedMicrokernel::bounces_masked_output`]).
     pub masks_output: bool,
@@ -1079,6 +1081,11 @@ impl MatmulMicrokernel for CubeStagedMicrokernel {
         self.fill.delivery.bound()
     }
 
+    /// Its planes', where they store their fragments into the output themselves.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        self.store == CubeStagedStore::Fragments && self.plane.masks_output(out)
+    }
+
     fn fills_by_tma(&self) -> bool {
         self.fill.delivery == CubeStagedDelivery::Tma
     }
@@ -1119,6 +1126,36 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
+
+    /// A cmma output laid in rows is stored by the fragments; one laid any other way is masked.
+    #[test]
+    fn a_cmma_output_is_masked_unless_laid_in_rows() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let shape = MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f16,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let hw = devices::offering_cmma(devices::h100(), [shape]);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f16,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+        };
+        let cube = CubeStagedMicrokernel::best(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+            .expect("the device offers the instruction");
+        assert!(!cube.masks_output(MatmulLayout::Row));
+        assert!(cube.masks_output(MatmulLayout::Col));
+        assert!(cube.masks_output(MatmulLayout::Strided));
+    }
 
     /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
     /// layer names no element two decoded inputs contract at: the sum its kernel would open has no

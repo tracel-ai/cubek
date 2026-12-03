@@ -301,6 +301,10 @@ impl MatmulPartitioning {
     /// cannot make, so the plane routine bounces its fragments where the tiles overhang. A launch
     /// holding every row whole stores no fragment and frees its columns, so the claim is not its.
     ///
+    /// # Assumptions
+    ///
+    /// - The microkernel masks no output laid as `out` for its layout.
+    ///
     /// # Errors
     ///
     /// [`Decline::Broken`]: a tiled launch whose output is masked where its tiles do not overhang

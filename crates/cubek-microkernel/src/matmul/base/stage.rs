@@ -88,9 +88,9 @@ impl MatmulStage {
     /// The boxes of one stage of the operands `staged` names, each stored in its own element of `elements` and bound
     /// in the order `orders` says, for a fill that reads them as `reads` say. An operand it reads
     /// at another element is decoded on its way into the stage where `packings` says it is a
-    /// packed input whose block scales are bound as words; one whose block scales are bound a
-    /// scale alone ([`Packing::reads_scales_alone`]), or that is not packed (rounded to tf32,
-    /// read at another float), is converted.
+    /// packed input, its block scales bound as words or a scale alone, which the tile DSL's
+    /// register fetch holds either way, a word each; one that is not packed (rounded to tf32, read
+    /// at another float) is converted.
     pub fn operands(
         &self,
         staged: StagedOperands,
@@ -107,9 +107,7 @@ impl MatmulStage {
                 self.dimensions.of(orders.innermost(operand)),
             );
             match (reads.get(operand).staged(), packings.get(operand)) {
-                (Some(_), Some(packing)) if !packing.reads_scales_alone() => {
-                    staged.decoded_by_fill(packing.value_bits())
-                }
+                (Some(_), Some(packing)) => staged.decoded_by_fill(packing.value_bits()),
                 (Some(_), _) => staged.converted_by_fill(),
                 (None, _) => staged,
             }
