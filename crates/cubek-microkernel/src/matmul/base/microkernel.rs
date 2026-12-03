@@ -1,4 +1,4 @@
-use crate::matmul::{MatmulBlocks, MatmulOperand, MatmulOperands, MatmulWorkItem};
+use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::Levels;
 use cubek_std::layout::BindingOrder;
@@ -18,6 +18,12 @@ pub trait MatmulMicrokernel:
 
     /// The order it reads each operand's tiles in, which the launch binds the operand in.
     fn orders(&self) -> MatmulOperands<BindingOrder>;
+
+    /// Whether the launch masks the writes of an output laid as `out` says, for a microkernel
+    /// whose store would otherwise write cells the layout places elsewhere.
+    fn masks_output(&self, _out: MatmulLayout) -> bool {
+        false
+    }
 
     /// Whether the TMA engine fills its stages, from descriptors its routine binds in place of the
     /// operands the launcher binds: false for one whose units move them.

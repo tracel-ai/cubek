@@ -4,7 +4,9 @@ use crate::matmul::cube::{
     MatmulPlaneLayout,
 };
 use crate::matmul::plane::PlaneFragmentMicrokernelSettings;
-use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem};
+use crate::matmul::{
+    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
+};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::Pipelining;
@@ -240,6 +242,11 @@ impl MatmulMicrokernel for HypercubeStagedMicrokernel {
     /// Its cubes' order: their planes read the rhs's tiles out of their stages.
     fn orders(&self) -> MatmulOperands<BindingOrder> {
         self.cube.orders()
+    }
+
+    /// Its cubes'.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        self.cube.masks_output(out)
     }
 
     /// Its cubes': how they read a packed input's block scales.
