@@ -7,7 +7,7 @@ use crate::matmul::plane::{
     PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
 };
 use crate::matmul::{
-    MatmulDestination, MatmulDim, MatmulDimensions, MatmulMicrokernel, MatmulOperand,
+    MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
     MatmulOperands, MatmulRead, MatmulStage, MatmulStagingCount, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
@@ -498,7 +498,7 @@ impl CubeStagedMicrokernel {
         let placed = CubeStagedBox {
             stage: self.stage(cube_space),
             contracting_planes: self.contracting_planes(),
-            masks_output: cube_space.overhangs_output,
+            masks_output: cube_space.overhangs_output || self.masks_output(item.layouts.out),
             storage: None,
         };
         self.resolve_in(hw, item, packings, &placed)
@@ -721,7 +721,8 @@ pub struct CubeStagedBox {
     /// Planes a cube holds that contract.
     pub contracting_planes: usize,
     /// Whether the output's writes are masked, as they are where the boxes overhang it
-    /// ([`MatmulCubeSpace::overhangs_output`]). A masked write is one a fragment's store
+    /// ([`MatmulCubeSpace::overhangs_output`]) or its layout asks it
+    /// ([`MatmulMicrokernel::masks_output`]). A masked write is one a fragment's store
     /// cannot make, so a fragment bounces through scratch
     /// ([`CubeStagedMicrokernel::bounces_masked_output`]).
     pub masks_output: bool,
@@ -1079,6 +1080,11 @@ impl MatmulMicrokernel for CubeStagedMicrokernel {
         self.fill.delivery.bound()
     }
 
+    /// Its planes', where they store their fragments into the output themselves.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        self.store == CubeStagedStore::Fragments && self.plane.masks_output(out)
+    }
+
     fn fills_by_tma(&self) -> bool {
         self.fill.delivery == CubeStagedDelivery::Tma
     }
@@ -1119,6 +1125,36 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
+
+    /// A cmma output laid in rows is stored by the fragments; one laid any other way is masked.
+    #[test]
+    fn a_cmma_output_is_masked_unless_laid_in_rows() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let shape = MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f16,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let hw = devices::offering_cmma(devices::h100(), [shape]);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f16,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+        };
+        let cube = CubeStagedMicrokernel::best(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+            .expect("the device offers the instruction");
+        assert!(!cube.masks_output(MatmulLayout::Row));
+        assert!(cube.masks_output(MatmulLayout::Col));
+        assert!(cube.masks_output(MatmulLayout::Strided));
+    }
 
     /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
     /// layer names no element two decoded inputs contract at: the sum its kernel would open has no

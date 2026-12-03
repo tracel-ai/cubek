@@ -92,6 +92,7 @@ pub(crate) struct Product {
     rhs_batches: Shape,
     lhs_layout: MatrixLayout,
     rhs_layout: MatrixLayout,
+    out_layout: StridedLayout,
     elems: MatmulGlobalElems,
     broadcast: Option<Broadcast>,
     values: Values,
@@ -116,6 +117,7 @@ impl Product {
             rhs_batches: shape![1],
             lhs_layout: MatrixLayout::RowMajor,
             rhs_layout: MatrixLayout::RowMajor,
+            out_layout: StridedLayout::RowMajor,
             elems: MatmulElems::from_single_dtype(element).as_global_elems(),
             broadcast: None,
             values: Values::Seeded,
@@ -163,6 +165,15 @@ impl Product {
     pub(crate) fn rhs_along_k(self) -> Self {
         Self {
             rhs_layout: MatrixLayout::ColMajor,
+            ..self
+        }
+    }
+
+    /// The same product, its output laid along `m`, as a caller that reads its transpose hands it.
+    #[cfg(feature = "tiled")]
+    pub(crate) fn out_along_m(self) -> Self {
+        Self {
+            out_layout: StridedLayout::ColMajor,
             ..self
         }
     }
@@ -286,7 +297,7 @@ impl Product {
         let problem = self.problem();
         let out = TestInput::builder(client.clone(), problem.out_shape.clone())
             .dtype(self.elems.out)
-            .layout(StridedLayout::RowMajor);
+            .layout(self.out_layout.clone());
         match self.elems.out {
             ElemType::Int(_) => out.custom(vec![77_777.; problem.out_shape.num_elements()]),
             _ => out.uniform(4242, 10., 100.),

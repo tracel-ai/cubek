@@ -1449,6 +1449,13 @@ impl MatmulMicrokernel for PlaneFragmentMicrokernel {
         self.orders
     }
 
+    /// A cmma fragment's store writes its cells as contiguous rows of columns, so an output laid any
+    /// other way is written under the mask.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        matches!(self.instruction, PlaneFragmentInstruction::Cmma { .. })
+            && out != MatmulLayout::Row
+    }
+
     fn outer_scale(&self) -> OuterScale {
         OuterScale::of(self.tile_instruction())
     }

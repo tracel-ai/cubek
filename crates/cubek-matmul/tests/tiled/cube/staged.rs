@@ -47,6 +47,14 @@ fn the_cube_staged_lead_writes_a_wider_output() {
     staged.check(staged.at_its_lead(&[product]));
 }
 
+/// An output laid along its rows that the boxes fit exactly, so no edge masks its writes.
+#[test]
+fn the_cube_staged_lead_writes_an_output_laid_along_its_rows() {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let product = Product::of(F16).m(512).n(512).k(64).out_along_m();
+    staged.check(staged.at_its_lead(&[product]));
+}
+
 /// The stages filled by the copy engine, where the device has one.
 #[test]
 fn every_async_copy_setting_matches_the_host() {
