@@ -552,6 +552,23 @@ impl PlainTensor {
         ))
     }
 
+    /// A rank-2 view, its dim `line` named last: the same buffer.
+    pub(crate) fn in_rows_along(self, line: usize) -> Self {
+        let (shape, strides) = (&self.binding.shape, &self.binding.strides);
+        let outer = 1 - line;
+        let meta = Metadata::new([shape[outer], shape[line]], [strides[outer], strides[line]]);
+        self.viewed(meta)
+    }
+
+    /// Whether each row of a rank-2 view is a contiguous line that starts a whole number of `bytes`
+    /// after the one before.
+    pub(crate) fn rows_start_on(&self, bytes: usize) -> bool {
+        let (shape, strides) = (&self.binding.shape, &self.binding.strides);
+        strides[1] == 1
+            && strides[0] >= shape[1]
+            && (strides[0] * self.elem.size()).is_multiple_of(bytes)
+    }
+
     /// The step between the rows of a row-bound operand, in stored elements: the stride it really
     /// has; `None` for one of a single dim, which has no step.
     ///

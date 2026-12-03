@@ -84,6 +84,23 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
     ));
 }
 
+/// A packed activation of pitched rows, which is read from a gapless copy, against a weight of
+/// pitched rows, which is read where it lies.
+#[test]
+fn packed_inputs_of_pitched_rows_answer() {
+    let stored = |seed| Stored::PackedPitched {
+        format: PackedFormat::Nvfp4,
+        seed,
+        gap: 64,
+    };
+    let product = PackedProduct::of(stored(1), stored(2)).m(4).n(96).k(512);
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(),
+        core::slice::from_ref(&product),
+    ));
+}
+
 /// Packed activations against a packed weight of another width, as a decode step mixing formats
 /// runs: every packed setting of the plane shuffle. A `q8` activation against a `q4` weight is lined
 /// at the eight values a step of the weight serves, two words of the activation; a `q4`

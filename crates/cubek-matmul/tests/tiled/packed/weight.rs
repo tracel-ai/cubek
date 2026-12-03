@@ -45,6 +45,38 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     ));
 }
 
+/// A packed weight of pitched rows, the gaps holding words no read may reach: read where it lies
+/// where every row starts on a whole read, and from a copy where the gap is one word.
+#[test]
+fn a_packed_matrix_of_pitched_rows_answers() {
+    let weight = |gap| {
+        PackedProduct::of(
+            Stored::Bf16,
+            Stored::PackedPitched {
+                format: PackedFormat::Nvfp4,
+                seed: 3,
+                gap,
+            },
+        )
+        .m(4)
+        .n(96)
+        .k(1536)
+    };
+    let weights = [weight(64), weight(1)];
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(PlaneShuffleMatmulRoutine::packed_settings(), &weights));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &weights,
+    ));
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        &weights[..1],
+    ));
+}
+
 /// The cube shuffle's split of `K` against an NVFP4 weight, as a decode step runs a projection:
 /// the weight read a scale block at a time, its scales a byte each, every plane of a cube one turn
 /// of `K`, the cubes walking runs of the boxes of columns. One, three and eight rows against

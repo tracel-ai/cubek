@@ -5,8 +5,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cubecl::client::Client;
-use cubecl::prelude::Scalar;
+use cubecl::prelude::{CubeElement, Scalar};
 use cubecl::quant::scheme::QuantStore;
+use cubecl::server::CopyDescriptor;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
@@ -14,7 +15,7 @@ use cubek_matmul::kernels::MatmulRoutine;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{K, N};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_test_utils::{HostData, HostDataVec};
 use half::bf16;
 
@@ -36,6 +37,13 @@ pub(crate) enum Stored {
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
     /// first dimension.
     PackedViewedTransposed { format: PackedFormat, seed: usize },
+    /// Packed along `k` in `format`, `gap` words between its rows, as CUDA and HIP allocate a matrix
+    /// whose rows are not a whole pitch.
+    PackedPitched {
+        format: PackedFormat,
+        seed: usize,
+        gap: usize,
+    },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
 }
@@ -166,6 +174,9 @@ impl PackedProduct {
                 let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
                 Self::viewed_transposed(client, matrix, self.k)
             }
+            Stored::PackedPitched { format, seed, gap } => {
+                Self::pitched(client, self.spec(operand, format, seed), gap)
+            }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
         }
     }
@@ -182,6 +193,43 @@ impl PackedProduct {
         let block_scales = scales.next().expect("block scales").transposed();
         StoredTensor::of_quantized(client, values, scheme, block_scales, scales.next(), [K, N])
             .expect("a transposed view of a packed matrix reads as stored")
+    }
+
+    /// `spec`'s matrix, `gap` words of set bits between its rows and none after the last.
+    fn pitched(client: &Client, spec: PackedSlabsSpec, gap: usize) -> StoredTensor {
+        let (rows, k) = (spec.slabs * spec.rows, spec.k);
+        let across = match spec.operand {
+            MatmulOperand::Lhs => M,
+            _ => N,
+        };
+        let matrix = PackedSlabs::new(client, spec).matrix();
+        let scheme = matrix.scheme();
+        let line = k / scheme.num_quants();
+        let bytes = client.read_one_unchecked_tensor(CopyDescriptor {
+            handle: matrix.values().binding.handle.clone(),
+            shape: [rows, line].into(),
+            strides: [line, 1].into(),
+            elem_size: size_of::<u32>(),
+        });
+        let set = vec![u32::MAX; gap];
+        let gapped: Vec<u32> = u32::from_bytes(&bytes)
+            .chunks(line)
+            .collect::<Vec<_>>()
+            .join(&set[..]);
+        let mut values = upload(client, &[gapped.len(), 1], &gapped).binding;
+        values.shape = [rows, k].into();
+        values.strides = [line + gap, 1].into();
+        let mut scales = matrix.scales().cloned();
+        let block_scales = scales.next().expect("block scales");
+        StoredTensor::of_quantized(
+            client,
+            values,
+            scheme,
+            block_scales,
+            scales.next(),
+            [across, K],
+        )
+        .expect("a packed matrix of pitched rows is served")
     }
 
     /// The operand's values on the host.
@@ -203,7 +251,9 @@ impl PackedProduct {
                 k_stride: self.n,
             },
             (
-                Stored::Packed { format, seed } | Stored::PackedViewedTransposed { format, seed },
+                Stored::Packed { format, seed }
+                | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedPitched { format, seed, .. },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
         }

@@ -28,7 +28,7 @@ use cubek_std::launch::tma::{
 };
 use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, blocked};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, N, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
@@ -70,11 +70,15 @@ pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::Unserved {
           at most one scale for the whole tensor",
 };
 
-/// What [`StoredTensor::of_quantized`] declines: a batch of matrices, or values stored other than
-/// in contiguous rows.
+/// What [`StoredTensor::of_quantized`] declines: a batch of matrices, or rows with gaps between
+/// them that start within a read.
 pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Decline = Decline::Unserved {
-    why: "the packed routines read one quantized matrix in row-major rows",
+    why: "the packed routines read one quantized matrix in row-major rows, which start on a whole \
+          read where gaps lie between them",
 };
+
+/// The widest move of packed words into a stage, in bytes.
+const WIDEST_MOVE_BYTES: usize = 16;
 
 /// What a read of a packed tensor declines: anything but one packed, block-scaled matrix.
 pub const TENSOR_NOT_PACKED: Decline = Decline::Unserved {
@@ -358,8 +362,9 @@ impl StoredTensor {
     /// `scheme` has one, each bound where it lies. The words and the block scales are read as their
     /// buffers lie ([`PlainTensor::in_buffer_order`]): a transposed view of a packed matrix, a tied
     /// embedding read as a head, is the matrix it views, its rows along the dimension its words do
-    /// not run along. The scales are laid in rows and bound on whole words, as [`new`](Self::new)
-    /// takes them. Values laid in tile order are read in tile order
+    /// not run along. Words with gaps between their rows are read from a gapless copy, but for a
+    /// rhs whose every row starts on a whole read. The scales are laid in rows and bound on whole
+    /// words, as [`new`](Self::new) takes them. Values laid in tile order are read in tile order
     /// (`of_tile_order`).
     ///
     /// # Errors
@@ -401,10 +406,22 @@ impl StoredTensor {
         if shape.rank() != 2 {
             return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
         }
-        let words = Self::stored_words(values, &scheme).in_buffer_order();
-        if !words.is_contiguous() {
-            return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
-        }
+        let words =
+            Self::stored_words(values, &scheme).in_rows_along(match lined == dimensions[0] {
+                true => 0,
+                false => 1,
+            });
+        let block = operand.scale(lined).ok_or(SCALES_NOT_ALONG_WORDS)?;
+        let read_bytes = (block / scheme.num_quants() * words.elem.size()).max(WIDEST_MOVE_BYTES);
+        // The TMA engine fills an lhs from gapless rows; a rhs in rows is never filled by it.
+        let is_rhs = dimensions.contains(&N);
+        let words = match (words.is_dense(), words.start_bytes()) {
+            (false, start) if !start.is_multiple_of(read_bytes as u64) => {
+                return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
+            }
+            (false, _) if is_rhs && words.rows_start_on(read_bytes) => words,
+            _ => words.into_contiguous(client),
+        };
         let in_rows_of_words =
             |scale: PlainTensor| Self::bound_to_whole_words(scale.into_contiguous(client));
         Ok(Self::new(
