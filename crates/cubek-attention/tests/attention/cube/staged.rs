@@ -1,13 +1,14 @@
 //! The cube staged routine: a cube's planes of fragments contracting the stages it fills.
 
 use core::num::NonZeroUsize;
+use cubecl::tile::stage::Pipelining;
 use cubek_attention::kernels::{CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings};
 use cubek_microkernel::attention::CacheLines;
 use cubek_microkernel::attention::cube::{
     CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
 };
 use cubek_microkernel::attention::plane::{PlaneFragmentAttentionMicrokernelSettings, QueryHolder};
-use cubek_std::microkernel::{StageLayout, StageRing};
+use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
@@ -60,13 +61,13 @@ fn a_swizzled_stage_matches_the_host() {
 /// values staged as they are stored and along the keys. A device that keeps no score in fragments,
 /// or whose shared memory does not hold the stages, declines.
 fn held_queries() -> [CubeStagedAttentionRoutineSettings; 5] {
-    let through_registers = StageRing::SINGLE_THROUGH_REGISTERS;
+    let through_registers = Pipelining::DOUBLE;
     [
-        (1, 1, 1, StageRing::SINGLE, CacheLines::AsStored),
-        (2, 2, 1, StageRing::DOUBLE, CacheLines::AsStored),
+        (1, 1, 1, Pipelining::SINGLE, CacheLines::AsStored),
+        (2, 2, 1, Pipelining::DOUBLE, CacheLines::AsStored),
         (6, 4, 1, through_registers, CacheLines::AlongKeys),
-        (6, 4, 1, StageRing::DOUBLE, CacheLines::AlongKeys),
-        (2, 4, 2, StageRing::SINGLE, CacheLines::AlongKeys),
+        (6, 4, 1, Pipelining::DOUBLE, CacheLines::AlongKeys),
+        (2, 4, 2, Pipelining::SINGLE, CacheLines::AlongKeys),
     ]
     .map(|(heads, planes, keys, ring, values)| {
         let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
@@ -79,7 +80,7 @@ fn held_queries() -> [CubeStagedAttentionRoutineSettings; 5] {
                 ),
                 heads: NonZeroUsize::new(heads).unwrap(),
                 planes_along_queries: NonZeroUsize::new(planes).unwrap(),
-                ring,
+                pipelining: ring,
                 layout: StageLayout::PaddedRows,
                 ..lead.microkernel
             },

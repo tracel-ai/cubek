@@ -4,13 +4,14 @@
 use core::fmt::Debug;
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
     Dimension, Launcher, Level, Partitioning, Space, StageStorage, TileSpec, TileTensorLaunch,
 };
 use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{StageRing, StagedOperand};
+use cubek_std::microkernel::{RingRoom, StagedOperand};
 
 /// Every operand of attention's backward as a launch argument, each laid out as
 /// [`AttentionBackwardOperand::dimensions`](cubek_microkernel::attention_backward::AttentionBackwardOperand::dimensions)
@@ -101,8 +102,7 @@ impl OneSequence {
     }
 
     /// The single stage ring of a walk along `walked`, `extent` of it a stage, its keys and values
-    /// (or queries and output gradients) a row of `D` and of `DV` each, filled by one plane
-    /// `plane_width` wide.
+    /// (or queries and output gradients) a row of `D` and of `DV` each, filled by its units.
     ///
     /// # Errors
     ///
@@ -115,8 +115,7 @@ impl OneSequence {
         extent: usize,
         window_bytes: usize,
         body_bytes: usize,
-        plane_width: u32,
-    ) -> Result<StageRing, Decline> {
+    ) -> Result<Pipelining, Decline> {
         let operand = |row: Dimension, width: usize| {
             StagedOperand::new(
                 self.item.element,
@@ -128,12 +127,17 @@ impl OneSequence {
             operand(D, self.item.head_dim),
             operand(DV, self.item.val_dim),
         ];
-        let ring = StageRing::SINGLE.resolve(hw, &stage, plane_width as usize);
+        let ring = Pipelining::SINGLE;
         let stage_bytes = stage
             .iter()
             .map(|operand| operand.bytes(hw, &StageStorage::STRIDED))
             .sum();
-        if ring.bytes(stage_bytes) + window_bytes + ring.bodies() * body_bytes
+        let room = RingRoom {
+            stage_bytes,
+            device_bytes: hw.properties.hardware.max_shared_memory_size,
+        };
+        let layout = room.layout(ring, StagedOperand::held_in_registers(&stage));
+        if layout.bytes() + window_bytes + layout.body_count() * body_bytes
             > hw.shared_memory_budget()
         {
             return Err(Decline::Unserved {

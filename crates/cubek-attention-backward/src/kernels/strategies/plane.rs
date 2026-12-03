@@ -9,6 +9,7 @@ use crate::kernels::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
 };
@@ -16,7 +17,7 @@ use cubek_microkernel::attention_backward::query_gradient::plane::{
     PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// The backward pass on the plane fragment routines: [`PlaneFragmentQueryGradientRoutine`], then
 /// [`PlaneFragmentKeyGradientRoutine`], both on the same planes a cube and the same ring.
@@ -30,7 +31,7 @@ pub struct PlaneFragmentAttentionBackwardSettings {
     /// Planes each launch groups in one cube.
     pub planes: NonZeroUsize,
     /// How a plane holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
 }
 
 impl PlaneFragmentAttentionBackwardSettings {
@@ -38,7 +39,7 @@ impl PlaneFragmentAttentionBackwardSettings {
         query_gradient: PlaneQueryGradientMicrokernelSettings::DEFAULT,
         key_gradient: PlaneKeyGradientMicrokernelSettings::DEFAULT,
         planes: NonZeroUsize::new(1).unwrap(),
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
     };
 }
 
@@ -47,7 +48,7 @@ impl core::fmt::Display for PlaneFragmentAttentionBackwardSettings {
         write!(
             f,
             "plane-fragment-attention-backward query-gradient[{}] key-gradient[{}] planes={}{}",
-            self.query_gradient, self.key_gradient, self.planes, self.ring
+            self.query_gradient, self.key_gradient, self.planes, self.pipelining
         )
     }
 }
@@ -64,7 +65,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
     type Blueprint = PlaneFragmentAttentionBackwardBlueprint;
 
     /// Each walk's microkernel's settings, the other's and the strategy's at their default, then
-    /// two planes a cube, and each ring of stages through registers.
+    /// two planes a cube, and two stages in flight.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = PlaneFragmentAttentionBackwardSettings::DEFAULT;
         let queries = PlaneQueryGradientMicrokernel::settings(hw)
@@ -81,8 +82,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
                 key_gradient,
                 ..lead
             });
-        let rings = [StageRing::DOUBLE, StageRing::SINGLE_THROUGH_REGISTERS]
-            .map(|ring| Self::Settings { ring, ..lead });
+        let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)
@@ -107,7 +107,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
                 &PlaneFragmentQueryGradientRoutineSettings {
                     microkernel: settings.query_gradient,
                     planes: settings.planes,
-                    ring: settings.ring,
+                    pipelining: settings.pipelining,
                 },
             )?,
             keys: PlaneFragmentKeyGradientRoutine.prepare(
@@ -116,7 +116,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
                 &PlaneFragmentKeyGradientRoutineSettings {
                     microkernel: settings.key_gradient,
                     planes: settings.planes,
-                    ring: settings.ring,
+                    pipelining: settings.pipelining,
                 },
             )?,
         })

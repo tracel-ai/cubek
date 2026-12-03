@@ -1,3 +1,5 @@
+use cubecl::tile::launch::{CopyEngine, MoveFill};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 
 /// A kernel's performance, estimated: what the kernel a routine prepared asks of a device,
@@ -47,9 +49,11 @@ pub struct CubeStaging {
     pub writes: Vec<GlobalStream>,
     /// Stages one cube walks.
     pub stages: u64,
-    /// Stages one cube holds at once: one where it loads a stage only once the last is computed,
-    /// more where it loads ahead.
-    pub stages_in_flight: u32,
+    /// Slots its ring holds in shared memory ([`RingShape::slot_count`]): one where it loads a
+    /// stage only once the last is computed, more where stages loaded ahead wait in slots.
+    ///
+    /// [`RingShape::slot_count`]: cubecl::tile::stage::RingShape::slot_count
+    pub slot_count: u32,
     /// Atomic adds into shared memory one cube issues as it drains.
     pub drain_atomics: u64,
     /// Bytes one cube reads from shared memory over its walk: every plane's reads of what the
@@ -59,6 +63,40 @@ pub struct CubeStaging {
     /// Bytes one cube writes into shared memory over its walk: what it stages there, and what
     /// its units exchange through it.
     pub shared_writes: u64,
+    /// Stages in flight while one is computed, the computed one included: what interleaves the
+    /// loads with the work. One for every kernel that stages nothing.
+    pub pipelining: Pipelining,
+    /// The engine of the loads the units wait on: the units where they fill any operand of the
+    /// stage ([`StagedOperand::stage_engine`]), and for every kernel that stages nothing.
+    ///
+    /// [`StagedOperand::stage_engine`]: crate::microkernel::StagedOperand::stage_engine
+    pub engine: CopyEngine,
+    /// What the fill computes on what it reads before the stage holds it, its operands'
+    /// costliest ([`StagedOperand::stage_fill`]): as stored for every kernel that stages nothing.
+    ///
+    /// [`StagedOperand::stage_fill`]: crate::microkernel::StagedOperand::stage_fill
+    pub fill: MoveFill,
+}
+
+impl CubeStaging {
+    /// The share of the time a worker's streams of work could hide behind one another that this
+    /// walk's loads let them hide ([`engine`](Self::engine), [`pipelining`](Self::pipelining)):
+    /// an engine moving memory to memory runs beside the units' arithmetic; the units' own loads
+    /// overlap only as far as the scheduler and the compiler interleave them, and a stage loaded
+    /// ahead into registers is one the compiler is told to load ahead.
+    ///
+    /// Provisional: the two loads by units are fit on f16 matmuls of one NVIDIA (L4) and one AMD
+    /// (Radeon 8060S) device, every [`fill`](Self::fill) with the one stored as it is; the
+    /// engines are not yet measured and stand at full overlap, one stage in flight included,
+    /// whose loads are waited as soon as they are issued.
+    pub fn overlap(&self) -> f64 {
+        match (self.engine, self.pipelining.stage_count()) {
+            // The units issue a matrix load's reads themselves, as they issue their own copies.
+            (CopyEngine::Units | CopyEngine::LoadMatrix, 1) => 0.3,
+            (CopyEngine::Units | CopyEngine::LoadMatrix, _) => 0.9,
+            (CopyEngine::AsyncCopy | CopyEngine::Tma, _) => 1.0,
+        }
+    }
 }
 
 /// Bytes one cube moves through one operand, and the stretch of them a plane touches contiguously.
@@ -81,6 +119,15 @@ pub struct UnitWork {
 }
 
 impl UnitWork {
+    /// 32-bit registers one unit addresses: what it holds past them, the compiler spills to
+    /// memory.
+    pub const ADDRESSED_REGISTERS: u32 = 256;
+
+    /// Whether it holds more registers than a unit addresses, so that the compiler spills some.
+    pub fn spills(&self) -> bool {
+        self.registers > Self::ADDRESSED_REGISTERS
+    }
+
     /// This work and `other` held by one unit at once, as a microkernel built from two runs them
     /// one after the other within each step: their registers added, on the instruction both run.
     pub fn beside(self, other: UnitWork) -> UnitWork {
@@ -102,4 +149,49 @@ pub enum ArithmeticInstruction {
     Vector,
     /// A matrix instruction a plane issues together.
     Matrix,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staging(engine: CopyEngine, pipelining: Pipelining) -> CubeStaging {
+        CubeStaging {
+            operations: 0.0,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            stages: 1,
+            slot_count: 1,
+            drain_atomics: 0,
+            shared_reads: 0,
+            shared_writes: 0,
+            pipelining,
+            engine,
+            fill: MoveFill::AsStored,
+        }
+    }
+
+    #[test]
+    fn loads_by_units_one_stage_at_a_time_overlap_least() {
+        let single = staging(CopyEngine::Units, Pipelining::SINGLE).overlap();
+        let double = staging(CopyEngine::Units, Pipelining::DOUBLE).overlap();
+        assert!(single < double);
+    }
+
+    #[test]
+    fn loads_by_units_overlap_alike_past_one_stage() {
+        assert_eq!(
+            staging(CopyEngine::Units, Pipelining::TRIPLE).overlap(),
+            staging(CopyEngine::Units, Pipelining::DOUBLE).overlap()
+        );
+    }
+
+    #[test]
+    fn an_engine_overlaps_fully() {
+        assert_eq!(staging(CopyEngine::Tma, Pipelining::SINGLE).overlap(), 1.0);
+        assert_eq!(
+            staging(CopyEngine::AsyncCopy, Pipelining::DOUBLE).overlap(),
+            1.0
+        );
+    }
 }

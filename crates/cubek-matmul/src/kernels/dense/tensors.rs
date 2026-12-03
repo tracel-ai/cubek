@@ -1325,8 +1325,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
 
     /// Both inputs under `launcher`, beside `out`: each packed one as one tile of its words under
     /// its scales, each float one restated over the block-split space, each moved into the stages
-    /// as the microkernel says ([`delivery`](MatmulMicrokernel::delivery),
-    /// [`words_delivery`](MatmulMicrokernel::words_delivery)).
+    /// by the engine the tile picks for it.
     fn bind_packed_inputs<Mk: MatmulMicrokernel, SM, O>(
         &self,
         launcher: Launcher,
@@ -1350,7 +1349,6 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                 .dimensions(&dimensions)
                 .batches(&batches)
                 .vectorize(width)
-                .delivery(blueprint.microkernel.delivery())
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)
                 .map(Bound::arg)
@@ -1379,7 +1377,6 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                     false => blueprint.microkernel.block_scales(),
                 },
                 outer_scale,
-                blueprint.microkernel.words_delivery(),
             ),
         };
         let [lhs_read, rhs_read] = self.planned_reads(blueprint.microkernel.planned_space());
@@ -1699,10 +1696,9 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         })?;
         let (batch_dimensions, widths) = (self.batch_dimensions(), blueprint.widths);
         let lhs_batches = self.batches_of(MatmulOperand::Lhs, batch_dimensions.clone());
-        let delivery = blueprint.microkernel.delivery();
         let decoded = blueprint.microkernel.decoded_stage();
         let source = |tensor: &PlainTensor, dimensions: &'static [Dimension]| {
-            Self::float_arg(&launcher, tensor, dimensions, decoded).delivery(delivery)
+            Self::float_arg(&launcher, tensor, dimensions, decoded)
         };
         let orders = blueprint.microkernel.orders();
         // A stack is labelled, not batched: its slabs are the dimension an entry picks along.
@@ -1712,9 +1708,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
             .and_then(|table| table.index().dimension())
             .map(|(stacked, _)| [stacked, K, N]);
         let rhs_source = match &stack_dimensions {
-            Some(dimensions) => {
-                Self::float_arg(&launcher, rhs, dimensions, decoded).delivery(delivery)
-            }
+            Some(dimensions) => Self::float_arg(&launcher, rhs, dimensions, decoded),
             None => source(rhs, &[K, N]).batches(&batch_dimensions),
         };
         let lhs = match self.placement(MatmulOperand::Lhs) {
@@ -1750,7 +1744,6 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         let decoded = blueprint.microkernel.decoded_stage();
         Ok(
             Self::float_arg(launcher, &lhs.pool_of_rows(), &dimensions, decoded)
-                .delivery(blueprint.microkernel.delivery())
                 .vectorize(blueprint.widths.lhs)
                 .build()?
                 .arg(),

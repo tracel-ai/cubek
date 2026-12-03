@@ -11,11 +11,12 @@ use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand};
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 use cubek_std::{Hardware, UnitDispatch};
 
@@ -282,7 +283,7 @@ impl Routine for PlaneWindowConvRoutine {
         estimate.staging = Some(
             blueprint
                 .partitioning
-                .staging(&problem.elements, StageRing::SINGLE),
+                .staging(&problem.elements, Pipelining::SINGLE),
         );
         blueprint
             .microkernel

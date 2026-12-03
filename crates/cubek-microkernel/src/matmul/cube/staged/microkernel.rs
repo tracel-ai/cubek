@@ -10,14 +10,14 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::ops::matmul::Side;
 use cubecl::tile::stage::{
-    AsyncStage, AsyncStageExpand, OperandPair, Role, SlotExpand, StagedOperands, StepContractor,
+    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, SlotExpand, StagedOperands,
+    StepContractor,
 };
 use cubecl::tile::{
     Dimension, Instruction, Region, RegionExpand, Scratch, Semiring, StageStorage, Stages, Tile,
     TileExpand, Walk,
 };
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// The comptime decisions a cube's walk reads, kept apart from the microkernel's layout and output
 /// so the walk runs from these alone.
@@ -25,7 +25,8 @@ use cubek_std::microkernel::StageRing;
 pub struct CubeStagedWalk {
     pub drain: CubeStagedDrain,
     pub filling_planes: usize,
-    pub ring: StageRing,
+    /// Stages in flight while its planes contract one, that one included.
+    pub pipelining: Pipelining,
     pub scratch: Scratch,
     /// The inputs its stages hold, the other read where it lies.
     pub staged: StagedOperands,
@@ -170,7 +171,6 @@ impl CubeStagedWalk {
         let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
-        let depth = walk.ring.stages_in_flight.get();
         let mut stages = Stages::smem_factors(
             &run,
             &a,
@@ -178,12 +178,15 @@ impl CubeStagedWalk {
             walk.staged,
             walk.contracted,
             storage,
-            depth,
+            walk.pipelining,
             walk.decoded(),
         );
 
-        // Both sets drive the same ring, so both count its laps alike: `depth` stages a lap, the
-        // last lap short wherever the walk ends.
+        // Both sets drive the same ring, so both count its laps alike: a stage a slot a lap, the
+        // last lap short wherever the walk ends. Beside filling planes every stage in flight
+        // waits in a slot of its own.
+        let ring = stages.ring();
+        let depth = comptime!(ring.slot_count);
         let total = run.total();
         let laps = total.div_ceil(depth);
 
@@ -416,7 +419,6 @@ pub fn cube_staged_sum_microkernel(
     #[comptime] walk: CubeStagedWalk,
     #[comptime] storage: StageStorage,
 ) {
-    let in_flight = walk.ring.stages_in_flight.get();
     let mut stages = Stages::smem_factors(
         &run,
         a,
@@ -424,12 +426,12 @@ pub fn cube_staged_sum_microkernel(
         walk.staged,
         walk.contracted,
         storage,
-        in_flight,
+        walk.pipelining,
         walk.decoded(),
     );
 
     let contractor = CubeStagedStepContractor::new(sum, walk);
-    stages.walk_steps(run, walk.ring.prefetch, contractor);
+    stages.walk_steps(run, contractor);
 
     stages.free();
 }

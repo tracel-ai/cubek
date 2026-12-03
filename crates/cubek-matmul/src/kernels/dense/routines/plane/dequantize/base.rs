@@ -185,7 +185,10 @@ impl Routine for PlaneDequantizeMatmulRoutine {
                 run_bytes: (k * element) as usize,
             }],
             stages: 1,
-            stages_in_flight: 1,
+            slot_count: 1,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         });
         blueprint

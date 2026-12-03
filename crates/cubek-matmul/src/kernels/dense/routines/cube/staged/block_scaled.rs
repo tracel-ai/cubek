@@ -33,21 +33,21 @@
 //! the same bytes, so the boxes that keep it fed are not the float product's, and the float tables
 //! race none of them.
 
-use super::base::CubeStagedMatmulRoutineBlueprint;
-use crate::kernels::{
-    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings, MatmulRoutine, MatmulRoutineProblem,
-    MatmulView,
-};
+use super::base::{self, CubeStagedMatmulRoutineBlueprint};
+use crate::kernels::{CubeStagedMatmulRoutine, MatmulRoutine, MatmulRoutineProblem, MatmulView};
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::space::CubeOrder;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
-use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::cube::{
+    CubeStagedFill, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
+};
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::StageRing;
 use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
 
@@ -60,14 +60,8 @@ pub(crate) struct StagedShape {
     pub(crate) steps: (usize, usize, usize),
     pub(crate) planes: (usize, usize),
     pub(crate) planes_along_k: usize,
-    pub(crate) ring: StageRing,
+    pub(crate) pipelining: Pipelining,
 }
-
-/// Four stages in flight, each filled in its slot.
-pub(crate) const QUAD: StageRing = StageRing {
-    stages_in_flight: NonZeroUsize::new(4).expect("four stages"),
-    ..StageRing::DOUBLE
-};
 
 /// Registers the compiler adds around a plane's lower bound
 /// ([`registers_per_unit`](cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel::registers_per_unit)):
@@ -105,11 +99,18 @@ where
             let setting = settings(microkernel);
             // The product a setting is fitted on states none of the buffers the engines read, so
             // where its own engine refuses it, its box is fitted as the units fill it.
-            let by_units = CubeStagedMatmulRoutineSettings::on_grid(microkernel);
             if !listed.contains(&setting)
                 && fits(&region, &inputs, &microkernel, |problem| {
                     R::prepare(hw, problem, &setting)
-                        .or_else(|_| CubeStagedMatmulRoutine::prepare(hw, problem, &by_units))
+                        .or_else(|_| {
+                            base::prepare_filled(
+                                hw,
+                                problem,
+                                &microkernel,
+                                CubeOrder::RowMajor,
+                                CubeStagedFill::BY_UNITS,
+                            )
+                        })
                         .ok()
                 })
             {
@@ -232,7 +233,7 @@ fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMicrokernelSet
         },
         planes: MatmulPlaneLayout::new(shape.planes.0, shape.planes.1),
         planes_along_k: NonZeroUsize::new(shape.planes_along_k).expect("at least one plane"),
-        ring: shape.ring,
+        pipelining: shape.pipelining,
         ..CubeStagedMicrokernelSettings::DEFAULT
     }
 }

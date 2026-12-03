@@ -3,12 +3,14 @@
 
 use crate::kernels::AttentionBackwardProblem;
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::space::ComputeScope;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::attention::{D, DV, G, Q, S};
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, StageRing};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 use cubek_std::routine::EstimatedProblem;
 
 /// The problem's arithmetic is its five products on every pair of a query and a key — the score
@@ -122,8 +124,8 @@ pub(crate) struct WalkCount {
     pub owners: u64,
     /// Each dimension the owner walks and the extent one step of it covers.
     pub steps: Vec<(Dimension, usize)>,
-    /// Steps an owner holds at once.
-    pub stages_in_flight: u32,
+    /// Steps in flight while an owner computes one, that one included.
+    pub pipelining: Pipelining,
     /// Arithmetic operations one owner performs.
     pub operations: u64,
     pub reads: Vec<WalkStream>,
@@ -172,7 +174,7 @@ impl WalkCount {
             owner,
             owners,
             steps: vec![(S, seq_kv)],
-            stages_in_flight: 1,
+            pipelining: Pipelining::SINGLE,
             reads: [
                 Operand::Query,
                 Operand::Key,
@@ -214,7 +216,7 @@ impl WalkCount {
             owner,
             owners,
             steps: vec![(Q, seq_q), (G, 1)],
-            stages_in_flight: 1,
+            pipelining: Pipelining::SINGLE,
             reads: [
                 Operand::Query,
                 Operand::Key,
@@ -256,7 +258,7 @@ impl WalkCount {
             owner,
             owners,
             steps: Vec::new(),
-            stages_in_flight: 1,
+            pipelining: Pipelining::SINGLE,
             reads: vec![once(Operand::Out), once(Operand::OutGradient)],
             writes: vec![once(Operand::Delta)],
             sharing: None,
@@ -284,17 +286,17 @@ impl WalkCount {
             owner,
             owners,
             steps: Vec::new(),
-            stages_in_flight: 1,
+            pipelining: Pipelining::SINGLE,
             reads: stream(AttentionBackwardProblem::SUM),
             writes: stream(problem.element),
             sharing: None,
         }
     }
 
-    /// This walk with its owners staging as `sharing` says, holding the stages of `ring`.
-    pub fn staged(self, ring: &StageRing, sharing: WalkSharing) -> Self {
+    /// This walk with its owners staging as `sharing` says, `pipelining` of their stages in flight.
+    pub fn staged(self, pipelining: &Pipelining, sharing: WalkSharing) -> Self {
         Self {
-            stages_in_flight: ring.stages_in_flight.get() as u32,
+            pipelining: *pipelining,
             sharing: Some(sharing),
             ..self
         }
@@ -367,8 +369,13 @@ impl WalkCount {
             writes: self.writes.iter().map(stream).collect(),
             reads,
             stages,
-            stages_in_flight: self.stages_in_flight,
+            // Every stage in flight counted in a slot of its own: the estimate knows no device to
+            // judge a ring held in registers by.
+            slot_count: self.pipelining.stage_count() as u32,
             drain_atomics,
+            pipelining: self.pipelining,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
             shared_reads,
             shared_writes,
         });
@@ -554,7 +561,7 @@ mod tests {
         let (hw, problem) = (h100(), problem());
         let settings = CubeStagedKeyWalkSettings {
             microkernel: CubeKeyGradientMicrokernelSettings::DEFAULT,
-            ring: cubek_std::microkernel::StageRing::SINGLE,
+            pipelining: cubecl::tile::stage::Pipelining::SINGLE,
         };
         let sums = CubeStagedKeyGradientSumRoutine
             .prepare(&hw, &problem, &settings)

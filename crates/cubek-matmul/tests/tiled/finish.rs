@@ -10,10 +10,9 @@ use cubecl::tile::launch::{
 use cubecl::tile::{Partitioning, Region, Tile};
 use cubecl::zspace::shape;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaFillerMatmulRoutine, CubeStagedTmaMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -163,9 +162,7 @@ fn every_routine_finishes_every_unit() {
         finishes(PlaneShuffleMatmulRoutine, FEW_ROWS),
         finishes(CubeShuffleMatmulRoutine, FEW_ROWS),
         finishes(CubeStagedMatmulRoutine, MANY_ROWS),
-        finishes(CubeStagedAsyncCopyMatmulRoutine, MANY_ROWS),
-        finishes(CubeStagedTmaMatmulRoutine, MANY_ROWS),
-        finishes(CubeStagedTmaFillerMatmulRoutine, MANY_ROWS),
+        finishes(CubeStagedFillerMatmulRoutine, MANY_ROWS),
         finishes(CubeStagedWgmmaMatmulRoutine, MANY_ROWS),
         finishes(HypercubeLastArrivalMatmulRoutine, MANY_ROWS),
     ];

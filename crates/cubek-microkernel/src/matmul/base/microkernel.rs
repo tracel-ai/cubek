@@ -1,13 +1,12 @@
 use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::Levels;
-use cubecl::tile::launch::Delivery;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::microkernel::Microkernel;
 
 /// A microkernel of every matmul product: handed a [`MatmulWorkItem`], and read by a routine for
-/// the order it binds each operand in and how it moves its stages. A cube microkernel that stages
+/// the order it binds each operand in and whether it binds tensor maps for the TMA engine. A cube microkernel that stages
 /// is handed the space its cube covers ([`MatmulCubeSpace`](crate::matmul::cube::MatmulCubeSpace));
 /// a cube shuffle, a plane or a unit one reads only its own tiling, so its
 /// `CubeSpace` is `()`.
@@ -20,12 +19,6 @@ pub trait MatmulMicrokernel:
     /// The order it reads each operand's tiles in, which the launch binds the operand in.
     fn orders(&self) -> MatmulOperands<BindingOrder>;
 
-    /// How the lhs and the rhs it binds are moved into its stages, which the launch states on
-    /// both: [`SyncPerUnit`](Delivery::SyncPerUnit) for one that stages nothing.
-    fn delivery(&self) -> Delivery {
-        Delivery::SyncPerUnit
-    }
-
     /// Whether the launch masks the writes of an output laid as `out` says, for a microkernel
     /// whose store would otherwise write cells the layout places elsewhere.
     fn masks_output(&self, _out: MatmulLayout) -> bool {
@@ -36,17 +29,6 @@ pub trait MatmulMicrokernel:
     /// operands the launcher binds: false for one whose units move them.
     fn fills_by_tma(&self) -> bool {
         false
-    }
-
-    /// How a packed input's words are moved into its stages: as [`delivery`](Self::delivery)
-    /// moves the float inputs, except where its fill decodes them
-    /// ([`decoded_stage`](Self::decoded_stage)), which passes them through the units' registers,
-    /// where the copy engine's lines never land.
-    fn words_delivery(&self) -> Delivery {
-        match self.decoded_stage() {
-            Some(_) => Delivery::SyncPerUnit,
-            None => self.delivery(),
-        }
     }
 
     /// How it reads a packed input's block scales, which the launch binds them as:
