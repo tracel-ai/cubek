@@ -126,6 +126,9 @@ pub(crate) struct WalkCount {
     pub steps: Vec<(Dimension, usize)>,
     /// Steps an owner holds at once.
     pub stages_in_flight: u32,
+    /// Where the next step waits while this one is computed: its slot, or the registers or step
+    /// ahead its ring holds it in.
+    pub prefetch: Prefetch,
     /// Arithmetic operations one owner performs.
     pub operations: u64,
     pub reads: Vec<WalkStream>,
@@ -175,6 +178,7 @@ impl WalkCount {
             owners,
             steps: vec![(S, seq_kv)],
             stages_in_flight: 1,
+            prefetch: Prefetch::InSlots,
             reads: [
                 Operand::Query,
                 Operand::Key,
@@ -217,6 +221,7 @@ impl WalkCount {
             owners,
             steps: vec![(Q, seq_q), (G, 1)],
             stages_in_flight: 1,
+            prefetch: Prefetch::InSlots,
             reads: [
                 Operand::Query,
                 Operand::Key,
@@ -259,6 +264,7 @@ impl WalkCount {
             owners,
             steps: Vec::new(),
             stages_in_flight: 1,
+            prefetch: Prefetch::InSlots,
             reads: vec![once(Operand::Out), once(Operand::OutGradient)],
             writes: vec![once(Operand::Delta)],
             sharing: None,
@@ -287,6 +293,7 @@ impl WalkCount {
             owners,
             steps: Vec::new(),
             stages_in_flight: 1,
+            prefetch: Prefetch::InSlots,
             reads: stream(AttentionBackwardProblem::SUM),
             writes: stream(problem.element),
             sharing: None,
@@ -297,6 +304,7 @@ impl WalkCount {
     pub fn staged(self, ring: &StageRing, sharing: WalkSharing) -> Self {
         Self {
             stages_in_flight: ring.stages_in_flight.get() as u32,
+            prefetch: ring.prefetch,
             sharing: Some(sharing),
             ..self
         }
@@ -374,7 +382,7 @@ impl WalkCount {
             shared_reads,
             shared_writes,
             delivery: Delivery::SyncPerUnit,
-            prefetch: Prefetch::InSlots,
+            prefetch: self.prefetch,
             fill: StageFill::AsStored,
         });
     }
@@ -550,6 +558,35 @@ mod tests {
         let query_rows = (problem.num_kv_heads * problem.group * problem.seq_q) as u64;
         assert_eq!(key_reads(1), query_rows * keys, "a query a unit");
         assert_eq!(key_reads(2), query_rows / 2 * keys, "two queries a unit");
+    }
+
+    /// A key walk holding its next stage in registers states that prefetch, which lets its loads
+    /// hide behind its products as a ring filled in its slots does not.
+    #[test]
+    fn a_key_walk_states_its_rings_prefetch() {
+        let (hw, problem) = (h100(), problem());
+        let prefetch = |ring: cubek_std::microkernel::StageRing| {
+            let settings = CubeStagedKeyWalkSettings {
+                microkernel: CubeKeyGradientMicrokernelSettings::DEFAULT,
+                ring,
+            };
+            let walk = CubeStagedKeyGradientSumRoutine
+                .prepare(&hw, &problem, &settings)
+                .unwrap();
+            let estimate = CubeStagedKeyGradientSumRoutine.estimate(&problem, &walk);
+            (
+                walk.shared_memory.prefetch,
+                estimate.staging.unwrap().prefetch,
+            )
+        };
+        let through_registers =
+            prefetch(cubek_std::microkernel::StageRing::SINGLE_THROUGH_REGISTERS);
+        assert_eq!(
+            through_registers,
+            (Prefetch::InRegisters, Prefetch::InRegisters)
+        );
+        let in_slots = prefetch(cubek_std::microkernel::StageRing::DOUBLE);
+        assert_eq!(in_slots, (Prefetch::InSlots, Prefetch::InSlots));
     }
 
     /// Only the cubes on a group's first head cast the keys' sums, so the cast reads each sum

@@ -182,6 +182,41 @@ fn every_setting_prepares_or_declines_by_name() {
     }
 }
 
+/// A cube's estimate states where its ring holds the next stage, so that a setting holding it
+/// in registers is not estimated as one filling its slots: each ring a setting asks for, on every
+/// catalog problem it prepares.
+#[test]
+fn every_setting_states_its_rings_prefetch() {
+    use cubek_std::microkernel::StageRing;
+
+    let hw = nvidia();
+    let rings = [
+        StageRing::DOUBLE,
+        StageRing::DOUBLE_THROUGH_REGISTERS,
+        StageRing::SINGLE_STEP_AHEAD,
+    ];
+    for ring in rings {
+        let mut settings = settings::F2X2_P2X2_T16;
+        settings.microkernel = settings.microkernel.ringed(ring);
+        let mut prepared = 0;
+        for (name, problem) in staged_problems() {
+            let Ok((blueprint, grid)) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            CubeStagedConvRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+            let stated = estimate.staging.expect("a staging").prefetch;
+            assert_eq!(
+                stated, blueprint.microkernel.ring.prefetch,
+                "{settings} on {name}"
+            );
+            prepared += 1;
+        }
+        assert!(prepared > 0, "{settings}: no problem prepares");
+    }
+}
+
 /// A cube's estimate holds the staging its partitioning places, and the cubes perform at least
 /// what the problem asks.
 #[test]

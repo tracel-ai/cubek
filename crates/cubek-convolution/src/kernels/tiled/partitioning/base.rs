@@ -4,7 +4,6 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::Delivery;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
-use cubecl::tile::stage::Prefetch;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Dimension, Partitioning, Space, StageOrder, StageStorage};
 use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
@@ -169,7 +168,7 @@ impl ConvPartitioning {
 
     /// What one cube moves and computes: the cube's box of the output read over the whole
     /// contraction and written once, the cells its edge cuts short counted as spent, its stages
-    /// held in `ring`.
+    /// held in `ring`, the next one waiting where `ring` prefetches it.
     pub fn staging(&self, elements: &MatmulOperands<ElemType>, ring: StageRing) -> CubeStaging {
         let boxes = self.boxes();
         let stream = |operand: MatmulOperand| {
@@ -189,7 +188,7 @@ impl ConvPartitioning {
             stages_in_flight: ring.stages_in_flight.get() as u32,
             drain_atomics: 0,
             delivery: Delivery::SyncPerUnit,
-            prefetch: Prefetch::InSlots,
+            prefetch: ring.prefetch,
             fill: StageFill::AsStored,
         }
     }
