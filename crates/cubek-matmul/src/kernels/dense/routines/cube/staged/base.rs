@@ -603,7 +603,7 @@ pub(crate) fn widths_in_blocks(
                     Some(_) => packing.operand.read_values().min(widest),
                     None => microkernel
                         .plane
-                        .decoding_run()
+                        .decoding_run(hw)
                         .map_or(widest, |run| widest.min(run)),
                 },
                 None => float_width_in_blocks(problem, &blocks, partitioning, operand, widest),
