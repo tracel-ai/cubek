@@ -1,15 +1,15 @@
 //! A packed weight against a float activation.
 
 use core::num::NonZeroUsize;
+use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
-    PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule, PlaneShuffleMatmulRoutine,
 };
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
-use cubek_std::microkernel::StageRing;
+use cubek_std::routine::Routine;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
@@ -87,8 +87,8 @@ fn the_split_k_answers_a_decode_step() {
 }
 
 /// A packed weight against a `bf16` activation at a prompt's rows, as a 4-bit model's prefill runs
-/// a projection, at every packed setting of the routines staging it, the units', the copy
-/// engine's and the hypercube's: NVFP4, MXFP4 and MXFP8, at a whole box and at rows and columns no box
+/// a projection, at every packed setting of the routines staging it, the cube staged one's and
+/// the hypercube's: NVFP4, MXFP4 and MXFP8, at a whole box and at rows and columns no box
 /// divides. Every box reads the weight as widely as its stage, its window and its units' runs
 /// hold whole: MXFP4's four 32-wide blocks once staged 128 of `K` a step, and on an RTX PRO 6000
 /// the boxes leading NVFP4 outgrew shared memory on MXFP4 alone; the copy engine's boxes staged
@@ -122,11 +122,6 @@ fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
         Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => staged.check(cases),
         Some(_) => staged.check_some(cases),
     }
-    let async_copy = ByRoutine::new(CubeStagedAsyncCopyMatmulRoutine, Declines::AsItStates);
-    async_copy.check(async_copy.at(
-        CubeStagedAsyncCopyMatmulRoutine.packed_settings(async_copy.hw()),
-        &products,
-    ));
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     let cases = hypercube.at(
         HypercubeLastArrivalMatmulRoutine.packed_settings(hypercube.hw()),
@@ -161,10 +156,36 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
                 PlaneFragmentMicrokernelSettings::grid(4, 4, 1),
                 MatmulPlaneLayout::new(4, 2),
             )
-            .ringed(StageRing::DOUBLE),
+            .pipelined(Pipelining::DOUBLE),
         },
         cubes_per_worker: NonZeroUsize::MIN,
     };
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     hypercube.check(hypercube.at([settings], &[product]));
+}
+
+/// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting with
+/// more than one stage in flight, whose waiting stages the tile holds in registers where the units
+/// fill them: the weight's block scales are read one at a time,
+/// which the register fetch holds a word each. Such a fill was once taken for a converted one and
+/// filled its slots in place, so the setting compiled the kernel without a prefetch; this checks
+/// the kernel that holds the packed loads in registers answers.
+#[test]
+fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 7,
+        },
+    );
+    let products = [
+        weight.clone().m(33).n(96).k(1024),
+        weight.m(200).n(288).k(512),
+    ];
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let prefetching = CubeStagedMatmulRoutine::settings(staged.hw())
+        .into_iter()
+        .filter(|settings| settings.microkernel.pipelining.stage_count() > 1);
+    staged.check(staged.at(prefetching, &products));
 }

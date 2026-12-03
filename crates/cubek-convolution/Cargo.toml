@@ -42,6 +42,7 @@ half = { workspace = true, features = ["bytemuck"] }
 serde = { workspace = true }
 
 [dev-dependencies]
+cubecl-ir = { workspace = true, features = ["amd"] }
 cubek-convolution = { path = ".", features = ["benchmarks"] }
 cubek-test-utils = { workspace = true }
 

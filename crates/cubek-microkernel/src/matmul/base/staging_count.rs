@@ -1,8 +1,10 @@
 use crate::matmul::{MatmulOperand, MatmulOperands, MatmulStage, MatmulWorkItem};
 use cubecl::tile::Space;
+use cubecl::tile::launch::{CopyEngine, MoveFill};
+use cubecl::tile::stage::{Pipelining, RingShape};
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, StageRing};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 
 /// How a kernel's cubes stage their boxes through `K`, as the component that places the stage's
 /// reads states it: a staged cube for its ring, a routine for its own planes' or units' steps.
@@ -13,8 +15,10 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, StageRin
 pub struct MatmulStagingCount {
     /// Elements of `K` one stage covers.
     pub depth: usize,
-    /// Stages a cube holds at once.
-    pub stages_in_flight: u32,
+    /// Slots a cube's ring holds in shared memory.
+    pub slot_count: u32,
+    /// Stages in flight while one is contracted, that one included.
+    pub pipelining: Pipelining,
     /// Elements of each operand a plane touches contiguously over the cube's walk: a line a later
     /// stage finishes reading is one the cache still holds.
     pub runs: MatmulOperands<usize>,
@@ -24,23 +28,34 @@ pub struct MatmulStagingCount {
     pub readers: MatmulOperands<u64>,
     /// Atomic adds into shared memory one cube issues as it drains.
     pub drain_atomics: u64,
+    /// The engine of the loads the units wait on: the units' own unless the cube's operands are
+    /// moved by another.
+    pub engine: CopyEngine,
+    /// What the fill computes on what it reads before the stage holds it: a copy unless the
+    /// cube's operands say otherwise.
+    pub fill: MoveFill,
 }
 
 impl MatmulStagingCount {
-    /// What a cube staging the space `cube_space` through `ring` a step of `stage` at a time
-    /// counts, bound in the order `orders` says: both operands read once a cube, in runs along
-    /// their contiguous dimension over the whole walk, and the output written once in runs of
-    /// `out_run` elements.
+    /// What a cube staging the space `cube_space` through a ring laid out as `ring` a step of
+    /// `stage` at a time counts, bound in the order `orders` says: both operands read once a cube,
+    /// in runs along their contiguous dimension over the whole walk, and the output written once
+    /// in runs of `out_run` elements, its stages filled by the units' own loads copying what they
+    /// read.
     pub fn new(
         cube_space: &Space,
         stage: &MatmulStage,
         orders: MatmulOperands<BindingOrder>,
-        ring: &StageRing,
+        ring: RingShape,
         out_run: usize,
     ) -> Self {
         Self {
             depth: stage.extent(K),
-            stages_in_flight: ring.stages_in_flight.get() as u32,
+            slot_count: ring.slot_count as u32,
+            pipelining: Pipelining {
+                in_flight_stage_count: core::num::NonZeroUsize::new(ring.in_flight)
+                    .expect("a ring holds a stage in flight"),
+            },
             runs: MatmulOperands {
                 lhs: stage.walk_run(cube_space, MatmulOperand::Lhs, orders),
                 rhs: stage.walk_run(cube_space, MatmulOperand::Rhs, orders),
@@ -52,6 +67,8 @@ impl MatmulStagingCount {
                 out: 1,
             },
             drain_atomics: 0,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
         }
     }
 
@@ -78,8 +95,11 @@ impl MatmulStagingCount {
             reads,
             writes,
             stages: self.stages(cube_space),
-            stages_in_flight: self.stages_in_flight,
+            slot_count: self.slot_count,
             drain_atomics: self.drain_atomics,
+            pipelining: self.pipelining,
+            engine: self.engine,
+            fill: self.fill,
         });
     }
 

@@ -8,15 +8,16 @@ use crate::kernels::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::cube::{CubeStagedDelivery, MatmulCubeWrite};
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{KB, KI};
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 use std::borrow::Cow;
 
@@ -120,7 +121,6 @@ impl HypercubeLastArrivalMatmulRoutine {
         let run = line.div_ceil(cubes) * depth;
         let extents: Vec<(Dimension, usize)> = cube
             .extents()
-            .into_iter()
             .map(|(dimension, extent)| match dimension == walked {
                 true => (dimension, run),
                 false => (dimension, extent),
@@ -144,9 +144,8 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
 
     /// A star off the default: one and two cubes a worker, a second stage in flight, and the
     /// staged cube's box two instruction steps of `K` a stage, both boxes its microkernel lists
-    /// ([`HypercubeStagedMicrokernel::settings`]); then the default's box with its next stage
-    /// held in registers, beside a second stage on two and four cubes a worker and beside a
-    /// single one on two. Nothing where one
+    /// ([`HypercubeStagedMicrokernel::settings`]); then the default's box with a second stage in
+    /// flight on two and four cubes a worker. Nothing where one
     /// cube's stores do not reach another within a launch, or where the device does not say how
     /// many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -159,20 +158,15 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             ..lead
         });
         let boxes = [
-            HypercubeStagedMicrokernelSettings::CUBE_BOX.ringed(StageRing::DOUBLE),
+            HypercubeStagedMicrokernelSettings::CUBE_BOX.pipelined(Pipelining::DOUBLE),
             HypercubeStagedMicrokernelSettings::CUBE_BOX_DEEP,
         ]
         .map(|microkernel| Self::Settings {
             microkernel,
             ..lead
         });
-        let prefetched = [
-            (StageRing::DOUBLE_THROUGH_REGISTERS, 2),
-            (StageRing::DOUBLE_THROUGH_REGISTERS, 4),
-            (StageRing::SINGLE_THROUGH_REGISTERS, 2),
-        ]
-        .map(|(ring, cubes)| Self::Settings {
-            microkernel: lead.microkernel.ringed(ring),
+        let prefetched = [2, 4].map(|cubes| Self::Settings {
+            microkernel: lead.microkernel.pipelined(Pipelining::DOUBLE),
             cubes_per_worker: NonZeroUsize::new(cubes).unwrap(),
         });
         [lead]
@@ -271,7 +265,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         };
         problem.check_block_scales(
             microkernel.block_scales(),
-            microkernel.cube.fill.delivery == CubeStagedDelivery::Tma,
+            microkernel.cube.fill.engine == cubecl::tile::launch::CopyEngine::Tma,
         )?;
         if microkernel.cube.walk().decoded().is_some() {
             view.check_reads(hw)?;
@@ -407,10 +401,8 @@ impl MatmulRoutine<HypercubeStagedMicrokernel, StageStorage> for HypercubeLastAr
 mod tests {
     use super::*;
     use cubecl::features::MmaConfig;
-    use cubecl::ir::{
-        CoordinatePart, ElemType, ElementIndex, ElementPositions, FloatKind, FragmentPositions,
-        OperandFact,
-    };
+    use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+    use cubecl::ir::{ElemType, FloatKind, FragmentPositions, MmaLanes};
     use cubecl::tile::space::ComputeScope;
     use cubek_microkernel::matmul::MatmulLayout;
     use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
@@ -440,7 +432,7 @@ mod tests {
     #[test]
     fn declines_the_plane_group_mma() {
         use cubecl::features::{WgmmaConfig, WgmmaElems};
-        use cubek_std::microkernel::StageRing;
+        use cubecl::tile::stage::Pipelining;
 
         let hw = devices::offering_wgmma(
             offering(devices::h100()),
@@ -469,7 +461,7 @@ mod tests {
                 holder: ComputeScope::MMA_PLANE_GROUP,
                 ..cube.plane
             },
-            ring: StageRing::DOUBLE,
+            pipelining: Pipelining::DOUBLE,
             ..cube
         };
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
@@ -583,15 +575,11 @@ mod tests {
         );
     }
 
-    /// `hw` with its target's lanes holding an accumulator's cells where `positions` places them,
-    /// stating them or hiding them as `stated` says.
-    fn holding(
-        mut hw: Hardware,
-        positions: ElementPositions,
-        stated: FragmentPositions,
-    ) -> Hardware {
+    /// `hw` with its target's lanes placed as `lanes` places them, its fragments' cells stated or
+    /// hidden as `stated` says.
+    fn holding(mut hw: Hardware, lanes: MmaLanes, stated: FragmentPositions) -> Hardware {
         let mut target = (*hw.target).clone();
-        target.mma.element_positions = OperandFact::new(move |_, _, _| Some(positions.clone()));
+        target.mma.lanes = lanes;
         target.mma.fragment_positions = stated;
         hw.target = std::sync::Arc::new(target);
         hw
@@ -600,34 +588,22 @@ mod tests {
     /// The slots the cubes merge in, and the output, are as wide as the lines the tile writes the
     /// `f32` sum in: where the target hides its fragments' cells, which bounce; where a lane holds
     /// eight cells of a row, as on RDNA4; and where each lane holds a column, as on RDNA3, whose
-    /// lines the tile regroups across lanes. Lanes that hold no line, alone or together, write
-    /// one cell a line.
+    /// lines the tile regroups across lanes. A target whose lanes are unstated writes one cell a
+    /// line.
     #[test]
     fn the_output_is_as_wide_as_the_lines_its_lanes_write() {
         use FragmentPositions::{AsElementPositions, Hidden};
-        let lane = CoordinatePart::of(ElementIndex::Lane);
-        let nth = CoordinatePart::of(ElementIndex::Nth);
-        let rdna3 = ElementPositions {
-            row: vec![nth.spaced_by(2), lane.in_runs_of(16)],
-            col: vec![lane.counted_over(16)],
-        };
-        let rdna4 = ElementPositions {
-            row: vec![lane.counted_over(16)],
-            col: vec![nth, lane.in_runs_of(16).spaced_by(8)],
-        };
-        let scattered = ElementPositions {
-            row: vec![lane.counted_over(16)],
-            col: vec![nth.spaced_by(2), lane.in_runs_of(16)],
-        };
+        let rdna3 = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
+        let rdna4 = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna4));
         let problem = MatmulRoutineProblem::dense(256, 4096, 4096, F16);
         let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
-        for (name, positions, stated, width) in [
-            ("hidden", rdna3.clone(), Hidden, 4),
+        for (name, lanes, stated, width) in [
+            ("hidden", rdna3, Hidden, 4),
             ("rdna4", rdna4, AsElementPositions, 4),
             ("rdna3", rdna3, AsElementPositions, 4),
-            ("scattered", scattered, AsElementPositions, 1),
+            ("unstated", MmaLanes::Unstated, AsElementPositions, 1),
         ] {
-            let hw = holding(offering(devices::strix_halo()), positions, stated);
+            let hw = holding(offering(devices::strix_halo()), lanes, stated);
             let (blueprint, _) =
                 HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
                     .expect("the routine runs here");

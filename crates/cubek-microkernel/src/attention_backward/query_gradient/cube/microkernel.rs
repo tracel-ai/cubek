@@ -2,16 +2,16 @@ use super::base::CubeQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use crate::attention_backward::{ScoreWindows, drain_scaled, stage_storage};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// One cube's queries of some heads: each plane's dot products of the output with its gradient,
 /// then its queries' gradient over the first `steps` steps of the cube's walk through `S`, each
 /// plane taking every stage with the plane microkernel's step.
 ///
 /// The cube stages its box of the query and of the output's gradient once, and the keys and values
-/// a stage at a time for all its planes, holding as many stages as `ring` says, met on
+/// a stage at a time for all its planes, as many stages in flight as `pipelining` says, met on
 /// `sync_cube`. Every tile is windowed to `cube`.
 #[cube]
 pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
@@ -28,7 +28,7 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
     steps: usize,
     scale: EA,
     #[comptime] microkernel: CubeQueryGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
 ) {
     for plane in cube.planes() {
         let mut delta = delta.at(&plane);
@@ -69,16 +69,9 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
     // The staged operands and the dot products land before any plane reads them.
     sync_cube();
 
-    let mut stages = Stages::smem(
-        &walk,
-        key,
-        value,
-        storage.clone(),
-        ring.stages_in_flight.get(),
-        None,
-    );
+    let mut stages = Stages::smem(&walk, key, value, storage.clone(), pipelining, None);
 
-    stages.walk(walk, ring.prefetch, |slot, stage| {
+    stages.walk(walk, |slot, stage| {
         slot.consume(|key, value| {
             for plane in stage {
                 PlaneQueryGradientMicrokernel::step::<EA, ES>(

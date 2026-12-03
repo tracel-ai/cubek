@@ -7,13 +7,14 @@ use crate::kernels::{
 use cubecl::features::AtomicUsage;
 use cubecl::ir::Type;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// What the hypercube routines decline on a device that cannot add `f32` atomically: the query's
 /// gradient is summed across the cubes that own its keys.
@@ -29,12 +30,12 @@ pub const ATTENTION_BACKWARD_NO_ATOMIC_ADD: Decline = Decline::Unserved {
 pub struct HypercubeKeyWalkSettings {
     pub microkernel: HypercubeKeyGradientMicrokernelSettings,
     /// How a cube holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
 }
 
 /// What a hypercube walk launches.
 pub type HypercubeKeyWalkBlueprint =
-    AttentionBackwardWalk<HypercubeKeyGradientMicrokernel, StageRing>;
+    AttentionBackwardWalk<HypercubeKeyGradientMicrokernel, Pipelining>;
 
 /// A hypercube walk, its cubes as `cubes` places them over the microkernel's tiling, one batch
 /// and key head at a time.
@@ -65,8 +66,7 @@ pub(super) fn key_walk(
     );
     let (grid, ring) = WalkStages {
         stage: problem.stage(Q, microkernel.seq_q()),
-        ring: settings.ring,
-        filling_planes: microkernel.plane_count(),
+        pipelining: settings.pipelining,
         copies: 1,
         window_bytes: microkernel.window_bytes(&item),
         body_bytes: microkernel.share_bytes(&item),

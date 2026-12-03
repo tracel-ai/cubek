@@ -9,7 +9,9 @@
 //! around one microkernel, and the launch is its own.
 //!
 //! What every family's staged walk shares, whatever operands it stages, is here too: the
-//! [`StageRing`] that holds its stages, and what a stage of each operand costs.
+//! [`RingRoom`] its stages are laid out in, and what a stage of each operand costs. How many
+//! stages are in flight is the tile's [`Pipelining`](cubecl::tile::stage::Pipelining), which every
+//! staged microkernel's settings hold.
 //!
 //! Autotune prioritizes routines, never microkernels. A routine and the microkernels under it each
 //! estimate their own part of the kernel's performance into a [`KernelEstimate`], in quantities

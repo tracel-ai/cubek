@@ -3,10 +3,10 @@
 
 use crate::kernels::test_support::{offering, qwen};
 use crate::kernels::*;
-use cubecl::tile::stage::Prefetch;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperands, Q, S};
-use cubek_std::microkernel::{StageLayout, StageRing};
+use cubek_std::microkernel::StageLayout;
 use cubek_std::routine::Routine;
 use cubek_std::{Hardware, devices};
 use std::collections::BTreeSet;
@@ -76,21 +76,16 @@ fn a_decode_step_reaches_every_split_and_step() {
     );
 }
 
-/// The cube's table reaches every other ring of stages and every other layout of a stage, each
-/// changed alone from the lead, so a race can tell whether loads in flight or a stage spread
-/// over the banks pay on a device; and a prompt's stage is small enough that a ring holding
-/// its next stage in registers keeps it there.
+/// The cube's table reaches every other count of stages in flight and every other layout of a
+/// stage, each changed alone from the lead, so a race can tell whether loads in flight or a stage
+/// spread over the banks pay on a device.
 #[test]
 fn the_cube_reaches_every_ring_and_layout() {
     let hw = offering(devices::m2_pro(), 8);
     let settings = CubeStagedAttentionRoutine::settings(&hw);
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT.microkernel;
-    for ring in [
-        StageRing::DOUBLE,
-        StageRing::SINGLE_THROUGH_REGISTERS,
-        StageRing::DOUBLE_THROUGH_REGISTERS,
-    ] {
-        let listed = CubeAttentionMicrokernelSettings { ring, ..lead };
+    for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
+        let listed = CubeAttentionMicrokernelSettings { pipelining, ..lead };
         assert!(
             settings.iter().any(|s| s.microkernel == listed),
             "{listed} is not listed"
@@ -107,16 +102,6 @@ fn the_cube_reaches_every_ring_and_layout() {
             "{listed} is not listed"
         );
     }
-    let prefetching = CubeStagedAttentionRoutineSettings {
-        microkernel: CubeAttentionMicrokernelSettings {
-            ring: StageRing::SINGLE_THROUGH_REGISTERS,
-            ..lead
-        },
-        ..CubeStagedAttentionRoutineSettings::DEFAULT
-    };
-    let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &qwen(512, 512), &prefetching)
-        .expect("the lead's box prepares on the M2");
-    assert_eq!(blueprint.microkernel.ring.prefetch, Prefetch::InRegisters);
 }
 
 /// Every setting the hypercube fragment routine lists prepares, a decode step and a prompt's

@@ -1,7 +1,7 @@
 use crate::matmul::cube::{MatmulCubeSpace, MatmulCubeWrite};
 use crate::matmul::{MatmulBuffers, MatmulDestination, MatmulOperand, MatmulStage, MatmulWorkItem};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubek_std::matmul_dimensions::{MB, NB};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
@@ -87,7 +87,7 @@ impl CubeStagedTmaStoreDecline {
             .is_multiple_of(TMA_ALIGNMENT_BYTES as u64)
         {
             Some(Self::UnalignedStart)
-        } else if Delivery::Tma
+        } else if CopyEngine::Tma
             .moves(
                 &cube_space
                     .space
@@ -111,7 +111,7 @@ impl CubeStagedStore {
             Self::Tma => {
                 let dimensions = stage.dimensions();
                 stage.extent(dimensions.m) * stage.extent(dimensions.n) * elem_bytes
-                    + Delivery::TMA_STAGE_ALIGNMENT
+                    + CopyEngine::TMA_STAGE_ALIGNMENT
             }
         }
     }

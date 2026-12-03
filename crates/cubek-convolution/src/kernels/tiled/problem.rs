@@ -11,7 +11,7 @@ use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
-    MatmulDestination, MatmulOperands, MatmulReading, MatmulRows, MatmulWorkItem,
+    MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows, MatmulWorkItem,
 };
 use cubek_std::routine::EstimatedProblem;
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,9 @@ pub struct ConvProblem {
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
     pub start_bytes: MatmulOperands<u64>,
+    /// The strides of the output's axes as the roles view it ([`ConvRoles::out_axes`]); `None` for
+    /// a dense output.
+    pub out_strides: Option<Vec<usize>>,
     /// Whether each output channel takes a value after the sum.
     pub bias: ConvBias,
     /// Whether the batch and the output positions run flattened into one dimension.
@@ -180,9 +183,16 @@ impl ConvProblem {
             sum: dtypes.acc_register,
             alignments,
             start_bytes,
+            out_strides: None,
             bias,
             flatten: ConvFlatten::Unflattened,
         }
+    }
+
+    /// This problem writing an output whose axes, as the roles view it, step by `strides`.
+    pub fn with_out_strides(mut self, strides: Vec<usize>) -> Self {
+        self.out_strides = Some(strides);
+        self
     }
 
     /// This problem with its batch and output positions flattened or not, as `flatten` says.
@@ -228,13 +238,49 @@ impl ConvProblem {
         )
     }
 
-    /// What every microkernel of this problem is handed, each operand's layout as its buffer
-    /// lies ([`ConvRoles::layouts`]).
+    /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows
+    /// are not contiguous or do not step evenly.
+    fn layouts(&self) -> MatmulOperands<MatmulLayout> {
+        let layouts = self.roles().layouts();
+        let out = match layouts.out {
+            MatmulLayout::Row if !self.out_steps_in_rows() => MatmulLayout::Strided,
+            layout => layout,
+        };
+        MatmulOperands { out, ..layouts }
+    }
+
+    /// Whether the output's innermost axis is contiguous and its rows one step apart: a phase's rows
+    /// lie a stride apart, and flattened positions cross every axis they flatten.
+    fn out_steps_in_rows(&self) -> bool {
+        let roles = self.roles();
+        if roles.phasing != ConvPhasing::Whole {
+            return false;
+        }
+        let Some(strides) = &self.out_strides else {
+            return true;
+        };
+        let flattened = match roles.flatten {
+            ConvFlatten::Unflattened => Vec::new(),
+            ConvFlatten::Flattened => roles.flattened_dimensions(),
+        };
+        let axes = roles.unflattened(&roles.out_coordinates());
+        let crossed: Vec<(usize, usize)> = axes
+            .iter()
+            .zip(strides)
+            .filter(|(axis, _)| flattened.contains(axis))
+            .map(|(&axis, &stride)| (self.extent(axis), stride))
+            .filter(|&(extent, _)| extent > 1)
+            .collect();
+        let adjoin = |pair: &[(usize, usize)]| pair[0].1 == pair[1].0 * pair[1].1;
+        strides.last() == Some(&1) && crossed.windows(2).all(adjoin)
+    }
+
+    /// What every microkernel of this problem is handed.
     pub fn work_item(&self) -> MatmulWorkItem {
         MatmulWorkItem {
             elements: self.elements,
             sum: self.sum,
-            layouts: self.roles().layouts(),
+            layouts: self.layouts(),
             blocks: None,
             rows: MatmulRows::Tiled,
             destination: MatmulDestination::Buffer,

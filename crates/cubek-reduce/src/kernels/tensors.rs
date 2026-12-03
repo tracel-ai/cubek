@@ -66,6 +66,12 @@ impl<In> ReduceTensors<In> {
     pub fn client(&self) -> &Client {
         &self.client
     }
+
+    /// Whether the output holds no element, so a launch would have nothing to write and an empty
+    /// input nothing to read.
+    pub fn is_empty(&self) -> bool {
+        self.out.shape.iter().product::<usize>() == 0
+    }
 }
 
 impl<In> ReduceTensors<In> {

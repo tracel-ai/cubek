@@ -123,6 +123,10 @@ impl Reduce {
     /// ([`ReduceTensors::checked`]), reduced by the kernel the strategy picks, given this
     /// reduction's workspace where it has one.
     ///
+    /// # Guarantees
+    ///
+    /// - Nothing is launched where the output is empty.
+    ///
     /// # Errors
     ///
     /// [`ReduceError::Declined`] with the kernel's decline where the kernel the strategy picks
@@ -130,6 +134,9 @@ impl Reduce {
     /// [`Decline::Broken`](cubecl::tile::launch::Decline::Broken) where it breaks what it
     /// prepared.
     pub fn launch(&self, tensors: ReduceTensors) -> Result<(), ReduceError> {
+        if tensors.is_empty() {
+            return Ok(());
+        }
         launch_by_strategy(self.strategy, given(self, tensors))
     }
 }

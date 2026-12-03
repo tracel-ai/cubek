@@ -115,7 +115,6 @@ impl HypercubeAttentionLaunch {
         Space::new(
             &step
                 .extents()
-                .into_iter()
                 .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
                 .collect::<Vec<_>>(),
         )
@@ -252,7 +251,6 @@ impl HypercubeAttentionLaunch {
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let served = microkernel.served(item);
-        let delivery = microkernel.delivery(&widths, item);
         let bound = |tensor: TensorBinding, element, width, dimensions: &'static [_]| {
             launcher
                 .arg(tensor, element)
@@ -265,14 +263,9 @@ impl HypercubeAttentionLaunch {
             widths.query,
             &[B, KV, G, Q, D],
         )
-        .delivery(microkernel.query_delivery(&widths, item))
         .build()?;
-        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D])
-            .delivery(delivery)
-            .build()?;
-        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV])
-            .delivery(delivery)
-            .build()?;
+        let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
+        let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
         let merge = self.merge();
         let slots = [1, 1, 1, queries, merge.slots.splits];
         let poisoned = |dims: Vec<usize>| {

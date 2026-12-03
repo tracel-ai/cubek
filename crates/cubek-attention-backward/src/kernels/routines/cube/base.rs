@@ -7,6 +7,7 @@ use crate::kernels::{
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
@@ -14,7 +15,7 @@ use cubek_microkernel::attention_backward::key_gradient::cube::{
     CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// What a cube staged walk owned by the keys is measured at, its group's heads together
 /// ([`CubeStagedKeyGradientRoutine`](super::CubeStagedKeyGradientRoutine)) or apart
@@ -23,11 +24,11 @@ use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
 pub struct CubeStagedKeyWalkSettings {
     pub microkernel: CubeKeyGradientMicrokernelSettings,
     /// How a cube holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
 }
 
 /// What a cube staged walk owned by the keys launches.
-pub type CubeStagedKeyWalkBlueprint = AttentionBackwardWalk<CubeKeyGradientMicrokernel, StageRing>;
+pub type CubeStagedKeyWalkBlueprint = AttentionBackwardWalk<CubeKeyGradientMicrokernel, Pipelining>;
 
 /// A cube staged walk owned by the keys, its cubes as `cubes` places them over the microkernel's
 /// tiling, one batch and key head at a time.
@@ -45,8 +46,7 @@ pub(super) fn key_walk(
     );
     let (grid, ring) = WalkStages {
         stage: problem.stage(Q, microkernel.seq_q()),
-        ring: settings.ring,
-        filling_planes: microkernel.plane_count(),
+        pipelining: settings.pipelining,
         copies: 1,
         window_bytes: microkernel.window_bytes(&item),
         body_bytes: 0,
@@ -71,7 +71,7 @@ pub(crate) fn key_walk_count(
     problem: &AttentionBackwardProblem,
     partitioning: &Partitioning,
     microkernel: &CubeKeyGradientMicrokernel,
-    ring: &StageRing,
+    ring: &Pipelining,
     written: KeyGradientElement,
 ) -> WalkCount {
     let planes = microkernel.plane_count();

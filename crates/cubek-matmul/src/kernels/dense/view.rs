@@ -167,7 +167,6 @@ impl<'a> MatmulView<'a> {
                 Space::new(
                     &tile
                         .extents()
-                        .into_iter()
                         .map(|(dimension, extent)| {
                             (dimension, if dimension == walked { run } else { extent })
                         })
@@ -282,7 +281,6 @@ impl<'a> MatmulView<'a> {
             Some((stacked, _)) => Space::new(
                 &tile
                     .extents()
-                    .into_iter()
                     .map(|(dimension, extent)| {
                         (dimension, if dimension == stacked { 1 } else { extent })
                     })

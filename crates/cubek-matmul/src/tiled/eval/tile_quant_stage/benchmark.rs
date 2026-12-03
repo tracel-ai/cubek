@@ -42,8 +42,15 @@ fn staged_matmul_quant_rhs(
         let scales = scales.at(&cube);
         let c = c.at(&cube);
         let steps = cube.walk();
-        let mut stages = Stages::smem(&steps, &a, &b, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(steps, |slot, step| {
+        let mut stages = Stages::smem(
+            &steps,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            stage::Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(steps, |slot, step| {
             let c_step = c.at(step);
             let scales_step = scales.at(step);
             slot.consume(|a_s, b_s| {
@@ -239,8 +246,8 @@ impl Benchmark for TileQuantStageBench {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {
