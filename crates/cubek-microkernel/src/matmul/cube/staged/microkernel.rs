@@ -430,18 +430,8 @@ pub fn cube_staged_sum_microkernel(
         walk.decoded(),
     );
 
-    // A walk staging both inputs reads none where it lies, so no step of it has a load to issue
-    // ahead: each stage is contracted whole, whatever the stages in flight.
-    if comptime!(walk.staged == StagedOperands::Both) {
-        stages.walk(run, |slot, stage| {
-            slot.consume(|a_stage, b_stage| {
-                CubeStagedWalk::contract_stage(stage, &sum.at(stage), a_stage, b_stage, walk);
-            });
-        });
-    } else {
-        let contractor = CubeStagedStepContractor::new(sum, walk);
-        stages.walk_steps(run, contractor);
-    }
+    let contractor = CubeStagedStepContractor::new(sum, walk);
+    stages.walk_steps(run, contractor);
 
     stages.free();
 }
