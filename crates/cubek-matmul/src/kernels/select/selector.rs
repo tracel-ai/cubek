@@ -83,10 +83,10 @@ pub fn select(
     measured: &dyn Fn(MatmulAutotune) -> MatmulPlan,
 ) -> Result<MatmulPlan, Decline> {
     match Inputs::of(problem, hw) {
-        Inputs::Float => float_plan(strategy, problem, measured),
+        Inputs::Float => float_plan(strategy, problem, hw, measured),
         Inputs::Streamed => packed_plan(strategy, problem, hw, measured),
         Inputs::Unread => {
-            let plan = float_plan(strategy, problem, measured)?;
+            let plan = float_plan(strategy, problem, hw, measured)?;
             Ok(Box::new(Then::new(FrameworkDequantized, plan)))
         }
     }
@@ -125,6 +125,7 @@ impl Inputs {
 fn float_plan(
     strategy: MatmulOpStrategy,
     problem: &MatmulProblem,
+    hw: &Hardware,
     measured: &dyn Fn(MatmulAutotune) -> MatmulPlan,
 ) -> Result<MatmulPlan, Decline> {
     use MatmulKernel as K;
@@ -134,15 +135,20 @@ fn float_plan(
         Autotune => Ok(measured(MatmulAutotune::new(problem))),
         // Nothing to measure: the tiled float routines are the whole pool, and which of them
         // serves a call is a question about strides, answered at the launch.
-        Heuristic(H::Tile) => Ok(Box::new(InOrder::new(vec![
-            plane_shuffle(),
-            Box::new(RoutinePlan::at(
+        Heuristic(H::Tile) => {
+            let mut plans: Vec<MatmulPlan> = Vec::with_capacity(4);
+            plans.push(plane_shuffle());
+            if crate::kernels::metal4_mpp::is_metal_hardware(hw) {
+                plans.push(crate::kernels::metal4_mpp::plan());
+            }
+            plans.push(Box::new(RoutinePlan::at(
                 CubeStagedMatmulRoutine,
                 "cube-staged@default",
                 CubeStagedMatmulRoutineSettings::DEFAULT,
-            )),
-            unit_registers_at_default(),
-        ]))),
+            )));
+            plans.push(unit_registers_at_default());
+            Ok(Box::new(InOrder::new(plans)))
+        }
         Specific(K::UnitRegisters) => Ok(unit_registers_at_default()),
         Specific(K::PlaneShuffle) => Ok(plane_shuffle()),
         Specific(K::BlockScaledTensorCores) => Err(BLOCK_SCALED_TENSOR_CORES_UNSERVED),
@@ -162,7 +168,7 @@ fn packed_plan(
     use MatmulKernelHeuristic as H;
     use MatmulOpStrategy::*;
     let decoded = || -> Result<MatmulPlan, Decline> {
-        let plan = float_plan(strategy, problem, measured)?;
+        let plan = float_plan(strategy, problem, hw, measured)?;
         Ok(Box::new(Then::new(Decoded, plan)))
     };
     // What every narrow candidate counts, which is not the trailing extent.
