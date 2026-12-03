@@ -3,8 +3,8 @@ use crate::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentRowsAl
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::stage::StagedOperands;
-use cubek_std::microkernel::{StageLayout, StageRing};
+use cubecl::tile::stage::{Pipelining, StagedOperands};
+use cubek_std::microkernel::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedMicrokernelSettings {
@@ -20,8 +20,10 @@ pub struct CubeStagedMicrokernelSettings {
     /// Which inputs it stages. Its planes read the other where it lies, each the fragments it
     /// contracts: once for each plane that reads them, through no shared memory.
     pub staged: StagedOperands,
-    /// How it holds the stages its planes contract.
-    pub ring: StageRing,
+    /// Stages in flight while its planes contract one, that one included. Where each waiting
+    /// stage is held, in a slot or in the units' registers, and the engine that fills it are the
+    /// tile's.
+    pub pipelining: Pipelining,
     /// How a stage its units copy lays out the rows its fragments load, the tile arranging its
     /// rows as the instruction reads them: swizzled tiles are padded under `cmma`, which reads a
     /// tile off a pointer and a stride (`PlaneFragmentMicrokernel::stage_storage`). A box the TMA
@@ -45,7 +47,7 @@ impl CubeStagedMicrokernelSettings {
         planes_along_k: NonZeroUsize::MIN,
         scratch: Scratch::OneTile,
         staged: StagedOperands::Both,
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
         stage_layout: Self::SWIZZLED,
         stage_steps: NonZeroUsize::MIN,
     };
@@ -91,7 +93,7 @@ impl CubeStagedMicrokernelSettings {
 
     /// A box against a packed input, counted in steps of the packed product
     /// ([`BaseRegion`](cubecl::tile::BaseRegion)): `steps` of `M` and `N` on each
-    /// plane, on `planes` (along `m` by along `n`), holding its stages in `ring`. A step's box is
+    /// plane, on `planes` (along `m` by along `n`), `pipelining` of its stages in flight. A step's box is
     /// whole loads of the packed input's words and scales, so every load filling a stage is
     /// whole; the stage holds the step's scale blocks, decoded by the units that fill it, and each
     /// plane drains its own tile.
@@ -99,7 +101,11 @@ impl CubeStagedMicrokernelSettings {
     /// # Panics
     ///
     /// On a count of zero.
-    pub const fn in_steps(steps: (usize, usize), planes: (usize, usize), ring: StageRing) -> Self {
+    pub const fn in_steps(
+        steps: (usize, usize),
+        planes: (usize, usize),
+        pipelining: Pipelining,
+    ) -> Self {
         Self {
             plane: PlaneFragmentMicrokernelSettings {
                 along_m: NonZeroUsize::new(steps.0).unwrap(),
@@ -110,7 +116,7 @@ impl CubeStagedMicrokernelSettings {
             planes_along_k: NonZeroUsize::MIN,
             scratch: Scratch::None,
             staged: StagedOperands::Both,
-            ring,
+            pipelining,
             stage_layout: Self::SWIZZLED,
             stage_steps: NonZeroUsize::MIN,
         }
@@ -120,7 +126,7 @@ impl CubeStagedMicrokernelSettings {
     /// each fragment loads: `fragments` of the decoding instruction along `m`, `n` and `k` on each
     /// plane, each fragment as deep as the stage
     /// ([`windowed`](PlaneFragmentMicrokernelSettings::windowed)), on `planes` (along `m` by along
-    /// `n`), holding its stages in `ring`. Each fragment of the rhs is decoded once a step and
+    /// `n`), `pipelining` of its stages in flight. Each fragment of the rhs is decoded once a step and
     /// contracted against every fragment of the lhs along `m`.
     ///
     /// # Panics
@@ -129,7 +135,7 @@ impl CubeStagedMicrokernelSettings {
     pub const fn stored(
         fragments: (usize, usize, usize),
         planes: (usize, usize),
-        ring: StageRing,
+        pipelining: Pipelining,
     ) -> Self {
         Self {
             plane: PlaneFragmentMicrokernelSettings {
@@ -140,7 +146,7 @@ impl CubeStagedMicrokernelSettings {
             planes_along_k: NonZeroUsize::MIN,
             scratch: Scratch::OneTile,
             staged: StagedOperands::Both,
-            ring,
+            pipelining,
             stage_layout: Self::SWIZZLED,
             stage_steps: NonZeroUsize::MIN,
         }
@@ -149,7 +155,7 @@ impl CubeStagedMicrokernelSettings {
     /// Eight by one steps on each of one by two planes, one stage at a time: on the M2, eight by
     /// two instructions a plane in tile order, the float staged routine's fastest box on the
     /// Qwen3-4B projections at a prompt's rows, whose planes contract the same stages these hold.
-    pub const PACKED: Self = Self::in_steps((8, 1), (1, 2), StageRing::SINGLE).stage_steps(4);
+    pub const PACKED: Self = Self::in_steps((8, 1), (1, 2), Pipelining::SINGLE).stage_steps(4);
 
     /// These settings with their planes' instruction laying its rows along `rows_along`.
     pub const fn rows_along(self, rows_along: PlaneFragmentRowsAlong) -> Self {
@@ -197,9 +203,9 @@ impl CubeStagedMicrokernelSettings {
         Self { staged, ..self }
     }
 
-    /// These settings holding their stages in `ring`.
-    pub const fn ringed(self, ring: StageRing) -> Self {
-        Self { ring, ..self }
+    /// These settings with `pipelining` of their stages in flight.
+    pub const fn pipelined(self, pipelining: Pipelining) -> Self {
+        Self { pipelining, ..self }
     }
 
     /// These settings with each plane tile held by `holder`.
@@ -235,7 +241,7 @@ impl core::fmt::Display for CubeStagedMicrokernelSettings {
                 self.staged == StagedOperands::Both,
                 format!(" staged={:?}", self.staged),
             ),
-            Some(format!("{}", self.ring)),
+            Some(format!("{}", self.pipelining)),
             named(
                 self.stage_layout == Self::SWIZZLED,
                 format!("{}", self.stage_layout),

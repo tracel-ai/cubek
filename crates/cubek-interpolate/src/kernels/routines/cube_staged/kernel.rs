@@ -1,5 +1,6 @@
 use crate::kernels::coordinate::Rational;
 use crate::kernels::filter::{SeparableFilterFamily, separable_weights};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, StageStorage, Stages, TileTensor};
 use cubecl::{ir::ElemType, prelude::*};
 use cubek_microkernel::interpolate::cube::{
@@ -25,9 +26,15 @@ pub fn cube_staged_interpolate_kernel<E: Float, F: SeparableFilterFamily>(
     let output = output.tile_mut(&partitioning);
     for cube in partitioning {
         let blocks = cube.walk();
-        let mut stages =
-            Stages::smem_single_at(&blocks, &input, StageStorage::STRIDED, padded, 1usize, None);
-        stages.pipelined(blocks, |slot, block| {
+        let mut stages = Stages::smem_single_at(
+            &blocks,
+            &input,
+            StageStorage::STRIDED,
+            padded,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(blocks, |slot, block| {
             let output_block = output.at(block);
             let weights_block = weights.at(block);
             slot.consume(|input_block| {

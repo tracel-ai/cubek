@@ -42,8 +42,15 @@ fn staged_matmul_quant_rhs(
         let scales = scales.at(&cube);
         let c = c.at(&cube);
         let steps = cube.walk();
-        let mut stages = Stages::smem(&steps, &a, &b, StageStorage::STRIDED, 1usize, None);
-        stages.pipelined(steps, |slot, step| {
+        let mut stages = Stages::smem(
+            &steps,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            stage::Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(steps, |slot, step| {
             let c_step = c.at(step);
             let scales_step = scales.at(step);
             slot.consume(|a_s, b_s| {

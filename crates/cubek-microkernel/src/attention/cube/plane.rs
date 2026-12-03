@@ -4,7 +4,7 @@ use crate::attention::plane::{
 };
 use crate::attention::{AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Decline, Delivery, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, Vectorization};
 use cubecl::tile::{Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::OuterScale;
@@ -211,34 +211,34 @@ impl CubeAttentionPlane {
     }
 
     /// The storage a stage over `stage` of the keys and values its steps read is held in, laid
-    /// out as `layout` and filled by `delivery`: as a fragment's step reads it
+    /// out as `layout` and filled by `engine`: as a fragment's step reads it
     /// ([`stage_storage`](PlaneFragmentAttentionMicrokernel::stage_storage)), and row-major for a
     /// shuffle, which reads no stage.
     pub fn stage_storage(
         &self,
         layout: StageLayout,
-        delivery: Delivery,
+        engine: CopyEngine,
         stage: &Space,
     ) -> StageStorage {
         match self {
-            Self::Fragment(plane) => plane.stage_storage(layout, delivery, stage),
+            Self::Fragment(plane) => plane.stage_storage(layout, engine, stage),
             Self::Shuffle(_) => StageStorage::STRIDED,
         }
     }
 
     /// The storage its query, staged once over `stage`, is held in, laid out as `layout` lays the
-    /// keys and values and filled by `delivery`: as a fragment of the score reads it
+    /// keys and values and filled by `engine`: as a fragment of the score reads it
     /// ([`query_storage`](PlaneFragmentAttentionMicrokernel::query_storage)), so a fragment's rows
     /// of the query meet the banks as a step's rows of the keys do, and row-major for a shuffle,
     /// which reads no stage.
     pub fn query_storage(
         &self,
         layout: StageLayout,
-        delivery: Delivery,
+        engine: CopyEngine,
         stage: &Space,
     ) -> StageStorage {
         match self {
-            Self::Fragment(plane) => plane.query_storage(layout, delivery, stage),
+            Self::Fragment(plane) => plane.query_storage(layout, engine, stage),
             Self::Shuffle(_) => StageStorage::STRIDED,
         }
     }

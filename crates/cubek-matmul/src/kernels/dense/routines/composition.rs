@@ -10,11 +10,10 @@
 //! diff.
 
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaFillerMatmulRoutine, CubeStagedTmaMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem,
-    PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
-    UnitWholeKMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, PlaneDequantizeMatmulRoutine,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
@@ -344,51 +343,23 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                         any_packed,
                         CubeStagedMatmulRoutine.packed_one_step_settings(),
                     ),
-                ],
-            ),
-        ),
-        (
-            "cube-staged-async-copy",
-            served::<CubeStagedAsyncCopyMatmulRoutine>(
-                hw,
-                problem,
-                [
-                    CubeStagedAsyncCopyMatmulRoutine::settings(hw),
                     packed(
                         any_packed,
-                        CubeStagedAsyncCopyMatmulRoutine.packed_settings(hw),
-                    ),
-                    packed(
-                        any_packed,
-                        CubeStagedAsyncCopyMatmulRoutine.block_scaled_settings(hw),
+                        CubeStagedMatmulRoutine.block_scaled_settings(hw),
                     ),
                 ],
             ),
         ),
         (
-            "cube-staged-tma",
-            served::<CubeStagedTmaMatmulRoutine>(
+            "cube-staged-filler",
+            served::<CubeStagedFillerMatmulRoutine>(
                 hw,
                 problem,
                 [
-                    CubeStagedTmaMatmulRoutine::settings(hw),
+                    CubeStagedFillerMatmulRoutine::settings(hw),
                     packed(
                         any_packed,
-                        CubeStagedTmaMatmulRoutine.block_scaled_settings(hw),
-                    ),
-                ],
-            ),
-        ),
-        (
-            "cube-staged-tma-filler",
-            served::<CubeStagedTmaFillerMatmulRoutine>(
-                hw,
-                problem,
-                [
-                    CubeStagedTmaFillerMatmulRoutine::settings(hw),
-                    packed(
-                        any_packed,
-                        CubeStagedTmaFillerMatmulRoutine.packed_settings(hw),
+                        CubeStagedFillerMatmulRoutine.packed_settings(hw),
                     ),
                 ],
             ),

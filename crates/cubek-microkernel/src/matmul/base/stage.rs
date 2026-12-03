@@ -1,6 +1,6 @@
 use crate::matmul::{MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Delivery, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Space, StageStorage};
 use cubek_std::Hardware;
@@ -117,7 +117,7 @@ impl MatmulStage {
 
     /// Bytes one stage holds of the operands `staged` names on `hw`, each stored in its own element of
     /// `elements`, laid out as `storage`, bound in the order `orders` says and moved in by
-    /// `delivery`: every block it holds, each laid out alike over the dimensions inside one, as
+    /// `engine`: every block it holds, each laid out alike over the dimensions inside one, as
     /// the tile lays each factor out for the fragments that read it.
     pub fn bytes(
         &self,
@@ -126,7 +126,7 @@ impl MatmulStage {
         elements: MatmulOperands<ElemType>,
         storage: &StageStorage,
         orders: MatmulOperands<BindingOrder>,
-        delivery: Delivery,
+        engine: CopyEngine,
     ) -> usize {
         let block: usize = self
             .operands(
@@ -139,7 +139,8 @@ impl MatmulStage {
             .into_iter()
             .map(|operand| {
                 operand
-                    .contracted_along(self.dimensions.k, delivery)
+                    .contracted_along(self.dimensions.k)
+                    .filled_by(engine)
                     .bytes(hw, storage)
             })
             .sum();
@@ -147,7 +148,7 @@ impl MatmulStage {
     }
 
     /// Blocks the stage holds: its extent along every dimension it lies [`beside`](Self::beside).
-    fn blocks(&self) -> usize {
+    pub fn blocks(&self) -> usize {
         self.beside()
             .map(|dimension| self.space.extent(dimension))
             .product()

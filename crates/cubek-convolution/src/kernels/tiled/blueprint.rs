@@ -13,7 +13,7 @@ pub struct TileConvBlueprint<M> {
     pub microkernel: M,
     pub partitioning: ConvPartitioning,
     pub widths: MatmulOperands<usize>,
-    /// Whether the output is masked whatever its extent ([`ConvStaging::Bounced`]).
+    /// Whether the output is masked whatever its extent ([`ConvStaging::Masked`]).
     pub masks_out: bool,
 }
 

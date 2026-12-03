@@ -102,7 +102,9 @@ impl Routine for UnitAttentionRoutine {
         let row_readers = (cube.extent(Q) / leaf.extent(Q)) as u64;
         AttentionStagingCount {
             seq_kv: leaf.extent(S),
-            stages_in_flight: 1,
+            ring: AttentionStagingCount::UNPIPELINED,
+            engine: cubecl::tile::launch::CopyEngine::Units,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: AttentionOperands {
                 query: item.head_dim,
                 key: leaf.extent(S),
