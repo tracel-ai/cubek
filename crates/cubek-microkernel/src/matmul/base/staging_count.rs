@@ -1,6 +1,6 @@
 use crate::matmul::{MatmulOperand, MatmulOperands, MatmulStage, MatmulWorkItem};
 use cubecl::tile::Space;
-use cubecl::tile::launch::{CopyEngine, StageFill};
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{Pipelining, RingShape};
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -33,7 +33,7 @@ pub struct MatmulStagingCount {
     pub engine: CopyEngine,
     /// What the fill computes on what it reads before the stage holds it: a copy unless the
     /// cube's operands say otherwise.
-    pub fill: StageFill,
+    pub fill: MoveFill,
 }
 
 impl MatmulStagingCount {
@@ -68,7 +68,7 @@ impl MatmulStagingCount {
             },
             drain_atomics: 0,
             engine: CopyEngine::Units,
-            fill: StageFill::AsStored,
+            fill: MoveFill::AsStored,
         }
     }
 

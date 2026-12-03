@@ -3,7 +3,7 @@
 
 use crate::kernels::AttentionBackwardProblem;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, StageFill};
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, Space};
@@ -375,7 +375,7 @@ impl WalkCount {
             drain_atomics,
             pipelining: self.pipelining,
             engine: CopyEngine::Units,
-            fill: StageFill::AsStored,
+            fill: MoveFill::AsStored,
             shared_reads,
             shared_writes,
         });

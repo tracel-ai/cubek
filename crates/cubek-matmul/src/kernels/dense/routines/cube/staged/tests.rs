@@ -11,7 +11,7 @@ mod base {
     use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
     use cubecl::ir::{ElemType, FloatKind, OpaqueType};
     use cubecl::tile::StageOrder;
-    use cubecl::tile::launch::{CopyEngine, Decline, StageFill};
+    use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
     use cubecl::tile::layout::ElemAlignment;
     use cubecl::tile::space::{ComputeScope, CubeOrder};
     use cubecl::tile::stage::Pipelining;
@@ -1736,9 +1736,9 @@ mod base {
             blueprint.microkernel.decoded_stage().is_some(),
             "the fill decodes the weight"
         );
-        assert_eq!(fill.engine_of(StageFill::AsStored), CopyEngine::AsyncCopy);
+        assert_eq!(fill.engine_of(MoveFill::AsStored), CopyEngine::AsyncCopy);
         assert_eq!(
-            fill.engine_of(StageFill::Decoded { value_bits: 16 }),
+            fill.engine_of(MoveFill::Decoded { value_bits: 16 }),
             CopyEngine::Units
         );
     }

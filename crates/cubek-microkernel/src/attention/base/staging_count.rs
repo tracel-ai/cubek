@@ -1,6 +1,6 @@
 use crate::attention::{AttentionOperand, AttentionOperands, AttentionWorkItem, G, Q, S};
 use cubecl::tile::Space;
-use cubecl::tile::launch::{CopyEngine, StageFill};
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{Pipelining, RingShape};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 
@@ -19,7 +19,7 @@ pub struct AttentionStagingCount {
     /// The engine of the loads the units wait on.
     pub engine: CopyEngine,
     /// What the fill computes on what it reads before the stage holds it.
-    pub fill: StageFill,
+    pub fill: MoveFill,
     /// Elements of each operand a plane touches contiguously over the walk.
     pub runs: AttentionOperands<usize>,
     /// Times one cube reads each element of its box of each operand: once where it stages the box

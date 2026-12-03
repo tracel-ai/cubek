@@ -1,6 +1,6 @@
 use crate::Hardware;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::launch::{CopyEngine, StageFill, StagedSource};
+use cubecl::tile::launch::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
 use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage};
 
 /// Bits one load of a register fetch is counted to move, where the widths an operand binds at
@@ -19,7 +19,7 @@ pub struct StagedOperand {
     pub innermost: Dimension,
     /// What its fill does to it on the way into the stage: what the tile's register fetch holds
     /// of it, and whether an engine moving memory to memory can move it at all.
-    pub fill: StageFill,
+    pub fill: MoveFill,
     /// The engine that moves it into its stage, as the tile's Lowering chooses it
     /// ([`Hardware::stage_engine`](crate::Hardware::stage_engine)).
     pub engine: CopyEngine,
@@ -87,8 +87,8 @@ impl StagedOperand {
             space,
             innermost,
             fill: match in_words {
-                true => StageFill::Converted,
-                false => StageFill::AsStored,
+                true => MoveFill::Converted,
+                false => MoveFill::AsStored,
             },
             engine: CopyEngine::Units,
             contraction: None,
@@ -107,7 +107,7 @@ impl StagedOperand {
     /// under block scales stored as packed words or a scale alone.
     pub fn decoded_by_fill(self, value_bits: usize) -> Self {
         Self {
-            fill: StageFill::Decoded { value_bits },
+            fill: MoveFill::Decoded { value_bits },
             ..self
         }
     }
@@ -116,7 +116,7 @@ impl StagedOperand {
     /// another element does.
     pub fn converted_by_fill(self) -> Self {
         Self {
-            fill: StageFill::Converted,
+            fill: MoveFill::Converted,
             ..self
         }
     }
@@ -133,32 +133,39 @@ impl StagedOperand {
     /// units otherwise. Asked before the operands' widths are settled and with no edge known, so
     /// it is the engine of its widest binding read inside the problem.
     pub fn moved_on(self, hw: &Hardware) -> Self {
-        let source = StagedSource {
+        let line_bits = hw.vector_ceiling(self.element) * self.element.size_bits();
+        let source = MoveSource {
+            memory: MemoryKind::Global,
             fill: self.fill,
-            line_bits: hw.vector_ceiling(self.element) * self.element.size_bits(),
+            line_bits,
             edge: None,
-            stage: self.space.clone(),
-            moves_whole_lines: true,
+            lies_in_order: true,
             tensor_map: None,
         };
-        self.filled_by(hw.stage_engine(&source))
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: self.space.clone(),
+            line_bits,
+            element: self.element,
+        };
+        self.filled_by(hw.stage_engine(&source, &destination))
     }
 
     /// The fill of a stage of `operands`, their costliest: one that decodes where any operand's
     /// fill decodes, the first such operand's, else one that converts where any converts, else
     /// one that copies.
-    pub fn stage_fill(operands: &[StagedOperand]) -> StageFill {
+    pub fn stage_fill(operands: &[StagedOperand]) -> MoveFill {
         let decoded = operands
             .iter()
             .map(|operand| operand.fill)
-            .find(|fill| matches!(fill, StageFill::Decoded { .. }));
+            .find(|fill| matches!(fill, MoveFill::Decoded { .. }));
         let converted = operands
             .iter()
-            .any(|operand| operand.fill == StageFill::Converted);
+            .any(|operand| operand.fill == MoveFill::Converted);
         match (decoded, converted) {
             (Some(fill), _) => fill,
-            (None, true) => StageFill::Converted,
-            (None, false) => StageFill::AsStored,
+            (None, true) => MoveFill::Converted,
+            (None, false) => MoveFill::AsStored,
         }
     }
 
@@ -169,7 +176,7 @@ impl StagedOperand {
     /// expands, never refusing an operand the fetch might hold.
     pub fn held_in_registers(operands: &[StagedOperand]) -> bool {
         operands.iter().all(|operand| {
-            operand.engine == CopyEngine::Units && operand.fill != StageFill::Converted
+            operand.engine == CopyEngine::Units && operand.fill != MoveFill::Converted
         })
     }
 
@@ -200,9 +207,7 @@ impl StagedOperand {
         let rows = self.rows();
         let row = self.space.extent(self.innermost);
         let bits = self.element.size_bits();
-        let read_by_fragments = self
-            .contraction
-            .filter(|_| self.fill == StageFill::AsStored);
+        let read_by_fragments = self.contraction.filter(|_| self.fill == MoveFill::AsStored);
         let laid = |width: usize| match read_by_fragments {
             Some(contraction) => storage.bytes_read_by_fragments(
                 &FactorStage {
@@ -261,12 +266,12 @@ impl StagedOperand {
         let turns = self.cells().div_ceil(width).div_ceil(units.max(1));
         let lines = (turns * width * bits).div_ceil(u32::BITS as usize);
         match self.fill {
-            StageFill::Decoded { value_bits } => FillRegisters {
+            MoveFill::Decoded { value_bits } => FillRegisters {
                 fetched: turns * ((width * value_bits).div_ceil(u32::BITS as usize) + 1),
                 decoded: lines,
                 addresses: 2 * turns,
             },
-            StageFill::AsStored | StageFill::Converted => FillRegisters {
+            MoveFill::AsStored | MoveFill::Converted => FillRegisters {
                 fetched: lines,
                 decoded: 0,
                 addresses: turns,
@@ -286,7 +291,7 @@ mod tests {
     use crate::devices;
     use crate::matmul_dimensions::{K, M};
 
-    fn operand(fill: StageFill) -> StagedOperand {
+    fn operand(fill: MoveFill) -> StagedOperand {
         StagedOperand {
             fill,
             ..StagedOperand::new(
@@ -299,20 +304,20 @@ mod tests {
 
     #[test]
     fn a_stage_of_copies_is_filled_as_stored() {
-        let operands = [operand(StageFill::AsStored), operand(StageFill::AsStored)];
-        assert_eq!(StagedOperand::stage_fill(&operands), StageFill::AsStored);
+        let operands = [operand(MoveFill::AsStored), operand(MoveFill::AsStored)];
+        assert_eq!(StagedOperand::stage_fill(&operands), MoveFill::AsStored);
     }
 
     #[test]
     fn a_stage_with_a_converted_operand_is_converted() {
-        let operands = [operand(StageFill::AsStored), operand(StageFill::Converted)];
-        assert_eq!(StagedOperand::stage_fill(&operands), StageFill::Converted);
+        let operands = [operand(MoveFill::AsStored), operand(MoveFill::Converted)];
+        assert_eq!(StagedOperand::stage_fill(&operands), MoveFill::Converted);
     }
 
     #[test]
     fn a_decoded_operand_outweighs_a_converted_one() {
-        let decoded = StageFill::Decoded { value_bits: 4 };
-        let operands = [operand(StageFill::Converted), operand(decoded)];
+        let decoded = MoveFill::Decoded { value_bits: 4 };
+        let operands = [operand(MoveFill::Converted), operand(decoded)];
         assert_eq!(StagedOperand::stage_fill(&operands), decoded);
     }
 
@@ -320,7 +325,7 @@ mod tests {
     /// addressed.
     #[test]
     fn a_copied_fill_holds_its_lines_and_their_addresses() {
-        let registers = operand(StageFill::AsStored).fill_registers(32);
+        let registers = operand(MoveFill::AsStored).fill_registers(32);
         assert_eq!(
             registers,
             FillRegisters {
@@ -335,7 +340,7 @@ mod tests {
     /// each loaded, and addressed, apart, and decoded into the line a copy would hold.
     #[test]
     fn a_decoded_fill_holds_its_words_what_they_decode_into_and_two_addresses_a_line() {
-        let registers = operand(StageFill::Decoded { value_bits: 4 }).fill_registers(32);
+        let registers = operand(MoveFill::Decoded { value_bits: 4 }).fill_registers(32);
         assert_eq!(
             registers,
             FillRegisters {
@@ -349,7 +354,7 @@ mod tests {
     /// An engine moving memory to memory holds no line of the fill in a unit's registers.
     #[test]
     fn a_fill_by_an_engine_holds_no_register() {
-        let registers = operand(StageFill::AsStored)
+        let registers = operand(MoveFill::AsStored)
             .filled_by(CopyEngine::AsyncCopy)
             .fill_registers(32);
         assert_eq!(registers, FillRegisters::default());
@@ -359,12 +364,12 @@ mod tests {
     /// copied as stored where the device has one, and the units where it has none.
     #[test]
     fn an_operand_is_moved_by_the_engine_the_tile_chooses() {
-        let decoded = operand(StageFill::Decoded { value_bits: 4 });
-        let stored = operand(StageFill::AsStored);
+        let decoded = operand(MoveFill::Decoded { value_bits: 4 });
+        let stored = operand(MoveFill::AsStored);
         let h100 = devices::h100();
         assert_eq!(decoded.clone().moved_on(&h100).engine, CopyEngine::Units);
         assert_eq!(
-            operand(StageFill::Converted).moved_on(&h100).engine,
+            operand(MoveFill::Converted).moved_on(&h100).engine,
             CopyEngine::Units
         );
         assert_eq!(stored.clone().moved_on(&h100).engine, CopyEngine::AsyncCopy);
@@ -378,15 +383,15 @@ mod tests {
     /// fill every operand and none is converted.
     #[test]
     fn stages_are_held_in_registers_only_where_the_units_copy_or_decode_every_operand() {
-        let decoded = operand(StageFill::Decoded { value_bits: 4 });
-        let stored = operand(StageFill::AsStored);
+        let decoded = operand(MoveFill::Decoded { value_bits: 4 });
+        let stored = operand(MoveFill::AsStored);
         assert!(StagedOperand::held_in_registers(&[
             stored.clone(),
             decoded.clone()
         ]));
         assert!(!StagedOperand::held_in_registers(&[
             stored.clone(),
-            operand(StageFill::Converted)
+            operand(MoveFill::Converted)
         ]));
         assert!(!StagedOperand::held_in_registers(&[
             stored.filled_by(CopyEngine::AsyncCopy),

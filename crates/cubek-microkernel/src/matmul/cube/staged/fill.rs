@@ -4,8 +4,10 @@ use crate::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulOperand, MatmulStage, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{
-    CopyEngine, Decline, StageFill, StagedSource, VectorRequirement, Vectorization,
+    CopyEngine, Decline, MemoryKind, MoveDestination, MoveFill, MoveSource, VectorRequirement,
+    Vectorization,
 };
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
@@ -366,26 +368,34 @@ impl CubeStagedFill {
     /// ([`Hardware::stage_engine`]). Asked before the operands' widths are settled: a narrower
     /// binding the copy engine cannot move whole the tile moves by the units.
     pub fn on(hw: &Hardware) -> Self {
-        let source = StagedSource {
-            fill: StageFill::AsStored,
-            line_bits: hw.properties.io_width() as usize,
+        let line_bits = hw.properties.io_width() as usize;
+        let source = MoveSource {
+            memory: MemoryKind::Global,
+            fill: MoveFill::AsStored,
+            line_bits,
             edge: None,
-            stage: Space::new(&[]),
-            moves_whole_lines: true,
+            lies_in_order: true,
             tensor_map: None,
         };
+        // Copied as stored, the element is the words the lines carry.
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: Space::new(&[]),
+            line_bits,
+            element: ElemType::UInt(UIntKind::U32),
+        };
         Self {
-            engine: hw.stage_engine(&source),
+            engine: hw.stage_engine(&source, &destination),
             filling_planes: 0,
         }
     }
 
     /// The engine that moves an operand whose fill does `fill` to it: this fill's engine for a
     /// copy, the units for a conversion or a decode, which only a unit's registers can make.
-    pub fn engine_of(&self, fill: StageFill) -> CopyEngine {
+    pub fn engine_of(&self, fill: MoveFill) -> CopyEngine {
         match fill {
-            StageFill::AsStored => self.engine,
-            StageFill::Converted | StageFill::Decoded { .. } => CopyEngine::Units,
+            MoveFill::AsStored => self.engine,
+            MoveFill::Converted | MoveFill::Decoded { .. } => CopyEngine::Units,
         }
     }
 

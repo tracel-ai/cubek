@@ -1,4 +1,4 @@
-use cubecl::tile::launch::{CopyEngine, StageFill};
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 
@@ -75,7 +75,7 @@ pub struct CubeStaging {
     /// costliest ([`StagedOperand::stage_fill`]): as stored for every kernel that stages nothing.
     ///
     /// [`StagedOperand::stage_fill`]: crate::microkernel::StagedOperand::stage_fill
-    pub fill: StageFill,
+    pub fill: MoveFill,
 }
 
 impl CubeStaging {
@@ -91,8 +91,9 @@ impl CubeStaging {
     /// whose loads are waited as soon as they are issued.
     pub fn overlap(&self) -> f64 {
         match (self.engine, self.pipelining.stage_count()) {
-            (CopyEngine::Units, 1) => 0.3,
-            (CopyEngine::Units, _) => 0.9,
+            // The units issue a matrix load's reads themselves, as they issue their own copies.
+            (CopyEngine::Units | CopyEngine::LoadMatrix, 1) => 0.3,
+            (CopyEngine::Units | CopyEngine::LoadMatrix, _) => 0.9,
             (CopyEngine::AsyncCopy | CopyEngine::Tma, _) => 1.0,
         }
     }
@@ -166,7 +167,7 @@ mod tests {
             shared_writes: 0,
             pipelining,
             engine,
-            fill: StageFill::AsStored,
+            fill: MoveFill::AsStored,
         }
     }
 

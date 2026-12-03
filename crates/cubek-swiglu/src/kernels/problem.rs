@@ -73,7 +73,7 @@ impl SwigluRoutineProblem {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         }
     }

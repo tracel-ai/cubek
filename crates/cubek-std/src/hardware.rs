@@ -5,7 +5,7 @@ use core::cmp::Reverse;
 use std::sync::Arc;
 
 use crate::routine::LaunchSettings;
-use cubecl::tile::launch::{CopyEngine, Decline, StagedSource};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveDestination, MoveSource};
 use cubecl::tile::layout::Stagger;
 use cubecl::{
     CubeCount, CubeDim,
@@ -361,8 +361,8 @@ impl Hardware {
     /// The engine the tile's Lowering moves `source` into its stage with on this device: every
     /// engine decision a kernel selection makes, the tensor maps a launch binds included, is this
     /// one, so the two never disagree.
-    pub fn stage_engine(&self, source: &StagedSource) -> CopyEngine {
-        CopyEngine::for_stage(&self.properties, source)
+    pub fn stage_engine(&self, source: &MoveSource, destination: &MoveDestination) -> CopyEngine {
+        CopyEngine::for_move(&self.properties, source, destination)
     }
 }
 

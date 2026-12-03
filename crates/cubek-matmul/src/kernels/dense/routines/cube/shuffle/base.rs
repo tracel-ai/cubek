@@ -142,7 +142,7 @@ impl CubeShuffleMatmulRoutine {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: planes_along_k * rows * columns,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
@@ -198,7 +198,7 @@ impl CubeShuffleMatmulRoutine {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: match microkernel.meet {
                 CubeMeet::Atomic => planes * rows * columns,
                 CubeMeet::InSlots => 0,

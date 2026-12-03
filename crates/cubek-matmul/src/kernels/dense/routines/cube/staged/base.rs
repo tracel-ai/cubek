@@ -13,8 +13,8 @@ use crate::kernels::{
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{
-    CopyEngine, Decline, DestinationLaunch, StageFill, StagedSource, TensorMapFacts, TmaStored,
-    VectorRequirement, Vectorization,
+    CopyEngine, Decline, DestinationLaunch, MemoryKind, MoveDestination, MoveFill, MoveSource,
+    TensorMapFacts, TmaStored, VectorRequirement, Vectorization,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
@@ -253,12 +253,14 @@ impl<'a> CubeStagedPlacement<'a> {
     /// over its buffer as the launch binds it ([`Hardware::stage_engine`]): the one place the
     /// launch's choice of the TMA engine asks the tile's.
     pub(crate) fn tile_engine(&self, hw: &Hardware, operand: MatmulOperand) -> CopyEngine {
-        hw.stage_engine(&self.tma_source(operand))
+        let (source, destination) = self.tma_move(operand);
+        hw.stage_engine(&source, &destination)
     }
 
-    /// What the tile reads of `operand`'s stage to choose the engine that fills it, bound as a
-    /// tensor map over its buffer, one element a line, as [`CubeStagedFill::vectorize`] binds it.
-    fn tma_source(&self, operand: MatmulOperand) -> StagedSource {
+    /// What the tile reads of `operand`'s move into its stage to choose the engine that makes it,
+    /// bound as a tensor map over its buffer, one element a line, as
+    /// [`CubeStagedFill::vectorize`] binds it.
+    fn tma_move(&self, operand: MatmulOperand) -> (MoveSource, MoveDestination) {
         let microkernel = self.microkernel();
         let orders = microkernel.plane.orders;
         let element = self.contracted.elements.get(operand);
@@ -277,14 +279,12 @@ impl<'a> CubeStagedPlacement<'a> {
             .get(operand)
             .map(|tile| vec![(K, tile.columns)])
             .unwrap_or_default();
-        StagedSource {
-            fill: StageFill::AsStored,
+        let source = MoveSource {
+            memory: MemoryKind::Global,
+            fill: MoveFill::AsStored,
             line_bits: bits,
             edge: None,
-            stage: microkernel
-                .stage(&self.cube_space)
-                .operand_space(operand, orders),
-            moves_whole_lines: true,
+            lies_in_order: true,
             tensor_map: Some(TensorMapFacts {
                 batched: self.cube_space.batched,
                 inner_contiguous: true,
@@ -292,7 +292,16 @@ impl<'a> CubeStagedPlacement<'a> {
                 row_stride_bytes: alignment_bytes,
                 stored_tiles,
             }),
-        }
+        };
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: microkernel
+                .stage(&self.cube_space)
+                .operand_space(operand, orders),
+            line_bits: bits,
+            element,
+        };
+        (source, destination)
     }
 
     /// Whether `operand` is bound as a plain buffer, which the tile's facts of a tensor map
@@ -448,7 +457,7 @@ pub(crate) fn bind_extras<Out: MatmulOutput>(
 ) -> Result<CubeStagedTmaBinding, Decline> {
     let stage = blueprint.partitioning.stage();
     let inputs = match blueprint.microkernel.fill.engine {
-        CopyEngine::Units | CopyEngine::AsyncCopy => None,
+        CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => None,
         // A packed product's inputs through descriptors over its block-split space.
         CopyEngine::Tma if tensors.work_item().blocks.is_some() => {
             Some(tensors.tma_packed_operands(

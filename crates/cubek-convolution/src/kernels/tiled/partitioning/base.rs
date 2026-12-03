@@ -1,7 +1,7 @@
 use super::{ConvBlock, ConvTiles};
 use crate::kernels::tiled::{ConvProblem, ConvRoles};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, StageFill};
+use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
 use cubecl::tile::stage::Pipelining;
@@ -195,7 +195,7 @@ impl ConvPartitioning {
             drain_atomics: 0,
             pipelining,
             engine: CopyEngine::Units,
-            fill: StageFill::AsStored,
+            fill: MoveFill::AsStored,
         }
     }
 

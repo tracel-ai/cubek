@@ -13,7 +13,7 @@ use crate::matmul::{
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, Decline, StageFill, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::space::Coverage;
 use cubecl::tile::stage::{Pipelining, RingShape, StagedOperands};
@@ -580,9 +580,10 @@ impl CubeStagedMicrokernel {
                 self.plane.landed_stage_storage(stage),
                 CubeStagedMicrokernelSettings::SWIZZLED,
             ),
-            (None, engine @ (CopyEngine::Units | CopyEngine::AsyncCopy)) => {
-                self.copied_stage_storage(engine, stage)
-            }
+            (
+                None,
+                engine @ (CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix),
+            ) => self.copied_stage_storage(engine, stage),
         };
         let microkernel = Self {
             scratch,
@@ -701,7 +702,7 @@ impl CubeStagedMicrokernel {
         let scales = rows * stage.extent(KB);
         let landing = match self.fill.engine {
             CopyEngine::Tma => 2 * CopyEngine::TMA_STAGE_ALIGNMENT,
-            CopyEngine::Units | CopyEngine::AsyncCopy => 0,
+            CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => 0,
         };
         scales + landing
     }
@@ -1031,7 +1032,7 @@ impl Microkernel for CubeStagedMicrokernel {
 impl CubeStagedMicrokernel {
     /// What its fill computes on `item`'s inputs on their way into `stage`, their costliest
     /// ([`StagedOperand::stage_fill`]).
-    pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> StageFill {
+    pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
         StagedOperand::stage_fill(&self.staged_operands(item, stage, item.packings()))
     }
 
@@ -1446,7 +1447,7 @@ mod tests {
                 shared_writes: 0,
                 pipelining: Pipelining::SINGLE,
                 engine: CopyEngine::Units,
-                fill: StageFill::AsStored,
+                fill: MoveFill::AsStored,
             }),
             work: None,
         }

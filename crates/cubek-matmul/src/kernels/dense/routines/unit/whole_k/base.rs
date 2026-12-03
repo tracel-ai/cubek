@@ -191,7 +191,7 @@ impl Routine for UnitWholeKMatmulRoutine {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: MatmulOperands {
                 lhs: cube.extent(K),
                 rhs: rhs_run,

@@ -256,7 +256,7 @@ impl PlaneShuffleMatmulRoutine {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
@@ -310,7 +310,7 @@ impl PlaneShuffleMatmulRoutine {
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             drain_atomics: 0,
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);

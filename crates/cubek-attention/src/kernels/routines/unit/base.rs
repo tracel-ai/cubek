@@ -104,7 +104,7 @@ impl Routine for UnitAttentionRoutine {
             seq_kv: leaf.extent(S),
             ring: AttentionStagingCount::UNPIPELINED,
             engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::StageFill::AsStored,
+            fill: cubecl::tile::launch::MoveFill::AsStored,
             runs: AttentionOperands {
                 query: item.head_dim,
                 key: leaf.extent(S),
