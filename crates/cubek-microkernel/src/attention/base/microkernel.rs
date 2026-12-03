@@ -1,6 +1,5 @@
-use crate::attention::{AttentionOperand, AttentionOperands, AttentionWorkItem, CacheOrder};
+use crate::attention::{AttentionOperand, AttentionWorkItem, CacheOrder};
 use cubecl::tile::Space;
-use cubecl::tile::launch::Delivery;
 use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::Microkernel;
 
@@ -24,21 +23,5 @@ pub trait AttentionMicrokernel:
     /// softmax's to apply, whatever holds the score.
     fn values_outer_scale(&self) -> OuterScale {
         OuterScale::Factored
-    }
-
-    /// How the keys and values it binds at `widths` are moved into its stages, which the launch
-    /// states on both: [`SyncPerUnit`](Delivery::SyncPerUnit) for one that stages nothing.
-    fn delivery(&self, _widths: &AttentionOperands<usize>, _item: &AttentionWorkItem) -> Delivery {
-        Delivery::SyncPerUnit
-    }
-
-    /// How the query it binds at `widths` is moved into the stage it is held in:
-    /// [`SyncPerUnit`](Delivery::SyncPerUnit) unless it says otherwise.
-    fn query_delivery(
-        &self,
-        _widths: &AttentionOperands<usize>,
-        _item: &AttentionWorkItem,
-    ) -> Delivery {
-        Delivery::SyncPerUnit
     }
 }

@@ -8,12 +8,13 @@ use crate::kernels::{
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::{B, G, KV, Q, S};
 use cubek_microkernel::attention_backward::query_gradient::cube::{
     CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// Every cube owns a box of queries of some heads of a group and writes their gradient and their
 /// dot product of the output with its gradient, over the keys they see.
@@ -24,12 +25,12 @@ pub struct CubeStagedQueryGradientRoutine;
 pub struct CubeStagedQueryGradientRoutineSettings {
     pub microkernel: CubeQueryGradientMicrokernelSettings,
     /// How a cube holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
 }
 
 /// What [`CubeStagedQueryGradientRoutine`] launches.
 pub type CubeStagedQueryGradientBlueprint =
-    AttentionBackwardWalk<CubeQueryGradientMicrokernel, StageRing>;
+    AttentionBackwardWalk<CubeQueryGradientMicrokernel, Pipelining>;
 
 impl CubeStagedQueryGradientRoutine {
     /// A plane is as many units as the device issues its matrix instruction on; a cube walks its
@@ -57,8 +58,7 @@ impl CubeStagedQueryGradientRoutine {
         let partitioning = Partitioning::new(problem.space(), cubes.batches(&[B, KV]).build());
         let (grid, ring) = WalkStages {
             stage: problem.stage(S, microkernel.seq_kv()),
-            ring: settings.ring,
-            filling_planes: microkernel.plane_count(),
+            pipelining: settings.pipelining,
             copies: 1,
             window_bytes: microkernel.window_bytes(&item),
             body_bytes: 0,

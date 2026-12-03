@@ -8,9 +8,9 @@ use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
 };
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// A cube owning a box of the output rows and channels, staging the box's window of the input and
@@ -49,12 +49,20 @@ impl Routine for CubeStagedConvRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.staging = Some(
-            blueprint
-                .partitioning
-                .staging(&problem.elements, blueprint.microkernel.ring),
-        );
         let item = problem.work_item();
+        let microkernel = &blueprint.microkernel;
+        let stage = blueprint
+            .partitioning
+            .block()
+            .stage(problem.roles().dimensions());
+        estimate.staging = Some(CubeStaging {
+            slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
+            engine: microkernel.stage_engine(&item, &stage),
+            fill: microkernel.stage_fill(&item, &stage),
+            ..blueprint
+                .partitioning
+                .staging(&problem.elements, microkernel.pipelining)
+        });
         blueprint
             .microkernel
             .count_shared(&item, blueprint.partitioning.boxes(), estimate);
@@ -87,10 +95,10 @@ impl Routine for CubeStagedConvRoutine {
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
         );
-        // A cmma fragment's store is only correct through scratch here, so its output bounces.
         let bounces = microkernel.bounces_masked_output();
-        let staging = match bounces {
-            true => ConvStaging::Bounced,
+        let item = problem.work_item();
+        let staging = match bounces || microkernel.masks_output(item.layouts.out) {
+            true => ConvStaging::Masked,
             false => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
@@ -99,8 +107,7 @@ impl Routine for CubeStagedConvRoutine {
             masks_output: bounces,
             storage: Some(partitioning.storage()),
         };
-        microkernel.ring = partitioning.ring(settings.microkernel.ring);
-        let item = problem.work_item();
+        microkernel.pipelining = partitioning.pipelining(settings.microkernel.pipelining);
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);

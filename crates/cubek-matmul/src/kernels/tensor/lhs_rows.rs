@@ -1,6 +1,6 @@
 use crate::kernels::tensor::{Placement, PlainTensor, StoredRead, StoredTensor};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Bound, Decline, Delivery};
+use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::row_store::{ROWS, RowStore, WIDTH};
@@ -151,7 +151,6 @@ impl EncodedRows {
                 self.encoded.scheme().num_quants().max(width),
                 BlockScales::Fields,
                 OuterScale::Kept,
-                Delivery::SyncPerUnit,
             ),
         }
     }

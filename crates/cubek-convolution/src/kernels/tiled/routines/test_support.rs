@@ -6,8 +6,10 @@ use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
 use crate::kernels::tiled::ConvBias;
 use crate::launch::ConvolutionArgs;
 use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+use cubecl::ir::{ElemType, FloatKind, FragmentPositions, MmaLanes};
 use cubek_std::{Hardware, devices};
+use std::sync::Arc;
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -42,6 +44,16 @@ pub fn cmma_only() -> Hardware {
 pub fn mma_only() -> Hardware {
     let hw = devices::offering_cmma(devices::h100(), []);
     devices::offering_mma(hw, [shape(F16, (16, 8, 8))])
+}
+
+/// [`cmma_only`] on a target that states which unit holds which cell of a fragment, as RDNA4 does.
+pub fn cell_stating_cmma() -> Hardware {
+    let mut hw = cmma_only();
+    let mut target = (*hw.target).clone();
+    target.mma.lanes = MmaLanes::Amd(AmdMatrixCore::Wmma(AmdWmma::Rdna4));
+    target.mma.fragment_positions = FragmentPositions::AsElementPositions;
+    hw.target = Arc::new(target);
+    hw
 }
 
 /// A device offering the cmma instruction of eight rows alone.

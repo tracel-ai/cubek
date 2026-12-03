@@ -10,6 +10,7 @@ use crate::kernels::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention_backward::key_gradient::cube::{
     CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
 };
@@ -18,7 +19,7 @@ use cubek_microkernel::attention_backward::query_gradient::cube::{
     CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// The backward pass on the cube staged routines: [`CubeStagedQueryGradientRoutine`], then
 /// [`CubeStagedKeyGradientRoutine`] with the heads of a group together, or
@@ -32,7 +33,7 @@ pub struct CubeStagedAttentionBackwardSettings {
     pub query_gradient: CubeQueryGradientMicrokernelSettings,
     pub key_gradient: CubeKeyGradientMicrokernelSettings,
     /// How a cube holds its stages.
-    pub ring: StageRing,
+    pub pipelining: Pipelining,
     /// How the key walk's cubes take the heads of a group.
     pub key_heads: KeyHeads,
 }
@@ -41,7 +42,7 @@ impl CubeStagedAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
         query_gradient: CubeQueryGradientMicrokernelSettings::DEFAULT,
         key_gradient: CubeKeyGradientMicrokernelSettings::DEFAULT,
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
         key_heads: KeyHeads::Together,
     };
 }
@@ -51,7 +52,7 @@ impl core::fmt::Display for CubeStagedAttentionBackwardSettings {
         write!(
             f,
             "cube-staged-attention-backward query-gradient[{}] key-gradient[{}]{}{}",
-            self.query_gradient, self.key_gradient, self.ring, self.key_heads
+            self.query_gradient, self.key_gradient, self.pipelining, self.key_heads
         )
     }
 }
@@ -68,9 +69,9 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
     type Settings = CubeStagedAttentionBackwardSettings;
     type Blueprint = CubeStagedAttentionBackwardBlueprint;
 
-    /// Each walk's microkernel's settings, the other's and the ring at their default, then each
-    /// ring of stages through registers, then each key walk holding its score prefetching
-    /// through registers, then both walks holding theirs on the narrow key walks, then those with the key walk's heads apart.
+    /// Each walk's microkernel's settings, the other's and the ring at their default, then two
+    /// stages in flight, then each key walk holding its score with two stages in
+    /// flight, then both walks holding theirs on the narrow key walks, then those with the key walk's heads apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = CubeStagedAttentionBackwardSettings::DEFAULT;
         let queries = CubeQueryGradientMicrokernel::settings(hw)
@@ -87,20 +88,19 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
                 key_gradient,
                 ..lead
             });
-        let rings = [StageRing::DOUBLE, StageRing::SINGLE_THROUGH_REGISTERS]
-            .map(|ring| Self::Settings { ring, ..lead });
+        let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // A key walk holding its score in fragments runs nothing but its products between two
-        // fills, so its next stage lands under them: each such setting prefetching through
-        // registers.
+        // fills, so its next stage lands under them: each such setting with two stages in
+        // flight.
         let score_holding = CubeKeyGradientMicrokernel::settings(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holds_its_score())
             .map(|key_gradient| Self::Settings {
                 key_gradient,
-                ring: StageRing::SINGLE_THROUGH_REGISTERS,
+                pipelining: Pipelining::DOUBLE,
                 ..lead
             });
-        // Both walks holding their scores in fragments, prefetching through registers: every
+        // Both walks holding their scores in fragments, with two stages in flight: every
         // query walk holding it with each narrow key walk holding it, one key fragment a plane on two or four
         // planes. Wider key walks and a ring of one stage never won once the stages were swizzled,
         // so they are left to the lists above.
@@ -123,7 +123,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
                     .map(move |&query_gradient| Self::Settings {
                         query_gradient,
                         key_gradient,
-                        ring: StageRing::SINGLE_THROUGH_REGISTERS,
+                        pipelining: Pipelining::DOUBLE,
                         ..lead
                     })
             })
@@ -158,12 +158,12 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
             problem,
             &CubeStagedQueryGradientRoutineSettings {
                 microkernel: settings.query_gradient,
-                ring: settings.ring,
+                pipelining: settings.pipelining,
             },
         )?;
         let keys = CubeStagedKeyWalkSettings {
             microkernel: settings.key_gradient,
-            ring: settings.ring,
+            pipelining: settings.pipelining,
         };
         let keys = match settings.key_heads {
             KeyHeads::Together => KeyHeadsBlueprint::Together(

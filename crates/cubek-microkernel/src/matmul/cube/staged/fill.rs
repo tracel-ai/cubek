@@ -4,59 +4,30 @@ use crate::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulOperand, MatmulStage, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::ir::{ElemType, UIntKind};
+use cubecl::tile::launch::{
+    CopyEngine, Decline, MemoryKind, MoveDestination, MoveFill, MoveSource, VectorRequirement,
+    Vectorization,
+};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
-use cubek_std::TMA_ALIGNMENT_BYTES;
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
-use cubek_std::microkernel::StageRing;
+use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
-/// Who fills the cube microkernel's stages: the cube's units, the copy engine their lines are
-/// handed to, or the TMA engine, and how many of the cube's planes do nothing but fill them. The
-/// routine's structure, never a setting: each routine fills one way and refuses a problem it
-/// cannot fill so.
+/// How the cube microkernel's stages are filled: the engine the tile's Lowering moves an operand
+/// copied as stored with, and how many of the cube's planes do nothing but fill them. Never a
+/// setting: the engine follows from the device and the operands
+/// ([`Hardware::stage_engine`]), the TMA engine where the routine binds the operands as tensor
+/// maps, and filling planes are a routine's structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedFill {
-    pub delivery: CubeStagedDelivery,
+    /// The engine that moves an operand whose fill copies it as stored. An operand the fill
+    /// converts or decodes is moved by the units, whatever this says ([`engine_of`](Self::engine_of)).
+    pub engine: CopyEngine,
     /// Planes of the cube set aside to fill its stages, beside the ones that contract, the two
     /// meeting only on each slot's barriers.
     pub filling_planes: usize,
-}
-
-/// Who moves a cube microkernel's stage out of global memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CubeStagedDelivery {
-    /// The cube's units copy each stage, every unit its share of its lines.
-    Copy,
-    /// The cube's units hand each line of their share to the copy engine (`cp.async`) instead of
-    /// loading and storing it: the lines land on the slot's barrier after the fill returns, never
-    /// passing through a register.
-    AsyncCopy,
-    /// One descriptor a stage an operand, the copy running on the TMA engine while the units
-    /// contract: the kernel's operands are tensor maps, read one element wide.
-    Tma,
-}
-
-impl CubeStagedDelivery {
-    /// The delivery the launch states on the operands it binds, which is how the tile DSL's stage
-    /// fill learns whether the units load a line or hand it to the engine. A descriptor's stages
-    /// are filled from tensor maps and never from the bound operands, which state the loads.
-    pub fn bound(self) -> Delivery {
-        match self {
-            Self::Copy | Self::Tma => Delivery::SyncPerUnit,
-            Self::AsyncCopy => Delivery::AsyncPerUnit,
-        }
-    }
-
-    /// The delivery that fills the stages, which a stage is arranged for as its instruction
-    /// reads it: the units' own loads, the copy engine, or the TMA engine.
-    pub fn fills(self) -> Delivery {
-        match self {
-            Self::Copy => Delivery::SyncPerUnit,
-            Self::AsyncCopy => Delivery::AsyncPerUnit,
-            Self::Tma => Delivery::Tma,
-        }
-    }
 }
 
 /// Why the TMA engine cannot fill a cube microkernel's stages.
@@ -120,8 +91,8 @@ impl CubeStagedTmaDecline {
     /// Why the TMA engine cannot deliver the stages `microkernel` walks through the space
     /// `cube_space` of `item`'s product, over buffers as `buffers` states them, its stages held as
     /// its instruction reads a landed one (`PlaneFragmentMicrokernel::landed_stage_storage`);
-    /// `None` where it can. Whether the device has the engine, and whether it fills the ring, are
-    /// the delivery's own questions ([`Delivery::runs_on`], [`Delivery::holds`]).
+    /// `None` where it can. Whether the device has the engine is the engine's own question
+    /// ([`CopyEngine::runs_on`]).
     pub fn new(
         item: &MatmulWorkItem,
         buffers: &MatmulBuffers,
@@ -191,7 +162,7 @@ impl CubeStagedTmaDecline {
             Some(Self::UnalignedStart(operand))
         } else if let Some(operand) = staged.into_iter().find(|&operand| !landed(operand)) {
             Some(Self::Unlanded(operand))
-        } else if Delivery::Tma
+        } else if CopyEngine::Tma
             .moves(&stage.space().subspace(&[M, N, K]))
             .is_err()
         {
@@ -324,7 +295,7 @@ impl CubeStagedTmaDecline {
             Some(Self::ScalesReadAlone(operand))
         } else if [&lhs, &rhs]
             .into_iter()
-            .any(|space| Delivery::Tma.moves(space).is_err())
+            .any(|space| CopyEngine::Tma.moves(space).is_err())
         {
             Some(Self::BoxPastDescriptor)
         } else {
@@ -352,19 +323,19 @@ impl CubeStagedTmaDecline {
 }
 
 impl CubeStagedFillingDecline {
-    /// Why a stage `delivery` fills through `ring`, its fragments draining
+    /// Why a stage `engine` fills, `pipelining` of them in flight, its fragments draining
     /// through `scratch` and its planes split `planes_along_k` ways along `K`, keeps every plane
     /// contracting; `None` where planes may be set aside to fill it. The barriers the two sets
-    /// meet on are the TMA engine's, which a TMA delivery already asked of the device.
+    /// meet on are the TMA engine's, which a TMA fill already asked of the device.
     pub fn new(
-        delivery: CubeStagedDelivery,
-        ring: &StageRing,
+        engine: CopyEngine,
+        pipelining: Pipelining,
         scratch: Scratch,
         planes_along_k: NonZeroUsize,
     ) -> Option<Self> {
-        if delivery != CubeStagedDelivery::Tma {
+        if engine != CopyEngine::Tma {
             Some(Self::CopiedByUnits)
-        } else if ring.stages_in_flight.get() < 2 {
+        } else if pipelining.stage_count() < 2 {
             Some(Self::OneStage)
         } else if scratch != Scratch::None {
             Some(Self::Bounces)
@@ -377,16 +348,61 @@ impl CubeStagedFillingDecline {
 }
 
 impl CubeStagedFill {
-    /// Every unit copies its share of each stage, and every plane contracts.
+    /// Every operand moved by the engine the tile chooses for it on a device with no copy
+    /// engine, the units, and every plane contracting: what a microkernel holds until its routine
+    /// places it on a device ([`on`](Self::on)).
     pub const BY_UNITS: Self = Self {
-        delivery: CubeStagedDelivery::Copy,
+        engine: CopyEngine::Units,
         filling_planes: 0,
     };
 
-    /// What its delivery asks of the operands' widths: a descriptor moves whole elements, so a
+    /// The fill of a stage the TMA engine lands, every plane contracting.
+    pub const BY_TMA: Self = Self {
+        engine: CopyEngine::Tma,
+        filling_planes: 0,
+    };
+
+    /// The fill the tile's Lowering makes on `hw` of a stage bound as buffers, every plane
+    /// contracting: the copy engine where the device has it and moves the widest line the device
+    /// reads whole, an operand copied as stored moved memory to memory; the units otherwise
+    /// ([`Hardware::stage_engine`]). Asked before the operands' widths are settled: a narrower
+    /// binding the copy engine cannot move whole the tile moves by the units.
+    pub fn on(hw: &Hardware) -> Self {
+        let line_bits = hw.properties.io_width() as usize;
+        let source = MoveSource {
+            memory: MemoryKind::Global,
+            fill: MoveFill::AsStored,
+            line_bits,
+            edge: None,
+            lies_in_order: true,
+            tensor_map: None,
+        };
+        // Copied as stored, the element is the words the lines carry.
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: Space::new(&[]),
+            line_bits,
+            element: ElemType::UInt(UIntKind::U32),
+        };
+        Self {
+            engine: hw.stage_engine(&source, &destination),
+            filling_planes: 0,
+        }
+    }
+
+    /// The engine that moves an operand whose fill does `fill` to it: this fill's engine for a
+    /// copy, the units for a conversion or a decode, which only a unit's registers can make.
+    pub fn engine_of(&self, fill: MoveFill) -> CopyEngine {
+        match fill {
+            MoveFill::AsStored => self.engine,
+            MoveFill::Converted | MoveFill::Decoded { .. } => CopyEngine::Units,
+        }
+    }
+
+    /// What its engine asks of the operands' widths: a descriptor moves whole elements, so a
     /// TMA-filled stage reads both operands one element wide.
     pub fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
-        if self.delivery == CubeStagedDelivery::Tma {
+        if self.engine == CopyEngine::Tma {
             for operand in MatmulOperand::INPUTS {
                 vectorization.require(VectorRequirement::Elementwise { operand });
             }

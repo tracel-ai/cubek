@@ -8,15 +8,16 @@ use crate::kernels::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::cube::{CubeStagedDelivery, MatmulCubeWrite};
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{KB, KI};
-use cubek_std::microkernel::{KernelEstimate, Microkernel, StageRing};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 use std::borrow::Cow;
 
@@ -143,9 +144,8 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
 
     /// A star off the default: one and two cubes a worker, a second stage in flight, and the
     /// staged cube's box two instruction steps of `K` a stage, both boxes its microkernel lists
-    /// ([`HypercubeStagedMicrokernel::settings`]); then the default's box with its next stage
-    /// held in registers, beside a second stage on two and four cubes a worker and beside a
-    /// single one on two. Nothing where one
+    /// ([`HypercubeStagedMicrokernel::settings`]); then the default's box with a second stage in
+    /// flight on two and four cubes a worker. Nothing where one
     /// cube's stores do not reach another within a launch, or where the device does not say how
     /// many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -158,20 +158,15 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             ..lead
         });
         let boxes = [
-            HypercubeStagedMicrokernelSettings::CUBE_BOX.ringed(StageRing::DOUBLE),
+            HypercubeStagedMicrokernelSettings::CUBE_BOX.pipelined(Pipelining::DOUBLE),
             HypercubeStagedMicrokernelSettings::CUBE_BOX_DEEP,
         ]
         .map(|microkernel| Self::Settings {
             microkernel,
             ..lead
         });
-        let prefetched = [
-            (StageRing::DOUBLE_THROUGH_REGISTERS, 2),
-            (StageRing::DOUBLE_THROUGH_REGISTERS, 4),
-            (StageRing::SINGLE_THROUGH_REGISTERS, 2),
-        ]
-        .map(|(ring, cubes)| Self::Settings {
-            microkernel: lead.microkernel.ringed(ring),
+        let prefetched = [2, 4].map(|cubes| Self::Settings {
+            microkernel: lead.microkernel.pipelined(Pipelining::DOUBLE),
             cubes_per_worker: NonZeroUsize::new(cubes).unwrap(),
         });
         [lead]
@@ -270,7 +265,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         };
         problem.check_block_scales(
             microkernel.block_scales(),
-            microkernel.cube.fill.delivery == CubeStagedDelivery::Tma,
+            microkernel.cube.fill.engine == cubecl::tile::launch::CopyEngine::Tma,
         )?;
         if microkernel.cube.walk().decoded().is_some() {
             view.check_reads(hw)?;
@@ -437,7 +432,7 @@ mod tests {
     #[test]
     fn declines_the_plane_group_mma() {
         use cubecl::features::{WgmmaConfig, WgmmaElems};
-        use cubek_std::microkernel::StageRing;
+        use cubecl::tile::stage::Pipelining;
 
         let hw = devices::offering_wgmma(
             offering(devices::h100()),
@@ -466,7 +461,7 @@ mod tests {
                 holder: ComputeScope::MMA_PLANE_GROUP,
                 ..cube.plane
             },
-            ring: StageRing::DOUBLE,
+            pipelining: Pipelining::DOUBLE,
             ..cube
         };
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
