@@ -136,11 +136,28 @@ impl PlaneFragmentMicrokernel {
     /// Whether `hw` runs a plane against a packed rhs for an lhs of element `lhs`, summed in
     /// `sum`: it offers the decoding instruction over `lhs`, which no element but a 16-bit float
     /// has, its target laying that instruction's lanes out as lane runs read them
-    /// ([`LaneMap`]), and its planes are the width that lane map is laid over.
+    /// ([`LaneMap`]), each code decoded once ([`decodes_each_code_once`](Self::decodes_each_code_once)),
+    /// and its planes are the width that lane map is laid over.
     fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
         let offered = Self::decoding_instruction(hw, lhs, sum)
             .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
-        offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
+        offered
+            && Self::decodes_each_code_once(hw)
+            && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
+    }
+
+    /// Whether `hw`'s lane map holds each cell of the decoding instruction's `B` in one unit, so a
+    /// plane decodes each code of a packed rhs once as its fragments load: NVIDIA's `m16n8k16` and
+    /// RDNA4's `16 × 16` do. RDNA3's holds each cell in both halves of the plane, which would
+    /// decode every code twice; on a Strix Halo that gained nothing, so it decodes no packed rhs
+    /// in its fragments.
+    fn decodes_each_code_once(hw: &Hardware) -> bool {
+        LaneMap::try_from(&*hw.target).is_ok_and(|map| {
+            let (_, n) = map.edges();
+            map.depths()
+                .first()
+                .is_some_and(|&k| map.values_per_unit(k) * LaneMap::PLANE_UNITS == n * k)
+        })
     }
 
     /// Whether `hw` runs a plane against a packed rhs for any lhs: for one of the

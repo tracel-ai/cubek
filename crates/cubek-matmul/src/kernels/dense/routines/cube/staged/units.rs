@@ -14,7 +14,9 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
     MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout, StageRing};
 use cubek_std::routine::{Grid, Routine};
@@ -244,9 +246,13 @@ impl CubeStagedMatmulRoutine {
     /// stage with the next held in registers while it is contracted, and two stages with the next
     /// held in registers, which meet once a stage as the float product's widest box does, each
     /// at every count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
-    /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), then, on
-    /// a device without a copy engine, the boxes staged as stored (`STORED`), all with their cubes in
-    /// the grid's order. Last, on a device whose units load the 8-bit values they contract
+    /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)), all
+    /// with their cubes in the grid's order. Then, on a device without a copy engine, the boxes
+    /// staged as stored ([`STORED`](Self::STORED)) and, where its planes also decode a packed rhs
+    /// as their fragments load ([`PlaneFragmentMicrokernel::decodes_on`]), the widest and tall
+    /// boxes staged so ([`STORED_WIDEST`](Self::STORED_WIDEST),
+    /// [`STORED_TALL`](Self::STORED_TALL)) and the decoded widest box beside them
+    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)). Last, on a device whose units load the 8-bit values they contract
     /// themselves, the boxes that read the lhs where it lies
     /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one stage at a time, the unstaged
     /// input loaded as it is contracted or a step ahead ([`PACKED_IN_PLACE_RINGS`](Self::PACKED_IN_PLACE_RINGS)), at every
@@ -277,12 +283,16 @@ impl CubeStagedMatmulRoutine {
             .packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
+        let decodes = PlaneFragmentMicrokernel::decodes_on(hw);
+        let widest = Self::STORED_WIDEST
+            .into_iter()
+            .chain(Self::STORED_TALL)
+            .chain(Self::DECODED_WIDEST_ONE_STEP)
+            .filter(|_| decodes);
         let stored = Self::STORED
             .into_iter()
-            .chain(Self::STORED_WIDEST)
-            .chain(Self::STORED_TALL)
-            .filter(|_| !hw.unit_async_copy())
-            .chain(Self::DECODED_WIDEST_ONE_STEP);
+            .chain(widest)
+            .filter(|_| !hw.unit_async_copy());
         let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
         for candidate in boxed.chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
