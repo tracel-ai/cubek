@@ -4,8 +4,10 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Prefetch;
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
@@ -15,7 +17,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{KernelEstimate, Microkernel, StageFill};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// `out = lhs · rhs` with every unit owning every row of a run of the output's columns, walking all
@@ -203,6 +205,9 @@ impl Routine for UnitWholeKMatmulRoutine {
                 out: 1,
             },
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         };
         staging.count(&item, &cube, estimate);
         blueprint

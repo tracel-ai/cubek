@@ -147,7 +147,7 @@ impl MatmulStage {
     }
 
     /// Blocks the stage holds: its extent along every dimension it lies [`beside`](Self::beside).
-    fn blocks(&self) -> usize {
+    pub(crate) fn blocks(&self) -> usize {
         self.beside()
             .map(|dimension| self.space.extent(dimension))
             .product()

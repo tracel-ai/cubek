@@ -1591,68 +1591,101 @@ mod base {
         );
     }
 
+    /// The `K` of the product [`m2_nvfp4_estimates`] estimates.
+    const NVFP4_K: usize = 1024;
+
+    /// Each packed setting of [`CubeStagedMatmulRoutine`] that prepares a 128 by 256 by
+    /// [`NVFP4_K`] product of an `f16` activation against an NVFP4 weight on the M2 as Metal
+    /// reports it (its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`), with the estimate of
+    /// its launch: at least one.
+    fn m2_nvfp4_estimates() -> Vec<(
+        CubeStagedMatmulRoutineSettings,
+        CubeStagedMatmulRoutineBlueprint,
+        cubek_std::microkernel::KernelEstimate,
+    )> {
+        let hw = devices::offering_cmma(
+            devices::m2_pro(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 8,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let settings = CubeStagedMatmulRoutine.packed_settings(&hw);
+        estimated_by::<CubeStagedMatmulRoutine>(&hw, &nvfp4_weight_product(), settings)
+    }
+
+    /// A 128 by 256 by [`NVFP4_K`] product of an `f16` activation against an NVFP4 weight.
+    fn nvfp4_weight_product() -> MatmulRoutineProblem {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        MatmulRoutineProblem::packed(
+            128,
+            256,
+            NVFP4_K,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        )
+    }
+
+    /// `R` at each of `settings` that prepares `problem` on `hw`, with the estimate of its
+    /// launch: at least one.
+    fn estimated_by<R>(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        settings: Vec<R::Settings>,
+    ) -> Vec<(
+        R::Settings,
+        CubeStagedMatmulRoutineBlueprint,
+        cubek_std::microkernel::KernelEstimate,
+    )>
+    where
+        R: Routine<Problem = MatmulRoutineProblem, Blueprint = CubeStagedMatmulRoutineBlueprint>,
+    {
+        let estimated: Vec<_> = settings
+            .into_iter()
+            .filter_map(|settings| {
+                let (blueprint, grid) = R::prepare(hw, problem, &settings).ok()?;
+                let mut estimate = cubek_std::microkernel::KernelEstimate::from(&grid);
+                R::estimate(problem, &blueprint, &grid, &mut estimate);
+                Some((settings, blueprint, estimate))
+            })
+            .collect();
+        assert!(!estimated.is_empty(), "no setting prepared");
+        estimated
+    }
+
     /// A packed input its stages decode is estimated a stage of scale blocks at a time: as many
     /// stages as `K` holds stages of the microkernel's blocks, split between the planes sharing
     /// `K`.
     #[test]
     fn a_decoded_input_is_estimated_in_stages_of_its_blocks() {
         use cubek_microkernel::matmul::cube::CubeStagedDepth;
-        use cubek_std::layout::stored::{Operand, Packing};
-        use cubek_std::layout::tile_order;
         use cubek_std::matmul_dimensions::KI;
-        use cubek_std::microkernel::KernelEstimate;
 
-        // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
-        let hw = devices::offering_cmma(
-            devices::m2_pro(),
-            [MmaConfig {
-                a_type: ElemType::Float(FloatKind::F16),
-                b_type: ElemType::Float(FloatKind::F16),
-                cd_type: ElemType::Float(FloatKind::F32),
-                m: 8,
-                n: 8,
-                k: 8,
-            }],
-        );
-        let scheme = tile_order::nvfp4_scheme();
-        let weight = Packing {
-            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
-            scheme,
-        };
-        let k = 1024;
-        let problem = MatmulRoutineProblem::packed(
-            128,
-            256,
-            k,
-            ElemType::Float(FloatKind::F16),
-            MatmulOperands {
-                lhs: None,
-                rhs: Some(weight),
-                out: None,
-            },
-        );
-        let mut estimated = 0;
-        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
-            let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
-            else {
-                continue;
-            };
+        for (settings, blueprint, estimate) in m2_nvfp4_estimates() {
             let CubeStagedDepth::ScaleBlocks(blocks) = blueprint.microkernel.depth else {
                 panic!("{settings}: a decoded input is staged in scale blocks");
             };
             let block = blueprint.partitioning.cube_space().extent(KI);
             let planes_along_k = blueprint.microkernel.planes_along_k.get();
-            let mut estimate = KernelEstimate::from(&grid);
-            CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
             let staging = estimate.staging.expect("a staged estimate");
             assert_eq!(
                 staging.stages,
-                k.div_ceil(block * blocks.get() * planes_along_k) as u64,
+                NVFP4_K.div_ceil(block * blocks.get() * planes_along_k) as u64,
                 "{settings}"
             );
-            estimated += 1;
         }
-        assert!(estimated > 0, "no packed setting prepared");
     }
 
     /// A packed input its stages decode moves through shared memory as its stages hold it: an
@@ -1660,55 +1693,15 @@ mod base {
     /// not as its words and scales.
     #[test]
     fn a_decoded_input_is_written_into_its_stages_decoded() {
-        use cubek_std::layout::stored::{Operand, Packing};
-        use cubek_std::layout::tile_order;
         use cubek_std::matmul_dimensions::{MI, NI};
-        use cubek_std::microkernel::KernelEstimate;
 
-        let f16 = ElemType::Float(FloatKind::F16);
-        // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
-        let hw = devices::offering_cmma(
-            devices::m2_pro(),
-            [MmaConfig {
-                a_type: f16,
-                b_type: f16,
-                cd_type: ElemType::Float(FloatKind::F32),
-                m: 8,
-                n: 8,
-                k: 8,
-            }],
-        );
-        let scheme = tile_order::nvfp4_scheme();
-        let weight = Packing {
-            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
-            scheme,
-        };
-        let k = 1024;
-        let problem = MatmulRoutineProblem::packed(
-            128,
-            256,
-            k,
-            f16,
-            MatmulOperands {
-                lhs: None,
-                rhs: Some(weight),
-                out: None,
-            },
-        );
-        let mut estimated = 0;
-        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
-            let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
-            else {
-                continue;
-            };
+        for (settings, blueprint, estimate) in m2_nvfp4_estimates() {
             let cube = blueprint.partitioning.cube_space();
             let microkernel = blueprint.microkernel;
             let staged = |input, extent: usize| match microkernel.stages(input) {
-                true => (extent * k * f16.size()) as u64,
+                true => (extent * NVFP4_K * F16.size()) as u64,
                 false => 0,
             };
-            let mut estimate = KernelEstimate::from(&grid);
-            CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
             let staging = estimate.staging.expect("a staged estimate");
             assert_eq!(
                 staging.shared_writes,
@@ -1716,9 +1709,78 @@ mod base {
                     + staged(MatmulOperand::Rhs, cube.extent(NI)),
                 "{settings}"
             );
-            estimated += 1;
         }
-        assert!(estimated > 0, "no packed setting prepared");
+    }
+
+    /// A packed input its stages decode states that fill and the ring its microkernel resolved:
+    /// the register prefetch that carries a decoding fill is what lets its loads hide behind the
+    /// contraction, and an estimate that took every packed ring for one filled in its slots would
+    /// rank them all as overlapping alike.
+    #[test]
+    fn a_decoded_input_states_its_fill_and_its_ring() {
+        use cubek_std::microkernel::StageFill;
+
+        for (settings, blueprint, estimate) in m2_nvfp4_estimates() {
+            let microkernel = blueprint.microkernel;
+            let fill = match microkernel.stages(MatmulOperand::Rhs) {
+                true => StageFill::Decoded { value_bits: 4 },
+                false => StageFill::AsStored,
+            };
+            let staging = estimate.staging.expect("a staged estimate");
+            assert_eq!(
+                (staging.fill, staging.prefetch),
+                (fill, microkernel.ring.prefetch),
+                "{settings}"
+            );
+        }
+    }
+
+    /// The copy engine lands lines only as stored, so a stage that decodes a packed input is
+    /// filled, for it, by the units' own loads: its estimate states those, which overlap the
+    /// contraction as the units' loads do, not as the engine's.
+    #[test]
+    fn a_decoded_input_beside_the_copy_engine_states_the_units_loads() {
+        use cubek_std::microkernel::StageFill;
+
+        let hw = offering(devices::h100());
+        let settings = CubeStagedAsyncCopyMatmulRoutine.packed_settings(&hw);
+        let estimated = estimated_by::<CubeStagedAsyncCopyMatmulRoutine>(
+            &hw,
+            &nvfp4_weight_product(),
+            settings,
+        );
+        let mut decoding = 0;
+        for (settings, _, estimate) in estimated {
+            let staging = estimate.staging.expect("a staged estimate");
+            let decodes = matches!(staging.fill, StageFill::Decoded { .. });
+            let delivery = match decodes {
+                true => Delivery::SyncPerUnit,
+                false => Delivery::AsyncPerUnit,
+            };
+            assert_eq!(staging.delivery, delivery, "{settings}");
+            decoding += usize::from(decodes);
+        }
+        assert!(decoding > 0, "no setting decoding the weight prepared");
+    }
+
+    /// A packed product's reads run as far as the cube walks them contiguously, not one scale
+    /// block: counted a block at a time, an NVFP4 weight's 8-byte runs cost a transaction each,
+    /// and its cache term outgrew the whole kernel's measured time.
+    #[test]
+    fn a_packed_read_runs_over_the_walk_not_one_block() {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        // One NVFP4 block: 16 values of 4 bits.
+        let block_bytes = weight.values_bytes(16);
+        for (settings, _, estimate) in m2_nvfp4_estimates() {
+            let staging = estimate.staging.expect("a staged estimate");
+            for read in &staging.reads {
+                assert!(read.run_bytes > block_bytes, "{settings}: {read:?}");
+            }
+        }
     }
 
     /// A stage decoding an MXFP4 weight holds the steps its settings count, each one 32-wide

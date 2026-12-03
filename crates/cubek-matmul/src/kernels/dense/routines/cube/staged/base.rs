@@ -30,7 +30,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel, StageFill};
 use cubek_std::routine::{CubeResources, Grid};
 use std::borrow::Cow;
 
@@ -479,7 +479,6 @@ pub(crate) fn estimate_in_blocks(
         partitioning.rows() as usize,
         partitioning.columns() as usize,
     );
-    let block = cube.extent(KI);
     let stage = partitioning.stage();
     let stage_depth: usize = [KB, KI]
         .into_iter()
@@ -487,17 +486,27 @@ pub(crate) fn estimate_in_blocks(
         .map(|dimension| stage.extent(dimension))
         .product();
     let size = |operand: MatmulOperand| item.elements.get(operand).size();
+    let orders = microkernel.plane.orders;
+    // Elements an operand's reads run contiguously over the cube's walk: the whole of `K` where
+    // it is bound innermost along `K`, since its stages continue each other's rows, one stage's
+    // extent otherwise.
+    let run = |operand: MatmulOperand| match operand.innermost(orders.get(operand)) {
+        MatmulDim::K => k,
+        _ => stage.walk_run(&cube, operand, orders),
+    };
     let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
     {
         Some(packing) => GlobalStream {
             bytes: packing.values_bytes(extent * k) as u64,
-            run_bytes: packing.values_bytes(block),
+            run_bytes: packing.values_bytes(run(operand)),
         },
         None => GlobalStream {
             bytes: (extent * k * size(operand)) as u64,
-            run_bytes: block * size(operand),
+            run_bytes: run(operand) * size(operand),
         },
     };
+    let operands = microkernel.stage_operands(item, &stage);
+    let fill = StageFill::of_stage(&operands);
     estimate.staging = Some(CubeStaging {
         shared_reads: 0,
         shared_writes: 0,
@@ -514,6 +523,10 @@ pub(crate) fn estimate_in_blocks(
         stages: k.div_ceil(stage_depth) as u64,
         stages_in_flight: microkernel.ring.stages_in_flight.get() as u32,
         drain_atomics: 0,
+        // A stage that decodes an operand is filled, for that operand, by the units' loads.
+        delivery: microkernel.fill.delivery.fills_operand(fill),
+        prefetch: microkernel.ring.prefetch,
+        fill,
     });
     let boxes = MatmulOperands {
         lhs: (rows * k) as u64,
@@ -521,9 +534,11 @@ pub(crate) fn estimate_in_blocks(
         out: (rows * columns) as u64,
     };
     microkernel.count_shared(item, boxes, estimate);
+    let planes = grid.planes();
     microkernel
         .plane
-        .estimate(&contracted, &(), grid.planes(), estimate);
+        .estimate(&contracted, &(), planes, estimate);
+    microkernel.count_fill(item, &operands, &stage, planes, estimate);
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its

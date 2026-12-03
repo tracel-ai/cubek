@@ -16,13 +16,16 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::space::Coverage;
-use cubecl::tile::stage::StagedOperands;
+use cubecl::tile::stage::{Prefetch, StagedOperands};
 use cubecl::tile::{BaseRegion, Dimension, FragmentSource, Levels, Scratch, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, OuterScale, Packing};
 use cubek_std::matmul_dimensions::{K, KB, M, N};
-use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout, StageRing};
+use cubek_std::microkernel::{
+    CubePlanes, FillRegisters, KernelEstimate, Microkernel, StageFill, StageLayout, StageRing,
+    StagedOperand,
+};
 
 /// A box of the output one cube owns: it stages the box's rows of the lhs and columns of the rhs
 /// a step of `K` at a time, and its planes each run a [`PlaneFragmentMicrokernel`] out of every
@@ -969,23 +972,94 @@ impl Microkernel for CubeStagedMicrokernel {
             CubeStagedDrain::EachPlane => self.plane.tile_extent(N),
             CubeStagedDrain::Merged { .. } => extents.extent(N),
         };
-        let mut staging = MatmulStagingCount::new(
-            &cube_space.space,
-            stage,
-            self.plane.orders,
-            &self.ring,
-            out_run,
-        );
+        let operands = self.stage_operands(item, stage);
+        let fill = StageFill::of_stage(&operands);
+        let mut staging = MatmulStagingCount {
+            // A stage that decodes an operand is filled, for that operand, by the units' loads.
+            delivery: self.fill.delivery.fills_operand(fill),
+            fill,
+            ..MatmulStagingCount::new(
+                &cube_space.space,
+                stage,
+                self.plane.orders,
+                &self.ring,
+                out_run,
+            )
+        };
         // An input read where it lies is read by every plane that contracts it.
         staging.readers.lhs = self.readers(MatmulOperand::Lhs, staging.readers.lhs);
         staging.readers.rhs = self.readers(MatmulOperand::Rhs, staging.readers.rhs);
         staging.count(item, &cube_space.space, estimate);
         self.count_shared(item, staging.boxes(&cube_space.space), estimate);
         self.plane.estimate(item, &(), planes, estimate);
+        self.count_fill(item, &operands, stage, planes, estimate);
     }
 }
 
 impl CubeStagedMicrokernel {
+    /// The operands its fill moves into `stage` on `item`'s inputs, each read as its planes read
+    /// it ([`MatmulStage::operands`]).
+    pub fn stage_operands(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> Vec<StagedOperand> {
+        stage.operands(
+            self.staged,
+            item.elements,
+            self.plane.orders,
+            self.walk().reads,
+            item.packings(),
+        )
+    }
+
+    /// Set `estimate`'s work to the registers one unit holds at its peak: its plane's
+    /// accumulators and a step's fragments, beside what its fill holds of every block of `K`
+    /// `stage` spans of `operands`, its [`stage_operands`](Self::stage_operands), each dealt over
+    /// the units of the planes that contract ([`StagedOperand::fill_registers`]). Only the lines
+    /// the units load pass through their registers, none of those an engine moves
+    /// ([`CubeStagedDelivery::fills_operand`]). Filling its stages through their slots, the lines
+    /// a fill has issued are live beside the fragments, each decoded as it lands. Prefetching the
+    /// next stage into registers, they stay live across the contraction with the address of each
+    /// load, and are decoded all at once after it, beside what they decode into.
+    ///
+    /// # Assumptions
+    ///
+    /// - Its plane's estimate has set `estimate`'s work.
+    /// - That work's registers hold its plane's accumulators on `item`.
+    ///
+    /// # Panics
+    ///
+    /// Where either Assumption is broken.
+    pub fn count_fill(
+        &self,
+        item: &MatmulWorkItem,
+        operands: &[StagedOperand],
+        stage: &MatmulStage,
+        planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        let work = estimate
+            .work
+            .as_mut()
+            .expect("the plane's estimate sets the work before the fill is counted");
+        let units = self.contracting_planes() * planes.width;
+        let fill = operands
+            .iter()
+            .filter(|operand| {
+                self.fill.delivery.fills_operand(operand.fill) == Delivery::SyncPerUnit
+            })
+            .map(|operand| operand.fill_registers(units))
+            .fold(FillRegisters::default(), FillRegisters::beside)
+            .over_blocks(stage.blocks());
+        let accumulator = self.plane.accumulator_registers(item, planes.width);
+        let fragments = work
+            .registers
+            .checked_sub(accumulator)
+            .expect("the plane's registers hold its accumulators") as usize;
+        let held = match self.ring.prefetch {
+            Prefetch::InRegisters => fragments + fill.decoding() + fill.address_registers,
+            Prefetch::InSlots | Prefetch::StepAhead => fragments + fill.fetched_registers,
+        };
+        work.registers = accumulator + held as u32;
+    }
+
     /// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of
     /// each input of `item`: the cube writes its box of every input it stages once, as its stages
     /// hold it, and each of its planes reads its own rows of the lhs and columns of the rhs, so a
@@ -1237,16 +1311,7 @@ mod tests {
     #[test]
     fn an_input_read_where_it_lies_counts_no_shared_traffic() {
         let f16 = ElemType::Float(FloatKind::F16);
-        let item = MatmulWorkItem {
-            elements: MatmulOperands::all(f16),
-            sum: ElemType::Float(FloatKind::F32),
-            layouts: MatmulOperands::all(MatmulLayout::Row),
-            blocks: None,
-            rows: MatmulRows::Tiled,
-            destination: MatmulDestination::Buffer,
-            dimensions: MatmulDimensions::MNK,
-            reading: MatmulReading::AsStored,
-        };
+        let item = float_f16();
         let staged = CubeStagedMicrokernel::best(
             &offering_f16(),
             &item,
@@ -1283,6 +1348,94 @@ mod tests {
         staged.count_shared(&item, BOXES, &mut estimate);
         let bytes = (BOXES.lhs + BOXES.rhs) * f16.size() as u64;
         assert_eq!(estimate.staging.unwrap().shared_writes, bytes);
+    }
+
+    /// An `f16` product summed in `f32`, both inputs float.
+    fn float_f16() -> MatmulWorkItem {
+        let f16 = ElemType::Float(FloatKind::F16);
+        MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: ElemType::Float(FloatKind::F32),
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+        }
+    }
+
+    /// Registers one unit of `microkernel` holds once its fill of a `64 × 64 × 32` stage of
+    /// `item` is counted beside its plane's work.
+    fn registers_with_fill(microkernel: &CubeStagedMicrokernel, item: &MatmulWorkItem) -> u32 {
+        let width = 32;
+        let stage = MatmulStage::new(
+            Space::new(&[(M, 64), (N, 64), (K, 32)]),
+            MatmulDimensions::MNK,
+        );
+        let mut estimate = staged_estimate();
+        estimate.work = Some(cubek_std::microkernel::UnitWork {
+            instruction: cubek_std::microkernel::ArithmeticInstruction::Matrix,
+            registers: microkernel.plane.registers_per_unit(item, width),
+        });
+        let planes = CubePlanes {
+            count: microkernel.contracting_planes(),
+            width,
+        };
+        let operands = microkernel.stage_operands(item, &stage);
+        microkernel.count_fill(item, &operands, &stage, planes, &mut estimate);
+        estimate.work.unwrap().registers
+    }
+
+    /// The next stage prefetched into registers stays live across the contraction, with the
+    /// address of each load, beside the fragments: more than a ring filled in its slots holds.
+    #[test]
+    fn a_register_prefetch_holds_more_than_a_slot_ring() {
+        let item = float_f16();
+        let staged = CubeStagedMicrokernel::best(
+            &offering_f16(),
+            &item,
+            &CubeStagedMicrokernelSettings::DEFAULT,
+        )
+        .unwrap();
+        let with_ring =
+            |ring| registers_with_fill(&CubeStagedMicrokernel { ring, ..staged }, &item);
+        assert!(with_ring(StageRing::DOUBLE) < with_ring(StageRing::DOUBLE_THROUGH_REGISTERS));
+    }
+
+    /// An engine moves its lines memory to memory, never through a unit's registers: a stage it
+    /// fills adds nothing to the plane's own work, as one the units copy does.
+    #[test]
+    fn an_engine_fill_holds_no_lines_in_registers() {
+        let item = float_f16();
+        let staged = CubeStagedMicrokernel::best(
+            &offering_f16(),
+            &item,
+            &CubeStagedMicrokernelSettings::DEFAULT,
+        )
+        .unwrap();
+        let plane = staged.plane.registers_per_unit(&item, 32);
+        let filled_by = |delivery| {
+            let fill = CubeStagedFill {
+                delivery,
+                filling_planes: 0,
+            };
+            registers_with_fill(
+                &CubeStagedMicrokernel {
+                    fill,
+                    ring: StageRing::DOUBLE,
+                    ..staged
+                },
+                &item,
+            )
+        };
+        assert!(
+            filled_by(CubeStagedDelivery::Copy) > plane,
+            "the units' own copy"
+        );
+        for engine in [CubeStagedDelivery::AsyncCopy, CubeStagedDelivery::Tma] {
+            assert_eq!(filled_by(engine), plane, "{engine:?}");
+        }
     }
 
     /// Values of each operand one cube walks in the shared-traffic tests.
@@ -1326,6 +1479,9 @@ mod tests {
                 drain_atomics: 0,
                 shared_reads: 0,
                 shared_writes: 0,
+                delivery: Delivery::SyncPerUnit,
+                prefetch: cubecl::tile::stage::Prefetch::InSlots,
+                fill: StageFill::AsStored,
             }),
             work: None,
         }

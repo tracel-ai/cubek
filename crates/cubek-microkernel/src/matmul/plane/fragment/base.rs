@@ -1253,26 +1253,43 @@ impl PlaneFragmentMicrokernel {
     }
 
     /// 32-bit registers one unit of a `plane_width`-wide plane keeps this microkernel's work in:
-    /// its share of every accumulator, and of one step's operands. A lower bound: the compiler
-    /// adds addressing and loop state around them.
+    /// its share of every accumulator ([`accumulator_registers`](Self::accumulator_registers)),
+    /// and of one step's operands. A lower bound: the compiler adds addressing and loop state
+    /// around them.
     pub fn registers_per_unit(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        self.accumulator_registers(item, plane_width) + self.step_registers(item, plane_width)
+    }
+
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of every
+    /// accumulator in, live through the whole walk.
+    pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
         let bytes = match self.instruction {
             PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
                 let [tile_m, tile_n] = self.tile_edges();
-                let [_, _, (_, k)] = self.shape();
-                // Bits rather than bytes: an `e2m1` value is half of one.
-                let plane = tile_m * tile_n * item.sum.size()
-                    + tile_m * k * item.elements.lhs.size_bits() / 8
-                    + tile_n * k * item.elements.rhs.size_bits() / 8;
-                plane.div_ceil(plane_width.max(1))
+                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
             }
-            // The accumulator alone, spread over the group's planes: its operands stay in
-            // shared memory.
             PlaneFragmentInstruction::Wgmma { .. } => {
                 let [(_, m), (_, n), _] = self.shape();
                 let units = self.instruction.planes() * plane_width.max(1);
                 (m * n * item.sum.size()).div_ceil(units)
             }
+        };
+        bytes.div_ceil(4) as u32
+    }
+
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of one step's
+    /// operands in: none for a group's instruction, whose operands stay in shared memory.
+    fn step_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        let bytes = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                let [tile_m, tile_n] = self.tile_edges();
+                let [_, _, (_, k)] = self.shape();
+                // Bits rather than bytes: an `e2m1` value is half of one.
+                let step = tile_m * k * item.elements.lhs.size_bits() / 8
+                    + tile_n * k * item.elements.rhs.size_bits() / 8;
+                step.div_ceil(plane_width.max(1))
+            }
+            PlaneFragmentInstruction::Wgmma { .. } => 0,
         };
         bytes.div_ceil(4) as u32
     }

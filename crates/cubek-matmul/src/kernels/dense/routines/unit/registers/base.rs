@@ -5,8 +5,10 @@ use crate::kernels::{
     cube_order_name,
 };
 use core::num::NonZeroUsize;
+use cubecl::tile::launch::Delivery;
 use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Prefetch;
 use cubecl::tile::{BaseRegion, Launcher, Space, TileTensorLaunch, VectorRegion};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -17,7 +19,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{KernelEstimate, Microkernel, StageFill};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 use cubek_std::selector::divisor_at_most;
 
@@ -257,6 +259,9 @@ impl Routine for UnitRegistersMatmulRoutine {
                 out: 1,
             },
             drain_atomics: 0,
+            delivery: Delivery::SyncPerUnit,
+            prefetch: Prefetch::InSlots,
+            fill: StageFill::AsStored,
         };
         staging.count(&item, &cube, estimate);
         blueprint
