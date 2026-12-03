@@ -8,7 +8,7 @@ use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
 };
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -87,10 +87,10 @@ impl Routine for CubeStagedConvRoutine {
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
         );
-        // A cmma fragment's store is only correct through scratch here, so its output bounces.
         let bounces = microkernel.bounces_masked_output();
-        let staging = match bounces {
-            true => ConvStaging::Bounced,
+        let item = problem.work_item();
+        let staging = match bounces || microkernel.masks_output(item.layouts.out) {
+            true => ConvStaging::Masked,
             false => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
@@ -100,7 +100,6 @@ impl Routine for CubeStagedConvRoutine {
             storage: Some(partitioning.storage()),
         };
         microkernel.ring = partitioning.ring(settings.microkernel.ring);
-        let item = problem.work_item();
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);

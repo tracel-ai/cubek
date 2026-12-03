@@ -130,6 +130,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
             sum: key.sum,
             alignments,
             start_bytes: MatmulOperands::all(0),
+            out_strides: None,
             bias: key.bias,
             flatten: ConvFlatten::Unflattened,
         }
