@@ -7,7 +7,7 @@ use crate::kernels::{
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::StagedOperands;
-use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, Scratch, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
@@ -132,6 +132,42 @@ impl CubeStagedMatmulRoutine {
         CubeStagedMicrokernelSettings::stored((4, 2, 4), (1, 8), StageRing::DOUBLE),
     ];
 
+    /// The float product's widest box against a packed input its stages hold as it is stored, its
+    /// planes decoding it as each fragment loads: four by four fragments on each of two by four
+    /// planes, `128 × 256` where a fragment is `16 × 16`, writing their own tiles, two stages with
+    /// the next held in registers, as the float box that leads on an R9700 holds them, and one
+    /// stage so. Each fragment is one, two or four of the decoding instruction's steps of `K`
+    /// deep. A stage holds the rhs's codes at a quarter of the bytes the decoded stage takes, so
+    /// two of them fit where two decoded stages do not.
+    pub(crate) const STORED_WIDEST: [CubeStagedMicrokernelSettings; 5] = [
+        Self::stored_widest(2, StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_widest(4, StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_widest(1, StageRing::DOUBLE_THROUGH_REGISTERS),
+        Self::stored_widest(2, StageRing::SINGLE_THROUGH_REGISTERS),
+        Self::stored_widest(4, StageRing::SINGLE_THROUGH_REGISTERS),
+    ];
+
+    /// The decoded stages of the widest box one step of `K` deep, two of them with the next held
+    /// in registers: a stage decoded to 16 bits at a scale block of `K` fits twice where two
+    /// steps do not.
+    pub(crate) const DECODED_WIDEST_ONE_STEP: [CubeStagedMicrokernelSettings; 2] = [
+        CubeStagedMicrokernelSettings::in_steps(
+            (4, 4),
+            (2, 4),
+            StageRing::DOUBLE_THROUGH_REGISTERS,
+        ),
+        CubeStagedMicrokernelSettings::in_steps((4, 4), (2, 4), StageRing::DOUBLE),
+    ];
+
+    /// [`STORED_WIDEST`](Self::STORED_WIDEST)'s box, its fragments `depth` steps deep, its stages
+    /// held in `ring`, each plane draining its fragments straight to the output.
+    const fn stored_widest(depth: usize, ring: StageRing) -> CubeStagedMicrokernelSettings {
+        CubeStagedMicrokernelSettings {
+            scratch: Scratch::None,
+            ..CubeStagedMicrokernelSettings::stored((4, 4, depth), (2, 4), ring)
+        }
+    }
+
     /// The steps of `K` a stage decoding a packed input holds, each a step of the inputs' finest
     /// reads, which the stage then reads as widely as it holds whole: four, which over byte scales
     /// is a word of them, NVFP4's 64 of `K` and MXFP4's 128; and two, which on an RTX PRO 6000
@@ -215,7 +251,11 @@ impl CubeStagedMatmulRoutine {
             .packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
-        let stored = Self::STORED.into_iter().filter(|_| !hw.unit_async_copy());
+        let stored = Self::STORED
+            .into_iter()
+            .chain(Self::STORED_WIDEST)
+            .filter(|_| !hw.unit_async_copy())
+            .chain(Self::DECODED_WIDEST_ONE_STEP);
         let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
         for candidate in boxed.chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
