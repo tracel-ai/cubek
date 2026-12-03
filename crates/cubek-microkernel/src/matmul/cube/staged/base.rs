@@ -470,12 +470,13 @@ impl CubeStagedMicrokernel {
     ///
     /// Its fragments bounce through a scratch wherever they cannot land their cells on their own:
     /// into an output they add into, where the planes merge along `K`, and into one they cannot
-    /// address whole, a tile the output's edge cuts short or a sink. A manual fragment's cells
+    /// address whole, a tile the output's edge cuts short, an output not laid in rows or a sink. A
+    /// manual fragment's cells
     /// land on their own.
     ///
     /// Whether this problem's edge cuts a tile short reads the exact `m`, which a tune key
-    /// anchors: the problem a candidate is ranked on and the one it launches on can differ on it
-    /// alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
+    /// anchors, and an output's layout is not in the key: the problem a candidate is ranked on and the
+    /// one it launches on can differ on these alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
     /// the bounce itself reads the window wherever its fragments *can* bounce: the shared memory
     /// it holds charges that window, and planes set aside to fill a stage are refused wherever a
     /// fragment can bounce.

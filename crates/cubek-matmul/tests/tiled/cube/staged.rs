@@ -3,6 +3,7 @@
 //! the tensor memory accelerator, a plane set aside to drive it) and in who stores the box, and
 //! each declines what its engine does not run.
 
+use cubecl::zspace::shape;
 use cubek_matmul::kernels::{
     CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedTmaFillerMatmulRoutine,
     CubeStagedTmaMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
@@ -52,7 +53,8 @@ fn the_cube_staged_lead_writes_a_wider_output() {
 fn the_cube_staged_lead_writes_an_output_laid_along_its_rows() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let product = Product::of(F16).m(512).n(512).k(64).out_along_m();
-    staged.check(staged.at_its_lead(&[product]));
+    let batched = product.clone().batched(shape![3], shape![3]);
+    staged.check(staged.at_its_lead(&[product, batched]));
 }
 
 /// The stages filled by the copy engine, where the device has one.

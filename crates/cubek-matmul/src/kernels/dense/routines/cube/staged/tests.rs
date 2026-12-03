@@ -1231,6 +1231,21 @@ mod base {
         assert_eq!(scratch(37, 29, 19), Scratch::OneTile);
     }
 
+    /// An output not laid in rows bounces through a scratch even where its tiles cover it exactly.
+    #[test]
+    fn an_output_not_laid_in_rows_drains_through_a_scratch() {
+        let hw = offering(devices::strix_halo());
+        let mut problem = MatmulRoutineProblem::dense(256, 512, 64, F16);
+        problem.layouts.out = MatmulLayout::Col;
+        let (blueprint, _) = CubeStagedMatmulRoutine::prepare(
+            &hw,
+            &problem,
+            &CubeStagedMatmulRoutineSettings::DEFAULT,
+        )
+        .expect("the default prepares here");
+        assert_eq!(blueprint.microkernel.scratch, Scratch::OneTile);
+    }
+
     /// A sink has no address for a fragment's store intrinsic, so an output its tiles cover
     /// exactly still bounces through a scratch when it is one.
     #[test]

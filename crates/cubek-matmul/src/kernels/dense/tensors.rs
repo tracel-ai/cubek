@@ -367,7 +367,8 @@ impl MatmulTensors {
     /// Why the tile engine refuses to bind a float input as it is stored under the launch: one
     /// stored in tiles that the launch's last cubes reach past, which the routine, reading the
     /// problem and not the tensors, could not see. [`Decline::Broken`] where it refuses anything
-    /// else the routine prepared, and on an output masked where its tiles do not overhang it.
+    /// else the routine prepared, and on an output masked where its tiles do not overhang it and
+    /// the microkernel does not mask its layout.
     pub fn bind<Mk: MatmulMicrokernel, SM>(
         &self,
         blueprint: &MatmulBlueprint<Mk, SM>,

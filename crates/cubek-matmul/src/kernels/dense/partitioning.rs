@@ -298,9 +298,12 @@ impl MatmulPartitioning {
 
     /// Checks that the engine masks `out`'s writes exactly where the tiles overhang it, which is
     /// what a tiling routine decides from: a masked write is one a fragment's store intrinsic
-    /// cannot make, so the plane routine bounces its fragments where the tiles overhang. An output
-    /// masked for its layout ([`masks_output`](cubek_microkernel::matmul::MatmulMicrokernel::masks_output)) is not checked. A launch
+    /// cannot make, so the plane routine bounces its fragments where the tiles overhang. A launch
     /// holding every row whole stores no fragment and frees its columns, so the claim is not its.
+    ///
+    /// # Assumptions
+    ///
+    /// - The microkernel masks no output laid as `out` for its layout.
     ///
     /// # Errors
     ///
