@@ -67,8 +67,10 @@ impl CubeStagedMatmulRoutine {
     /// [`in_steps`](CubeStagedMicrokernelSettings::in_steps) takes them. A cube decodes every
     /// block of the rhs it stages once, for all its rows, so the boxes more planes high give that
     /// decode more rows to serve, and the box four steps wide along `N` serves each row of the lhs
-    /// it stages to more columns.
-    const PACKED_BOXES: [((usize, usize), (usize, usize)); 9] = [
+    /// it stages to more columns. The last, the float product's widest box (`128 × 256` on
+    /// eight planes), reads a fragment of each input for every two instructions where the
+    /// `128 × 128` box on as many planes reads three for every two.
+    const PACKED_BOXES: [((usize, usize), (usize, usize)); 10] = [
         ((4, 2), (2, 4)),
         ((4, 4), (2, 2)),
         ((8, 1), (1, 2)),
@@ -78,6 +80,7 @@ impl CubeStagedMatmulRoutine {
         ((8, 2), (4, 1)),
         ((8, 1), (2, 2)),
         ((8, 1), (4, 2)),
+        ((4, 4), (2, 4)),
     ];
 
     /// Boxes against a packed input with the other read where it lies, `(steps, planes)` as
