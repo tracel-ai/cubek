@@ -3,9 +3,9 @@ use crate::attention::{D, DV, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// One plane's keys of one key head: `value_gradient = Σ_{g, q} probabilities · out_gradient` and
 /// `key_gradient = scale · Σ_{g, q} probabilities ⊙ (value · out_gradientᵀ − delta) · query`, the
@@ -14,7 +14,7 @@ use cubek_std::microkernel::StageRing;
 /// queries before it see none of the plane's keys.
 ///
 /// The plane stages its keys and values once, as its own copies, and each head's queries and
-/// output gradient a stage at a time, holding as many stages as `ring` says. Its
+/// output gradient a stage at a time, as many stages in flight as `pipelining` says. Its
 /// scores, its gradient against the probabilities and either cast to `ES` lie in windows of its
 /// own, met on `sync_plane`. Every tile is windowed to `keys`; `planes` is how many planes along
 /// the keys share the cube, which its own grids are placed under.
@@ -33,7 +33,7 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
     first_step: usize,
     scale: EA,
     #[comptime] microkernel: PlaneKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
 ) {
     let heads = keys.walk();
@@ -80,11 +80,11 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
             &query.at(&head),
             &out_gradient.at(&head),
             StageStorage::STRIDED,
-            ring.stages_in_flight.get(),
+            pipelining,
             None,
         );
 
-        stages.walk(queries.range(first, steps), ring.prefetch, |slot, stage| {
+        stages.walk(queries.range(first, steps), |slot, stage| {
             let (bias, logsumexp, delta) = (bias.at(stage), logsumexp.at(stage), delta.at(stage));
             slot.consume(|query, out_gradient| {
                 PlaneKeyGradientMicrokernel::step::<EA, ES>(

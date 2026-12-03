@@ -3,9 +3,9 @@ use crate::attention::{G, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// One plane's queries of one head: `delta = Σ_dv out_gradient · out`, then
 /// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over the
@@ -13,7 +13,7 @@ use cubek_std::microkernel::StageRing;
 /// back from each query's `logsumexp`.
 ///
 /// The plane stages its query and the output's gradient once, as its own copies, and its keys and
-/// values a stage at a time, holding as many stages as `ring` says. Its scores, its gradient
+/// values a stage at a time, as many stages in flight as `pipelining` says. Its scores, its gradient
 /// against the probabilities and that gradient cast to `ES` lie in windows of its own, met on
 /// `sync_plane`. Every tile is windowed to `queries`; `planes` is how many planes along the
 /// queries share the cube, which its own grids are placed under. The dot product is written
@@ -33,7 +33,7 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     steps: usize,
     scale: EA,
     #[comptime] microkernel: PlaneQueryGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
 ) {
     // A tile's clone is a handle to the same cells: the dot product lands in `delta`.
@@ -62,16 +62,9 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     // The query, the output's gradient and the dot products land before any is read.
     sync_plane();
 
-    let mut stages = Stages::smem(
-        &walk,
-        key,
-        value,
-        StageStorage::STRIDED,
-        ring.stages_in_flight.get(),
-        None,
-    );
+    let mut stages = Stages::smem(&walk, key, value, StageStorage::STRIDED, pipelining, None);
 
-    stages.walk(walk, ring.prefetch, |slot, stage| {
+    stages.walk(walk, |slot, stage| {
         let bias = bias.at(stage);
         slot.consume(|key, value| {
             PlaneQueryGradientMicrokernel::step::<EA, ES>(

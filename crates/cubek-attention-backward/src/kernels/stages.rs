@@ -1,30 +1,29 @@
 //! What a walk stages in shared memory, and the grid that holds it.
 
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{StageRing, StagedOperand};
+use cubek_std::microkernel::{RingRoom, StagedOperand};
 use cubek_std::routine::{CubeResources, Grid};
 
-/// The stages one walk holds in shared memory: `stage` held as `ring` says, filled by
-/// `filling_planes` planes, `copies` times a cube, each copy with `window_bytes` beside it and
-/// `body_bytes` declared in the walk's body, held once a body the ring expands
-/// ([`StageRing::bodies`]).
+/// The stages one walk holds in shared memory: `stage`, `pipelining` of them in flight, laid out
+/// as the tile lays its ring ([`RingRoom`]), `copies` times a cube, each copy with `window_bytes`
+/// beside it and `body_bytes` declared in the walk's body, held once a body the ring expands
+/// ([`RingLayout::body_count`](cubek_std::microkernel::RingLayout::body_count)).
 ///
 /// A plane that walks its own stages fills them alone and its cube holds one copy a plane; a cube
 /// that walks them above its planes fills them with all of them and holds one.
 pub(crate) struct WalkStages {
     pub stage: [StagedOperand; 2],
-    pub ring: StageRing,
-    pub filling_planes: usize,
+    pub pipelining: Pipelining,
     pub copies: usize,
     pub window_bytes: usize,
     pub body_bytes: usize,
 }
 
 impl WalkStages {
-    /// The grid of the walk `partitioning` places, and the ring as this device holds its stages
-    /// ([`StageRing::resolve`]).
+    /// The grid of the walk `partitioning` places, and the stages in flight its kernel walks.
     ///
     /// # Errors
     ///
@@ -33,21 +32,22 @@ impl WalkStages {
         &self,
         hw: &Hardware,
         partitioning: &Partitioning,
-    ) -> Result<(Grid, StageRing), Decline> {
+    ) -> Result<(Grid, Pipelining), Decline> {
         let plane_width = hw.plane_dim()?;
-        let ring = self
-            .ring
-            .resolve(hw, &self.stage, self.filling_planes * plane_width as usize);
-        let stage_bytes = self
-            .stage
-            .iter()
-            .map(|operand| operand.bytes(hw, &StageStorage::STRIDED))
-            .sum();
+        let stage = self.stage.clone().map(|operand| operand.moved_on(hw));
+        let room = RingRoom {
+            stage_bytes: stage
+                .iter()
+                .map(|operand| operand.bytes(hw, &StageStorage::STRIDED))
+                .sum(),
+            device_bytes: hw.properties.hardware.max_shared_memory_size,
+        };
+        let ring = room.layout(self.pipelining, StagedOperand::held_in_registers(&stage));
         let cube = CubeResources {
             plane_width,
             shared_memory: self.copies
-                * (ring.bytes(stage_bytes) + self.window_bytes + ring.bodies() * self.body_bytes),
+                * (ring.bytes() + self.window_bytes + ring.body_count() * self.body_bytes),
         };
-        Ok((Grid::new(hw, partitioning, cube)?, ring))
+        Ok((Grid::new(hw, partitioning, cube)?, self.pipelining))
     }
 }

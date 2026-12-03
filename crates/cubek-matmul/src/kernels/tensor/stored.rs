@@ -12,7 +12,7 @@ use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
 use cubecl::prelude::{TensorBinding, TensorMapArg, TensorMapSwizzle};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue};
 use cubecl::server::BufferBinding;
-use cubecl::tile::launch::{Arg, Decline, Delivery, Labelled, TmaCoordinates, TmaLanding, TmaTerm};
+use cubecl::tile::launch::{Arg, Decline, Labelled, TmaCoordinates, TmaLanding, TmaTerm};
 use cubecl::tile::{
     Dimension, Launcher, Projection, TileTensorLaunch,
     kind::Field,
@@ -837,8 +837,7 @@ impl StoredTensor {
         )
     }
 
-    /// The matrix as one tile under `launcher`, its words `width` values wide and moved into a
-    /// stage as `delivery` says: the words under their block scales, read as `scales` says, under
+    /// The matrix as one tile under `launcher`, its words `width` values wide: the words under their block scales, read as `scales` says, under
     /// the per-tensor scale where the scheme has one, multiplied in as `outer` says.
     ///
     /// Every level binds as the words it lies in and is served every scale a word holds: the unit
@@ -865,7 +864,6 @@ impl StoredTensor {
         width: usize,
         scales: BlockScales,
         outer: OuterScale,
-        delivery: Delivery,
     ) -> Result<TileTensorLaunch, Decline> {
         let lined = self.lined();
         // The buffer steps its rows before its words, so its dims are named that way.
@@ -917,7 +915,7 @@ impl StoredTensor {
                     .dimensions(&values_bound),
             ),
         };
-        let words = words.vectorize(width).delivery(delivery);
+        let words = words.vectorize(width);
         // The scales count the blocks of the dimension they are constant inside.
         let tiled_along = operand
             .scaled_along()
@@ -980,14 +978,7 @@ impl StoredTensor {
                 Breakable::broken(SCALE_WORDS_OF_WHOLE_ROWS)
             }
             BlockScales::Words => self
-                .scale_words(
-                    &operand,
-                    launcher,
-                    scale_rows,
-                    blocks_dimension,
-                    blocks,
-                    None,
-                )
+                .scale_words(&operand, launcher, scale_rows, blocks_dimension, blocks)
                 .and_then(|block_scales| {
                     let words = words.packed(self.scheme.value).build()?.arg();
                     Ok(Self::under_scales(words, block_scales, outer_scales, outer))
@@ -1073,7 +1064,6 @@ impl StoredTensor {
                         blocks_dimension,
                         &scales_dimensions,
                     )
-                    .delivery(Delivery::AsyncPerUnit)
                     .build()
                     .or_broken(ADMITTED_PLAN_RUNS)?
                     .arg();
@@ -1091,7 +1081,6 @@ impl StoredTensor {
                         blocks_dimension,
                         &scales_dimensions,
                     )
-                    .delivery(Delivery::AsyncPerUnit)
                     .packed(field)
                     .build()
                     .or_broken(ADMITTED_PLAN_RUNS)?
@@ -1117,14 +1106,7 @@ impl StoredTensor {
             // In rows, handed to the copy engine as the words they are stored in: a stage's row of
             // them is a few bytes, short of the 16 a descriptor's row lands.
             BlockScales::Words => self
-                .scale_words(
-                    &operand,
-                    launcher,
-                    scale_rows,
-                    blocks_dimension,
-                    blocks,
-                    Some(Delivery::AsyncPerUnit),
-                )
+                .scale_words(&operand, launcher, scale_rows, blocks_dimension, blocks)
                 .map(|block_scales| Self::under_scales(words, block_scales, outer_scales, outer))
                 .or_broken(ADMITTED_PLAN_RUNS),
         }
@@ -1627,7 +1609,7 @@ impl StoredTensor {
     /// The block scales as the `u32` words a block-scaled instruction takes, each row a run of
     /// whole words read through a gather over `scale_rows` and `KB`, a word every
     /// [`scales_per_word`](Operand::scales_per_word) blocks: a stage of them is compacted to the
-    /// words its window holds. Moved into a stage as `delivery` says where it states one.
+    /// words its window holds.
     fn scale_words(
         &self,
         operand: &Operand,
@@ -1635,7 +1617,6 @@ impl StoredTensor {
         scale_rows: PhysicalAxisMap,
         blocks_dimension: Dimension,
         blocks: usize,
-        delivery: Option<Delivery>,
     ) -> Result<TileTensorLaunch, Decline> {
         let per_word = operand.scales_per_word();
         let rows = self.stored_rows();
@@ -1650,10 +1631,6 @@ impl StoredTensor {
                     .axis(PhysicalAxisMap::of(blocks_dimension).over(per_word))
                     .build(),
             );
-        let arg = match delivery {
-            Some(delivery) => arg.delivery(delivery),
-            None => arg,
-        };
         Ok(arg.words(self.block_scale_field()).build()?.arg())
     }
 

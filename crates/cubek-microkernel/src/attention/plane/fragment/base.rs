@@ -9,7 +9,7 @@ use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSet
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::launch::{Decline, Delivery, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, FragmentSource, Level, Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -522,31 +522,31 @@ impl PlaneFragmentAttentionMicrokernel {
     }
 
     /// The storage a stage of keys and values over `stage` is held in, laid out as `layout` in
-    /// its stage blocks ([`stage_tile`](Self::stage_tile)) and filled by `delivery`: its rows
+    /// its stage blocks ([`stage_tile`](Self::stage_tile)) and filled by `engine`: its rows
     /// arranged as both products' instructions read them, the score's loading the keys and the
     /// value's the values ([`PlaneFragmentMicrokernel::read_by`]). A swizzle a cmma fragment
     /// cannot read is padded instead.
     pub fn stage_storage(
         &self,
         layout: StageLayout,
-        delivery: Delivery,
+        engine: CopyEngine,
         stage: &Space,
     ) -> StageStorage {
         let stated = layout.storage(stage, self.stage_tile());
         self.value
-            .read_by(self.score.read_by(stated, delivery), delivery)
+            .read_by(self.score.read_by(stated, engine), engine)
     }
 
     /// The storage its query, staged once over `stage`, is held in, laid out as `layout` in the
     /// tiles a fragment of the score reads ([`query_tile`](Self::query_tile)) and filled by
-    /// `delivery`: its rows arranged as the score's instruction reads them.
+    /// `engine`: its rows arranged as the score's instruction reads them.
     pub fn query_storage(
         &self,
         layout: StageLayout,
-        delivery: Delivery,
+        engine: CopyEngine,
         stage: &Space,
     ) -> StageStorage {
         self.score
-            .read_by(layout.storage(stage, self.query_tile()), delivery)
+            .read_by(layout.storage(stage, self.query_tile()), engine)
     }
 }

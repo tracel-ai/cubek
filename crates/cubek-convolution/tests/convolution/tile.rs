@@ -248,6 +248,8 @@ mod cube {
         padded_channels: conv(2, (60, 32), [6, 7], [3, 3], SAME).stored(Storage::Padded);
         gapped: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Gapped);
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_1d_overhanging: conv(2, (64, 32), [37], [3], SAME_1D);
         conv_1d_three_batches: conv(3, (64, 32), [37], [3], SAME_1D);
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
@@ -271,6 +273,8 @@ mod cube {
         channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Gapped);
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
+        channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
+        gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 

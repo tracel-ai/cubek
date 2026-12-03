@@ -1,8 +1,9 @@
 //! The plane matmul microkernels on one work item.
 
 use cubecl::prelude::*;
-use cubecl::tile::launch::{Decline, Delivery, Grid, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, Grid, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{
     Launcher, Partitioning, Region, Scratch, Semiring, SoftwareMatmul, Space, StageStorage, Stages,
@@ -17,12 +18,11 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
 use cubek_microkernel::matmul::{
-    MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
-    MatmulStage,
+    MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRows, MatmulStage,
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{Microkernel, StageRing};
+use cubek_std::microkernel::Microkernel;
 
 use super::{MatmulElements, MatmulLaunch, OneCube, WholeRows};
 use crate::launch::Lines;
@@ -38,7 +38,7 @@ pub struct PlaneFragmentLaunch {
     /// `m`, `n` and `k` of the problem.
     pub shape: [usize; 3],
     stage: StageStorage,
-    ring: StageRing,
+    ring: Pipelining,
     plane_width: u32,
 }
 
@@ -65,20 +65,10 @@ impl PlaneFragmentLaunch {
         let mut vectorization = Vectorization::new();
         stage.require_runs(StagedOperands::Both, microkernel.orders, &mut vectorization);
         microkernel.vectorize(&(), &mut vectorization);
-        let ring = StageRing::SINGLE.resolve(
-            hw,
-            &stage.operands(
-                StagedOperands::Both,
-                item.elements,
-                microkernel.orders,
-                MatmulOperands::all(MatmulRead::AsBound),
-                MatmulOperands::all(None),
-            ),
-            plane_width as usize,
-        );
+        let ring = Pipelining::SINGLE;
         let storage = microkernel.stage_storage(
             CubeStagedMicrokernelSettings::SWIZZLED,
-            Delivery::SyncPerUnit,
+            CopyEngine::Units,
             &stage,
         );
         Ok(Self {
@@ -164,7 +154,7 @@ fn plane_fragment_kernel<EA: Numeric, EL: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
     #[comptime] stage: StageStorage,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
     #[define(EA, EL)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
@@ -186,7 +176,7 @@ fn plane_fragment_kernel<EA: Numeric, EL: Numeric>(
 }
 
 /// One plane's tile walked through stages of its own: the plane stages its operands a step of its
-/// walk at a time, holding as many stages as `ring` says, and contracts every stage into `sum`
+/// walk at a time, as many stages in flight as `ring` says, and contracts every stage into `sum`
 /// with the plane microkernel. `sum`, `a` and `b` are windowed to the plane. A walk below the
 /// planes' level is the plane's own, so its stages are too: each plane fills a copy of its own,
 /// met on its own barriers.
@@ -197,13 +187,12 @@ fn plane_fragment_staged_microkernel(
     a: &Tile,
     b: &Tile,
     #[comptime] stage: StageStorage,
-    #[comptime] ring: StageRing,
+    #[comptime] ring: Pipelining,
 ) {
     let walk = plane.walk();
-    let in_flight = ring.stages_in_flight.get();
-    let mut stages = Stages::smem(&walk, a, b, stage, in_flight, None);
+    let mut stages = Stages::smem(&walk, a, b, stage, ring, None);
 
-    stages.walk(walk, ring.prefetch, |slot, step| {
+    stages.walk(walk, |slot, step| {
         let sum_step = sum.at(step);
         slot.consume(|a_step, b_step| {
             plane_fragment_microkernel(

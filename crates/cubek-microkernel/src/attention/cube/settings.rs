@@ -4,10 +4,10 @@ use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, PlaneShuffleAttentionMicrokernelSettings,
     QueryHolder, ScoreHolder,
 };
-use crate::matmul::cube::CubeStagedDelivery;
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
-use cubek_std::microkernel::{StageLayout, StageRing};
+use cubecl::tile::stage::Pipelining;
+use cubek_std::microkernel::StageLayout;
 use cubek_std::{Hardware, manual_mma};
 
 /// The settings of the plane microkernel on each of its planes, the heads a cube holds and the
@@ -23,35 +23,14 @@ pub struct CubeAttentionMicrokernelSettings {
     pub planes_along_queries: NonZeroUsize,
     /// Planes along the keys of the same rows, each taking its block of every stage.
     pub planes_along_keys: NonZeroUsize,
-    /// How it holds its stages of keys and values.
-    pub ring: StageRing,
+    /// Stages of keys and values in flight while its planes take one, that one included. Where
+    /// each waits and the engine that fills it are the tile's.
+    pub pipelining: Pipelining,
     /// How each of them is laid out in shared memory.
     pub layout: StageLayout,
-    /// Who moves each of them out of global memory: the cube's units, or the copy engine their
-    /// lines are handed to. A request the microkernel resolves against the device, its ring and
-    /// the lines' widths, so every setting runs everywhere.
-    pub delivery: CubeStagedDelivery,
-    /// Whether the query, staged once before the walk, moves into shared memory as the keys and
-    /// values do: by the copy engine where they are, its lines landing while the cube opens its
-    /// planes. Else, as by default, its units load and store it.
-    pub query_as_keys: bool,
 }
 
 impl CubeAttentionMicrokernelSettings {
-    /// What fills its stages, where not its units' copies, and its query landed as its keys are:
-    /// the end of its name, and of the name of a hypercube whose cubes run it.
-    pub(crate) fn fmt_delivery(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.delivery {
-            CubeStagedDelivery::Copy => {}
-            CubeStagedDelivery::AsyncCopy => write!(f, " delivery=async")?,
-            CubeStagedDelivery::Tma => write!(f, " delivery=tma")?,
-        }
-        match self.query_as_keys {
-            true => write!(f, " query=as_keys"),
-            false => Ok(()),
-        }
-    }
-
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
     /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory.
     pub const FRAGMENT: Self = Self {
@@ -61,10 +40,8 @@ impl CubeAttentionMicrokernelSettings {
         heads: NonZeroUsize::new(4).unwrap(),
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(1).unwrap(),
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
         layout: StageLayout::Strided,
-        delivery: CubeStagedDelivery::Copy,
-        query_as_keys: false,
     };
 
     /// The lead over plane shuffles: four planes of the plane shuffle's default splitting one
@@ -77,10 +54,8 @@ impl CubeAttentionMicrokernelSettings {
         heads: NonZeroUsize::new(1).unwrap(),
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(4).unwrap(),
-        ring: StageRing::SINGLE,
+        pipelining: Pipelining::SINGLE,
         layout: StageLayout::Strided,
-        delivery: CubeStagedDelivery::Copy,
-        query_as_keys: false,
     };
 
     /// The cube's settings worth trying on `hw` over planes of the kind this lead runs, the lead
@@ -115,20 +90,19 @@ impl CubeAttentionMicrokernelSettings {
     }
 
     /// A star off `lead`: each larger box of fragments, each count of heads, two and four planes
-    /// along a head's queries, each other ring of stages and layout of a stage, the whole grid
+    /// along a head's queries, two and three stages in flight, each other layout of a stage, the whole grid
     /// bounced at once, and one head a cube with eight and sixteen fragments along its keys, or
     /// with two, four and eight planes along them, so a step reaches the hundreds of keys, with the
     /// default's others; then the larger boxes again in swizzled tiles, which a plane keeping its
     /// score in fragments reads without bank conflicts (`laid_as_named`), the one-by-eight box
     /// among them also on two planes along a head's queries, and the one-by-two box on two heads
     /// and two planes along their queries; then the lead's box with its score the whole head
-    /// dim deep; then the one-by-four box on two slots the copy engine fills, over two and four
-    /// heads; then eight planes a cube, four heads by two planes along their queries, on the boxes
-    /// and rings a long causal prompt runs fastest on; then the one-by-two box of the four-plane
-    /// split on two and three slots the copy engine fills; then the lead's box on four planes in
+    /// dim deep; then the one-by-four box two stages in flight, over two and four heads; then eight planes a cube, four heads by two planes along their queries, on the boxes
+    /// and layouts a long causal prompt runs fastest on; then the one-by-two box of the
+    /// four-plane split two and three stages in flight; then the lead's box on four planes in
     /// padded rows, two heads by two planes along their queries and one head by four, which a
     /// device of 64 KiB of shared memory holds at a head dim of 256; then eight heads by four planes
-    /// holding their query in registers. The wide steps hold one head because a
+    /// holding their query in registers. Each setting is listed once. The wide steps hold one head because a
     /// step's stages and the heads' windows share one budget; one that still does not fit the
     /// device's shared memory declines there.
     fn fragments_listed(lead: Self, plane: PlaneFragmentAttentionMicrokernelSettings) -> Vec<Self> {
@@ -165,12 +139,8 @@ impl CubeAttentionMicrokernelSettings {
             planes_along_keys: count(planes),
             ..lead
         });
-        let rings = [
-            StageRing::DOUBLE,
-            StageRing::SINGLE_THROUGH_REGISTERS,
-            StageRing::DOUBLE_THROUGH_REGISTERS,
-        ]
-        .map(|ring| Self { ring, ..lead });
+        let pipelined_lead =
+            [Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| Self { pipelining, ..lead });
         let layouts = [
             StageLayout::PaddedRows,
             StageLayout::Blocks,
@@ -226,60 +196,24 @@ impl CubeAttentionMicrokernelSettings {
         // Eight planes a cube, four heads by two planes along their queries: the shapes that run a
         // long causal prompt fastest. On an RTX PRO 6000, a 6016 by 8192 causal `f16` prompt
         // (32/8 heads, head dim 128) with the boxes last first, against 1560 µs for FlashInfer:
-        // the one-by-eight box on two slots the copy engine fills, the query moving as the keys do
-        // (`query_as_keys`), 1455 µs; the one-by-four on two such slots in padded tiles, 1558 µs;
+        // the one-by-eight box on two slots the copy engine fills, the query copied by it too,
+        // 1455 µs; the one-by-four on two such slots in padded tiles, 1558 µs;
         // the one-by-eight on one slot with the next stage waiting in registers, 1618 µs in padded
         // tiles and 1700 µs swizzled; the two-by-four on two slots the copy engine fills, 1650 µs.
-        // The fastest one-by-two box, on three slots, takes 1798 µs there.
+        // The fastest one-by-two box, on three slots, takes 1798 µs there. Two stages in flight
+        // each: whether the next waits in a slot the copy engine fills or in registers is the
+        // tile's, so the one-by-eight box swizzled is listed once.
         let eight_warps = [
-            (
-                1,
-                8,
-                StageRing::DOUBLE,
-                StageLayout::SwizzledBlocks,
-                CubeStagedDelivery::AsyncCopy,
-                true,
-            ),
-            (
-                1,
-                8,
-                StageRing::SINGLE_THROUGH_REGISTERS,
-                StageLayout::SwizzledBlocks,
-                CubeStagedDelivery::Copy,
-                false,
-            ),
-            (
-                1,
-                8,
-                StageRing::SINGLE_THROUGH_REGISTERS,
-                StageLayout::PaddedBlocks,
-                CubeStagedDelivery::Copy,
-                false,
-            ),
-            (
-                1,
-                4,
-                StageRing::DOUBLE_THROUGH_REGISTERS,
-                StageLayout::PaddedBlocks,
-                CubeStagedDelivery::Copy,
-                false,
-            ),
-            (
-                2,
-                4,
-                StageRing::DOUBLE,
-                StageLayout::SwizzledBlocks,
-                CubeStagedDelivery::AsyncCopy,
-                true,
-            ),
+            (1, 8, StageLayout::SwizzledBlocks),
+            (1, 8, StageLayout::PaddedBlocks),
+            (1, 4, StageLayout::PaddedBlocks),
+            (2, 4, StageLayout::SwizzledBlocks),
         ]
-        .map(|(rows, keys, ring, layout, delivery, query_as_keys)| Self {
+        .map(|(rows, keys, layout)| Self {
             heads: count(4),
             planes_along_queries: count(2),
-            ring,
+            pipelining: Pipelining::DOUBLE,
             layout,
-            delivery,
-            query_as_keys,
             ..fragments(rows, keys)
         });
         // The copy engine lands a stage while the planes contract the one before, so it wants a
@@ -293,9 +227,8 @@ impl CubeAttentionMicrokernelSettings {
         .map(|(heads, planes, layout)| Self {
             heads: count(heads),
             planes_along_queries: count(planes),
-            ring: StageRing::DOUBLE,
+            pipelining: Pipelining::DOUBLE,
             layout,
-            delivery: CubeStagedDelivery::AsyncCopy,
             ..fragments(1, 4)
         });
         // The one-by-two box of the four-plane split, its stages landed by the copy engine while
@@ -308,15 +241,13 @@ impl CubeAttentionMicrokernelSettings {
         // is 1.15 to 1.22 times as fast again: 96.3 to 84.0 µs over 2048 keys, 342.0 to 284.7 over
         // 8192 and 1324 to 1085 over 32768, timed in one run.
         let pipelined = [
-            (2, StageRing::TRIPLE, false),
-            (2, StageRing::DOUBLE, true),
-            (4, StageRing::TRIPLE, false),
+            (2, Pipelining::TRIPLE),
+            (2, Pipelining::DOUBLE),
+            (4, Pipelining::TRIPLE),
         ]
-        .map(|(heads, ring, query_as_keys)| Self {
+        .map(|(heads, pipelining)| Self {
             heads: count(heads),
-            ring,
-            delivery: CubeStagedDelivery::AsyncCopy,
-            query_as_keys,
+            pipelining,
             ..four_planes_split
         });
         // Four planes a cube, each a one-by-one box over stages in padded rows, as two heads by two
@@ -343,7 +274,7 @@ impl CubeAttentionMicrokernelSettings {
         let held_query = Self {
             heads: count(8),
             planes_along_queries: count(4),
-            ring: StageRing::SINGLE_THROUGH_REGISTERS,
+            pipelining: Pipelining::DOUBLE,
             layout: StageLayout::PaddedRows,
             ..with(
                 PlaneFragmentAttentionMicrokernelSettings {
@@ -359,7 +290,7 @@ impl CubeAttentionMicrokernelSettings {
             .chain(wide)
             .chain(heads)
             .chain(split)
-            .chain(rings)
+            .chain(pipelined_lead)
             .chain(layouts)
             .chain([whole])
             .chain(along_keys)
@@ -370,7 +301,16 @@ impl CubeAttentionMicrokernelSettings {
             .chain(pipelined)
             .chain(four_small_planes)
             .chain([held_query])
-            .collect()
+            .fold(Vec::new(), Self::listed_once)
+    }
+
+    /// `listed` with `settings` after it, unless it already holds them: two entries that once
+    /// differed in what only the tile now decides are one setting.
+    fn listed_once(mut listed: Vec<Self>, settings: Self) -> Vec<Self> {
+        if !listed.contains(&settings) {
+            listed.push(settings);
+        }
+        listed
     }
 
     /// A star off `lead`: two and eight planes along a head's keys, eight rows a plane,
@@ -423,9 +363,8 @@ impl core::fmt::Display for CubeAttentionMicrokernelSettings {
             self.heads,
             self.planes_along_queries,
             self.planes_along_keys,
-            self.ring,
+            self.pipelining,
             self.layout
-        )?;
-        self.fmt_delivery(f)
+        )
     }
 }

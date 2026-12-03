@@ -5,9 +5,9 @@ use crate::attention_backward::key_gradient::plane::{
     KeyGradientSums, PlaneKeyGradientMicrokernel,
 };
 use crate::attention_backward::{ScoreWindows, stage_storage};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// One cube's keys of one key head: each plane's keys' and values' gradients, over every head of
 /// the group, each head walking its steps of queries from `first_step` on, each plane taking every
@@ -16,7 +16,7 @@ use cubek_std::microkernel::StageRing;
 /// cube adds into the sum once a stage ([`QueryGradientShare`]).
 ///
 /// The cube stages its keys and values once, and each head's queries and output gradient a stage
-/// at a time for all its planes, holding as many stages as `ring` says, met on `sync_cube`. Every
+/// at a time for all its planes, as many stages in flight as `pipelining` says, met on `sync_cube`. Every
 /// tile is windowed to `cube`.
 #[cube]
 pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
@@ -34,7 +34,7 @@ pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
     first_step: usize,
     scale: EA,
     #[comptime] microkernel: CubeKeyGradientMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
 ) {
     let plane_microkernel = microkernel.plane;
     let heads = cube.walk();
@@ -95,11 +95,11 @@ pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
             &query.at(&head),
             &out_gradient.at(&head),
             storage.clone(),
-            ring.stages_in_flight.get(),
+            pipelining,
             None,
         );
 
-        stages.walk(queries.range(first, steps), ring.prefetch, |slot, stage| {
+        stages.walk(queries.range(first, steps), |slot, stage| {
             slot.consume(|query, out_gradient| {
                 // Read through windows, the planes meet on their parts of the query's
                 // gradient; held, they add theirs by rows once every plane has stepped.

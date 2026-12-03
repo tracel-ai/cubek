@@ -4,9 +4,9 @@ use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
 use core::marker::PhantomData;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::microkernel::StageRing;
 
 /// The keys and values a plane fragment attention stages: the keys without the scale they are
 /// multiplied by whole, factored out of them ([`Tile::factor`]) for the softmax to read the score
@@ -510,7 +510,7 @@ pub(crate) fn query_for_planes(
 
 /// One plane's rows: the plane stages its query once and its keys and values a stage at a time,
 /// the keys without the scale the softmax takes out of them ([`StagedCache`]), holding as many
-/// stages as `ring` says, runs the plane fragment microkernel on every stage of its first `steps`
+/// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of its first `steps`
 /// steps, drains its rows into `out` normalized under the values' scale, and writes each row's
 /// logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
 /// are windowed to `rows`; `planes` is how many planes along the queries share the cube, which a
@@ -527,7 +527,7 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     steps: usize,
     scale: EA,
     #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
-    #[comptime] ring: StageRing,
+    #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
 ) {
     let walk = rows.walk().range(0, steps);
@@ -551,17 +551,16 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     let mut sum =
         PlaneFragmentAttention::<EA, EV>::open_sum(out, &score, &cache.value, microkernel);
 
-    let in_flight = ring.stages_in_flight.get();
     let mut stages = Stages::smem(
         &walk,
         &cache.key,
         &cache.value,
         StageStorage::STRIDED,
-        in_flight,
+        pipelining,
         decoded,
     );
 
-    stages.walk(walk, ring.prefetch, |slot, stage| {
+    stages.walk(walk, |slot, stage| {
         let bias_stage = bias.at(stage);
         slot.consume(|key, value| {
             score.step::<EA, EV>(

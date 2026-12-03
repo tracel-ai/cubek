@@ -1,12 +1,13 @@
 //! The cube staged routines: a cube's planes contract the stages the cube fills, on the matrix
-//! instruction the device offers. They differ in who fills the stages (the units, the copy engine,
-//! the tensor memory accelerator, a plane set aside to drive it) and in who stores the box, and
-//! each declines what its engine does not run.
+//! instruction the device offers, by the engine the device and the operands choose (the units,
+//! the copy engine, the tensor memory accelerator). They differ in whether a plane is set aside to
+//! drive the tensor memory accelerator and in who stores the box, and each declines what its
+//! engine does not run.
 
 use cubecl::zspace::shape;
 use cubek_matmul::kernels::{
-    CubeStagedAsyncCopyMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedTmaFillerMatmulRoutine,
-    CubeStagedTmaMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -57,24 +58,10 @@ fn the_cube_staged_lead_writes_an_output_laid_along_its_rows() {
     staged.check(staged.at_its_lead(&[product, batched]));
 }
 
-/// The stages filled by the copy engine, where the device has one.
-#[test]
-fn every_async_copy_setting_matches_the_host() {
-    let staged = ByRoutine::new(CubeStagedAsyncCopyMatmulRoutine, Declines::AsItStates);
-    staged.check(staged.at_every_setting(&Product::many_rows()));
-}
-
-/// The stages filled by the tensor memory accelerator, where the device has one.
-#[test]
-fn every_tma_setting_matches_the_host() {
-    let staged = ByRoutine::new(CubeStagedTmaMatmulRoutine, Declines::AsItStates);
-    staged.check(staged.at_every_setting(&Product::many_rows()));
-}
-
 /// The stages filled by a plane set aside to drive the tensor memory accelerator.
 #[test]
-fn every_tma_filler_setting_matches_the_host() {
-    let staged = ByRoutine::new(CubeStagedTmaFillerMatmulRoutine, Declines::AsItStates);
+fn every_filler_setting_matches_the_host() {
+    let staged = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
     staged.check(staged.at_every_setting(&Product::many_rows()));
 }
 

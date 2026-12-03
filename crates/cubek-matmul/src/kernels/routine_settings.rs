@@ -3,11 +3,9 @@
 
 use crate::kernels::plan::MatmulCall;
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedAsyncCopyMatmulRoutine,
-    CubeStagedAsyncCopyMatmulRoutineSettings, CubeStagedMatmulRoutine,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaFillerMatmulRoutine,
-    CubeStagedTmaFillerMatmulRoutineSettings, CubeStagedTmaMatmulRoutine,
-    CubeStagedTmaMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutine,
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutine,
+    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutine,
     CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutine,
     HypercubeLastArrivalMatmulRoutineSettings, MatmulRoutine, PlaneShuffleMatmulRoutine,
@@ -25,9 +23,7 @@ pub enum MatmulRoutineSettings {
     UnitWholeK(UnitWholeKMatmulRoutineSettings),
     CubeShuffle(CubeShuffleMatmulRoutineSettings),
     CubeStaged(CubeStagedMatmulRoutineSettings),
-    CubeStagedAsyncCopy(CubeStagedAsyncCopyMatmulRoutineSettings),
-    CubeStagedTma(CubeStagedTmaMatmulRoutineSettings),
-    CubeStagedTmaFiller(CubeStagedTmaFillerMatmulRoutineSettings),
+    CubeStagedFiller(CubeStagedFillerMatmulRoutineSettings),
     CubeStagedTmaStored(CubeStagedTmaStoredMatmulRoutineSettings),
     CubeStagedWgmma(CubeStagedWgmmaMatmulRoutineSettings),
     HypercubeLastArrival(HypercubeLastArrivalMatmulRoutineSettings),
@@ -53,12 +49,8 @@ impl MatmulRoutineSettings {
             Self::UnitWholeK(settings) => launch(UnitWholeKMatmulRoutine, call, &settings),
             Self::CubeShuffle(settings) => launch(CubeShuffleMatmulRoutine, call, &settings),
             Self::CubeStaged(settings) => launch(CubeStagedMatmulRoutine, call, &settings),
-            Self::CubeStagedAsyncCopy(settings) => {
-                launch(CubeStagedAsyncCopyMatmulRoutine, call, &settings)
-            }
-            Self::CubeStagedTma(settings) => launch(CubeStagedTmaMatmulRoutine, call, &settings),
-            Self::CubeStagedTmaFiller(settings) => {
-                launch(CubeStagedTmaFillerMatmulRoutine, call, &settings)
+            Self::CubeStagedFiller(settings) => {
+                launch(CubeStagedFillerMatmulRoutine, call, &settings)
             }
             Self::CubeStagedTmaStored(settings) => {
                 launch(CubeStagedTmaStoredMatmulRoutine, call, &settings)
@@ -92,14 +84,8 @@ impl MatmulRoutineSettings {
             Self::CubeStaged(settings) => {
                 sink_launch(CubeStagedMatmulRoutine, call, &settings, visitor)
             }
-            Self::CubeStagedAsyncCopy(settings) => {
-                sink_launch(CubeStagedAsyncCopyMatmulRoutine, call, &settings, visitor)
-            }
-            Self::CubeStagedTma(settings) => {
-                sink_launch(CubeStagedTmaMatmulRoutine, call, &settings, visitor)
-            }
-            Self::CubeStagedTmaFiller(settings) => {
-                sink_launch(CubeStagedTmaFillerMatmulRoutine, call, &settings, visitor)
+            Self::CubeStagedFiller(settings) => {
+                sink_launch(CubeStagedFillerMatmulRoutine, call, &settings, visitor)
             }
             Self::CubeStagedTmaStored(settings) => {
                 sink_launch(CubeStagedTmaStoredMatmulRoutine, call, &settings, visitor)
@@ -122,9 +108,7 @@ impl core::fmt::Display for MatmulRoutineSettings {
             Self::UnitWholeK(settings) => settings.fmt(f),
             Self::CubeShuffle(settings) => settings.fmt(f),
             Self::CubeStaged(settings) => settings.fmt(f),
-            Self::CubeStagedAsyncCopy(settings) => settings.fmt(f),
-            Self::CubeStagedTma(settings) => settings.fmt(f),
-            Self::CubeStagedTmaFiller(settings) => settings.fmt(f),
+            Self::CubeStagedFiller(settings) => settings.fmt(f),
             Self::CubeStagedTmaStored(settings) => settings.fmt(f),
             Self::CubeStagedWgmma(settings) => settings.fmt(f),
             Self::HypercubeLastArrival(settings) => settings.fmt(f),
@@ -208,21 +192,9 @@ where
     ))
 }
 
-impl From<CubeStagedAsyncCopyMatmulRoutineSettings> for MatmulRoutineSettings {
-    fn from(settings: CubeStagedAsyncCopyMatmulRoutineSettings) -> Self {
-        Self::CubeStagedAsyncCopy(settings)
-    }
-}
-
-impl From<CubeStagedTmaMatmulRoutineSettings> for MatmulRoutineSettings {
-    fn from(settings: CubeStagedTmaMatmulRoutineSettings) -> Self {
-        Self::CubeStagedTma(settings)
-    }
-}
-
-impl From<CubeStagedTmaFillerMatmulRoutineSettings> for MatmulRoutineSettings {
-    fn from(settings: CubeStagedTmaFillerMatmulRoutineSettings) -> Self {
-        Self::CubeStagedTmaFiller(settings)
+impl From<CubeStagedFillerMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedFillerMatmulRoutineSettings) -> Self {
+        Self::CubeStagedFiller(settings)
     }
 }
 

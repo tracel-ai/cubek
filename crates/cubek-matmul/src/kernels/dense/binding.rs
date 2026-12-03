@@ -1,5 +1,5 @@
 use crate::kernels::tensor::{PlainTensor, StoredTensor};
-use cubecl::tile::launch::{Bound, Decline, Delivery};
+use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::matmul_dimensions::{K, N};
@@ -74,7 +74,6 @@ impl MatmulDequantizeBinding {
             width,
             BlockScales::Fields,
             OuterScale::Kept,
-            Delivery::SyncPerUnit,
         )?;
         Ok(Self {
             launcher,

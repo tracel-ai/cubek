@@ -5,13 +5,16 @@ use crate::attention::{
     AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
     AttentionStagingCount, AttentionWorkItem, CacheOrder, G, Q, S,
 };
-use crate::matmul::cube::CubeStagedDelivery;
+use crate::attention::{B, D, DV, KV};
 use crate::split_keys_merge::SlotShape;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Delivery, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Vectorization};
+use cubecl::tile::stage::RingShape;
 use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageRing, StagedOperand};
+use cubek_std::microkernel::{
+    CubePlanes, KernelEstimate, Microkernel, RingLayout, RingRoom, StagedOperand,
+};
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
 /// head with its plane microkernel. Where its planes read a stage, the cube stages the keys and
@@ -30,13 +33,12 @@ pub struct CubeAttentionMicrokernel {
     /// Heads of the group a cube holds, a plane each: as many as the settings ask, and no more
     /// than the group has.
     pub heads: usize,
-    /// The settings' ring as this device holds its stages of keys and values
-    /// ([`StageRing::resolve`]).
-    pub ring: StageRing,
-    /// Who moves its stages of keys and values: the settings' delivery where the device and the
-    /// ring take it and its planes read a stage, the cube's units otherwise. The lines' widths
-    /// have the last word ([`delivery`](AttentionMicrokernel::delivery)).
-    pub delivery: CubeStagedDelivery,
+    /// How the tile lays out its ring of keys and values on this device: the slots it takes and
+    /// where the stages behind the one its planes take wait ([`ring`](Self::ring)).
+    pub ring: RingShape,
+    /// The engine the tile fills its stages of keys and values with on this device, the units
+    /// where they move nothing through a stage.
+    pub engine: CopyEngine,
     /// Units of each plane, the device's plane width: what a merged row's work is shared among
     /// where planes split the same rows' keys.
     pub units: usize,
@@ -115,29 +117,64 @@ impl CubeAttentionMicrokernel {
     }
 
     /// The storage a stage of keys and values over `stage` is held in: as the settings lay it
-    /// out, blocked and arranged as its planes read it and its delivery fills it.
+    /// out, blocked and arranged as its planes read it. A stage of attention is never a TMA
+    /// descriptor's, its operands binding no tensor map, so every engine that fills it lands
+    /// lines where the units would.
     pub fn stage_storage(&self, stage: &Space) -> StageStorage {
         self.plane
-            .stage_storage(self.settings.layout, self.delivery.fills(), stage)
+            .stage_storage(self.settings.layout, CopyEngine::Units, stage)
     }
 
-    /// The settings' delivery as `hw` moves its stages over `ring`: the copy engine where it was
-    /// asked for, the device has one and the ring takes the lines straight into shared memory,
-    /// and its planes read a stage; the cube's units otherwise. A stage of attention is never a
-    /// descriptor's: its operands bind no tensor map.
-    fn resolve_delivery(&self, hw: &Hardware, ring: &StageRing) -> CubeStagedDelivery {
-        let staged = self.plane.reads() == CubePlaneReads::Stage;
-        match self.settings.delivery {
-            CubeStagedDelivery::AsyncCopy
-                if staged
-                    && Delivery::AsyncPerUnit.runs_on(&hw.properties).is_ok()
-                    && Delivery::AsyncPerUnit.holds(ring.prefetch).is_ok() =>
-            {
-                CubeStagedDelivery::AsyncCopy
-            }
-            CubeStagedDelivery::AsyncCopy | CubeStagedDelivery::Copy | CubeStagedDelivery::Tma => {
-                CubeStagedDelivery::Copy
-            }
+    /// Its stages of keys and values of `item`, each moved by the engine the tile chooses for it
+    /// on `hw` ([`StagedOperand::moved_on`]).
+    pub fn staged_cache(&self, hw: &Hardware, item: &AttentionWorkItem) -> Vec<StagedOperand> {
+        item.stage(self.seq_kv(), self.cache_order())
+            .into_iter()
+            .map(|operand| operand.moved_on(hw))
+            .collect()
+    }
+
+    /// How the tile lays out its ring of keys and values of `item` on `hw`, each held as
+    /// `storage`: the settings' stages in flight, in a slot each, or behind two slots where its
+    /// units fill every stage and hold the next in their registers.
+    pub fn ring(
+        &self,
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        storage: &StageStorage,
+    ) -> RingLayout {
+        let cache = self.staged_cache(hw, item);
+        let room = RingRoom {
+            stage_bytes: cache.iter().map(|operand| operand.bytes(hw, storage)).sum(),
+            device_bytes: hw.properties.hardware.max_shared_memory_size,
+        };
+        room.layout(
+            self.settings.pipelining,
+            StagedOperand::held_in_registers(&cache),
+        )
+    }
+
+    /// This cube as the tile runs it on `hw` for `item`: its ring laid out as the tile lays it,
+    /// and its stages filled by the engine the tile picks, where its planes read a stage.
+    fn placed_on(self, hw: &Hardware, item: &AttentionWorkItem) -> Self {
+        if self.plane.reads() != CubePlaneReads::Stage {
+            return self;
+        }
+        let served = self.served(item);
+        // One stage of keys and values as the partitioning places it: one batch and one head of
+        // keys, a step of keys over the whole head dims.
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, self.seq_kv()),
+            (D, served.head_dim),
+            (DV, served.val_dim),
+        ]);
+        let storage = self.stage_storage(&stage);
+        Self {
+            ring: self.ring(hw, &served, &storage).shape,
+            engine: StagedOperand::stage_engine(&self.staged_cache(hw, &served)),
+            ..self
         }
     }
 
@@ -145,7 +182,7 @@ impl CubeAttentionMicrokernel {
     /// stages of keys and values, blocked and arranged as its planes read it.
     pub fn query_storage(&self, stage: &Space) -> StageStorage {
         self.plane
-            .query_storage(self.settings.layout, self.delivery.fills(), stage)
+            .query_storage(self.settings.layout, CopyEngine::Units, stage)
     }
 
     /// The query as it stages it once for its walk: its heads' rows over the whole head dim.
@@ -198,12 +235,7 @@ impl CubeAttentionMicrokernel {
                     }
                     false => 0,
                 };
-                let stage: usize = item
-                    .stage(self.seq_kv(), self.cache_order())
-                    .iter()
-                    .map(|operand| operand.bytes(hw, storage))
-                    .sum();
-                (query, self.ring.bytes(stage))
+                (query, self.ring(hw, item, storage).bytes())
             }
             CubePlaneReads::Global => (0, 0),
         };
@@ -214,13 +246,19 @@ impl CubeAttentionMicrokernel {
     /// walk, once for all its planes where it stages them, once for every group of planes holding
     /// different rows where each plane reads its own.
     fn staging(&self, item: &AttentionWorkItem) -> AttentionStagingCount {
-        let (key, stages_in_flight) = match self.plane.reads() {
-            CubePlaneReads::Stage => (1, self.ring.stages_in_flight.get() as u32),
-            CubePlaneReads::Global => (self.layout().row_groups() as u64, 1),
+        let (key, ring) = match self.plane.reads() {
+            CubePlaneReads::Stage => (1, self.ring),
+            CubePlaneReads::Global => (
+                self.layout().row_groups() as u64,
+                AttentionStagingCount::UNPIPELINED,
+            ),
         };
+        let fill = StagedOperand::stage_fill(&item.stage(self.seq_kv(), self.cache_order()));
         AttentionStagingCount {
             seq_kv: self.seq_kv(),
-            stages_in_flight,
+            ring,
+            engine: self.engine,
+            fill,
             runs: AttentionOperands {
                 query: item.head_dim,
                 key: item.head_dim,
@@ -284,25 +322,13 @@ impl Microkernel for CubeAttentionMicrokernel {
                     plane,
                     settings: cube,
                     heads,
-                    ring: cube.ring,
-                    delivery: CubeStagedDelivery::Copy,
+                    ring: AttentionStagingCount::UNPIPELINED,
+                    engine: CopyEngine::Units,
                     units: hw.plane_dim().ok()? as usize,
                     page_steps: None,
                 }
                 .over_pages(item);
-                let ring = cube.ring.resolve(
-                    hw,
-                    &requested
-                        .served(item)
-                        .stage(requested.seq_kv(), requested.cache_order()),
-                    requested.layout().planes() * requested.units,
-                );
-                let delivery = requested.resolve_delivery(hw, &ring);
-                Some(Self {
-                    ring,
-                    delivery,
-                    ..requested
-                })
+                Some(requested.placed_on(hw, item))
             })
     }
 
@@ -366,39 +392,33 @@ impl AttentionMicrokernel for CubeAttentionMicrokernel {
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
         self.plane.served(item)
     }
+}
 
-    /// Its resolved delivery, the copy engine's only where it copies the keys' and the values'
-    /// lines at `widths` whole ([`Delivery::moves_lines`]).
-    fn delivery(&self, widths: &AttentionOperands<usize>, item: &AttentionWorkItem) -> Delivery {
-        let served = self.served(item).elements;
-        let copied = [AttentionOperand::Key, AttentionOperand::Value]
-            .into_iter()
-            .all(|operand| {
-                // Bits rather than bytes: an `e2m1` value is half of one.
-                let bits = widths.get(operand) * served.get(operand).size_bits();
-                Delivery::AsyncPerUnit.moves_lines(bits).is_ok()
-            });
-        match self.delivery {
-            CubeStagedDelivery::AsyncCopy if copied => CubeStagedDelivery::AsyncCopy.bound(),
-            CubeStagedDelivery::AsyncCopy | CubeStagedDelivery::Copy | CubeStagedDelivery::Tma => {
-                CubeStagedDelivery::Copy.bound()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::devices;
+
+    /// The settings list each setting once on every device stub: a race never measures the same
+    /// candidate twice, which merging the rings that differed only in where a waiting stage sat
+    /// would otherwise do.
+    #[test]
+    fn the_settings_list_each_setting_once() {
+        for hw in [
+            devices::strix_halo(),
+            devices::rdna_range(),
+            devices::h100(),
+            devices::rtx_pro_6000(),
+            devices::m2_pro(),
+            devices::cpu_12(),
+        ] {
+            let listed = CubeAttentionMicrokernel::settings(&hw);
+            for (index, settings) in listed.iter().enumerate() {
+                assert!(
+                    !listed[..index].contains(settings),
+                    "{settings} is listed twice on {hw:?}"
+                );
             }
-        }
-    }
-
-    /// The keys and values' ([`delivery`](Self::delivery)) where the settings ask for it
-    /// ([`query_as_keys`](CubeAttentionMicrokernelSettings::query_as_keys)) and the copy engine
-    /// takes the query's lines too, else its units'.
-    fn query_delivery(
-        &self,
-        widths: &AttentionOperands<usize>,
-        item: &AttentionWorkItem,
-    ) -> Delivery {
-        let bits = widths.query * self.served(item).elements.query.size_bits();
-        let copied = Delivery::AsyncPerUnit.moves_lines(bits).is_ok();
-        match self.settings.query_as_keys && copied {
-            true => self.delivery(widths, item),
-            false => Delivery::SyncPerUnit,
         }
     }
 }

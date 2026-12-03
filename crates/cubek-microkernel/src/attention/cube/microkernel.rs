@@ -512,7 +512,6 @@ impl CubeAttentionMicrokernel {
 
         sync_cube();
 
-        let in_flight = microkernel.ring.stages_in_flight.get();
         let decoded = microkernel.plane.decoded_stage();
         // The stages hold the keys and values as stored, without the scales the planes' sums take
         // out of them.
@@ -521,18 +520,17 @@ impl CubeAttentionMicrokernel {
             &planes.cache.key,
             &planes.cache.value,
             storage,
-            in_flight,
+            microkernel.settings.pipelining,
             decoded,
         );
 
         // The steps every row sees whole come first and take no bias, the visibility costing their
         // scores nothing; the rest take the visibility's. Two walks of the one ring, so neither
         // step carries the other's bias.
-        let prefetch = microkernel.ring.prefetch;
         #[comptime]
         match unmasked {
             ComptimeOption::Some(unmasked) => {
-                stages.walk(unmasked, prefetch, |slot, stage| {
+                stages.walk(unmasked, |slot, stage| {
                     slot.consume(|key, value| {
                         for plane in stage {
                             planes.step(&plane, key, value, &bias.unmasked, scale);
@@ -543,7 +541,7 @@ impl CubeAttentionMicrokernel {
             ComptimeOption::None => {}
         }
 
-        stages.walk(walk, prefetch, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             slot.consume(|key, value| {
                 for plane in stage {
                     planes.step(&plane, key, value, &bias.masked, scale);
