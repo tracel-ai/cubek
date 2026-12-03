@@ -11,6 +11,7 @@ use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorMapArg, TensorMapSwizzle};
 use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{Arg, Decline, Labelled, TmaCoordinates, TmaTerm};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{
@@ -366,7 +367,8 @@ impl MatmulTensors {
     /// Why the tile engine refuses to bind a float input as it is stored under the launch: one
     /// stored in tiles that the launch's last cubes reach past, which the routine, reading the
     /// problem and not the tensors, could not see. [`Decline::Broken`] where it refuses anything
-    /// else the routine prepared, and on an output masked where its tiles do not overhang it.
+    /// else the routine prepared, and on an output masked where its tiles do not overhang it and
+    /// the microkernel does not mask its layout.
     pub fn bind<Mk: MatmulMicrokernel, SM>(
         &self,
         blueprint: &MatmulBlueprint<Mk, SM>,
@@ -904,16 +906,33 @@ impl MatmulTensors {
             .vectorize(blueprint.widths.out)
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?;
+        let masks = blueprint
+            .microkernel
+            .masks_output(self.problem().layouts.out);
+        let out = match masks && !out.spec().is_checked() {
+            true => Self::masked_rows(out).or_broken(ADMITTED_PLAN_RUNS)?,
+            false => out,
+        };
         let out = self.output_through_table(out)?;
-        blueprint
-            .partitioning
-            .check_masked_where_overhanging(out.spec())?;
+        if !masks {
+            blueprint
+                .partitioning
+                .check_masked_where_overhanging(out.spec())?;
+        }
         Ok(MatmulBinding {
             launcher,
             lhs,
             rhs,
             out,
         })
+    }
+
+    /// `out` with its writes masked along its rows.
+    fn masked_rows(out: Bound) -> Result<Bound, Decline> {
+        let masked: Vec<_> = (out.spec().dimensions().iter())
+            .map(|&dimension| (dimension == M).then_some(Boundary::Zero))
+            .collect();
+        out.with_boundaries(&masked)
     }
 
     /// The operands bound where either input is packed, the output restated over the block-split

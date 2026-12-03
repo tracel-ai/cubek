@@ -1,4 +1,4 @@
-use crate::matmul::{MatmulBlocks, MatmulOperand, MatmulOperands, MatmulWorkItem};
+use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::Levels;
 use cubecl::tile::launch::Delivery;
@@ -24,6 +24,12 @@ pub trait MatmulMicrokernel:
     /// both: [`SyncPerUnit`](Delivery::SyncPerUnit) for one that stages nothing.
     fn delivery(&self) -> Delivery {
         Delivery::SyncPerUnit
+    }
+
+    /// Whether the launch masks the writes of an output laid as `out` says, for a microkernel
+    /// whose store would otherwise write cells the layout places elsewhere.
+    fn masks_output(&self, _out: MatmulLayout) -> bool {
+        false
     }
 
     /// Whether the TMA engine fills its stages, from descriptors its routine binds in place of the
