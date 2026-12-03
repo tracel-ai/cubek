@@ -147,22 +147,20 @@ impl CubeStagedMatmulRoutine {
         Self::stored_widest(4, StageRing::SINGLE_THROUGH_REGISTERS),
     ];
 
-    /// Boxes against a packed input staged as it is stored whose planes own distinct columns of
-    /// the rhs, and hold more fragments along `m` than along `n`. A plane decodes each fragment of
-    /// the rhs it loads once and contracts it against each of its fragments along `m`, so its
-    /// decoding per instruction falls as its fragments along `m` grow, while the lhs fragments it
-    /// loads per instruction grow with its fragments along `n`'s fall. Eight by two fragments on
-    /// one by eight planes are the widest box's `128 × 256`, its rhs decoded once a cube; on one
-    /// by four planes `128 × 128`; on two by four `256 × 128`, the rhs decoded once a plane row.
-    /// Sixteen by one on one by eight planes is `256 × 128`, one instruction deep, as a deeper
-    /// fragment's lhs takes more registers than the accumulators leave.
-    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 6] = [
+    /// Boxes against a packed input staged as it is stored whose planes hold more fragments along
+    /// `m` than along `n`. A plane decodes each fragment of the rhs it loads once and contracts it
+    /// against each of its fragments along `m`, so eight by two fragments decode half of what the
+    /// widest box's four by four decode an instruction, for twice its loads of the lhs. On one by
+    /// eight planes they are the widest box's `128 × 256`, its rhs decoded once a cube, two stages
+    /// with the next held in registers and one; on one by four `128 × 128`; on two by four
+    /// `256 × 128`. On an R9700 at 512 rows of an NVFP4 weight, one by four is the fastest NVFP4
+    /// box; one fragment deep, or sixteen by one, decodes less but loads the lhs too often to
+    /// gain.
+    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 4] = [
         Self::stored_draining((8, 2, 2), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_draining((8, 2, 1), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
         Self::stored_draining((8, 2, 2), (1, 8), StageRing::SINGLE_THROUGH_REGISTERS),
         Self::stored_draining((8, 2, 2), (1, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
         Self::stored_draining((8, 2, 2), (2, 4), StageRing::DOUBLE_THROUGH_REGISTERS),
-        Self::stored_draining((16, 1, 1), (1, 8), StageRing::DOUBLE_THROUGH_REGISTERS),
     ];
 
     /// The decoded stages of the widest box one step of `K` deep, two of them with the next held
