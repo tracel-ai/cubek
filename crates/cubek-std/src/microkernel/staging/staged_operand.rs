@@ -3,8 +3,9 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Delivery;
 use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage, stage::Prefetch};
 
-/// Bits one load of a register prefetch is counted to move, where the widths an operand binds at
-/// are not yet known: the widest load every target issues.
+/// Bits one load of a stage's fill is counted to move: the widest load every target issues. A
+/// [`KernelEstimate`](crate::microkernel::KernelEstimate) is counted before any device is known,
+/// so the device's own load width cannot reach it.
 pub const PREFETCH_LOAD_BITS: usize = 128;
 
 /// 32-bit registers one unit holds while it fills its share of a stage
@@ -12,20 +13,20 @@ pub const PREFETCH_LOAD_BITS: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FillRegisters {
     /// The lines it loads, as they arrive: a decoding fill's packed words and scale words.
-    pub fetched: usize,
+    pub fetched_registers: usize,
     /// The values a decoding fill decodes them into before storing them, nothing for a copy.
-    pub decoded: usize,
+    pub decoded_registers: usize,
     /// One address per load, which a walk prefetching into registers hoists out of its loop.
-    pub addresses: usize,
+    pub address_registers: usize,
 }
 
 impl FillRegisters {
     /// This fill and `other` held by one unit at once, as a stage of two operands is filled.
     pub fn beside(self, other: FillRegisters) -> FillRegisters {
         FillRegisters {
-            fetched: self.fetched + other.fetched,
-            decoded: self.decoded + other.decoded,
-            addresses: self.addresses + other.addresses,
+            fetched_registers: self.fetched_registers + other.fetched_registers,
+            decoded_registers: self.decoded_registers + other.decoded_registers,
+            address_registers: self.address_registers + other.address_registers,
         }
     }
 
@@ -33,15 +34,15 @@ impl FillRegisters {
     /// filled one block's lines after another.
     pub fn over_blocks(self, blocks: usize) -> FillRegisters {
         FillRegisters {
-            fetched: self.fetched * blocks,
-            decoded: self.decoded * blocks,
-            addresses: self.addresses * blocks,
+            fetched_registers: self.fetched_registers * blocks,
+            decoded_registers: self.decoded_registers * blocks,
+            address_registers: self.address_registers * blocks,
         }
     }
 
     /// Registers held at once while the stage is decoded: its lines and what they decode into.
     pub fn decoding(&self) -> usize {
-        self.fetched + self.decoded
+        self.fetched_registers + self.decoded_registers
     }
 }
 
@@ -251,14 +252,14 @@ impl StagedOperand {
         let decoded = Prefetch::straight_registers(turns, width, self.element.size_bits());
         match self.fill {
             StageFill::Decoded { value_bits } => FillRegisters {
-                fetched: Prefetch::decoded_registers(turns, width, value_bits, width),
-                decoded,
-                addresses: 2 * turns,
+                fetched_registers: Prefetch::decoded_registers(turns, width, value_bits, width),
+                decoded_registers: decoded,
+                address_registers: 2 * turns,
             },
             StageFill::AsStored | StageFill::Converted => FillRegisters {
-                fetched: decoded,
-                decoded: 0,
-                addresses: turns,
+                fetched_registers: decoded,
+                decoded_registers: 0,
+                address_registers: turns,
             },
         }
     }
@@ -312,9 +313,9 @@ mod tests {
         assert_eq!(
             registers,
             FillRegisters {
-                fetched: 2 * 4,
-                decoded: 0,
-                addresses: 2,
+                fetched_registers: 2 * 4,
+                decoded_registers: 0,
+                address_registers: 2,
             }
         );
     }
@@ -327,9 +328,9 @@ mod tests {
         assert_eq!(
             registers,
             FillRegisters {
-                fetched: 2 * (1 + 1),
-                decoded: 2 * 4,
-                addresses: 2 * 2,
+                fetched_registers: 2 * (1 + 1),
+                decoded_registers: 2 * 4,
+                address_registers: 2 * 2,
             }
         );
     }

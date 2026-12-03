@@ -9,7 +9,7 @@ use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
 use cubek_std::TMA_ALIGNMENT_BYTES;
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
-use cubek_std::microkernel::StageRing;
+use cubek_std::microkernel::{StageFill, StageRing};
 
 /// Who fills the cube microkernel's stages: the cube's units, the copy engine their lines are
 /// handed to, or the TMA engine, and how many of the cube's planes do nothing but fill them. The
@@ -55,6 +55,17 @@ impl CubeStagedDelivery {
             Self::Copy => Delivery::SyncPerUnit,
             Self::AsyncCopy => Delivery::AsyncPerUnit,
             Self::Tma => Delivery::Tma,
+        }
+    }
+
+    /// The delivery that moves an operand its fill treats as `fill` into its stage: the units'
+    /// own loads for one the copy engine would only land as stored, which a decoding fill
+    /// decodes value by value, the stages' [`fills`](Self::fills) otherwise. The TMA engine
+    /// declines a decoding fill ([`CubeStagedTmaDecline::Decoded`]).
+    pub fn fills_operand(self, fill: StageFill) -> Delivery {
+        match (self, fill) {
+            (Self::AsyncCopy, StageFill::Decoded { .. }) => Delivery::SyncPerUnit,
+            _ => self.fills(),
         }
     }
 }

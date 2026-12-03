@@ -30,7 +30,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel, StageFill};
 use cubek_std::routine::{CubeResources, Grid};
 use std::borrow::Cow;
 
@@ -505,6 +505,8 @@ pub(crate) fn estimate_in_blocks(
             run_bytes: run(operand) * size(operand),
         },
     };
+    let operands = microkernel.stage_operands(item, &stage);
+    let fill = StageFill::of_stage(&operands);
     estimate.staging = Some(CubeStaging {
         shared_reads: 0,
         shared_writes: 0,
@@ -521,9 +523,10 @@ pub(crate) fn estimate_in_blocks(
         stages: k.div_ceil(stage_depth) as u64,
         stages_in_flight: microkernel.ring.stages_in_flight.get() as u32,
         drain_atomics: 0,
-        delivery: microkernel.fill.delivery.fills(),
+        // A stage that decodes an operand is filled, for that operand, by the units' loads.
+        delivery: microkernel.fill.delivery.fills_operand(fill),
         prefetch: microkernel.ring.prefetch,
-        fill: microkernel.stage_fill(item, &stage),
+        fill,
     });
     let boxes = MatmulOperands {
         lhs: (rows * k) as u64,
@@ -535,7 +538,7 @@ pub(crate) fn estimate_in_blocks(
     microkernel
         .plane
         .estimate(&contracted, &(), planes, estimate);
-    microkernel.count_fill(item, &stage, planes, estimate);
+    microkernel.count_fill(item, &operands, &stage, planes, estimate);
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its
