@@ -1048,7 +1048,7 @@ impl StoredTensor {
             Some(_) => return Breakable::broken(TMA_FILLS_FROM_ROWS),
         }
         .served_wide(width / self.scheme.num_quants())
-        .packed(Field::from(self.scheme.value).read_on(launcher.client()));
+        .packed(self.scheme.value);
         let lined = self.lined();
         let rows_along = self.other_dimension(lined);
         let rows = self.matrix_extent(rows_along);
