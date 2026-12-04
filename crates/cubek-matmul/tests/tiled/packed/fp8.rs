@@ -212,11 +212,11 @@ fn fp8_tiled_lhs_timing() {
         let copies = (working_mb << 20).div_ceil(bytes).max(1);
         let operands: Vec<_> = (0..copies).map(|_| product.operands(&client)).collect();
         println!("e1 n={n} k={k} m={m} layout={layout:?} copies={copies} ({} MB)", copies * bytes >> 20);
-        let turn = std::cell::Cell::new(0usize);
+        let turn = std::sync::atomic::AtomicUsize::new(0);
         for setting in &settings {
             let launch = || {
-                let (lhs, rhs, out) = &operands[turn.get() % copies];
-                turn.set(turn.get() + 1);
+                let at = turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (lhs, rhs, out) = &operands[at % copies];
                 CubeStagedMatmulRoutine.launch_into(
                     &hw,
                     &client,
