@@ -222,6 +222,7 @@ fn fp8_tiled_lhs_timing() {
         .into_iter()
         .filter(|s| all_settings || s.microkernel.staged == StagedOperands::Rhs)
         .filter(setting_matches)
+        .take(if std::env::var("FP8_ONE").is_ok() { 1 } else { usize::MAX })
         .collect();
     assert!(!settings.is_empty(), "no setting reads the lhs where it lies on this device");
     for shape in shapes.split(',') {
