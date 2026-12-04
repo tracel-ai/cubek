@@ -291,13 +291,15 @@ fn fp8_tiled_lhs_timing() {
     }
 }
 
-/// Spike (R17 round 2): `FP8_MATCH=a,b` keeps the packed settings whose printed name holds `a`
-/// or `b`; unset keeps them all.
+/// Spike (R17 round 2): `FP8_MATCH=a+b,c` keeps the packed settings whose printed name holds both
+/// `a` and `b`, or `c`; unset keeps them all.
 fn setting_matches(setting: &impl std::fmt::Display) -> bool {
     match std::env::var("FP8_MATCH") {
         Ok(patterns) => {
             let name = setting.to_string();
-            patterns.split(',').any(|p| name.contains(p))
+            patterns
+                .split(',')
+                .any(|p| p.split('+').all(|part| name.contains(part)))
         }
         Err(_) => true,
     }
