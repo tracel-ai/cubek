@@ -4,12 +4,8 @@
 //! the norm's reference at what `e2m1` keeps of a value.
 
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, UIntKind};
-use cubecl::quant::scheme::ScaleDtype;
-use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
-use cubecl::{e2m1, e4m3};
 use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_rms_norm::kernels::{
@@ -19,7 +15,9 @@ use cubek_rms_norm::kernels::{
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_std::microkernel::Microkernel;
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{
+    HostData, HostDataType, HostDataVec, Nvfp4Out, ScopeChecker, TestInput, Written,
+};
 
 use crate::rms_norm::{EPSILON, F32, RmsNorm, Rows};
 
@@ -28,12 +26,6 @@ use crate::rms_norm::{EPSILON, F32, RmsNorm, Rows};
 /// over the largest `e2m1` value times the largest `ue4m3` scale (6 · 448), as the launch
 /// assumes.
 const TENSOR_SCALE: f32 = 1.0 / 256.0;
-
-/// Values under one `ue4m3` block scale.
-const NVFP4_BLOCK: usize = 16;
-
-/// `e2m1` values a word holds.
-const VALUES_PER_WORD: usize = 8;
 
 /// The largest error left. A value of at least its block's scale is off by at most half its step
 /// of the `e2m1` grid, a quarter of itself, whatever the `ue4m3` rounding of the scale; the norm's
@@ -112,68 +104,17 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> EncodedRmsNorm<R, M> {
     }
 }
 
-/// An NVFP4 `[rows, dim]` output, its words and block scales zeroed and its tensor scale written.
-struct Nvfp4Out {
-    words: TensorHandle,
-    scales: TensorHandle,
-    tensor_scale: TensorHandle,
-}
-
-impl Nvfp4Out {
-    fn new(client: &Client, rows: usize, dim: usize) -> Self {
-        let u32 = ElemType::UInt(UIntKind::U32);
-        let words = TensorHandle::zeros(client, shape![rows, dim / VALUES_PER_WORD], u32);
-        let blocks = rows * dim / NVFP4_BLOCK;
-        let scales = TensorHandle::new_contiguous(
-            shape![rows, dim / NVFP4_BLOCK],
-            client.create_from_slice(&vec![0u8; blocks]),
-            ElemType::from_scale_dtype(ScaleDtype::UE4M3),
-        );
-        let tensor_scale = TensorHandle::new_contiguous(
-            shape![1, 1],
-            client.create_from_slice(&TENSOR_SCALE.to_le_bytes()),
-            F32,
-        );
-        Self {
-            words,
-            scales,
-            tensor_scale,
-        }
-    }
-
-    fn stored(&self, rows: usize, dim: usize) -> StoredTensor {
-        StoredTensor::new(
-            PlainTensor::of_handle(self.words.clone()),
-            PlainTensor::of_handle(self.scales.clone()),
-            Some(PlainTensor::of_handle(self.tensor_scale.clone())),
-            nvfp4_scheme(),
-            K,
-            None,
-            [(M, rows), (K, dim)],
-        )
-    }
-
-    /// The values the output holds, decoded on the host: each `e2m1` code, its first in a word's
-    /// lowest bits, times its block's scale and the tensor scale, as read back.
-    fn decoded(&self, client: &Client, rows: usize, dim: usize) -> Vec<f32> {
-        let read = |handle: &TensorHandle| {
-            client
-                .read_one_unchecked_tensor(handle.clone().into_copy_descriptor())
-                .to_vec()
-        };
-        let (words, scales) = (read(&self.words), read(&self.scales));
-        let tensor_scale = f32::from_le_bytes(read(&self.tensor_scale)[..4].try_into().unwrap());
-        (0..rows * dim)
-            .map(|value| {
-                let word = value / VALUES_PER_WORD;
-                let bytes = words[word * 4..word * 4 + 4].try_into().unwrap();
-                let shift = (value % VALUES_PER_WORD) * 4;
-                let code = ((u32::from_le_bytes(bytes) >> shift) & 0xF) as u8;
-                let block_scale = e4m3::from_bits(scales[value / NVFP4_BLOCK]).to_f32();
-                e2m1::from_bits(code).to_f32() * block_scale * tensor_scale
-            })
-            .collect()
-    }
+/// `out` as the encoded output a launch takes.
+fn stored(out: &Nvfp4Out) -> StoredTensor {
+    StoredTensor::new(
+        PlainTensor::of_handle(out.words.clone()),
+        PlainTensor::of_handle(out.scales.clone()),
+        Some(PlainTensor::of_handle(out.tensor_scale.clone())),
+        nvfp4_scheme(),
+        K,
+        None,
+        [(M, out.rows), (K, out.dim)],
+    )
 }
 
 impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for EncodedRmsNorm<R, M> {
@@ -188,12 +129,12 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for EncodedRmsNor
             weight: tensor(case.rows.weight(), shape![case.rows.weight().len()]),
             epsilon: EPSILON,
         };
-        let out = Nvfp4Out::new(client, rows, dim);
+        let out = Nvfp4Out::new(client, rows, dim, TENSOR_SCALE);
         case.candidate
-            .launch_encoded(&call, out.stored(rows, dim))?;
+            .launch_encoded(&call, stored(&out))?;
         let decoded = TestInput::builder(client.clone(), shape![rows, dim])
             .dtype(F32)
-            .custom(out.decoded(client, rows, dim))
+            .custom(out.decoded(client))
             .generate_without_host_data();
         Ok(vec![
             Written {

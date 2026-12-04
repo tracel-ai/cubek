@@ -4,18 +4,16 @@
 //! the gate's reference at what `e2m1` keeps of a value.
 
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, UIntKind};
-use cubecl::quant::scheme::ScaleDtype;
-use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
-use cubecl::{e2m1, e4m3};
 use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_swiglu::kernels::{CubeSwigluRoutine, SwigluRoutineCandidate};
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{
+    HostData, HostDataType, HostDataVec, Nvfp4Out, ScopeChecker, TestInput, Written,
+};
 
 use crate::swiglu::{F32, FusedRows};
 
@@ -24,12 +22,6 @@ use crate::swiglu::{F32, FusedRows};
 /// 16) over the largest `e2m1` value times the largest `ue4m3` scale (6 · 448), as the launch
 /// assumes.
 const TENSOR_SCALE: f32 = 1.0 / 64.0;
-
-/// Values under one `ue4m3` block scale.
-const NVFP4_BLOCK: usize = 16;
-
-/// `e2m1` values a word holds.
-const VALUES_PER_WORD: usize = 8;
 
 /// The largest error left, each value measured in its block's largest magnitude over six. A code
 /// from one up is off by at most half its step of the grid, a quarter of itself; below one it is
@@ -84,75 +76,24 @@ impl core::fmt::Debug for EncodedCase {
 /// measured in its block's unit ([`block_units`]).
 struct EncodedSwiglu;
 
-/// An NVFP4 `[rows, dim]` output, its words and block scales zeroed and its tensor scale written.
-struct Nvfp4Out {
-    words: TensorHandle,
-    scales: TensorHandle,
-    tensor_scale: TensorHandle,
-}
-
-impl Nvfp4Out {
-    fn new(client: &Client, rows: usize, dim: usize) -> Self {
-        let u32 = ElemType::UInt(UIntKind::U32);
-        let words = TensorHandle::zeros(client, shape![rows, dim / VALUES_PER_WORD], u32);
-        let blocks = rows * dim / NVFP4_BLOCK;
-        let scales = TensorHandle::new_contiguous(
-            shape![rows, dim / NVFP4_BLOCK],
-            client.create_from_slice(&vec![0u8; blocks]),
-            ElemType::from_scale_dtype(ScaleDtype::UE4M3),
-        );
-        let tensor_scale = TensorHandle::new_contiguous(
-            shape![1, 1],
-            client.create_from_slice(&TENSOR_SCALE.to_le_bytes()),
-            F32,
-        );
-        Self {
-            words,
-            scales,
-            tensor_scale,
-        }
-    }
-
-    fn stored(&self, rows: usize, dim: usize) -> StoredTensor {
-        StoredTensor::new(
-            PlainTensor::of_handle(self.words.clone()),
-            PlainTensor::of_handle(self.scales.clone()),
-            Some(PlainTensor::of_handle(self.tensor_scale.clone())),
-            nvfp4_scheme(),
-            K,
-            None,
-            [(M, rows), (K, dim)],
-        )
-    }
-
-    /// The values the output holds, decoded on the host: each `e2m1` code, its first in a word's
-    /// lowest bits, times its block's scale and the tensor scale, as read back.
-    fn decoded(&self, client: &Client, rows: usize, dim: usize) -> Vec<f32> {
-        let read = |handle: &TensorHandle| {
-            client
-                .read_one_unchecked_tensor(handle.clone().into_copy_descriptor())
-                .to_vec()
-        };
-        let (words, scales) = (read(&self.words), read(&self.scales));
-        let tensor_scale = f32::from_le_bytes(read(&self.tensor_scale)[..4].try_into().unwrap());
-        (0..rows * dim)
-            .map(|value| {
-                let word = value / VALUES_PER_WORD;
-                let bytes = words[word * 4..word * 4 + 4].try_into().unwrap();
-                let shift = (value % VALUES_PER_WORD) * 4;
-                let code = ((u32::from_le_bytes(bytes) >> shift) & 0xF) as u8;
-                let block_scale = e4m3::from_bits(scales[value / NVFP4_BLOCK]).to_f32();
-                e2m1::from_bits(code).to_f32() * block_scale * tensor_scale
-            })
-            .collect()
-    }
+/// `out` as the encoded output a launch takes.
+fn stored(out: &Nvfp4Out) -> StoredTensor {
+    StoredTensor::new(
+        PlainTensor::of_handle(out.words.clone()),
+        PlainTensor::of_handle(out.scales.clone()),
+        Some(PlainTensor::of_handle(out.tensor_scale.clone())),
+        nvfp4_scheme(),
+        K,
+        None,
+        [(M, out.rows), (K, out.dim)],
+    )
 }
 
 /// Each block's unit: its largest magnitude in the reference over the largest `e2m1` value, the
 /// scale an exact encoding would give it, one where the block is all zeros.
 fn block_units(reference: &[f32]) -> Vec<f32> {
     reference
-        .chunks(NVFP4_BLOCK)
+        .chunks(Nvfp4Out::BLOCK)
         .map(|block| {
             let most = block.iter().fold(0f32, |most, value| most.max(value.abs()));
             if most == 0.0 { 1.0 } else { most / 6.0 }
@@ -165,7 +106,7 @@ fn in_block_units(values: &[f32], units: &[f32]) -> Vec<f32> {
     values
         .iter()
         .enumerate()
-        .map(|(i, value)| value / units[i / NVFP4_BLOCK])
+        .map(|(i, value)| value / units[i / Nvfp4Out::BLOCK])
         .collect()
 }
 
@@ -182,13 +123,13 @@ impl ScopeChecker for EncodedSwiglu {
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let FusedRows { rows, dim } = case.rows;
-        let out = Nvfp4Out::new(client, rows, dim);
+        let out = Nvfp4Out::new(client, rows, dim, TENSOR_SCALE);
         case.candidate
-            .launch_encoded(&case.rows.call(client, F32), out.stored(rows, dim))?;
+            .launch_encoded(&case.rows.call(client, F32), stored(&out))?;
         let units = block_units(&reference_values(&case.rows));
         let decoded = TestInput::builder(client.clone(), shape![rows, dim])
             .dtype(F32)
-            .custom(in_block_units(&out.decoded(client, rows, dim), &units))
+            .custom(in_block_units(&out.decoded(client), &units))
             .generate_without_host_data();
         Ok(vec![
             Written {
