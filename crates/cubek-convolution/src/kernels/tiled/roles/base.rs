@@ -102,20 +102,18 @@ impl ConvRoles {
     }
 
     /// These roles with the batch and the output dimensions flattened into one, [`P`], run in their
-    /// place: a forward's rows, so a cube's rows cross from one image into the next, or a weight
-    /// backward's contraction, walked in whole steps rather than a row at a time.
+    /// place: a forward's or an unphased data backward's rows, so a cube's rows cross from one
+    /// image into the next, or a weight backward's contraction, walked in whole steps rather than a
+    /// row at a time.
     ///
     /// # Panics
     ///
-    /// For roles other than a forward's or a weight backward's, which
+    /// For a phased data backward's roles, which
     /// [`ConvProblem::with_flatten`](super::super::ConvProblem::with_flatten) declines first.
     pub fn flattened(mut self) -> Self {
         assert!(
-            matches!(
-                self.operation,
-                ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight
-            ),
-            "ConvRoles::flattened: only a forward or a weight backward flattens its output positions"
+            self.phasing == ConvPhasing::Whole,
+            "ConvRoles::flattened: a phased data backward does not flatten its output positions"
         );
         let merged = self.flattened_dimensions();
         let flatten = |dimensions: &[Dimension]| -> Vec<Dimension> {
@@ -462,6 +460,22 @@ mod tests {
         assert_eq!(roles.gathered(), [P, rh, rw]);
         assert_eq!(roles.out_axes(), [P, P, P, CO]);
         assert_eq!(roles.dynamic(), Some(P));
+    }
+
+    /// An unphased data backward flattens as a forward does: its rows run along the positions of
+    /// the input gradient, whose window over the output gradient they gather.
+    #[test]
+    fn a_flattened_data_backward_runs_its_rows_along_the_positions() {
+        let roles =
+            ConvRoles::of(BackwardData, ConvGrouping::Whole, &unit(2)).expect("a served operation");
+        let flattened = roles.clone().flattened();
+        assert_eq!(flattened.dimensions().m, P);
+        assert_eq!(flattened.unflattened(&flattened.lhs), roles.lhs);
+        assert_eq!(
+            flattened.unflattened(&flattened.free.in_order()),
+            roles.free.in_order()
+        );
+        assert_eq!(flattened.dynamic(), Some(P));
     }
 
     /// A flattened weight backward contracts the batch and the output positions as one dimension,
