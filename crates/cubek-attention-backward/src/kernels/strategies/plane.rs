@@ -5,7 +5,7 @@ use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardProblem, AttentionBackwardTensors,
     PlaneFragmentKeyGradientBlueprint, PlaneFragmentKeyGradientRoutine,
     PlaneFragmentKeyGradientRoutineSettings, PlaneFragmentQueryGradientBlueprint,
-    PlaneFragmentQueryGradientRoutine, PlaneFragmentQueryGradientRoutineSettings,
+    PlaneFragmentQueryGradientRoutine, PlaneFragmentQueryGradientRoutineSettings, fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -83,6 +83,10 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
                 ..lead
             });
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
+        // The lead's ring and two stages in flight, each with its fragments loaded ahead.
+        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE])
+            .map(|pipelining| Self::Settings { pipelining, ..lead })
+            .collect::<Vec<_>>();
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)
@@ -91,6 +95,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
                 ..lead
             }])
             .chain(rings)
+            .chain(ahead)
             .collect()
     }
 

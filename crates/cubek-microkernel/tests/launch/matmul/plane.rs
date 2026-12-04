@@ -202,6 +202,7 @@ fn plane_fragment_staged_microkernel(
                 b_step,
                 None,
                 MatmulOperands::AS_BOUND,
+                ring.fragments,
             );
         });
     });

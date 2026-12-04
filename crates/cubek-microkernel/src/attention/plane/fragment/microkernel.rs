@@ -4,7 +4,7 @@ use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
 use core::marker::PhantomData;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
-use cubecl::tile::stage::Pipelining;
+use cubecl::tile::stage::{FragmentLoads, Pipelining};
 use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -58,6 +58,9 @@ pub struct PlaneFragmentAttention<EA: Float, EV: Float> {
     /// placed under ([`PlaneFragmentAttentionMicrokernel::score_levels`]).
     #[cube(comptime)]
     planes: Vec<(Dimension, usize)>,
+    /// How its products load their fragments.
+    #[cube(comptime)]
+    fragments: FragmentLoads,
 }
 
 #[cube]
@@ -68,6 +71,8 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// them, which its stages are filled from ([`StagedCache`]). `query` is staged, or where the
     /// microkernel holds it in registers the cube's own window of it, which each plane loads here
     /// ([`QueryHolder`]), and `planes` the planes its walker lays it over along each dimension.
+    /// Its products load their fragments as `fragments` says.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         walk: &Walk,
         query: &Tile,
@@ -76,6 +81,7 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         value: &Tile,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
         #[comptime] planes: Vec<(Dimension, usize)>,
+        #[comptime] fragments: FragmentLoads,
     ) -> Self {
         let score = StageScore::open::<EA, EV>(walk, query, microkernel);
         let softmax = score.softmax::<EA>(microkernel);
@@ -100,6 +106,7 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
             probabilities: PhantomData,
             microkernel,
             planes,
+            fragments,
         }
     }
 
@@ -119,6 +126,7 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
             &visible.at(plane),
             scale,
             comptime!(self.microkernel.score_levels(&self.planes)),
+            self.fragments,
         );
     }
 
@@ -365,6 +373,7 @@ impl StageScore {
         bias: &Tile,
         scale: EA,
         #[comptime] score_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         match self {
             StageScore::Window(scores, probabilities) => Self::window_step::<EA>(
@@ -380,9 +389,10 @@ impl StageScore {
                 bias,
                 scale,
                 score_levels,
+                fragments,
             ),
             StageScore::Fragments(logits) => Self::fragments_step::<EA, E>(
-                stage, sum, logits, softmax, query, key, key_scale, value, bias, scale,
+                stage, sum, logits, softmax, query, key, key_scale, value, bias, scale, fragments,
             ),
         }
     }
@@ -406,6 +416,7 @@ impl StageScore {
         bias: &Tile,
         scale: EA,
         #[comptime] score_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         // The score's accumulator, placed on its own grid below the planes' level: the tile cuts
         // the plane's score into its calls and walks the head dim.
@@ -416,7 +427,7 @@ impl StageScore {
         let key = key.with_levels(1usize, score_levels);
         let mut logits = score_window.accumulator::<EA>(&query, &key, Semiring::SumProd);
         logits.zero();
-        logits.mma(&query, &key);
+        logits.mma_loading(&query, &key, fragments);
         // The window on the score's grid is the plane's window of scores: drained at the depth
         // the accumulator sits.
         logits.drained_into(&score_window);
@@ -442,6 +453,7 @@ impl StageScore {
             value,
             None,
             MatmulOperands::AS_BOUND,
+            fragments,
         );
     }
 
@@ -461,6 +473,7 @@ impl StageScore {
         value: &Tile,
         bias: &Tile,
         scale: EA,
+        #[comptime] fragments: FragmentLoads,
     ) {
         let mut logits = logits.clone();
         logits.reset();
@@ -472,6 +485,7 @@ impl StageScore {
             key,
             comptime!(Some(DV)),
             MatmulOperands::AS_BOUND,
+            fragments,
         );
 
         // The keys' scale multiplies the softmax's; the fragments hold the probabilities after it.
@@ -486,6 +500,7 @@ impl StageScore {
             value,
             comptime!(None),
             MatmulOperands::AS_BOUND,
+            fragments,
         );
     }
 }
@@ -576,6 +591,7 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
                 &bias_stage,
                 scale,
                 microkernel.score_levels(&[(Q, planes)]),
+                pipelining.fragments,
             );
         });
     });

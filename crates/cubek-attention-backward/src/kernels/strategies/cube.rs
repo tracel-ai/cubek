@@ -6,7 +6,7 @@ use crate::kernels::{
     CastKeyGradientRoutine, CubeStagedKeyGradientRoutine, CubeStagedKeyGradientSumRoutine,
     CubeStagedKeyWalkBlueprint, CubeStagedKeyWalkSettings, CubeStagedQueryGradientBlueprint,
     CubeStagedQueryGradientRoutine, CubeStagedQueryGradientRoutineSettings, KeyGradientSums,
-    KeyHeads, KeyHeadsBlueprint,
+    KeyHeads, KeyHeadsBlueprint, fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -89,6 +89,10 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
                 ..lead
             });
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
+        // The lead's ring and two stages in flight, each with its fragments loaded ahead.
+        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE])
+            .map(|pipelining| Self::Settings { pipelining, ..lead })
+            .collect::<Vec<_>>();
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in
         // flight.
@@ -141,6 +145,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
             .chain(queries)
             .chain(keys)
             .chain(rings)
+            .chain(ahead)
             .chain(score_holding)
             .chain(both)
             .chain(apart)

@@ -6,7 +6,7 @@ use crate::attention::plane::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
-use cubecl::tile::stage::Pipelining;
+use cubecl::tile::stage::{FragmentLoads, Pipelining};
 use cubek_std::microkernel::StageLayout;
 use cubek_std::{Hardware, manual_mma};
 
@@ -23,8 +23,9 @@ pub struct CubeAttentionMicrokernelSettings {
     pub planes_along_queries: NonZeroUsize,
     /// Planes along the keys of the same rows, each taking its block of every stage.
     pub planes_along_keys: NonZeroUsize,
-    /// Stages of keys and values in flight while its planes take one, that one included. Where
-    /// each waits and the engine that fills it are the tile's.
+    /// Stages of keys and values in flight while its planes take one, that one included, and how
+    /// its planes' products load their fragments out of them. Where each stage waits and the
+    /// engine that fills it are the tile's.
     pub pipelining: Pipelining,
     /// How each of them is laid out in shared memory.
     pub layout: StageLayout,
@@ -102,7 +103,8 @@ impl CubeAttentionMicrokernelSettings {
     /// four-plane split two and three stages in flight; then the lead's box on four planes in
     /// padded rows, two heads by two planes along their queries and one head by four, which a
     /// device of 64 KiB of shared memory holds at a head dim of 256; then eight heads by four planes
-    /// holding their query in registers. Each setting is listed once. The wide steps hold one head because a
+    /// holding their query in registers; then the lead two and three stages in flight and in each
+    /// other layout, its fragments loaded none and one step ahead. Each setting is listed once. The wide steps hold one head because a
     /// step's stages and the heads' windows share one budget; one that still does not fit the
     /// device's shared memory declines there.
     fn fragments_listed(lead: Self, plane: PlaneFragmentAttentionMicrokernelSettings) -> Vec<Self> {
@@ -285,6 +287,24 @@ impl CubeAttentionMicrokernelSettings {
                 .along(CacheLines::AlongKeys),
             )
         };
+        // A plane loading every step of a product's fragments before its first instruction holds
+        // the whole head dim of both factors at once, which spills where the stages in flight or
+        // a layout's addresses take registers of their own; loaded a step at a time it holds one
+        // or two. On a Radeon 8060S (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the
+        // lead two stages in flight went from 35 spilled registers and 4.15 ms to none and
+        // 3.19 ms with no step ahead; swizzled, from 33 and 2.65 ms to none and 2.34 ms with one
+        // step ahead. A setting that spilled nothing ran as fast or slower.
+        let fragments_ahead = pipelined_lead
+            .into_iter()
+            .chain(layouts)
+            .flat_map(|settings| {
+                [0, 1].map(|steps_ahead| Self {
+                    pipelining: settings
+                        .pipelining
+                        .with_fragments(FragmentLoads::Ahead { steps_ahead }),
+                    ..settings
+                })
+            });
         [lead, fragments(2, 2), fragments(2, 4)]
             .into_iter()
             .chain(wide)
@@ -301,6 +321,7 @@ impl CubeAttentionMicrokernelSettings {
             .chain(pipelined)
             .chain(four_small_planes)
             .chain([held_query])
+            .chain(fragments_ahead)
             .fold(Vec::new(), Self::listed_once)
     }
 

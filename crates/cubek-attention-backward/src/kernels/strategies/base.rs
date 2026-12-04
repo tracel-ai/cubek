@@ -5,6 +5,7 @@ use crate::kernels::{
     AttentionBackwardGradients, AttentionBackwardProblem, AttentionBackwardTensors,
 };
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::{FragmentLoads, Pipelining};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 
@@ -84,4 +85,15 @@ pub trait AttentionBackwardLaunch {
         self.dispatch(&tensors, blueprint)?;
         Ok(tensors.into_gradients())
     }
+}
+
+/// Each of `rings` with its products' fragments loaded none and one step ahead of each
+/// instruction: a plane loading every step of a product's fragments before its first instruction
+/// holds the whole head dim of both factors at once, which spills where the stages in flight take
+/// registers of their own. A setting that spills nothing runs as fast or slower, so the race
+/// keeps the whole load beside these.
+pub(crate) fn fragments_ahead(rings: [Pipelining; 2]) -> impl Iterator<Item = Pipelining> {
+    rings.into_iter().flat_map(|ring| {
+        [0, 1].map(|steps_ahead| ring.with_fragments(FragmentLoads::Ahead { steps_ahead }))
+    })
 }
