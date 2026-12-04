@@ -1,7 +1,7 @@
 use crate::matmul::{MatmulOperand, MatmulOperands, MatmulStage, MatmulWorkItem};
 use cubecl::tile::Space;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
-use cubecl::tile::stage::{Pipelining, RingShape};
+use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
@@ -55,6 +55,7 @@ impl MatmulStagingCount {
             pipelining: Pipelining {
                 in_flight_stage_count: core::num::NonZeroUsize::new(ring.in_flight)
                     .expect("a ring holds a stage in flight"),
+                fragments: FragmentLoads::Whole,
             },
             runs: MatmulOperands {
                 lhs: stage.walk_run(cube_space, MatmulOperand::Lhs, orders),
