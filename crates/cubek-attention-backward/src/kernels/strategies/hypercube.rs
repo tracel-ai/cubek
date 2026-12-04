@@ -80,9 +80,9 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
             });
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE])
-            .map(|pipelining| Self::Settings { pipelining, ..lead })
-            .collect::<Vec<_>>();
+        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
+            Self::Settings { pipelining, ..lead }
+        });
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in flight.
         let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)

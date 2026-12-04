@@ -58,7 +58,8 @@ pub struct PlaneFragmentAttention<EA: Float, EV: Float> {
     /// placed under ([`PlaneFragmentAttentionMicrokernel::score_levels`]).
     #[cube(comptime)]
     planes: Vec<(Dimension, usize)>,
-    /// How its products load their fragments.
+    /// How its products load their fragments: under `Ahead`, a product holds one or two steps of
+    /// its contraction in registers rather than all of them.
     #[cube(comptime)]
     fragments: FragmentLoads,
 }
@@ -71,7 +72,6 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// them, which its stages are filled from ([`StagedCache`]). `query` is staged, or where the
     /// microkernel holds it in registers the cube's own window of it, which each plane loads here
     /// ([`QueryHolder`]), and `planes` the planes its walker lays it over along each dimension.
-    /// Its products load their fragments as `fragments` says.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         walk: &Walk,

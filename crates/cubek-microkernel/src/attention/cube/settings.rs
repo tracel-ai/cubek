@@ -6,8 +6,8 @@ use crate::attention::plane::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
-use cubecl::tile::stage::{FragmentLoads, Pipelining};
-use cubek_std::microkernel::StageLayout;
+use cubecl::tile::stage::Pipelining;
+use cubek_std::microkernel::{FRAGMENTS_AHEAD, StageLayout};
 use cubek_std::{Hardware, manual_mma};
 
 /// The settings of the plane microkernel on each of its planes, the heads a cube holds and the
@@ -287,21 +287,17 @@ impl CubeAttentionMicrokernelSettings {
                 .along(CacheLines::AlongKeys),
             )
         };
-        // A plane loading every step of a product's fragments before its first instruction holds
-        // the whole head dim of both factors at once, which spills where the stages in flight or
-        // a layout's addresses take registers of their own; loaded a step at a time it holds one
-        // or two. On a Radeon 8060S (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the
-        // lead two stages in flight went from 35 spilled registers and 4.15 ms to none and
-        // 3.19 ms with no step ahead; swizzled, from 33 and 2.65 ms to none and 2.34 ms with one
-        // step ahead. A setting that spilled nothing ran as fast or slower.
+        // Each with its fragments loaded ahead ([`FRAGMENTS_AHEAD`]). On a Radeon 8060S
+        // (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the lead two stages in flight
+        // went from 35 spilled registers and 4.15 ms to none and 3.19 ms with no step ahead;
+        // swizzled, from 33 and 2.65 ms to none and 2.34 ms with one step ahead. A setting that
+        // spilled nothing ran as fast or slower.
         let fragments_ahead = pipelined_lead
             .into_iter()
             .chain(layouts)
             .flat_map(|settings| {
-                [0, 1].map(|steps_ahead| Self {
-                    pipelining: settings
-                        .pipelining
-                        .with_fragments(FragmentLoads::Ahead { steps_ahead }),
+                FRAGMENTS_AHEAD.map(|fragments| Self {
+                    pipelining: settings.pipelining.with_fragments(fragments),
                     ..settings
                 })
             });

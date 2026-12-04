@@ -10,8 +10,8 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::ops::matmul::Side;
 use cubecl::tile::stage::{
-    AsyncStage, AsyncStageExpand, FragmentLoads, OperandPair, Pipelining, Role, SlotExpand,
-    StagedOperands, StepContractor,
+    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, SlotExpand, StagedOperands,
+    StepContractor,
 };
 use cubecl::tile::{
     Dimension, Instruction, Region, RegionExpand, Scratch, Semiring, StageStorage, Stages, Tile,
@@ -345,7 +345,7 @@ impl CubeStagedWalk {
                 &b_stage.at(&plane),
                 None,
                 walk.reads,
-                FragmentLoads::Whole,
+                walk.pipelining.fragments,
             );
         }
     }

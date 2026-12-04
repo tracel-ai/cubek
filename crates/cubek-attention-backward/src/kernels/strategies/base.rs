@@ -5,8 +5,9 @@ use crate::kernels::{
     AttentionBackwardGradients, AttentionBackwardProblem, AttentionBackwardTensors,
 };
 use cubecl::tile::launch::Decline;
-use cubecl::tile::stage::{FragmentLoads, Pipelining};
+use cubecl::tile::stage::Pipelining;
 use cubek_std::Hardware;
+use cubek_std::microkernel::FRAGMENTS_AHEAD;
 use cubek_std::microkernel::KernelEstimate;
 
 /// A strategy of the backward pass: routines launched in order, each one kernel, which together
@@ -87,13 +88,15 @@ pub trait AttentionBackwardLaunch {
     }
 }
 
-/// Each of `rings` with its products' fragments loaded none and one step ahead of each
-/// instruction: a plane loading every step of a product's fragments before its first instruction
-/// holds the whole head dim of both factors at once, which spills where the stages in flight take
-/// registers of their own. A setting that spills nothing runs as fast or slower, so the race
-/// keeps the whole load beside these.
-pub(crate) fn fragments_ahead(rings: [Pipelining; 2]) -> impl Iterator<Item = Pipelining> {
-    rings.into_iter().flat_map(|ring| {
-        [0, 1].map(|steps_ahead| ring.with_fragments(FragmentLoads::Ahead { steps_ahead }))
-    })
+/// The settings `settings` makes of each of `rings` with its products' fragments loaded ahead
+/// ([`FRAGMENTS_AHEAD`]), each ring's whole load left to the race's other settings.
+pub(crate) fn fragments_ahead<S>(
+    rings: [Pipelining; 2],
+    settings: impl Fn(Pipelining) -> S,
+) -> Vec<S> {
+    rings
+        .into_iter()
+        .flat_map(|ring| FRAGMENTS_AHEAD.map(|fragments| ring.with_fragments(fragments)))
+        .map(settings)
+        .collect()
 }

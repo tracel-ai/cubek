@@ -44,7 +44,7 @@ pub struct PlaneFragmentLaunch {
 
 impl PlaneFragmentLaunch {
     /// The best plane fragment microkernel `hw` runs at `settings`, over a problem `steps` stages
-    /// of `K` deep.
+    /// of `K` deep, its stages walked through `ring`.
     ///
     /// # Errors
     ///
@@ -55,6 +55,7 @@ impl PlaneFragmentLaunch {
         settings: &PlaneFragmentMicrokernelSettings,
         lines: Lines,
         steps: usize,
+        ring: Pipelining,
     ) -> Result<Self, Decline> {
         let item = elements.work_item();
         let microkernel = PlaneFragmentMicrokernel::best(hw, &item, settings)?;
@@ -65,7 +66,6 @@ impl PlaneFragmentLaunch {
         let mut vectorization = Vectorization::new();
         stage.require_runs(StagedOperands::Both, microkernel.orders, &mut vectorization);
         microkernel.vectorize(&(), &mut vectorization);
-        let ring = Pipelining::SINGLE;
         let storage = microkernel.stage_storage(
             CubeStagedMicrokernelSettings::SWIZZLED,
             CopyEngine::Units,

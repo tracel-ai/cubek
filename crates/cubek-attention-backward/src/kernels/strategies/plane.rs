@@ -84,9 +84,9 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
             });
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE])
-            .map(|pipelining| Self::Settings { pipelining, ..lead })
-            .collect::<Vec<_>>();
+        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
+            Self::Settings { pipelining, ..lead }
+        });
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)
