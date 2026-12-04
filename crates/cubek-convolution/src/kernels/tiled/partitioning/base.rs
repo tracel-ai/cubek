@@ -5,8 +5,7 @@ use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::stage::RowChunks;
-use cubecl::tile::{Dimension, Partitioning, Space, StageOrder, StageStorage};
+use cubecl::tile::{Dimension, Partitioning, Space, StageStorage};
 use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -47,11 +46,7 @@ impl ConvPartitioning {
         let block = tiles.block(depth);
         let partitioning = Partitioning::new(problem.space(), tiles.levels(stage));
         debug_assert_eq!(
-            StageStorage::Tiled {
-                block: partitioning.leaf().extents().collect(),
-                chunks: RowChunks::InOrder,
-                order: StageOrder::AsSource,
-            },
+            tiles.storage_of(&partitioning.leaf()),
             storage,
             "the stage is sized with the storage the launch holds"
         );
@@ -156,7 +151,13 @@ impl ConvPartitioning {
 
     /// `wanted` where the walk has a second stage to fill ahead, and one stage where it has not.
     pub fn pipelining(&self, wanted: Pipelining) -> Pipelining {
-        match self.stages() {
+        Self::pipelining_over(self.stages(), wanted)
+    }
+
+    /// `wanted` where a walk of `stages` has a second stage to fill ahead, and one stage where it
+    /// has not.
+    pub fn pipelining_over(stages: usize, wanted: Pipelining) -> Pipelining {
+        match stages {
             0 | 1 => Pipelining::SINGLE,
             _ => wanted,
         }

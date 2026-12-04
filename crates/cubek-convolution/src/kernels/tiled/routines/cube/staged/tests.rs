@@ -13,7 +13,7 @@ use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubek_std::devices::{self, topology};
-use cubek_std::microkernel::KernelEstimate;
+use cubek_std::microkernel::{KernelEstimate, StageLayout};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::routine::Routine;
 
@@ -187,7 +187,6 @@ fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
     }
 }
 
-/// The catalog problems as the launch states them.
 /// `problem` with its output positions flattened as `settings` run it, as a launch flattens it.
 fn flattened(
     problem: &ConvProblem,
@@ -198,11 +197,24 @@ fn flattened(
         .with_flatten(CubeStagedConvRoutine::flatten(settings))
 }
 
+/// The catalog problems as the launch states them.
 fn staged_problems() -> Vec<(&'static str, ConvProblem)> {
     problems()
         .into_iter()
         .map(|(name, problem)| (name, ConvProblem::from(&problem)))
         .collect()
+}
+
+/// A stage layout that is not cut into tiles of the instruction is declined by name.
+#[test]
+fn a_stage_not_in_tiles_is_declined() {
+    let problem = ConvProblem::from(&dense());
+    for layout in [StageLayout::Strided, StageLayout::PaddedRows] {
+        let mut settings = settings::F2X2_P2X2_T16;
+        settings.microkernel.stage_layout = layout;
+        let refusal = CubeStagedConvRoutine::prepare(&cmma_only(), &problem, &settings).err();
+        assert_eq!(refusal, Some(ConvDecline::StageNotInTiles.into()));
+    }
 }
 
 /// The refusals the routine states for a setting its device lists: an instruction the device

@@ -5,6 +5,7 @@ use crate::matmul::{
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
+use cubek_std::microkernel::OperandSource;
 
 /// A work item of attention's backward pass as its microkernels see it: the element the inputs
 /// and the gradients are stored in, the one everything is summed in, which the logsumexp and the
@@ -100,6 +101,7 @@ impl AttentionBackwardWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m, n, k },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 
@@ -126,6 +128,7 @@ impl AttentionBackwardWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m, n, k },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 }

@@ -5,6 +5,7 @@ use crate::matmul::{
 };
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, FragmentSource, Space};
+use cubek_std::microkernel::OperandSource;
 use cubek_std::microkernel::StagedOperand;
 
 /// A work item of this kind as its microkernels see it: the elements it reads and writes, the
@@ -203,6 +204,7 @@ impl AttentionWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m: Q, n: S, k: D },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 
@@ -226,6 +228,7 @@ impl AttentionWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions { m: Q, n: DV, k: S },
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 

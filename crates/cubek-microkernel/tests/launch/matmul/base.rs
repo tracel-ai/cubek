@@ -16,6 +16,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::microkernel::OperandSource;
 
 use crate::launch::Lines;
 
@@ -74,6 +75,7 @@ impl MatmulElements {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 }

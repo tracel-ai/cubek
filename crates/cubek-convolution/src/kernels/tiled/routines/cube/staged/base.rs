@@ -10,7 +10,7 @@ use cubek_microkernel::matmul::cube::{
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// A cube owning a box of the output rows and channels, staging the box's window of the input and
@@ -84,6 +84,12 @@ impl Routine for CubeStagedConvRoutine {
         }
         if settings.across.get() > 1 && problem.roles().free.across.is_none() {
             return Err(ConvDecline::NothingAcross.into());
+        }
+        if matches!(
+            settings.microkernel.stage_layout,
+            StageLayout::Strided | StageLayout::PaddedRows
+        ) {
+            return Err(ConvDecline::StageNotInTiles.into());
         }
         let plane = settings.plane(hw, problem)?;
         let tiles = ConvTiles::new(problem, &plane, settings);

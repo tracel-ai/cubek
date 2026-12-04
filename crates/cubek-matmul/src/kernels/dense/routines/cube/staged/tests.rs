@@ -28,6 +28,7 @@ mod base {
     };
     use cubek_microkernel::matmul::{
         MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
+        MatmulWorkItem,
     };
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
@@ -117,6 +118,13 @@ mod base {
         )
     }
 
+    /// The work item a cube staged routine hands its microkernel for `problem`.
+    fn work_item_of(problem: &MatmulRoutineProblem) -> MatmulWorkItem {
+        MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)
+            .expect(MatmulView::PREPARED)
+            .work_item()
+    }
+
     fn problem() -> MatmulRoutineProblem {
         MatmulRoutineProblem::dense(37, 29, 19, F16)
     }
@@ -196,7 +204,7 @@ mod base {
         let stage = blueprint.partitioning.stage().bytes(
             &small,
             StagedOperands::Both,
-            col_rhs().elements,
+            &work_item_of(&col_rhs()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
             blueprint.microkernel.fill.engine,
@@ -631,7 +639,7 @@ mod base {
         let stage = single.partitioning.stage().bytes(
             &hw,
             StagedOperands::Both,
-            problem.elements,
+            &work_item_of(&problem),
             &single.shared_memory,
             single.microkernel.plane.orders,
             single.microkernel.fill.engine,
@@ -1230,7 +1238,7 @@ mod base {
                 blueprint.partitioning.stage().bytes(
                     &hw,
                     StagedOperands::Both,
-                    problem.elements,
+                    &work_item_of(&problem),
                     storage,
                     blueprint.microkernel.plane.orders,
                     blueprint.microkernel.fill.engine,
@@ -1274,7 +1282,7 @@ mod base {
         let bytes = blueprint.partitioning.stage().bytes(
             &hw,
             StagedOperands::Both,
-            problem().elements,
+            &work_item_of(&problem()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
             blueprint.microkernel.fill.engine,
