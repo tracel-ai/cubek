@@ -51,6 +51,18 @@ pub struct MatmulCost {
     pub k: usize,
     /// Global element types of the operands.
     pub elems: MatmulGlobalElems,
+    /// How many bytes the inputs are stored in.
+    pub inputs: MatmulInputBytes,
+}
+
+/// How many bytes a matmul's inputs are stored in, which [`MatmulCost::traffic`] reads them as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatmulInputBytes {
+    /// Every element at its global type's size.
+    Dense,
+    /// The bytes each input's buffers hold, a packed input's codes and scales together. The
+    /// element types still name what the product computes in.
+    Stored { lhs: usize, rhs: usize },
 }
 
 impl MatmulCost {
@@ -65,8 +77,13 @@ impl MatmulCost {
     pub fn traffic(&self) -> (usize, usize) {
         let elements = |rows: usize, cols: usize| self.batches * rows * cols;
 
-        let read = elements(self.m, self.k) * self.elems.lhs.size()
-            + elements(self.k, self.n) * self.elems.rhs.size();
+        let read = match self.inputs {
+            MatmulInputBytes::Dense => {
+                elements(self.m, self.k) * self.elems.lhs.size()
+                    + elements(self.k, self.n) * self.elems.rhs.size()
+            }
+            MatmulInputBytes::Stored { lhs, rhs } => lhs + rhs,
+        };
         let written = elements(self.m, self.n) * self.elems.out.size();
 
         (read, written)
@@ -96,6 +113,7 @@ impl From<&MatmulProblem> for MatmulCost {
             n: problem.n,
             k: problem.k,
             elems: problem.global_dtypes.clone(),
+            inputs: MatmulInputBytes::Dense,
         }
     }
 }
@@ -122,6 +140,7 @@ mod tests {
             n: 3,
             k: 4,
             elems: f32_elems(),
+            inputs: MatmulInputBytes::Dense,
         }
     }
 
@@ -163,5 +182,15 @@ mod tests {
         };
 
         assert_eq!(batched.work().bytes, 8 * cost().work().bytes);
+    }
+
+    #[test]
+    fn stored_inputs_count_their_bytes_and_the_output_its_elements() {
+        let stored = MatmulCost {
+            inputs: MatmulInputBytes::Stored { lhs: 5, rhs: 7 },
+            ..cost()
+        };
+
+        assert_eq!(stored.traffic(), (12, 6 * 4));
     }
 }

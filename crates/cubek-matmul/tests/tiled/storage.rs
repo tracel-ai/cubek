@@ -14,7 +14,7 @@ use cubek_matmul::{
     definition::MatmulSetupError,
     tiled::storage::{
         StorageLevels, StoragePartitioning, StoredValues, empty, matrix_storage, stored_tile, tile,
-        untile,
+        untile, untile_into,
     },
 };
 use cubek_microkernel::matmul::MatmulOperand;
@@ -794,4 +794,37 @@ fn codes_tile_order_does_not_store_take_no_tile() {
         stored_tile(&hw, MatmulOperand::Rhs, StoredValues::Packed(along_n), f16),
         None
     );
+}
+
+/// One-byte values, as an e4m3 activation is stored, tiled sixteen rows by eight over an extent no
+/// power of two covers, are laid back in rows into a destination the caller allocated.
+#[test]
+fn untile_into_writes_one_byte_values_into_the_callers_destination() {
+    let client = client();
+    let (rows, cols) = (48, 2816);
+    let dtype: ElemType = u8::elem_type_native();
+    let data: Vec<u8> = (0..rows * cols).map(|i| (i * 7 % 251) as u8).collect();
+    let dense = |bytes: Vec<u8>| {
+        TensorHandle::new(
+            client.create(Bytes::from_elems(bytes)),
+            vec![rows, cols],
+            vec![cols, 1],
+            dtype,
+        )
+    };
+    let storage = StorageLevels::new(&[(COLS, 8), (ROWS, 16)]).grid(&[ROWS, COLS]);
+    let tiled = tile(
+        &client,
+        dense(data.clone()).binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+    )
+    .unwrap();
+    let dst = dense(vec![0; rows * cols]);
+
+    untile_into(&client, tiled.binding(), dst.clone().binding(), dtype).unwrap();
+
+    assert_eq!(client.read_one_unchecked(dst.handle).to_vec(), data);
 }

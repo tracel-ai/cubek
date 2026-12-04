@@ -338,6 +338,25 @@ impl PlainTensor {
         Some((across, within))
     }
 
+    /// Whether a block of `block` values of a dim stored as `pieces`, coarsest first, lies in one
+    /// storage tile: the pieces but the coarsest, the grid of tiles, hold it.
+    fn block_in_one_tile(pieces: &Fragments, block: usize) -> bool {
+        let tile: usize = pieces.iter().skip(1).map(|&(extent, _)| extent).product();
+        pieces.len() > 1 && tile.is_multiple_of(block)
+    }
+
+    /// A block's `pieces`, coarsest first, under a coarsest piece of one: every piece of a block
+    /// inside one storage tile is a piece of that tile, where its coarsest would otherwise be read
+    /// as the rest of its dimension, laid inside the tile's other pieces, which no partitioning
+    /// orders.
+    fn stated_whole(pieces: Fragments) -> Fragments {
+        let (extent, stride) = pieces[0];
+        let mut stated = Fragments::new();
+        stated.push((1, extent * stride));
+        stated.extend(pieces);
+        stated
+    }
+
     /// [`restated`](Self::restated) of one matrix stored in tiles, its pieces each a piece of a
     /// dimension of the space: a piece that holds a block's boundary is two.
     ///
@@ -354,8 +373,12 @@ impl PlainTensor {
         for (dimension, stored) in dimensions.into_iter().zip(matrix) {
             let [(block, count), (inside, extent)] = blocks.dimensions(dimension);
             let (across, within) = match count {
-                1 => (Fragments::new(), stored),
+                1 => (Fragments::new(), stored.clone()),
                 _ => Self::split_pieces(&stored, extent).expect("tiles a block of K splits"),
+            };
+            let within = match count > 1 && Self::block_in_one_tile(&stored, extent) {
+                true => Self::stated_whole(within),
+                false => within,
             };
             if count > 1 {
                 pieces.push((block, across));
