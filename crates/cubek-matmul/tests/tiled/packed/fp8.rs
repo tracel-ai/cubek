@@ -217,14 +217,12 @@ fn fp8_tiled_lhs_timing() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
-    let settings: Vec<_> = match spike_boxes() {
-        Some(boxes) => boxes,
-        None => CubeStagedMatmulRoutine
-            .packed_settings(&hw)
-            .into_iter()
-            .filter(|s| all_settings || s.microkernel.staged == StagedOperands::Rhs)
-            .collect(),
-    };
+    let settings: Vec<_> = CubeStagedMatmulRoutine
+        .packed_settings(&hw)
+        .into_iter()
+        .filter(|s| all_settings || s.microkernel.staged == StagedOperands::Rhs)
+        .filter(setting_matches)
+        .collect();
     assert!(!settings.is_empty(), "no setting reads the lhs where it lies on this device");
     for shape in shapes.split(',') {
         let [n, k, m]: [usize; 3] = shape
@@ -293,59 +291,14 @@ fn fp8_tiled_lhs_timing() {
     }
 }
 
-/// Spike (gap-reuse): `FP8_BOXES=pm.pn.PM.PN.steps[:order],...` (order `grid`, `row4`, `col4`),, boxes autotune does not race, the weight
-/// staged alone, one stage at a time.
-fn spike_boxes() -> Option<Vec<cubek_matmul::kernels::CubeStagedMatmulRoutineSettings>> {
-    let boxes = std::env::var("FP8_BOXES").ok()?;
-    Some(
-        boxes
-            .split(',')
-            .map(|b| {
-                let mut parts = b.split(':');
-                let b = parts.next().expect("a box");
-                let order = parts.next().unwrap_or("grid");
-                let ring = match parts.next().unwrap_or("single") {
-                    "single" => cubek_std::microkernel::StageRing::SINGLE,
-                    "reg" => cubek_std::microkernel::StageRing::SINGLE_THROUGH_REGISTERS,
-                    "ahead" => cubek_std::microkernel::StageRing::SINGLE_STEP_AHEAD,
-                    other => panic!("ring {other}"),
-                };
-                let v: Vec<usize> = b
-                    .split('.')
-                    .map(|x| x.parse().expect("pm.pn.PM.PN.steps"))
-                    .collect();
-                let cube_order = match order {
-                    "grid" => cubecl::tile::space::CubeOrder::RowMajor,
-                    "row4" => cubecl::tile::space::CubeOrder::SwizzleRow(4),
-                    "col4" => cubecl::tile::space::CubeOrder::SwizzleCol(4),
-                    "row1" => cubecl::tile::space::CubeOrder::SwizzleRow(1),
-                    other => panic!("cube order {other}"),
-                };
-                cubek_matmul::kernels::CubeStagedMatmulRoutineSettings {
-                    microkernel:
-                        cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings::in_steps(
-                            (v[0], v[1]),
-                            (v[2], v[3]),
-                            ring,
-                        )
-                        .staging(cubecl::tile::stage::StagedOperands::Rhs)
-                        .stage_steps(v[4]),
-                    cube_order,
-                }
-            })
-            .collect(),
-    )
-}
-
-/// Spike (gap-reuse): the `FP8_BOXES` boxes answer on the tiled lhs.
-#[test]
-#[ignore = "spike, run by hand with FP8_BOXES"]
-fn fp8_spike_boxes_answer() {
-    let tiles = projection(Fp8Layout::Tiles);
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let boxes = spike_boxes().expect("FP8_BOXES");
-    staged.check(staged.at(
-        boxes,
-        &[tiles.clone().m(512).n(256).k(1024), tiles.m(272).n(160).k(512)],
-    ));
+/// Spike (R17 round 2): `FP8_MATCH=a,b` keeps the packed settings whose printed name holds `a`
+/// or `b`; unset keeps them all.
+fn setting_matches(setting: &impl std::fmt::Display) -> bool {
+    match std::env::var("FP8_MATCH") {
+        Ok(patterns) => {
+            let name = setting.to_string();
+            patterns.split(',').any(|p| name.contains(p))
+        }
+        Err(_) => true,
+    }
 }
