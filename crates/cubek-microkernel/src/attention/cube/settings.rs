@@ -32,7 +32,10 @@ pub struct CubeAttentionMicrokernelSettings {
 
 impl CubeAttentionMicrokernelSettings {
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
-    /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory.
+    /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
+    /// stages in padded rows. A row a chunk longer puts the rows a fragment reads together in
+    /// other banks: on a Radeon 8060S (2048 packed queries over 65536 keys, 16/8 heads, head dim
+    /// 128, `f16`, last first), the lead takes 2.41 ms in padded rows against 3.79 ms strided.
     pub const FRAGMENT: Self = Self {
         plane: CubeAttentionPlaneSettings::Fragment(
             PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
@@ -41,7 +44,7 @@ impl CubeAttentionMicrokernelSettings {
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(1).unwrap(),
         pipelining: Pipelining::SINGLE,
-        layout: StageLayout::Strided,
+        layout: StageLayout::PaddedRows,
     };
 
     /// The lead over plane shuffles: four planes of the plane shuffle's default splitting one
@@ -144,7 +147,7 @@ impl CubeAttentionMicrokernelSettings {
         let pipelined_lead =
             [Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| Self { pipelining, ..lead });
         let layouts = [
-            StageLayout::PaddedRows,
+            StageLayout::Strided,
             StageLayout::Blocks,
             StageLayout::PaddedBlocks,
             StageLayout::SwizzledBlocks,
@@ -292,9 +295,9 @@ impl CubeAttentionMicrokernelSettings {
         // reading their score through windows rather than holding it, and the lead and the four
         // small planes with the values along the keys, which a fragment loads whole runs of
         // rather than one value at a time. On a Radeon 8060S (2048 packed queries over 65536 keys,
-        // 16/8 heads, head dim 128, `f16`), every setting listed before these spilled registers,
-        // the four small planes least, 12 bytes a unit, and the lead's planes loaded each value of
-        // a stage on its own.
+        // 16/8 heads, head dim 128, `f16`, last first), one head by four planes reading its score
+        // through windows is the fastest setting, 2.29 ms, and holds its registers; one head by
+        // two planes, and the lead with the values along the keys, spill there.
         let one_head_planes = [2, 8].map(|planes| Self {
             heads: count(1),
             planes_along_queries: count(planes),
