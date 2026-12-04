@@ -14,7 +14,7 @@ use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::OuterScale;
 use cubek_std::microkernel::{
-    CubePlanes, KernelEstimate, Microkernel, RingLayout, RingRoom, StagedOperand,
+    CubePlanes, KernelEstimate, Microkernel, OperandSource, RingLayout, RingRoom, StagedOperand,
 };
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
@@ -146,7 +146,10 @@ impl CubeAttentionMicrokernel {
     ) -> RingLayout {
         let cache = self.staged_cache(hw, item);
         let room = RingRoom {
-            stage_bytes: cache.iter().map(|operand| operand.bytes(hw, storage)).sum(),
+            stage_bytes: cache
+                .iter()
+                .map(|operand| operand.bytes(hw, OperandSource::Direct, storage))
+                .sum(),
             device_bytes: hw.properties.hardware.max_shared_memory_size,
         };
         room.layout(
@@ -232,7 +235,7 @@ impl CubeAttentionMicrokernel {
                 let query = match self.plane.stages_query() {
                     true => {
                         let query = self.staged_query(item);
-                        query.bytes(hw, &self.query_storage(&query.space))
+                        query.bytes(hw, OperandSource::Direct, &self.query_storage(&query.space))
                     }
                     false => 0,
                 };

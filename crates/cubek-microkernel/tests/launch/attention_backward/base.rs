@@ -11,7 +11,7 @@ use cubecl::tile::{
 use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{RingRoom, StagedOperand};
+use cubek_std::microkernel::{OperandSource, RingRoom, StagedOperand};
 
 /// Every operand of attention's backward as a launch argument, each laid out as
 /// [`AttentionBackwardOperand::dimensions`](cubek_microkernel::attention_backward::AttentionBackwardOperand::dimensions)
@@ -130,7 +130,7 @@ impl OneSequence {
         let ring = Pipelining::SINGLE;
         let stage_bytes = stage
             .iter()
-            .map(|operand| operand.bytes(hw, &StageStorage::STRIDED))
+            .map(|operand| operand.bytes(hw, OperandSource::Direct, &StageStorage::STRIDED))
             .sum();
         let room = RingRoom {
             stage_bytes,

@@ -1505,6 +1505,7 @@ mod tests {
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, ScaleDtype};
     use cubek_std::layout::stored::Packing;
     use cubek_std::layout::tile_order;
+    use cubek_std::microkernel::OperandSource;
 
     /// An `f16` activation against an `e2m1` weight packed down `k`, under scale blocks `block`
     /// long along `k`.
@@ -1543,6 +1544,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         (item, space)
     }
@@ -1680,6 +1682,7 @@ mod tests {
                     destination: MatmulDestination::Buffer,
                     dimensions: MatmulDimensions::MNK,
                     reading: MatmulReading::AsStored,
+                    sources: MatmulOperands::all(OperandSource::Direct),
                 };
                 let plane = PlaneFragmentMicrokernel::best(
                     &hw,
@@ -1764,6 +1767,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         assert_eq!(
             PlaneFragmentMicrokernel::matrix_unit(&hw, f16, f16, f32),
