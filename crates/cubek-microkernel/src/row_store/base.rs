@@ -90,12 +90,6 @@ impl RowStore {
     /// cannot take the largest magnitude of rows it has not computed yet, so that scale is the
     /// caller's, a calibrated one.
     ///
-    /// # Assumptions
-    ///
-    /// Under a scheme with a scale over the whole tensor, the output holds that scale before the
-    /// launch, at least the rows' largest magnitude over the largest value its format holds times
-    /// the largest block scale (6 · 448 for NVFP4).
-    ///
     /// # Errors
     ///
     /// [`PACKED_STORE_UNSERVED`].
