@@ -200,8 +200,19 @@ fn fp8_tiled_lhs_timing() {
     
     let client = cubecl::test_device().client();
     let hw = cubek_std::Hardware::from_client(&client);
-    let shapes = std::env::var("FP8_TIMING")
-        .unwrap_or_else(|_| "17408:5120:2048,17408:5120:4096,5120:17408:2048,5120:17408:4096".into());
+    // R17 round 2: the served 27B's six projection shapes (and the delta rule's joined qkv + z) at
+    // 2048 rows; weights rotated over `FP8_MB` (default 320) MB, as the fork's harness does.
+    let shapes = std::env::var("FP8_TIMING").unwrap_or_else(|_| {
+        "34816:5120:2048,5120:17408:2048,10240:5120:2048,6144:5120:2048,16384:5120:2048,5120:6144:2048,14336:5120:2048".into()
+    });
+    let layout = match std::env::var("FP8_LAYOUT").as_deref().unwrap_or("tiles") {
+        "rows" => Fp8Layout::Rows,
+        "tiles" => Fp8Layout::Tiles,
+        "words" => Fp8Layout::WordsInTiles,
+        other => panic!("FP8_LAYOUT {other}"),
+    };
+    let working_mb: usize = std::env::var("FP8_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(320);
+    let all_settings = std::env::var("FP8_ALL").is_ok();
     let iters: usize = std::env::var("FP8_TIMING_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -211,7 +222,7 @@ fn fp8_tiled_lhs_timing() {
         None => CubeStagedMatmulRoutine
             .packed_settings(&hw)
             .into_iter()
-            .filter(|s| s.microkernel.staged == StagedOperands::Rhs)
+            .filter(|s| all_settings || s.microkernel.staged == StagedOperands::Rhs)
             .collect(),
     };
     assert!(!settings.is_empty(), "no setting reads the lhs where it lies on this device");
@@ -222,10 +233,18 @@ fn fp8_tiled_lhs_timing() {
             .collect::<Vec<_>>()
             .try_into()
             .expect("n:k:m");
-        let product = projection(Fp8Layout::Tiles).m(m).n(n).k(k);
-        let (lhs, rhs, out) = product.operands(&client);
+        let product = projection(layout).m(m).n(n).k(k);
+        // The weight's bytes (two values a byte, a byte of scale every 32) and the lhs's, rotated
+        // so no launch finds its operands in the last-level cache.
+        let bytes = n * k / 2 + n * k / 32 + m * k;
+        let copies = (working_mb << 20).div_ceil(bytes).max(1);
+        let operands: Vec<_> = (0..copies).map(|_| product.operands(&client)).collect();
+        println!("e1 n={n} k={k} m={m} layout={layout:?} copies={copies} ({} MB)", copies * bytes >> 20);
+        let turn = std::cell::Cell::new(0usize);
         for setting in &settings {
             let launch = || {
+                let (lhs, rhs, out) = &operands[turn.get() % copies];
+                turn.set(turn.get() + 1);
                 CubeStagedMatmulRoutine.launch_into(
                     &hw,
                     &client,
@@ -239,7 +258,7 @@ fn fp8_tiled_lhs_timing() {
                 println!("e1 n={n} k={k} m={m} {setting} declined: {decline:?}");
                 continue;
             }
-            for _ in 0..3 {
+            for _ in 0..copies.max(3) {
                 launch().expect("launched once");
             }
             future::block_on(client.sync()).unwrap();
