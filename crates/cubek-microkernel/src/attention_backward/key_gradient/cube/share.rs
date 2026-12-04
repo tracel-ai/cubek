@@ -3,6 +3,7 @@ use crate::attention_backward::{ScoreWindows, scale_rows};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::{PlaneFragmentMicrokernel, plane_fragment_microkernel};
 use cubecl::tile::kind::PlanesOutput;
+use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Level, Region, Scratch, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -51,6 +52,7 @@ impl QueryGradientShare {
         scale: EA,
         #[comptime] planes: usize,
         #[comptime] rows: usize,
+        #[comptime] fragments: FragmentLoads,
     ) {
         // The planes split the stage's part in a grid of the product's own shape: its rows along
         // the stage's queries, its columns along the head dim, the plane's place in it its place
@@ -85,6 +87,7 @@ impl QueryGradientShare {
             &key.at(&key.over(&run).region(column)),
             comptime!(sum.space()),
             levels.clone(),
+            fragments,
         );
 
         scale_rows::<EA>(&part, scale, share);
@@ -109,6 +112,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
     /// `plane`'s part: `score_gradient · key` contracted over its keys, its `rows` rows scaled by
     /// `scale`, drained into the meeting. Every plane of the cube adds its part. The part bounces
     /// through `scratch` as it is scaled where it drains by bouncing, a cmma one.
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         &self,
         plane: &Region,
@@ -117,6 +121,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
         scale: EA,
         #[comptime] scratch: Scratch,
         #[comptime] rows: usize,
+        #[comptime] fragments: FragmentLoads,
     ) {
         let scratch = comptime!(match self.product.cost.bounced_cell {
             Some(_) => scratch,
@@ -137,6 +142,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
             key,
             comptime!(Some(DV)),
             MatmulOperands::AS_BOUND,
+            fragments,
         );
 
         scale_rows::<EA>(&part, scale, rows);

@@ -345,6 +345,7 @@ impl CubeStagedWalk {
                 &b_stage.at(&plane),
                 None,
                 walk.reads,
+                walk.pipelining.fragments,
             );
         }
     }

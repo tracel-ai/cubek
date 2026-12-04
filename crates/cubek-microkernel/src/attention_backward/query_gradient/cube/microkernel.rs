@@ -89,6 +89,7 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
                     microkernel.plane,
                     microkernel.score_levels(),
                     microkernel.score_gradient_levels(),
+                    pipelining.fragments,
                 );
             }
         });

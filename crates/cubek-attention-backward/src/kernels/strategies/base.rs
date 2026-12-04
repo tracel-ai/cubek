@@ -5,7 +5,9 @@ use crate::kernels::{
     AttentionBackwardGradients, AttentionBackwardProblem, AttentionBackwardTensors,
 };
 use cubecl::tile::launch::Decline;
+use cubecl::tile::stage::Pipelining;
 use cubek_std::Hardware;
+use cubek_std::microkernel::FRAGMENTS_AHEAD;
 use cubek_std::microkernel::KernelEstimate;
 
 /// A strategy of the backward pass: routines launched in order, each one kernel, which together
@@ -84,4 +86,17 @@ pub trait AttentionBackwardLaunch {
         self.dispatch(&tensors, blueprint)?;
         Ok(tensors.into_gradients())
     }
+}
+
+/// The settings `settings` makes of each of `rings` with its products' fragments loaded ahead
+/// ([`FRAGMENTS_AHEAD`]), each ring's whole load left to the race's other settings.
+pub(crate) fn fragments_ahead<S>(
+    rings: [Pipelining; 2],
+    settings: impl Fn(Pipelining) -> S,
+) -> Vec<S> {
+    rings
+        .into_iter()
+        .flat_map(|ring| FRAGMENTS_AHEAD.map(|fragments| ring.with_fragments(fragments)))
+        .map(settings)
+        .collect()
 }
