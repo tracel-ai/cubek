@@ -59,8 +59,8 @@ mod base {
     }
 
     /// Every block-scaled setting the cube staged routines list on `hw`, each prepared on
-    /// `problem` by its routine, then the default, which the block-scaled autotune holds on its
-    /// floor.
+    /// `problem` by its routine, then the default, which the block-scaled autotune races too and
+    /// which declines a product its step is not whole steps of.
     fn block_scaled_prepared(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<Prepared> {
         let mut prepared = Vec::new();
         prepared.extend(prepared_by::<CubeStagedMatmulRoutine>(
@@ -1395,12 +1395,11 @@ mod base {
                 out: None,
             },
         );
-        let (blueprint, grid) = CubeStagedMatmulRoutine::prepare(
-            &hw,
-            &problem,
-            &CubeStagedMatmulRoutineSettings::DEFAULT,
-        )
-        .expect("the default box prepares an NVFP4 product read as stored");
+        let (blueprint, grid) = CubeStagedMatmulRoutine
+            .block_scaled_settings(&hw)
+            .iter()
+            .find_map(|settings| CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).ok())
+            .expect("a block-scaled box prepares an NVFP4 product read as stored");
         assert!(matches!(
             blueprint.microkernel.depth,
             CubeStagedDepth::Steps
@@ -1864,6 +1863,36 @@ mod base {
         assert!(
             block_scaled > 0,
             "no setting prepared on the block-scaled instruction"
+        );
+    }
+
+    /// Two NVFP4 inputs read as stored are staged in whole steps of their block-scaled product,
+    /// two of the instruction's calls deep: the default, one call deep, declines them rather than
+    /// stage half a load of each, while a setting the block-scaled list counts in those steps
+    /// prepares.
+    #[test]
+    fn a_step_short_of_the_block_scaled_step_is_declined() {
+        use crate::kernels::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
+        use cubek_std::NVFP4_FORM;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        let problem = MatmulRoutineProblem::packed(128, 6144, 5120, F16, inputs);
+        assert_eq!(
+            CubeStagedMatmulRoutine::prepare(
+                &hw,
+                &problem,
+                &CubeStagedMatmulRoutineSettings::DEFAULT
+            )
+            .err(),
+            Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
+        );
+        assert!(
+            CubeStagedMatmulRoutine
+                .block_scaled_settings(&hw)
+                .iter()
+                .any(|settings| CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).is_ok())
         );
     }
 

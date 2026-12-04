@@ -38,18 +38,29 @@ use crate::kernels::{CubeStagedMatmulRoutine, MatmulRoutine, MatmulRoutineProble
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::launch::Decline;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
+
+/// What a cube staged launch reading two packed inputs as stored declines where its planes' step
+/// is not whole steps of the block-scaled product
+/// ([`block_scaled_step`](CubeStagedMatmulRoutine::block_scaled_step)): a stage would then end
+/// inside a load of an input or inside a word of its scales, which the kernel reads whole, past
+/// the stage.
+pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::Unserved {
+    why: "a block-scaled product read as stored is staged in whole steps of its instruction's \
+          region, a word of scales and a load of each input, and this plane's step is not",
+};
 
 /// The shape of a setting a block-scaled list races, counted in steps of the product
 /// ([`block_scaled_step`](CubeStagedMatmulRoutine::block_scaled_step)): a plane's steps of `M`, `N`
@@ -153,6 +164,36 @@ impl CubeStagedMatmulRoutine {
             BaseRegion::new(&operands.vector_region(hw, &elements), shape)
                 .divided_by(operands.rhs.tma_row(elements.rhs)),
         )
+    }
+
+    /// Whether `plane`, reading `inputs` as stored on `hw`, steps whole numbers of the product's
+    /// step ([`block_scaled_step`](Self::block_scaled_step)) along `M`, `N` and `K`.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_BLOCK_SCALED_STEP_UNWHOLE`] where it does not, or where the device offers no
+    /// block-scaled instruction over `inputs` to step in.
+    pub(crate) fn check_block_scaled_step(
+        hw: &Hardware,
+        inputs: &MatmulOperands<Option<Packing>>,
+        plane: &PlaneFragmentMicrokernel,
+    ) -> Result<(), Decline> {
+        let region =
+            Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
+        let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
+        let settings = &plane.settings;
+        let step = [
+            (M, settings.along_m.get() * m),
+            (N, settings.along_n.get() * n),
+            (K, settings.depth.get() * k),
+        ];
+        match step
+            .into_iter()
+            .all(|(dimension, extent)| extent % region.along(dimension) == 0)
+        {
+            true => Ok(()),
+            false => Err(MATMUL_BLOCK_SCALED_STEP_UNWHOLE),
+        }
     }
 
     /// Both inputs packed in `form`, their words along `K`, as a block-scaled product of that form
