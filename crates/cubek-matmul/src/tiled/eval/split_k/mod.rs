@@ -34,6 +34,7 @@
 //!
 //! Only meaningful on a GPU: `plane_size == 1` on CPU collapses every strategy to `seq_k`.
 
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
     Dimension, Launcher, Levels, Partitioning, Semiring, SoftwareMatmul, Space, TileTensor,
     launch::Grid,
@@ -71,7 +72,7 @@ fn split_k_matmul_one_level(
         let mut c_cube = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_cube.mma(&a.at(&region), &b.at(&region));
+        c_cube.mma(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -95,7 +96,7 @@ fn split_k_matmul_two_levels(
             let mut c_unit = c_cube
                 .at(&region)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-            c_unit.mma(&a_cube.at(&region), &b_cube.at(&region));
+            c_unit.mma(&a_cube.at(&region), &b_cube.at(&region), Pipelining::SINGLE);
         }
     }
 }

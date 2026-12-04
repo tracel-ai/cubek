@@ -23,6 +23,7 @@
 //! wins at `splits = 1` is not a split at all, which is the control.
 
 use crate::definition::{MatmulCost, MatmulGlobalElems};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
     Launcher, Levels, Monoid, Partitioning, Projection, Semiring, SoftwareMatmul, Space, TileSpec,
     TileTensor, TileTensorLaunch,
@@ -65,7 +66,7 @@ fn plain_matmul(
         let mut c_cube = c
             .at(&region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-        c_cube.mm(&a.at(&region), &b.at(&region));
+        c_cube.mm(&a.at(&region), &b.at(&region), Pipelining::SINGLE);
     }
 }
 
@@ -87,7 +88,7 @@ fn atomic_matmul<E: Numeric>(
         let b_cube = b.at(&region);
         let mut acc =
             c_cube.register_accumulator::<E>(&a_cube, &b_cube, SOFTWARE_MATMUL, Semiring::SumProd);
-        acc.mma(&a_cube, &b_cube);
+        acc.mma(&a_cube, &b_cube, Pipelining::SINGLE);
         c_cube.copy_cast_from(&acc);
     }
 }
@@ -113,7 +114,7 @@ fn atomic_matmul_units<E: Numeric>(
             c_cube.register_accumulator::<E>(&a_cube, &b_cube, SOFTWARE_MATMUL, Semiring::SumProd);
         for unit in cube {
             let mut acc_unit = acc.at(&unit);
-            acc_unit.mma(&a_cube.at(&unit), &b_cube.at(&unit));
+            acc_unit.mma(&a_cube.at(&unit), &b_cube.at(&unit), Pipelining::SINGLE);
         }
         acc.drained_into(&c_cube);
     }

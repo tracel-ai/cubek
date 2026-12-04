@@ -202,6 +202,7 @@ fn plane_fragment_staged_microkernel(
                 b_step,
                 None,
                 MatmulOperands::AS_BOUND,
+                Pipelining::SINGLE,
             );
         });
     });
@@ -315,7 +316,14 @@ fn plane_shuffle_kernel<EA: Numeric, E: Numeric>(
         let mut sum = c.register_accumulator::<EA>(&a, &b, block, Semiring::SumProd);
         sum.zero();
         for k_step in plane.walk_within(&b) {
-            plane_shuffle_microkernel(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
+            plane_shuffle_microkernel(
+                &k_step,
+                &sum,
+                &a,
+                &b,
+                MatmulOperands::AS_BOUND,
+                Pipelining::SINGLE,
+            );
         }
         sum.drained_into(&c);
     }
@@ -425,6 +433,6 @@ fn plane_window_kernel<EA: Numeric, E: Numeric>(
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_window_microkernel(plane, &a, &b, &c, block);
+        plane_window_microkernel(plane, &a, &b, &c, block, Pipelining::SINGLE);
     }
 }

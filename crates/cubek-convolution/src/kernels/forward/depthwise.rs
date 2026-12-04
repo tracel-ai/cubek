@@ -22,6 +22,7 @@
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::Grid;
 use cubecl::tile::layout::PhysicalAxisMap;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::*;
 use cubecl::{
     prelude::*,
@@ -198,7 +199,7 @@ fn depthwise_kernel(
                 let mut out = out
                     .at(&unit)
                     .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                out.mm(&weight.at(&unit), &input.at(&unit));
+                out.mm(&weight.at(&unit), &input.at(&unit), Pipelining::SINGLE);
             }
         }
     }

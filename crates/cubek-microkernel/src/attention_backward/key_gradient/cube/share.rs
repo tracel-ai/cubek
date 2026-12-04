@@ -3,6 +3,7 @@ use crate::attention_backward::{ScoreWindows, scale_rows};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::{PlaneFragmentMicrokernel, plane_fragment_microkernel};
 use cubecl::tile::kind::PlanesOutput;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Level, Region, Scratch, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -137,6 +138,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
             key,
             comptime!(Some(DV)),
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
 
         scale_rows::<EA>(&part, scale, rows);

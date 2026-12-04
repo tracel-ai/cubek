@@ -2,6 +2,7 @@ use super::base::CubeMeet;
 use crate::matmul::plane::plane_shuffle_microkernel;
 use crate::matmul::{MatmulOperands, MatmulRead};
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -37,7 +38,7 @@ pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
             sum.zero();
 
             for step in cube {
-                plane_shuffle_microkernel(&step, &sum, &a, &b, reads);
+                plane_shuffle_microkernel(&step, &sum, &a, &b, reads, Pipelining::SINGLE);
             }
 
             accumulator
@@ -58,7 +59,7 @@ pub fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
             // A plane's place along the split, which is its slot among the writers.
             let writer = steps.position(split);
             for step in steps {
-                plane_shuffle_microkernel(&step, &sum, &a, &b, reads);
+                plane_shuffle_microkernel(&step, &sum, &a, &b, reads, Pipelining::SINGLE);
             }
 
             accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);

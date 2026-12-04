@@ -1,4 +1,5 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Semiring, SoftwareMatmul, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::MatmulOperands;
@@ -32,7 +33,14 @@ pub fn plane_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destina
 
         sum.zero();
         for k_step in plane.walk_within(&b) {
-            plane_shuffle_microkernel(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
+            plane_shuffle_microkernel(
+                &k_step,
+                &sum,
+                &a,
+                &b,
+                MatmulOperands::AS_BOUND,
+                Pipelining::SINGLE,
+            );
         }
 
         sum.mul(&a_scale)

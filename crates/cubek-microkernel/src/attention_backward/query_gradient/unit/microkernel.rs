@@ -2,6 +2,7 @@ use super::base::UnitQueryGradientMicrokernel;
 use crate::attention::S;
 use crate::attention_backward::drain_scaled;
 use crate::matmul::unit::unit_registers_microkernel;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -54,7 +55,7 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         score.zero();
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &score, &query, &key);
+            unit_registers_microkernel(&depth, &score, &query, &key, Pipelining::SINGLE);
         }
 
         score.along(S).probabilities::<EA>(scale, &bias, logsumexp);
@@ -68,7 +69,13 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         gradient.zero();
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &gradient, &out_gradient, &value);
+            unit_registers_microkernel(
+                &depth,
+                &gradient,
+                &out_gradient,
+                &value,
+                Pipelining::SINGLE,
+            );
         }
 
         gradient
@@ -77,7 +84,7 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         let step_sum = sum.at(&step);
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &step_sum, &gradient, &key);
+            unit_registers_microkernel(&depth, &step_sum, &gradient, &key, Pipelining::SINGLE);
         }
     }
 

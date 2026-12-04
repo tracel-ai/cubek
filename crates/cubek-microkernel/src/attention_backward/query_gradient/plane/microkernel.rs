@@ -218,6 +218,7 @@ impl PlaneQueryGradientMicrokernel {
             key,
             None,
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
     }
 
@@ -267,6 +268,7 @@ impl PlaneQueryGradientMicrokernel {
             key,
             None,
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
     }
 }

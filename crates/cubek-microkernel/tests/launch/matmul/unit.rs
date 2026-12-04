@@ -4,6 +4,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, UnitCube};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::unit::{
@@ -127,7 +128,7 @@ fn unit_registers_kernel<EA: Numeric, E: Numeric>(
         );
         sum.zero();
         for step in unit.walk_within(&b) {
-            unit_registers_microkernel(&step, &sum, &a, &b);
+            unit_registers_microkernel(&step, &sum, &a, &b, Pipelining::SINGLE);
         }
         sum.drained_into(&c);
     }

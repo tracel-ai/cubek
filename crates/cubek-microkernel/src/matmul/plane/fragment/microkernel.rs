@@ -1,4 +1,5 @@
 use crate::matmul::{MatmulOperands, MatmulRead};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Instruction, Region, Space, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -11,7 +12,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// `held` is a dimension the plane's steps walk that this product does not name, which each step
 /// takes at its first coordinate: where a stage holds two products over one region, as attention's
 /// score and value, each walks its own dimensions and holds the other's. Each leaf reads its window
-/// of each operand as `reads` says.
+/// of each operand as `reads` says, its fragments loaded as `pipelining` says.
 #[cube]
 pub fn plane_fragment_microkernel(
     plane: &Region,
@@ -20,8 +21,9 @@ pub fn plane_fragment_microkernel(
     b: &Tile,
     #[comptime] held: Option<Dimension>,
     #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] pipelining: Pipelining,
 ) {
-    KWalk::steps(plane, sum, a, b, held, reads);
+    KWalk::steps(plane, sum, a, b, held, reads, pipelining);
 }
 
 /// How a plane walks its steps of `K`.
@@ -78,6 +80,7 @@ impl KWalk {
         b: &Tile,
         #[comptime] held: Option<Dimension>,
         #[comptime] reads: MatmulOperands<MatmulRead>,
+        #[comptime] pipelining: Pipelining,
     ) {
         let (a_shared, b_shared) = (a.is_shared(), b.is_shared());
         let instruction = sum.sum_instruction();
@@ -92,12 +95,12 @@ impl KWalk {
         match walk {
             KWalk::Unrolled => {
                 for step in KWalk::held_steps(plane, held).unrolled() {
-                    KWalk::step(&step, sum, a, b, reads);
+                    KWalk::step(&step, sum, a, b, reads, pipelining);
                 }
             }
             KWalk::Rolled => {
                 for step in KWalk::held_steps(plane, held) {
-                    KWalk::step(&step, sum, a, b, reads);
+                    KWalk::step(&step, sum, a, b, reads, pipelining);
                 }
             }
             KWalk::Routed(k) => {
@@ -105,7 +108,7 @@ impl KWalk {
                     / KWalk::held_steps(plane, held).routed(k, 0usize).total();
                 for k_step in 0..depth {
                     for step in KWalk::held_steps(plane, held).routed(k, k_step).unrolled() {
-                        KWalk::step(&step, sum, a, b, reads);
+                        KWalk::step(&step, sum, a, b, reads, pipelining);
                     }
                 }
             }
@@ -127,9 +130,10 @@ impl KWalk {
         a: &Tile,
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
+        #[comptime] pipelining: Pipelining,
     ) {
         let mut step = plane_step(step, sum, a, b, reads);
-        step.sum.mma(&step.lhs, &step.rhs)
+        step.sum.mma(&step.lhs, &step.rhs, pipelining)
     }
 }
 

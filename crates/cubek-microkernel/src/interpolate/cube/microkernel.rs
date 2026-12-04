@@ -1,5 +1,6 @@
 use super::base::CubeInterpolateMicrokernel;
 use cubecl::prelude::*;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube};
 
@@ -21,7 +22,7 @@ pub fn cube_interpolate_microkernel(
             let mut sum = output
                 .at(&cell)
                 .accumulating(microkernel.software_matmul, Semiring::SumProd);
-            sum.mm(&weights.at(&cell), &input.at(&cell));
+            sum.mm(&weights.at(&cell), &input.at(&cell), Pipelining::SINGLE);
         }
     }
 }

@@ -275,6 +275,7 @@ impl PlaneKeyGradientMicrokernel {
             out_gradient,
             comptime!(Some(D)),
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
 
         ScoreWindows::contract_into::<EA>(gradients, value, out_gradient, score_gradient_levels);
@@ -301,6 +302,7 @@ impl PlaneKeyGradientMicrokernel {
             query,
             comptime!(Some(DV)),
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
     }
 
@@ -343,6 +345,7 @@ impl PlaneKeyGradientMicrokernel {
             out_gradient,
             comptime!(Some(D)),
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
 
         let gradients = ScoreWindows::contract_held::<EA>(
@@ -363,6 +366,7 @@ impl PlaneKeyGradientMicrokernel {
             query,
             comptime!(Some(DV)),
             MatmulOperands::AS_BOUND,
+            Pipelining::SINGLE,
         );
 
         // A share of the query's gradient reads the score's gradient transposed, out of the window

@@ -1,3 +1,4 @@
+use cubecl::tile::stage::Pipelining;
 use std::sync::Arc;
 
 use cubecl::tile::launch::Grid;
@@ -58,7 +59,11 @@ fn staged_matmul_quant_rhs(
                     let mut c_unit = c_step
                         .at(&unit)
                         .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
-                    c_unit.mma(&a_s.at(&unit), &b_s.at(&unit).mul(&scales_step.at(&unit)));
+                    c_unit.mma(
+                        &a_s.at(&unit),
+                        &b_s.at(&unit).mul(&scales_step.at(&unit)),
+                        Pipelining::SINGLE,
+                    );
                 }
             });
         });

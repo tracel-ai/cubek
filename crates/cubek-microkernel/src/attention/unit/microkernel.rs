@@ -2,6 +2,7 @@ use super::base::UnitAttentionMicrokernel;
 use crate::attention::{DV, S};
 use crate::matmul::unit::unit_registers_microkernel;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -87,7 +88,7 @@ pub(crate) fn unit_attention_step<EA: Float>(
     let (key, key_scale) = key.factor();
 
     for depth in step.walk() {
-        unit_registers_microkernel(&depth, &score, query, &key);
+        unit_registers_microkernel(&depth, &score, query, &key, Pipelining::SINGLE);
     }
 
     let correction = softmax.step(&score.mul(&key_scale), bias, scale);
@@ -96,6 +97,6 @@ pub(crate) fn unit_attention_step<EA: Float>(
     // A tile's clone is a handle to the same cells: the shared microkernel adds into the sum
     // through it.
     for depth in step.walk() {
-        unit_registers_microkernel(&depth, &sum.clone(), &score, value);
+        unit_registers_microkernel(&depth, &sum.clone(), &score, value, Pipelining::SINGLE);
     }
 }

@@ -2,6 +2,7 @@ use super::stage_storage;
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{Q, S};
 use crate::matmul::plane::PlaneFragmentMicrokernel;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Level, Region, Semiring, Space, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -143,7 +144,7 @@ impl ScoreWindows {
         let rhs = rhs.with_levels(1usize, levels);
         let mut sum = placed.accumulator::<EA>(&lhs, &rhs, Semiring::SumProd);
         sum.zero();
-        sum.mma(&lhs, &rhs);
+        sum.mma(&lhs, &rhs, Pipelining::SINGLE);
         sum.drained_into(&placed);
     }
 
@@ -161,7 +162,7 @@ impl ScoreWindows {
         let lhs = lhs.with_levels(1usize, levels.clone());
         let rhs = rhs.with_levels(1usize, levels.clone());
         let mut sum = Tile::placed_accumulator::<EA>(space, 1usize, levels, &lhs);
-        sum.mma(&lhs, &rhs);
+        sum.mma(&lhs, &rhs, Pipelining::SINGLE);
         sum
     }
 }

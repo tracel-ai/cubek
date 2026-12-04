@@ -2,6 +2,7 @@ use super::base::UnitKeyGradientMicrokernel;
 use crate::attention::Q;
 use crate::attention_backward::drain_scaled;
 use crate::matmul::unit::unit_registers_microkernel;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -70,14 +71,20 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
 
             score.zero();
             for depth in step.walk() {
-                unit_registers_microkernel(&depth, &score, &key, &query);
+                unit_registers_microkernel(&depth, &score, &key, &query, Pipelining::SINGLE);
             }
 
             score.along(Q).probabilities::<EA>(scale, &bias, &logsumexp);
 
             let step_value_sum = value_sum.at(&step);
             for depth in step.walk() {
-                unit_registers_microkernel(&depth, &step_value_sum, &score, &out_gradient);
+                unit_registers_microkernel(
+                    &depth,
+                    &step_value_sum,
+                    &score,
+                    &out_gradient,
+                    Pipelining::SINGLE,
+                );
             }
 
             let mut gradient = bias.register_accumulator::<EA>(
@@ -89,7 +96,13 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
 
             gradient.zero();
             for depth in step.walk() {
-                unit_registers_microkernel(&depth, &gradient, &value, &out_gradient);
+                unit_registers_microkernel(
+                    &depth,
+                    &gradient,
+                    &value,
+                    &out_gradient,
+                    Pipelining::SINGLE,
+                );
             }
 
             gradient
@@ -98,7 +111,13 @@ pub fn unit_key_gradient_microkernel<EA: Float>(
 
             let step_key_sum = key_sum.at(&step);
             for depth in step.walk() {
-                unit_registers_microkernel(&depth, &step_key_sum, &gradient, &query);
+                unit_registers_microkernel(
+                    &depth,
+                    &step_key_sum,
+                    &gradient,
+                    &query,
+                    Pipelining::SINGLE,
+                );
             }
         }
     }

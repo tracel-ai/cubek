@@ -1,4 +1,5 @@
 use crate::kernels::tiled::BiasTile;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::plane::plane_window_microkernel;
@@ -42,7 +43,7 @@ pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
             inside = inside && plane.origin(dimension) < *extents.index(i);
         }
         if inside {
-            plane_window_microkernel(plane.clone(), &input, &rhs, &out, block);
+            plane_window_microkernel(plane.clone(), &input, &rhs, &out, block, Pipelining::SINGLE);
         }
         BiasTile::wait_for_plane(&bias);
         BiasTile::add_inside::<EO>(&bias, &out, &plane, inside);

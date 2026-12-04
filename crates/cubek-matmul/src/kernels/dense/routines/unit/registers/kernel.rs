@@ -1,4 +1,5 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, unit_registers_microkernel};
@@ -32,7 +33,7 @@ pub fn unit_registers_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destin
 
             sum.zero();
             for step in unit.walk_within(&b) {
-                unit_registers_microkernel(&step, &sum, &a, &b);
+                unit_registers_microkernel(&step, &sum, &a, &b, Pipelining::SINGLE);
             }
 
             sum.consumed_by::<O::Served<E>>(&dest, &unit);

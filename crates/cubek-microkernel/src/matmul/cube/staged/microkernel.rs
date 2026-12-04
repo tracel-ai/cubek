@@ -345,6 +345,7 @@ impl CubeStagedWalk {
                 &b_stage.at(&plane),
                 None,
                 walk.reads,
+                walk.pipelining,
             );
         }
     }
@@ -516,11 +517,11 @@ impl CubeStagedStepContractor {
         match unstaged {
             Side::Lhs => {
                 let rhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs);
-                sum.mma(held, &rhs)
+                sum.mma(held, &rhs, self.walk.pipelining)
             }
             Side::Rhs => {
                 let lhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs);
-                sum.mma(&lhs, held)
+                sum.mma(&lhs, held, self.walk.pipelining)
             }
         }
     }

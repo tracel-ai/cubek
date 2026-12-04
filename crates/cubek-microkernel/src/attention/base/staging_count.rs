@@ -1,7 +1,7 @@
 use crate::attention::{AttentionOperand, AttentionOperands, AttentionWorkItem, G, Q, S};
 use cubecl::tile::Space;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
-use cubecl::tile::stage::{Pipelining, RingShape};
+use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 
 /// How the cubes of a kernel of this kind walk the keys, as the component that places the
@@ -72,6 +72,7 @@ impl AttentionStagingCount {
             pipelining: Pipelining {
                 in_flight_stage_count: core::num::NonZeroUsize::new(self.ring.in_flight)
                     .expect("a ring should hold a stage in flight"),
+                fragments: FragmentLoads::Whole,
             },
             engine: self.engine,
             fill: self.fill,
