@@ -14,11 +14,12 @@ pub const ROWS: Dimension = MI;
 /// The dimension a producer's row spans: the contraction of the product its rows feed.
 pub const WIDTH: Dimension = K;
 
-/// What a packed store declines before preparing anything: an output whose scales are not one
-/// level of blocks along the row, or a row that is not whole words of block scales, which every
-/// read of them takes.
+/// What a packed store declines before preparing anything: an output whose scales are not blocks
+/// along the row, under at most one scale over the whole tensor, or a row that is not whole words
+/// of block scales, which every read of them takes.
 pub const PACKED_STORE_UNSERVED: Decline = Decline::Unserved {
-    why: "a packed store writes one level of block scales along each row, whole words of them a row",
+    why: "a packed store writes block scales along each row, whole words of them a row, under at \
+          most one scale over the whole tensor",
 };
 
 /// What a routine declines a store that encodes its rows with on a device without plane
@@ -35,9 +36,9 @@ pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
           and this routine walks the launch's planes, which no cube holds",
 };
 
-/// How a producer stores the rows it computes: as its element, packed under one level of block
-/// scales of `block` elements along each row, `scales_per_word` of them a word, or as 8-bit
-/// floats under one scale a row, each as the lhs of a product reads it.
+/// How a producer stores the rows it computes: as its element, packed under block scales of
+/// `block` elements along each row, `scales_per_word` of them a word, or as 8-bit floats under one
+/// scale a row, each as the lhs of a product reads it.
 ///
 /// It decides the space the producer runs over: a plain or a scaled store's rows and row span are
 /// [`ROWS`] and [`WIDTH`]; a packed one's are the dimensions a packed matrix binds over, [`M`] and
@@ -83,17 +84,23 @@ impl OwnerMemory {
 }
 
 impl RowStore {
-    /// The store a packed output under `scheme` takes for rows of `width` elements: one level of
-    /// block scales along the last dimension, whole words of them a row.
+    /// The store a packed output under `scheme` takes for rows of `width` elements: block scales
+    /// along the last dimension, whole words of them a row, under at most one scale over the whole
+    /// tensor, which the store reads and never writes. A producer that writes its rows in one pass
+    /// cannot take the largest magnitude of rows it has not computed yet, so that scale is the
+    /// caller's, a calibrated one.
     ///
     /// # Errors
     ///
     /// [`PACKED_STORE_UNSERVED`].
     pub fn packed(scheme: &QuantScheme, width: usize) -> Result<Self, Decline> {
         let mut levels = scheme.levels();
-        let (Some(blocks), None) = (levels.next(), levels.next()) else {
+        let (Some(blocks), outer, None) = (levels.next(), levels.next(), levels.next()) else {
             return Err(PACKED_STORE_UNSERVED);
         };
+        if outer.is_some_and(|outer| outer.size != BlockSize::TENSOR) {
+            return Err(PACKED_STORE_UNSERVED);
+        }
         let block = match (blocks.size.extents[0], scheme.packing_dim()) {
             (BlockExtent::VALUE, _) => return Err(PACKED_STORE_UNSERVED),
             (BlockExtent::Values(block), Some(0))
@@ -233,15 +240,16 @@ impl RowStore {
 
     /// The stage a cube writes its rows into first: none for a plain store, which writes them
     /// straight out, or the cube's box over the dimensions the encoded output binds over — for a
-    /// packed matrix the blocks of the rows and the rows inside them, the blocks of the row and
-    /// the position inside one; for scaled rows the rows and the row span — each at the cube's
-    /// extent along it. A dimension of the cube's box the output does not run along, a batch entry
-    /// the partitioning walks apart or the halves of a gated row, is left out, as the encoding's
-    /// window, which the stage must be, leaves it out.
+    /// packed matrix the rows, the blocks of the row and the position inside one; for scaled rows
+    /// the rows and the row span — each at the cube's extent along it. A dimension of the cube's
+    /// box the output does not run along, a batch entry the partitioning walks apart or the halves
+    /// of a gated row, is left out, as the encoding's window, which the stage must be, leaves it
+    /// out. So is the one block of the product's rows: a window in rows runs along it one wide,
+    /// which the encoding drops, and a window in tile order does not run along it at all.
     pub fn cube_stage(&self, cube_box: &Space) -> CubeStage {
         match self {
             Self::Plain => CubeStage::Direct,
-            Self::Packed { .. } => CubeStage::encoded(cube_box, &[MB, MI, KB, KI]),
+            Self::Packed { .. } => CubeStage::encoded(cube_box, &[MI, KB, KI]),
             Self::Scaled => CubeStage::encoded(cube_box, &[ROWS, WIDTH]),
         }
     }
@@ -349,10 +357,11 @@ mod tests {
         );
     }
 
-    /// A one-level scheme along the row is a packed store, its scales as many a word as their
-    /// width fits; two levels, a block across the rows, or a row of a part-word of scales is not.
+    /// Block scales along the row are a packed store, its scales as many a word as their width
+    /// fits, under one scale over the whole tensor or none; a second level over less than the
+    /// tensor, a block across the rows, or a row of a part-word of scales is not.
     #[test]
-    fn a_packed_store_is_one_level_of_whole_words_of_scales() {
+    fn a_packed_store_is_block_scales_along_the_row_in_whole_words() {
         let mxfp8 = scheme(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
         assert_eq!(
             RowStore::packed(&mxfp8, 2560),
@@ -375,7 +384,17 @@ mod tests {
             BlockScale::per_block([16], ScaleDtype::UE4M3),
             BlockScale::per_tensor(ScaleDtype::F32),
         ]);
-        assert_eq!(RowStore::packed(&nvfp4, 2560), Err(PACKED_STORE_UNSERVED));
+        assert_eq!(
+            RowStore::packed(&nvfp4, 2560),
+            Ok(RowStore::Packed {
+                block: 16,
+                scales_per_word: 4
+            })
+        );
+        assert_eq!(
+            RowStore::packed(&QuantScheme::mxfp4_row_factored(), 2560),
+            Err(PACKED_STORE_UNSERVED)
+        );
         let across = QuantScheme::default()
             .with_value(QuantValue::E4M3)
             .with_levels([BlockScale::per_block([32, 32], ScaleDtype::UE8M0)])
@@ -401,6 +420,24 @@ mod tests {
         assert_eq!(RowStore::Plain.width_dimensions(256), vec![(K, 256)]);
         assert_eq!(RowStore::Plain.dynamic_dimensions(), &[ROWS]);
         assert!(RowStore::Plain.holds_cube_run(3, 9) && RowStore::Plain.holds_owner_run(3));
+    }
+
+    /// A packed store stages a cube's rows over the dimensions a window in tile order runs along,
+    /// leaving out the one block of the product's rows, which a window in rows runs along one
+    /// wide.
+    #[test]
+    fn a_packed_stage_leaves_out_the_block_of_the_rows() {
+        let packed = RowStore::Packed {
+            block: 16,
+            scales_per_word: 4,
+        };
+        let cube_box = Space::new(&[(MB, 1), (MI, 3), (KB, 12), (KI, 16)]);
+        assert_eq!(
+            packed.cube_stage(&cube_box),
+            CubeStage::Encoded {
+                cube_box: Space::new(&[(MI, 3), (KB, 12), (KI, 16)])
+            }
+        );
     }
 
     /// A scaled store states its rows as a plain one does but compiles them in, holds any owner

@@ -1,6 +1,6 @@
-//! Which race a measured product goes to ([`MatmulAutotune`]): **few-rows**, **many-rows** or
-//! **block-scaled**. A rule of the selection, not a measurement: the caller that measures builds
-//! each race and hands [`select`](super::selector::select) its plan.
+//! Which race a measured product goes to ([`MatmulAutotune`]): **few-rows**, **many-rows**,
+//! **block-scaled** or **few-rows-block-scaled**. A rule of the selection, not a measurement: the
+//! caller that measures builds each race and hands [`select`](super::selector::select) its plan.
 //!
 //! A product races on a **few-rows** race or a **many-rows** one, whatever its inputs: a routine
 //! that does not stage and one that does are different kernel bodies, so one race would be a list
@@ -13,8 +13,10 @@
 //! the device has. Naming
 //! [`BlockScaledTensorCores`](crate::kernels::MatmulKernel::BlockScaledTensorCores) reaches it at
 //! any rows; a measuring strategy sends a product there past the few-rows bound, where both inputs
-//! already arrive in a format that instruction reads, so taking it rounds nothing. A decode's rows
-//! stay on the few-rows race, bound by the weight's bytes either way.
+//! already arrive in a format that instruction reads, so taking it rounds nothing. At a decode's
+//! rows neither wins everywhere: the block-scaled kernels win on a wide product and lose on a
+//! narrow one, so such a product races both lists on [`MatmulAutotune::FewRowsBlockScaled`], and
+//! the measurement picks per shape.
 //!
 //! The line is [`FLOAT_FEW_ROWS`] for a float product and [`QUANTIZED_FEW_ROWS`] for a packed
 //! one, each a **rule** rather than a measurement: a staged kernel can be competitive on
@@ -38,6 +40,9 @@ pub enum MatmulAutotune {
     /// [`BlockScaledTensorCores`](crate::kernels::MatmulKernel::BlockScaledTensorCores)'s
     /// settings: what that pin runs, and nothing else.
     BlockScaled,
+    /// A handful of rows of two packed inputs the device's block-scaled instruction reads as
+    /// stored: the few-rows candidates and the block-scaled ones in one race.
+    FewRowsBlockScaled,
 }
 
 /// The most rows a float product goes to the few-rows race with: the rows every float few-rows
@@ -92,6 +97,7 @@ impl MatmulAutotune {
             Self::FewRows => "few-rows",
             Self::ManyRows => "many-rows",
             Self::BlockScaled => "block-scaled",
+            Self::FewRowsBlockScaled => "few-rows-block-scaled",
         }
     }
 }
