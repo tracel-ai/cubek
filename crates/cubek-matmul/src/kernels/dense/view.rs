@@ -16,6 +16,7 @@ use cubek_std::Hardware;
 use cubek_std::config::MatmulConfig;
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::microkernel::OperandSource;
 
 /// What a launch holding every row whole declines whatever the device: an lhs or an output
 /// that does not hold every batch, whose batches no merge makes rows of one matrix.
@@ -369,6 +370,7 @@ impl<'a> MatmulView<'a> {
             blocks,
             rows: self.read().work_item_rows,
             destination: self.problem.destination,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 

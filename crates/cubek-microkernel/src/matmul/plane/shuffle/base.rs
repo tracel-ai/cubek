@@ -605,6 +605,7 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
+    use cubek_std::microkernel::OperandSource;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -623,6 +624,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 
@@ -712,6 +714,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 

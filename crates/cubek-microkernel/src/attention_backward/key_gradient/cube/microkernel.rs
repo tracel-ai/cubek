@@ -131,6 +131,7 @@ pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
                         plane_microkernel,
                         microkernel.score_levels(),
                         microkernel.score_gradient_levels(),
+                        pipelining.fragments,
                     );
 
                     // The step leaves the score's gradient cast in its window: its product
@@ -144,6 +145,7 @@ pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
                             scale,
                             plane_microkernel.settings.scratch,
                             microkernel.seq_q(),
+                            pipelining.fragments,
                         ),
                         ComptimeOption::None => {}
                     }
@@ -172,6 +174,7 @@ pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
                                 scale,
                                 microkernel.plane_count(),
                                 microkernel.seq_q(),
+                                pipelining.fragments,
                             );
                         }
 

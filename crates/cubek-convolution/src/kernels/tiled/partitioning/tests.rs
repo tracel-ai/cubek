@@ -2,8 +2,14 @@ use super::ConvTiles;
 use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
-use crate::kernels::tiled::ConvProblem;
-use crate::kernels::tiled::routines::test_support::{dense, few_channels_deep_filter, mma_only};
+use crate::kernels::tiled::routines::test_support::{
+    cmma_only, dense, few_channels_deep_filter, mma_only,
+};
+use crate::kernels::tiled::{ConvProblem, CubeStagedConvSettings};
+use cubecl::tile::StageStorage;
+use cubecl::tile::stage::RowChunks;
+use cubek_std::Hardware;
+use cubek_std::microkernel::StageLayout;
 
 const BUDGET: usize = 48 * 1024;
 
@@ -54,6 +60,60 @@ fn a_stage_walks_down_to_the_budget() {
     let problem = alexnet_like();
     let tiles = tiles(&problem);
     let storage = tiles.storage(&problem);
-    let two = tiles.stage_bytes(&mma_only(), problem.elements, &storage, 2);
+    let two = tiles.stage_bytes(&mma_only(), &problem.work_item(), &storage, 2);
     assert_eq!(steps(&problem, two), 2);
+}
+
+/// The tiles of `settings` on `problem`, on `hw`.
+fn tiles_on(hw: &Hardware, problem: &ConvProblem, settings: &CubeStagedConvSettings) -> ConvTiles {
+    let plane = settings
+        .plane(hw, problem)
+        .expect("the device offers the instruction");
+    ConvTiles::new(problem, &plane, settings)
+}
+
+/// How a stage of the base setting lays its rows on `hw`.
+fn row_chunks(hw: &Hardware) -> RowChunks {
+    let problem = ConvProblem::from(&dense());
+    match tiles_on(hw, &problem, &settings::F2X2_P2X2_T16).storage(&problem) {
+        StageStorage::Tiled { chunks, .. } => chunks,
+        storage => panic!("a convolution stages in tiles, not {storage:?}"),
+    }
+}
+
+/// A stage's rows take the arrangement its instruction reads: padded for a cmma fragment, swizzled
+/// for a manual mma.
+#[test]
+fn a_stage_arranges_its_rows_as_its_instruction_reads_them() {
+    assert_eq!(row_chunks(&cmma_only()), RowChunks::Padded);
+    assert_eq!(row_chunks(&mma_only()), RowChunks::Swizzled);
+}
+
+/// Padding gives each 32 byte row of a stage a chunk more than its rows in order take.
+#[test]
+fn padded_rows_take_a_chunk_each() {
+    let problem = ConvProblem::from(&dense());
+    let hw = cmma_only();
+    let bytes = |settings: CubeStagedConvSettings| {
+        let tiles = tiles_on(&hw, &problem, &settings);
+        tiles.stage_bytes(&hw, &problem.work_item(), &tiles.storage(&problem), 1)
+    };
+    let spread = settings::F2X2_P2X2_T16;
+    let mut in_order = spread;
+    in_order.microkernel.stage_layout = StageLayout::Blocks;
+    assert_eq!(2 * bytes(spread), 3 * bytes(in_order));
+}
+
+/// A double ring's two stages fit the budget together.
+#[test]
+fn a_ring_counts_every_stage_it_holds() {
+    let problem = ConvProblem::from(&dense());
+    let hw = cmma_only();
+    let settings = settings::F2X2_P2X2_T16;
+    let single = tiles_on(&hw, &problem, &settings);
+    let double = tiles_on(&hw, &problem, &settings.double_ring());
+    let storage = single.storage(&problem);
+    let two = single.stage_bytes(&hw, &problem.work_item(), &storage, 2);
+    assert_eq!(single.stage(&hw, &problem, &storage, two).0.1, 2);
+    assert_eq!(double.stage(&hw, &problem, &storage, two).0.1, 1);
 }

@@ -282,6 +282,7 @@ mod tests {
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
     use cubek_std::matmul_dimensions::K;
+    use cubek_std::microkernel::OperandSource;
 
     /// The settings list each setting once on every device stub: a race never measures the same
     /// candidate twice, which merging the rings that differed only in where a waiting stage sat
@@ -350,6 +351,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         let hypercube = HypercubeStagedMicrokernel::best(
             &hw,
