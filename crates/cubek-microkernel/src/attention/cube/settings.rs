@@ -7,7 +7,7 @@ use crate::attention::plane::{
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::stage::Pipelining;
-use cubek_std::microkernel::StageLayout;
+use cubek_std::microkernel::{FRAGMENTS_AHEAD, StageLayout};
 use cubek_std::{Hardware, manual_mma};
 
 /// The settings of the plane microkernel on each of its planes, the heads a cube holds and the
@@ -23,8 +23,9 @@ pub struct CubeAttentionMicrokernelSettings {
     pub planes_along_queries: NonZeroUsize,
     /// Planes along the keys of the same rows, each taking its block of every stage.
     pub planes_along_keys: NonZeroUsize,
-    /// Stages of keys and values in flight while its planes take one, that one included. Where
-    /// each waits and the engine that fills it are the tile's.
+    /// Stages of keys and values in flight while its planes take one, that one included, and how
+    /// its planes' products load their fragments out of them. Where each stage waits and the
+    /// engine that fills it are the tile's.
     pub pipelining: Pipelining,
     /// How each of them is laid out in shared memory.
     pub layout: StageLayout,
@@ -32,7 +33,10 @@ pub struct CubeAttentionMicrokernelSettings {
 
 impl CubeAttentionMicrokernelSettings {
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
-    /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory.
+    /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
+    /// stages in padded rows. A row a chunk longer puts the rows a fragment reads together in
+    /// other banks: on a Radeon 8060S (2048 packed queries over 65536 keys, 16/8 heads, head dim
+    /// 128, `f16`, last first), the lead takes 2.41 ms in padded rows against 3.79 ms strided.
     pub const FRAGMENT: Self = Self {
         plane: CubeAttentionPlaneSettings::Fragment(
             PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
@@ -41,7 +45,7 @@ impl CubeAttentionMicrokernelSettings {
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(1).unwrap(),
         pipelining: Pipelining::SINGLE,
-        layout: StageLayout::Strided,
+        layout: StageLayout::PaddedRows,
     };
 
     /// The lead over plane shuffles: four planes of the plane shuffle's default splitting one
@@ -102,7 +106,11 @@ impl CubeAttentionMicrokernelSettings {
     /// four-plane split two and three stages in flight; then the lead's box on four planes in
     /// padded rows, two heads by two planes along their queries and one head by four, which a
     /// device of 64 KiB of shared memory holds at a head dim of 256; then eight heads by four planes
-    /// holding their query in registers. Each setting is listed once. The wide steps hold one head because a
+    /// holding their query in registers; then the lead two and three stages in flight and in each
+    /// other layout, its fragments loaded none and one step ahead; then planes holding fewer
+    /// registers: one head by two and by eight planes, the four small planes reading their score
+    /// through windows, and the lead and the four small planes with the values along the keys.
+    /// Each setting is listed once. The wide steps hold one head because a
     /// step's stages and the heads' windows share one budget; one that still does not fit the
     /// device's shared memory declines there.
     fn fragments_listed(lead: Self, plane: PlaneFragmentAttentionMicrokernelSettings) -> Vec<Self> {
@@ -142,7 +150,7 @@ impl CubeAttentionMicrokernelSettings {
         let pipelined_lead =
             [Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| Self { pipelining, ..lead });
         let layouts = [
-            StageLayout::PaddedRows,
+            StageLayout::Strided,
             StageLayout::Blocks,
             StageLayout::PaddedBlocks,
             StageLayout::SwizzledBlocks,
@@ -285,6 +293,43 @@ impl CubeAttentionMicrokernelSettings {
                 .along(CacheLines::AlongKeys),
             )
         };
+        // Each with its fragments loaded ahead ([`FRAGMENTS_AHEAD`]). On a Radeon 8060S
+        // (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the lead two stages in flight
+        // went from 35 spilled registers and 4.15 ms to none and 3.19 ms with no step ahead;
+        // swizzled, from 33 and 2.65 ms to none and 2.34 ms with one step ahead. A setting that
+        // spilled nothing ran as fast or slower.
+        let fragments_ahead = pipelined_lead
+            .into_iter()
+            .chain(layouts)
+            .flat_map(|settings| {
+                FRAGMENTS_AHEAD.map(|fragments| Self {
+                    pipelining: settings.pipelining.with_fragments(fragments),
+                    ..settings
+                })
+            });
+        // Planes that hold fewer registers, for a device whose units run out of them: one head a
+        // cube over two and eight planes along its queries in padded rows, the four small planes
+        // reading their score through windows rather than holding it, and the lead and the four
+        // small planes with the values along the keys, which a fragment loads whole runs of
+        // rather than one value at a time. On a Radeon 8060S (2048 packed queries over 65536 keys,
+        // 16/8 heads, head dim 128, `f16`, last first), one head by four planes reading its score
+        // through windows is the fastest setting, 2.29 ms, and holds its registers; one head by
+        // two planes, and the lead with the values along the keys, spill there.
+        let one_head_planes = [2, 8].map(|planes| Self {
+            heads: count(1),
+            planes_along_queries: count(planes),
+            layout: StageLayout::PaddedRows,
+            ..lead
+        });
+        let windowed_small_planes = four_small_planes.map(|small| Self {
+            plane: CubeAttentionPlaneSettings::Fragment(plane.held_in(ScoreHolder::Window)),
+            ..small
+        });
+        let values_along_keys =
+            [lead, four_small_planes[0], four_small_planes[1]].map(|listed| Self {
+                plane: CubeAttentionPlaneSettings::Fragment(plane.along(CacheLines::AlongKeys)),
+                ..listed
+            });
         [lead, fragments(2, 2), fragments(2, 4)]
             .into_iter()
             .chain(wide)
@@ -301,6 +346,10 @@ impl CubeAttentionMicrokernelSettings {
             .chain(pipelined)
             .chain(four_small_planes)
             .chain([held_query])
+            .chain(fragments_ahead)
+            .chain(one_head_planes)
+            .chain(windowed_small_planes)
+            .chain(values_along_keys)
             .fold(Vec::new(), Self::listed_once)
     }
 

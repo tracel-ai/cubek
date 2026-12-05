@@ -74,6 +74,15 @@ impl FillRegisters {
     }
 }
 
+/// How an operand's cells lie in its buffer, which the tile lays a stage of it out by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperandSource {
+    /// Each of its dimensions stored as axes of its own.
+    Direct,
+    /// Gathered by a projection, as a convolution's windows are.
+    Gathered,
+}
+
 impl StagedOperand {
     /// An operand stored in `element` whose fill converts it only where no buffer stores
     /// `element`, e2m1 or tf32, moved into its stage by the units until
@@ -198,12 +207,11 @@ impl StagedOperand {
             .product()
     }
 
-    /// Bytes one stage holds of it on `hw`, laid out as `storage`, at its most over every width it
-    /// could bind at: the powers of two up to the widest line `hw` reads that its rows hold whole
-    /// lines of, each line whole bytes. Asked before the operands' widths are settled. A factor
-    /// of a contraction copied as it lies is sized as the tile lays it out for the fragments of
-    /// `hw`'s target and its [`engine`](Self::engine) ([`StageStorage::bytes_read_by_fragments`]).
-    pub fn bytes(&self, hw: &Hardware, storage: &StageStorage) -> usize {
+    /// Bytes one stage holds of it on `hw`, read from `source` and laid out as `storage`, at its
+    /// most over every width it could bind at, since the widths are not yet settled. A factor of a
+    /// contraction copied as it lies is sized as the tile lays it for the fragments that read it
+    /// ([`StageStorage::bytes_read_by_fragments`]).
+    pub fn bytes(&self, hw: &Hardware, source: OperandSource, storage: &StageStorage) -> usize {
         let rows = self.rows();
         let row = self.space.extent(self.innermost);
         let bits = self.element.size_bits();
@@ -222,7 +230,7 @@ impl StagedOperand {
                         plain: true,
                         own_width: true,
                         memory: true,
-                        direct: true,
+                        direct: source == OperandSource::Direct,
                     },
                 },
                 &hw.target.mma,

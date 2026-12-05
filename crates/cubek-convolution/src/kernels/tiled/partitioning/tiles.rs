@@ -1,14 +1,12 @@
-use super::{ConvBlock, ConvStep};
+use super::{ConvBlock, ConvPartitioning, ConvStep};
 use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings, P};
-use cubecl::ir::ElemType;
 use cubecl::tile::launch::CopyEngine;
-use cubecl::tile::stage::RowChunks;
 use cubecl::tile::stage::StagedOperands;
-use cubecl::tile::{Dimension, Level, Levels, Partitioning, StageOrder, StageStorage};
+use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space, StageStorage};
 use cubek_microkernel::matmul::plane::{PlaneFragmentInstruction, PlaneFragmentMicrokernel};
-use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
+use cubek_std::microkernel::StageLayout;
 
 /// The rows, columns and contraction depth of one matrix instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +31,8 @@ impl From<&PlaneFragmentInstruction> for InstructionShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvTiles {
     roles: ConvRoles,
-    instruction: InstructionShape,
+    plane: PlaneFragmentMicrokernel,
     settings: CubeStagedConvSettings,
-    orders: MatmulOperands<BindingOrder>,
     step: ConvStep,
     /// Elements one read of a stage fill brings along each input's innermost axis.
     runs: MatmulOperands<usize>,
@@ -48,13 +45,11 @@ impl ConvTiles {
         plane: &PlaneFragmentMicrokernel,
         settings: &CubeStagedConvSettings,
     ) -> Self {
-        let instruction = InstructionShape::from(&plane.instruction);
-        let step = ConvStep::new(problem, instruction.depth);
+        let step = ConvStep::new(problem, InstructionShape::from(&plane.instruction).depth);
         let mut tiles = Self {
             roles: problem.roles(),
-            instruction,
+            plane: *plane,
             settings: *settings,
-            orders: plane.orders,
             step,
             runs: MatmulOperands::all(1),
         };
@@ -66,14 +61,33 @@ impl ConvTiles {
         };
         tiles
     }
+
+    /// The storage of stages whose innermost box is `leaf`. A step over two contracted dimensions
+    /// keeps its rows in order: where they run along the contraction, a fragment loads a row as one
+    /// run across both dimensions, which padding would break.
+    pub fn storage_of(&self, leaf: &Space) -> StageStorage {
+        let layout = match self.step {
+            ConvStep::Alone { .. } => self.settings.microkernel.stage_layout,
+            ConvStep::Beside { .. } => StageLayout::Blocks,
+        };
+        self.plane.read_by(
+            layout.storage(leaf, leaf.extents().collect()),
+            CopyEngine::Units,
+        )
+    }
 }
 
 impl ConvTiles {
+    /// The rows, columns and depth of the instruction the plane contracts through.
+    fn instruction(&self) -> InstructionShape {
+        InstructionShape::from(&self.plane.instruction)
+    }
+
     /// The cells of `operand` one instruction tile holds along its innermost axis.
     fn run(&self, operand: MatmulOperand) -> usize {
         match self.roles.dimensions().dim(self.roles.inner.get(operand)) {
-            Some(MatmulDim::M) => self.instruction.rows,
-            Some(MatmulDim::N) => self.instruction.columns,
+            Some(MatmulDim::M) => self.instruction().rows,
+            Some(MatmulDim::N) => self.instruction().columns,
             Some(MatmulDim::K) => self.step.cells(),
             None => 1,
         }
@@ -86,9 +100,9 @@ impl ConvTiles {
             self.settings.microkernel.planes,
         );
         ConvBlock {
-            rows: self.instruction.rows * fragments.along_m.get() * planes.along_m.get(),
+            rows: self.instruction().rows * fragments.along_m.get() * planes.along_m.get(),
             across: self.settings.across.get(),
-            columns: self.instruction.columns * fragments.along_n.get() * planes.along_n.get(),
+            columns: self.instruction().columns * fragments.along_n.get() * planes.along_n.get(),
             depth,
         }
     }
@@ -98,8 +112,8 @@ impl ConvTiles {
         let dimensions = self.roles.dimensions();
         let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
         [
-            (dimensions.m, self.instruction.rows),
-            (dimensions.n, self.instruction.columns),
+            (dimensions.m, self.instruction().rows),
+            (dimensions.n, self.instruction().columns),
         ]
         .into_iter()
         .chain(beside)
@@ -107,16 +121,13 @@ impl ConvTiles {
         .collect()
     }
 
-    /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, in
-    /// order. Built once, so the stage is sized with the very storage that is launched.
+    /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, their
+    /// rows laid as the settings name and the instruction reads them. Built once, so the stage is
+    /// sized with the very storage that is launched.
     pub(super) fn storage(&self, problem: &ConvProblem) -> StageStorage {
         let (dimension, _) = self.step.walk(&self.roles, problem);
         let partitioning = Partitioning::new(problem.space(), self.levels((dimension, 1)));
-        StageStorage::Tiled {
-            block: partitioning.leaf().extents().collect(),
-            chunks: RowChunks::InOrder,
-            order: StageOrder::AsSource,
-        }
+        self.storage_of(&partitioning.leaf())
     }
 
     /// Bytes of shared memory a single stage of `steps` instruction steps holds on `hw` laid out as
@@ -124,25 +135,25 @@ impl ConvTiles {
     pub(super) fn stage_bytes(
         &self,
         hw: &Hardware,
-        elements: MatmulOperands<ElemType>,
+        item: &MatmulWorkItem,
         storage: &StageStorage,
         steps: usize,
     ) -> usize {
-        self.block(steps * self.instruction.depth)
+        self.block(steps * self.instruction().depth)
             .stage(self.roles.dimensions())
             .bytes(
                 hw,
                 StagedOperands::Both,
-                elements,
+                item,
                 storage,
-                self.orders,
+                self.plane.orders,
                 CopyEngine::Units,
             )
     }
 
     /// The dimension a stage walks and the steps along it, and the contraction cells that holds:
     /// the most steps up to the setting's that divide the walk (a stage never overhangs) and fit
-    /// `budget` of shared memory laid out as `storage`.
+    /// `budget` of shared memory laid out as `storage`, a slot for each stage in flight.
     pub(super) fn stage(
         &self,
         hw: &Hardware,
@@ -151,9 +162,17 @@ impl ConvTiles {
         budget: usize,
     ) -> ((Dimension, usize), usize) {
         let (dimension, total) = self.step.walk(&self.roles, problem);
-        // One stage holds a single ring, and the bounce window shares those bytes (the larger of
-        // the two is held), so neither counts here.
-        let fits = |steps: usize| self.stage_bytes(hw, problem.elements, storage, steps) <= budget;
+        // A slot for every stage in flight, the most the tile lays its ring in. A single slot
+        // shares its bytes with the bounce window, the larger of the two held.
+        let item = problem.work_item();
+        let contracted = self.contracted(problem);
+        let depth = self.instruction().depth;
+        let fits = |steps: usize| {
+            let stages = contracted.div_ceil(steps * depth);
+            let pipelining =
+                ConvPartitioning::pipelining_over(stages, self.settings.microkernel.pipelining);
+            pipelining.stage_count() * self.stage_bytes(hw, &item, storage, steps) <= budget
+        };
         let divisor = (1..=self.settings.stage_steps.get().min(total))
             .rev()
             .find(|&steps| total % steps == 0 && fits(steps))
@@ -164,7 +183,7 @@ impl ConvTiles {
             .then_some(total)
             .filter(|&steps| fits(steps));
         let steps = whole.unwrap_or(divisor);
-        ((dimension, steps), steps * self.instruction.depth)
+        ((dimension, steps), steps * self.instruction().depth)
     }
 
     /// The contraction cells one owner walks over its box of `problem`, the cut steps counted

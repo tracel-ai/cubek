@@ -503,6 +503,7 @@ impl CubeAttentionMicrokernel {
                     value,
                     plane,
                     microkernel.planes(),
+                    microkernel.settings.pipelining.fragments,
                 )
             }
             CubeAttentionPlane::Shuffle(_) => {

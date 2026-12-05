@@ -69,6 +69,8 @@ pub enum ConvDecline {
     /// A setting that spreads planes across a dimension the problem does not have: a forward
     /// that flattens its batch into the rows and has no groups.
     NothingAcross,
+    /// A setting whose stages are not cut into tiles of the instruction.
+    StageNotInTiles,
 }
 
 impl ConvDecline {
@@ -139,6 +141,9 @@ impl ConvDecline {
             }
             Self::NothingAcross => {
                 "the setting spreads planes across a dimension the problem does not have"
+            }
+            Self::StageNotInTiles => {
+                "the tiled convolution's stages lie in tiles of the instruction"
             }
         }
     }

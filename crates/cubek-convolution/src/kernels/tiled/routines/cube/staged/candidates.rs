@@ -37,7 +37,8 @@ const FEWEST_ROW_FRAGMENTS: usize = 1;
 /// it one at a time (the rows' fragments crossed with the ring, which share one budget; the
 /// planes; a plane's fragments grown to the register budget down the rows; planes across the
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
-/// into the rows, on the base's planes, on taller grids of them and in the shortest boxes).
+/// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
+/// rows of those boxes' stages in order too).
 /// Interactions between those moves are not listed. The device prunes the list; the problem only
 /// orders it.
 #[derive(Debug)]
@@ -128,8 +129,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
     /// register budget down the rows with its planes across the columns, the batch and the output
     /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
-    /// fragments, and, where `across`, one instruction a plane with the planes spent across the
-    /// output rows.
+    /// fragments, the last one with the rows of its stages in order too, and, where `across`, one
+    /// instruction a plane with the planes spent across the output rows.
     fn around(
         &self,
         base: CubeStagedConvSettings,
@@ -170,7 +171,9 @@ impl<'a> CubeStagedConvCandidates<'a> {
         for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
             around.push(with(fragments, planes).flattened());
         }
-        around.push(with_rows(FEWEST_ROW_FRAGMENTS).flattened());
+        let shortest = with_rows(FEWEST_ROW_FRAGMENTS).flattened();
+        around.push(shortest);
+        around.push(shortest.rows_in_order());
         let grown = PlaneFragmentMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
@@ -248,7 +251,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
     }
 
     /// Whether the device holds `settings` of `shape`: its plane count in a cube, its accumulators
-    /// in a unit's registers, and one step of its stages, at the widest element, in shared memory.
+    /// in a unit's registers, and one step of its stages, at the widest element and unpadded, in
+    /// shared memory.
     fn fits(&self, shape: &InstructionShape, settings: &CubeStagedConvSettings) -> bool {
         let (fragments, planes) = (&settings.microkernel.plane, &settings.microkernel.planes);
         let (along_m, along_n) = (fragments.along_m.get(), fragments.along_n.get());
@@ -357,7 +361,7 @@ mod tests {
     #[test]
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
-        assert!((15..=30).contains(&len), "{len} settings");
+        assert!((15..=31).contains(&len), "{len} settings");
     }
 
     /// Each instruction's base is also listed with the output positions flattened into its rows.

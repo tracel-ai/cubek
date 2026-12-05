@@ -283,6 +283,8 @@ mod fragment {
                     ),
                     heads: NonZeroUsize::new(heads).unwrap(),
                     planes_along_queries: NonZeroUsize::new(planes).unwrap(),
+                    // Strided, so the staged query costs its bytes and no padding.
+                    layout: StageLayout::Strided,
                     ..lead.microkernel
                 },
                 ..lead

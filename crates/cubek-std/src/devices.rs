@@ -305,10 +305,10 @@ fn device(hardware: HardwareProperties) -> DeviceProperties {
     )
 }
 
-/// `device` as a test states it, compiling for [`rdna_target`]: what a test asks of a device it
-/// states no target for.
+/// `device` as a test states it, compiling for [`accumulator_not_a_target`]: what a test asks of
+/// a device it states no target for.
 pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
-    on(device, rdna_target())
+    on(device, accumulator_not_a_target())
 }
 
 /// `device` compiling for `target`.
@@ -325,9 +325,9 @@ fn cuda_target() -> TargetProperties {
     target
 }
 
-/// A target whose `mma` lays `A` along its rows against an accumulator down its columns, as
-/// RDNA's does: an accumulator is not the next product's `A`.
-fn rdna_target() -> TargetProperties {
+/// A target whose `mma` lays `A` across the layout of its accumulator, as CDNA's does: an
+/// accumulator is not the next product's `A`.
+fn accumulator_not_a_target() -> TargetProperties {
     let mut target = TargetProperties::default();
     target.mma.register_layout_a = MatrixLayout::ColMajor;
     target

@@ -573,8 +573,9 @@ impl CubeStagedMicrokernel {
         }
         // A box lands a stage as one run of whole rows, as the instruction reads it; the units
         // copy it in the layout the setting names, its rows arranged as the instruction reads
-        // them. Under a box, or a storage the routine lays out, the setting names nothing, so it
-        // resolves to the default's, and a table sees one launch rather than timing its twins.
+        // them. Under a box the setting names nothing, so it resolves to the default's, and a table
+        // sees one launch rather than timing its twins. A storage the routine lays out is the one
+        // launched, whatever the setting.
         let (storage, stage_layout) = match (&placed.storage, fill.engine) {
             (Some(storage), _) => (storage.clone(), CubeStagedMicrokernelSettings::SWIZZLED),
             (None, CopyEngine::Tma) => (
@@ -658,7 +659,7 @@ impl CubeStagedMicrokernel {
         let stage_bytes = stage.bytes(
             hw,
             self.staged,
-            item.elements,
+            item,
             storage,
             self.plane.orders,
             self.fill.engine,
@@ -1222,6 +1223,7 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
+    use cubek_std::microkernel::OperandSource;
 
     /// The settings list each setting once on every device stub: a race never measures the same
     /// candidate twice, which merging the rings that differed only in where a waiting stage sat
@@ -1268,6 +1270,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         let cube = CubeStagedMicrokernel::best(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
             .expect("the device offers the instruction");
@@ -1307,6 +1310,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         let settings = CubeStagedMicrokernelSettings::DEFAULT;
         let rounded = item(MatmulReading::Rounded);
@@ -1402,6 +1406,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         let staged = CubeStagedMicrokernel::best(
             &offering_f16(),
@@ -1527,6 +1532,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         }
     }
 }
