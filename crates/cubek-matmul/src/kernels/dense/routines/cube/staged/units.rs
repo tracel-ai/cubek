@@ -8,13 +8,15 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::StagedOperands;
-use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, Scratch, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{Grid, Routine};
@@ -136,6 +138,61 @@ impl CubeStagedMatmulRoutine {
         CubeStagedMicrokernelSettings::stored((4, 2, 4), (1, 8), Pipelining::DOUBLE),
     ];
 
+    /// The float product's widest box against a packed input its stages hold as it is stored, its
+    /// planes decoding it as each fragment loads: four by four fragments on each of two by four
+    /// planes, `128 × 256` where a fragment is `16 × 16`, writing their own tiles, two stages in
+    /// flight, as the float box that leads on an R9700 holds them. Each fragment is one, two or
+    /// four of the decoding instruction's steps of `K` deep. A stage holds the rhs's codes at a
+    /// quarter of the bytes the decoded stage takes, so two of them fit where two decoded stages
+    /// do not.
+    pub(crate) const STORED_WIDEST: [CubeStagedMicrokernelSettings; 3] = [
+        Self::stored_widest(2, Pipelining::DOUBLE),
+        Self::stored_widest(4, Pipelining::DOUBLE),
+        Self::stored_widest(1, Pipelining::DOUBLE),
+    ];
+
+    /// Boxes against a packed input staged as it is stored whose planes hold more fragments along
+    /// `m` than along `n`. A plane decodes each fragment of the rhs it loads once and contracts it
+    /// against each of its fragments along `m`, so eight by two fragments decode half of what the
+    /// widest box's four by four decode an instruction, for twice its loads of the lhs. On one by
+    /// eight planes they are the widest box's `128 × 256`, its rhs decoded once a cube; on one by
+    /// four `128 × 128`; on two by four `256 × 128`; each two stages in flight. On an R9700 at 512 rows of an NVFP4 weight, one by four is the fastest NVFP4
+    /// box; one fragment deep, or sixteen by one, decodes less but loads the lhs too often to
+    /// gain.
+    pub(crate) const STORED_TALL: [CubeStagedMicrokernelSettings; 3] = [
+        Self::stored_draining((8, 2, 2), (1, 8), Pipelining::DOUBLE),
+        Self::stored_draining((8, 2, 2), (1, 4), Pipelining::DOUBLE),
+        Self::stored_draining((8, 2, 2), (2, 4), Pipelining::DOUBLE),
+    ];
+
+    /// The decoded stages of the widest box one step of `K` deep, two in flight: a stage decoded
+    /// to 16 bits at a scale block of `K` fits twice where two steps do not.
+    pub(crate) const DECODED_WIDEST_ONE_STEP: [CubeStagedMicrokernelSettings; 1] =
+        [CubeStagedMicrokernelSettings::in_steps(
+            (4, 4),
+            (2, 4),
+            Pipelining::DOUBLE,
+        )];
+
+    /// [`STORED_WIDEST`](Self::STORED_WIDEST)'s box, its fragments `depth` steps deep, its stages
+    /// `pipelining` in flight, each plane draining its fragments straight to the output.
+    const fn stored_widest(depth: usize, pipelining: Pipelining) -> CubeStagedMicrokernelSettings {
+        Self::stored_draining((4, 4, depth), (2, 4), pipelining)
+    }
+
+    /// A box staged as stored ([`CubeStagedMicrokernelSettings::stored`]), each plane draining
+    /// its fragments straight to the output.
+    const fn stored_draining(
+        fragments: (usize, usize, usize),
+        planes: (usize, usize),
+        pipelining: Pipelining,
+    ) -> CubeStagedMicrokernelSettings {
+        CubeStagedMicrokernelSettings {
+            scratch: Scratch::None,
+            ..CubeStagedMicrokernelSettings::stored(fragments, planes, pipelining)
+        }
+    }
+
     /// The steps of `K` a stage decoding a packed input holds, each a step of the inputs' finest
     /// reads, which the stage then reads as widely as it holds whole: four, which over byte scales
     /// is a word of them, NVFP4's 64 of `K` and MXFP4's 128; and two, which on an RTX PRO 6000
@@ -185,8 +242,13 @@ impl CubeStagedMatmulRoutine {
     /// steps tall the float routine races, one, two and three stages in flight, each at every
     /// count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
     /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)),
-    /// and the boxes staged as stored (`STORED`), each listed once, all with their cubes in the
-    /// grid's order. Last, on a device whose units load the 8-bit
+    /// then the boxes staged as stored ([`STORED`](Self::STORED)) and, on a device without a
+    /// copy engine whose planes also decode a packed rhs as their fragments load
+    /// ([`PlaneFragmentMicrokernel::decodes_on`]), the widest and tall boxes
+    /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL))
+    /// and the decoded widest box beside them
+    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once, all with
+    /// their cubes in the grid's order. Last, on a device whose units load the 8-bit
     /// values they contract themselves, the boxes that read the lhs where it lies
     /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one and two stages in flight
     /// ([`PACKED_IN_PLACE_PIPELININGS`](Self::PACKED_IN_PLACE_PIPELININGS)), at every count of
@@ -213,8 +275,15 @@ impl CubeStagedMatmulRoutine {
             .packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
+        let decodes = PlaneFragmentMicrokernel::decodes_on(hw) && !hw.unit_async_copy();
+        let widest = Self::STORED_WIDEST
+            .into_iter()
+            .chain(Self::STORED_TALL)
+            .chain(Self::DECODED_WIDEST_ONE_STEP)
+            .filter(|_| decodes);
+        let stored = Self::STORED.into_iter().chain(widest);
         let mut staged = vec![CubeStagedMicrokernelSettings::PACKED];
-        for candidate in boxed.chain(one_step).chain(Self::STORED) {
+        for candidate in boxed.chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
                 staged.push(candidate);
             }

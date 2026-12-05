@@ -8,7 +8,7 @@ use cubek_microkernel::matmul::plane::{
     PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::Microkernel;
+use cubek_std::microkernel::{Microkernel, StageLayout};
 
 /// The width the input and the rhs are read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +97,13 @@ impl CubeStagedConvSettings {
         self
     }
 
+    /// These settings with the rows of their stages in order, unspread over the memory banks: less
+    /// shared memory a stage.
+    pub const fn rows_in_order(mut self) -> Self {
+        self.microkernel.stage_layout = StageLayout::Blocks;
+        self
+    }
+
     /// These settings reading one element at a time.
     pub const fn width_one(mut self) -> Self {
         self.vectors = CubeStagedConvVectors::One;
@@ -161,6 +168,13 @@ impl core::fmt::Display for CubeStagedConvSettings {
         match self.vectors {
             CubeStagedConvVectors::One => write!(f, "_W1")?,
             CubeStagedConvVectors::Widest => {}
+        }
+        match self.microkernel.stage_layout {
+            StageLayout::SwizzledBlocks => {}
+            StageLayout::Strided => write!(f, "_STRIDED")?,
+            StageLayout::PaddedRows => write!(f, "_PADROWS")?,
+            StageLayout::Blocks => write!(f, "_BLOCKS")?,
+            StageLayout::PaddedBlocks => write!(f, "_PADBLOCKS")?,
         }
         match self.flatten {
             ConvFlatten::Unflattened => Ok(()),

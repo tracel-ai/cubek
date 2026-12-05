@@ -4,18 +4,16 @@ use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_fragment_microkernel};
 use crate::matmul::plane::{PlaneStep, plane_step};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
-use cubecl::ir::Scope;
 use cubecl::tile::launch::{
     OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
 };
 use cubecl::tile::ops::matmul::Side;
 use cubecl::tile::stage::{
-    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, SlotExpand, StagedOperands,
-    StepContractor,
+    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, StagedOperands, StepContractor,
+    StepContractorExpand,
 };
 use cubecl::tile::{
-    Dimension, Instruction, Region, RegionExpand, Scratch, Semiring, StageStorage, Stages, Tile,
-    TileExpand, Walk,
+    Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
 };
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -345,6 +343,7 @@ impl CubeStagedWalk {
                 &b_stage.at(&plane),
                 None,
                 walk.reads,
+                walk.pipelining.fragments,
             );
         }
     }
@@ -431,7 +430,7 @@ pub fn cube_staged_sum_microkernel(
     );
 
     let contractor = CubeStagedStepContractor::new(sum, walk);
-    stages.walk_steps(run, contractor);
+    stages.walk_steps::<CubeStagedStepContractor>(run, contractor);
 
     stages.free();
 }
@@ -441,7 +440,6 @@ pub fn cube_staged_sum_microkernel(
 /// the other is read where it lies, each plane's steps of `K` one at a time, unrolled, so the
 /// walk can load a step's unstaged factor into fragments a step ahead.
 #[derive(CubeType)]
-#[allow(dead_code)] // Read through its expand, by the walk.
 struct CubeStagedStepContractor {
     sum: Tile,
     #[cube(comptime)]
@@ -456,28 +454,11 @@ impl CubeStagedStepContractor {
             walk,
         }
     }
+}
 
-    /// The stage at `stage`, `a_stage · b_stage`, contracted whole.
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn contract_whole(&self, stage: &Region, a_stage: &Tile, b_stage: &Tile) {
-        let sum_stage = self.sum.at(stage);
-        CubeStagedWalk::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
-    }
-
-    /// The steps of `K` this unit's planes take of the stage at `stage`, in order.
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn step_count(&self, stage: &Region) -> comptime_type!(usize) {
-        let mut count = comptime!(0usize);
-        for plane in stage.walk().unrolled() {
-            for _ in plane.walk().unrolled() {
-                comptime!(count += 1);
-            }
-        }
-        comptime!(count)
-    }
-
-    /// The steps [`step_count`](Self::step_count) counts, out of `a` and `b` placed at `stage`.
-    #[allow(dead_code)] // Reached through its expand, from the walk.
+#[cube]
+impl CubeStagedStepContractor {
+    /// The steps [`steps`](StepContractor::steps) counts, out of `a` and `b` placed at `stage`.
     fn steps_of(&self, stage: &Region, a: &Tile, b: &Tile) -> Sequence<PlaneStep> {
         let sum_stage = self.sum.at(stage);
         let mut steps = Sequence::<PlaneStep>::new();
@@ -489,10 +470,29 @@ impl CubeStagedStepContractor {
         }
         steps
     }
+}
+
+#[cube]
+impl StepContractor for CubeStagedStepContractor {
+    /// The stage at `stage`, `a_stage · b_stage`, contracted whole.
+    fn contract_stage(&self, stage: &Region, a_stage: &Tile, b_stage: &Tile) {
+        let sum_stage = self.sum.at(stage);
+        CubeStagedWalk::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
+    }
+
+    /// The steps of `K` this unit's planes take of the stage at `stage`, in order.
+    fn steps(&self, stage: &Region) -> comptime_type!(usize) {
+        let mut count = comptime!(0usize);
+        for plane in stage.walk().unrolled() {
+            for _ in plane.walk().unrolled() {
+                comptime!(count += 1);
+            }
+        }
+        comptime!(count)
+    }
 
     /// The factor read where it lies of step `index`, loaded into its fragments.
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn load_step(&self, stage: &Region, a: &Tile, b: &Tile, #[comptime] index: usize) -> Tile {
+    fn load(&self, stage: &Region, a: &Tile, b: &Tile, #[comptime] index: usize) -> Tile {
         let steps = self.steps_of(stage, a, b);
         let step = steps.index(index);
         let unstaged = comptime!(self.walk.unstaged_side());
@@ -500,15 +500,7 @@ impl CubeStagedStepContractor {
     }
 
     /// Step `index` contracted, its unstaged factor's fragments `held`.
-    #[allow(dead_code)] // Reached through its expand, from the walk.
-    fn contract_step(
-        &self,
-        stage: &Region,
-        a: &Tile,
-        b: &Tile,
-        #[comptime] index: usize,
-        held: &Tile,
-    ) {
+    fn contract(&self, stage: &Region, a: &Tile, b: &Tile, #[comptime] index: usize, held: &Tile) {
         let steps = self.steps_of(stage, a, b);
         let step = steps.index(index);
         let unstaged = comptime!(self.walk.unstaged_side());
@@ -523,46 +515,6 @@ impl CubeStagedStepContractor {
                 sum.mma(&lhs, held)
             }
         }
-    }
-}
-
-impl StepContractor for CubeStagedStepContractorExpand {
-    fn contract_stage(
-        &mut self,
-        scope: &Scope,
-        slot: &mut SlotExpand<OperandPair>,
-        region: &RegionExpand,
-    ) {
-        slot.__expand_consume_method(scope, |scope, a, b| {
-            self.__expand_contract_whole_method(scope, region, a, b)
-        });
-    }
-
-    fn steps(&mut self, scope: &Scope, region: &RegionExpand) -> usize {
-        self.__expand_step_count_method(scope, region)
-    }
-
-    fn load(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-    ) -> TileExpand {
-        self.__expand_load_step_method(scope, region, lhs, rhs, step)
-    }
-
-    fn contract(
-        &mut self,
-        scope: &Scope,
-        lhs: &TileExpand,
-        rhs: &TileExpand,
-        region: &RegionExpand,
-        step: usize,
-        held: TileExpand,
-    ) {
-        self.__expand_contract_step_method(scope, region, lhs, rhs, step, &held)
     }
 }
 

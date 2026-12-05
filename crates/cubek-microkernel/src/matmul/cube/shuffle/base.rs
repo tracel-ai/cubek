@@ -591,6 +591,7 @@ mod tests {
     use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading, MatmulRows};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
+    use cubek_std::microkernel::OperandSource;
 
     /// The tensor-core plane's packed settings are listed only where the device offers its
     /// decoding instruction: elsewhere they would only be tried and declined.
@@ -632,6 +633,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         let hw = devices::m2_pro();
         let settings = CubeShuffleMicrokernelSettings::DEFAULT;

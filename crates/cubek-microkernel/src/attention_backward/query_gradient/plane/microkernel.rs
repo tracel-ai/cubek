@@ -3,7 +3,7 @@ use crate::attention::{G, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
-use cubecl::tile::stage::Pipelining;
+use cubecl::tile::stage::{FragmentLoads, Pipelining};
 use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -82,6 +82,7 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
                 microkernel,
                 microkernel.score_levels(&[(Q, planes)]),
                 microkernel.score_gradient_levels(&[(Q, planes)]),
+                pipelining.fragments,
             );
         });
     });
@@ -129,6 +130,7 @@ impl PlaneQueryGradientMicrokernel {
         #[comptime] microkernel: Self,
         #[comptime] score_levels: Vec<Level>,
         #[comptime] score_gradient_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         #[comptime]
         match windows {
@@ -146,6 +148,7 @@ impl PlaneQueryGradientMicrokernel {
                 scale,
                 score_levels,
                 score_gradient_levels,
+                fragments,
             ),
             ComptimeOption::None => Self::held_step::<EA, ES>(
                 stage,
@@ -161,6 +164,7 @@ impl PlaneQueryGradientMicrokernel {
                 microkernel,
                 score_levels,
                 score_gradient_levels,
+                fragments,
             ),
         }
     }
@@ -182,17 +186,24 @@ impl PlaneQueryGradientMicrokernel {
         scale: EA,
         #[comptime] score_levels: Vec<Level>,
         #[comptime] score_gradient_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         let (scores, gradients) = (&windows.scores, &windows.gradients);
 
-        ScoreWindows::contract_into::<EA>(scores, query, key, score_levels);
+        ScoreWindows::contract_into::<EA>(scores, query, key, score_levels, fragments);
 
         // The scores' cells were stored in the fragments' layout; the softmax reads them by rows.
         sync_plane();
 
         scores.along(S).probabilities::<EA>(scale, bias, logsumexp);
 
-        ScoreWindows::contract_into::<EA>(gradients, out_gradient, value, score_gradient_levels);
+        ScoreWindows::contract_into::<EA>(
+            gradients,
+            out_gradient,
+            value,
+            score_gradient_levels,
+            fragments,
+        );
 
         // The probabilities and the gradient against them land before both are read.
         sync_plane();
@@ -218,6 +229,7 @@ impl PlaneQueryGradientMicrokernel {
             key,
             None,
             MatmulOperands::AS_BOUND,
+            fragments,
         );
     }
 
@@ -242,6 +254,7 @@ impl PlaneQueryGradientMicrokernel {
         #[comptime] microkernel: Self,
         #[comptime] score_levels: Vec<Level>,
         #[comptime] score_gradient_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         let space = comptime!(Space::new(&[
             (G, 1),
@@ -249,12 +262,18 @@ impl PlaneQueryGradientMicrokernel {
             (S, microkernel.seq_kv())
         ]));
 
-        let scores = ScoreWindows::contract_held::<EA>(query, key, space.clone(), score_levels);
+        let scores =
+            ScoreWindows::contract_held::<EA>(query, key, space.clone(), score_levels, fragments);
 
         scores.along(S).probabilities::<EA>(scale, bias, logsumexp);
 
-        let gradients =
-            ScoreWindows::contract_held::<EA>(out_gradient, value, space, score_gradient_levels);
+        let gradients = ScoreWindows::contract_held::<EA>(
+            out_gradient,
+            value,
+            space,
+            score_gradient_levels,
+            fragments,
+        );
 
         gradients
             .along(S)
@@ -267,6 +286,7 @@ impl PlaneQueryGradientMicrokernel {
             key,
             None,
             MatmulOperands::AS_BOUND,
+            fragments,
         );
     }
 }
