@@ -33,10 +33,11 @@ pub struct Hardware {
     /// its `A` holds them one after another, so a product contracted again reads them as that
     /// operand in the same registers (the tile DSL's `accumulators_as_a`).
     ///
-    /// True on CUDA, and on Metal, whose simdgroup matrix gives every lane two cells of one row
-    /// in each operand. False on RDNA, whose `A` runs along its rows against an accumulator down
-    /// its columns, and whose RDNA3 `A` is held twice across the wave. Read off
-    /// [`target`](Self::target).
+    /// True on CUDA, on Metal, whose simdgroup matrix gives every lane two cells of one row in
+    /// each operand, and on RDNA, which runs its instruction transposed: RDNA3 reads a row's
+    /// cells across the halves of its wave. False on CDNA, whose accumulator runs down its
+    /// columns. Read off [`target`](Self::target)
+    /// ([`MmaProperties::accumulator_as_a`](cubecl::ir::MmaProperties::accumulator_as_a)).
     pub accumulator_as_a: bool,
 }
 
@@ -66,8 +67,7 @@ impl Hardware {
         let mma = &target.mma;
         Self {
             properties,
-            accumulator_as_a: mma.register_layout_a == mma.register_layout_acc
-                && mma.register_copy_count_a == mma.register_copy_count_acc,
+            accumulator_as_a: mma.accumulator_as_a().is_some(),
             target: Arc::new(target.clone()),
         }
     }
