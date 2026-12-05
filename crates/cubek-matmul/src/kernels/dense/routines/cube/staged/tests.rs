@@ -649,6 +649,108 @@ mod base {
         assert_eq!(single.microkernel.pipelining, Pipelining::SINGLE);
     }
 
+    /// An RDNA GPU as ROCm reports it, its target's lanes laid out as `core`'s: planes of 32 and
+    /// the 16-bit `16 × 16` matrix cores, sixteen and thirty-two deep, as the fragment API and the
+    /// manual mma.
+    fn rocm_rdna(core: cubecl::ir::amd::AmdWmma) -> Hardware {
+        use cubecl::ir::amd::AmdMatrixCore;
+        use cubecl::ir::{FragmentPositions, TargetProperties};
+
+        let mut hw = devices::rdna_range();
+        let topology = devices::topology(&mut hw);
+        topology.plane_size_min = 32;
+        topology.plane_size_max = 32;
+        topology.max_shared_memory_size = 64 * 1024;
+        let shapes = || {
+            [16, 32].map(|k| MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k,
+            })
+        };
+        let hw = devices::offering_mma(devices::offering_cmma(hw, shapes()), shapes());
+        let mut mma = AmdMatrixCore::Wmma(core).mma_properties();
+        mma.fragment_positions = FragmentPositions::AsElementPositions;
+        Hardware::new(hw.properties.clone(), &TargetProperties { mma })
+    }
+
+    /// The boxes staging a packed rhs as it is stored, its planes decoding it as each fragment
+    /// loads, are listed where a plane decodes each code once: on RDNA4, whose lane map holds each
+    /// cell of a fragment in one unit, the cube staged routine and the hypercube both prepare the
+    /// tall box against an NVFP4 weight at rows and columns no box divides, the hypercube's cubes
+    /// staging the weight as the cube staged walk does. On RDNA3, whose plane holds each cell
+    /// twice, a plane decodes no packed rhs as it loads, and none is listed.
+    #[test]
+    fn a_packed_rhs_staged_as_stored_is_listed_where_each_code_decodes_once() {
+        use crate::kernels::{
+            HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
+        };
+        use cubecl::ir::amd::AmdWmma;
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
+        use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
+
+        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
+            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
+            BlockScale::per_tensor(ScaleDtype::F32),
+        ]);
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            200,
+            288,
+            512,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let stored = CubeStagedMatmulRoutine::STORED_WIDEST
+            .into_iter()
+            .chain(CubeStagedMatmulRoutine::STORED_TALL);
+        let tall =
+            CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
+
+        let rdna4 = rocm_rdna(AmdWmma::Rdna4);
+        assert!(
+            CubeStagedMatmulRoutine
+                .packed_settings(&rdna4)
+                .contains(&tall)
+        );
+        CubeStagedMatmulRoutine::prepare(&rdna4, &problem, &tall).expect("RDNA4 runs the tall box");
+        let hypercube = HypercubeLastArrivalMatmulRoutineSettings {
+            microkernel: HypercubeStagedMicrokernelSettings {
+                cube: tall.microkernel,
+            },
+            cubes_per_worker: NonZeroUsize::new(4).unwrap(),
+        };
+        assert!(
+            HypercubeLastArrivalMatmulRoutine
+                .packed_settings(&rdna4)
+                .contains(&hypercube)
+        );
+        HypercubeLastArrivalMatmulRoutine::prepare(&rdna4, &problem, &hypercube)
+            .expect("RDNA4's hypercube runs the tall box");
+
+        let rdna3 = rocm_rdna(AmdWmma::Rdna3);
+        assert!(PlaneFragmentMicrokernel::decodes_on(&rdna4));
+        assert!(!PlaneFragmentMicrokernel::decodes_on(&rdna3));
+        let rdna3 = CubeStagedMatmulRoutine.packed_settings(&rdna3);
+        for settings in stored {
+            assert!(
+                !rdna3.contains(&CubeStagedMatmulRoutineSettings::on_grid(settings)),
+                "{settings}"
+            );
+        }
+    }
+
     /// The TMA engine stores a box wherever a descriptor addresses the output, each cube writing
     /// its own box once, and its routine refuses the problem everywhere else, under the decline
     /// that names why. A box the engine stores is drained whole into shared memory and clipped by
