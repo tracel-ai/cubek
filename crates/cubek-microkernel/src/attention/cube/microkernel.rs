@@ -469,9 +469,9 @@ impl CubeAttentionMicrokernel {
     /// where the caller has them, and the rest in `walk`, which follows: its query staged once, its
     /// keys and values a stage at a time through the ring for every plane, as they are stored,
     /// each plane taking its part of every stage into its rows of one head with the plane fragment
-    /// microkernel. Returns the planes' rows as the walk leaves them, each side's per-tensor scale
-    /// on the sum it enters ([`StagedCache`](crate::attention::plane::StagedCache)), for the level
-    /// above to end.
+    /// microkernel. Returns the planes' rows as the walk leaves them, the keys' per-tensor scale
+    /// on the score the softmax reads ([`StagedCache`](crate::attention::plane::StagedCache)), for
+    /// the level above to end.
     ///
     /// `out` and `query`, which span no key, are windowed to the cube's box; `key`, `value` and
     /// `bias` are read at the walk's regions, each stage of them held as `storage`, the unmasked
