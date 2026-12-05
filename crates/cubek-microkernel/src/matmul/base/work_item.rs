@@ -3,6 +3,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Dimension;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::microkernel::OperandSource;
 use cubek_std::value_element;
 
 /// What a microkernel is handed to choose by: the elements it reads and writes and the one it
@@ -26,6 +27,8 @@ pub struct MatmulWorkItem {
     pub dimensions: MatmulDimensions,
     /// Which elements its float inputs may be read in.
     pub reading: MatmulReading,
+    /// Whether each operand is read along its buffer's own axes or gathered by a projection.
+    pub sources: MatmulOperands<OperandSource>,
 }
 
 /// Which elements a product's float inputs may be read in.
@@ -269,6 +272,7 @@ impl MatmulWorkItem {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
             reading: self.reading,
+            sources: self.sources,
         }
     }
 
