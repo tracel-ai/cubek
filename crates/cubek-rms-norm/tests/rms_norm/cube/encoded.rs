@@ -130,8 +130,7 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for EncodedRmsNor
             epsilon: EPSILON,
         };
         let out = Nvfp4Out::new(client, rows, dim, TENSOR_SCALE);
-        case.candidate
-            .launch_encoded(&call, stored(&out))?;
+        case.candidate.launch_encoded(&call, stored(&out))?;
         let decoded = TestInput::builder(client.clone(), shape![rows, dim])
             .dtype(F32)
             .custom(out.decoded(client))

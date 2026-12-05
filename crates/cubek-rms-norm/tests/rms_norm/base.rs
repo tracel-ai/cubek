@@ -188,7 +188,12 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 
     /// `values` uploaded as `element`, row-major in `shape`.
-    pub fn tensor(client: &Client, values: Vec<f32>, shape: Shape, element: ElemType) -> PlainTensor {
+    pub fn tensor(
+        client: &Client,
+        values: Vec<f32>,
+        shape: Shape,
+        element: ElemType,
+    ) -> PlainTensor {
         let handle = TestInput::builder(client.clone(), shape)
             .dtype(element)
             .custom(values)

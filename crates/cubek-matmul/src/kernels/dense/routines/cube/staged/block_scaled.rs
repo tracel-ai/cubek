@@ -45,7 +45,9 @@ use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -178,8 +180,7 @@ impl CubeStagedMatmulRoutine {
         inputs: &MatmulOperands<Option<Packing>>,
         plane: &PlaneFragmentMicrokernel,
     ) -> Result<(), Decline> {
-        let region =
-            Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
+        let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
         let settings = &plane.settings;
         let step = [
