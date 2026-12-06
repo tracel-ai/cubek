@@ -5,6 +5,8 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::row_store::CubeStage;
+#[cfg(doc)]
+use cubek_microkernel::swiglu::SwigluWorkItem;
 use cubek_microkernel::swiglu::{SwigluOperand, SwigluPartitioning};
 use cubek_std::Hardware;
 
@@ -32,9 +34,10 @@ impl<M> SwigluBlueprint<M> {
     /// `microkernel` placed by `partitioning`: the blueprint once its width is settled.
     ///
     /// To the requirements the routine and its microkernel enqueued in `vectorization`, the
-    /// binding adds its own: each operand's buffer alignment — the up half lies a half into its
-    /// row — where its view starts, and the masking of every operand where the tiles overhang the
-    /// row. The operands then bind at the widest width this device reads their element in that
+    /// binding adds its own: a line of the input inside what one may hold
+    /// ([`SwigluWorkItem::input_line_elements`]), each operand's buffer alignment — the up half
+    /// lies a half into its row — where its view starts, and the masking of every operand where
+    /// the tiles overhang the row. The operands then bind at the widest width this device reads their element in that
     /// they all admit.
     pub fn new(
         hw: &Hardware,
@@ -59,6 +62,10 @@ impl<M> SwigluBlueprint<M> {
                 vectorization.require(mask);
             }
         }
+        vectorization.require(VectorRequirement::Access {
+            operand: SwigluOperand::Input,
+            elements: problem.work_item().input_line_elements(),
+        });
         let width =
             vectorization.width(SwigluOperand::Input, |_| hw.vector_ceiling(problem.element));
         let stage = problem.store.cube_stage(&partitioning.cube_box());
