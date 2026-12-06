@@ -41,7 +41,9 @@ impl KWalk {
     /// laid over `a` and `b` into a sum over `sum`. `indexable` says both operands can be read at
     /// a runtime offset, which a fragment in registers cannot.
     fn new(held: Option<Dimension>, indexable: bool, a: &Space, b: &Space, sum: &Space) -> Self {
-        if !indexable {
+        // R17 spike: `R17_UNROLL` unrolls every walk, so a step's shared loads can rise above the
+        // step before's instructions.
+        if !indexable || std::env::var("R17_UNROLL").is_ok() {
             return KWalk::Unrolled;
         }
 
