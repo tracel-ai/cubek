@@ -3,7 +3,7 @@ use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, cube_order_name,
+    CUBE_STRIPS, MatmulTensors, cube_order_name,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
@@ -90,6 +90,19 @@ impl CubeStagedTmaStoredMatmulRoutine {
             &[deep],
             settings(2),
         ));
+        // SPIKE (report code): the same deep box in strip orders, so a prompt piece whose
+        // activation outgrows L2 (8,192 rows) stops re-reading it every wave.
+        for cube_order in CUBE_STRIPS {
+            listed.extend(block_scaled::block_scaled_settings::<Self>(
+                hw,
+                &[deep],
+                move |microkernel| CubeStagedTmaStoredMatmulRoutineSettings {
+                    microkernel,
+                    filling_planes: 2,
+                    cube_order,
+                },
+            ));
+        }
         listed
     }
 }
