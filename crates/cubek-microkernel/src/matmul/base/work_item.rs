@@ -386,7 +386,7 @@ pub enum MatmulSink {
     ///
     /// The sink's `consume` receives memory totals only, one per cube box, holding the box's
     /// cells in the product's output element; each box's columns are whole groups, starting on
-    /// a group.
+    /// a group. The cube has met since the box was drained, so any unit may read any cell.
     WholeBoxes { column_group: usize },
 }
 

@@ -26,7 +26,9 @@ pub struct CubeBoxedSwigluMicrokernel {
     pub width: usize,
     /// Units sharing the half's lines.
     pub units: usize,
-    /// The element the box and the half hold.
+    /// The element the half holds. The box holds the product's output element, which may be
+    /// wider: its gate and up are rounded to this one before they are gated, as a product
+    /// written in this element and gated after would round them.
     pub element: ElemType,
 }
 
@@ -70,11 +72,12 @@ fn gate_column(half_column: usize, #[comptime] run: usize) -> usize {
 }
 
 /// The cube's `microkernel.units` first units gating `boxed`, the box its product drained into
-/// shared memory, into `half`, the cube's window of the half output. The cube meets before any
+/// shared memory in the product's output element `EB`, into `half`, the cube's window of the half
+/// output, of `microkernel.element`. Each gate and up is rounded to the half's element first. The cube meets before any
 /// unit reads the box, which other units wrote; a caller meets again before anything writes the
 /// box after.
 #[cube]
-pub fn cube_boxed_swiglu_microkernel(
+pub fn cube_boxed_swiglu_microkernel<EB: Numeric>(
     boxed: &Tile,
     half: &Tile,
     #[comptime] microkernel: CubeBoxedSwigluMicrokernel,
@@ -87,7 +90,7 @@ pub fn cube_boxed_swiglu_microkernel(
     let row_lines = comptime!(microkernel.box_columns / 2 / microkernel.width);
     let box_columns = comptime!(microkernel.box_columns);
     let unit = UNIT_POS as usize;
-    let elements = boxed.flat::<E, Const<1>>();
+    let elements = boxed.flat::<EB, Const<1>>();
     let mut lines = half.clone();
     let mut out = lines.flat_mut::<E, W>();
 
@@ -101,15 +104,14 @@ pub fn cube_boxed_swiglu_microkernel(
             let mut up = Vector::<E, W>::empty();
             #[unroll]
             for element in 0..width {
+                let at = first + element;
                 gate.insert(
                     element,
-                    elements
-                        .read(first + columns.gate + element)
-                        .extract(0usize),
+                    E::cast_from(elements.read(at + columns.gate).extract(0usize)),
                 );
                 up.insert(
                     element,
-                    elements.read(first + columns.up + element).extract(0usize),
+                    E::cast_from(elements.read(at + columns.up).extract(0usize)),
                 );
             }
             out.write(line, gated::<E, W>(gate, up));

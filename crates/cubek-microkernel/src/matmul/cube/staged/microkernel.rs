@@ -308,6 +308,8 @@ impl CubeStagedWalk {
         let sum = Self::sum_planes::<EA>(run, a, b, &c, walk, storage);
         let staged = c.smem_box();
         sum.drained_into(&staged);
+        // Every plane drained its own cells; the destination reads any of them.
+        sync_cube();
         staged.consumed_by::<D>(dest, cube);
     }
 
@@ -322,6 +324,8 @@ impl CubeStagedWalk {
     ) {
         let staged = dest.tile().at(cube).smem_box();
         Self::sum_planes::<EA>(run, a, b, &staged, walk, storage).drained_into(&staged);
+        // Every plane drained its own cells; the destination reads any of them.
+        sync_cube();
         staged.consumed_by::<D>(dest, cube);
     }
 
