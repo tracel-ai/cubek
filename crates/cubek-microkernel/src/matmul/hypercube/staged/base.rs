@@ -1,3 +1,4 @@
+use crate::matmul::MATMUL_SINK_READS_WHOLE_BOXES;
 use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::{
     CubeStagedDrain, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulCubeSpace,
@@ -155,6 +156,9 @@ impl Microkernel for HypercubeStagedMicrokernel {
 
     /// Its cubes' items.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
+        if !item.destination.takes_lines() {
+            return Err(MATMUL_SINK_READS_WHOLE_BOXES);
+        }
         CubeStagedMicrokernel::admits(item)
     }
 

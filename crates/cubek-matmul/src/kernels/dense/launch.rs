@@ -5,15 +5,15 @@ use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::cube::MatmulCubeWrite;
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulRowsKind};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulRowsKind, MatmulSink};
 use cubek_std::Hardware;
 
 use crate::kernels::{
     MATMUL_TENSORS_READ_FOR_OTHER_ROWS, MatmulBlueprint, MatmulIndexTable, MatmulOutput,
-    MatmulRoutineProblem, MatmulTensors,
+    MatmulRoutineProblem, MatmulSinkOutput, MatmulTensors,
 };
 use cubecl::tile::{
-    Geometry, Launcher, TileTensorLaunch,
+    Launcher, TileTensorLaunch,
     kind::Write,
     launch::{Buffered, DestinationLaunch, SinkLaunch, Unbound},
 };
@@ -129,12 +129,15 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     }
 
     /// `lhs · rhs` on `client`'s device, prepared for `hw` at `settings` and for a sink the caller
-    /// binds afterwards ([`MatmulSinkLaunch`]). Nothing is compiled until the launch is.
+    /// binds afterwards, which reads the product as `sink` says ([`MatmulSinkLaunch`]). Nothing is
+    /// compiled until the launch is.
     ///
     /// # Errors
     ///
     /// What [`MatmulTensors::sink`] declines, and why `hw` cannot run the product at these
-    /// settings.
+    /// settings, among them
+    /// [`MATMUL_SINK_READS_WHOLE_BOXES`](cubek_microkernel::matmul::MATMUL_SINK_READS_WHOLE_BOXES)
+    /// from a routine whose cubes hand over no whole box.
     fn sink_launch_on(
         self,
         hw: &Hardware,
@@ -142,11 +145,12 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
         lhs: StoredTensor,
         rhs: StoredTensor,
         settings: &Self::Settings,
+        sink: MatmulSink,
     ) -> Result<MatmulSinkLaunch<Self, M, SM>, Decline>
     where
         Self: Sized,
     {
-        let tensors = MatmulTensors::sink(client, lhs, rhs, Self::ROWS_KIND)?;
+        let tensors = MatmulTensors::sink(client, lhs, rhs, Self::ROWS_KIND, sink)?;
         let (blueprint, grid) = Self::prepare(hw, &tensors.problem(), settings)?;
         MatmulSinkLaunch::new(self, tensors, blueprint, grid)
     }
@@ -259,7 +263,7 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
 /// settled ([`SinkLaunch::width`]), so the caller plans it around this launch before binding it.
 pub struct MatmulSinkLaunch<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM = ()> {
     routine: R,
-    tensors: MatmulTensors<Geometry>,
+    tensors: MatmulTensors<MatmulSinkOutput>,
     blueprint: MatmulBlueprint<M, SM>,
     grid: Grid,
     binding: MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>,
@@ -276,7 +280,7 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, S
     /// [`MatmulRoutine::bind_extras`].
     pub fn new(
         routine: R,
-        tensors: MatmulTensors<Geometry>,
+        tensors: MatmulTensors<MatmulSinkOutput>,
         blueprint: MatmulBlueprint<M, SM>,
         grid: Grid,
     ) -> Result<Self, Decline> {
@@ -319,7 +323,11 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> SinkLaunch for MatmulSin
     }
 
     fn elements(&self) -> usize {
-        self.tensors.out().shape().iter().product()
+        self.tensors.out().geometry.shape().iter().product()
+    }
+
+    fn launcher(&self) -> &Launcher {
+        &self.binding.launcher
     }
 
     fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
@@ -389,6 +397,7 @@ mod tests {
             zeros(&[4, 8]),
             zeros(&[8, 16]),
             MatmulRowsKind::Whole,
+            MatmulSink::Lines,
         )
         .expect("dense float operands");
 

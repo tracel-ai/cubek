@@ -14,6 +14,7 @@ use crate::kernels::{
 };
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Decline, SinkLaunchVisitor};
+use cubek_microkernel::matmul::MatmulSink;
 
 /// A routine at one of its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,38 +65,56 @@ impl MatmulRoutineSettings {
         }
     }
 
-    /// The routine at these settings, prepared on `call`'s inputs for a sink and handed to
-    /// `visitor` ([`MatmulRoutine::sink_launch_on`]): what a caller storing the product through a
-    /// sink of its own launches, once the caller's measurement named the routine.
-    pub fn sink_launch<V: SinkLaunchVisitor>(self, call: &MatmulCall, visitor: V) -> V::Output {
+    /// The routine at these settings, prepared on `call`'s inputs for a sink reading the product
+    /// as `sink` says and handed to `visitor` ([`MatmulRoutine::sink_launch_on`]): what a caller
+    /// storing the product through a sink of its own launches, once the caller's measurement named
+    /// the routine.
+    pub fn sink_launch<V: SinkLaunchVisitor>(
+        self,
+        call: &MatmulCall,
+        sink: MatmulSink,
+        visitor: V,
+    ) -> V::Output {
         match self {
             Self::UnitRegisters(settings) => {
-                sink_launch(UnitRegistersMatmulRoutine, call, &settings, visitor)
+                sink_launch(UnitRegistersMatmulRoutine, call, &settings, sink, visitor)
             }
             Self::PlaneShuffle(settings) => {
-                sink_launch(PlaneShuffleMatmulRoutine, call, &settings, visitor)
+                sink_launch(PlaneShuffleMatmulRoutine, call, &settings, sink, visitor)
             }
             Self::UnitWholeK(settings) => {
-                sink_launch(UnitWholeKMatmulRoutine, call, &settings, visitor)
+                sink_launch(UnitWholeKMatmulRoutine, call, &settings, sink, visitor)
             }
             Self::CubeShuffle(settings) => {
-                sink_launch(CubeShuffleMatmulRoutine, call, &settings, visitor)
+                sink_launch(CubeShuffleMatmulRoutine, call, &settings, sink, visitor)
             }
             Self::CubeStaged(settings) => {
-                sink_launch(CubeStagedMatmulRoutine, call, &settings, visitor)
+                sink_launch(CubeStagedMatmulRoutine, call, &settings, sink, visitor)
             }
-            Self::CubeStagedFiller(settings) => {
-                sink_launch(CubeStagedFillerMatmulRoutine, call, &settings, visitor)
-            }
-            Self::CubeStagedTmaStored(settings) => {
-                sink_launch(CubeStagedTmaStoredMatmulRoutine, call, &settings, visitor)
-            }
+            Self::CubeStagedFiller(settings) => sink_launch(
+                CubeStagedFillerMatmulRoutine,
+                call,
+                &settings,
+                sink,
+                visitor,
+            ),
+            Self::CubeStagedTmaStored(settings) => sink_launch(
+                CubeStagedTmaStoredMatmulRoutine,
+                call,
+                &settings,
+                sink,
+                visitor,
+            ),
             Self::CubeStagedWgmma(settings) => {
-                sink_launch(CubeStagedWgmmaMatmulRoutine, call, &settings, visitor)
+                sink_launch(CubeStagedWgmmaMatmulRoutine, call, &settings, sink, visitor)
             }
-            Self::HypercubeLastArrival(settings) => {
-                sink_launch(HypercubeLastArrivalMatmulRoutine, call, &settings, visitor)
-            }
+            Self::HypercubeLastArrival(settings) => sink_launch(
+                HypercubeLastArrivalMatmulRoutine,
+                call,
+                &settings,
+                sink,
+                visitor,
+            ),
         }
     }
 }
@@ -171,11 +190,13 @@ where
     )
 }
 
-/// `routine` at `settings` on `call`'s inputs, prepared for a sink and handed to `visitor`.
+/// `routine` at `settings` on `call`'s inputs, prepared for a sink reading the product as `sink`
+/// says and handed to `visitor`.
 fn sink_launch<R, M, SM, V>(
     routine: R,
     call: &MatmulCall,
     settings: &R::Settings,
+    sink: MatmulSink,
     visitor: V,
 ) -> V::Output
 where
@@ -189,6 +210,7 @@ where
         call.lhs.tensor.clone(),
         call.rhs.tensor.clone(),
         settings,
+        sink,
     ))
 }
 

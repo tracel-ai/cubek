@@ -550,7 +550,7 @@ impl CubeStagedMicrokernel {
             Some(_) => self.scratch.at_least_bouncing(true),
             None => Scratch::None,
         };
-        let bounces = merges || cut_short || item.destination == MatmulDestination::Sink;
+        let bounces = merges || cut_short || item.destination != MatmulDestination::Buffer;
         let scratch = match bounces {
             true => window,
             false => Scratch::None,
@@ -974,8 +974,9 @@ impl Microkernel for CubeStagedMicrokernel {
     ) {
         self.stage(cube_space)
             .require_runs(self.staged, self.plane.orders, vectorization);
+        // What the store asks of the output's width reads its destination, which the routine
+        // holds: the routine enqueues it ([`CubeStagedStore::vectorize`]).
         self.fill.vectorize(vectorization);
-        self.store.vectorize(vectorization);
         let innermost = self.plane.orders.innermost(MatmulOperand::Out);
         vectorization.require(VectorRequirement::Access {
             operand: MatmulOperand::Out,

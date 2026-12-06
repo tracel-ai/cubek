@@ -127,6 +127,14 @@ impl PackedProduct {
         }
     }
 
+    /// Its lhs and rhs, as a launch is handed them.
+    pub(crate) fn operands(&self, client: &Client) -> (StoredTensor, StoredTensor) {
+        (
+            self.stored(client, MatmulOperand::Lhs, self.lhs),
+            self.stored(client, MatmulOperand::Rhs, self.rhs),
+        )
+    }
+
     /// `count` `bf16` values in `[-1, 1)`.
     fn halves(count: usize) -> Vec<bf16> {
         (0..count)

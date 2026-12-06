@@ -1,3 +1,4 @@
+use crate::matmul::MATMUL_SINK_READS_WHOLE_BOXES;
 use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::MatmulCubeSpace;
 use crate::matmul::plane::{
@@ -440,6 +441,9 @@ impl Microkernel for CubeShuffleMicrokernel {
     /// ([`ROW_RHS_UNSUPPORTED`](Self::ROW_RHS_UNSUPPORTED)), or of a packed rhs on its
     /// block-split space, either way its words lie, which one of its planes admits.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
+        if !item.destination.takes_lines() {
+            return Err(MATMUL_SINK_READS_WHOLE_BOXES);
+        }
         let None = item.blocks else {
             let shuffle = PlaneShuffleMicrokernel::admits(item);
             return match PlaneFragmentMicrokernel::admits(item) {

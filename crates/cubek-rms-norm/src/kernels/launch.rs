@@ -4,10 +4,10 @@
 //! prepared.
 
 use crate::kernels::{RmsNormBinding, RmsNormBlueprint, RmsNormRoutineProblem, RmsNormTensors};
-use cubecl::tile::Geometry;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::SinkLaunch;
 use cubecl::tile::launch::{DestinationLaunch, Unbound};
+use cubecl::tile::{Geometry, Launcher};
 use cubek_std::routine::{Grid, Routine};
 
 /// A routine of this kind around microkernel `M`: it prepares an [`RmsNormBlueprint`] and
@@ -103,6 +103,10 @@ impl<R: RmsNormRoutine<M>, M> SinkLaunch for RmsNormRoutineSinkLaunch<R, M> {
 
     fn elements(&self) -> usize {
         self.tensors.out().shape().iter().product()
+    }
+
+    fn launcher(&self) -> &Launcher {
+        &self.binding.launcher
     }
 
     fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {

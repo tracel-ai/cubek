@@ -5,18 +5,20 @@ use crate::kernels::{
     MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, cube_order_name,
 };
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
     MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::{MatmulDestination, MatmulOperand, MatmulOperands, MatmulSink};
 use cubek_std::Hardware;
+use cubek_std::layout::stored::Packing;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{Grid, Routine};
 
@@ -27,9 +29,14 @@ use cubek_std::routine::{Grid, Routine};
 /// and one bulk copy stores it, clipped at the output's edge, every row of the box leaving whole
 /// ([`CubeStagedStore::Tma`]).
 ///
-/// Declined where its fill is, and where a descriptor cannot store the box
+/// A sink reading whole boxes ([`MatmulSink::WholeBoxes`]) takes each drained box out of shared
+/// memory instead of the engine.
+///
+/// Declined where its fill is, where a cube cannot hand its box whole
+/// ([`CubeStagedBoxDecline`](cubek_microkernel::matmul::cube::CubeStagedBoxDecline)), and, into a
+/// buffer, where a descriptor cannot store the box
 /// ([`CubeStagedTmaStoreDecline`](cubek_microkernel::matmul::cube::CubeStagedTmaStoreDecline)): an
-/// output a sink or one whose rows are one element wide, among others.
+/// output whose rows are one element wide, among others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedTmaStoredMatmulRoutine;
 
@@ -91,6 +98,75 @@ impl CubeStagedTmaStoredMatmulRoutine {
             settings(2),
         ));
         listed
+    }
+
+    /// The columns every box it lists on `hw` for inputs packed as `inputs` holds whole numbers
+    /// of: the greatest common divisor of their columns, the settings
+    /// [`block_scaled_settings`](Self::block_scaled_settings) lists where both inputs are packed,
+    /// its own [`settings`](Routine::settings) otherwise. `None` where it lists none, as on a
+    /// device with no bulk tensor copy.
+    ///
+    /// What a caller laying out a product's columns before any race chooses its column groups
+    /// by: whichever listed setting the race elects, its box holds whole groups dividing this.
+    ///
+    /// # Guarantees
+    ///
+    /// Read from the Hardware Properties alone. No listed setting's `prepare` declines a sink
+    /// reading whole boxes of `column_group` columns for the box's columns
+    /// ([`CubeStagedBoxDecline::GroupCut`](cubek_microkernel::matmul::cube::CubeStagedBoxDecline::GroupCut))
+    /// where `column_group` divides the answer.
+    pub fn whole_box_columns(
+        hw: &Hardware,
+        inputs: &MatmulOperands<Option<Packing>>,
+    ) -> Option<usize> {
+        let listed = match inputs.lhs.is_some() && inputs.rhs.is_some() {
+            true => Self.block_scaled_settings(hw),
+            false => Self::settings(hw),
+        };
+        // A product every listed box divides, its boxes landing in a buffer, or handed whole.
+        let extent = Self::PROBED_EXTENT;
+        let buffered = MatmulRoutineProblem::packed(
+            extent,
+            extent,
+            extent,
+            ElemType::Float(FloatKind::F16),
+            *inputs,
+        );
+        let whole = MatmulRoutineProblem {
+            destination: MatmulDestination::Sink(MatmulSink::WholeBoxes { column_group: 1 }),
+            ..buffered.clone()
+        };
+        listed
+            .iter()
+            .filter_map(|settings| {
+                // The probed product states none of the buffers the engines read, so where its
+                // own engine refuses it, its box is placed as the units fill it.
+                Self::prepare(hw, &whole, settings)
+                    .or_else(|_| {
+                        base::prepare_filled(
+                            hw,
+                            &buffered,
+                            &settings.microkernel,
+                            settings.cube_order,
+                            CubeStagedFill::BY_UNITS,
+                        )
+                    })
+                    .ok()
+            })
+            .map(|(blueprint, _)| blueprint.partitioning.columns() as usize)
+            .reduce(greatest_common_divisor)
+    }
+
+    /// The rows, columns and depth of the product [`whole_box_columns`](Self::whole_box_columns)
+    /// places the listed boxes on: a power of two every box divides.
+    const PROBED_EXTENT: usize = 8192;
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn greatest_common_divisor(a: usize, b: usize) -> usize {
+    match b {
+        0 => a,
+        _ => greatest_common_divisor(b, a % b),
     }
 }
 
