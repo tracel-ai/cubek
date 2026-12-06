@@ -9,6 +9,10 @@ pub const R: Dimension = ROWS;
 /// label of the matmul dimensions' first batch, which nothing in this family's space batches over:
 /// a label of cubek's, so no dimension it adds to the space a packed matrix binds over can take it.
 pub const H: Dimension = batch_dimension(0);
+/// The pair of runs a column of a row lies in, a run of the gate beside the same run of the up:
+/// `[gate | up]` rows are one pair, and their space leaves it out. The label of the matmul
+/// dimensions' second batch, which nothing in this family's space batches over.
+pub const C: Dimension = batch_dimension(1);
 /// The width of a half, which the output takes: the contraction of the product it feeds. A packed
 /// store states it as its blocks ([`RowStore::width_dimensions`]).
 pub const D: Dimension = WIDTH;
@@ -27,9 +31,15 @@ impl SwigluPartitioning {
     /// `space`, every dimension of the problem, partitioned with `inside` a cube's box, the rows
     /// stored as `store` says: the boxes of rows ride the grid's `x`, the most cubes a device
     /// spawns along any dimension, and the runs of a row its `y`.
+    ///
+    /// A space whose columns lie in pairs of runs ([`C`]) rides their pairs on the grid's `z`.
     pub fn new(space: Space, inside: Levels, store: RowStore) -> Self {
+        let cubes = match space.contains(C) {
+            true => vec![R, store.cut(), C],
+            false => vec![R, store.cut()],
+        };
         Self {
-            partitioning: Partitioning::new(space, inside.cubes(&[R, store.cut()]).build()),
+            partitioning: Partitioning::new(space, inside.cubes(&cubes).build()),
             store,
         }
     }

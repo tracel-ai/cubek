@@ -18,15 +18,18 @@ struct CubeSwigluCase {
     candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
     element: ElemType,
     rows: FusedRows,
+    /// Elements of a run of a pair: the half for `[gate | up]` rows.
+    run: usize,
 }
 
 impl core::fmt::Debug for CubeSwigluCase {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} {:?} at {:?}",
+            "{} {:?} run {} at {:?}",
             self.candidate.settings(),
             self.rows,
+            self.run,
             self.element
         )
     }
@@ -41,7 +44,7 @@ impl ScopeChecker for CubeSwiglu {
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let out = case
             .candidate
-            .launch(&case.rows.call(client, case.element))
+            .launch(&case.rows.call_in_runs(client, case.element, case.run))
             .unwrap_or_else(|why| panic!("{case:?} refused: {why:?}"));
         Ok(vec![Written {
             name: "out",
@@ -51,7 +54,7 @@ impl ScopeChecker for CubeSwiglu {
     }
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
-        vec![case.rows.reference(case.element)]
+        vec![case.rows.reference_in_runs(case.element, case.run)]
     }
 
     fn tolerance(&self, case: &Self::Case) -> f32 {
@@ -72,7 +75,32 @@ fn cube_routine_matches_the_reference() {
                     candidate: candidate.clone(),
                     element,
                     rows,
+                    run: rows.dim,
                 })
+            })
+        })
+        .collect();
+    CubeSwiglu.check(cases);
+}
+
+/// Rows laid out in pairs of runs of 32 gate as the same rows laid out `[gate | up]` do, the
+/// reference reading each pair's runs: at every setting, in both elements, over 300 rows of a
+/// prompt.
+#[test]
+fn a_swiglu_in_pair_runs_equals_one_in_halves() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let rows = FusedRows {
+        rows: 300,
+        dim: 1024,
+    };
+    let cases: Vec<_> = SwigluRoutineCandidate::list(CubeSwigluRoutine, &hw)
+        .into_iter()
+        .flat_map(|candidate| {
+            ELEMENTS.map(|element| CubeSwigluCase {
+                candidate: candidate.clone(),
+                element,
+                rows,
+                run: 32,
             })
         })
         .collect();
