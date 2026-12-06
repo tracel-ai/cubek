@@ -31,8 +31,9 @@ pub const GATED_PRODUCT_UNPREPARED: Decline = Decline::Unserved {
 /// The product is launched through its own prepared launch ([`SinkLaunch`]), prepared with
 /// [`sink`](Self::sink): each cube drains its box into shared memory and hands it over whole, and
 /// the cube's units gate it into its window of `half`, the product's partitioning folded along
-/// its columns. Each factor is rounded to the product's element first and gated in `f32`, as a
-/// product into a buffer then a SwiGLU over the same pairs of runs computes it.
+/// its columns. The box holds the product's output element, a packed product's `f32` among them;
+/// each factor is rounded to the half's element first and gated in `f32`, as a product written
+/// into a buffer of the half's element then a SwiGLU over the same pairs of runs computes it.
 #[derive(Debug, Clone)]
 pub struct GatedProduct {
     half: PlainTensor,
@@ -72,7 +73,6 @@ impl GatedProduct {
     ///
     /// - `product` was prepared with [`sink`](Self::sink) at this run, its columns lying in
     ///   pairs of runs.
-    /// - The half holds the product's output element.
     ///
     /// # Errors
     ///

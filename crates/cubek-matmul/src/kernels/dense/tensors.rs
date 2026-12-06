@@ -1509,7 +1509,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
         let rhs = match orders.rhs {
             BindingOrder::Stated => Self::tma_matrix(rhs, [(K, problem.k), (N, problem.n)], landed),
             BindingOrder::InBufferOrder => Self::tma_matrix(
-                &rhs.clone().in_buffer_order(),
+                &Self::unbatched(rhs).in_buffer_order(),
                 [(N, problem.n), (K, problem.k)],
                 landed,
             ),
@@ -1883,6 +1883,17 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
 
     /// `tensor`'s tensor map, a row-major matrix of `rows × columns` (each a dimension and its
     /// extent), its descriptor moving `landing`'s box of it.
+    /// `tensor`'s last two dims: the matrix an unbatched product's operand holds, its leading
+    /// dims, each of extent one, dropped.
+    fn unbatched(tensor: &PlainTensor) -> PlainTensor {
+        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+        let rank = shape.rank();
+        tensor.viewed(Metadata::new(
+            [shape[rank - 2], shape[rank - 1]],
+            [strides[rank - 2], strides[rank - 1]],
+        ))
+    }
+
     fn tma_matrix(
         tensor: &PlainTensor,
         [(rows, row_count), (columns, column_count)]: [(Dimension, usize); 2],

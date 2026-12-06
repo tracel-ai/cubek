@@ -45,36 +45,41 @@ pub struct SwigluPairsArg {
 }
 
 /// What [`SwigluPairsSink`] serves a kernel: the product's tile no store writes, and the half
-/// output over the folded partitioning.
+/// output over the folded partitioning. `E` is the product's output element, the one its box is
+/// drained in, which the half need not hold.
 #[derive(CubeType)]
-pub struct ServedSwigluPairs {
+pub struct ServedSwigluPairs<E: Numeric> {
     product: Tile,
     half: Tile,
     #[cube(comptime)]
     columns: Dimension,
     #[cube(comptime)]
     microkernel: CubeBoxedSwigluMicrokernel,
+    #[cube(comptime)]
+    _box: PhantomData<E>,
 }
 
-/// [`ServedSwigluPairs`] opened for a cube: where its box is gated into.
+/// [`ServedSwigluPairs`] opened for a cube: where its box, of `E`, is gated into.
 #[derive(CubeType)]
-pub struct OpenedSwigluPairs {
+pub struct OpenedSwigluPairs<E: Numeric> {
     half: Tile,
     #[cube(comptime)]
     columns: Dimension,
     #[cube(comptime)]
     microkernel: CubeBoxedSwigluMicrokernel,
+    #[cube(comptime)]
+    _box: PhantomData<E>,
 }
 
 #[cube]
 impl Destination for SwigluPairsSink {
     type Arg<E: Numeric> = SwigluPairsArg;
-    type Served<E: Numeric> = ServedSwigluPairs;
+    type Served<E: Numeric> = ServedSwigluPairs<E>;
 
     fn serve<E: Numeric, V: Size>(
         arg: &mut Self::Arg<E>,
         partitioning: &Partitioning,
-    ) -> ServedSwigluPairs {
+    ) -> ServedSwigluPairs<E> {
         let mut geometry = RuntimeGeometry::new();
         #[unroll]
         for dimension in 0..comptime!(arg.rank) {
@@ -91,28 +96,30 @@ impl Destination for SwigluPairsSink {
             Write::Replace,
         )
         .tile::<E>(comptime!(partitioning.levels().to_vec()));
-        ServedSwigluPairs {
+        ServedSwigluPairs::<E> {
             product,
             half: arg.half.tile_mut(&arg.folded),
             columns: comptime!(arg.columns),
             microkernel: comptime!(arg.microkernel),
+            _box: PhantomData,
         }
     }
 }
 
 #[cube]
-impl ServedDestination for ServedSwigluPairs {
-    type Opened = OpenedSwigluPairs;
+impl<E: Numeric> ServedDestination for ServedSwigluPairs<E> {
+    type Opened = OpenedSwigluPairs<E>;
 
     fn tile(&self) -> Tile {
         self.product.clone()
     }
 
-    fn open(&self, _owner: &Region, _sum: &Tile) -> OpenedSwigluPairs {
-        OpenedSwigluPairs {
+    fn open(&self, _owner: &Region, _sum: &Tile) -> OpenedSwigluPairs<E> {
+        OpenedSwigluPairs::<E> {
             half: self.half.clone(),
             columns: comptime!(self.columns),
             microkernel: comptime!(self.microkernel),
+            _box: PhantomData,
         }
     }
 
@@ -120,7 +127,7 @@ impl ServedDestination for ServedSwigluPairs {
 }
 
 #[cube]
-impl OpenedDestination for OpenedSwigluPairs {
+impl<E: Numeric> OpenedDestination for OpenedSwigluPairs<E> {
     /// `sum`, the box its cube drained whole into shared memory, gated into the half at the box's
     /// place folded along its columns. The cube meets before reading it
     /// ([`cube_boxed_swiglu_microkernel`]).
@@ -128,7 +135,7 @@ impl OpenedDestination for OpenedSwigluPairs {
         let window = self
             .half
             .at(&at.folded_along(comptime!(self.columns), 2usize));
-        cube_boxed_swiglu_microkernel(sum, &window, comptime!(self.microkernel));
+        cube_boxed_swiglu_microkernel::<E>(sum, &window, comptime!(self.microkernel));
     }
 
     /// The cube meets again, so nothing writes the box before every unit has read it.

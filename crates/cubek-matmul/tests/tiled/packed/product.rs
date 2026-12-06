@@ -14,6 +14,7 @@ use cubek_matmul::kernels::MatmulRoutine;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
 use cubek_std::Hardware;
+use cubek_std::layout::tile_order::TileWords;
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataVec};
 use half::bf16;
@@ -38,6 +39,14 @@ pub(crate) enum Stored {
     PackedViewedTransposed { format: PackedFormat, seed: usize },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
+    /// A rhs packed along `k` in NVFP4, seeded by `seed`, laid in tile order as a writer lays a
+    /// model's weight for this device's readers: its words as `words` says, in tiles of `tile`,
+    /// `(k, rows)` ([`PackedSlabs::in_tile_order`]).
+    Nvfp4InTileOrder {
+        seed: usize,
+        words: TileWords,
+        tile: (usize, usize),
+    },
 }
 
 /// `m × n`, `k` deep, of two operands stored as stated, written in `bf16`.
@@ -175,6 +184,10 @@ impl PackedProduct {
                 Self::viewed_transposed(client, matrix, self.k)
             }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
+            Stored::Nvfp4InTileOrder { seed, words, tile } => {
+                PackedSlabs::new(client, self.spec(operand, PackedFormat::Nvfp4, seed))
+                    .in_tile_order(client, words, tile)
+            }
         }
     }
 
@@ -214,6 +227,9 @@ impl PackedProduct {
                 Stored::Packed { format, seed } | Stored::PackedViewedTransposed { format, seed },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
+            (Stored::Nvfp4InTileOrder { seed, .. }, _) => {
+                HostOperand::Packed(self.spec(operand, PackedFormat::Nvfp4, seed).dequantized())
+            }
         }
     }
 
