@@ -41,6 +41,7 @@ impl SwigluLaunch {
         let item = SwigluWorkItem {
             element,
             dim,
+            run: dim,
             store: RowStore::Plain,
         };
         let microkernel = CubeSwigluMicrokernel::best(hw, &item, settings)?;

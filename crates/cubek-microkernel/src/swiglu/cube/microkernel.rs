@@ -10,7 +10,8 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// write through one store, straight or staged and encoded as `stage` says.
 ///
 /// A unit's lines are `unit + i · units`; where the units do not divide the run, a unit's last
-/// one lies past it and is neither read nor written.
+/// one lies past it and is neither read nor written. The input lays `halves_apart` lines of the
+/// gate before the next of the up: the whole run where the row is one pair.
 #[cube]
 pub fn cube_swiglu_microkernel<E: Float, N: Size>(
     cube: &Region,
@@ -20,7 +21,11 @@ pub fn cube_swiglu_microkernel<E: Float, N: Size>(
     #[comptime] stage: CubeStage,
 ) {
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
-    let (units, run_lines) = comptime!((microkernel.units, microkernel.run_lines));
+    let (units, run_lines, apart) = comptime!((
+        microkernel.units,
+        microkernel.run_lines,
+        microkernel.halves_apart,
+    ));
     let unrolled = microkernel.unrolled();
 
     for group in cube {
@@ -36,7 +41,11 @@ pub fn cube_swiglu_microkernel<E: Float, N: Size>(
         for i in 0..microkernel.lines_per_unit() {
             let line = unit + i * units;
             if run_lines.is_multiple_of(units) || line < run_lines {
-                let (gate, up) = (halves.read(line), halves.read(line + run_lines));
+                let mut at = line;
+                if comptime!(apart != run_lines) {
+                    at = (line / apart) * comptime!(2 * apart) + line % apart;
+                }
+                let (gate, up) = (halves.read(at), halves.read(at + apart));
                 run_out.write::<E, N>(line, gated::<E, N>(gate, up));
             }
         }

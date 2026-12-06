@@ -4,17 +4,19 @@ use crate::kernels::{SwigluBlueprint, SwigluRoutineProblem};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::layout::PhysicalAxisMap;
+use cubecl::tile::{Dimension, Projection, TileTensorLaunch};
 use cubecl::tile::{Launcher, launch::Bound};
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
 use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::swiglu::SwigluOperands;
+use cubek_microkernel::swiglu::{C, D, H, J, R, SwigluOperands};
 use cubek_std::Hardware;
 use cubek_std::layout::is_dense;
+use cubek_std::matmul_dimensions::KI;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
 
 /// What a launch of this kind declines before preparing anything: rows that are not floats.
@@ -34,12 +36,11 @@ pub const SWIGLU_RUN_NOT_PAIRS: Decline = Decline::Unserved {
     why: "the fused rows lie in pairs of runs, each run a divisor of the half",
 };
 
-/// What a launch into an output stored in tiles or encoded declines: rows in pairs of runs
-/// narrower than the half. Such an output states a row as one column axis, which the pairs do not
-/// split.
-pub const SWIGLU_PAIR_RUNS_INTO_ROWS: Decline = Decline::Unserved {
-    why: "an output stored in tiles or encoded takes the gate of [gate | up] rows only, one pair \
-          a row",
+/// What a launch into a packed output declines: rows in pairs of runs that are not whole blocks
+/// of its scheme. The input states a run's width in the blocks the output's row is stated in, so
+/// a block lies inside one run.
+pub const SWIGLU_RUN_NOT_WHOLE_BLOCKS: Decline = Decline::Unserved {
+    why: "rows in pairs of runs encoded into packed blocks take runs of whole blocks",
 };
 
 /// What a launch into a buffer its caller allocated declines: an output of another shape or
@@ -52,11 +53,13 @@ pub const SWIGLU_OUTPUT_UNREAD: Decline = Decline::Unserved {
 ///
 /// The fused rows are read as dense rows starting on a whole read of the device, as a
 /// projection's fresh output is, and copied into dense ones ([`PlainTensor::into_dense_at`])
-/// otherwise, and bound as `[r, c, h, d]`: pair `c` of runs of `run` elements, its gate at
-/// `h = 0` and its up at `h = 1`, a run apart; `[gate | up]` rows are one pair, bound `[r, h, d]`
-/// as the halves, a half `d` elements apart. The up half is a stride of the one binding, never a view
-/// starting inside the buffer, which a runtime binds only at its own offset alignment. So the
-/// input binds at the one width a dense run of `d` does ([`SwigluWorkItem::width`]), which is the
+/// otherwise, and bound as `[r, h, d]`: the gate at `h = 0` and the up at `h = 1`. `[gate | up]`
+/// rows are one pair, a half `d` elements apart. Rows in pairs of runs of `run` are the view
+/// `[r, c, h, j]` of the buffer, pair `c` of runs, its gate and up a run apart, whose `c` and `j`
+/// are stored pieces of `d` (`d = c · run + j`), so the output, whichever it is, is bound as for
+/// `[gate | up]` rows: it never sees the pairs. The up half is a stride of the one binding, never
+/// a view starting inside the buffer, which a runtime binds only at its own offset alignment. So
+/// the input binds at the one width its work item does ([`SwigluWorkItem::width`]), which is the
 /// width a tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`SwigluOutputBuffer`] the launch allocates, dense in the input's shape
@@ -134,7 +137,7 @@ impl SwigluTensors {
         let (launcher, input) = self.bind_input(blueprint, grid)?;
         let out = launcher
             .arg(self.out.rows.binding.clone(), self.problem.element)
-            .dimensions(&self.problem.out_dimensions())
+            .dimensions(&[R, D])
             .vectorize(blueprint.width)
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?;
@@ -193,17 +196,23 @@ impl SwigluTensors<EncodedRows> {
     ///
     /// # Errors
     ///
-    /// As [`SwigluTensors::new`], [`SWIGLU_PAIR_RUNS_INTO_ROWS`], and what [`EncodedRows::new`]
-    /// declines of `out`.
+    /// As [`SwigluTensors::new`], what [`EncodedRows::new`] declines of `out`, and
+    /// [`SWIGLU_RUN_NOT_WHOLE_BLOCKS`].
     pub fn encoded(
         client: &Client,
         both: PlainTensor,
         run: usize,
         out: StoredTensor,
     ) -> Result<Self, Decline> {
-        let shape = SwigluInput::admit_in_halves(client, &both, run)?;
+        let shape = SwigluInput::admit(client, &both, run)?;
         let [rows, dim] = rows_and_dim(&shape);
         let out = EncodedRows::new(out, rows, dim)?;
+        if let RowStore::Packed { block, .. } = out.store()
+            && pairs_of(dim, run) > 1
+            && !run.is_multiple_of(block)
+        {
+            return Err(SWIGLU_RUN_NOT_WHOLE_BLOCKS);
+        }
         let input = SwigluInput::new(client, both, shape, run);
         let (placement, store) = (Placement::dense_rows(input.dim), out.store());
         Ok(input.with_out(out, placement, store))
@@ -237,15 +246,14 @@ impl SwigluTensors<TiledRows> {
     ///
     /// # Errors
     ///
-    /// As [`SwigluTensors::new`], [`SWIGLU_PAIR_RUNS_INTO_ROWS`], and what [`TiledRows::new`]
-    /// declines of `out`.
+    /// As [`SwigluTensors::new`], and what [`TiledRows::new`] declines of `out`.
     pub fn tiled(
         client: &Client,
         both: PlainTensor,
         run: usize,
         out: PlainTensor,
     ) -> Result<Self, Decline> {
-        let shape = SwigluInput::admit_in_halves(client, &both, run)?;
+        let shape = SwigluInput::admit(client, &both, run)?;
         let [rows, dim] = rows_and_dim(&shape);
         let out = TiledRows::new(out, rows, dim, both.elem)?;
         let input = SwigluInput::new(client, both, shape, run);
@@ -300,15 +308,72 @@ impl<Out> SwigluTensors<Out> {
                 partitioning.as_tile().space().clone(),
             )
         })?;
-        let leading = self.problem.input_dimensions();
-        let (meta, dimensions) = self.problem.store.restated(&self.input.meta(), &leading);
-        let input = launcher
-            .arg(self.input.bound_as(meta), self.problem.element)
-            .dimensions(&dimensions)
-            .vectorize(blueprint.width)
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
+        let store = self.problem.store;
+        let input = match self.problem.pairs() {
+            1 => {
+                let (meta, dimensions) = store.restated(&self.input.meta(), &[R, H]);
+                launcher
+                    .arg(self.input.bound_as(meta), self.problem.element)
+                    .dimensions(&dimensions)
+                    .vectorize(blueprint.width)
+                    .build()
+            }
+            pairs => {
+                let (meta, projection) = self.pairs_bound(pairs);
+                launcher
+                    .arg(self.input.bound_as(meta), self.problem.element)
+                    .gathered(projection)
+                    .vectorize(blueprint.width)
+                    .build()
+            }
+        }
+        .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok((launcher, input))
+    }
+
+    /// The fused rows in `pairs` pairs of runs, as a view of their dense buffer, and the
+    /// projection that reads them as `[r, d, h]`: `[rows, pairs, 2, run]`, or, packed,
+    /// `[rows, pairs, 2, run / block, block]`, each axis one dimension, the pair's `c` and the
+    /// run's `j` stored pieces of the dimension the store cuts a row along ([`RowStore::cut`]),
+    /// `d = c · run + j`. A plain buffer read in its stored pieces names its dimensions in the
+    /// order of their first axes, so the half comes after the row's width, and lines run along
+    /// its innermost axis only where that axis is the last dimension: a packed store's position
+    /// inside a block. A plain or scaled store's pairs are read a value a line
+    /// ([`SwigluWorkItem::input_line_elements`]).
+    ///
+    /// [`SwigluWorkItem::input_line_elements`]: cubek_microkernel::swiglu::SwigluWorkItem::input_line_elements
+    ///
+    /// # Assumptions
+    ///
+    /// The fused rows are dense; a packed store's run is whole blocks, as
+    /// [`SwigluTensors::encoded`] checks.
+    fn pairs_bound(&self, pairs: usize) -> (Metadata, Projection) {
+        let store = self.problem.store;
+        let (rows, dim, run) = (self.problem.rows, self.problem.dim, self.problem.run);
+        let (meta, physical, inside) = match store {
+            RowStore::Packed { block, .. } => (
+                Metadata::new(
+                    [rows, pairs, 2, run / block, block],
+                    [2 * dim, 2 * run, run, block, 1],
+                ),
+                vec![R, C, H, J, KI],
+                run / block,
+            ),
+            RowStore::Plain | RowStore::Scaled => (
+                Metadata::new([rows, pairs, 2, run], [2 * dim, 2 * run, run, 1]),
+                vec![R, C, H, J],
+                run,
+            ),
+        };
+        // The pair and the run adjacent, so they flatten into the row's width, the half after.
+        let logical: Vec<Dimension> = [R, C, J, H]
+            .into_iter()
+            .chain(physical[4..].iter().copied())
+            .collect();
+        let axes: Vec<PhysicalAxisMap> = physical.iter().map(|&d| PhysicalAxisMap::of(d)).collect();
+        let projection =
+            Projection::new(&logical, &axes).flattened(store.cut(), &[(C, pairs), (J, inside)]);
+        (meta, projection)
     }
 }
 
@@ -412,23 +477,6 @@ impl SwigluInput {
         }
     }
 
-    /// [`admit`](Self::admit), for an output that takes one pair a row: `run` the half.
-    ///
-    /// # Errors
-    ///
-    /// As [`admit`](Self::admit), and [`SWIGLU_PAIR_RUNS_INTO_ROWS`].
-    fn admit_in_halves(
-        client: &Client,
-        both: &PlainTensor,
-        run: usize,
-    ) -> Result<Vec<usize>, Decline> {
-        let shape = Self::admit(client, both, run)?;
-        match rows_and_dim(&shape)[1] == run {
-            true => Ok(shape),
-            false => Err(SWIGLU_PAIR_RUNS_INTO_ROWS),
-        }
-    }
-
     /// The tensors of the gate of these rows into `out`, a contiguous buffer in the input's shape
     /// at half its width.
     ///
@@ -436,11 +484,8 @@ impl SwigluInput {
     ///
     /// `out` takes the gate's shape and the input's element.
     fn into_contiguous(self, out: TensorHandle) -> SwigluTensors {
-        let meta = match pairs_of(self.dim, self.run) {
-            1 => Metadata::new([self.rows, self.dim], [self.dim, 1]),
-            pairs => Metadata::new([self.rows, pairs, self.run], [self.dim, self.run, 1]),
-        };
-        let rows = PlainTensor::of_handle(out.clone()).viewed(meta);
+        let rows = PlainTensor::of_handle(out.clone())
+            .viewed(Metadata::new([self.rows, self.dim], [self.dim, 1]));
         let placement = Placement::from(&rows);
         self.with_out(
             SwigluOutputBuffer { handle: out, rows },

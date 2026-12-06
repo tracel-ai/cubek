@@ -21,7 +21,7 @@ use crate::swiglu::{F32, FusedRows};
 /// without it decode a long way off the gate, and at least the gate's largest magnitude (below
 /// 16) over the largest `e2m1` value times the largest `ue4m3` scale (6 · 448), as the launch
 /// assumes.
-const TENSOR_SCALE: f32 = 1.0 / 64.0;
+pub(crate) const TENSOR_SCALE: f32 = 1.0 / 64.0;
 
 /// The largest error left, each value measured in its block's largest magnitude over six. A code
 /// from one up is off by at most half its step of the grid, a quarter of itself; below one it is
@@ -77,7 +77,7 @@ impl core::fmt::Debug for EncodedCase {
 struct EncodedSwiglu;
 
 /// `out` as the encoded output a launch takes.
-fn stored(out: &Nvfp4Out) -> StoredTensor {
+pub(crate) fn stored(out: &Nvfp4Out) -> StoredTensor {
     StoredTensor::new(
         PlainTensor::of_handle(out.words.clone()),
         PlainTensor::of_handle(out.scales.clone()),

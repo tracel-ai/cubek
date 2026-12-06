@@ -55,15 +55,24 @@ impl FusedRows {
         self.call_in_runs(client, element, self.dim)
     }
 
-    /// The rows uploaded as `element`, laid out in pairs of runs of `run`.
+    /// The same rows uploaded as `element`, laid out in pairs of runs of `run`: the gate and the
+    /// up of [`call`](Self::call), each run of a half moved beside the same run of the other, so
+    /// both gate alike.
     pub(crate) fn call_in_runs(
         &self,
         client: &Client,
         element: ElemType,
         run: usize,
     ) -> SwigluCall {
-        let values = (0..self.rows * 2 * self.dim).map(Self::wobble).collect();
-        let handle = TestInput::builder(client.clone(), shape![self.rows, 2 * self.dim])
+        let row = 2 * self.dim;
+        let values = (0..self.rows * row)
+            .map(|i| {
+                let column = i % row;
+                let (pair, half, j) = (column / (2 * run), column / run % 2, column % run);
+                Self::wobble(i - column + half * self.dim + pair * run + j)
+            })
+            .collect();
+        let handle = TestInput::builder(client.clone(), shape![self.rows, row])
             .dtype(element)
             .custom(values)
             .generate_without_host_data();
@@ -76,12 +85,6 @@ impl FusedRows {
 
     /// `silu(gate) · up` of each row's halves, both as `element` holds them, in `f64`.
     pub(crate) fn reference(&self, element: ElemType) -> HostData {
-        self.reference_in_runs(element, self.dim)
-    }
-
-    /// [`reference`](Self::reference) of rows laid out in pairs of runs of `run`: output column
-    /// `d` gates column `(d / run) · 2 · run + d % run` by the column `run` further.
-    pub(crate) fn reference_in_runs(&self, element: ElemType, run: usize) -> HostData {
         let at = |i: usize| {
             let value = Self::wobble(i);
             match element {
@@ -92,9 +95,8 @@ impl FusedRows {
         let mut out = Vec::with_capacity(self.rows * self.dim);
         for row in 0..self.rows {
             for d in 0..self.dim {
-                let gate_column = (d / run) * 2 * run + d % run;
-                let gate = at(row * 2 * self.dim + gate_column);
-                let up = at(row * 2 * self.dim + gate_column + run);
+                let gate = at(row * 2 * self.dim + d);
+                let up = at(row * 2 * self.dim + self.dim + d);
                 out.push((gate / (1.0 + (-gate).exp()) * up) as f32);
             }
         }

@@ -1,11 +1,11 @@
 //! The problem a routine computes.
 
 use cubecl::ir::ElemType;
+use cubecl::tile::Space;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::swiglu::{C, D, H, R, SwigluOperands, SwigluWorkItem};
+use cubek_microkernel::swiglu::{H, R, SwigluOperands, SwigluWorkItem};
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
 use cubek_std::routine::EstimatedProblem;
 
@@ -36,11 +36,12 @@ impl SwigluRoutineProblem {
         self.rows == 0 || self.dim == 0
     }
 
-    /// What every microkernel of this problem is handed: a pair's run, which its runs divide.
+    /// What every microkernel of this problem is handed.
     pub fn work_item(&self) -> SwigluWorkItem {
         SwigluWorkItem {
             element: self.element,
-            dim: self.run,
+            dim: self.dim,
+            run: self.run,
             store: self.store,
         }
     }
@@ -50,42 +51,13 @@ impl SwigluRoutineProblem {
         crate::kernels::tensors::pairs_of(self.dim, self.run)
     }
 
-    /// The pairs of runs as a dimension of the space, at its extent, or none for one pair, which
-    /// leaves `[gate | up]` rows' space as it was.
-    pub fn pair_dimensions(&self) -> Vec<(Dimension, usize)> {
-        match self.pairs() {
-            1 => vec![],
-            pairs => vec![(C, pairs)],
-        }
-    }
-
-    /// The dimensions of the fused rows before a row's run: the rows, the pairs where there are
-    /// several, and the halves of a pair.
-    pub fn input_dimensions(&self) -> Vec<Dimension> {
-        let pairs = self
-            .pair_dimensions()
-            .into_iter()
-            .map(|(dimension, _)| dimension);
-        [R].into_iter().chain(pairs).chain([H]).collect()
-    }
-
-    /// The dimensions of a dense output, its rows by a run of the pairs where there are several.
-    pub fn out_dimensions(&self) -> Vec<Dimension> {
-        let pairs = self
-            .pair_dimensions()
-            .into_iter()
-            .map(|(dimension, _)| dimension);
-        [R].into_iter().chain(pairs).chain([D]).collect()
-    }
-
     /// Every dimension of the problem at its extent, its rows and its width as the store states
     /// them: what a routine partitions.
     pub fn space(&self) -> Space {
         let dimensions = [
             self.store.rows_dimensions(self.rows),
-            self.pair_dimensions(),
             vec![(H, 2)],
-            self.store.width_dimensions(self.run),
+            self.store.width_dimensions(self.dim),
         ]
         .concat();
         Space::new(&dimensions)

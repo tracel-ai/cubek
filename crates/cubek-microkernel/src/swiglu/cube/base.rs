@@ -30,6 +30,9 @@ pub struct CubeSwigluMicrokernel {
     pub units: usize,
     /// The width the operands bind at ([`SwigluWorkItem::width`]), which the run is counted in.
     pub width: usize,
+    /// Lines of one half a run's input lays before the next lines of the other half: the whole
+    /// run where the row is one pair, its halves apart ([`SwigluWorkItem::interleaved_lines`]).
+    pub halves_apart: usize,
 }
 
 /// How many units share a run, and how many lines each of them takes.
@@ -159,6 +162,7 @@ impl Microkernel for CubeSwigluMicrokernel {
             run_lines,
             units: units.min(power_below(run_lines)),
             width,
+            halves_apart: item.interleaved_lines(width).unwrap_or(run_lines),
         })
     }
 
