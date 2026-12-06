@@ -20,7 +20,6 @@ pub fn quantize(
     }
 }
 
-#[allow(dead_code)]
 pub fn dequantize(
     bytes: &[u8],
     shape: &[usize],
@@ -98,7 +97,6 @@ fn rounds_to_integers(quant: QuantValue) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn dequantized_values(
     quantized: &[f32],
     scales: &[f32],
@@ -135,7 +133,6 @@ fn encode_native(quantized: &[f32], value: QuantValue) -> Vec<u8> {
     }
 }
 
-#[allow(dead_code)]
 fn decode_native(bytes: &[u8], value: QuantValue) -> Vec<f32> {
     match value {
         QuantValue::Q8F | QuantValue::Q8S => bytes.iter().map(|&b| b as i8 as f32).collect(),
@@ -214,7 +211,6 @@ fn field_code(q: f32, value: QuantValue) -> u32 {
 
 /// Inverse of [`encode_packed_u32`]: unpack each `u32` into `num_quants` quant values, matching
 /// `unpack_cast_u32`.
-#[allow(dead_code)]
 fn decode_packed_u32(bytes: &[u8], scheme: &QuantScheme) -> Vec<f32> {
     let size_quant = scheme.size_bits_value();
     let num_quants = scheme.num_quants();

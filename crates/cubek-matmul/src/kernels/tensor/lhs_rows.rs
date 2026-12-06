@@ -74,8 +74,9 @@ impl From<&TiledRows> for Placement {
 }
 
 /// A `[rows, width]` matrix a producer encodes its rows into, as the lhs of a product reads it:
-/// packed under one level of block scales along each row ([`RowStore::Packed`]), or 8-bit floats
-/// under one scale a row ([`RowStore::Scaled`]), in rows or in the tiles its binding states.
+/// packed under block scales along each row, under at most one scale over the whole matrix
+/// ([`RowStore::Packed`]), or 8-bit floats under one scale a row ([`RowStore::Scaled`]), in rows
+/// or in the tiles its binding states.
 #[derive(Debug, Clone)]
 pub struct EncodedRows {
     encoded: StoredTensor,
@@ -85,6 +86,13 @@ pub struct EncodedRows {
 impl EncodedRows {
     /// `out`, a quantized matrix of `rows` rows of `width` elements over the product's lhs
     /// dimensions (`[M, K]`).
+    ///
+    /// # Assumptions
+    ///
+    /// Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
+    /// at least the rows' largest magnitude over the largest value its format holds times the
+    /// largest block scale (6 · 448 for NVFP4): the producer reads it and never writes it
+    /// ([`RowStore::packed`]).
     ///
     /// # Errors
     ///
