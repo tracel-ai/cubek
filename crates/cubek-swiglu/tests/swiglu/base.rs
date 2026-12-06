@@ -50,8 +50,18 @@ impl FusedRows {
         ]
     }
 
-    /// The rows uploaded as `element`.
+    /// The rows uploaded as `element`, laid out `[gate | up]`.
     pub(crate) fn call(&self, client: &Client, element: ElemType) -> SwigluCall {
+        self.call_in_runs(client, element, self.dim)
+    }
+
+    /// The rows uploaded as `element`, laid out in pairs of runs of `run`.
+    pub(crate) fn call_in_runs(
+        &self,
+        client: &Client,
+        element: ElemType,
+        run: usize,
+    ) -> SwigluCall {
         let values = (0..self.rows * 2 * self.dim).map(Self::wobble).collect();
         let handle = TestInput::builder(client.clone(), shape![self.rows, 2 * self.dim])
             .dtype(element)
@@ -60,11 +70,18 @@ impl FusedRows {
         SwigluCall {
             client: client.clone(),
             both: PlainTensor::of_handle(handle),
+            run,
         }
     }
 
     /// `silu(gate) · up` of each row's halves, both as `element` holds them, in `f64`.
     pub(crate) fn reference(&self, element: ElemType) -> HostData {
+        self.reference_in_runs(element, self.dim)
+    }
+
+    /// [`reference`](Self::reference) of rows laid out in pairs of runs of `run`: output column
+    /// `d` gates column `(d / run) · 2 · run + d % run` by the column `run` further.
+    pub(crate) fn reference_in_runs(&self, element: ElemType, run: usize) -> HostData {
         let at = |i: usize| {
             let value = Self::wobble(i);
             match element {
@@ -75,8 +92,9 @@ impl FusedRows {
         let mut out = Vec::with_capacity(self.rows * self.dim);
         for row in 0..self.rows {
             for d in 0..self.dim {
-                let gate = at(row * 2 * self.dim + d);
-                let up = at(row * 2 * self.dim + self.dim + d);
+                let gate_column = (d / run) * 2 * run + d % run;
+                let gate = at(row * 2 * self.dim + gate_column);
+                let up = at(row * 2 * self.dim + gate_column + run);
                 out.push((gate / (1.0 + (-gate).exp()) * up) as f32);
             }
         }

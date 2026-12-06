@@ -1,21 +1,25 @@
 //! The problem a routine computes.
 
 use cubecl::ir::ElemType;
-use cubecl::tile::Space;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::swiglu::{H, R, SwigluOperands, SwigluWorkItem};
+use cubek_microkernel::swiglu::{C, D, H, R, SwigluOperands, SwigluWorkItem};
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[r] = silu(gate[r]) ⊙ up[r]` over `rows` rows of `dim` elements, the gate and the up the
-/// two halves of each fused row, as the host describes it.
+/// two halves of each fused row, as the host describes it: each fused row lies in pairs of runs of
+/// `run` elements, a run of the gate then the same run of the up, `[gate | up]` being one pair,
+/// `run = dim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwigluRoutineProblem {
     pub rows: usize,
     /// The width of a half, which the output takes.
     pub dim: usize,
+    /// Elements of a run of a pair: `dim` for `[gate | up]` rows, and a divisor of it otherwise.
+    pub run: usize,
     /// The element every operand is stored in.
     pub element: ElemType,
     /// The alignment of each operand's buffer in elements, over the dimensions this kind names.
@@ -32,13 +36,46 @@ impl SwigluRoutineProblem {
         self.rows == 0 || self.dim == 0
     }
 
-    /// What every microkernel of this problem is handed.
+    /// What every microkernel of this problem is handed: a pair's run, which its runs divide.
     pub fn work_item(&self) -> SwigluWorkItem {
         SwigluWorkItem {
             element: self.element,
-            dim: self.dim,
+            dim: self.run,
             store: self.store,
         }
+    }
+
+    /// Pairs of runs a fused row holds: one for `[gate | up]` rows.
+    pub fn pairs(&self) -> usize {
+        crate::kernels::tensors::pairs_of(self.dim, self.run)
+    }
+
+    /// The pairs of runs as a dimension of the space, at its extent, or none for one pair, which
+    /// leaves `[gate | up]` rows' space as it was.
+    pub fn pair_dimensions(&self) -> Vec<(Dimension, usize)> {
+        match self.pairs() {
+            1 => vec![],
+            pairs => vec![(C, pairs)],
+        }
+    }
+
+    /// The dimensions of the fused rows before a row's run: the rows, the pairs where there are
+    /// several, and the halves of a pair.
+    pub fn input_dimensions(&self) -> Vec<Dimension> {
+        let pairs = self
+            .pair_dimensions()
+            .into_iter()
+            .map(|(dimension, _)| dimension);
+        [R].into_iter().chain(pairs).chain([H]).collect()
+    }
+
+    /// The dimensions of a dense output, its rows by a run of the pairs where there are several.
+    pub fn out_dimensions(&self) -> Vec<Dimension> {
+        let pairs = self
+            .pair_dimensions()
+            .into_iter()
+            .map(|(dimension, _)| dimension);
+        [R].into_iter().chain(pairs).chain([D]).collect()
     }
 
     /// Every dimension of the problem at its extent, its rows and its width as the store states
@@ -46,8 +83,9 @@ impl SwigluRoutineProblem {
     pub fn space(&self) -> Space {
         let dimensions = [
             self.store.rows_dimensions(self.rows),
+            self.pair_dimensions(),
             vec![(H, 2)],
-            self.store.width_dimensions(self.dim),
+            self.store.width_dimensions(self.run),
         ]
         .concat();
         Space::new(&dimensions)
@@ -85,6 +123,7 @@ impl SwigluRoutineProblem {
         Self {
             rows,
             dim,
+            run: dim,
             element,
             elem_alignments: SwigluOperands {
                 input: ElemAlignment::new(&[rows, 2, dim], &[2 * dim, dim, 1]),

@@ -165,8 +165,14 @@ impl Routine for CubeSwigluRoutine {
             },
         );
         let groups = settings.groups_of(hw, &microkernel, problem, staged);
+        let one_pair = problem
+            .pair_dimensions()
+            .into_iter()
+            .map(|(dimension, _)| (dimension, 1));
         let run_box = [
-            vec![(R, 1), (H, 2)],
+            vec![(R, 1)],
+            one_pair.collect(),
+            vec![(H, 2)],
             store.width_dimensions(microkernel.run()),
         ]
         .concat();
