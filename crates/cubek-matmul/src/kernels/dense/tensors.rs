@@ -4,7 +4,7 @@ use crate::kernels::{
     GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
     MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
-    MatmulRoutineProblem, MatmulView, TablePlacement,
+    MatmulRoutineProblem, MatmulSinkOutput, MatmulView, TablePlacement,
 };
 use core::marker::PhantomData;
 use cubecl::client::Client;
@@ -21,11 +21,11 @@ use cubecl::tile::{
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
-use cubek_microkernel::matmul::MatmulStage;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRowsKind,
     MatmulWorkItem,
 };
+use cubek_microkernel::matmul::{MatmulSink, MatmulStage};
 use cubek_std::MatrixLayout;
 use cubek_std::launch::tma::{swizzle_span_bytes, tma_meta_tiled, tma_operand, tma_store_operand};
 use cubek_std::layout::BindingOrder;
@@ -137,7 +137,7 @@ pub const MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED: Decline = Decline::Unserved 
 
 /// The tensors of one product, the output among them, from which the problem they state is read
 /// ([`problem`](Self::problem)). `Out` is where
-/// the product goes: a [`MatmulOutputBuffer`] the launch allocates, or a [`Geometry`] the caller
+/// the product goes: a [`MatmulOutputBuffer`] the launch allocates, or a [`MatmulSinkOutput`] the caller
 /// binds, and each binds and hands back its output its own way.
 ///
 /// How a launch holds the rows ([`MatmulRowsKind`]) is applied here, once, as views over the
@@ -384,10 +384,12 @@ impl MatmulTensors {
     }
 }
 
-impl MatmulTensors<Geometry> {
+impl MatmulTensors<MatmulSinkOutput> {
     /// The product of `lhs` and `rhs` as a launch holding its rows as `rows_kind` says reads it,
-    /// handed to a sink the caller binds: nothing is allocated, and the output is laid out densely,
-    /// row-major, in a float input's element, as rows where the launch reads every row whole.
+    /// handed to a sink the caller binds, which reads it as `sink` says: nothing is allocated, and
+    /// the output is laid out densely, row-major, in a float input's element, as rows where the
+    /// launch reads every row whole. How the sink reads the product enters the problem, so a
+    /// routine's `prepare` decides whether it serves it.
     ///
     /// # Errors
     ///
@@ -397,13 +399,14 @@ impl MatmulTensors<Geometry> {
         lhs: StoredTensor,
         rhs: StoredTensor,
         rows_kind: MatmulRowsKind,
+        sink: MatmulSink,
     ) -> Result<Self, Decline> {
         match (lhs, rhs) {
             (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
                 let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
-                Self::float(client, lhs, rhs, rows_kind)
+                Self::float(client, lhs, rhs, rows_kind, sink)
             }
-            (lhs, rhs) => Self::packed(client, lhs, rhs),
+            (lhs, rhs) => Self::packed(client, lhs, rhs, sink),
         }
     }
 
@@ -958,16 +961,20 @@ impl MatmulTensors {
     }
 }
 
-impl MatmulTensors<Geometry> {
-    /// `lhs` against the float `rhs`, holding the rows as `rows_kind` says.
+impl MatmulTensors<MatmulSinkOutput> {
+    /// `lhs` against the float `rhs`, holding the rows as `rows_kind` says, read by `sink`.
     fn float(
         client: &Client,
         lhs: PlainTensor,
         rhs: PlainTensor,
         rows_kind: MatmulRowsKind,
+        sink: MatmulSink,
     ) -> Result<Self, Decline> {
         let operands = Operands::read(client, lhs, rhs, rows_kind)?;
-        let out = Geometry::row_major(&operands.sink_shape());
+        let out = MatmulSinkOutput {
+            geometry: Geometry::row_major(&operands.sink_shape()),
+            sink,
+        };
         Ok(Self {
             client: client.clone(),
             lhs: StoredTensor::plain(operands.lhs),
@@ -979,10 +986,21 @@ impl MatmulTensors<Geometry> {
         })
     }
 
-    /// `lhs` against `rhs`, either packed, the output laid out as dense rows.
-    fn packed(client: &Client, lhs: StoredTensor, rhs: StoredTensor) -> Result<Self, Decline> {
+    /// `lhs` against `rhs`, either packed, the output laid out as dense rows, read by `sink`.
+    fn packed(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        sink: MatmulSink,
+    ) -> Result<Self, Decline> {
         let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
-        let out = Geometry::row_major(&[MatmulTensors::rows_of(&lhs, k), rhs.extent([K, N], N)]);
+        let out = MatmulSinkOutput {
+            geometry: Geometry::row_major(&[
+                MatmulTensors::rows_of(&lhs, k),
+                rhs.extent([K, N], N),
+            ]),
+            sink,
+        };
         Ok(Self {
             client: client.clone(),
             lhs,
@@ -1004,7 +1022,7 @@ impl MatmulTensors<Geometry> {
     ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
         let (launcher, [lhs, rhs]) = self.bind_operands(lhs, rhs, blueprint, grid)?;
         let out = launcher
-            .unbound(&self.out)
+            .unbound(&self.out.geometry)
             .dimensions(&[M, N])
             .batches(&self.batch_dimensions())
             .vectorize(blueprint.widths.out)
@@ -1161,7 +1179,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
                     out: packed.elem_alignments.out,
                 };
                 let problem = MatmulRoutineProblem {
-                    destination: Out::DESTINATION,
+                    destination: self.out.destination(),
                     elem_alignments: alignments,
                     buffer_alignments: alignments,
                     stored_tiles: MatmulOperands {

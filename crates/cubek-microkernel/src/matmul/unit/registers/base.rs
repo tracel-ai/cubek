@@ -1,3 +1,4 @@
+use crate::matmul::MATMUL_SINK_READS_WHOLE_BOXES;
 use crate::matmul::plane::PlaneShuffleMicrokernel;
 use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
@@ -178,6 +179,9 @@ impl Microkernel for UnitRegistersMicrokernel {
     /// A work item holding every row whole holds from one to
     /// `MAX_WHOLE_ROWS` of them; one that tiles them, any.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
+        if !item.destination.takes_lines() {
+            return Err(MATMUL_SINK_READS_WHOLE_BOXES);
+        }
         match item.rows {
             MatmulRows::Whole(rows) if !(1..=Self::MAX_WHOLE_ROWS).contains(&rows) => {
                 Err(Self::WHOLE_ROWS_OUT_OF_RANGE)

@@ -4,7 +4,7 @@ use crate::kernels::tensor::{PlainTensor, StoredTensor};
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Geometry;
-use cubek_microkernel::matmul::MatmulDestination;
+use cubek_microkernel::matmul::{MatmulDestination, MatmulSink};
 
 /// An output buffer, in the operands' element: the tensor the launch hands back where it
 /// allocated it, and the view of it the launch binds, its rows merged where the launch reads every
@@ -20,7 +20,7 @@ pub struct MatmulOutputBuffer {
 /// for a sink a caller binds, which has no address.
 pub trait MatmulOutput {
     /// Where the product lands, as the problem states it.
-    const DESTINATION: MatmulDestination;
+    fn destination(&self) -> MatmulDestination;
 
     /// The tensor the launch binds the product into, where it has one.
     fn addressed(&self) -> Option<&PlainTensor>;
@@ -33,7 +33,9 @@ pub trait MatmulOutput {
 }
 
 impl MatmulOutput for MatmulOutputBuffer {
-    const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
+    fn destination(&self) -> MatmulDestination {
+        MatmulDestination::Buffer
+    }
 
     fn addressed(&self) -> Option<&PlainTensor> {
         Some(&self.bound)
@@ -48,15 +50,24 @@ impl MatmulOutput for MatmulOutputBuffer {
     }
 }
 
-impl MatmulOutput for Geometry {
-    const DESTINATION: MatmulDestination = MatmulDestination::Sink;
+/// The dense product a sink stands for, laid out as `geometry`, and what the sink reads of it.
+#[derive(Debug, Clone)]
+pub struct MatmulSinkOutput {
+    pub geometry: Geometry,
+    pub sink: MatmulSink,
+}
+
+impl MatmulOutput for MatmulSinkOutput {
+    fn destination(&self) -> MatmulDestination {
+        MatmulDestination::Sink(self.sink)
+    }
 
     fn addressed(&self) -> Option<&PlainTensor> {
         None
     }
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        MatmulRoutineProblem::sink(lhs, rhs, self)
+        MatmulRoutineProblem::sink(lhs, rhs, &self.geometry, self.sink)
     }
 
     fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {

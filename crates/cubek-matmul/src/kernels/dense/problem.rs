@@ -11,7 +11,7 @@ use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
-    MatmulOperand, MatmulOperands, MatmulStoredTile,
+    MatmulOperand, MatmulOperands, MatmulSink, MatmulStoredTile,
 };
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, Packing, StoredInput};
@@ -322,8 +322,8 @@ impl MatmulRoutineProblem {
     }
 
     /// The product of `lhs` and `rhs` handed to a sink whose lines are counted over `layout`, each
-    /// of the output's extents with its stride, in the operands' element.
-    pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry) -> Self {
+    /// of the output's extents with its stride, in the operands' element, read as `sink` says.
+    pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry, sink: MatmulSink) -> Self {
         Self::with_output(
             lhs,
             rhs,
@@ -332,7 +332,7 @@ impl MatmulRoutineProblem {
                 strides: layout.strides(),
                 element: lhs.elem,
                 start_bytes: 0,
-                destination: MatmulDestination::Sink,
+                destination: MatmulDestination::Sink(sink),
             },
         )
     }

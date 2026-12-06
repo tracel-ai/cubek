@@ -1,6 +1,7 @@
 use crate::matmul::{MatmulDimensions, MatmulLayout, MatmulOperand, MatmulOperands, MatmulRead};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::Decline;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::OperandSource;
@@ -364,12 +365,44 @@ pub enum MatmulRows {
 pub enum MatmulDestination {
     /// A buffer: an address every write lands at.
     Buffer,
-    /// A call each line of the product is handed to, with no address and nothing to read back: a
-    /// fused element-wise tail runs in it. It is written a line at a time, each cell once. A sink
-    /// may also consume each finished tile instead of storing it, so a routine that accepts one
-    /// hands it every result it computes rather than writing through its tile.
-    Sink,
+    /// A call the product is handed to, with no address and nothing to read back, reading it as
+    /// the [`MatmulSink`] states.
+    Sink(MatmulSink),
 }
+
+/// What a sink reads of a product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatmulSink {
+    /// Each line of the product, a fused element-wise tail running in it. It is written a line at
+    /// a time, each cell once. A sink may also consume each finished tile instead of storing it,
+    /// so a routine that accepts one hands it every result it computes rather than writing
+    /// through its tile.
+    Lines,
+    /// Each cube's box whole, drained into shared memory and laid dense, its columns in whole
+    /// groups of `column_group`: a sink that reads columns of the box together, as pairs of
+    /// columns a group apart.
+    ///
+    /// # Guarantees
+    ///
+    /// The sink's `consume` receives memory totals only, one per cube box, holding the box's
+    /// cells in the product's output element; each box's columns are whole groups, starting on
+    /// a group.
+    WholeBoxes { column_group: usize },
+}
+
+impl MatmulDestination {
+    /// Whether a microkernel that stores fragments or bounces lines may serve it: every
+    /// destination but a sink reading whole boxes.
+    pub fn takes_lines(self) -> bool {
+        !matches!(self, Self::Sink(MatmulSink::WholeBoxes { .. }))
+    }
+}
+
+/// What every microkernel but a cube that drains its box whole declines: a sink that reads each
+/// cube's box whole ([`MatmulSink::WholeBoxes`]).
+pub const MATMUL_SINK_READS_WHOLE_BOXES: Decline = Decline::Unserved {
+    why: "the sink reads each cube's box whole, which only a cube draining its box into shared memory hands over",
+};
 
 #[cfg(test)]
 mod tests {

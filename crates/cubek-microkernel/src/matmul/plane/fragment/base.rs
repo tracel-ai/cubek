@@ -1,3 +1,4 @@
+use crate::matmul::MATMUL_SINK_READS_WHOLE_BOXES;
 use crate::matmul::plane::{
     PlaneFragmentDepth, PlaneFragmentInstruction, PlaneFragmentMicrokernelSettings,
     PlaneFragmentRowsAlong,
@@ -1388,6 +1389,9 @@ impl Microkernel for PlaneFragmentMicrokernel {
     /// [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS), every one held whole, against operands it
     /// contracts (`OPERANDS_UNSERVED`).
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
+        if !item.destination.takes_lines() {
+            return Err(MATMUL_SINK_READS_WHOLE_BOXES);
+        }
         let Some(space) = &item.blocks else {
             return Ok(());
         };

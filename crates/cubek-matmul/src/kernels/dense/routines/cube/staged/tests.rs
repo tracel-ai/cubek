@@ -20,15 +20,16 @@ mod base {
     use cubecl::tile::{Scratch, StageStorage};
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
-        CubeStagedFill, CubeStagedFillingDecline, CubeStagedMicrokernelSettings, CubeStagedStore,
-        CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+        CubeStagedBoxDecline, CubeStagedFill, CubeStagedFillingDecline,
+        CubeStagedMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
+        CubeStagedTmaStoreDecline,
     };
     use cubek_microkernel::matmul::plane::{
         PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
     };
     use cubek_microkernel::matmul::{
-        MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
-        MatmulWorkItem,
+        MATMUL_SINK_READS_WHOLE_BOXES, MatmulDestination, MatmulLayout, MatmulOperand,
+        MatmulOperands, MatmulSink, MatmulStoredTile, MatmulWorkItem,
     };
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
@@ -826,10 +827,145 @@ mod base {
             &aligned,
             &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
-        assert_eq!(
-            split.err(),
-            Some(CubeStagedTmaStoreDecline::SplitAlongK.into())
+        assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
+    }
+
+    /// `problem` handed to a sink reading whole boxes of `column_group` columns.
+    fn whole_boxes(problem: &MatmulRoutineProblem, column_group: usize) -> MatmulRoutineProblem {
+        MatmulRoutineProblem {
+            destination: MatmulDestination::Sink(MatmulSink::WholeBoxes { column_group }),
+            ..problem.clone()
+        }
+    }
+
+    /// The default settings of the box handed whole, two stages in flight, every plane filling.
+    fn boxed_default() -> CubeStagedTmaStoredMatmulRoutineSettings {
+        let settings = default_with(|microkernel| microkernel.pipelining = Pipelining::DOUBLE);
+        CubeStagedTmaStoredMatmulRoutineSettings {
+            microkernel: settings.microkernel,
+            filling_planes: 0,
+            cube_order: settings.cube_order,
+        }
+    }
+
+    /// A box whose columns are not whole groups of the sink's is refused before anything binds,
+    /// and one holding whole groups is served.
+    #[test]
+    fn a_box_cutting_a_group_is_unsupported() {
+        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let problem = col_rhs_of(256, 512, 64);
+        let settings = boxed_default();
+        let (blueprint, _) = CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, &settings)
+            .expect("the box is stored into a buffer here");
+        let columns = blueprint.partitioning.columns() as usize;
+
+        let cut = CubeStagedTmaStoredMatmulRoutine::prepare(
+            &hw,
+            &whole_boxes(&problem, 3 * columns / 2),
+            &settings,
         );
+        let whole = CubeStagedTmaStoredMatmulRoutine::prepare(
+            &hw,
+            &whole_boxes(&problem, columns / 2),
+            &settings,
+        );
+
+        assert_eq!(cut.err(), Some(CubeStagedBoxDecline::GroupCut.into()));
+        assert!(whole.is_ok(), "{:?}", whole.err());
+    }
+
+    /// A routine whose planes store their fragments has no whole box to hand over, and refuses a
+    /// sink reading whole boxes from its `prepare`.
+    #[test]
+    fn a_fragment_store_declines_whole_boxes() {
+        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let problem = whole_boxes(&col_rhs_of(256, 512, 64), 16);
+        let declined = MATMUL_SINK_READS_WHOLE_BOXES;
+
+        let staged = CubeStagedMatmulRoutine::prepare(
+            &hw,
+            &problem,
+            &CubeStagedMatmulRoutineSettings::DEFAULT,
+        );
+        let filler = CubeStagedFillerMatmulRoutine::prepare_first_served(&hw, &problem);
+        let wgmma = CubeStagedWgmmaMatmulRoutine::prepare_first_served(&hw, &problem);
+        let units = crate::kernels::UnitRegistersMatmulRoutine::prepare_first_served(&hw, &problem);
+
+        assert_eq!(staged.err(), Some(declined.clone()));
+        assert_eq!(filler.err(), Some(declined.clone()));
+        assert!(wgmma.is_err());
+        assert_eq!(units.err(), Some(declined));
+    }
+
+    /// A sink takes the box out of shared memory itself, so the descriptor's checks are not asked
+    /// of it: rows of 60 halves, which no descriptor strides, are handed whole.
+    #[test]
+    fn a_boxed_sink_skips_the_descriptor_checks() {
+        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let misaligned = col_rhs_of(256, 60, 64);
+        let settings = boxed_default();
+
+        let buffered = CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &misaligned, &settings);
+        let sunk =
+            CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &whole_boxes(&misaligned, 2), &settings);
+
+        assert_eq!(
+            buffered.err(),
+            Some(CubeStagedTmaStoreDecline::Misaligned.into())
+        );
+        assert!(sunk.is_ok(), "{:?}", sunk.err());
+    }
+
+    /// Prepared on a device lacking every feature, a box handed whole to a sink is refused as
+    /// what the device cannot do, never as a broken launch.
+    #[test]
+    fn prepares_without_bulk_tensor_copy() {
+        let hw = devices::lacking_every_feature(devices::h100());
+        let problem = whole_boxes(&col_rhs_of(256, 512, 64), 16);
+
+        let declined = CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, &boxed_default())
+            .expect_err("no bulk tensor copy fills the stages");
+
+        assert!(!declined.is_broken(), "{declined:?}");
+    }
+
+    /// Every setting listed for a product, prepared for a sink reading whole boxes of the columns
+    /// [`CubeStagedTmaStoredMatmulRoutine::whole_box_columns`] answers, holds whole groups: on a
+    /// Blackwell card offering NVFP4, its block-scaled settings, and on a Hopper card its own.
+    #[test]
+    fn every_listed_box_holds_whole_box_columns() {
+        let blackwell = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let nvfp4 = cubek_std::block_scaled_mma(&blackwell)
+            .find_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
+            .expect("an NVFP4 card offers a block-scaled form packed inputs store");
+        let hopper = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let float = MatmulOperands::all(None);
+        for (hw, inputs, listed, problem) in [
+            (
+                &blackwell,
+                &nvfp4,
+                CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&blackwell),
+                MatmulRoutineProblem::packed(1024, 1024, 1024, F16, nvfp4),
+            ),
+            (
+                &hopper,
+                &float,
+                CubeStagedTmaStoredMatmulRoutine::settings(&hopper),
+                MatmulRoutineProblem::dense(1024, 1024, 1024, F16),
+            ),
+        ] {
+            let columns = CubeStagedTmaStoredMatmulRoutine::whole_box_columns(hw, inputs)
+                .expect("a card with a bulk tensor copy lists boxes");
+            let problem = whole_boxes(&problem, columns);
+            for settings in listed {
+                let prepared = CubeStagedTmaStoredMatmulRoutine::prepare(hw, &problem, &settings);
+                assert_ne!(
+                    prepared.err(),
+                    Some(CubeStagedBoxDecline::GroupCut.into()),
+                    "{settings}"
+                );
+            }
+        }
     }
 
     /// A dense `[k, 1]` rhs, a projection to one output, steps from each one-element row to the
@@ -1271,7 +1407,7 @@ mod base {
     fn a_sink_drains_every_fragment_through_a_scratch() {
         let hw = offering(devices::strix_halo());
         let problem = MatmulRoutineProblem {
-            destination: MatmulDestination::Sink,
+            destination: MatmulDestination::Sink(MatmulSink::Lines),
             ..MatmulRoutineProblem::dense(256, 512, 64, F16)
         };
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(

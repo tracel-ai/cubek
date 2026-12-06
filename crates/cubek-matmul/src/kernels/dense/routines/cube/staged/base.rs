@@ -21,12 +21,13 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedResolved,
-    CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace,
-    MatmulCubeWrite,
+    CubeStagedBoxDecline, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
+    CubeStagedResolved, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
+    MATMUL_SINK_READS_WHOLE_BOXES, MatmulBlocks, MatmulDestination, MatmulDim, MatmulMicrokernel,
+    MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
@@ -114,8 +115,9 @@ impl<'a> CubeStagedPlacement<'a> {
     /// microkernel decoding a packed input reads it in whole steps ([`MatmulView::check_reads`]);
     /// one on the block-scaled instruction steps whole steps of its product
     /// ([`CubeStagedMatmulRoutine::check_block_scaled_step`]).
-    /// A box the TMA engine stores is checked before resolving, which sizes the shared memory it
-    /// is drained into ([`CubeStagedTmaStoreDecline`]).
+    /// A box handed whole to its destination is checked before resolving, which sizes the shared
+    /// memory it is drained into ([`CubeStagedBoxDecline`]), and, landing in a buffer, against
+    /// the descriptor the TMA engine stores it through ([`CubeStagedTmaStoreDecline`]).
     /// A stage the TMA engine fills lands as it lies, so there a float product's planes read
     /// their stages undecoded, never rounded by the units on the way in.
     pub(crate) fn new(
@@ -153,7 +155,7 @@ impl<'a> CubeStagedPlacement<'a> {
             )
             .cube_space();
         if store == CubeStagedStore::Tma {
-            check_tma_store(hw, problem, &contracted, &cube_space, &microkernel)?;
+            check_box_store(hw, problem, &contracted, &cube_space, &microkernel)?;
         }
         let packings = item.packings();
         let resolved = microkernel.resolve(hw, &contracted, packings, &cube_space)?;
@@ -199,6 +201,9 @@ impl<'a> CubeStagedPlacement<'a> {
         store: CubeStagedStore,
     ) -> Result<CubeStagedMicrokernel, Decline> {
         CubeStagedMicrokernel::admits(item)?;
+        if store == CubeStagedStore::Fragments && !item.destination.takes_lines() {
+            return Err(MATMUL_SINK_READS_WHOLE_BOXES);
+        }
         let landed = fill.engine == CopyEngine::Tma;
         CubeStagedMicrokernel::candidates(hw, item, settings)
             .filter(|candidate| {
@@ -378,25 +383,38 @@ impl<'a> CubeStagedPlacement<'a> {
     }
 }
 
-/// Whether the TMA engine can store `microkernel`'s box of `problem`, stated as `contracted`, in
-/// the box `cube_space`, each cube writing its own box once ([`CubeStagedTmaStoreDecline`]), the
-/// output's rows more than one element wide.
-fn check_tma_store(
+/// Whether `microkernel`'s box of `problem`, stated as `contracted`, in the box `cube_space`, each
+/// cube writing its own box once, can be handed whole to the problem's destination
+/// ([`CubeStagedBoxDecline`]); and, where that destination is a buffer, whether the TMA engine can
+/// store it there ([`CubeStagedTmaStoreDecline`]), the output's rows more than one element wide.
+/// A sink takes the box out of shared memory itself, so no descriptor is asked of it.
+fn check_box_store(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
     contracted: &MatmulWorkItem,
     cube_space: &MatmulCubeSpace,
     microkernel: &CubeStagedMicrokernel,
 ) -> Result<(), Decline> {
-    let orders = microkernel.plane.orders;
-    if let Some(decline) = CubeStagedTmaStoreDecline::new(
-        hw,
-        contracted,
-        &problem.buffers(orders),
+    // A decoded item lands in a buffer of its own: the box goes where the problem says.
+    let item = MatmulWorkItem {
+        destination: problem.destination,
+        ..*contracted
+    };
+    if let Some(decline) = CubeStagedBoxDecline::new(
+        &item,
         cube_space,
         MatmulCubeWrite::Replace,
         microkernel.planes_along_k,
     ) {
+        return Err(decline.into());
+    }
+    if problem.destination != MatmulDestination::Buffer {
+        return Ok(());
+    }
+    let orders = microkernel.plane.orders;
+    if let Some(decline) =
+        CubeStagedTmaStoreDecline::new(hw, &item, &problem.buffers(orders), cube_space)
+    {
         return Err(decline.into());
     }
     match problem.rows_one_element_wide(MatmulOperand::Out, orders.out) {
@@ -406,7 +424,8 @@ fn check_tma_store(
 }
 
 /// What every cube staged routine's cubes access: nothing of the routine's own, which only walks
-/// the cubes; its microkernel makes every access.
+/// the cubes; its microkernel makes every access. What its store asks of the output reads the
+/// problem's destination, which the blueprint adds ([`CubeStagedStore::vectorize`]).
 pub(crate) fn vectorize(
     microkernel: &CubeStagedMicrokernel,
     partitioning: &MatmulPartitioning,
@@ -453,7 +472,7 @@ pub(crate) fn estimate(
 
 /// What the TMA engine moves for every cube staged routine, bound under `launcher`: the tensor
 /// maps it fills the stages from, where the fill's engine is the TMA engine, and the one it stores
-/// the box through, where the store is.
+/// the box through, where the box is handed whole to a buffer.
 ///
 /// # Errors
 ///
@@ -485,9 +504,13 @@ pub(crate) fn bind_extras<Out: MatmulOutput>(
             blueprint.microkernel.plane.orders,
         )?),
     };
-    let output = match blueprint.microkernel.store {
-        CubeStagedStore::Fragments => None,
-        CubeStagedStore::Tma => Some(tensors.tma_output(&stage)?),
+    // A sink takes the box whole out of shared memory: only a buffer is stored through a
+    // descriptor.
+    let output = match (blueprint.microkernel.store, tensors.out().destination()) {
+        (CubeStagedStore::Tma, MatmulDestination::Buffer) => Some(tensors.tma_output(&stage)?),
+        (CubeStagedStore::Fragments, _) | (CubeStagedStore::Tma, MatmulDestination::Sink(_)) => {
+            None
+        }
     };
     Ok(CubeStagedTmaBinding { inputs, output })
 }
@@ -666,6 +689,9 @@ fn float_blueprint(
 ) -> CubeStagedMatmulRoutineBlueprint {
     let mut vectorization = Vectorization::new();
     vectorize(&microkernel, &partitioning, &mut vectorization);
+    microkernel
+        .store
+        .vectorize(problem.destination, &mut vectorization);
     MatmulBlueprint::new(
         hw,
         problem,
