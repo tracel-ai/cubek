@@ -269,6 +269,7 @@ fn in_tile_order(
         WORD,
         Some(Field::from(scheme.value)),
         order.values_storage(N, words_per_load),
+        storage::StoredColumns::AsStored,
     )
     .expect("the values tile");
     // The scales, `[n, k/block]`, a byte each: in tiles of their own block by block, counted in
@@ -285,6 +286,7 @@ fn in_tile_order(
                 WORD,
                 Some(Field::of_scale(ScaleDtype::UE4M3)),
                 storage,
+                storage::StoredColumns::AsStored,
             )
             .expect("the scales tile");
             PlainTensor::new(bound(tiled.handle, *tiled.metadata), WORD)
