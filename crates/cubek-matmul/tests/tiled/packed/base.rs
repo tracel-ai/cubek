@@ -207,8 +207,16 @@ impl PackedSlabs {
         let words_per_load = hw.load_values(word);
         let blocks = k / order.block();
         let relayout = |source: TensorBinding, dimensions: &[Dimension], field, storage| {
-            storage::tile(client, source, dimensions, word, Some(field), storage)
-                .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
+            storage::tile(
+                client,
+                source,
+                dimensions,
+                word,
+                Some(field),
+                storage,
+                storage::StoredColumns::AsStored,
+            )
+            .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
         // The values as the kernel names them, `[n, k/block, block]`, counted in values.
         let packed = self.tensor.values();

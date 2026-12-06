@@ -9,7 +9,7 @@
 //! through its layout, however many levels lie inside that tile.
 
 use cubecl::tile::{
-    Geometry, Launcher, Level, Levels, Partitioning, Space, TileTensor, kind::Field,
+    Geometry, Launcher, Level, Levels, Partitioning, Projection, Space, TileTensor, kind::Field,
     launch::Decline, launch::Grid,
 };
 use cubecl::{
@@ -399,6 +399,20 @@ impl StoredStatement {
     }
 }
 
+/// How the source's column dimension maps to the stored one ([`tile`]): as stored, or interleaved
+/// in pairs of runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoredColumns {
+    /// Each column where the source holds it.
+    #[default]
+    AsStored,
+    /// The source's `[first half | second half]` along `dimension` stored in pairs of runs of
+    /// `run`: stored column `c · 2run + h · run + j` holds source column `h · n/2 + c · run + j`,
+    /// `n` the extent along `dimension`. What a weight whose columns are a gate then an up is
+    /// stored as for a product gated as its boxes drain.
+    PairRuns { dimension: Dimension, run: usize },
+}
+
 /// Store a tensor as `storage` states, its trailing dims named by `dimensions` (the dims ahead stay
 /// plain and coarsest, one batch each). `packed` says the values sit `field.per_word()` to a `u32`
 /// along the last of `dimensions`: the word must then be the finest stored tile, and the words move
@@ -407,15 +421,21 @@ impl StoredStatement {
 /// ```ignore
 /// // NVFP4 values [n, k/16, 16], 8 to a word along KI, loaded 16 values by 2 columns.
 /// let storage = StorageLevels::new(&[(KI, 8)]).tile(&[(KI, 2), (N, 2)]).grid(&[KI, KB, N]);
-/// let stored = tile(&client, w.binding(), &[N, KB, KI], u32, Some(E2M1.into()), storage)?;
+/// let stored = tile(&client, w.binding(), &[N, KB, KI], u32, Some(E2M1.into()), storage, AsStored)?;
 /// ```
+///
+/// Under [`StoredColumns::PairRuns`] the source is read along its `dimension` in pairs of runs, as
+/// a strided view `[n/(2run), 2, run]` of that dim flattened back into it: no copy beyond the
+/// relayout itself.
 ///
 /// # Errors
 ///
 /// A source already storage-tiled or of fewer dims than its dimensions, a packed source over no
 /// dimensions, of words that are not `u32`, whose word is not the finest stored tile or whose last
 /// named dim is not its contiguous one, or a partitioning that does not close the tensor in whole
-/// tiles or is deeper than a tiling records.
+/// tiles or is deeper than a tiling records; under [`StoredColumns::PairRuns`], a `2 · run` that
+/// does not divide the extent along `dimension`, a `dimension` the words pack along or that
+/// `dimensions` does not name, or a source with dims ahead of its named ones.
 #[allow(clippy::result_large_err)]
 pub fn tile(
     client: &Client,
@@ -424,6 +444,7 @@ pub fn tile(
     dtype: ElemType,
     packed: Option<Field>,
     storage: StoragePartitioning,
+    columns: StoredColumns,
 ) -> Result<TensorHandle, MatmulSetupError> {
     let refused = |why: String| MatmulSetupError::InvalidConfig(Box::new(format!("tile: {why}")));
     if src.tiling.is_tiled() {
@@ -450,9 +471,34 @@ pub fn tile(
         }
     }
     src_words.shape[rank - 1] /= layout.per_word;
+    let source = match columns {
+        StoredColumns::AsStored => Source::AsStored(src_words),
+        StoredColumns::PairRuns { dimension, run } => {
+            let position = dimensions.iter().position(|&named| named == dimension);
+            let (Some(position), true) = (position, rank == dimensions.len()) else {
+                return Err(refused(format!(
+                    "pairs of runs along {dimension:?} need it named, and no dims ahead of {dimensions:?}"
+                )));
+            };
+            if packed.is_some() && position + 1 == rank {
+                return Err(refused(format!(
+                    "pairs of runs along {dimension:?}, which the words pack along"
+                )));
+            }
+            let extent = src_words.shape[position];
+            if run == 0 || !extent.is_multiple_of(2 * run) {
+                return Err(refused(format!(
+                    "pairs of runs of {run} do not divide {extent} along {dimension:?}"
+                )));
+            }
+            Source::PairRuns(Box::new(PairRunsSource::new(
+                src_words, dimensions, position, run,
+            )))
+        }
+    };
     layout
         .relayout
-        .launch(client, src_words, dst.binding(), dtype)?;
+        .launch(client, source, dst.binding(), dtype)?;
     Ok(TensorHandle::from_metadata(handle, layout.values, dtype))
 }
 
@@ -493,8 +539,67 @@ pub fn untile(
         tiles,
     };
     let dst = TensorHandle::empty(client, logical, dtype);
-    relayout.launch(client, src, dst.clone().binding(), dtype)?;
+    relayout.launch(client, Source::AsStored(src), dst.clone().binding(), dtype)?;
     Ok(dst)
+}
+
+/// What a relayout reads: a binding as it lies, or one read along a dimension in pairs of runs.
+enum Source {
+    AsStored(TensorBinding),
+    PairRuns(Box<PairRunsSource>),
+}
+
+/// A source read along one of its named dims in pairs of runs ([`StoredColumns::PairRuns`]): the
+/// binding's view `[.., n/(2run), 2, run, ..]` of that dim, and the projection flattening the
+/// view's three dims back into it.
+struct PairRunsSource {
+    view: TensorBinding,
+    projection: Projection,
+}
+
+impl PairRunsSource {
+    /// `src`, whose dims are `dimensions`, read along the one at `position` in pairs of runs of
+    /// `run`.
+    ///
+    /// # Assumptions
+    ///
+    /// `src` has a dim for each of `dimensions`, and `2 · run` divides the extent at `position`.
+    fn new(src: TensorBinding, dimensions: &[Dimension], position: usize, run: usize) -> Self {
+        let (extent, stride) = (src.shape[position], src.strides[position]);
+        let pairs = extent / (2 * run);
+        // Three dimensions no named one takes: the pair, the half and the run.
+        let [pair, half, inside]: [Dimension; 3] = (0..=u8::MAX)
+            .map(Dimension)
+            .filter(|dimension| !dimensions.contains(dimension))
+            .take(3)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("a byte names more dimensions than a relayout takes");
+        let mut view = src;
+        let (mut shape, mut strides) = (view.shape.to_vec(), view.strides.to_vec());
+        shape.splice(position..=position, [pairs, 2, run]);
+        strides.splice(
+            position..=position,
+            [run * stride, (extent / 2) * stride, stride],
+        );
+        view.shape = shape.into();
+        view.strides = strides.into();
+        let axes: Vec<Dimension> = dimensions[..position]
+            .iter()
+            .copied()
+            .chain([pair, half, inside])
+            .chain(dimensions[position + 1..].iter().copied())
+            .collect();
+        let projection = axes
+            .iter()
+            .fold(Projection::axes(), |builder, &axis| builder.axis(axis))
+            .build()
+            .flattened(
+                dimensions[position],
+                &[(pair, pairs), (half, 2), (inside, run)],
+            );
+        Self { view, projection }
+    }
 }
 
 /// The relayout both directions share: a space over the named dimensions (and one cell of each
@@ -514,7 +619,7 @@ impl Relayout {
     fn launch(
         &self,
         client: &Client,
-        src: TensorBinding,
+        src: Source,
         dst: TensorBinding,
         dtype: ElemType,
     ) -> Result<(), MatmulSetupError> {
@@ -555,17 +660,25 @@ impl Relayout {
                 cube_dim,
             },
         )?;
-        // A line runs along the innermost named dimension when both sides end with it.
+        // A line runs along the innermost named dimension when both sides end with it, and a
+        // source read in pairs of runs is read a value at a time.
         let innermost = named[named.len() - 1];
-        let (src_geometry, dst_geometry) = (Geometry::from(&src), Geometry::from(&dst));
-        let (src_labels, dst_labels) = (src_geometry.labels(&named)?, dst_geometry.labels(&named)?);
-        let v = match (src_labels.last(), dst_labels.last()) {
-            (Some(&s), Some(&d)) if s == innermost && d == innermost => launch.vector_size(
-                innermost,
-                &[(&src_geometry, &src_labels), (&dst_geometry, &dst_labels)],
-                dtype.size(),
-            ),
-            _ => 1,
+        let dst_geometry = Geometry::from(&dst);
+        let dst_labels = dst_geometry.labels(&named)?;
+        let v = match &src {
+            Source::AsStored(src) => {
+                let src_geometry = Geometry::from(src);
+                let src_labels = src_geometry.labels(&named)?;
+                match (src_labels.last(), dst_labels.last()) {
+                    (Some(&s), Some(&d)) if s == innermost && d == innermost => launch.vector_size(
+                        innermost,
+                        &[(&src_geometry, &src_labels), (&dst_geometry, &dst_labels)],
+                        dtype.size(),
+                    ),
+                    _ => 1,
+                }
+            }
+            Source::PairRuns(_) => 1,
         };
         let bind = |binding| {
             launch
@@ -575,7 +688,15 @@ impl Relayout {
                 .vectorize(v)
                 .build()
         };
-        let (s, d) = (bind(src)?, bind(dst)?);
+        let s = match src {
+            Source::AsStored(src) => bind(src)?,
+            Source::PairRuns(source) => launch
+                .arg(source.view, dtype)
+                .gathered(source.projection)
+                .vectorize(v)
+                .build()?,
+        };
+        let d = bind(dst)?;
         relayout::launch(
             client,
             cube_count,

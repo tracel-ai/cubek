@@ -61,15 +61,23 @@ impl RhsTiles {
     /// `rhs`, `[k, n]` of `element`, copied into these tiles.
     fn store(self, client: &Client, rhs: TensorHandle, element: ElemType) -> TensorHandle {
         use cubecl::tile::Dimension;
-        use cubek_matmul::tiled::storage::{StorageLevels, matrix_storage, tile};
+        use cubek_matmul::tiled::storage::{StorageLevels, StoredColumns, matrix_storage, tile};
         const K: Dimension = Dimension(0);
         const N: Dimension = Dimension(1);
         let storage = match self.in_reads {
             true => matrix_storage(client, element, [(K, self.k), (N, self.n)]),
             false => StorageLevels::new(&[(N, self.n), (K, self.k)]).grid(&[N, K]),
         };
-        tile(client, rhs.binding(), &[K, N], element, None, storage)
-            .unwrap_or_else(|why| panic!("{self:?} store no such rhs: {why}"))
+        tile(
+            client,
+            rhs.binding(),
+            &[K, N],
+            element,
+            None,
+            storage,
+            StoredColumns::AsStored,
+        )
+        .unwrap_or_else(|why| panic!("{self:?} store no such rhs: {why}"))
     }
 }
 

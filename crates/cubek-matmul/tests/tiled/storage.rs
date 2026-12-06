@@ -13,8 +13,8 @@ use cubecl::{
 use cubek_matmul::{
     definition::MatmulSetupError,
     tiled::storage::{
-        StorageLevels, StoragePartitioning, StoredValues, empty, matrix_storage, stored_tile, tile,
-        untile,
+        StorageLevels, StoragePartitioning, StoredColumns, StoredValues, empty, matrix_storage,
+        stored_tile, tile, untile,
     },
 };
 use cubek_microkernel::matmul::MatmulOperand;
@@ -59,7 +59,16 @@ fn round_trip_as(
         .custom(data.clone())
         .generate_with_f32_host_data();
 
-    let tiled = tile(&client, src.binding(), &[ROWS, COLS], dtype, None, storage).unwrap();
+    let tiled = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+        StoredColumns::AsStored,
+    )
+    .unwrap();
     let physical: Vec<usize> = batches
         .iter()
         .copied()
@@ -172,7 +181,16 @@ fn tiling_orders_the_grid_as_the_storage_states() {
         .custom((0..64 * 96).map(|i| i as f32).collect())
         .generate_with_f32_host_data();
     let storage = StorageLevels::new(&[(COLS, 32), (ROWS, 16)]).grid(&[ROWS, COLS]);
-    let tiled = tile(&client, src.binding(), &[ROWS, COLS], dtype, None, storage).unwrap();
+    let tiled = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+        StoredColumns::AsStored,
+    )
+    .unwrap();
     // [64/16, 96/32, 16, 32]: a tile is 512 values, the next down the rows 512 on, across 2048.
     assert_eq!(tiled.metadata.strides().to_vec(), vec![512, 2048, 32, 1]);
 }
@@ -207,7 +225,8 @@ fn tiling_refuses_a_tile_that_does_not_divide() {
             &[ROWS, COLS],
             dtype,
             None,
-            StorageLevels::new(&[(COLS, 32), (ROWS, 32)]).grid(&[COLS, ROWS])
+            StorageLevels::new(&[(COLS, 32), (ROWS, 32)]).grid(&[COLS, ROWS]),
+            StoredColumns::AsStored
         ),
         Err(MatmulSetupError::InvalidConfig(_))
     ));
@@ -232,6 +251,7 @@ fn tiling_refuses_a_tiled_source_and_untiling_a_plain_one() {
         dtype,
         None,
         StorageLevels::new(&[(COLS, 16), (ROWS, 16)]).grid(&[COLS, ROWS]),
+        StoredColumns::AsStored,
     )
     .unwrap();
     assert!(matches!(
@@ -241,7 +261,8 @@ fn tiling_refuses_a_tiled_source_and_untiling_a_plain_one() {
             &[ROWS, COLS],
             dtype,
             None,
-            StorageLevels::new(&[(COLS, 16), (ROWS, 16)]).grid(&[COLS, ROWS])
+            StorageLevels::new(&[(COLS, 16), (ROWS, 16)]).grid(&[COLS, ROWS]),
+            StoredColumns::AsStored
         ),
         Err(MatmulSetupError::InvalidConfig(_))
     ));
@@ -263,7 +284,16 @@ fn tiles_and_comes_back(
         .dtype(dtype)
         .custom(data.clone())
         .generate_with_f32_host_data();
-    let tiled = tile(&client, src.binding(), &[ROWS, COLS], dtype, None, storage).unwrap();
+    let tiled = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+        StoredColumns::AsStored,
+    )
+    .unwrap();
     let stored = (
         tiled.shape().as_slice().to_vec(),
         tiled.metadata.strides().to_vec(),
@@ -331,7 +361,16 @@ fn a_matrix_is_stored_for_the_read_it_is_read_in() {
         .custom(data.clone())
         .generate_with_f32_host_data();
     let storage = matrix_storage(&client, dtype, [(ROWS, 4), (COLS, 16)]);
-    let tiled = tile(&client, src.binding(), &[ROWS, COLS], dtype, None, storage).unwrap();
+    let tiled = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+        StoredColumns::AsStored,
+    )
+    .unwrap();
 
     let read = client
         .io_optimized_vector_sizes(dtype.size())
@@ -414,6 +453,7 @@ fn packs_and_lands(field: Field, extents: &[(Dimension, usize)], storage: Storag
         dtype,
         Some(field),
         storage.clone(),
+        StoredColumns::AsStored,
     )
     .unwrap();
     let stored = Geometry::from(&tiled.clone().binding());
@@ -541,6 +581,7 @@ fn tiling_refuses_packed_values_whose_word_is_not_the_finest_tile() {
         u32::elem_type_native(),
         Some(Field::Quant(QuantValue::E2M1)),
         StorageLevels::new(&[(KI, 16)]).grid(&[KI, KB, N]),
+        StoredColumns::AsStored,
     );
     assert!(matches!(refused, Err(MatmulSetupError::InvalidConfig(_))));
 }
@@ -642,6 +683,7 @@ fn an_empty_tensor_lies_as_its_shape_tiled() {
             dtype,
             packed,
             storage.clone(),
+            StoredColumns::AsStored,
         )
         .unwrap();
         let fresh = empty(&client, &shape, &dimensions, dtype, packed, storage).unwrap();
@@ -732,6 +774,7 @@ fn packed_values_without_their_dimensions_are_refused() {
         word,
         field,
         StorageLevels::new(&[(KI, 8)]).grid(&[KI, KB, N]),
+        StoredColumns::AsStored,
     );
     assert!(matches!(refused, Err(MatmulSetupError::InvalidConfig(_))));
 }
@@ -794,4 +837,72 @@ fn codes_tile_order_does_not_store_take_no_tile() {
         stored_tile(&hw, MatmulOperand::Rhs, StoredValues::Packed(along_n), f16),
         None
     );
+}
+
+/// A weight tiled in pairs of runs of 4 over 24 columns reads back interleaved: tiled column
+/// `c · 8 + h · 4 + j` holds source column `h · 12 + c · 4 + j`, a run of the first half then the
+/// same run of the second.
+#[test]
+fn a_weight_tiled_in_pair_runs_reads_back_interleaved() {
+    let client = client();
+    let dtype: ElemType = f32::elem_type_native();
+    let (rows, cols, run) = (8, 24, 4);
+    let data: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
+    let (src, _) = TestInput::builder(client.clone(), Shape::from(vec![rows, cols]))
+        .dtype(dtype)
+        .custom(data.clone())
+        .generate_with_f32_host_data();
+    let storage = StorageLevels::new(&[(COLS, 8), (ROWS, 4)]).grid(&[COLS, ROWS]);
+
+    let tiled = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+        StoredColumns::PairRuns {
+            dimension: COLS,
+            run,
+        },
+    )
+    .unwrap();
+    let back = untile(&client, tiled.binding(), dtype).unwrap();
+
+    let got = HostData::from_tensor_handle(&client, back, HostDataType::F32);
+    for r in 0..rows {
+        for column in 0..cols {
+            let (pair, half, j) = (column / (2 * run), column / run % 2, column % run);
+            let source = half * cols / 2 + pair * run + j;
+            assert_eq!(
+                got.get_f32(&[r, column]),
+                data[r * cols + source],
+                "row {r}, column {column}"
+            );
+        }
+    }
+}
+
+/// Pairs of runs that do not divide the columns are refused on the host.
+#[test]
+fn pair_runs_cutting_the_columns_are_refused() {
+    let client = client();
+    let dtype: ElemType = f32::elem_type_native();
+    let src = TestInput::builder(client.clone(), Shape::from(vec![8, 24]))
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+    let refused = tile(
+        &client,
+        src.binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        StorageLevels::new(&[(COLS, 8), (ROWS, 4)]).grid(&[COLS, ROWS]),
+        StoredColumns::PairRuns {
+            dimension: COLS,
+            run: 5,
+        },
+    );
+    assert!(matches!(refused, Err(MatmulSetupError::InvalidConfig(_))));
 }
