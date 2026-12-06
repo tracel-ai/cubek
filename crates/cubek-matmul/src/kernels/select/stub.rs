@@ -7,7 +7,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubek_std::plan::Fastest;
 
 /// The measured plan of `autotune`, as the selector's tests stub it: `fastest(few-rows)`,
-/// `fastest(many-rows)` or `fastest(block-scaled)`.
+/// `fastest(many-rows)`, `fastest(block-scaled)` or `fastest(few-rows-block-scaled)`.
 pub(crate) fn stub_measured(autotune: MatmulAutotune) -> MatmulPlan {
     Box::new(Fastest::new(
         autotune.name(),

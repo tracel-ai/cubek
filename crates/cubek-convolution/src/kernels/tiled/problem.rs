@@ -13,6 +13,7 @@ use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
     MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows, MatmulWorkItem,
 };
+use cubek_std::microkernel::OperandSource;
 use cubek_std::routine::EstimatedProblem;
 use serde::{Deserialize, Serialize};
 
@@ -286,6 +287,7 @@ impl ConvProblem {
             destination: MatmulDestination::Buffer,
             dimensions: self.roles().dimensions(),
             reading: MatmulReading::AsStored,
+            sources: self.sources(),
         }
     }
 
@@ -354,6 +356,20 @@ impl ConvProblem {
                 .spatial
                 .iter()
                 .any(|spatial_dim| spatial_dim.window.padding > 0)
+    }
+
+    /// How each operand's cells lie in its buffer: the input gathered by the window, and the
+    /// weight and the input gradient gathered by the phases where a data backward is phased.
+    fn sources(&self) -> MatmulOperands<OperandSource> {
+        let phased = match self.roles().phasing {
+            ConvPhasing::Whole => OperandSource::Direct,
+            ConvPhasing::Strided(_) => OperandSource::Gathered,
+        };
+        MatmulOperands {
+            lhs: OperandSource::Gathered,
+            rhs: phased,
+            out: phased,
+        }
     }
 
     /// The input as the tiled contraction reads it, over [`ConvRoles::lhs`]: a channels last buffer,
@@ -493,6 +509,37 @@ mod tests {
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::launch::ConvolutionArgs;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
+
+    /// The input is gathered by its window, and the weight and the input gradient by the phases
+    /// only where a data backward is phased.
+    #[test]
+    fn a_phased_data_backward_gathers_every_operand() {
+        use OperandSource::{Direct, Gathered};
+        let sources = |operation, stride| {
+            ConvProblem::from(&Conv2dProblem {
+                input_shape: [2, 4, 10, 8],
+                weight_shape: [4, 4, 3, 3],
+                args: ConvolutionArgs {
+                    stride: [stride; 2],
+                    padding: [1; 2],
+                    dilation: [1; 2],
+                },
+                operation,
+                element: Conv2dElement::F32,
+                bias: ConvBias::Absent,
+            })
+            .work_item()
+            .sources
+        };
+        let whole = MatmulOperands {
+            lhs: Gathered,
+            rhs: Direct,
+            out: Direct,
+        };
+        assert_eq!(sources(Forward, 2), whole);
+        assert_eq!(sources(BackwardData, 1), whole);
+        assert_eq!(sources(BackwardData, 2), MatmulOperands::all(Gathered));
+    }
 
     #[test]
     fn every_dimension_reads_back_as_the_measure_that_made_it() {

@@ -38,22 +38,25 @@ pub fn measured_autotune(
     }
 }
 
-/// The race a product of streamed packed inputs measures on: the block-scaled one past the
-/// few-rows bound where the device's block-scaled instruction reads both inputs as stored
-/// ([`block_scaled_tensor_cores_serve`]), the one its rows go to otherwise
-/// ([`MatmulAutotune::packed`]).
+/// The race a product of streamed packed inputs measures on: the one its rows go to
+/// ([`MatmulAutotune::packed`]), widened where the device's block-scaled instruction reads both
+/// inputs as stored ([`block_scaled_tensor_cores_serve`]): the block-scaled race past the
+/// few-rows bound, and the few-rows race joined with it below.
 ///
 /// Two packed inputs that instruction reads are already in its format, so taking it rounds
 /// nothing the product was not given: the choice is the kernel's alone, and past a decode's rows
 /// the instruction's four-bit steps contract four times the `K` a decoded stage does from the same
-/// bytes. At a decode's rows the product is bound by the weight's bytes, which the few-rows
-/// candidates read as well, so they keep it.
+/// bytes. At a decode's rows the block-scaled kernels win on a wide product and lose on a narrow
+/// one, so both lists race and the measurement picks per shape.
 fn packed_autotune(problem: &MatmulProblem, hw: &Hardware) -> MatmulAutotune {
-    match MatmulAutotune::packed(problem) {
-        MatmulAutotune::ManyRows if block_scaled_tensor_cores_serve(problem, hw) => {
-            MatmulAutotune::BlockScaled
-        }
-        rows => rows,
+    use MatmulAutotune::*;
+    match (
+        MatmulAutotune::packed(problem),
+        block_scaled_tensor_cores_serve(problem, hw),
+    ) {
+        (FewRows, true) => FewRowsBlockScaled,
+        (ManyRows, true) => BlockScaled,
+        (rows, _) => rows,
     }
 }
 
@@ -65,8 +68,8 @@ fn packed_autotune(problem: &MatmulProblem, hw: &Hardware) -> MatmulAutotune {
 ///
 /// Float inputs are read by the kernel the strategy chooses. Packed inputs under schemes the
 /// kernels stream are read as they are stored by the plane shuffle at one row, by the kernel a
-/// pin names, and by the measured race's candidates, past a decode's rows on the block-scaled
-/// tensor cores where those read both inputs (`packed_autotune`); elsewhere they are decoded first
+/// pin names, and by the measured race's candidates, the block-scaled tensor cores among them
+/// where those read both inputs (`packed_autotune`); elsewhere they are decoded first
 /// and read by the kernel the strategy chooses for float inputs. Where a packed input's scheme is
 /// one no kernel here reads, the framework dequantizes the packed inputs first. Which input is
 /// packed never matters.

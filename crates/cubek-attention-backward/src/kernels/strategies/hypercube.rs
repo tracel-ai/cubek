@@ -6,7 +6,7 @@ use crate::kernels::{
     CastKeyGradientRoutine, CastQueryGradientBlueprint, CastQueryGradientRoutine,
     HypercubeGradientSumRoutine, HypercubeKeyGradientQuerySumRoutine, HypercubeKeyWalkBlueprint,
     HypercubeKeyWalkSettings, KeyGradientSums, KeyHeads, KeyHeadsBlueprint, PlaneDeltaBlueprint,
-    PlaneDeltaRoutine, PlaneDeltaRoutineSettings, QueryGradientSum,
+    PlaneDeltaRoutine, PlaneDeltaRoutineSettings, QueryGradientSum, fragments_ahead,
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
@@ -79,6 +79,10 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
                 ..lead
             });
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
+        // The lead's ring and two stages in flight, each with its fragments loaded ahead.
+        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
+            Self::Settings { pipelining, ..lead }
+        });
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in flight.
         let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)
@@ -106,6 +110,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
         core::iter::once(lead)
             .chain(keys)
             .chain(rings)
+            .chain(ahead)
             .chain(score_holding)
             .chain(apart)
             .collect()

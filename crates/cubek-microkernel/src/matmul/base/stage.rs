@@ -1,4 +1,6 @@
-use crate::matmul::{MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead};
+use crate::matmul::{
+    MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead, MatmulWorkItem,
+};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
 use cubecl::tile::stage::StagedOperands;
@@ -115,33 +117,31 @@ impl MatmulStage {
         held.collect()
     }
 
-    /// Bytes one stage holds of the operands `staged` names on `hw`, each stored in its own element of
-    /// `elements`, laid out as `storage`, bound in the order `orders` says and moved in by
-    /// `engine`: every block it holds, each laid out alike over the dimensions inside one, as
-    /// the tile lays each factor out for the fragments that read it.
+    /// Bytes one stage holds of the operands `staged` names of `item` on `hw`, laid out as
+    /// `storage`, bound in the order `orders` says and moved in by `engine`: every block it holds,
+    /// each laid out as the tile lays each factor for the fragments that read it.
     pub fn bytes(
         &self,
         hw: &Hardware,
         staged: StagedOperands,
-        elements: MatmulOperands<ElemType>,
+        item: &MatmulWorkItem,
         storage: &StageStorage,
         orders: MatmulOperands<BindingOrder>,
         engine: CopyEngine,
     ) -> usize {
-        let block: usize = self
-            .operands(
-                staged,
-                elements,
-                orders,
-                MatmulOperands::all(MatmulRead::AsBound),
-                MatmulOperands::all(None),
-            )
-            .into_iter()
-            .map(|operand| {
-                operand
+        let operands = self.operands(
+            staged,
+            item.elements,
+            orders,
+            MatmulOperands::all(MatmulRead::AsBound),
+            MatmulOperands::all(None),
+        );
+        let block: usize = (MatmulOperand::staged(staged).zip(operands))
+            .map(|(operand, staged)| {
+                staged
                     .contracted_along(self.dimensions.k)
                     .filled_by(engine)
-                    .bytes(hw, storage)
+                    .bytes(hw, item.sources.get(operand), storage)
             })
             .sum();
         block * self.blocks()
@@ -191,5 +191,75 @@ impl MatmulStage {
             })
             .collect();
         Space::new(&extents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::{MatmulDestination, MatmulLayout, MatmulReading, MatmulRows};
+    use cubecl::cmma::MatrixLayout;
+    use cubecl::ir::{FloatKind, StridedRunRead};
+    use cubecl::tile::StageOrder;
+    use cubecl::tile::stage::RowChunks;
+    use cubek_std::devices;
+    use cubek_std::microkernel::OperandSource;
+    use std::sync::Arc;
+
+    /// Where fragments read a strided run slowly, the tile lays a direct input along the
+    /// contraction and a gathered one as its source steps, so in padded rows a gathered input of
+    /// shorter rows holds more.
+    #[test]
+    fn a_gathered_input_is_sized_in_its_source_order() {
+        let mut hw = devices::strix_halo();
+        let mut target = (*hw.target).clone();
+        target.mma.strided_run_read = StridedRunRead::ElementWise;
+        target.mma.register_layout_a = MatrixLayout::RowMajor;
+        target.mma.register_layout_b = MatrixLayout::ColMajor;
+        hw.target = Arc::new(target);
+        let MatmulDimensions { m, n, k, .. } = MatmulDimensions::MNK;
+        let block = vec![(m, 16), (n, 16), (k, 32)];
+        let stage = MatmulStage::new(Space::new(&block), MatmulDimensions::MNK);
+        let storage = StageStorage::Tiled {
+            block,
+            chunks: RowChunks::Padded,
+            order: StageOrder::AsSource,
+        };
+        let orders = MatmulOperands {
+            lhs: BindingOrder::InBufferOrder,
+            ..MatmulOperands::all(BindingOrder::Stated)
+        };
+        let f16 = ElemType::Float(FloatKind::F16);
+        let bytes = |sources: MatmulOperands<OperandSource>| {
+            let item = MatmulWorkItem {
+                elements: MatmulOperands::all(f16),
+                sum: f16,
+                layouts: MatmulOperands::all(MatmulLayout::Row),
+                blocks: None,
+                rows: MatmulRows::Tiled,
+                destination: MatmulDestination::Buffer,
+                dimensions: MatmulDimensions::MNK,
+                reading: MatmulReading::AsStored,
+                sources,
+            };
+            stage.bytes(
+                &hw,
+                StagedOperands::Both,
+                &item,
+                &storage,
+                orders,
+                CopyEngine::Units,
+            )
+        };
+        let (rows_of_k, rows_of_m) = (16 * (64 + 16), 32 * (32 + 16));
+        assert_eq!(
+            bytes(MatmulOperands::all(OperandSource::Direct)),
+            2 * rows_of_k
+        );
+        let gathered = MatmulOperands {
+            lhs: OperandSource::Gathered,
+            ..MatmulOperands::all(OperandSource::Direct)
+        };
+        assert_eq!(bytes(gathered), rows_of_m + rows_of_k);
     }
 }

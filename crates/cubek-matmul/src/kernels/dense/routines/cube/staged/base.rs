@@ -111,7 +111,9 @@ pub(crate) struct CubeStagedPlacement<'a> {
 impl<'a> CubeStagedPlacement<'a> {
     /// The first of `settings`' microkernels on `hw` for `problem`, its stages filled by `fill`
     /// and its box stored by `store`, placed one cube a box in `cube_order` and resolved. A
-    /// microkernel decoding a packed input reads it in whole steps ([`MatmulView::check_reads`]).
+    /// microkernel decoding a packed input reads it in whole steps ([`MatmulView::check_reads`]);
+    /// one on the block-scaled instruction steps whole steps of its product
+    /// ([`CubeStagedMatmulRoutine::check_block_scaled_step`]).
     /// A box the TMA engine stores is checked before resolving, which sizes the shared memory it
     /// is drained into ([`CubeStagedTmaStoreDecline`]).
     /// A stage the TMA engine fills lands as it lies, so there a float product's planes read
@@ -133,6 +135,13 @@ impl<'a> CubeStagedPlacement<'a> {
         };
         if microkernel.walk().decoded().is_some() {
             view.check_reads(hw)?;
+        }
+        if microkernel.plane.instruction.block_scaled() {
+            CubeStagedMatmulRoutine::check_block_scaled_step(
+                hw,
+                &item.packings(),
+                &microkernel.plane,
+            )?;
         }
         let contracted = microkernel.contracted(&item);
         let cube_space = view
@@ -723,7 +732,7 @@ pub(crate) fn widths_in_blocks(
                     Some(_) => packing.operand.read_values().min(widest),
                     None => microkernel
                         .plane
-                        .decoding_run()
+                        .decoding_run(hw)
                         .map_or(widest, |run| widest.min(run)),
                 },
                 None => float_width_in_blocks(problem, &blocks, partitioning, operand, widest),

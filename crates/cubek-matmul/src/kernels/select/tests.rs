@@ -259,51 +259,72 @@ fn an_unread_scheme_on_either_input_is_dequantized_by_the_framework() {
     assert!(burn(&with_packed_lhs(quantized(8, q4()), per_tensor())));
 }
 
+/// Two NVFP4 inputs whose words run down `k`, `rows` rows of them.
+fn both_nvfp4(rows: usize) -> MatmulProblem {
+    with_packed_lhs(quantized(rows, nvfp4_along_k()), nvfp4_lhs())
+}
+
+/// The race autotune measures `problem` on, as `select` and `measured_autotune` both name it.
+fn assert_races(problem: &MatmulProblem, hw: &Hardware, autotune: MatmulAutotune) {
+    assert_eq!(select(Autotune, problem, hw), Ok(fastest(autotune)));
+    assert_eq!(measured_autotune(Autotune, problem, hw), Some(autotune));
+}
+
 /// Autotune sends two NVFP4 inputs to the 4-bit tensor cores past a decode's rows on a GPU with the
-/// 4-bit instruction, and keeps a decode's rows on the few-rows autotune; on a GPU without it the
-/// rows decide alone. One packed input never reaches the block-scaled autotune: the other would be
-/// rounded to the instruction's format.
+/// 4-bit instruction; on a GPU without it the rows decide alone. One packed input never reaches the
+/// block-scaled autotune: the other would be rounded to the instruction's format.
 #[test]
 fn autotune_names_the_4_bit_kernel_past_a_decode_on_two_nvfp4_inputs() {
-    let nvfp4 = |rows| with_packed_lhs(quantized(rows, nvfp4_along_k()), nvfp4_lhs());
-    for (hw, many_rows) in [
-        (block_scaled(), MatmulAutotune::BlockScaled),
-        (devices::h100(), MatmulAutotune::ManyRows),
-    ] {
-        for (rows, autotune) in [
-            (1, MatmulAutotune::FewRows),
-            (QUANTIZED_FEW_ROWS, MatmulAutotune::FewRows),
-            (QUANTIZED_FEW_ROWS + 1, many_rows),
-            (2048, many_rows),
-        ] {
-            assert_eq!(
-                select(Autotune, &nvfp4(rows), &hw),
-                Ok(fastest(autotune)),
-                "{rows} rows on {hw:?}"
-            );
-            assert_eq!(
-                measured_autotune(Autotune, &nvfp4(rows), &hw),
-                Some(autotune),
-                "{rows} rows on {hw:?}"
-            );
-        }
+    for rows in [QUANTIZED_FEW_ROWS + 1, 2048] {
+        assert_races(
+            &both_nvfp4(rows),
+            &block_scaled(),
+            MatmulAutotune::BlockScaled,
+        );
+        assert_races(
+            &both_nvfp4(rows),
+            &devices::h100(),
+            MatmulAutotune::ManyRows,
+        );
     }
-    assert_eq!(
-        select(Autotune, &quantized(2048, nvfp4_along_k()), &block_scaled()),
-        Ok(fastest(MatmulAutotune::ManyRows))
+    assert_races(
+        &quantized(2048, nvfp4_along_k()),
+        &block_scaled(),
+        MatmulAutotune::ManyRows,
     );
+}
+
+/// At a decode's rows autotune races two NVFP4 inputs on the few-rows candidates and the 4-bit
+/// tensor cores together on a GPU with the 4-bit instruction, and on the few-rows candidates alone
+/// on a GPU without it, or where only one input is packed.
+#[test]
+fn autotune_races_the_4_bit_kernel_beside_the_few_rows_candidates_at_a_decode() {
+    for rows in [1, 7, QUANTIZED_FEW_ROWS] {
+        assert_races(
+            &both_nvfp4(rows),
+            &block_scaled(),
+            MatmulAutotune::FewRowsBlockScaled,
+        );
+        assert_races(&both_nvfp4(rows), &devices::h100(), MatmulAutotune::FewRows);
+        assert_races(
+            &quantized(rows, nvfp4_along_k()),
+            &block_scaled(),
+            MatmulAutotune::FewRows,
+        );
+    }
 }
 
 /// Named, the 4-bit tensor-core kernel runs two NVFP4 inputs whose words run down `k`, on a GPU
 /// with the 4-bit instruction, at any row count, and nothing else: it refuses a float input,
 /// another scheme, and a GPU without the instruction. No rule names it: a rule never measures, and
 /// this kernel's settings are chosen by measuring. Autotune's own reach is
-/// [`autotune_names_the_4_bit_kernel_past_a_decode_on_two_nvfp4_inputs`].
+/// [`autotune_names_the_4_bit_kernel_past_a_decode_on_two_nvfp4_inputs`] and
+/// [`autotune_races_the_4_bit_kernel_beside_the_few_rows_candidates_at_a_decode`].
 #[test]
 fn the_named_block_scaled_kernel_serves_two_nvfp4_inputs_only_on_a_gpu_with_the_instruction() {
     let named = Specific(K::BlockScaledTensorCores);
     for rows in [1, 512] {
-        let nvfp4 = with_packed_lhs(quantized(rows, nvfp4_along_k()), nvfp4_lhs());
+        let nvfp4 = both_nvfp4(rows);
         assert_eq!(
             select(named, &nvfp4, &block_scaled()),
             Ok(packed_pin(K::BlockScaledTensorCores)),

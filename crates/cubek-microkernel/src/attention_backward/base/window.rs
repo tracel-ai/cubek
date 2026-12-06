@@ -2,6 +2,7 @@ use super::stage_storage;
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{Q, S};
 use crate::matmul::plane::PlaneFragmentMicrokernel;
+use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Level, Region, Semiring, Space, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -135,6 +136,7 @@ impl ScoreWindows {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) {
         // The window, the accumulator and both operands on one grid below the planes' level: the
         // tile's walk of the contraction steps all three at that depth.
@@ -143,7 +145,7 @@ impl ScoreWindows {
         let rhs = rhs.with_levels(1usize, levels);
         let mut sum = placed.accumulator::<EA>(&lhs, &rhs, Semiring::SumProd);
         sum.zero();
-        sum.mma(&lhs, &rhs);
+        sum.mma_loading(&lhs, &rhs, fragments);
         sum.drained_into(&placed);
     }
 
@@ -157,11 +159,12 @@ impl ScoreWindows {
         rhs: &Tile,
         #[comptime] space: Space,
         #[comptime] levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
     ) -> Tile {
         let lhs = lhs.with_levels(1usize, levels.clone());
         let rhs = rhs.with_levels(1usize, levels.clone());
         let mut sum = Tile::placed_accumulator::<EA>(space, 1usize, levels, &lhs);
-        sum.mma(&lhs, &rhs);
+        sum.mma_loading(&lhs, &rhs, fragments);
         sum
     }
 }

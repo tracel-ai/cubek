@@ -91,17 +91,6 @@ impl PlaneFragmentMicrokernel {
     /// instruction's `m`, every row held whole.
     pub const MAX_PACKED_ROWS: usize = 16;
 
-    /// The one instruction whose fragments decode a packed rhs as they load, as `(m, n, k)`: the
-    /// 16-bit `16 × 8 × 16`, whose `B` fragment's lanes the tile DSL's lane runs are laid over.
-    const DECODING_SHAPE: (u32, u32, u32) =
-        (16, 8, Self::DECODING_RUNS * Self::DECODING_RUN as u32);
-
-    /// The quads of `k` the units of one of its fragments split, one a unit.
-    const DECODING_RUNS: u32 = 4;
-
-    /// The values of `k` one of its instructions has a unit read: its quad.
-    const DECODING_RUN: usize = 4;
-
     /// The values of `K` a fragment's lane run looks one scale up for: NVFP4's block. A packed
     /// rhs's fragments decode under scale blocks a whole number of them long, NVFP4's sixteen
     /// values or MXFP4's thirty-two.
@@ -119,31 +108,56 @@ impl PlaneFragmentMicrokernel {
         why: "the plane fragment contracts a packed rhs against a 16-bit lhs, the rhs read along K alone, in blocks of sixteen",
     };
 
-    /// The decoding instruction over an lhs of element `lhs`, summed in `sum`.
-    fn decoding_instruction(lhs: ElemType, sum: ElemType) -> MmaConfig {
-        let (m, n, k) = Self::DECODING_SHAPE;
-        MmaConfig {
+    /// The instruction whose fragments decode a packed rhs as they load on `hw`, over an lhs of
+    /// element `lhs`, summed in `sum`: the 16-bit one whose lanes the tile DSL's lane runs are laid
+    /// over on its target ([`LaneMap`]), at the shallowest depth the map lays out: NVIDIA's
+    /// `16 × 8 × 16`, RDNA's `16 × 16 × 16`. `None` where the target lays out no lane runs.
+    fn decoding_instruction(hw: &Hardware, lhs: ElemType, sum: ElemType) -> Option<MmaConfig> {
+        let map = LaneMap::try_from(&*hw.target).ok()?;
+        let (m, n) = map.edges();
+        Some(MmaConfig {
             a_type: lhs,
             b_type: lhs,
             cd_type: sum,
-            m,
-            n,
-            k,
-        }
+            m: m as u32,
+            n: n as u32,
+            k: *map.depths().first()? as u32,
+        })
+    }
+
+    /// The values of `K` one unit reads of one decoding instruction on `hw`: its share of the
+    /// instruction's `k`, a quad on NVIDIA's `m16n8k16`, half of it on RDNA4's `16 × 16`, all of
+    /// it on RDNA3's. `None` where the target lays out no lane runs.
+    fn decoding_values(hw: &Hardware) -> Option<usize> {
+        let map = LaneMap::try_from(&*hw.target).ok()?;
+        Some(map.values_per_unit(*map.depths().first()?))
     }
 
     /// Whether `hw` runs a plane against a packed rhs for an lhs of element `lhs`, summed in
     /// `sum`: it offers the decoding instruction over `lhs`, which no element but a 16-bit float
-    /// has, its target lays that instruction's lanes out as lane runs read them ([`LaneMap`]),
+    /// has, its target laying that instruction's lanes out as lane runs read them
+    /// ([`LaneMap`]), each code decoded once ([`decodes_each_code_once`](Self::decodes_each_code_once)),
     /// and its planes are the width that lane map is laid over.
     fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
-        let (m, n, k) = Self::DECODING_SHAPE;
-        let laid_out = LaneMap::try_from(&*hw.target).is_ok_and(|map| {
-            map.edges() == (m as usize, n as usize) && map.depths().contains(&(k as usize))
-        });
-        manual_mma(hw).any(|shape| shape == Self::decoding_instruction(lhs, sum))
-            && laid_out
+        let offered = Self::decoding_instruction(hw, lhs, sum)
+            .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
+        offered
+            && Self::decodes_each_code_once(hw)
             && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
+    }
+
+    /// Whether `hw`'s lane map holds each cell of the decoding instruction's `B` in one unit, so a
+    /// plane decodes each code of a packed rhs once as its fragments load: NVIDIA's `m16n8k16` and
+    /// RDNA4's `16 × 16` do. RDNA3's holds each cell in both halves of the plane, which would
+    /// decode every code twice; on a Strix Halo that gained nothing, so it decodes no packed rhs
+    /// in its fragments.
+    fn decodes_each_code_once(hw: &Hardware) -> bool {
+        LaneMap::try_from(&*hw.target).is_ok_and(|map| {
+            let (_, n) = map.edges();
+            map.depths()
+                .first()
+                .is_some_and(|&k| map.values_per_unit(k) * LaneMap::PLANE_UNITS == n * k)
+        })
     }
 
     /// Whether `hw` runs a plane against a packed rhs for any lhs: for one of the
@@ -192,15 +206,19 @@ impl PlaneFragmentMicrokernel {
         item: &MatmulWorkItem,
         settings: PlaneFragmentMicrokernelSettings,
         space: MatmulBlocks,
-    ) -> impl Iterator<Item = Self> {
-        let shape = Self::decoding_instruction(item.elements.lhs, item.sum);
+    ) -> Vec<Self> {
+        let decoding = Self::decoding_instruction(hw, item.elements.lhs, item.sum)
+            .zip(Self::decoding_values(hw));
+        let Some((shape, run)) = decoding else {
+            return Vec::new();
+        };
         let window = settings.depth.get() * shape.k as usize;
-        // A unit's run of the window, one of the four quads of `k` its fragment's units split, is
+        // A unit's run of the window, its share of `k` of each of the window's instructions, is
         // whole reads of the rhs, and the window whole reads of its scales: each read as widely as
         // they hold whole ([`MatmulBlocks::within`]). MXFP4 in tile order, bound for a 32-value
         // load, is read two words at a time in a run of 16, its scales one at a time in a window
         // of 64.
-        let planned = space.within(settings.depth.get() * Self::DECODING_RUN, window);
+        let planned = space.within(settings.depth.get() * run, window);
         let reads_whole = planned.is_some();
         let space = planned.unwrap_or(space);
         // A window states `K` as whole scale blocks and the position inside one.
@@ -240,6 +258,7 @@ impl PlaneFragmentMicrokernel {
                     unit: PlaneUnit::Instruction,
                 })
             })
+            .collect()
     }
 
     /// The matrix unit `hw` offers a product of `lhs` by `rhs` summed in `sum`: the first of the
@@ -1218,12 +1237,13 @@ impl PlaneFragmentMicrokernel {
     }
 
     /// The values of `K` one unit reads in one run where it decodes a packed rhs as it loads its
-    /// fragments: a quarter of its window, the settings' steps of its instruction. A load of the
-    /// rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
+    /// fragments on `hw`: its share of each of the settings' steps of its instruction. A load of
+    /// the rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
     /// block-scaled instruction's.
-    pub fn decoding_run(&self) -> Option<usize> {
+    pub fn decoding_run(&self, hw: &Hardware) -> Option<usize> {
         let decodes = self.blocks.is_some() && !self.instruction.block_scaled();
-        decodes.then(|| self.settings.depth.get() * Self::DECODING_RUN)
+        let run = Self::decoding_values(hw)?;
+        decodes.then(|| self.settings.depth.get() * run)
     }
 
     /// The extent along `dim` of the leaf a unit reads: one fragment's tile, as deep as its
@@ -1400,7 +1420,7 @@ impl Microkernel for PlaneFragmentMicrokernel {
             Some(space) if item.both_stored_as_codes() => {
                 Self::block_scaled_candidates(hw, item, *settings, space)
             }
-            Some(space) => Self::packed_candidates(hw, item, *settings, space).collect(),
+            Some(space) => Self::packed_candidates(hw, item, *settings, space),
         };
         let float = item
             .blocks
@@ -1505,6 +1525,7 @@ mod tests {
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, ScaleDtype};
     use cubek_std::layout::stored::Packing;
     use cubek_std::layout::tile_order;
+    use cubek_std::microkernel::OperandSource;
 
     /// An `f16` activation against an `e2m1` weight packed down `k`, under scale blocks `block`
     /// long along `k`.
@@ -1543,6 +1564,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         (item, space)
     }
@@ -1680,6 +1702,7 @@ mod tests {
                     destination: MatmulDestination::Buffer,
                     dimensions: MatmulDimensions::MNK,
                     reading: MatmulReading::AsStored,
+                    sources: MatmulOperands::all(OperandSource::Direct),
                 };
                 let plane = PlaneFragmentMicrokernel::best(
                     &hw,
@@ -1764,6 +1787,7 @@ mod tests {
             destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::MNK,
             reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
         };
         assert_eq!(
             PlaneFragmentMicrokernel::matrix_unit(&hw, f16, f16, f32),
