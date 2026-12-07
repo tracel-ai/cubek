@@ -200,13 +200,14 @@ impl ConvProblem {
     ///
     /// # Errors
     ///
-    /// [`ConvDecline::Unflattenable`] for flattened positions in an operation other than a forward
-    /// or a weight backward, or over one spatial dim.
+    /// [`ConvDecline::Unflattenable`] for flattened positions in a transposed forward or a phased
+    /// data backward, or over one spatial dim.
     pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
-        let flattens = matches!(
-            self.operation,
-            ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight
-        );
+        let flattens = match self.operation {
+            ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight => true,
+            ConvolutionOperation::BackwardData => self.phasing() == ConvPhasing::Whole,
+            ConvolutionOperation::ForwardTransposed => false,
+        };
         let flattenable = flattens && self.spatial.len() > 1;
         if flatten == ConvFlatten::Flattened && !flattenable {
             return Err(ConvDecline::Unflattenable.into());
@@ -539,6 +540,30 @@ mod tests {
         assert_eq!(sources(Forward, 2), whole);
         assert_eq!(sources(BackwardData, 1), whole);
         assert_eq!(sources(BackwardData, 2), MatmulOperands::all(Gathered));
+    }
+
+    /// A data backward flattens unphased only: a strided one reads its gradient by phases.
+    #[test]
+    fn a_phased_data_backward_does_not_flatten() {
+        let problem = |stride| {
+            ConvProblem::from(&Conv2dProblem {
+                input_shape: [2, 4, 10, 8],
+                weight_shape: [4, 4, 3, 3],
+                args: ConvolutionArgs {
+                    stride: [stride; 2],
+                    padding: [1; 2],
+                    dilation: [1; 2],
+                },
+                operation: BackwardData,
+                element: Conv2dElement::F32,
+                bias: ConvBias::Absent,
+            })
+        };
+        assert!(problem(1).with_flatten(ConvFlatten::Flattened).is_ok());
+        assert_eq!(
+            problem(2).with_flatten(ConvFlatten::Flattened).err(),
+            Some(ConvDecline::Unflattenable.into())
+        );
     }
 
     #[test]
