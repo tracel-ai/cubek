@@ -79,3 +79,19 @@ fn test_interpolate_kernel_padded_channel_stage_multi_block() {
         Resampling::usual(BILINEAR).with_channels(6),
     )]);
 }
+
+/// An input no device's shared memory holds whole: two images of `130 × 130` lines of four
+/// channels, the taps' border among them, are `540 800` bytes. Each cube stages only the window
+/// its own box reads, so the routine still runs where a stage of the whole input would be refused
+/// at launch.
+#[test]
+fn test_interpolate_kernel_stages_only_its_cube_window() {
+    Forward.check([ForwardCase::staged(
+        BASELINE,
+        Resampling {
+            options: BILINEAR,
+            input: [2, 128, 128, 4],
+            output: [256, 256],
+        },
+    )]);
+}
