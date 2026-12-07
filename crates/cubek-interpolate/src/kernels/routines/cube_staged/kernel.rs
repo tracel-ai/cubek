@@ -25,8 +25,7 @@ pub fn cube_staged_interpolate_kernel<E: Float, F: SeparableFilterFamily>(
     let weights = separable_weights::<E, F>(&partitioning, row, col);
     let output = output.tile_mut(&partitioning);
     for cube in partitioning {
-        // The stage spans what its walk's level does not cut at the extent of the tile it is
-        // handed: the cube's box, not the whole input.
+        // The walk cuts only the channels, so the stage takes its other extents from this tile.
         let input = input.at(&cube);
         let blocks = cube.walk();
         let mut stages = Stages::smem_single_at(

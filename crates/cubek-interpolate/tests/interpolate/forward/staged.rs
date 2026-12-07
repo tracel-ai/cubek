@@ -80,10 +80,8 @@ fn test_interpolate_kernel_padded_channel_stage_multi_block() {
     )]);
 }
 
-/// An input no device's shared memory holds whole: two images of `130 × 130` lines of four
-/// channels, the taps' border among them, are `540 800` bytes. Each cube stages only the window
-/// its own box reads, so the routine still runs where a stage of the whole input would be refused
-/// at launch.
+/// An input whose whole stage, `540 800` bytes, no device holds: each cube stages only its own
+/// window.
 #[test]
 fn test_interpolate_kernel_stages_only_its_cube_window() {
     Forward.check([ForwardCase::staged(
