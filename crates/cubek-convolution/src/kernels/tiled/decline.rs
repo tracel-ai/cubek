@@ -61,14 +61,17 @@ pub enum ConvDecline {
     /// this convolution's fill never does.
     WgmmaUnserved,
     /// A flattened batch and output positions in a transposed forward or a phased data backward,
-    /// or over one spatial dim.
+    /// or over one spatial dim, or a flattened window in any operation but the forward.
     Unflattenable,
-    /// A setting that flattens the batch and the output positions where the problem does not, or
-    /// the reverse.
+    /// A setting that flattens the batch and the output positions, or the window, where the problem
+    /// does not, or the reverse.
     FlattenElsewhere,
     /// A setting that spreads planes across a dimension the problem does not have: a forward
     /// that flattens its batch into the rows and has no groups.
     NothingAcross,
+    /// A setting that flattens the window where walking it covers no fewer cells than the problem's
+    /// own step does.
+    WindowNoTighter,
     /// A setting whose stages are not cut into tiles of the instruction.
     StageNotInTiles,
 }
@@ -134,13 +137,16 @@ impl ConvDecline {
             }
             Self::WgmmaUnserved => "a warpgroup MMA reads its stages as the TMA engine lands them",
             Self::Unflattenable => {
-                "the tiled convolution flattens the batch and the output positions of a forward, a weight backward or an unphased data backward of two spatial dims or more"
+                "the tiled convolution flattens the batch and the output positions of a forward, a weight backward or an unphased data backward of two spatial dims or more, and flattens the window of a forward alone"
             }
             Self::FlattenElsewhere => {
-                "the setting flattens the batch and the output positions where the problem does not, or the reverse"
+                "the setting flattens the batch and the output positions, or the window, where the problem does not, or the reverse"
             }
             Self::NothingAcross => {
                 "the setting spreads planes across a dimension the problem does not have"
+            }
+            Self::WindowNoTighter => {
+                "a flattened window walks no fewer cells than the problem's own step does, so the setting flattens nothing worth the digits it reads"
             }
             Self::StageNotInTiles => {
                 "the tiled convolution's stages lie in tiles of the instruction"

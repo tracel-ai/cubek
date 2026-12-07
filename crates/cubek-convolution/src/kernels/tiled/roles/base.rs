@@ -25,8 +25,8 @@ pub struct ConvRoles {
     /// Whether the strided dims are split into phases: each phase is then a free dimension, after
     /// the group, that the rhs and the output are bound over and the gathered input is not.
     pub phasing: ConvPhasing,
-    /// Whether the batch and the output positions run flattened into one dimension
-    /// ([`flattened`](Self::flattened)).
+    /// Whether the batch and the output positions ([`flattened`](Self::flattened)) or the window
+    /// ([`window_flattened`](Self::window_flattened)) run flattened into one dimension.
     pub flatten: ConvFlatten,
     /// Where the group count is read from.
     pub channels: ConvChannelOperands,
@@ -95,8 +95,8 @@ impl ConvRoles {
         [self.grouping.dimensions(), &[CO]].concat()
     }
 
-    /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, [`P`] once
-    /// for each axis it flattens, each a stored piece of it.
+    /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, the flattened
+    /// dimension once for each axis it merges, each a stored piece of it.
     pub fn rhs_axes(&self) -> Vec<Dimension> {
         self.pieces(&self.without_phases(&self.rhs))
     }
@@ -110,36 +110,38 @@ impl ConvRoles {
     ///
     /// For a phased data backward's roles, which
     /// [`ConvProblem::with_flatten`](super::super::ConvProblem::with_flatten) declines first.
-    pub fn flattened(mut self) -> Self {
+    pub fn flattened(self) -> Self {
         assert!(
             self.phasing == ConvPhasing::Whole,
             "ConvRoles::flattened: a phased data backward does not flatten its output positions"
         );
-        let merged = self.flattened_dimensions();
-        let flatten = |dimensions: &[Dimension]| -> Vec<Dimension> {
-            let mut flattened = Vec::with_capacity(dimensions.len());
-            for &dimension in dimensions {
-                match (dimension == merged[0], merged.contains(&dimension)) {
-                    (true, _) => flattened.push(P),
-                    (false, true) => {}
-                    (false, false) => flattened.push(dimension),
-                }
-            }
-            flattened
-        };
-        self.free = ConvFreeDimensions::split(&flatten(&self.free.in_order()));
-        self.contracted = ConvContractedDimensions::split(&flatten(&self.contracted.in_order()));
-        self.space = flatten(&self.space);
-        self.lhs = flatten(&self.lhs);
-        self.rhs = flatten(&self.rhs);
-        self.flatten = ConvFlatten::Flattened;
-        self
+        self.merging(ConvFlatten::Flattened)
     }
 
-    /// `dimensions` with [`P`] back as the dimensions it flattens, where it is flattened.
+    /// These roles of a forward with the kernel taps of every spatial dim and the input channels
+    /// flattened into one contracted dimension, `WINDOW`, in their place: a step of the
+    /// contraction then holds `k` cells of the window rather than a few channels and as many taps.
+    ///
+    /// # Panics
+    ///
+    /// For the roles of any operation but the forward, which
+    /// [`ConvProblem::with_flatten`](super::super::ConvProblem::with_flatten) declines first.
+    pub fn window_flattened(self) -> Self {
+        assert!(
+            self.operation == ConvolutionOperation::Forward,
+            "ConvRoles::window_flattened: only a forward flattens its window"
+        );
+        self.merging(ConvFlatten::Window)
+    }
+
+    /// `dimensions` with the flattened dimension back as the dimensions it merges, where it is
+    /// flattened.
     pub fn unflattened(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+        let Some(into) = self.flatten.merged_into() else {
+            return dimensions.to_vec();
+        };
         (dimensions.iter())
-            .flat_map(|&dimension| match dimension == P {
+            .flat_map(|&dimension| match dimension == into {
                 true => self.flattened_dimensions(),
                 false => vec![dimension],
             })
@@ -147,13 +149,16 @@ impl ConvRoles {
     }
 
     /// The dimensions that address the gathered input's spatial axes: the outputs, or [`P`]
-    /// flattening them, and the taps.
+    /// flattening them, the taps, or `WINDOW` flattening them.
     pub fn gathered(&self) -> Vec<Dimension> {
         (self.lhs.iter().copied())
             .filter(|&dimension| {
                 matches!(
                     ConvDimension::of(dimension),
-                    ConvDimension::Out(_) | ConvDimension::Tap(_) | ConvDimension::Positions
+                    ConvDimension::Out(_)
+                        | ConvDimension::Tap(_)
+                        | ConvDimension::Positions
+                        | ConvDimension::Window
                 )
             })
             .collect()
@@ -171,11 +176,10 @@ impl ConvRoles {
         self.pieces(&self.without_phases(&self.free.in_order()))
     }
 
-    /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
+    /// The dimensions the flattened one ([`P`] or `WINDOW`) merges, outermost first: the batch and
+    /// the output dimensions, or the taps and the input channels. None where nothing is flattened.
     pub fn flattened_dimensions(&self) -> Vec<Dimension> {
-        [B].into_iter()
-            .chain(self.spatial().map(|[out, _]| out))
-            .collect()
+        self.merged_by(self.flatten)
     }
 
     /// The spatial `[out, tap]` dimension pairs, one per spatial dim of the gathered input.
@@ -389,21 +393,70 @@ impl ConvRoles {
         }
     }
 
-    /// `dimensions` with [`P`] once for each dimension it merges: a buffer's axes, each a stored
-    /// piece of it.
+    /// `dimensions` with the flattened dimension once for each dimension it merges: a buffer's
+    /// axes, each a stored piece of it.
     fn pieces(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
-        let pieces = |dimension: Dimension| match dimension == P {
-            true => vec![P; self.flattened_dimensions().len()],
+        let pieces = |dimension: Dimension| match Some(dimension) == self.flatten.merged_into() {
+            true => vec![dimension; self.flattened_dimensions().len()],
             false => vec![dimension],
         };
         dimensions.iter().copied().flat_map(pieces).collect()
+    }
+
+    /// The dimensions `flatten` merges, outermost first.
+    fn merged_by(&self, flatten: ConvFlatten) -> Vec<Dimension> {
+        match flatten {
+            ConvFlatten::Unflattened => Vec::new(),
+            ConvFlatten::Flattened => [B]
+                .into_iter()
+                .chain(self.spatial().map(|[out, _]| out))
+                .collect(),
+            ConvFlatten::Window => (self.spatial().map(|[_, tap]| tap)).chain([CI]).collect(),
+        }
+    }
+
+    /// These roles with the dimensions `flatten` merges run as the one dimension it names, in the
+    /// place of the first of them.
+    fn merging(mut self, flatten: ConvFlatten) -> Self {
+        let merged = self.merged_by(flatten);
+        let into = flatten
+            .merged_into()
+            .expect("a flattening merges into a dimension");
+        let flatten_all = |dimensions: &[Dimension]| -> Vec<Dimension> {
+            let mut flattened = Vec::with_capacity(dimensions.len());
+            for &dimension in dimensions {
+                match (dimension == merged[0], merged.contains(&dimension)) {
+                    (true, _) => flattened.push(into),
+                    (false, true) => {}
+                    (false, false) => flattened.push(dimension),
+                }
+            }
+            flattened
+        };
+        let inner = |dimension: Dimension| match merged.contains(&dimension) {
+            true => into,
+            false => dimension,
+        };
+        self.free = ConvFreeDimensions::split(&flatten_all(&self.free.in_order()));
+        self.contracted =
+            ConvContractedDimensions::split(&flatten_all(&self.contracted.in_order()));
+        self.space = flatten_all(&self.space);
+        self.lhs = flatten_all(&self.lhs);
+        self.rhs = flatten_all(&self.rhs);
+        self.inner = MatmulOperands {
+            lhs: inner(self.inner.lhs),
+            rhs: inner(self.inner.rhs),
+            out: inner(self.inner.out),
+        };
+        self.flatten = flatten;
+        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::tiled::G;
+    use crate::kernels::tiled::{G, WINDOW};
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
     use std::collections::HashSet;
 
@@ -497,6 +550,40 @@ mod tests {
         assert_eq!(roles.unflattened(&roles.lhs), [rh, rw, B, oh, ow, CI]);
         assert_eq!(roles.rhs_axes(), [P, P, P, CO]);
         assert_eq!(roles.dynamic(), None);
+    }
+
+    /// A window flattened forward contracts the taps and the channels as one dimension with nothing
+    /// beside it, which the weight holds as pieces and the input as digits of `WINDOW`, and
+    /// unflattens back to the plain roles.
+    #[test]
+    fn a_window_flattened_forward_contracts_the_window_as_one() {
+        for grouping in [ConvGrouping::Whole, ConvGrouping::Grouped(2)] {
+            let plain = ConvRoles::of(Forward, grouping, &unit(2)).expect("a served operation");
+            let roles = plain.clone().window_flattened();
+            let groups = grouping.dimensions();
+            let [oh, ow] = [0, 1].map(|dim| ConvDimension::Out(dim).dimension());
+            assert_eq!(roles.contracted.in_order(), [WINDOW]);
+            assert_eq!(roles.contracted.beside, None);
+            assert_eq!(roles.dimensions().k, WINDOW);
+            assert_eq!(roles.lhs, [groups, &[B, oh, ow, WINDOW]].concat());
+            assert_eq!(
+                roles.rhs_axes(),
+                [groups, &[CO, WINDOW, WINDOW, WINDOW]].concat()
+            );
+            assert_eq!(roles.inner.lhs, WINDOW);
+            assert_eq!(roles.inner.rhs, WINDOW);
+            assert_eq!(roles.inner.out, CO);
+            assert_eq!(roles.free, plain.free);
+            assert_eq!(roles.gathered(), [oh, ow, WINDOW]);
+            assert_eq!(roles.unflattened(&roles.lhs), plain.lhs);
+            assert_eq!(roles.unflattened(&roles.rhs), plain.rhs);
+            assert_eq!(roles.unflattened(&roles.space), plain.space);
+            assert_eq!(
+                roles.unflattened(&roles.contracted.in_order()),
+                plain.contracted.in_order()
+            );
+            assert_eq!(roles.out_axes(), plain.out_axes());
+        }
     }
 
     #[test]

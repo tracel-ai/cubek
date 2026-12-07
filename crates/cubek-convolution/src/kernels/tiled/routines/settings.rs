@@ -46,7 +46,8 @@ pub struct CubeStagedConvSettings {
     /// fewer, no divisor of its walk reaches this far, or the shared memory a cube holds is short.
     pub stage_steps: NonZeroUsize,
     pub vectors: CubeStagedConvVectors,
-    /// Whether the batch and the output positions run flattened into one dimension.
+    /// Whether the batch and the output positions, or the window, run flattened into one
+    /// dimension.
     pub flatten: ConvFlatten,
 }
 
@@ -77,6 +78,13 @@ impl CubeStagedConvSettings {
     /// These settings with the batch and the output positions flattened into one dimension.
     pub const fn flattened(mut self) -> Self {
         self.flatten = ConvFlatten::Flattened;
+        self
+    }
+
+    /// These settings with the kernel window and the input channels flattened into one contracted
+    /// dimension.
+    pub const fn window_flattened(mut self) -> Self {
+        self.flatten = ConvFlatten::Window;
         self
     }
 
@@ -179,6 +187,7 @@ impl core::fmt::Display for CubeStagedConvSettings {
         match self.flatten {
             ConvFlatten::Unflattened => Ok(()),
             ConvFlatten::Flattened => write!(f, "_FLAT"),
+            ConvFlatten::Window => write!(f, "_WIN"),
         }
     }
 }

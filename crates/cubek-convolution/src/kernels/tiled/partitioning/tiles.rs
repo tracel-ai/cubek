@@ -189,20 +189,7 @@ impl ConvTiles {
     /// The contraction cells one owner walks over its box of `problem`, the cut steps counted
     /// whole.
     pub(super) fn contracted(&self, problem: &ConvProblem) -> usize {
-        let (beside, k) = (self.roles.contracted.beside, self.roles.dimensions().k);
-        self.roles
-            .contracted
-            .in_order()
-            .iter()
-            .map(|&dimension| {
-                let extent = problem.extent(dimension);
-                match (Some(dimension) == beside, dimension == k) {
-                    (true, _) => extent.next_multiple_of(self.step.beside()),
-                    (_, true) => extent.next_multiple_of(self.step.cells()),
-                    _ => extent,
-                }
-            })
-            .product()
+        self.step.walked_cells(problem)
     }
 
     /// Elements one read or write of a launch of `block` brings along each operand's innermost

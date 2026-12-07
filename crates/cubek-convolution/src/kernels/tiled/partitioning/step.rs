@@ -1,4 +1,4 @@
-use crate::kernels::tiled::{ConvProblem, ConvRoles};
+use crate::kernels::tiled::{ConvFlatten, ConvProblem, ConvRoles};
 use cubecl::tile::Dimension;
 
 /// What one step of the contraction, the instruction's `k` cells, is made of.
@@ -30,6 +30,33 @@ impl ConvStep {
             },
             _ => Self::Alone { k },
         }
+    }
+
+    /// Whether the flattened window `problem` walks fewer cells at an instruction of depth `k` than
+    /// the same problem unflattened walks in its own step.
+    pub fn flattens_window_tighter(problem: &ConvProblem, k: usize) -> bool {
+        let plain = ConvProblem {
+            flatten: ConvFlatten::Unflattened,
+            ..problem.clone()
+        };
+        let walked = |problem: &ConvProblem| Self::new(problem, k).walked_cells(problem);
+        walked(problem) < walked(&plain)
+    }
+
+    /// The contraction cells one owner walks over `problem`, the cut steps counted whole.
+    pub fn walked_cells(self, problem: &ConvProblem) -> usize {
+        let roles = problem.roles();
+        let (beside, k) = (roles.contracted.beside, roles.dimensions().k);
+        (roles.contracted.in_order().iter())
+            .map(|&dimension| {
+                let extent = problem.extent(dimension);
+                match (Some(dimension) == beside, dimension == k) {
+                    (true, _) => extent.next_multiple_of(self.beside()),
+                    (_, true) => extent.next_multiple_of(self.cells()),
+                    _ => extent,
+                }
+            })
+            .product()
     }
 }
 

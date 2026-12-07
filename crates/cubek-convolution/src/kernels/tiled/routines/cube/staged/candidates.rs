@@ -38,7 +38,8 @@ const FEWEST_ROW_FRAGMENTS: usize = 1;
 /// planes; a plane's fragments grown to the register budget down the rows; planes across the
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
-/// rows of those boxes' stages in order too).
+/// rows of those boxes' stages in order too; the kernel window flattened, on the base's planes and
+/// in the shortest boxes, one element a read).
 /// Interactions between those moves are not listed. The device prunes the list; the problem only
 /// orders it.
 #[derive(Debug)]
@@ -129,7 +130,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
     /// register budget down the rows with its planes across the columns, the batch and the output
     /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
-    /// fragments, the last one with the rows of its stages in order too, and, where `across`, one
+    /// fragments, the last one with the rows of its stages in order too, the window flattened on the
+    /// base's planes and with the fewest row fragments, and, where `across`, one
     /// instruction a plane with the planes spent across the output rows.
     fn around(
         &self,
@@ -174,6 +176,12 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let shortest = with_rows(FEWEST_ROW_FRAGMENTS).flattened();
         around.push(shortest);
         around.push(shortest.rows_in_order());
+        around.push(with(fragments, planes).window_flattened().width_one());
+        around.push(
+            with_rows(FEWEST_ROW_FRAGMENTS)
+                .window_flattened()
+                .width_one(),
+        );
         let grown = PlaneFragmentMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
@@ -361,7 +369,7 @@ mod tests {
     #[test]
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
-        assert!((15..=31).contains(&len), "{len} settings");
+        assert!((15..=39).contains(&len), "{len} settings");
     }
 
     /// Each instruction's base is also listed with the output positions flattened into its rows.

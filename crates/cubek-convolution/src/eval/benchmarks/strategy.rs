@@ -14,8 +14,9 @@ const FIRST_SERVED_LABEL: &str = "Cube staged / first listed setting that serves
 /// widths, two tiles of rows over two planes, one tile of rows, the narrow instruction, and a grid
 /// held whole over a map of its width. The `T8` rows refuse where the tile picks no instruction of
 /// eight rows. The `_FLAT` rows flatten the batch and the output positions into the rows, on the
-/// base's grid and on the taller grids the list adds for them.
-const PINNED: [CubeStagedConvSettings; 12] = [
+/// base's grid and on the taller grids the list adds for them. The `_WIN` rows flatten the kernel
+/// window and the input channels into one contracted dimension, read one element at a time.
+const PINNED: [CubeStagedConvSettings; 14] = [
     settings::F2X2_P2X2_T16,
     settings::F2X2_P2X2_T16.width_one(),
     settings::F2X2_P1X2_T16,
@@ -28,6 +29,8 @@ const PINNED: [CubeStagedConvSettings; 12] = [
     settings::F2X2_P4X2_T16.flattened(),
     settings::F2X2_P4X4_T16.flattened(),
     settings::F1X2_P2X2_T16.flattened(),
+    settings::F2X2_P2X2_T16.window_flattened().width_one(),
+    settings::F2X2_P4X4_T16.window_flattened().width_one(),
 ];
 
 /// A row of the cube staged routine, named by its strategy: the routine and, where pinned, its

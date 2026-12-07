@@ -144,6 +144,7 @@ impl Accepts {
         let message = format!("{error:?}");
         message.contains(why(ConvDecline::WgmmaUnserved))
             || message.contains(why(ConvDecline::Unflattenable))
+            || message.contains(why(ConvDecline::WindowNoTighter))
             || matches!(
                 error,
                 ConvSetupError::Matmul(MatmulSetupError::Unavailable(
@@ -230,6 +231,18 @@ macro_rules! cube_flattened {
     };
 }
 
+/// A module with a test for each row, `name: conv`, over the 2x2 grid of 16 row tiles with the
+/// kernel window and the input channels flattened into one contracted dimension, one element a
+/// read.
+macro_rules! cube_window {
+    ($table:ident, $pass:ident; $($name:ident: $conv:expr;)*) => {
+        cases! {
+            $table, $pass;
+            $($name: pinned(settings::F2X2_P2X2_T16.window_flattened().width_one()), Instruction, $conv;)*
+        }
+    };
+}
+
 /// The cube staged routine, through the instruction the tile picks for the device.
 mod cube {
     use super::*;
@@ -281,6 +294,14 @@ mod cube {
     cases! {
         planes_across_grouped_forward_flattened, Forward;
         two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
+    }
+
+    // A few channels under a filter: the window fills the steps the taps and channels would pad.
+    cube_window! {
+        forward_window, Forward;
+        alexnet_like: conv(2, (3, 16), [35, 35], [11, 11], window([4, 4], [0, 0], [1, 1]));
+        padded_3x3: conv(2, (3, 16), [9, 9], [3, 3], SAME);
+        dilated: conv(2, (3, 16), [12, 12], [3, 3], DILATION_2);
     }
 
     cube! {

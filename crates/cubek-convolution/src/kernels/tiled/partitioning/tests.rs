@@ -1,11 +1,11 @@
-use super::ConvTiles;
+use super::{ConvStep, ConvTiles};
 use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::routines::test_support::{
     cmma_only, dense, few_channels_deep_filter, mma_only,
 };
-use crate::kernels::tiled::{ConvProblem, CubeStagedConvSettings};
+use crate::kernels::tiled::{ConvFlatten, ConvProblem, CubeStagedConvSettings};
 use cubecl::tile::StageStorage;
 use cubecl::tile::stage::RowChunks;
 use cubek_std::Hardware;
@@ -116,4 +116,23 @@ fn a_ring_counts_every_stage_it_holds() {
     let two = single.stage_bytes(&hw, &problem.work_item(), &storage, 2);
     assert_eq!(single.stage(&hw, &problem, &storage, two).0.1, 2);
     assert_eq!(double.stage(&hw, &problem, &storage, two).0.1, 1);
+}
+
+/// The contraction cells `problem` walks at an instruction of depth `k`, the cut steps counted whole.
+fn walked(problem: &ConvProblem, k: usize) -> usize {
+    ConvStep::new(problem, k).walked_cells(problem)
+}
+
+/// Flattening the window of three channels under an 11 by 11 filter fills the steps with cells of
+/// the window, where the unflattened step pads its taps and its channels.
+#[test]
+fn a_flattened_window_walks_fewer_cells_than_a_step_of_taps() {
+    let plain = alexnet_like();
+    let window = plain
+        .clone()
+        .with_flatten(ConvFlatten::Window)
+        .expect("a forward flattens its window");
+    assert_eq!((walked(&plain, 32), walked(&window, 32)), (704, 384));
+    assert_eq!((walked(&plain, 16), walked(&window, 16)), (528, 368));
+    assert!(ConvStep::flattens_window_tighter(&window, 32));
 }
