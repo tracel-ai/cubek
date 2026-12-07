@@ -73,9 +73,9 @@ fn gate_column(half_column: usize, #[comptime] run: usize) -> usize {
 
 /// The cube's `microkernel.units` first units gating `boxed`, the box its product drained into
 /// shared memory in the product's output element `EB`, into `half`, the cube's window of the half
-/// output, of `microkernel.element`. Each gate and up is rounded to the half's element first. The cube meets before any
-/// unit reads the box, which other units wrote; a caller meets again before anything writes the
-/// box after.
+/// output, of `microkernel.element`. Each gate and up is rounded to the half's element first. The
+/// cube meets before any unit reads the box, which other units wrote; a caller meets again before
+/// anything writes the box after.
 #[cube]
 pub fn cube_boxed_swiglu_microkernel<EB: Numeric>(
     boxed: &Tile,
