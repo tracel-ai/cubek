@@ -2,12 +2,14 @@
 //! meets an MXFP4 weight: both outer scales factored out of the sum.
 
 use cubecl::client::Client;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{QuantScheme, QuantStore};
 use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
+use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
@@ -27,6 +29,10 @@ pub(crate) enum Fp8Layout {
     /// activation quantized one scale a row: the tiled binding states them in values, so they are
     /// read as the bytes they are.
     WordsInTiles,
+    /// Tiles of `tile` rows by `k`, each row split at the widest read the device serves that it
+    /// holds whole, under a scheme that packs four values to a word: as the matmul stores an
+    /// activation it reads in a storage tile ([`matrix_storage`]).
+    StoredForRead { tile: [usize; 2] },
 }
 
 /// `rows` rows of `k` values of `e4m3`, each row under a scale of its own.
@@ -45,9 +51,10 @@ impl Fp8Rows {
         let values = match layout {
             Fp8Layout::Rows => upload(client, &[self.rows, self.k], &self.values()),
             Fp8Layout::Tiles | Fp8Layout::WordsInTiles => self.tiles(client),
+            Fp8Layout::StoredForRead { tile } => self.stored_for_read(client, tile),
         };
         let store = match layout {
-            Fp8Layout::WordsInTiles => QuantStore::PackedU32(0),
+            Fp8Layout::WordsInTiles | Fp8Layout::StoredForRead { .. } => QuantStore::PackedU32(0),
             Fp8Layout::Rows | Fp8Layout::Tiles => QuantStore::Native,
         };
         let scales: Vec<f32> = (0..self.rows).map(Self::scale).collect();
@@ -83,6 +90,15 @@ impl Fp8Rows {
 
     fn scale(row: usize) -> f32 {
         [0.5, 1.25, 1., 0.75][row % 4]
+    }
+
+    fn stored_for_read(&self, client: &Client, [rows, columns]: [usize; 2]) -> PlainTensor {
+        let element = ElemType::Float(FloatKind::E4M3);
+        let plain = upload(client, &[self.rows, self.k], &self.values());
+        let storage = matrix_storage(client, element, [(M, rows), (K, columns)]);
+        let stored = tile(client, plain.binding, &[M, K], element, None, storage)
+            .expect("the tile divides the matrix");
+        PlainTensor::of_handle(stored)
     }
 
     fn tiles(&self, client: &Client) -> PlainTensor {
@@ -134,6 +150,18 @@ fn tiles_of_fp8_answer_at_every_staged_setting() {
 #[test]
 fn tiles_of_fp8_packed_in_words_answer_as_tiles_of_bytes() {
     check_staged(&[projection(Fp8Layout::WordsInTiles).m(48).n(96).k(512)]);
+}
+
+/// The tile the matmul stores an activation of 8-bit floats in on RDNA4, 16 rows by 32 of `K`, each
+/// row read in pieces narrower than it: every packed setting of the staged cube that admits it
+/// binds it and answers.
+#[test]
+fn fp8_stored_for_the_read_answers_at_every_staged_setting() {
+    let stored = projection(Fp8Layout::StoredForRead { tile: [16, 32] });
+    check_staged(&[
+        stored.clone().m(128).n(128).k(1024),
+        stored.m(48).n(96).k(512),
+    ]);
 }
 
 #[test]

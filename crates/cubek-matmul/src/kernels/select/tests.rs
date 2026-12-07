@@ -5,12 +5,15 @@ use super::{
     FLOAT_FEW_ROWS, MatmulAutotune, MatmulKernel, MatmulKernelHeuristic, MatmulOpStrategy,
     QUANTIZED_FEW_ROWS, quantized_few_rows, stub_measured,
 };
+use crate::tiled::storage::stored_tile;
 use MatmulKernel as K;
 use MatmulKernelHeuristic as H;
 use MatmulOpStrategy::*;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulStoredTile};
+use cubek_std::layout::stored::StoredValues;
 use cubek_std::plan::Plan;
 use cubek_std::{Hardware, devices};
 
@@ -847,5 +850,109 @@ mod float {
                 );
             }
         }
+    }
+}
+
+/// The f16 lhs tile `hw` stores, rows by `k`, as the stored-tile choice gives it.
+fn f16_lhs_tile(hw: &Hardware) -> MatmulStoredTile {
+    let f16 = ElemType::Float(FloatKind::F16);
+    let tile = stored_tile(hw, MatmulOperand::Lhs, StoredValues::Elements(f16), f16)
+        .expect("the fixture stores an f16 lhs tile");
+    let [rows, columns] = MatmulOperand::Lhs
+        .dimensions()
+        .map(|dimension| tile.extent(dimension));
+    MatmulStoredTile { rows, columns }
+}
+
+mod lhs_tile {
+    use super::*;
+
+    fn f16() -> ElemType {
+        ElemType::Float(FloatKind::F16)
+    }
+
+    /// An RDNA-like GPU offering one f16 matrix instruction, so it stores an lhs tile.
+    fn tensor_core_gpu() -> Hardware {
+        devices::offering_cmma(
+            devices::strix_halo(),
+            [cubecl::features::MmaConfig {
+                a_type: f16(),
+                b_type: f16(),
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    #[test]
+    fn the_many_rows_race_reads_a_float_lhs_in_its_tile() {
+        let hw = tensor_core_gpu();
+        let problem = with_float_rhs(quantized(2048, q4()));
+
+        assert_eq!(
+            Autotune.lhs_tile(&problem, f16(), &hw),
+            Some(f16_lhs_tile(&hw))
+        );
+    }
+
+    #[test]
+    fn a_few_rows_product_reads_its_lhs_in_rows() {
+        let problem = with_float_rhs(quantized(FLOAT_FEW_ROWS, q4()));
+
+        assert_eq!(Autotune.lhs_tile(&problem, f16(), &tensor_core_gpu()), None);
+    }
+
+    #[test]
+    fn a_rule_or_a_pin_reads_its_lhs_in_rows() {
+        let hw = tensor_core_gpu();
+        let problem = with_float_rhs(quantized(2048, q4()));
+
+        assert_eq!(Heuristic(H::Tile).lhs_tile(&problem, f16(), &hw), None);
+    }
+
+    #[test]
+    fn rows_the_tile_does_not_divide_stay_in_rows() {
+        let hw = tensor_core_gpu();
+        let rows = f16_lhs_tile(&hw).rows;
+        let problem = with_float_rhs(quantized(64 * rows + 1, q4()));
+
+        assert_eq!(Autotune.lhs_tile(&problem, f16(), &hw), None);
+    }
+
+    #[test]
+    fn an_fp8_row_lhs_reads_the_tile_of_its_values() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [cubecl::features::MmaConfig {
+                a_type: e4m3,
+                b_type: e4m3,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let problem = with_packed_lhs(quantized(2048, q4()), QuantScheme::fp8_per_row());
+        let tile = stored_tile(&hw, MatmulOperand::Lhs, StoredValues::Elements(e4m3), e4m3)
+            .expect("the fixture stores an e4m3 lhs tile");
+        let [rows, columns] = MatmulOperand::Lhs
+            .dimensions()
+            .map(|dimension| tile.extent(dimension));
+
+        assert_eq!(
+            Autotune.lhs_tile(&problem, f16(), &hw),
+            Some(MatmulStoredTile { rows, columns })
+        );
+    }
+
+    #[test]
+    fn a_quantized_lhs_not_scaled_along_k_reads_in_rows() {
+        let hw = tensor_core_gpu();
+        let problem = with_packed_lhs(quantized(2048, q4()), per_tensor());
+
+        assert_eq!(Autotune.lhs_tile(&problem, f16(), &hw), None);
     }
 }
