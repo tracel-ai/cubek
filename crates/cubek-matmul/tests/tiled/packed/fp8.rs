@@ -185,3 +185,129 @@ fn check_staged(products: &[PackedProduct]) {
         Some(_) => staged.check_some(cases),
     }
 }
+
+/// Spike (report R6, E1), not a test: times every staged setting that reads the lhs where it lies
+/// (the weight staged alone) on the tiled lhs, at the shapes `FP8_TIMING` lists as
+/// `n:k:m,n:k:m` (default gate/up and down of the 27B at 2048 and 4096 rows). Prints one line a
+/// setting with the median over `FP8_TIMING_ITERS` profile windows (default 30) of the device time
+/// of one launch, each window ten launches.
+#[test]
+#[ignore = "timing spike, run by hand"]
+fn fp8_tiled_lhs_timing() {
+    use cubecl::future;
+    use cubecl::tile::stage::StagedOperands;
+    use cubek_matmul::kernels::MatmulRoutine;
+    
+    let client = cubecl::test_device().client();
+    let hw = cubek_std::Hardware::from_client(&client);
+    // R17 round 2: the served 27B's six projection shapes (and the delta rule's joined qkv + z) at
+    // 2048 rows; weights rotated over `FP8_MB` (default 320) MB, as the fork's harness does.
+    let shapes = std::env::var("FP8_TIMING").unwrap_or_else(|_| {
+        "34816:5120:2048,5120:17408:2048,10240:5120:2048,6144:5120:2048,16384:5120:2048,5120:6144:2048,14336:5120:2048".into()
+    });
+    let layout = match std::env::var("FP8_LAYOUT").as_deref().unwrap_or("tiles") {
+        "rows" => Fp8Layout::Rows,
+        "tiles" => Fp8Layout::Tiles,
+        "words" => Fp8Layout::WordsInTiles,
+        other => panic!("FP8_LAYOUT {other}"),
+    };
+    let working_mb: usize = std::env::var("FP8_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(320);
+    let all_settings = std::env::var("FP8_ALL").is_ok();
+    let iters: usize = std::env::var("FP8_TIMING_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let settings: Vec<_> = match spike_boxes() {
+        Some(boxes) => boxes,
+        None => CubeStagedMatmulRoutine
+            .packed_settings(&hw)
+            .into_iter()
+            .filter(|s| all_settings || s.microkernel.staged == StagedOperands::Rhs)
+            .collect(),
+    };
+    assert!(!settings.is_empty(), "no setting reads the lhs where it lies on this device");
+    for shape in shapes.split(',') {
+        let [n, k, m]: [usize; 3] = shape
+            .split(':')
+            .map(|v| v.parse().expect("n:k:m"))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("n:k:m");
+        let product = projection(layout).m(m).n(n).k(k);
+        // The weight's bytes (two values a byte, a byte of scale every 32) and the lhs's, rotated
+        // so no launch finds its operands in the last-level cache.
+        let bytes = n * k / 2 + n * k / 32 + m * k;
+        let copies = (working_mb << 20).div_ceil(bytes).max(1);
+        let operands: Vec<_> = (0..copies).map(|_| product.operands(&client)).collect();
+        println!("e1 n={n} k={k} m={m} layout={layout:?} copies={copies} ({} MB)", copies * bytes >> 20);
+        let turn = std::sync::atomic::AtomicUsize::new(0);
+        for setting in &settings {
+            let launch = || {
+                let at = turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (lhs, rhs, out) = &operands[at % copies];
+                CubeStagedMatmulRoutine.launch_into(
+                    &hw,
+                    &client,
+                    lhs.clone(),
+                    rhs.clone(),
+                    out.clone(),
+                    setting,
+                )
+            };
+            if let Err(decline) = launch() {
+                println!("e1 n={n} k={k} m={m} {setting} declined: {decline:?}");
+                continue;
+            }
+            for _ in 0..copies.max(3) {
+                launch().expect("launched once");
+            }
+            future::block_on(client.sync()).unwrap();
+            // Device time of `ROUND` launches in one profile window, `iters` windows; a launch is
+            // a window's time over `ROUND`.
+            const ROUND: usize = 10;
+            let mut micros: Vec<f64> = (0..iters)
+                .map(|_| {
+                    let ((), duration) = client
+                        .profile(
+                            || {
+                                for _ in 0..ROUND {
+                                    launch().expect("launched once");
+                                }
+                            },
+                            "e1",
+                        )
+                        .expect("profile");
+                    let ticks = future::block_on(duration.resolve()).expect("device ticks");
+                    ticks.duration().as_secs_f64() * 1e6 / ROUND as f64
+                })
+                .collect();
+            micros.sort_by(f64::total_cmp);
+            let median = micros[iters / 2];
+            let tflops = 2.0 * (m * n * k) as f64 / (median * 1e-6) / 1e12;
+            println!(
+                "e1 n={n} k={k} m={m} median {median:.1} us (min {:.1}, max {:.1}) {tflops:.1} TFLOP/s  {setting}",
+                micros[0],
+                micros[iters - 1],
+            );
+        }
+    }
+}
+
+/// Spike (gap-reuse): `FP8_BOXES=pm.pn.PM.PN.steps[:order],...` (order `grid`, `row4`, `col4`),, boxes autotune does not race, the weight
+/// staged alone, one stage at a time.
+fn spike_boxes() -> Option<Vec<cubek_matmul::kernels::CubeStagedMatmulRoutineSettings>> {
+    None
+}
+
+/// Spike (gap-reuse): the `FP8_BOXES` boxes answer on the tiled lhs.
+#[test]
+#[ignore = "spike, run by hand with FP8_BOXES"]
+fn fp8_spike_boxes_answer() {
+    let tiles = projection(Fp8Layout::Tiles);
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let boxes = spike_boxes().expect("FP8_BOXES");
+    staged.check(staged.at(
+        boxes,
+        &[tiles.clone().m(512).n(256).k(1024), tiles.m(272).n(160).k(512)],
+    ));
+}
