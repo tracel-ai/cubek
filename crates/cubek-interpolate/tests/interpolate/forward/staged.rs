@@ -79,3 +79,17 @@ fn test_interpolate_kernel_padded_channel_stage_multi_block() {
         Resampling::usual(BILINEAR).with_channels(6),
     )]);
 }
+
+/// An input whose whole stage, `540 800` bytes, no device holds: each cube stages only its own
+/// window.
+#[test]
+fn test_interpolate_kernel_stages_only_its_cube_window() {
+    Forward.check([ForwardCase::staged(
+        BASELINE,
+        Resampling {
+            options: BILINEAR,
+            input: [2, 128, 128, 4],
+            output: [256, 256],
+        },
+    )]);
+}

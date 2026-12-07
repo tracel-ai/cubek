@@ -4,7 +4,7 @@ use crate::kernels::tiled::{
     B, CO, ChannelAxis, ConvBias, ConvBinding, ConvChannelOperands, ConvDecline, ConvGrouping,
     ConvPhasing, ConvProblem, ConvRoles, SpatialDim, TileConvBlueprint,
 };
-use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
+use crate::launch::{ConvolutionInputs, SpatialExtent, SpatialWindow, TapCount};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
@@ -41,6 +41,37 @@ impl core::fmt::Debug for ConvTensors {
 }
 
 impl ConvTensors {
+    /// The convolution `inputs` state over `window`, each element as `dtypes` says.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConvDecline`] reason, whatever the device.
+    pub fn of(
+        client: &Client,
+        inputs: ConvolutionInputs,
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        match inputs {
+            ConvolutionInputs::Forward {
+                input,
+                weight,
+                bias,
+                out,
+            } => Self::forward(client, input, weight, bias, out, window, dtypes),
+            ConvolutionInputs::BackwardWeight {
+                input,
+                out_grad,
+                weight_grad,
+            } => Self::backward_weight(client, input, out_grad, weight_grad, window, dtypes),
+            ConvolutionInputs::BackwardData {
+                out_grad,
+                weights,
+                in_grad,
+            } => Self::backward_data(client, out_grad, weights, in_grad, window, dtypes),
+        }
+    }
+
     /// The forward convolution of `input` and `weight` into `out` over `window`, each element as
     /// `dtypes` says.
     ///
