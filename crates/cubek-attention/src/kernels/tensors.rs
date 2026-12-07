@@ -1494,7 +1494,8 @@ mod tests {
     /// What `lengths` holds.
     fn lengths_of(lengths: &PlainTensor) -> Vec<u32> {
         let client: Client = cubecl::test_device().client();
-        let bytes = client.read_one_unchecked_tensor(lengths.binding.clone().into_copy_descriptor(4));
+        let bytes =
+            client.read_one_unchecked_tensor(lengths.binding.clone().into_copy_descriptor(4));
         u32::from_bytes(&bytes).to_vec()
     }
 
