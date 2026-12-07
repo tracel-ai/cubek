@@ -9,7 +9,7 @@ use cubecl::tile::{
     Launcher, Partitioning, Space, StageStorage, Tile, TileSpec, TileTensor, TileTensorLaunch,
 };
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::matmul::cube::CubeStagedWalk;
+use cubek_microkernel::matmul::cube::{CubeStagedBeside, CubeStagedWalk, CubeStagedWindows};
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
     hypercube_staged_last_arrival_microkernel,
@@ -75,11 +75,18 @@ impl HypercubeStagedLaunch {
             ComputeScope::Cube,
             steps,
         );
+        // The cube walks its boxes in turn, its stages live across them, beside its windows and
+        // the word its last arrival learns its count in.
+        let beside = CubeStagedBeside {
+            windows: CubeStagedWindows::BesideStages,
+            routine_bytes: size_of::<u32>(),
+        };
         let resolved = microkernel.cube.resolve(
             hw,
             &microkernel.cube.contracted(&item),
             item.packings(),
             &one_box.cube_space(),
+            beside,
         )?;
         if resolved.shared_memory > hw.shared_memory_budget() {
             return Err(Decline::Unserved {

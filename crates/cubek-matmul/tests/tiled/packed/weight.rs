@@ -166,10 +166,10 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
 
 /// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting with
 /// more than one stage in flight, whose waiting stages the tile holds in registers where the units
-/// fill them: the weight's block scales are read one at a time,
-/// which the register fetch holds a word each. Such a fill was once taken for a converted one and
-/// filled its slots in place, so the setting compiled the kernel without a prefetch; this checks
-/// the kernel that holds the packed loads in registers answers.
+/// fill them and their slots do not fit the shared memory: the weight's block scales are read one
+/// at a time, which the register fetch holds a word each. Such a fill was once taken for a
+/// converted one and filled its slots in place, so the setting compiled the kernel without a
+/// prefetch; this checks the kernel that holds the packed loads in registers answers.
 #[test]
 fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
     let weight = PackedProduct::of(

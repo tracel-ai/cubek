@@ -4,14 +4,14 @@
 use core::fmt::Debug;
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
-use cubecl::tile::stage::Pipelining;
+use cubecl::tile::stage::{Pipelining, RingRoom};
 use cubecl::tile::{
     Dimension, Launcher, Level, Partitioning, Space, StageStorage, TileSpec, TileTensorLaunch,
 };
 use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{OperandSource, RingRoom, StagedOperand};
+use cubek_std::microkernel::{OperandSource, RingLayout, StagedOperand};
 
 /// Every operand of attention's backward as a launch argument, each laid out as
 /// [`AttentionBackwardOperand::dimensions`](cubek_microkernel::attention_backward::AttentionBackwardOperand::dimensions)
@@ -134,9 +134,9 @@ impl OneSequence {
             .sum();
         let room = RingRoom {
             stage_bytes,
-            device_bytes: hw.properties.hardware.max_shared_memory_size,
+            budget_bytes: hw.properties.hardware.max_shared_memory_size,
         };
-        let layout = room.layout(ring, StagedOperand::held_in_registers(&stage));
+        let layout = RingLayout::new(room, ring, StagedOperand::ring_fill(&stage));
         if layout.bytes() + window_bytes + layout.body_count() * body_bytes
             > hw.shared_memory_budget()
         {

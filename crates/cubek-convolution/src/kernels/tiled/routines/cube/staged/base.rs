@@ -6,7 +6,7 @@ use crate::kernels::tiled::{
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
+    CubeStagedBeside, CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -112,6 +112,7 @@ impl Routine for CubeStagedConvRoutine {
             contracting_planes: settings.planes() * plane.instruction.planes(),
             masks_output: bounces,
             storage: Some(partitioning.storage()),
+            beside: CubeStagedBeside::NOTHING,
         };
         microkernel.pipelining = partitioning.pipelining(settings.microkernel.pipelining);
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;

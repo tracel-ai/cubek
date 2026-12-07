@@ -10,7 +10,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::cube::MatmulCubeWrite;
+use cubek_microkernel::matmul::cube::{CubeStagedBeside, CubeStagedWindows, MatmulCubeWrite};
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
 };
@@ -274,6 +274,13 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         // Against packed inputs each cube contracts them as its microkernel reads them, over the
         // block-split space, its share of the walk whole blocks of `K`.
         let dimensions = [item.dimensions.m, item.dimensions.n];
+        // A cube walks the boxes its run touches in turn, its stages live across them, so the
+        // windows its fragments bounce through into its slot open beside the stages, as does the
+        // word its last arrival learns its count in: its ring leaves room for both.
+        let beside = CubeStagedBeside {
+            windows: CubeStagedWindows::BesideStages,
+            routine_bytes: ARRIVAL_SLOT_BYTES,
+        };
         let resolved = microkernel.cube.resolve(
             hw,
             &microkernel.cube.contracted(&item),
@@ -281,6 +288,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             &view
                 .shared_partitioning(microkernel.cube.tiling(), &dimensions, target)
                 .cube_space(),
+            beside,
         )?;
         let partitioning =
             view.shared_partitioning(resolved.microkernel.launch_tiling(), &dimensions, target);
@@ -295,9 +303,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         let storage = resolved.storage;
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            // A cube walks the boxes its run touches in turn, its stages live across them, so the
-            // windows its fragments bounce through into its slot open beside the stages.
-            shared_memory: resolved.shared_memory_beside_windows + ARRIVAL_SLOT_BYTES,
+            shared_memory: resolved.shared_memory,
         };
         let microkernel = HypercubeStagedMicrokernel {
             cube: resolved.microkernel,
@@ -609,5 +615,62 @@ mod tests {
                     .expect("the routine runs here");
             assert_eq!(blueprint.widths.out, width, "{name}");
         }
+    }
+
+    /// A cube walking the boxes its run touches holds the word its last arrival learns its count
+    /// in, and the windows its fragments bounce through, beside its stages: its ring is laid out
+    /// in the room left beside them, so the shared memory its prepare counts is every byte of it.
+    /// The four by two box on two by two planes, four steps a stage and two in flight, against an
+    /// NVFP4 weight it decodes into its stages, counts a stage at 36864 bytes; two do not fit the
+    /// 64 KiB device beside the word and the windows, so the stage waiting behind the contracted
+    /// one is held in registers behind one slot.
+    #[test]
+    fn its_ring_is_laid_out_in_the_room_left_beside_its_arrival_word() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubecl::tile::stage::RingFill;
+        use cubek_microkernel::matmul::MatmulOperands;
+        use cubek_std::layout::stored::{Operand, Packing};
+
+        let hw = offering(devices::strix_halo());
+        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
+            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
+            BlockScale::per_tensor(ScaleDtype::F32),
+        ]);
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            128,
+            128,
+            2048,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let name = "hypercube-last-arrival-matmul units=4x2x1 planes=2x2 scratch=none \
+                    stages_in_flight=2 stage_steps=4 cubes_per_worker=1";
+        let settings = HypercubeLastArrivalMatmulRoutine
+            .packed_settings(&hw)
+            .into_iter()
+            .find(|settings| settings.to_string() == name)
+            .expect("the box is listed against a packed weight");
+        let (blueprint, grid) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
+                .expect("the box prepares");
+        let room = blueprint
+            .microkernel
+            .cube
+            .room
+            .expect("a prepared cube is resolved");
+        let beside = hw.shared_memory_budget() - room.budget_bytes;
+        assert!(beside >= ARRIVAL_SLOT_BYTES, "{beside}");
+        assert_eq!(room.stage_bytes, 36864);
+        let ring = room.layout(Pipelining::DOUBLE, RingFill::Decoded);
+        assert_eq!((ring.slot_count, ring.held), (1, true));
+        assert_eq!(grid.shared_memory, room.stage_bytes + beside);
     }
 }

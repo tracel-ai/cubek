@@ -21,9 +21,9 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedResolved,
-    CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace,
-    MatmulCubeWrite,
+    CubeStagedBeside, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
+    CubeStagedResolved, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
@@ -156,7 +156,13 @@ impl<'a> CubeStagedPlacement<'a> {
             check_tma_store(hw, problem, &contracted, &cube_space, &microkernel)?;
         }
         let packings = item.packings();
-        let resolved = microkernel.resolve(hw, &contracted, packings, &cube_space)?;
+        let resolved = microkernel.resolve(
+            hw,
+            &contracted,
+            packings,
+            &cube_space,
+            CubeStagedBeside::NOTHING,
+        )?;
         Ok(Self {
             problem,
             view,

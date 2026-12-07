@@ -9,11 +9,11 @@ use crate::attention::{B, D, DV, KV};
 use crate::split_keys_merge::SlotShape;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
-use cubecl::tile::stage::RingShape;
+use cubecl::tile::stage::{RingRoom, RingShape};
 use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
-    CubePlanes, KernelEstimate, Microkernel, OperandSource, RingLayout, RingRoom, StagedOperand,
+    CubePlanes, KernelEstimate, Microkernel, OperandSource, RingLayout, StagedOperand,
 };
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
@@ -149,11 +149,12 @@ impl CubeAttentionMicrokernel {
                 .iter()
                 .map(|operand| operand.bytes(hw, OperandSource::Direct, storage))
                 .sum(),
-            device_bytes: hw.properties.hardware.max_shared_memory_size,
+            budget_bytes: hw.properties.hardware.max_shared_memory_size,
         };
-        room.layout(
+        RingLayout::new(
+            room,
             self.settings.pipelining,
-            StagedOperand::held_in_registers(&cache),
+            StagedOperand::ring_fill(&cache),
         )
     }
 

@@ -9,8 +9,8 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::ops::matmul::Side;
 use cubecl::tile::stage::{
-    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, StagedOperands, StepContractor,
-    StepContractorExpand,
+    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, RingRoom, Role, StagedOperands,
+    StepContractor, StepContractorExpand,
 };
 use cubecl::tile::{
     Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
@@ -36,6 +36,9 @@ pub struct CubeStagedWalk {
     pub rows_along: PlaneFragmentRowsAlong,
     /// The dimension the contraction sums its inputs along, which their stages are laid out by.
     pub contracted: Dimension,
+    /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
+    /// in it ([`CubeStagedMicrokernel::room`](super::CubeStagedMicrokernel::room)).
+    pub room: Option<RingRoom>,
 }
 
 impl CubeStagedWalk {
@@ -177,6 +180,7 @@ impl CubeStagedWalk {
             walk.contracted,
             storage,
             walk.pipelining,
+            walk.room,
             walk.decoded(),
         );
 
@@ -426,6 +430,7 @@ pub fn cube_staged_sum_microkernel(
         walk.contracted,
         storage,
         walk.pipelining,
+        walk.room,
         walk.decoded(),
     );
 

@@ -9,7 +9,7 @@
 //! around one microkernel, and the launch is its own.
 //!
 //! What every family's staged walk shares, whatever operands it stages, is here too: the
-//! [`RingRoom`] its stages are laid out in, and what a stage of each operand costs. How many
+//! [`RingLayout`] its stages take, and what a stage of each operand costs. How many
 //! stages are in flight is the tile's [`Pipelining`](cubecl::tile::stage::Pipelining), which every
 //! staged microkernel's settings hold.
 //!
