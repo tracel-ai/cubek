@@ -58,7 +58,7 @@ impl CubeStagedConvTuneKey {
         let width = |operand| {
             Self::width(
                 problem.alignments.get(operand),
-                Self::start(problem, operand),
+                problem.start_alignment(operand),
             )
         };
         Self {
@@ -107,14 +107,6 @@ impl CubeStagedConvTuneKey {
             .take_while(|&width| alignment.admits(width) && start.admits(width))
             .last()
             .unwrap_or(1)
-    }
-
-    /// The alignment a view of `problem`'s operand starts at, as the launch it prepares reads it.
-    fn start(problem: &ConvProblem, operand: MatmulOperand) -> ElemAlignment {
-        ElemAlignment::at_start(
-            problem.start_bytes.get(operand),
-            problem.elements.get(operand).size(),
-        )
     }
 }
 

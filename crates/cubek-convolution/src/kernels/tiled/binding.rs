@@ -64,7 +64,7 @@ impl ConvBinding {
         }
         .vectorize(widths.rhs);
         // A tap past the weight's end reads zero, which only a checked axis does.
-        let rhs = match problem.phased_tap_strides().is_empty() {
+        let rhs = match problem.phased_tap_strides().next().is_none() {
             true => rhs,
             false => rhs.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
@@ -76,7 +76,8 @@ impl ConvBinding {
         }
         .vectorize(widths.out)
         .build()?;
-        let masked: Vec<_> = (roles.out_coordinates().into_iter())
+        let masked: Vec<_> = roles
+            .out_coordinates()
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
         out = match placement.masks_out && !out.spec().is_checked() {
@@ -99,7 +100,7 @@ impl ConvBinding {
             input: input.arg(),
             rhs: rhs
                 .arg()
-                .runtime_map(problem.phased_tap_strides(), Vec::new()),
+                .runtime_map(problem.phased_tap_strides().collect(), Vec::new()),
             out: out.arg(),
             bias: bias.map(|bias| bias.arg()),
         })

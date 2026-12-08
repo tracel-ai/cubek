@@ -15,6 +15,10 @@ const BASE_FRAGMENTS: PlaneFragmentMicrokernelSettings =
     PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
 const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 
+/// Planes along the rows by along the columns: one by two, and one by one.
+const NARROW_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 2);
+const ONE_PLANE: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 1);
+
 /// Planes down the rows of a tall flattened setting.
 const TALL_PLANES: usize = 4;
 
@@ -42,12 +46,12 @@ const FEWEST_ROW_FRAGMENTS: usize = 1;
 /// Interactions between those moves are not listed. The device prunes the list; the problem only
 /// orders it.
 #[derive(Debug)]
-pub struct CubeStagedConvCandidates<'a> {
+pub struct CubeStagedConvSettingsLister<'a> {
     hw: &'a Hardware,
     plane_unit_count: usize,
 }
 
-impl<'a> CubeStagedConvCandidates<'a> {
+impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The list for `hw`, or `None` where it commits to no plane width, which no matrix
     /// instruction runs without.
     pub fn on(hw: &'a Hardware) -> Option<Self> {
@@ -61,7 +65,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
     /// Every candidate, the base first: the settings around the base of each instruction the
     /// device offers, then the base of the largest at one element a read.
     pub fn list(&self) -> Vec<CubeStagedConvSettings> {
-        let instructions = self.instruction_shapes();
+        let instructions: Vec<_> = self.instruction_shapes().collect();
         let narrowest = instructions
             .iter()
             .enumerate()
@@ -89,12 +93,12 @@ impl<'a> CubeStagedConvCandidates<'a> {
     }
 }
 
-impl<'a> CubeStagedConvCandidates<'a> {
+impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The instructions the device offers through either set, one for each count of rows of each
     /// triple of elements, the one contracting the most first: a row count's columns and depth
     /// are the triple's own, not those of whichever element's shape came first. Which of them a
     /// problem runs is the tile's pick, so a setting whose rows it passes over is declined.
-    fn instruction_shapes(&self) -> Vec<InstructionShape> {
+    fn instruction_shapes(&self) -> impl Iterator<Item = InstructionShape> {
         let configs: Vec<_> = self
             .hw
             .properties
@@ -109,7 +113,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let mut seen: Vec<(ElemType, ElemType, ElemType, u32)> = Vec::new();
         configs
             .into_iter()
-            .filter(|config| {
+            .filter(move |config| {
                 let key = (config.a_type, config.b_type, config.cd_type, config.m);
                 let fresh = !seen.contains(&key);
                 seen.push(key);
@@ -120,7 +124,6 @@ impl<'a> CubeStagedConvCandidates<'a> {
                 column_cells: config.n as usize,
                 depth_cells: config.k as usize,
             })
-            .collect()
     }
 
     /// The base setting of an instruction of `shape`.
@@ -168,7 +171,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
                 around.push(with_rows(rows).double_ring());
             }
         }
-        for planes in [MatmulPlaneLayout::new(1, 2), MatmulPlaneLayout::new(1, 1)] {
+        for planes in [NARROW_PLANES, ONE_PLANE] {
             around.push(with(fragments, planes));
         }
         for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
@@ -182,7 +185,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
             along_n: NonZeroUsize::MIN,
             ..fragments
         };
-        around.push(with(grown, MatmulPlaneLayout::new(1, 2)));
+        around.push(with(grown, NARROW_PLANES));
         around.extend(Self::across_rows(
             &with,
             fragments,
@@ -207,7 +210,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
             along_n: NonZeroUsize::MIN,
             ..fragments
         };
-        let alone = with(one, MatmulPlaneLayout::new(1, 1));
+        let alone = with(one, ONE_PLANE);
         Self::counts_up_to(planes_across)
             .map(|planes| alone.across(planes))
             .collect()
@@ -282,7 +285,7 @@ mod tests {
     use cubek_std::devices::topology;
 
     fn list(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
-        CubeStagedConvCandidates::on(hw)
+        CubeStagedConvSettingsLister::on(hw)
             .expect("the device commits to a plane width")
             .list()
     }

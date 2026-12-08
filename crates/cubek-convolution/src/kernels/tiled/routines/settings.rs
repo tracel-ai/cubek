@@ -56,9 +56,13 @@ impl CubeStagedConvSettings {
     /// An instruction of `rows` rows over the grid of `fragments` a plane and `planes`
     /// planes a cube, reading vectors.
     ///
+    /// # Assumptions
+    ///
+    /// `rows` is at least 1, and so is every count of `fragments` and `planes`.
+    ///
     /// # Panics
     ///
-    /// On a count of zero.
+    /// On a count of zero, against the assumption.
     pub const fn new(
         rows: usize,
         fragments: PlaneFragmentMicrokernelSettings,
@@ -83,9 +87,13 @@ impl CubeStagedConvSettings {
     /// These settings with `planes` planes along the across dimension, a cube then covering that
     /// many of its positions with each weight stage.
     ///
+    /// # Assumptions
+    ///
+    /// `planes` is at least 1.
+    ///
     /// # Panics
     ///
-    /// On a count of zero.
+    /// On a count of zero, against the assumption.
     pub const fn across(mut self, planes: usize) -> Self {
         self.across = NonZeroUsize::new(planes).expect("a cube holds a plane across");
         self

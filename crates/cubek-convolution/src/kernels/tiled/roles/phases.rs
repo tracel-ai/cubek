@@ -30,6 +30,10 @@ impl ConvPhasing {
     }
 
     /// The stride of spatial dim `spatial_dim`, 1 where it has no phases.
+    ///
+    /// # Assumptions
+    ///
+    /// `spatial_dim` is below the count of spatial dims the phasing is of, unless it is whole.
     pub fn stride_of_spatial_dim(&self, spatial_dim: usize) -> usize {
         match self {
             Self::Whole => 1,

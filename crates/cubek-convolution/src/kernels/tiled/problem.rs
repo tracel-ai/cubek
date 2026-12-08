@@ -12,7 +12,8 @@ use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
-    MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows, MatmulWorkItem,
+    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulReading, MatmulRows,
+    MatmulWorkItem,
 };
 use cubek_std::microkernel::OperandSource;
 use cubek_std::routine::EstimatedProblem;
@@ -117,6 +118,10 @@ impl ConvDimension {
 
 impl ConvDimension {
     /// The measure of a spatial `label`.
+    ///
+    /// # Assumptions
+    ///
+    /// `label` is at least [`Self::FIRST_SPATIAL`].
     fn from_spatial_label(label: u8) -> Self {
         let offset = label - Self::FIRST_SPATIAL;
         let dim = usize::from(offset / Self::PER_SPATIAL_DIM);
@@ -171,6 +176,15 @@ pub struct ConvProblem {
 impl ConvProblem {
     /// The problem of `roles`' operation over operands whose shapes, as `roles` view them
     /// ([`ConvRoles::views`]), are `views`, summing in `dtypes`' registers.
+    ///
+    /// # Assumptions
+    ///
+    /// `views` hold every dim `roles`' extents read, and `window` has as many entries as the roles
+    /// have spatial dims.
+    ///
+    /// # Panics
+    ///
+    /// On a view shorter than the dims the roles read, against the assumption.
     pub fn from_views(
         roles: &ConvRoles,
         window: &[SpatialWindow],
@@ -369,7 +383,7 @@ impl ConvProblem {
             ConvFlatten::Unflattened => Vec::new(),
             ConvFlatten::Flattened => roles.flattened_dimensions(),
         };
-        let axes = roles.unflattened(&roles.out_coordinates());
+        let axes = roles.unflattened(&roles.out_coordinates().collect::<Vec<_>>());
         let crossed: Vec<(usize, usize)> = axes
             .iter()
             .zip(strides)
@@ -379,6 +393,14 @@ impl ConvProblem {
             .collect();
         let adjoin = |pair: &[(usize, usize)]| pair[0].1 == pair[1].0 * pair[1].1;
         strides.last() == Some(&1) && crossed.windows(2).all(adjoin)
+    }
+
+    /// The alignment a view of `operand` starts at, as the launch reads it.
+    pub fn start_alignment(&self, operand: MatmulOperand) -> ElemAlignment {
+        ElemAlignment::at_start(
+            self.start_bytes.get(operand),
+            self.elements.get(operand).size(),
+        )
     }
 
     /// What every microkernel of this problem is handed.
@@ -420,6 +442,15 @@ impl ConvProblem {
     }
 
     /// What `dimension` measures in this problem.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is a dimension of a convolution, and a spatial one is of a dim this problem has.
+    ///
+    /// # Panics
+    ///
+    /// On a dimension that is not one, or one of a spatial dim the problem lacks, against the
+    /// assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
         let phasing = self.phasing();
         match ConvDimension::from_dimension(dimension) {
@@ -559,19 +590,18 @@ impl ConvProblem {
             .chain(spatial)
             .chain([PhysicalAxisMap::of(CI)])
             .collect();
-        Projection::new(&roles.free.in_order(), &maps)
+        Projection::new(&roles.free.in_order().collect::<Vec<_>>(), &maps)
     }
 
     /// The value of each tap map's launch coefficient ([`SpatialDim::phased_tap_map`]), the stride
     /// of each dim with a ragged phase, in the order of the weight's axes.
-    pub fn phased_tap_strides(&self) -> Vec<u32> {
+    pub fn phased_tap_strides(&self) -> impl Iterator<Item = u32> + '_ {
         let phasing = self.phasing();
         (self.spatial.iter().enumerate())
-            .filter(|&(dim, spatial_dim)| {
+            .filter(move |&(dim, spatial_dim)| {
                 phasing.is_phased_spatial_dim(dim) && spatial_dim.has_ragged_taps()
             })
             .map(|(_, spatial_dim)| spatial_dim.window.stride as u32)
-            .collect()
     }
 
     /// Whether every position the window reads lies in the input, so no read needs a check of its

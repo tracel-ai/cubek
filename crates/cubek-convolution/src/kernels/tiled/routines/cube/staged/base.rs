@@ -1,5 +1,5 @@
 use super::CubeStagedConvBlueprint;
-use super::CubeStagedConvCandidates;
+use super::CubeStagedConvSettingsLister;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
     ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement,
@@ -27,9 +27,9 @@ impl Routine for CubeStagedConvRoutine {
     type Blueprint = CubeStagedConvBlueprint;
     type Partitioning = ConvPartitioning;
 
-    /// The device's own: [`CubeStagedConvCandidates`].
+    /// The device's own: [`CubeStagedConvSettingsLister`].
     fn settings(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
-        CubeStagedConvCandidates::on(hw)
+        CubeStagedConvSettingsLister::on(hw)
             .map(|candidates| candidates.list())
             .unwrap_or_default()
     }

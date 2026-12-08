@@ -98,7 +98,7 @@ impl ConvRoles {
     /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, [`P`] once
     /// for each axis it flattens, each a stored piece of it.
     pub fn rhs_axes(&self) -> Vec<Dimension> {
-        self.pieces(&self.without_phases(&self.rhs))
+        self.pieces(self.without_phases(self.rhs.iter().copied()))
     }
 
     /// These roles with the batch and the output dimensions flattened into one, [`P`], run in their
@@ -127,8 +127,10 @@ impl ConvRoles {
             }
             flattened
         };
-        self.free = ConvFreeDimensions::split(&flatten(&self.free.in_order()));
-        self.contracted = ConvContractedDimensions::split(&flatten(&self.contracted.in_order()));
+        self.free = ConvFreeDimensions::split(&flatten(&self.free.in_order().collect::<Vec<_>>()));
+        self.contracted = ConvContractedDimensions::split(&flatten(
+            &self.contracted.in_order().collect::<Vec<_>>(),
+        ));
         self.space = flatten(&self.space);
         self.lhs = flatten(&self.lhs);
         self.rhs = flatten(&self.rhs);
@@ -148,27 +150,25 @@ impl ConvRoles {
 
     /// The dimensions that address the gathered input's spatial axes: the outputs, or [`P`]
     /// flattening them, and the taps.
-    pub fn gathered(&self) -> Vec<Dimension> {
-        (self.lhs.iter().copied())
-            .filter(|&dimension| {
-                matches!(
-                    ConvDimension::from_dimension(dimension),
-                    ConvDimension::Out(_) | ConvDimension::Tap(_) | ConvDimension::Positions
-                )
-            })
-            .collect()
+    pub fn gathered(&self) -> impl Iterator<Item = Dimension> + '_ {
+        (self.lhs.iter().copied()).filter(|&dimension| {
+            matches!(
+                ConvDimension::from_dimension(dimension),
+                ConvDimension::Out(_) | ConvDimension::Tap(_) | ConvDimension::Positions
+            )
+        })
     }
 
     /// The dimensions the output is addressed by: [`Self::free`] without the phases, [`P`] once
     /// where it flattens the output axes.
-    pub fn out_coordinates(&self) -> Vec<Dimension> {
-        self.without_phases(&self.free.in_order())
+    pub fn out_coordinates(&self) -> impl Iterator<Item = Dimension> + '_ {
+        self.without_phases(self.free.in_order())
     }
 
     /// The dimensions of the output buffer's own axes: [`Self::free`] without the phases, [`P`]
     /// once for each output axis it flattens, each a stored piece of it.
     pub fn out_axes(&self) -> Vec<Dimension> {
-        self.pieces(&self.without_phases(&self.free.in_order()))
+        self.pieces(self.without_phases(self.free.in_order()))
     }
 
     /// The dimensions [`P`] merges, outermost first: the batch and the output dimensions.
@@ -187,7 +187,7 @@ impl ConvRoles {
     /// [`P`] where the batch is flattened into it. The weight backward contracts the batch, so it
     /// stays compiled in there.
     pub fn dynamic(&self) -> Option<Dimension> {
-        let free = self.free.in_order();
+        let free: Vec<_> = self.free.in_order().collect();
         [B, P]
             .into_iter()
             .find(|dimension| free.contains(dimension))
@@ -219,9 +219,12 @@ impl ConvRoles {
 
     /// The dimensions a plane window launch lays its planes over: the rows, the columns, the one
     /// across and the outer ones.
-    pub fn plane_dimensions(&self) -> Vec<Dimension> {
+    pub fn plane_dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
         let free = &self.free;
-        [&[free.m, free.n], free.across.as_slice(), &free.outer[..]].concat()
+        [free.m, free.n]
+            .into_iter()
+            .chain(free.across)
+            .chain(free.outer.iter().copied())
     }
 
     /// `shapes`, the operation's operands in their own layouts and split by group where the roles
@@ -240,6 +243,14 @@ impl ConvRoles {
     /// The alignments of dense buffers of `shapes`, which are already split by group where the
     /// roles are grouped, as the rhs and the output are viewed through the roles'
     /// `rhs_order` and `out_order`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every shape of `shapes` has at least one dim.
+    ///
+    /// # Panics
+    ///
+    /// On a shape with no dim, against the assumption.
     pub fn dense_alignments(
         &self,
         shapes: &MatmulOperands<Vec<usize>>,
@@ -264,11 +275,14 @@ impl ConvRoles {
 
 impl ConvRoles {
     /// `dimensions` without the phase dimensions.
-    fn without_phases(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+    fn without_phases(
+        &self,
+        dimensions: impl IntoIterator<Item = Dimension>,
+    ) -> impl Iterator<Item = Dimension> {
         let phases = self.phasing.dimensions();
-        (dimensions.iter().copied())
-            .filter(|dimension| !phases.contains(dimension))
-            .collect()
+        dimensions
+            .into_iter()
+            .filter(move |dimension| !phases.contains(dimension))
     }
 
     fn forward(spatial: &SpatialDimensions, channels: ConvChannelOperands) -> Self {
@@ -391,12 +405,12 @@ impl ConvRoles {
 
     /// `dimensions` with [`P`] once for each dimension it merges: a buffer's axes, each a stored
     /// piece of it.
-    fn pieces(&self, dimensions: &[Dimension]) -> Vec<Dimension> {
+    fn pieces(&self, dimensions: impl IntoIterator<Item = Dimension>) -> Vec<Dimension> {
         let pieces = |dimension: Dimension| match dimension == P {
             true => vec![P; self.flattened_dimensions().len()],
             false => vec![dimension],
         };
-        dimensions.iter().copied().flat_map(pieces).collect()
+        dimensions.into_iter().flat_map(pieces).collect()
     }
 }
 
@@ -453,11 +467,11 @@ mod tests {
                 ConvDimension::Tap(dim).as_dimension(),
             ]
         });
-        assert_eq!(roles.free.in_order(), [P, CO]);
+        assert_eq!(roles.free.in_order().collect::<Vec<_>>(), [P, CO]);
         assert_eq!((roles.free.across, roles.dimensions().m), (None, P));
         assert_eq!(roles.lhs, [P, rh, rw, CI]);
         assert_eq!(roles.unflattened(&roles.lhs), [B, oh, ow, rh, rw, CI]);
-        assert_eq!(roles.gathered(), [P, rh, rw]);
+        assert_eq!(roles.gathered().collect::<Vec<_>>(), [P, rh, rw]);
         assert_eq!(roles.out_axes(), [P, P, P, CO]);
         assert_eq!(roles.dynamic(), Some(P));
     }
@@ -472,8 +486,8 @@ mod tests {
         assert_eq!(flattened.dimensions().m, P);
         assert_eq!(flattened.unflattened(&flattened.lhs), roles.lhs);
         assert_eq!(
-            flattened.unflattened(&flattened.free.in_order()),
-            roles.free.in_order()
+            flattened.unflattened(&flattened.free.in_order().collect::<Vec<_>>()),
+            roles.free.in_order().collect::<Vec<_>>()
         );
         assert_eq!(flattened.dynamic(), Some(P));
     }
@@ -491,7 +505,7 @@ mod tests {
                 ConvDimension::Tap(dim).as_dimension(),
             ]
         });
-        assert_eq!(roles.contracted.in_order(), [P]);
+        assert_eq!(roles.contracted.in_order().collect::<Vec<_>>(), [P]);
         assert_eq!(roles.contracted.beside, None);
         assert_eq!(roles.lhs, [rh, rw, P, CI]);
         assert_eq!(roles.unflattened(&roles.lhs), [rh, rw, B, oh, ow, CI]);
@@ -530,8 +544,11 @@ mod tests {
         let whole = ConvGrouping::Whole;
 
         let forward = roles(Forward);
-        assert_eq!(forward.free.in_order(), [B, oh, ow, CO]);
-        assert_eq!(forward.contracted.in_order(), [rh, rw, CI]);
+        assert_eq!(forward.free.in_order().collect::<Vec<_>>(), [B, oh, ow, CO]);
+        assert_eq!(
+            forward.contracted.in_order().collect::<Vec<_>>(),
+            [rh, rw, CI]
+        );
         assert_eq!(forward.space, [B, oh, ow, CO, rh, rw, CI]);
         assert_eq!(forward.lhs, [B, oh, ow, rh, rw, CI]);
         assert_eq!(forward.rhs, [CO, rh, rw, CI]);
@@ -555,8 +572,11 @@ mod tests {
         assert_eq!(forward.extent_mismatch, ConvDecline::ForwardExtent);
 
         let weight = roles(BackwardWeight);
-        assert_eq!(weight.free.in_order(), [rh, rw, CI, CO]);
-        assert_eq!(weight.contracted.in_order(), [B, oh, ow]);
+        assert_eq!(weight.free.in_order().collect::<Vec<_>>(), [rh, rw, CI, CO]);
+        assert_eq!(
+            weight.contracted.in_order().collect::<Vec<_>>(),
+            [B, oh, ow]
+        );
         assert_eq!(weight.space, [B, oh, ow, rh, rw, CI, CO]);
         assert_eq!(weight.lhs, [rh, rw, B, oh, ow, CI]);
         assert_eq!(weight.rhs, [B, oh, ow, CO]);
@@ -580,8 +600,8 @@ mod tests {
         assert_eq!(weight.extent_mismatch, ConvDecline::WeightGradExtent);
 
         let data = roles(BackwardData);
-        assert_eq!(data.free.in_order(), [B, oh, ow, CI]);
-        assert_eq!(data.contracted.in_order(), [rh, rw, CO]);
+        assert_eq!(data.free.in_order().collect::<Vec<_>>(), [B, oh, ow, CI]);
+        assert_eq!(data.contracted.in_order().collect::<Vec<_>>(), [rh, rw, CO]);
         assert_eq!(data.space, [B, oh, ow, CI, rh, rw, CO]);
         assert_eq!(data.lhs, [B, oh, ow, rh, rw, CO]);
         assert_eq!(data.rhs, [rh, rw, CO, CI]);
@@ -619,7 +639,10 @@ mod tests {
         let dims = SpatialDimCount(2);
 
         let forward = roles(Forward);
-        assert_eq!(forward.free.in_order(), [G, B, oh, ow, CO]);
+        assert_eq!(
+            forward.free.in_order().collect::<Vec<_>>(),
+            [G, B, oh, ow, CO]
+        );
         assert_eq!(forward.free.outer, [G, B]);
         assert_eq!(forward.lhs, [G, B, oh, ow, rh, rw, CI]);
         assert_eq!(forward.rhs, [G, CO, rh, rw, CI]);
@@ -634,14 +657,20 @@ mod tests {
         );
 
         let weight = roles(BackwardWeight);
-        assert_eq!(weight.free.in_order(), [G, rh, rw, CI, CO]);
-        assert_eq!(weight.contracted.in_order(), [B, oh, ow]);
+        assert_eq!(
+            weight.free.in_order().collect::<Vec<_>>(),
+            [G, rh, rw, CI, CO]
+        );
+        assert_eq!(
+            weight.contracted.in_order().collect::<Vec<_>>(),
+            [B, oh, ow]
+        );
         assert_eq!(weight.rhs, [G, B, oh, ow, CO]);
         assert_eq!(weight.rhs_order.buffer_dims(dims, grouped), [3, 0, 1, 2, 4]);
         assert_eq!(weight.out_order.buffer_dims(dims, grouped), [0, 2, 3, 4, 1]);
 
         let data = roles(BackwardData);
-        assert_eq!(data.free.in_order(), [G, B, oh, ow, CI]);
+        assert_eq!(data.free.in_order().collect::<Vec<_>>(), [G, B, oh, ow, CI]);
         assert_eq!(data.rhs, [G, rh, rw, CO, CI]);
         assert_eq!(data.rhs_order.buffer_dims(dims, grouped), [0, 2, 3, 1, 4]);
         assert_eq!(data.out_order.buffer_dims(dims, grouped), [3, 0, 1, 2, 4]);
@@ -662,7 +691,7 @@ mod tests {
                     assert_eq!(space.len(), roles.space.len(), "{operation:?} {count}");
                     assert_eq!(space.len(), 2 * count + 3 + groups, "{operation:?} {count}");
                     let named: HashSet<Dimension> =
-                        [&roles.lhs, &roles.rhs, &roles.free.in_order()]
+                        [&roles.lhs, &roles.rhs, &roles.free.in_order().collect()]
                             .into_iter()
                             .flatten()
                             .copied()
@@ -695,7 +724,10 @@ mod tests {
         };
 
         let both = roles(ConvGrouping::Whole, vec![2, 2]);
-        assert_eq!(both.free.in_order(), [ph, pw, B, oh, ow, CI]);
+        assert_eq!(
+            both.free.in_order().collect::<Vec<_>>(),
+            [ph, pw, B, oh, ow, CI]
+        );
         assert_eq!(both.free.outer, [ph, pw, B]);
         assert_eq!(both.out_axes(), [B, oh, ow, CI]);
         assert_eq!(both.rhs, [ph, pw, rh, rw, CO, CI]);
@@ -705,11 +737,14 @@ mod tests {
         assert_eq!(both.dynamic(), Some(B));
 
         let one = roles(ConvGrouping::Whole, vec![1, 3]);
-        assert_eq!(one.free.in_order(), [pw, B, oh, ow, CI]);
+        assert_eq!(one.free.in_order().collect::<Vec<_>>(), [pw, B, oh, ow, CI]);
         assert_eq!(one.rhs, [pw, rh, rw, CO, CI]);
 
         let grouped = roles(ConvGrouping::Grouped(2), vec![2, 2]);
-        assert_eq!(grouped.free.in_order(), [G, ph, pw, B, oh, ow, CI]);
+        assert_eq!(
+            grouped.free.in_order().collect::<Vec<_>>(),
+            [G, ph, pw, B, oh, ow, CI]
+        );
         assert_eq!(grouped.rhs, [G, ph, pw, rh, rw, CO, CI]);
         assert_eq!(grouped.out_axes(), [G, B, oh, ow, CI]);
     }

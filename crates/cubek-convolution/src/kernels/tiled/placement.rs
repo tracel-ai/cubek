@@ -2,7 +2,6 @@ use super::{ConvPartitioning, ConvProblem, ConvRoles, ConvStaging};
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, MaskedExtent, VectorRequirement, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::routine::{CubeResources, Grid};
@@ -79,10 +78,7 @@ impl ConvPlacement {
             });
             vectorization.require(VectorRequirement::Aligned {
                 operand,
-                alignment: ElemAlignment::at_start(
-                    problem.start_bytes.get(operand),
-                    problem.elements.get(operand).size(),
-                ),
+                alignment: problem.start_alignment(operand),
             });
             let innermost = roles.inner.get(operand);
             if partitioning.overhangs(innermost) {

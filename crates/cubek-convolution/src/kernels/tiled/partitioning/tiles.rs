@@ -113,7 +113,7 @@ impl ConvTiles {
     }
 
     /// The edge of the innermost box along each dimension.
-    fn leaf_block(&self) -> Vec<(Dimension, usize)> {
+    fn leaf_block(&self) -> impl Iterator<Item = (Dimension, usize)> {
         let dimensions = self.roles.dimensions();
         let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
         [
@@ -123,7 +123,6 @@ impl ConvTiles {
         .into_iter()
         .chain(beside)
         .chain([(dimensions.k, self.step.cells())])
-        .collect()
     }
 
     /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, their
@@ -200,8 +199,7 @@ impl ConvTiles {
         self.roles
             .contracted
             .in_order()
-            .iter()
-            .map(|&dimension| {
+            .map(|dimension| {
                 let extent = problem.extent(dimension);
                 match (Some(dimension) == beside, dimension == k) {
                     (true, _) => extent.next_multiple_of(self.step.beside()),
@@ -244,7 +242,7 @@ impl ConvTiles {
         let cubes: Vec<_> = grid.into_iter().chain(across).collect();
         self.leaf(stage)
             .planes(&plane_tiles)
-            .walk_every(&self.roles.contracted.in_order())
+            .walk_every(&self.roles.contracted.in_order().collect::<Vec<_>>())
             .cubes(&cubes)
             .batches(&self.roles.free.outer)
             .build()
@@ -253,7 +251,7 @@ impl ConvTiles {
     fn leaf(&self, stage: (Dimension, usize)) -> Levels {
         let dimensions = self.roles.dimensions();
         let fragments = self.settings.microkernel.plane;
-        Levels::leaf(&self.leaf_block())
+        Levels::leaf(&self.leaf_block().collect::<Vec<_>>())
             .walk(&[
                 (dimensions.m, fragments.along_m.get()),
                 (dimensions.n, fragments.along_n.get()),

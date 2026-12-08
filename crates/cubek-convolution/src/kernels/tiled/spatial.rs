@@ -31,6 +31,14 @@ impl SpatialDim {
 impl SpatialDim {
     /// The cells before the input gradient's start that the phases reach, never zero where the
     /// extent overruns a whole number of strides, so the output map keeps its edge checks.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phase_lead(&self) -> usize {
         match (self.window.padding, self.out_cells % self.window.stride) {
             (0, 0) => 0,
@@ -41,16 +49,36 @@ impl SpatialDim {
 
     /// The cells of one phase of the input gradient along this dim: the positions
     /// `stride * cell + phase - lead`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_out(&self) -> usize {
         (self.out_cells + self.phase_lead()).div_ceil(self.window.stride)
     }
 
     /// The taps of one phase of the weight along this dim: the taps `stride * tap + phase`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_taps(&self) -> usize {
         self.tap_count.div_ceil(self.window.stride)
     }
 
     /// Whether some phase has a tap past the weight's end, which must read as zero.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
     pub fn has_ragged_taps(&self) -> bool {
         !self.tap_count.is_multiple_of(self.window.stride)
     }
@@ -58,6 +86,14 @@ impl SpatialDim {
     /// The output gradient's axis over `out` and `tap` that a phase reads: `out - tap` less the
     /// stride's worth of rows the lead takes beyond the padding. Negative before the gradient's
     /// start, and past its end where the phase has more cells than the gradient has rows.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_gradient_map(&self, out: Dimension, tap: Dimension) -> PhysicalAxisMap {
         let behind = (self.phase_lead() - self.window.padding) / self.window.stride;
         PhysicalAxisMap::scaled(&[(out, Scale::Static(1)), (tap, Scale::Static(-1))])
@@ -65,6 +101,14 @@ impl SpatialDim {
     }
 
     /// The input gradient's axis over `out` and `phase`: `stride * out + phase - lead`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_out_map(&self, out: Dimension, phase: Dimension) -> PhysicalAxisMap {
         PhysicalAxisMap::disjoint(&[(out, self.window.stride), (phase, 1)])
             .shifted(-(self.phase_lead() as isize))
@@ -73,6 +117,10 @@ impl SpatialDim {
     /// The weight's tap axis over `tap` and `phase`: `stride * tap + phase`. Where some phase has a
     /// tap past the end the stride is a launch value (`ConvProblem::phased_tap_strides`), so the map is
     /// not a radix chain that the tile would take as in bounds.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
     pub fn phased_tap_map(&self, tap: Dimension, phase: Dimension) -> PhysicalAxisMap {
         match self.has_ragged_taps() {
             true => PhysicalAxisMap::scaled(&[

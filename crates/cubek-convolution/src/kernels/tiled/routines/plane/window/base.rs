@@ -45,7 +45,7 @@ impl PlaneWindowConvRoutine {
         LhsVectorDimension::of(
             &space.subspace(&roles.lhs),
             &space.subspace(&roles.rhs),
-            &space.subspace(&roles.free.in_order()),
+            &space.subspace(&roles.free.in_order().collect::<Vec<_>>()),
             width,
         )
     }
@@ -239,7 +239,7 @@ impl Routine for PlaneWindowConvRoutine {
             let blueprint = PlaneWindowConvBlueprint {
                 microkernel,
                 placement,
-                bounded: roles.plane_dimensions(),
+                bounded: roles.plane_dimensions().collect(),
             };
             Ok((blueprint, grid))
         };

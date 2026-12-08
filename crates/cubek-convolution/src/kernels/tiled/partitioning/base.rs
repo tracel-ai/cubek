@@ -83,7 +83,6 @@ impl ConvPartitioning {
         with_dynamic_dimension(&self.partitioning, roles)
     }
 
-    /// The problem's space.
     pub fn space(&self) -> &Space {
         self.partitioning.space()
     }
@@ -96,7 +95,7 @@ impl ConvPartitioning {
     /// Whether the tiles overhang a dimension the window gathers the input over, where a read past
     /// the real extents lands off the input whatever the padding.
     pub fn overhangs_gathered(&self, roles: &ConvRoles) -> bool {
-        overhangs_any(&self.partitioning, &roles.gathered())
+        overhangs_any(&self.partitioning, roles.gathered())
     }
 
     /// How the stages hold their cells.
@@ -194,10 +193,11 @@ fn with_dynamic_dimension(partitioning: &Partitioning, roles: &ConvRoles) -> Par
 }
 
 /// Whether the tiles of `partitioning` overhang any of `dimensions`.
-fn overhangs_any(partitioning: &Partitioning, dimensions: &[Dimension]) -> bool {
-    dimensions
-        .iter()
-        .any(|&dimension| partitioning.overhangs(dimension))
+fn overhangs_any(
+    partitioning: &Partitioning,
+    dimensions: impl IntoIterator<Item = Dimension>,
+) -> bool {
+    (dimensions.into_iter()).any(|dimension| partitioning.overhangs(dimension))
 }
 
 /// Values of each operand one cube of `block` walks over `contracted_cells`, each read once.
@@ -245,15 +245,14 @@ fn placed_in_registers(
     let levels = microkernel
         .block_tiling()
         .units_distributed(dimensions.n, blocks_per_plane)
-        .launch_planes(&roles.plane_dimensions(), order)
+        .launch_planes(&roles.plane_dimensions().collect::<Vec<_>>(), order)
         .build();
     let (rows, columns) = (microkernel.rows, microkernel.settings.columns.get());
     let depth = microkernel.settings.depth.get();
     let contracted_cells = roles
         .contracted
         .in_order()
-        .iter()
-        .map(|&dimension| problem.extent(dimension))
+        .map(|dimension| problem.extent(dimension))
         .product();
     let along = |dimension: Dimension| match dimensions.dim(dimension) {
         Some(MatmulDim::K) => depth,

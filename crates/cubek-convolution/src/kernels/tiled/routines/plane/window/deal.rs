@@ -20,12 +20,15 @@ impl AcrossCounts {
 
     /// The tile each plane takes along `roles`' rows, columns (`along_n`) and the dimension
     /// across, where they have one.
-    pub fn tiles(self, roles: &ConvRoles, along_n: usize) -> Vec<(Dimension, usize)> {
+    pub fn tiles(
+        self,
+        roles: &ConvRoles,
+        along_n: usize,
+    ) -> impl Iterator<Item = (Dimension, usize)> {
         let dimensions = roles.dimensions();
         [(dimensions.m, self.row_count), (dimensions.n, along_n)]
             .into_iter()
             .chain(roles.free.across.map(|across| (across, self.across_count)))
-            .collect()
     }
 
     /// The cubes of these planes that cover `tiles`, a tile to each plane of a cube.
@@ -92,7 +95,9 @@ impl PlaneDeal {
     /// in `cube_order` with `along_n` planes along the columns.
     pub fn order(self, roles: &ConvRoles, along_n: usize, cube_order: CubeOrder) -> PlaneOrder {
         match self {
-            Self::Boxed(split) => PlaneOrder::new(&split.tiles(roles, along_n), cube_order),
+            Self::Boxed(split) => {
+                PlaneOrder::new(&split.tiles(roles, along_n).collect::<Vec<_>>(), cube_order)
+            }
             Self::InTurns { units } => PlaneOrder::new(&[], CubeOrder::RowMajor).cubes_of(units),
         }
     }

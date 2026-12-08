@@ -157,6 +157,14 @@ impl ConvChannelOperands {
     /// groups of the weight's input channels. [`ConvDecline::OutChannels`], where the output's
     /// channels do not split into those groups. [`ConvDecline::Depthwise`], for a group of one input
     /// and one output channel.
+    ///
+    /// # Assumptions
+    ///
+    /// Every shape of `shapes` has a dim, and the weight's has at least one.
+    ///
+    /// # Panics
+    ///
+    /// On a shape with no dim, against the assumption.
     pub fn groups(&self, shapes: &MatmulOperands<&[usize]>) -> Result<usize, ConvDecline> {
         let channels = |operand| {
             shapes
