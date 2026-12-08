@@ -12,12 +12,15 @@
 
 use crate::kernels::MatmulRoutineProblem;
 use crate::kernels::select::problem::{MatmulProblem, OperandKind};
+use crate::kernels::tensor::StoredTensor;
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
 use cubek_microkernel::matmul::{
     MatmulDimensions, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
 };
+use cubek_std::layout::stored::StoredInput;
 use serde::{Deserialize, Serialize};
 
 use cubecl::zspace::metadata::Metadata;
@@ -245,10 +248,11 @@ impl MatmulTuneKey {
 
     /// The problem a packed key describes on `hw`: the one the tensors it was read off state
     /// ([`MatmulTensors::problem`](crate::kernels::MatmulTensors::problem)), each packed input
-    /// read as its scheme, its layout and its strips say, a float input dense in the key's
-    /// element and laid as the key says, the batches merged into the rows. `None` for a key with
-    /// no packed input, a packed input no read takes as stated, or a float input stored in tiles
-    /// ([`OperandKey::float_layout`]).
+    /// read as its scheme, its layout and its strips say, an input of 8-bit floats under scales
+    /// constant along the contraction read as those floats, aligned to the pieces it is stored
+    /// in, a float input dense in the key's element and laid as the key says, the batches merged
+    /// into the rows. `None` for a key with no packed input, a packed input no read takes as
+    /// stated, or a float input stored in tiles ([`OperandKey::float_layout`]).
     pub fn packed_problem(&self, hw: &Hardware) -> Option<MatmulRoutineProblem> {
         if !self.is_packed() {
             return None;
@@ -258,22 +262,47 @@ impl MatmulTuneKey {
             rhs: self.rhs.packing([K, N], hw)?,
             out: None,
         };
+        let scaled = MatmulOperands {
+            lhs: self.lhs.scales_along_element([M, K]),
+            rhs: self.rhs.scales_along_element([K, N]),
+            out: None,
+        };
         let stored_tile = |packing: Option<Packing>| {
             let order = packing?.operand.tile_order()?;
             let (columns, rows) = order.tile();
             (order.words() == TileWords::RowByRow).then_some(MatmulStoredTile { rows, columns })
         };
-        let element = |packing: Option<Packing>| match packing {
+        let element = |packing: Option<Packing>, scaled: Option<ElemType>| match packing {
             Some(_) => MatmulRoutineProblem::PACKED,
-            None => self.elem,
+            None => scaled.unwrap_or(self.elem),
         };
-        let lay =
-            |problem: MatmulRoutineProblem, input: MatmulOperand, key: OperandKey| match packings
-                .get(input)
-            {
-                Some(_) => Some(problem),
-                None => Some(problem.laid(input, key.float_layout(input)?)),
-            };
+        let input = |scaled: Option<ElemType>, stated: StoredInput| {
+            scaled.map_or(stated, StoredInput::plain)
+        };
+        let alignment = |key: OperandKey, dimensions, scaled: Option<ElemType>, dense| {
+            scaled
+                .and_then(|_| key.stored_piece(dimensions))
+                .unwrap_or(dense)
+        };
+        let lay = |problem: MatmulRoutineProblem, input: MatmulOperand, key: OperandKey| match (
+            packings.get(input),
+            scaled.get(input),
+        ) {
+            (None, None) => Some(problem.laid(input, key.float_layout(input)?)),
+            _ => Some(problem),
+        };
+        let packed = MatmulRoutineProblem::packed(
+            self.m * self.batches.max(1),
+            self.n,
+            self.k,
+            self.elem,
+            packings,
+        );
+        let alignments = MatmulOperands {
+            lhs: alignment(self.lhs, [M, K], scaled.lhs, packed.elem_alignments.lhs),
+            rhs: alignment(self.rhs, [K, N], scaled.rhs, packed.elem_alignments.rhs),
+            out: packed.elem_alignments.out,
+        };
         let problem = MatmulRoutineProblem {
             stored_tiles: MatmulOperands {
                 lhs: stored_tile(packings.lhs),
@@ -281,17 +310,18 @@ impl MatmulTuneKey {
                 out: None,
             },
             elements: MatmulOperands {
-                lhs: element(packings.lhs),
-                rhs: element(packings.rhs),
+                lhs: element(packings.lhs, scaled.lhs),
+                rhs: element(packings.rhs, scaled.rhs),
                 out: self.elem,
             },
-            ..MatmulRoutineProblem::packed(
-                self.m * self.batches.max(1),
-                self.n,
-                self.k,
-                self.elem,
-                packings,
-            )
+            inputs: MatmulOperands {
+                lhs: input(scaled.lhs, packed.inputs.lhs),
+                rhs: input(scaled.rhs, packed.inputs.rhs),
+                out: packed.inputs.out,
+            },
+            elem_alignments: alignments,
+            buffer_alignments: alignments,
+            ..packed
         };
         let problem = lay(problem, MatmulOperand::Lhs, self.lhs)?;
         lay(problem, MatmulOperand::Rhs, self.rhs)
@@ -373,12 +403,16 @@ impl OperandKey {
     }
 
     /// How this input is stored, over `dimensions` as the product names them (`[M, K]` for the
-    /// lhs, `[K, N]` for the rhs), read `hw`'s loads at a time: `Some(None)` for a float input,
+    /// lhs, `[K, N]` for the rhs), read `hw`'s loads at a time: `Some(None)` for a float input
+    /// and for one read as its 8-bit floats ([`scales_along_element`](Self::scales_along_element)),
     /// `None` for a packed one no read takes as the key states it.
     pub fn packing(self, dimensions: [Dimension; 2], hw: &Hardware) -> Option<Option<Packing>> {
         let OperandKind::Quantized(scheme) = self.kind else {
             return Some(None);
         };
+        if StoredTensor::reads_scales_along(&scheme, dimensions) {
+            return Some(None);
+        }
         let along = Operand::dimension_of(&scheme, dimensions)?;
         let operand = Operand::of_scheme(&scheme, along, dimensions)?;
         let operand = match self.layout {
@@ -411,6 +445,30 @@ impl OperandKey {
             OperandLayout::Along(_) | OperandLayout::Tiles(..) => None,
             OperandLayout::Strided => Some(MatmulLayout::Strided),
         }
+    }
+
+    /// The 8-bit float this input is read as, over `dimensions` as the product names them, where
+    /// it is one under scales constant along the contraction: read as its values, as a float
+    /// input is, never as packed words ([`StoredTensor::scales_along_element`]).
+    pub fn scales_along_element(self, dimensions: [Dimension; 2]) -> Option<ElemType> {
+        let OperandKind::Quantized(scheme) = self.kind else {
+            return None;
+        };
+        StoredTensor::scales_along_element(&scheme, dimensions)
+    }
+
+    /// The pieces a reader takes this input's values in, over `dimensions` as the product names
+    /// them, where it is stored in tiles: a tile's run along the dimension it is contiguous along.
+    /// `None` where it lies in rows.
+    pub fn stored_piece(self, dimensions: [Dimension; 2]) -> Option<ElemAlignment> {
+        let OperandLayout::Tiles(along, (first, second), ..) = self.layout else {
+            return None;
+        };
+        let run = match dimensions[0] == along {
+            true => first,
+            false => second,
+        };
+        Some(ElemAlignment::stored_piece(run))
     }
 
     /// A float input contiguous along `dimension`, strided where it names none, batched as
@@ -713,6 +771,51 @@ mod tests {
             read(single).map(TileOrder::roles),
             Some(ColumnRoles::Single)
         );
+    }
+
+    /// An lhs of 8-bit floats under a scale a row is read as those floats, not as packed words:
+    /// a key of it against a packed rhs states a problem, the lhs at its element, aligned to the
+    /// run of the tiles it is stored in, or to its dense rows where it lies in rows.
+    #[test]
+    fn an_8_bit_float_lhs_under_row_scales_is_read_as_its_floats() {
+        use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
+        let (m, k, n) = (64, 256, 64);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let q4 = QuantScheme::default()
+            .with_value(QuantValue::Q4S)
+            .with_levels([BlockScale::per_block(vec![32, 1], ScaleDtype::F16)])
+            .with_store(QuantStore::PackedU32(1));
+        let key = |layout| MatmulTuneKey {
+            elem: F16,
+            k,
+            n,
+            m,
+            batches: 1,
+            lhs: OperandKey {
+                kind: OperandKind::Quantized(QuantScheme::fp8_per_row()),
+                layout,
+                batching: MatmulBatching::Shared,
+                roles: ColumnRoles::Single,
+            },
+            rhs: OperandKey {
+                kind: OperandKind::Quantized(q4),
+                layout: OperandLayout::Along(K),
+                batching: MatmulBatching::Shared,
+                roles: ColumnRoles::Single,
+            },
+        };
+        let hw = cubek_std::devices::strix_halo();
+        let tiles = OperandLayout::Tiles(K, (16, 32), TileWords::RowByRow, TileStrips::BackToBack);
+        let tiled = key(tiles)
+            .packed_problem(&hw)
+            .expect("a tiled fp8 lhs states a problem");
+        let rows = key(OperandLayout::Along(K))
+            .packed_problem(&hw)
+            .expect("an fp8 lhs in rows");
+        assert_eq!(tiled.elements.lhs, e4m3);
+        assert_eq!(tiled.elem_alignments.lhs, ElemAlignment::stored_piece(32));
+        assert_eq!(rows.elements.lhs, e4m3);
+        assert_eq!(rows.elem_alignments.lhs, ElemAlignment::dense_rows(k));
     }
 
     /// NVFP4 of 256 by 24 in tiles whose words lie as `words` says, its layout as a key reads it.
