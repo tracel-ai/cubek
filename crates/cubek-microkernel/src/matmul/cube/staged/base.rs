@@ -1033,16 +1033,14 @@ impl Microkernel for CubeStagedMicrokernel {
 }
 
 impl CubeStagedMicrokernel {
-    /// What its fill computes on `item`'s inputs on their way into `stage`, their costliest
-    /// ([`StagedOperand::stage_fill`]).
-    pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
-        StagedOperand::stage_fill(&self.staged_operands(item, stage, item.packings()))
-    }
-
     /// What its units compute on `item`'s inputs between loading them and contracting them over
     /// `stage`, their costliest as [`StagedOperand::stage_fill`] ranks them: what its fill
-    /// computes ([`stage_fill`](Self::stage_fill)), or, where it stages a packed rhs as stored and
-    /// its planes decode it as they load its fragments, that decode, unless the fill decodes too.
+    /// computes, or, where it stages a packed rhs as stored and its planes decode it as they load
+    /// its fragments, that decode, unless the fill decodes too.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is the item as stated, its packed inputs undecoded.
     pub fn contraction_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
         let fill = self.stage_fill(item, stage);
         match (fill, self.fragment_decoded(item)) {
@@ -1116,6 +1114,11 @@ impl CubeStagedMicrokernel {
     ///
     /// Provisional: the decoded reads are measured on NVFP4 weights of the Radeon AI PRO R9700
     /// alone, where the units fill such walks; an engine-filled walk's are not yet measured.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is the item as stated, its packed inputs undecoded.
+    /// - Where `estimate.staging` is `Some`, its `engine` is already populated.
     pub fn count_shared(
         &self,
         item: &MatmulWorkItem,
@@ -1128,7 +1131,9 @@ impl CubeStagedMicrokernel {
         let lhs = self.stage_bytes(item, MatmulOperand::Lhs, boxes.lhs);
         let rhs = self.stage_bytes(item, MatmulOperand::Rhs, boxes.rhs);
         let rhs_read = match self.fragment_decoded(item) {
-            Some(_) if staging.filled_by_units() => boxes.rhs * item.elements.lhs.size() as u64,
+            Some(_) if staging.filled_by_units() => {
+                boxes.rhs * item.decoded_element().size() as u64
+            }
             _ => rhs,
         };
         let along_m = self.planes.along_m.get() as u64;
@@ -1139,6 +1144,11 @@ impl CubeStagedMicrokernel {
 }
 
 impl CubeStagedMicrokernel {
+    /// What its fill computes on `item`'s inputs on their way into `stage`, their costliest
+    /// ([`StagedOperand::stage_fill`]).
+    fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
+        StagedOperand::stage_fill(&self.staged_operands(item, stage, item.packings()))
+    }
     /// The packed rhs of `item` it stages as stored and its planes decode as they load its
     /// fragments.
     fn fragment_decoded(&self, item: &MatmulWorkItem) -> Option<Packing> {
@@ -1567,5 +1577,62 @@ mod tests {
             reading: MatmulReading::AsStored,
             sources: MatmulOperands::all(OperandSource::Direct),
         }
+    }
+
+    /// `contraction_fill` reports `MoveFill::Decoded` when a packed rhs is staged as stored and
+    /// decoded at the fragments, and keeps `stage_fill` when the fill already decodes or when
+    /// the rhs is float.
+    #[test]
+    fn contraction_fill_reports_fragment_decoded_packed_rhs() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = offering_f16();
+        let item = decoding_nvfp4(None, f16, f32);
+        let stage = MatmulStage::new(
+            Space::new(&[(M, 16), (N, 16), (K, 32)]),
+            crate::matmul::MatmulDimensions::MNK,
+        );
+        let mut cube =
+            CubeStagedMicrokernel::candidates(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+                .next()
+                .expect("a staged candidate exists");
+        cube.reads = MatmulOperands::AS_BOUND;
+        cube.plane.blocks = item.blocks;
+        assert_eq!(
+            cube.contraction_fill(&item, &stage),
+            MoveFill::Decoded { value_bits: 4 }
+        );
+    }
+
+    /// `count_shared` counts a fragment-decoded packed rhs at the decoded element for unit-filled
+    /// walks and at its stored words for engine-filled walks.
+    #[test]
+    fn count_shared_scales_fragment_decoded_rhs_only_when_filled_by_units() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = offering_f16();
+        let item = decoding_nvfp4(None, f16, f32);
+        let mut cube =
+            CubeStagedMicrokernel::candidates(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+                .next()
+                .expect("a staged candidate exists");
+        cube.reads = MatmulOperands::AS_BOUND;
+        cube.plane.blocks = item.blocks;
+        let boxes = MatmulOperands {
+            lhs: 16 * 64,
+            rhs: 16 * 64,
+            out: 16 * 16,
+        };
+        let mut unit_estimate = staged_estimate();
+        cube.count_shared(&item, boxes, &mut unit_estimate);
+        let unit_staging = unit_estimate.staging.expect("staged");
+
+        let mut engine_estimate = staged_estimate();
+        engine_estimate.staging.as_mut().expect("staged").engine = CopyEngine::Tma;
+        cube.count_shared(&item, boxes, &mut engine_estimate);
+        let engine_staging = engine_estimate.staging.expect("staged");
+
+        assert_eq!(unit_staging.shared_writes, engine_staging.shared_writes);
+        assert!(unit_staging.shared_reads > engine_staging.shared_reads);
     }
 }

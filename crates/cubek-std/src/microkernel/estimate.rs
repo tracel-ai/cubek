@@ -62,7 +62,9 @@ pub struct CubeStaging {
     pub drain_atomics: u64,
     /// Bytes one cube reads from shared memory over its walk: every plane's reads of what the
     /// cube staged, each byte counted once for every plane that reads it, however many of the
-    /// plane's units it reaches at once.
+    /// plane's units it reaches at once. In a walk the units fill, a packed operand the planes
+    /// decode as they load its fragments is counted at the element they decode it into, reflecting
+    /// the per-plane decode work.
     pub shared_reads: u64,
     /// Bytes one cube writes into shared memory over its walk: what it stages there, and what
     /// its units exchange through it.
@@ -217,13 +219,26 @@ mod tests {
     #[test]
     fn a_fill_the_units_decode_overlaps_as_one_stage_at_any_depth() {
         let single = staging(CopyEngine::Units, Pipelining::SINGLE).overlap();
-        for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
-            let decoding = CubeStaging {
-                fill: MoveFill::Decoded { value_bits: 4 },
-                ..staging(CopyEngine::Units, pipelining)
-            };
-            assert_eq!(decoding.overlap(), single);
+        for engine in [CopyEngine::Units, CopyEngine::LoadMatrix] {
+            for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
+                let decoding = CubeStaging {
+                    fill: MoveFill::Decoded { value_bits: 4 },
+                    ..staging(engine, pipelining)
+                };
+                assert!(decoding.filled_by_units());
+                assert_eq!(decoding.overlap(), single);
+            }
         }
+    }
+
+    /// A unit-filled walk that converts (rather than decodes) keeps multi-stage overlap.
+    #[test]
+    fn a_converted_unit_fill_keeps_multi_stage_overlap() {
+        let converted = CubeStaging {
+            fill: MoveFill::Converted,
+            ..staging(CopyEngine::Units, Pipelining::DOUBLE)
+        };
+        assert_eq!(converted.overlap(), 0.9);
     }
 
     /// An engine moving the stages overlaps fully whatever the units decode, unmeasured.
@@ -234,6 +249,7 @@ mod tests {
                 fill: MoveFill::Decoded { value_bits: 4 },
                 ..staging(engine, Pipelining::DOUBLE)
             };
+            assert!(!decoding.filled_by_units());
             assert_eq!(decoding.overlap(), 1.0);
         }
     }

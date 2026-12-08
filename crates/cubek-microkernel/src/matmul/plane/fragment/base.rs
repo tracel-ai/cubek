@@ -1249,7 +1249,9 @@ impl PlaneFragmentMicrokernel {
     /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
     /// rhs on any instruction but the block-scaled one, which reads the codes as they lie.
     pub fn decodes_packed_rhs(&self) -> bool {
-        self.blocks.is_some() && !self.instruction.block_scaled()
+        self.blocks
+            .is_some_and(|blocks| blocks.packings.rhs.is_some())
+            && !self.instruction.block_scaled()
     }
 
     /// The extent along `dim` of the leaf a unit reads: one fragment's tile, as deep as its
@@ -1818,5 +1820,72 @@ mod tests {
             tiles(&PlaneFragmentMicrokernelSettings::grid(1, 2, 2)),
             [((16, 16, 16), [16, 32, 32])]
         );
+    }
+
+    /// `decodes_packed_rhs` is true only when `blocks` carries a packed rhs and the instruction
+    /// is not block-scaled.
+    #[test]
+    fn decodes_packed_rhs_requires_packed_rhs_and_non_block_scaled_instruction() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = cubek_std::devices::offering_mma(
+            cubek_std::devices::strix_halo(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let mut plane = PlaneFragmentMicrokernel::candidates(
+            &hw,
+            &item,
+            &PlaneFragmentMicrokernelSettings::DEFAULT,
+        )
+        .next()
+        .expect("a plane candidate exists");
+        assert!(!plane.decodes_packed_rhs());
+
+        let scheme = cubek_std::layout::tile_order::nvfp4_scheme();
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("nvfp4 is one block along k"),
+            scheme,
+        };
+        plane.blocks = Some(MatmulBlocks {
+            packings: MatmulOperands {
+                lhs: Some(packing),
+                rhs: None,
+                out: None,
+            },
+            m: 16,
+            n: 16,
+            k: 64,
+        });
+        assert!(!plane.decodes_packed_rhs());
+
+        plane.blocks = Some(MatmulBlocks {
+            packings: MatmulOperands {
+                lhs: None,
+                rhs: Some(packing),
+                out: None,
+            },
+            m: 16,
+            n: 16,
+            k: 64,
+        });
+        assert!(plane.decodes_packed_rhs());
     }
 }

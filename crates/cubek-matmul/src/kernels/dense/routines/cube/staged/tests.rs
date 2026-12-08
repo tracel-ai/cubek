@@ -755,7 +755,11 @@ mod base {
 
     /// The tall box's blueprint against [`against_an_nvfp4_weight`] on RDNA4, which stages the
     /// weight as it is stored and decodes it as each fragment loads, and its estimate.
-    fn tall_box_decoding_at_its_fragments() -> (CubeStagedMatmulRoutineBlueprint, KernelEstimate) {
+    fn tall_box_decoding_at_its_fragments() -> (
+        MatmulRoutineProblem,
+        CubeStagedMatmulRoutineBlueprint,
+        KernelEstimate,
+    ) {
         use cubecl::ir::amd::AmdWmma;
 
         let problem = against_an_nvfp4_weight();
@@ -766,14 +770,12 @@ mod base {
                 .expect("RDNA4 runs the tall box");
         let mut estimate = KernelEstimate::from(&grid);
         CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
-        (blueprint, estimate)
+        (problem, blueprint, estimate)
     }
 
-    /// Bytes of the lhs `blueprint`'s cube stages over all of `K` against
-    /// [`against_an_nvfp4_weight`], at the activation's two bytes a value: none where its planes
-    /// read it where it lies.
-    fn staged_lhs_bytes(blueprint: &CubeStagedMatmulRoutineBlueprint) -> u64 {
-        let k = against_an_nvfp4_weight().k as u64;
+    /// Bytes of the lhs `blueprint`'s cube stages over `k`, at the activation's two bytes a value:
+    /// none where its planes read it where it lies.
+    fn staged_lhs_bytes(blueprint: &CubeStagedMatmulRoutineBlueprint, k: u64) -> u64 {
         match blueprint.microkernel.stages(MatmulOperand::Lhs) {
             true => blueprint.partitioning.rows() * k * F16.size() as u64,
             false => 0,
@@ -785,7 +787,7 @@ mod base {
     /// before contracting.
     #[test]
     fn a_packed_rhs_its_planes_decode_is_estimated_as_decoded() {
-        let (_, estimate) = tall_box_decoding_at_its_fragments();
+        let (_, _, estimate) = tall_box_decoding_at_its_fragments();
         let staging = estimate.staging.expect("a staged estimate");
         assert_eq!(staging.fill, MoveFill::Decoded { value_bits: 4 });
     }
@@ -794,11 +796,11 @@ mod base {
     /// fragment loads at the activation's two bytes a value, though the stage holds its words.
     #[test]
     fn a_packed_rhs_its_planes_decode_is_read_at_the_element_it_decodes_into() {
-        let (blueprint, estimate) = tall_box_decoding_at_its_fragments();
+        let (problem, blueprint, estimate) = tall_box_decoding_at_its_fragments();
         let staging = estimate.staging.expect("a staged estimate");
         let microkernel = &blueprint.microkernel;
-        let k = against_an_nvfp4_weight().k as u64;
-        let lhs = staged_lhs_bytes(&blueprint);
+        let k = problem.k as u64;
+        let lhs = staged_lhs_bytes(&blueprint, k);
         let rhs_decoded = blueprint.partitioning.columns() * k * F16.size() as u64;
         let along_m = microkernel.planes.along_m.get() as u64;
         let along_n = microkernel.planes.along_n.get() as u64;
@@ -814,8 +816,7 @@ mod base {
     /// words, whatever they decode: the decoded reads are measured where the units fill alone.
     #[test]
     fn an_engine_filled_walk_reads_a_packed_rhs_as_its_stages_hold_it() {
-        let (blueprint, mut estimate) = tall_box_decoding_at_its_fragments();
-        let problem = against_an_nvfp4_weight();
+        let (problem, blueprint, mut estimate) = tall_box_decoding_at_its_fragments();
         let k = problem.k as u64;
         let (rows, columns) = (
             blueprint.partitioning.rows(),
@@ -832,7 +833,7 @@ mod base {
             .count_shared(&work_item_of(&problem), boxes, &mut estimate);
         let staging = estimate.staging.expect("a staged estimate");
         let microkernel = &blueprint.microkernel;
-        let lhs = staged_lhs_bytes(&blueprint);
+        let lhs = staged_lhs_bytes(&blueprint, k);
         let rhs_words = staging.shared_writes - lhs;
         let along_m = microkernel.planes.along_m.get() as u64;
         let along_n = microkernel.planes.along_n.get() as u64;
