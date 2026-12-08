@@ -51,13 +51,23 @@ pub fn assemble(dims: &[&[(usize, usize)]]) -> Metadata {
 }
 
 /// The tile the trailing two logical dims of `meta` are stored in, one extent per dim in the order
-/// it states them: every fragment of a dim but its coarsest, which counts the tiles. A buffer of
-/// one fragment a dim is stored in tiles of one value, `(1, 1)`. `(k, n)` for a weight's own
-/// statement, `(n, k)` for its rows.
+/// it states them: every fragment of a dim finer than the one of the widest step, which counts the
+/// tiles; that is its coarsest, but in a weight whose columns are read in pairs, whose roles lie
+/// inside its strips ([`TileOrder::in_roles`](crate::layout::tile_order::TileOrder::in_roles)). A
+/// buffer of one fragment a dim is stored in tiles of one value, `(1, 1)`. `(k, n)` for a weight's
+/// own statement, `(n, k)` for its rows.
 pub fn tile(meta: &Metadata) -> (usize, usize) {
     let dims = fragments(meta);
-    let inside =
-        |dim: &Fragments| -> usize { dim.iter().skip(1).map(|&(extent, _)| extent).product() };
+    let inside = |dim: &Fragments| -> usize {
+        // The coarsest of the fragments of the widest step.
+        let widest = dim
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|&(_, &(_, stride))| stride)
+            .map_or(0, |(at, _)| at);
+        dim.iter().skip(widest + 1).map(|&(extent, _)| extent).product()
+    };
     let [first, second] = [&dims[dims.len() - 2], &dims[dims.len() - 1]];
     (inside(first), inside(second))
 }
