@@ -35,7 +35,7 @@ pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
 
-pub(crate) use bias::BiasTile;
+pub(crate) use bias::{BiasTile, cube_bias_add, plane_bias_add, wait_for_plane};
 pub(crate) use binding::ConvBinding;
 pub(crate) use launch::{ConvLaunch, ConvRoutine};
 pub(crate) use launcher::ConvLauncher;

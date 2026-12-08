@@ -26,6 +26,25 @@ pub const G: Dimension = Dimension(3);
 /// The batch and the output positions flattened into one dimension ([`ConvFlatten::Flattened`]).
 pub const P: Dimension = Dimension(4);
 
+/// The output dimension of each spatial dim.
+pub const OUT: [Dimension; ConvDimension::MAX_SPATIAL_DIMS] = spatial_labels(0);
+/// The tap dimension of each spatial dim.
+pub const TAP: [Dimension; ConvDimension::MAX_SPATIAL_DIMS] = spatial_labels(1);
+/// The phase dimension of each spatial dim.
+pub const PHASE: [Dimension; ConvDimension::MAX_SPATIAL_DIMS] = spatial_labels(2);
+
+/// The dimension of each spatial dim for the `part` of its labels: its out, tap or phase.
+const fn spatial_labels(part: u8) -> [Dimension; ConvDimension::MAX_SPATIAL_DIMS] {
+    let mut labels = [Dimension(0); ConvDimension::MAX_SPATIAL_DIMS];
+    let mut dim = 0;
+    while dim < labels.len() {
+        let first = ConvDimension::FIRST_SPATIAL + ConvDimension::PER_SPATIAL_DIM * dim as u8;
+        labels[dim] = Dimension(first + part);
+        dim += 1;
+    }
+    labels
+}
+
 /// How many spatial dims a convolution has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpatialDimCount(pub usize);
@@ -58,7 +77,11 @@ impl ConvDimension {
     pub const MAX_SPATIAL_DIMS: usize =
         ((u8::MAX - Self::FIRST_SPATIAL) / Self::PER_SPATIAL_DIM) as usize;
 
-    /// The dimension of this measure, the label [`Self::of`] reads back.
+    /// The dimension of this measure, the label [`Self::from_dimension`] reads back.
+    ///
+    /// # Panics
+    ///
+    /// For a spatial dim of [`Self::MAX_SPATIAL_DIMS`] or more, whose label would not fit.
     pub const fn as_dimension(self) -> Dimension {
         match self {
             Self::Batch => B,
@@ -66,13 +89,9 @@ impl ConvDimension {
             Self::ChannelsIn => CI,
             Self::Groups => G,
             Self::Positions => P,
-            Self::Out(dim) => Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8),
-            Self::Tap(dim) => {
-                Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8 + 1)
-            }
-            Self::Phase(dim) => {
-                Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8 + 2)
-            }
+            Self::Out(dim) => OUT[dim],
+            Self::Tap(dim) => TAP[dim],
+            Self::Phase(dim) => PHASE[dim],
         }
     }
 
@@ -731,6 +750,17 @@ mod tests {
             );
             assert_eq!(channels, (2, 3, 5), "{operation:?}");
             assert_eq!(spatial, expected, "{operation:?}");
+        }
+    }
+
+    /// Each constant is the label the measure made: `FIRST_SPATIAL` and three to a spatial dim.
+    #[test]
+    fn every_spatial_constant_is_the_label_its_measure_made() {
+        for dim in 0..ConvDimension::MAX_SPATIAL_DIMS {
+            let first = ConvDimension::FIRST_SPATIAL + 3 * dim as u8;
+            assert_eq!(OUT[dim], Dimension(first), "out {dim}");
+            assert_eq!(TAP[dim], Dimension(first + 1), "tap {dim}");
+            assert_eq!(PHASE[dim], Dimension(first + 2), "phase {dim}");
         }
     }
 }
