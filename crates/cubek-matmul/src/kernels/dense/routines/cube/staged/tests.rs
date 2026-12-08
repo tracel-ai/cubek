@@ -207,7 +207,9 @@ mod base {
             &work_item_of(&col_rhs()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert!(small_grid.shared_memory < 2 * stage, "{small_grid:?}");
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
@@ -642,7 +644,9 @@ mod base {
             &work_item_of(&problem),
             &single.shared_memory,
             single.microkernel.plane.orders,
-            single.microkernel.fill.engine,
+            single.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| single.microkernel.fill.engine_of(fill),
         );
         assert_eq!(double_grid.shared_memory - single_grid.shared_memory, stage);
         assert_eq!(double.microkernel.pipelining, Pipelining::DOUBLE);
@@ -1432,7 +1436,9 @@ mod base {
                     &work_item_of(&problem),
                     storage,
                     blueprint.microkernel.plane.orders,
-                    blueprint.microkernel.fill.engine,
+                    blueprint.microkernel.reads,
+                    MatmulOperands::all(None),
+                    |fill| blueprint.microkernel.fill.engine_of(fill),
                 )
             };
             assert_eq!(bytes(&tiled(RowChunks::Padded)), 12288 + (128 + 256) * 16);
@@ -1476,7 +1482,9 @@ mod base {
             &work_item_of(&problem()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert_eq!(bytes, 12288);
     }
@@ -2328,5 +2336,63 @@ mod base {
             }
             assert!(past_columns > 0, "no box reaches past {n} columns");
         }
+    }
+
+    /// An NVFP4 weight of `n` columns and `k` rows against an `f16` activation of `m` rows.
+    fn nvfp4_weight(m: usize, n: usize, k: usize) -> MatmulRoutineProblem {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        MatmulRoutineProblem::packed(
+            m,
+            n,
+            k,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        )
+    }
+
+    /// Against an NVFP4 weight it decodes into its stages, the four by four box on two by two
+    /// planes, two stages in flight on a device of 64 KiB, waits in two slots of 24 KiB at two
+    /// steps a stage, and in registers behind one slot of 48 KiB at four, whose two slots do not
+    /// fit: the ring its estimate counts, laid out in the room its prepare counted the cube's
+    /// shared memory in, which is every byte of it.
+    #[test]
+    fn a_decoding_ring_waits_in_slots_where_they_fit_and_in_registers_where_not() {
+        let hw = offering(devices::strix_halo());
+        let problem = nvfp4_weight(512, 256, 4096);
+        let item = work_item_of(&problem);
+        let listed = CubeStagedMatmulRoutine.packed_settings(&hw);
+        let ring = |steps: usize| {
+            let name = format!(
+                "cube-staged-matmul units=4x4x1 planes=2x2 scratch=none stages_in_flight=2 \
+                 stage_steps={steps}"
+            );
+            let settings = listed
+                .iter()
+                .find(|settings| settings.to_string() == name)
+                .unwrap_or_else(|| panic!("{name} should be listed"));
+            let (blueprint, grid) = CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
+                .unwrap_or_else(|decline| panic!("{name} should prepare: {decline:?}"));
+            let microkernel = &blueprint.microkernel;
+            let room = microkernel
+                .room
+                .expect("a prepared microkernel is resolved");
+            let ring = microkernel.estimated_ring(&item, &blueprint.partitioning.stage());
+            assert_eq!(
+                grid.shared_memory,
+                ring.slot_count * room.stage_bytes,
+                "{name}"
+            );
+            (ring.slot_count, ring.held, room.stage_bytes)
+        };
+        assert_eq!(ring(2), (2, false, 24 * 1024));
+        assert_eq!(ring(4), (1, true, 48 * 1024));
     }
 }

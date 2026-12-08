@@ -21,9 +21,9 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedResolved,
-    CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace,
-    MatmulCubeWrite,
+    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedNeighbours,
+    CubeStagedResolved, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
@@ -133,7 +133,7 @@ impl<'a> CubeStagedPlacement<'a> {
             Some(microkernel) => microkernel,
             None => Self::pick(hw, &item, settings, fill, store)?,
         };
-        if microkernel.walk().decoded().is_some() {
+        if microkernel.decoded().is_some() {
             view.check_reads(hw)?;
         }
         if microkernel.plane.instruction.block_scaled() {
@@ -156,7 +156,13 @@ impl<'a> CubeStagedPlacement<'a> {
             check_tma_store(hw, problem, &contracted, &cube_space, &microkernel)?;
         }
         let packings = item.packings();
-        let resolved = microkernel.resolve(hw, &contracted, packings, &cube_space)?;
+        let resolved = microkernel.resolve(
+            hw,
+            &contracted,
+            packings,
+            &cube_space,
+            CubeStagedNeighbours::NONE,
+        )?;
         Ok(Self {
             problem,
             view,
@@ -201,9 +207,7 @@ impl<'a> CubeStagedPlacement<'a> {
         CubeStagedMicrokernel::admits(item)?;
         let landed = fill.engine == CopyEngine::Tma;
         CubeStagedMicrokernel::candidates(hw, item, settings)
-            .filter(|candidate| {
-                !landed || item.blocks.is_some() || candidate.walk().decoded().is_none()
-            })
+            .filter(|candidate| !landed || item.blocks.is_some() || candidate.decoded().is_none())
             .find_map(|candidate| {
                 CubeStagedMicrokernel {
                     fill,
@@ -366,7 +370,7 @@ impl<'a> CubeStagedPlacement<'a> {
         }
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory,
+            shared_memory: resolved.shared_memory_bytes,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let storage = resolved.storage;

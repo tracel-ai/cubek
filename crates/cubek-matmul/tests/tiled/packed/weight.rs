@@ -3,18 +3,20 @@
 use core::num::NonZeroUsize;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule, PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
+    MatmulRoutine, MatmulTensors, PlaneShuffleMatmulRoutine,
 };
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_std::Hardware;
 use cubek_std::routine::Routine;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
-use crate::tiled::ByRoutine;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::{AtSetting, ByRoutine};
 
 /// A packed matrix seen through a transposed view, as a framework hands a tied embedding to the
 /// vocabulary head: [`StoredTensor::of_quantized`](cubek_matmul::kernels::tensor::StoredTensor::of_quantized)
@@ -164,18 +166,18 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
     hypercube.check(hypercube.at([settings], &[product]));
 }
 
-/// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting with
-/// more than one stage in flight, whose waiting stages the tile holds in registers where the units
-/// fill them: the weight's block scales are read one at a time,
-/// which the register fetch holds a word each. Such a fill was once taken for a converted one and
-/// filled its slots in place, so the setting compiled the kernel without a prefetch; this checks
-/// the kernel that holds the packed loads in registers answers.
+/// An MXFP4 weight against a `bf16` activation at a prompt's rows, through every packed setting
+/// with more than one stage in flight whose prepared ring holds its waiting stages in registers,
+/// as the tile holds them where the units fill them and their slots do not fit the shared memory:
+/// at two-block stages the weight's one-byte block scales are read one at a time, which the
+/// register fetch holds a word each, and the kernel that holds the packed loads in registers
+/// answers. A device on which no setting holds them skips.
 #[test]
 fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
     let weight = PackedProduct::of(
         Stored::Bf16,
         Stored::Packed {
-            format: PackedFormat::Q4,
+            format: PackedFormat::Mxfp4,
             seed: 7,
         },
     );
@@ -184,8 +186,83 @@ fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() 
         weight.m(200).n(288).k(512),
     ];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let prefetching = CubeStagedMatmulRoutine::settings(staged.hw())
+    let client = cubecl::test_device().client();
+    let bound: Vec<_> = products
+        .iter()
+        .map(|product| {
+            product
+                .tensors(&client, CubeStagedMatmulRoutine::ROWS_KIND)
+                .ok()
+        })
+        .collect();
+    let hw = staged.hw();
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine
+        .packed_settings(hw)
         .into_iter()
-        .filter(|settings| settings.microkernel.pipelining.stage_count() > 1);
+        .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
+        .collect();
+    let held: Vec<_> = prefetching
+        .into_iter()
+        .flat_map(|settings| {
+            products
+                .iter()
+                .zip(&bound)
+                .filter(move |(_, tensors)| {
+                    tensors
+                        .as_ref()
+                        .is_some_and(|tensors| holds_in_registers(hw, tensors, &settings))
+                })
+                .map(move |(product, _)| AtSetting {
+                    settings,
+                    product: product.clone(),
+                })
+        })
+        .collect();
+    if held.is_empty() {
+        let reason = "no setting holds its waiting stages in registers on this device".to_string();
+        TestOutcome::Validated(ValidationResult::Skipped(reason)).enforce();
+        return;
+    }
+    staged.check(held);
+}
+
+/// A Q4 weight (whose `f32` block scales the register fetch does not hold) against a `bf16`
+/// activation through every packed setting with more than one stage in flight: settings whose
+/// unheld multi-slot ring exceeds the device's shared memory decline at prepare instead of
+/// launching, and those that fit answer.
+#[test]
+fn a_q4_weight_whose_scales_are_not_held_in_registers_declines_or_answers() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 7,
+        },
+    );
+    let products = [weight.m(33).n(96).k(1024)];
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine
+        .packed_settings(staged.hw())
+        .into_iter()
+        .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
+        .collect();
     staged.check(staged.at(prefetching, &products));
+}
+
+/// Whether `settings` prepares on `hw` for `tensors` a ring that holds its waiting stages in
+/// registers.
+fn holds_in_registers(
+    hw: &Hardware,
+    tensors: &MatmulTensors,
+    settings: &CubeStagedMatmulRoutineSettings,
+) -> bool {
+    let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(hw, &tensors.problem(), settings)
+    else {
+        return false;
+    };
+    let stage = blueprint.partitioning.stage();
+    blueprint
+        .microkernel
+        .estimated_ring(&tensors.work_item(), &stage)
+        .held
 }

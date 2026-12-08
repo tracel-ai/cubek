@@ -1,10 +1,10 @@
 //! What a walk stages in shared memory, and the grid that holds it.
 
 use cubecl::tile::launch::Decline;
-use cubecl::tile::stage::Pipelining;
+use cubecl::tile::stage::{Pipelining, RingRoom};
 use cubecl::tile::{Partitioning, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{OperandSource, RingRoom, StagedOperand};
+use cubek_std::microkernel::{OperandSource, RingLayout, StagedOperand};
 use cubek_std::routine::{CubeResources, Grid};
 
 /// The stages one walk holds in shared memory: `stage`, `pipelining` of them in flight, laid out
@@ -40,9 +40,9 @@ impl WalkStages {
                 .iter()
                 .map(|operand| operand.bytes(hw, OperandSource::Direct, &StageStorage::STRIDED))
                 .sum(),
-            device_bytes: hw.properties.hardware.max_shared_memory_size,
+            budget_bytes: hw.properties.hardware.max_shared_memory_size,
         };
-        let ring = room.layout(self.pipelining, StagedOperand::held_in_registers(&stage));
+        let ring = RingLayout::new(room, self.pipelining, StagedOperand::ring_fill(&stage));
         let cube = CubeResources {
             plane_width,
             shared_memory: self.copies

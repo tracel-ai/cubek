@@ -6,7 +6,8 @@ use crate::kernels::tiled::{
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedWalk,
+    CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMicrokernel, CubeStagedNeighbours,
+    CubeStagedWalk,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -101,6 +102,7 @@ impl Routine for CubeStagedConvRoutine {
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
         );
+        microkernel.fill = CubeStagedFill::on(hw);
         let bounces = microkernel.bounces_masked_output();
         let item = problem.work_item();
         let staging = match bounces || microkernel.masks_output(item.layouts.out) {
@@ -112,6 +114,7 @@ impl Routine for CubeStagedConvRoutine {
             contracting_planes: settings.planes() * plane.instruction.planes(),
             masks_output: bounces,
             storage: Some(partitioning.storage()),
+            neighbours: CubeStagedNeighbours::NONE,
         };
         microkernel.pipelining = partitioning.pipelining(settings.microkernel.pipelining);
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
@@ -119,7 +122,7 @@ impl Routine for CubeStagedConvRoutine {
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory,
+            shared_memory: resolved.shared_memory_bytes,
         };
         TileConvBlueprint::new(
             hw,

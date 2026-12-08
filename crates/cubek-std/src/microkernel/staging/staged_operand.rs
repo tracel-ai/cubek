@@ -1,6 +1,7 @@
 use crate::Hardware;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
+use cubecl::tile::stage::RingFill;
 use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage};
 
 /// Bits one load of a register fetch is counted to move, where the widths an operand binds at
@@ -26,6 +27,12 @@ pub struct StagedOperand {
     /// The contraction it is a factor of, where a matrix instruction's fragments read its stage:
     /// what the tile lays such a stage out by.
     pub contraction: Option<StagedContraction>,
+    /// Whether the tile layer's register fetch can hold this operand's fill across waiting stages
+    /// (false where block scales are staged beside values or cannot be held as stored words).
+    pub register_fetchable: bool,
+    /// How this operand's cells lie in its source buffer: gathered projections cannot be held in
+    /// registers or moved by an async copy engine.
+    pub source: OperandSource,
 }
 
 /// The contraction a staged operand is a factor of: what the tile lays its stage out by where a
@@ -101,7 +108,33 @@ impl StagedOperand {
             },
             engine: CopyEngine::Units,
             contraction: None,
+            register_fetchable: true,
+            source: OperandSource::Direct,
         }
+    }
+
+    /// This operand staged as its stored values with its block scales kept beside them: copied as
+    /// stored by whichever engine moves it, never held in registers across stages.
+    pub fn with_scales_beside(self) -> Self {
+        Self {
+            fill: MoveFill::AsStored,
+            register_fetchable: false,
+            ..self
+        }
+    }
+
+    /// This operand whose fill the tile layer's register fetch cannot hold across waiting stages
+    /// (for example, decoded inputs with multi-byte or spatially varying outer scales).
+    pub fn without_register_fetch(self) -> Self {
+        Self {
+            register_fetchable: false,
+            ..self
+        }
+    }
+
+    /// This operand read from `source`.
+    pub fn from_source(self, source: OperandSource) -> Self {
+        Self { source, ..self }
     }
 
     /// This operand as a factor of a contraction summing it along `contracted`.
@@ -178,15 +211,32 @@ impl StagedOperand {
         }
     }
 
-    /// Whether the tile holds the stages of `operands` waiting behind the one contracted in the
-    /// units' registers, given more than one in flight: where the units fill every one of them
-    /// and its fill is one the register fetch holds, a copy or a decode. Where it holds them is
-    /// the tile's alone; this is what a kernel selection sizes shared memory by before the kernel
-    /// expands, never refusing an operand the fetch might hold.
-    pub fn held_in_registers(operands: &[StagedOperand]) -> bool {
-        operands.iter().all(|operand| {
-            operand.engine == CopyEngine::Units && operand.fill != MoveFill::Converted
-        })
+    /// What the units hold of a stage of `operands` between its fill's loads and its stores, by
+    /// which the tile lays out the ring of such stages ([`RingFill`]): nothing where an engine
+    /// moves any of them or any is converted on its way in; its packed words where any is
+    /// decoded; the lines they load otherwise. How the tile lays the ring out is the tile's
+    /// alone; this is what a kernel selection sizes shared memory by before the kernel expands,
+    /// never refusing an operand the fetch might hold.
+    pub fn ring_fill(operands: &[StagedOperand]) -> RingFill {
+        operands
+            .iter()
+            .map(|operand| {
+                match (
+                    operand.engine,
+                    operand.fill,
+                    operand.register_fetchable,
+                    operand.source,
+                ) {
+                    (CopyEngine::Units, MoveFill::AsStored, true, OperandSource::Direct) => {
+                        RingFill::Copied
+                    }
+                    (CopyEngine::Units, MoveFill::Decoded { .. }, true, OperandSource::Direct) => {
+                        RingFill::Decoded
+                    }
+                    _ => RingFill::Unheld,
+                }
+            })
+            .fold(RingFill::Copied, RingFill::beside)
     }
 
     /// The engine of a stage of `operands` whose wait the units see: the units where they fill
@@ -387,23 +437,24 @@ mod tests {
         );
     }
 
-    /// The tile holds stages waiting behind the contracted one in registers only where the units
-    /// fill every operand and none is converted.
+    /// The units hold a stage's fill only where they fill every operand and none is converted,
+    /// and hold it as packed words where any operand is decoded.
     #[test]
-    fn stages_are_held_in_registers_only_where_the_units_copy_or_decode_every_operand() {
+    fn a_stage_takes_the_ring_fill_of_its_costliest_operand() {
         let decoded = operand(MoveFill::Decoded { value_bits: 4 });
         let stored = operand(MoveFill::AsStored);
-        assert!(StagedOperand::held_in_registers(&[
-            stored.clone(),
-            decoded.clone()
-        ]));
-        assert!(!StagedOperand::held_in_registers(&[
-            stored.clone(),
-            operand(MoveFill::Converted)
-        ]));
-        assert!(!StagedOperand::held_in_registers(&[
-            stored.filled_by(CopyEngine::AsyncCopy),
-            decoded
-        ]));
+        let fill = StagedOperand::ring_fill;
+        assert_eq!(fill(&[stored.clone(), stored.clone()]), RingFill::Copied);
+        assert_eq!(fill(&[stored.clone(), decoded.clone()]), RingFill::Decoded);
+        let converted = operand(MoveFill::Converted);
+        assert_eq!(fill(&[stored.clone(), converted]), RingFill::Unheld);
+        let by_engine = stored.clone().filled_by(CopyEngine::AsyncCopy);
+        assert_eq!(fill(&[by_engine, decoded.clone()]), RingFill::Unheld);
+        let beside = stored.clone().with_scales_beside();
+        assert_eq!(fill(&[stored.clone(), beside]), RingFill::Unheld);
+        let unfetchable = decoded.clone().without_register_fetch();
+        assert_eq!(fill(&[stored.clone(), unfetchable]), RingFill::Unheld);
+        let gathered = stored.from_source(OperandSource::Gathered);
+        assert_eq!(fill(&[gathered, decoded]), RingFill::Unheld);
     }
 }

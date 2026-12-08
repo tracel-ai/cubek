@@ -10,9 +10,9 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::MatmulRoutine;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
+use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataVec};
@@ -132,6 +132,22 @@ impl PackedProduct {
         (0..count)
             .map(|i| bf16::from_f32(((i * 7919 % 2003) as f32 / 1001.5) - 1.))
             .collect()
+    }
+
+    /// The tensors a routine reading rows as `rows_kind` says binds this product from on
+    /// `client`'s device, the output left to the routine.
+    ///
+    /// # Errors
+    ///
+    /// What [`MatmulTensors::new`] declines.
+    pub fn tensors(
+        &self,
+        client: &Client,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        let lhs = self.stored(client, MatmulOperand::Lhs, self.lhs);
+        let rhs = self.stored(client, MatmulOperand::Rhs, self.rhs);
+        MatmulTensors::new(client, lhs, rhs, rows_kind)
     }
 
     /// The packed slabs of `operand` in `format`, `rows` rows of `k`, seeded by `seed`.
