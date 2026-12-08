@@ -1609,11 +1609,13 @@ mod tests {
                 for roles in [ColumnRoles::Single, ColumnRoles::Pairs] {
                     let order = laid.in_roles(roles);
                     let kernel = order.kernel_values_read(k, (N, n), words_per_load);
+                    let weight = matrix_values(&kernel);
                     assert_eq!(
-                        TileOrder::of_matrix(&nvfp4_scheme(), &matrix_values(&kernel)),
+                        TileOrder::of_matrix(&nvfp4_scheme(), &weight),
                         Some(order),
                         "{order:?}, {words_per_load} words a load"
                     );
+                    assert_eq!(layout::tile(&weight), order.tile(), "{order:?}");
                 }
             }
         }
