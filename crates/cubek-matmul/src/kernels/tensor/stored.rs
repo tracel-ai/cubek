@@ -310,7 +310,8 @@ impl StoredTensor {
     }
 
     /// The 8-bit float a matrix over `dimensions` stored as `scheme` says is read as, where it is
-    /// read under scales constant along the contraction ([`reads_scales_along`](Self::reads_scales_along)).
+    /// read under scales constant along the contraction
+    /// ([`reads_scales_along`](Self::reads_scales_along)).
     pub fn scales_along_element(
         scheme: &QuantScheme,
         dimensions: [Dimension; 2],
