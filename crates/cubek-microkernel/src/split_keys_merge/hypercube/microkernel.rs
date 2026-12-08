@@ -41,16 +41,48 @@ pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     let counter = slot_box.head_index * slot_max.shape(3).div_ceil(box_queries)
         + slot_box.first_query / box_queries;
 
-    let should_merge = if active_cubes == 1usize {
+    let should_merge = is_last_arrival(arrivals, counter, active_cubes);
+
+    if should_merge {
+        merge_and_reset::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            slot_box,
+            arrivals,
+            counter,
+            active_cubes,
+            merge,
+        );
+    }
+}
+
+/// Whether this cube is the sole active cube or the `active_cubes`-th cube to arrive at `counter`.
+#[cube]
+fn is_last_arrival(arrivals: &[Atomic<u32>], counter: usize, active_cubes: usize) -> bool {
+    if active_cubes == 1usize {
         true
     } else {
         arrives_last(arrivals, counter, active_cubes)
-    };
-
-    if !should_merge {
-        terminate!();
     }
+}
 
+/// Merge the box on plane 0 and reset the arrival counter when more than one cube participated.
+#[cube]
+fn merge_and_reset<EA: Float, E: Float, N: Size>(
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
+    logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    slot_box: &SlotBox,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    active_cubes: usize,
+    #[comptime] merge: HypercubeMergeShape,
+) {
     merge_slot_box::<EA, E, N>(
         slot_out,
         slot_max,

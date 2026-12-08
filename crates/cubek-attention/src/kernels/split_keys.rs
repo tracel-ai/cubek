@@ -196,4 +196,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn estimates_returns_partial_and_merge_for_supported_problem() {
+        let hw = devices::h100();
+        let split = SplitKeysAttention {
+            partial: HypercubeShufflePartialAttentionRoutine::new(),
+        };
+        let settings = HypercubeShufflePartialAttentionRoutine::settings(&hw)
+            .into_iter()
+            .next()
+            .expect("h100 lists shuffle settings");
+        let problem = AttentionRoutineProblem::dense((1, 32, 8), (1, 512), (128, 128), F16);
+
+        let [partial, merge] = split
+            .estimates(&hw, &problem, &settings)
+            .expect("h100 estimates split-keys shuffle");
+        assert!(partial.demand.is_some());
+        assert_eq!(merge.staging.expect("merge has staging").reads.len(), 1);
+    }
+
+    #[test]
+    fn estimates_returns_err_when_partial_declines() {
+        let hw = devices::wgpu_no_subgroups();
+        let split = SplitKeysAttention {
+            partial: HypercubeShufflePartialAttentionRoutine::new(),
+        };
+        let settings = HypercubeShufflePartialAttentionRoutine::settings(&devices::h100())
+            .into_iter()
+            .next()
+            .expect("h100 lists shuffle settings");
+        let problem = AttentionRoutineProblem::dense((1, 32, 8), (1, 512), (128, 128), F16);
+
+        assert!(split.estimates(&hw, &problem, &settings).is_err());
+    }
 }
