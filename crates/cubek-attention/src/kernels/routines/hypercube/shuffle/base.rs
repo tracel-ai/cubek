@@ -167,6 +167,10 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// more slots to merge, more planes put more reads in flight on each cube, and fewer units on a
     /// key put more keys in flight, so the best of any alone is not where they meet.
     ///
+    /// Then sixty-four and a hundred and twenty-eight cubes on a box, by every listed setting that
+    /// holds several planes along a cube's run: a decode step of one sequence fills a device of a
+    /// hundred cores or more only so, its boxes too few to hold the device's warps otherwise.
+    ///
     /// Then what the product leaves out, off the default: two and four cubes on a box; one and
     /// eight keys in flight; four units on a key at one to eight keys in flight, and eight at one
     /// and eight, crossed because both size the step and the registers; and thirty-two units on a
@@ -194,6 +198,17 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             .collect();
         // The default first: a stable sort keeps the rest in order.
         settings.sort_by_key(|settings| *settings != lead);
+        settings.extend([64, 128].into_iter().flat_map(|cubes| {
+            HypercubeAttentionMicrokernelSettings::SHUFFLE
+                .listed(hw)
+                .into_iter()
+                .filter(|microkernel| microkernel.cube.planes_along_keys.get() > 1)
+                .map(move |microkernel| Self::Settings {
+                    microkernel,
+                    cubes_along_keys: count(cubes),
+                    ..lead
+                })
+        }));
         let with_plane = |plane| Self::Settings {
             microkernel: HypercubeAttentionMicrokernelSettings {
                 cube: CubeAttentionMicrokernelSettings {
