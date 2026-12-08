@@ -271,7 +271,9 @@ mod tests {
     };
     use crate::kernels::tiled::{ConvProblem, CubeStagedConvSettings};
     use cubecl::tile::StageStorage;
+    use cubecl::tile::launch::VectorRequirement;
     use cubecl::tile::stage::RowChunks;
+    use cubek_microkernel::matmul::MatmulOperand;
     use cubek_std::Hardware;
     use cubek_std::microkernel::StageLayout;
 
@@ -384,5 +386,20 @@ mod tests {
         let two = single.stage_bytes(&hw, &problem.work_item(), &storage, 2);
         assert_eq!(single.stage(&hw, &problem, &storage, two).0.1, 2);
         assert_eq!(double.stage(&hw, &problem, &storage, two).0.1, 1);
+    }
+
+    /// A stage fill requires the runs of both inputs, and none of the output.
+    #[test]
+    fn a_staged_fill_requires_runs_of_both_inputs() {
+        let problem = ConvProblem::from(&dense());
+        let partitioning = ConvPartitioning::cube_staged(&mma_only(), &problem, &tiles(&problem));
+        let operands: Vec<_> = partitioning
+            .fill_requirements()
+            .map(|requirement| match requirement {
+                VectorRequirement::Access { operand, .. } => operand,
+                _ => unreachable!("a fill requires accesses only"),
+            })
+            .collect();
+        assert_eq!(operands, [MatmulOperand::Lhs, MatmulOperand::Rhs]);
     }
 }

@@ -16,7 +16,7 @@ use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
 use cubek_std::routine::ROUTINE_LISTS_NO_SETTING;
 use cubek_std::{Hardware, InputBinding};
-use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
+use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::convolution::{
     ByStrategy, Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass,
@@ -460,6 +460,10 @@ mod cube {
         let list = CubeStagedConvCandidate::list(&Hardware::from_client(&client));
         // A device without planes, as a CPU runtime, lists no staged setting at all.
         if list.is_empty() {
+            TestOutcome::Validated(ValidationResult::Skipped(
+                "the device lists no cube staged setting".to_string(),
+            ))
+            .enforce();
             return;
         }
         let conv = conv(2, (64, 32), [9, 9], [3, 3], SAME);

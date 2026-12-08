@@ -305,8 +305,8 @@ mod tests {
     use super::*;
     use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, problems};
-    use crate::kernels::tiled::routines::test_support::{dense, nvidia};
-    use crate::kernels::tiled::{ConvProblem, CubeStagedConvRoutine};
+    use crate::kernels::tiled::routines::test_support::{cpu, dense, nvidia};
+    use crate::kernels::tiled::{B, CO, ConvDimension, ConvProblem};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
@@ -338,14 +338,6 @@ mod tests {
             element: Conv2dElement::F32,
             ..dense()
         })
-    }
-
-    /// A CPU runtime offers no plane instruction, so the default tile strategy is the plane window
-    /// routine's.
-    #[test]
-    fn only_a_device_with_no_plane_instruction_leaves_the_default_to_the_plane_window_routine() {
-        assert!(CubeStagedConvRoutine::settings(&cpu(THREADS, CORES)).is_empty());
-        assert!(!CubeStagedConvRoutine::settings(&nvidia()).is_empty());
     }
 
     /// Every operation prepares at each block setting, at the block its form gives that setting.
@@ -438,18 +430,6 @@ mod tests {
                 .is_ok()
             );
         }
-    }
-
-    /// A CPU runtime of `threads` hardware threads over `cores` physical cores.
-    fn cpu(threads: u32, cores: u32) -> Hardware {
-        let mut hw = devices::cpu_12();
-        let topology = devices::topology(&mut hw);
-        topology.vector_register_count = Some(16);
-        topology.num_cpu_cores = Some(threads);
-        topology.num_cpu_physical_cores = Some(cores);
-        topology.max_units_per_cube = threads;
-        topology.max_cube_dim = (threads, threads, threads);
-        hw
     }
 
     /// The catalog problem named `name`, and the layer it states.
@@ -555,5 +535,41 @@ mod tests {
             assert_eq!(order.block_along(dimension), 1, "{dimension:?}");
         }
         order.planes_per_cube()
+    }
+
+    /// A device whose plane width is a range lists no cube staged setting, and the plane window
+    /// routine still serves it.
+    #[test]
+    fn the_plane_window_routine_serves_a_ranged_plane_width() {
+        let mut hw = nvidia();
+        let device = devices::topology(&mut hw);
+        (device.plane_size_min, device.plane_size_max) = (32, 64);
+        assert!(
+            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&dense())).is_ok()
+        );
+    }
+
+    /// An element the device has no matrix instruction for is served by the plane window routine.
+    #[test]
+    fn the_plane_window_routine_serves_an_f32_problem_without_f32_instructions() {
+        let problem = Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        };
+        assert!(
+            PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &ConvProblem::from(&problem))
+                .is_ok()
+        );
+    }
+
+    /// The planes are bounded on the rows, the columns, the dimension across and the outer ones, in
+    /// that order.
+    #[test]
+    fn a_plane_window_blueprint_bounds_its_plane_dimensions() {
+        let problem = on(ConvolutionOperation::Forward);
+        let (blueprint, _) =
+            PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &problem).expect("it serves");
+        let spatial = |dim| ConvDimension::Out(dim).as_dimension();
+        assert_eq!(blueprint.bounded, [spatial(1), CO, spatial(0), B]);
     }
 }

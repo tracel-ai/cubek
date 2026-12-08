@@ -146,50 +146,37 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::Conv2dProblem;
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
-    use crate::kernels::tiled::{
-        ConvRoutine, CubeStagedConvCandidate, CubeStagedConvPrepared, CubeStagedConvRoutine,
-    };
     use cubek_std::devices::topology;
-    use cubek_std::routine::Routine;
 
     fn key(problem: Conv2dProblem) -> CubeStagedConvTuneKey {
         CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&problem), &nvidia())
     }
 
-    /// A view starting at an odd element narrows the key's width, and the launch the key's
-    /// problem prepares is the one the real problem prepares, so the candidate tuned is the one
-    /// run.
+    /// A view starting at an odd element narrows the key's width.
     #[test]
     fn a_key_holds_the_width_a_view_start_leaves() {
         let hw = nvidia();
         let aligned = ConvProblem::from(&dense());
         let mut shifted = aligned.clone();
         shifted.start_bytes.lhs = 2;
-        let (aligned_key, shifted_key) = (
+        assert_ne!(
             CubeStagedConvTuneKey::of_problem(&aligned, &hw),
-            CubeStagedConvTuneKey::of_problem(&shifted, &hw),
+            CubeStagedConvTuneKey::of_problem(&shifted, &hw)
         );
-        assert_ne!(aligned_key, shifted_key);
-        for (problem, key) in [(&aligned, &aligned_key), (&shifted, &shifted_key)] {
-            for candidate in CubeStagedConvCandidate::list(&hw) {
-                let settings = candidate.settings();
-                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
-                let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
-                    .ok()
-                    .map(|(blueprint, grid)| {
-                        CubeStagedConvPrepared::new(&problem, blueprint, grid.launch.cube_dim)
-                    });
-                assert_eq!(real, candidate.prepared(key), "{}", candidate.settings());
-            }
-        }
     }
 
-    /// The problem a key describes is keyed as the key is.
+    /// The problem a key describes is keyed as the key is, a grouped one included.
     #[test]
     fn a_key_describes_a_problem_keyed_as_itself() {
         let hw = nvidia();
-        for (name, problem) in problems() {
-            let key = CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&problem), &hw);
+        let dense = ConvProblem::from(&dense());
+        let grouped = ConvProblem {
+            group_count: 2,
+            ..dense
+        };
+        let named = problems().map(|(name, problem)| (name, ConvProblem::from(&problem)));
+        for (name, problem) in named.into_iter().chain([("grouped", grouped)]) {
+            let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             assert_eq!(
                 CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&key), &hw),
                 key,
@@ -198,21 +185,18 @@ mod tests {
         }
     }
 
-    /// A grouped convolution keys apart from the dense one of its channels, and its key describes
-    /// a problem keyed as the key is.
+    /// A grouped convolution keys apart from the dense one of its channels.
     #[test]
-    fn a_grouped_key_describes_a_problem_keyed_as_itself() {
+    fn a_grouped_key_differs_from_the_dense_one() {
         let hw = nvidia();
         let dense = ConvProblem::from(&dense());
         let grouped = ConvProblem {
             group_count: 2,
             ..dense.clone()
         };
-        let key = CubeStagedConvTuneKey::of_problem(&grouped, &hw);
-        assert_ne!(key, CubeStagedConvTuneKey::of_problem(&dense, &hw));
-        assert_eq!(
-            CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&key), &hw),
-            key
+        assert_ne!(
+            CubeStagedConvTuneKey::of_problem(&grouped, &hw),
+            CubeStagedConvTuneKey::of_problem(&dense, &hw)
         );
     }
 

@@ -687,25 +687,32 @@ mod tests {
         assert_eq!(sources(BackwardData, 2), MatmulOperands::all(Gathered));
     }
 
-    /// A data backward flattens unphased only: a strided one reads its gradient by phases.
+    /// A window whose extents it does not yield, or that steps by nothing, is named by what is
+    /// wrong with it.
     #[test]
-    fn a_phased_data_backward_does_not_flatten() {
-        let problem = |stride| {
-            ConvProblem::from(&Conv2dProblem {
-                input_shape: [2, 4, 10, 8],
-                weight_shape: [4, 4, 3, 3],
-                args: ConvolutionArgs {
-                    stride: [stride; 2],
-                    padding: [1; 2],
-                    dilation: [1; 2],
-                },
-                operation: BackwardData,
-                element: Conv2dElement::F32,
-                bias: ConvBias::Absent,
-            })
-        };
-        assert!(problem(1).flattenable());
-        assert!(!problem(2).flattenable());
+    fn a_window_that_does_not_state_its_extents_is_named() {
+        let problem = ConvProblem::from(&Conv2dProblem {
+            input_shape: [2, 4, 10, 8],
+            weight_shape: [4, 4, 3, 3],
+            args: ConvolutionArgs {
+                stride: [1; 2],
+                padding: [1; 2],
+                dilation: [1; 2],
+            },
+            operation: Forward,
+            element: Conv2dElement::F32,
+            bias: ConvBias::Absent,
+        });
+        assert_eq!(problem.window_mismatch(), None);
+        let mut empty = problem.clone();
+        empty.spatial[0].tap_count = 0;
+        assert_eq!(empty.window_mismatch(), Some(ConvDecline::KernelEmpty));
+        let mut still = problem.clone();
+        still.spatial[1].window.stride = 0;
+        assert_eq!(still.window_mismatch(), Some(ConvDecline::WindowStepZero));
+        let mut longer = problem;
+        longer.spatial[0].out_cells += 1;
+        assert_eq!(longer.window_mismatch(), Some(ConvDecline::ForwardExtent));
     }
 
     #[test]

@@ -3,15 +3,18 @@
 
 use super::*;
 use crate::components::ConvolutionOperation;
+use crate::eval::benchmarks::Conv2dElement;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
+use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
     cell_stating_cmma, cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
 };
-use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
+use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::space::ComputeScope;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::{KernelEstimate, StageLayout};
 use cubek_std::routine::EstimatedProblem;
@@ -306,4 +309,81 @@ fn flattened_rows_of_a_large_batch_ride_the_grid_x() {
         panic!("a prepared grid states its cubes");
     };
     assert!(x as usize > u16::MAX as usize, "{x} cubes along X");
+}
+
+/// A flattened setting declines a problem that is not flattened, by name.
+#[test]
+fn a_flattened_setting_declines_an_unflattened_problem() {
+    let problem = ConvProblem::from(&dense());
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::FlattenElsewhere.into())
+    );
+}
+
+/// A phased data backward flattened is declined by `prepare` as unflattenable, before any role of
+/// it is read.
+#[test]
+fn a_phased_data_backward_flattened_is_declined_by_prepare() {
+    let phased = ConvProblem::from(&Conv2dProblem {
+        input_shape: [2, 4, 10, 8],
+        weight_shape: [4, 4, 3, 3],
+        args: ConvolutionArgs {
+            stride: [2; 2],
+            padding: [1; 2],
+            dilation: [1; 2],
+        },
+        operation: ConvolutionOperation::BackwardData,
+        element: Conv2dElement::F32,
+        bias: ConvBias::Absent,
+    });
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    let problem = flattened(&phased, &settings);
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::Unflattenable.into())
+    );
+}
+
+/// A setting whose instruction has rows the device offers none of is declined by name.
+#[test]
+fn a_setting_of_rows_the_device_does_not_offer_is_declined() {
+    let problem = ConvProblem::from(&dense());
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&cmma_8x32_only(), &problem, &settings::F2X2_P2X2_T16).err(),
+        Some(ConvDecline::RowsNotPicked.into())
+    );
+}
+
+/// A setting whose planes issue one instruction together is declined by name.
+#[test]
+fn a_plane_group_setting_is_declined() {
+    let problem = ConvProblem::from(&dense());
+    let mut settings = settings::F2X2_P2X2_T16;
+    settings.microkernel.plane.holder = ComputeScope::PlaneGroup { planes: 4 };
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::WgmmaUnserved.into())
+    );
+}
+
+/// A forward contracts the input channels, and a flattened weight backward its flattened batch and
+/// positions.
+#[test]
+fn a_blueprint_names_the_contracted_dimension_of_its_roles() {
+    let settings = settings::F2X2_P2X2_T16;
+    let contracted = |problem: ConvProblem, settings: CubeStagedConvSettings| {
+        let problem = flattened(&problem, &settings);
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
+            .expect("the setting prepares")
+            .0
+            .contracted
+    };
+    let weight = ConvProblem::from(&Conv2dProblem {
+        operation: ConvolutionOperation::BackwardWeight,
+        ..dense()
+    });
+    assert_eq!(contracted(ConvProblem::from(&dense()), settings), CI);
+    assert_eq!(contracted(weight, settings.flattened()), P);
 }
