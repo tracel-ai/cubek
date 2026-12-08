@@ -40,6 +40,10 @@ pub struct ConvPartitioning {
 
 impl ConvPartitioning {
     /// A cube stages for all its planes, its stages within the shared memory `hw` gives a cube.
+    ///
+    /// # Assumptions
+    ///
+    /// `tiles` were built by [`ConvTiles::new`] for this `problem` and not changed since.
     pub fn cube_staged(hw: &Hardware, problem: &ConvProblem, tiles: &ConvTiles) -> Self {
         let storage = tiles.storage(problem);
         let (stage, depth) = tiles.stage(hw, problem, &storage, hw.shared_memory_budget());
@@ -174,13 +178,20 @@ impl ConvPartitioning {
     /// What a stage fill's own reads require of the inputs' widths: runs along each one's
     /// innermost axis.
     pub fn fill_requirements(&self) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> + '_ {
-        [MatmulOperand::Lhs, MatmulOperand::Rhs]
-            .into_iter()
-            .map(|operand| VectorRequirement::Access {
-                operand,
-                elements: self.runs.get(operand),
-            })
+        fill_requirements_of(&self.runs)
     }
+}
+
+/// A run of `runs` along each input's innermost axis, as an access requirement.
+fn fill_requirements_of(
+    runs: &MatmulOperands<usize>,
+) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> + '_ {
+    [MatmulOperand::Lhs, MatmulOperand::Rhs]
+        .into_iter()
+        .map(|operand| VectorRequirement::Access {
+            operand,
+            elements: runs.get(operand),
+        })
 }
 
 /// `partitioning` over `roles`' dimension left to the launch, so one kernel serves every extent of it.

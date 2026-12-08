@@ -15,7 +15,8 @@ pub struct ConvPlacement {
     pub widths: MatmulOperands<usize>,
     /// Whether the output is masked whatever its extent ([`ConvStaging::Masked`]).
     pub masks_out: bool,
-    /// The dimensions the bias is bound by ([`ConvRoles::bias_dimensions`]).
+    /// The dimensions the bias is bound by ([`ConvRoles::bias_dimensions`]), read by position in
+    /// the kernel's order.
     pub bias: Vec<Dimension>,
     /// The sum, the input and the output element ([`ConvProblem::kernel_elements`]).
     pub elements: [ElemType; 3],

@@ -9,6 +9,7 @@ use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline, Grid};
 use cubecl::tile::{Dimension, Launcher, Partitioning, Space, TileSpec, TileTensorLaunch};
 use cubecl::zspace::{Shape, shape};
+use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, TestInput, Written};
 
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -23,7 +24,7 @@ pub struct OutputShape {
 impl OutputShape {
     /// Five rows, and channels past two planes' width and short of a third: the last plane
     /// overhangs the output.
-    pub fn overhanging(plane_width: usize) -> Self {
+    pub fn overhanging_plane_width(plane_width: usize) -> Self {
         Self {
             row_count: 5,
             channel_count: 2 * plane_width + plane_width / 2 + 1,
@@ -31,14 +32,40 @@ impl OutputShape {
     }
 }
 
-/// Whole numbers that every sum below stays exact in.
-pub fn values(len: usize, modulo: usize, offset: f32) -> Vec<f32> {
+/// `len` whole numbers repeating every `modulo`, from `-offset`, that every sum a test makes of
+/// them stays exact in.
+fn values(len: usize, modulo: usize, offset: f32) -> Vec<f32> {
     (0..len).map(|i| (i % modulo) as f32 - offset).collect()
 }
 
+/// The values an output held before a launch.
+pub fn prefilled_out(cell_count: usize) -> Vec<f32> {
+    values(cell_count, 11, 3.0)
+}
+
+/// The values of an lhs.
+pub fn lhs_of_cell_count(cell_count: usize) -> Vec<f32> {
+    values(cell_count, 7, 3.0)
+}
+
+/// The values of an rhs.
+pub fn rhs_of_cell_count(cell_count: usize) -> Vec<f32> {
+    values(cell_count, 5, 2.0)
+}
+
 /// The channel's bias.
-pub fn bias_values(channel_count: usize) -> Vec<f32> {
+pub fn bias_of_channel_count(channel_count: usize) -> Vec<f32> {
     values(channel_count, 5, 2.0)
+}
+
+/// The planes' width on `client`'s device.
+pub fn plane_width(client: &Client) -> usize {
+    Hardware::from_client(client).dispatch_plane_size() as usize
+}
+
+/// The output of a test on `client`'s device.
+pub fn test_shape(client: &Client) -> OutputShape {
+    OutputShape::overhanging_plane_width(plane_width(client))
 }
 
 /// A tensor of `f32` holding `data`, row-major over `dims`.

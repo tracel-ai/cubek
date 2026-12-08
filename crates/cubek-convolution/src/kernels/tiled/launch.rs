@@ -1,30 +1,19 @@
-use super::{ConvBinding, ConvFlatten, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors};
+use super::{
+    ConvBinding, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors,
+};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
-
-/// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
-/// compiles. Only [`ConvRoutine::bind_prepared`] builds one, so the pairing of binding and
-/// blueprint is a guarantee of the value; that the blueprint fits the tensors is an Assumption of
-/// `bind_prepared`.
-#[derive(Debug)]
-pub struct ConvLaunch<B> {
-    binding: ConvBinding,
-    blueprint: B,
-}
-
-impl<B> ConvLaunch<B> {
-    /// The binding and the blueprint it was bound for.
-    pub fn into_parts(self) -> (ConvBinding, B) {
-        (self.binding, self.blueprint)
-    }
-}
 
 /// A routine around a microkernel: it prepares a blueprint holding a [`ConvPlacement`] and
 /// launches it on tensors.
 ///
 /// A routine states how it places its microkernel and which kernel it dispatches; the launch
 /// around those is written once, here.
+///
+/// # Assumptions
+///
+/// The `hw` of every function that takes one describes the device of the tensors' client.
 ///
 /// # Guarantees
 ///
@@ -42,7 +31,6 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         problem.with_flatten(Self::flatten(settings))
     }
 
-    /// The placement `blueprint` holds.
     fn placement(blueprint: &Self::Blueprint) -> &ConvPlacement;
 
     /// Launch the kernel `launch`'s blueprint compiles over its binding.
@@ -104,7 +92,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
             (partitioning.kernel(&roles), partitioning.space().clone())
         })?;
         let binding = ConvBinding::bind(launcher, operands, problem, placement)?;
-        Ok(ConvLaunch { binding, blueprint })
+        Ok(ConvLaunch::new(binding, blueprint))
     }
 
     /// The convolution `tensors` state, prepared for `hw` at `settings` and launched on their

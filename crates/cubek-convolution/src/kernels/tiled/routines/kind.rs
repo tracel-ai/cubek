@@ -29,6 +29,10 @@ impl ConvRoutineKind {
     /// `tensors` launched on `hw` by this routine, at the setting it names or finds. Nothing is
     /// launched where the output is empty.
     ///
+    /// # Assumptions
+    ///
+    /// `hw` describes the device of the tensors' client.
+    ///
     /// # Errors
     ///
     /// Why the routine declines the convolution on `hw`.

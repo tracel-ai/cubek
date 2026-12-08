@@ -8,6 +8,7 @@ use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
 pub struct PlaneWindowConvBlueprint {
     pub microkernel: UnitRegistersMicrokernel,
     pub placement: ConvPlacement,
-    /// The dimensions the planes are laid over: a plane past the end of one has nothing to do.
+    /// The dimensions the planes are laid over, in the order their extents are passed: a plane past
+    /// the end of one has nothing to do.
     pub bounded: Vec<Dimension>,
 }

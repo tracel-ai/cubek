@@ -62,7 +62,7 @@ impl ConvRoles {
     /// # Errors
     ///
     /// [`ConvDecline::NoSpatialDim`], for no spatial dim, [`ConvDecline::TooManySpatialDims`], for
-    /// more than [`ConvDimension::MAX_SPATIAL_DIMS`], and [`ConvDecline::Transposed`], for a
+    /// more than [`ConvDimension::MAX_SPATIAL_DIM_COUNT`], and [`ConvDecline::Transposed`], for a
     /// transposed forward.
     pub fn of(
         operation: ConvolutionOperation,
@@ -73,7 +73,7 @@ impl ConvRoles {
         if spatial_dims.0 == 0 {
             return Err(ConvDecline::NoSpatialDim.into());
         }
-        if spatial_dims.0 > ConvDimension::MAX_SPATIAL_DIMS {
+        if spatial_dims.0 > ConvDimension::MAX_SPATIAL_DIM_COUNT {
             return Err(ConvDecline::TooManySpatialDims.into());
         }
         let channels = ConvChannelOperands::of(operation)?;
@@ -187,10 +187,9 @@ impl ConvRoles {
     /// [`P`] where the batch is flattened into it. The weight backward contracts the batch, so it
     /// stays compiled in there.
     pub fn dynamic(&self) -> Option<Dimension> {
-        let free: Vec<_> = self.free.in_order().collect();
         [B, P]
             .into_iter()
-            .find(|dimension| free.contains(dimension))
+            .find(|&dimension| self.free.in_order().any(|free| free == dimension))
     }
 
     /// How each operand's buffer lies against the product's own `[m, k]`, `[k, n]` and `[m, n]`:
@@ -523,7 +522,7 @@ mod tests {
 
     #[test]
     fn spatial_dims_past_the_label_range_are_refused_by_name() {
-        let max = ConvDimension::MAX_SPATIAL_DIMS;
+        let max = ConvDimension::MAX_SPATIAL_DIM_COUNT;
         assert!(ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(max)).is_ok());
         assert_eq!(
             ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(max + 1)),

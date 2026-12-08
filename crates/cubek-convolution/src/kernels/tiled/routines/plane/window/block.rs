@@ -20,7 +20,7 @@ impl BlockForm {
     const MOST_ALONG_BLOCK_COUNT: usize = 4;
 
     /// Vector registers left to addressing and the compiler's temporaries.
-    const RESERVED_REGISTERS: usize = 2;
+    const RESERVED_REGISTER_COUNT: usize = 2;
 
     /// The form `roles` give a block.
     pub fn of(roles: &ConvRoles) -> Self {
@@ -42,7 +42,9 @@ impl BlockForm {
     /// registers the device keeps live less the reserved ones.
     pub fn largest_block(self, hw: &Hardware, sum: ElemType) -> (usize, usize) {
         let registers = hw.vector_registers(sum);
-        let budget = registers.count().saturating_sub(Self::RESERVED_REGISTERS);
+        let budget = registers
+            .count()
+            .saturating_sub(Self::RESERVED_REGISTER_COUNT);
         let along = |most: usize| (1..=most).collect::<Vec<_>>();
         let powers = |most: usize| {
             (0..)

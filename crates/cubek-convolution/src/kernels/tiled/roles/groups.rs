@@ -151,16 +151,16 @@ impl ConvChannelOperands {
     /// The group count `shapes`, the operands in their own layouts, state: the input channels over
     /// the weight's channels per group.
     ///
+    /// # Assumptions
+    ///
+    /// Every shape of `shapes` has at least one dim.
+    ///
     /// # Errors
     ///
     /// [`ConvDecline::Groups`], where the input channels or the weight's filters are not whole
     /// groups of the weight's input channels. [`ConvDecline::OutChannels`], where the output's
     /// channels do not split into those groups. [`ConvDecline::Depthwise`], for a group of one input
     /// and one output channel.
-    ///
-    /// # Assumptions
-    ///
-    /// Every shape of `shapes` has a dim, and the weight's has at least one.
     ///
     /// # Panics
     ///

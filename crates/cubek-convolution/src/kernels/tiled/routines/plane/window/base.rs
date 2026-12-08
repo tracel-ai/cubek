@@ -317,7 +317,7 @@ mod tests {
     const CORE_COUNT: u32 = 12;
     const SMT_THREAD_COUNT: u32 = 32;
     const SMT_CORE_COUNT: u32 = 16;
-    const ODD_CHANNELS: usize = 10;
+    const ODD_CHANNEL_COUNT: usize = 10;
 
     /// One image of `f32` through `operation`, over the map and channels the tests share.
     fn on(operation: ConvolutionOperation) -> ConvProblem {
@@ -385,17 +385,29 @@ mod tests {
         }
     }
 
-    /// The largest block follows the registers the device keeps live: a dot block holds fewer cells
-    /// than an outer one, `f64` sums cost two registers each, and more registers hold more columns.
+    /// A dot block holds fewer cells than an outer one.
     #[test]
-    fn the_largest_blocks_follow_the_registers_the_device_keeps_live() {
+    fn a_dot_block_holds_fewer_cells_than_an_outer_one() {
         let f32 = Conv2dElement::F32.elem_type();
-        let f64 = ElemType::Float(FloatKind::F64);
-        let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
         assert_eq!(BlockForm::Dot.largest_block(&hw, f32), (4, 2));
         assert_eq!(BlockForm::Outer.largest_block(&hw, f32), (4, 8));
+    }
+
+    /// `f64` sums cost two registers each, so an outer block holds half the columns.
+    #[test]
+    fn an_f64_sum_costs_two_registers() {
+        let f64 = ElemType::Float(FloatKind::F64);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
         assert_eq!(BlockForm::Dot.largest_block(&hw, f64), (4, 2));
         assert_eq!(BlockForm::Outer.largest_block(&hw, f64), (4, 4));
+    }
+
+    /// More registers hold more columns.
+    #[test]
+    fn more_registers_hold_more_columns() {
+        let f32 = Conv2dElement::F32.elem_type();
+        let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
         devices::topology(&mut hw).vector_register_count = Some(32);
         assert_eq!(BlockForm::Dot.largest_block(&hw, f32), (4, 4));
         assert_eq!(BlockForm::Outer.largest_block(&hw, f32), (4, 16));
@@ -419,7 +431,7 @@ mod tests {
     #[test]
     fn an_input_vector_not_dividing_the_rows_is_narrowed_not_declined() {
         let hw = cpu(THREAD_COUNT, CORE_COUNT);
-        let problem = layer(ConvolutionOperation::BackwardWeight, ODD_CHANNELS);
+        let problem = layer(ConvolutionOperation::BackwardWeight, ODD_CHANNEL_COUNT);
         for settings in PlaneWindowConvRoutine::settings(&hw) {
             let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
                 .expect("the setting prepares");

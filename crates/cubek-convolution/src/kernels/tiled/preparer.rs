@@ -87,7 +87,9 @@ impl CubeStagedConvPreparer {
         let problem = self.keyed_problem(key);
         self.candidate.estimate(&problem)
     }
+}
 
+impl CubeStagedConvPreparer {
     /// The problem `key` describes, flattened as these settings run it.
     fn keyed_problem(&self, key: &CubeStagedConvTuneKey) -> ConvProblem {
         CubeStagedConvRoutine::flatten_problem(ConvProblem::from(key), self.settings())

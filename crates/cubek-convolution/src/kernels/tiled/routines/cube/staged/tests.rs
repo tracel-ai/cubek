@@ -8,7 +8,7 @@ use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
-    cell_stating_cmma, cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
+    cell_stating_cmma, cmma_8x32_only, cmma_only, cpu, dense, mma_only, nvidia, problems,
 };
 use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
@@ -235,10 +235,9 @@ fn named(refusal: &Decline) -> bool {
         || matches!(refusal, Decline::SharedMemoryPastDevice { .. })
 }
 
-/// Every listed setting prepares each problem or is declined by name, and some setting serves
-/// each problem, through either instruction.
+/// Every listed setting prepares each problem or is declined by name.
 #[test]
-fn every_setting_prepares_or_declines_by_name() {
+fn every_setting_prepares_or_is_declined_by_name() {
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for (name, problem) in staged_problems() {
             for settings in CubeStagedConvRoutine::settings(&hw) {
@@ -248,6 +247,15 @@ fn every_setting_prepares_or_declines_by_name() {
                 };
                 assert!(named(&refusal), "{settings} on {name}: {refusal:?}");
             }
+        }
+    }
+}
+
+/// Some setting serves each problem, through either instruction.
+#[test]
+fn some_setting_serves_each_problem() {
+    for hw in [nvidia(), cmma_only(), mma_only()] {
+        for (name, problem) in staged_problems() {
             assert!(
                 CubeStagedConvRoutine::prepare_first_served(&hw, &problem).is_ok(),
                 "no setting serves {name}"
@@ -256,12 +264,18 @@ fn every_setting_prepares_or_declines_by_name() {
     }
 }
 
-/// A cube's estimate holds the staging its partitioning places, and the cubes perform at least
-/// what the problem asks.
+/// A device with no plane instruction lists no cube staged setting.
 #[test]
-fn every_setting_estimates_whole() {
+fn a_device_with_no_plane_instruction_lists_no_cube_staged_setting() {
+    assert!(CubeStagedConvRoutine::settings(&cpu(12, 12)).is_empty());
+    assert!(!CubeStagedConvRoutine::settings(&nvidia()).is_empty());
+}
+
+/// Every listed setting that prepares a catalog problem on the device, with the problem it
+/// prepared and the estimate of its launch.
+fn estimates() -> Vec<(String, ConvProblem, KernelEstimate, CubeStagedConvSettings)> {
     let hw = nvidia();
-    let mut prepared = 0;
+    let mut estimates = Vec::new();
     for settings in CubeStagedConvRoutine::settings(&hw) {
         for (name, problem) in staged_problems() {
             let problem = flattened(&problem, &settings);
@@ -269,18 +283,34 @@ fn every_setting_estimates_whole() {
             else {
                 continue;
             };
-            prepared += 1;
             let mut estimate = KernelEstimate::from(&grid);
             CubeStagedConvRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
-            let staging = estimate.staging.as_ref().expect("a staging");
-            assert!(estimate.work.is_some(), "{settings} on {name}: no work");
-            assert!(!staging.reads.is_empty(), "{settings} on {name}");
-            let performed = staging.operations * estimate.cubes.expect("a static grid") as f64;
-            let useful = problem.demand().compute_ops as f64;
-            assert!(performed >= useful, "{settings} on {name}");
+            estimates.push((name.to_string(), problem, estimate, settings));
         }
     }
-    assert!(prepared > 0, "no setting prepares here");
+    assert!(!estimates.is_empty(), "no setting prepares here");
+    estimates
+}
+
+/// A cube's estimate holds the staging its partitioning places.
+#[test]
+fn an_estimate_holds_the_staging_its_partitioning_places() {
+    for (name, _, estimate, settings) in estimates() {
+        let staging = estimate.staging.as_ref().expect("a staging");
+        assert!(estimate.work.is_some(), "{settings} on {name}: no work");
+        assert!(!staging.reads.is_empty(), "{settings} on {name}");
+    }
+}
+
+/// The cubes perform at least what the problem asks.
+#[test]
+fn the_cubes_perform_at_least_what_the_problem_asks() {
+    for (name, problem, estimate, settings) in estimates() {
+        let staging = estimate.staging.as_ref().expect("a staging");
+        let performed = staging.operations * estimate.cubes.expect("a static grid") as f64;
+        let useful = problem.demand().compute_ops as f64;
+        assert!(performed >= useful, "{settings} on {name}");
+    }
 }
 
 /// A flattened forward without groups has no dimension across, so planes spread across one are

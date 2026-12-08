@@ -135,11 +135,6 @@ impl ConvTensors {
         self.operands.writes_nothing()
     }
 
-    /// These tensors as the buffers they bind.
-    pub(crate) fn into_operands(self) -> ConvOperands {
-        self.operands
-    }
-
     /// The client these tensors live on.
     pub fn client(&self) -> &Client {
         &self.operands.client
@@ -148,6 +143,13 @@ impl ConvTensors {
     /// What the convolution these tensors state asks for, whichever routine runs it.
     pub fn demand(&self) -> Work {
         self.problem().demand()
+    }
+}
+
+impl ConvTensors {
+    /// These tensors as the buffers they bind.
+    pub(crate) fn into_operands(self) -> ConvOperands {
+        self.operands
     }
 
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
@@ -161,9 +163,7 @@ impl ConvTensors {
             &self.dtypes,
         )
     }
-}
 
-impl ConvTensors {
     /// The tensors of `operation`, `[input, rhs]` and `out`, once the roles agree on every extent
     /// they share: the batch, the input channels and the output channels, and the spatial extents
     /// the window states.

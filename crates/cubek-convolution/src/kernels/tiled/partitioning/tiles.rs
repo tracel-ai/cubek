@@ -49,20 +49,22 @@ impl ConvTiles {
             problem,
             InstructionShape::from(&plane.instruction).depth_cells,
         );
-        let mut tiles = Self {
-            roles: problem.roles(),
+        let roles = problem.roles();
+        let instruction = InstructionShape::from(&plane.instruction);
+        let run = |operand| run_cells(&roles, &instruction, &step, operand);
+        let cells = |operand| settings.vectors.cells(run(operand));
+        let runs = MatmulOperands {
+            lhs: cells(MatmulOperand::Lhs),
+            rhs: cells(MatmulOperand::Rhs),
+            out: run(MatmulOperand::Out),
+        };
+        Self {
+            roles,
             plane: *plane,
             settings: *settings,
             step,
-            runs: MatmulOperands::all(1),
-        };
-        let cells = |operand| settings.vectors.cells(tiles.run(operand));
-        tiles.runs = MatmulOperands {
-            lhs: cells(MatmulOperand::Lhs),
-            rhs: cells(MatmulOperand::Rhs),
-            out: tiles.run(MatmulOperand::Out),
-        };
-        tiles
+            runs,
+        }
     }
 
     /// The storage of stages whose innermost box is `leaf`. A step over two contracted dimensions
@@ -81,21 +83,6 @@ impl ConvTiles {
 }
 
 impl ConvTiles {
-    /// The rows, columns and depth of the instruction the plane contracts through.
-    fn instruction(&self) -> InstructionShape {
-        InstructionShape::from(&self.plane.instruction)
-    }
-
-    /// The cells of `operand` one instruction tile holds along its innermost axis.
-    fn run(&self, operand: MatmulOperand) -> usize {
-        match self.roles.dimensions().dim(self.roles.inner.get(operand)) {
-            Some(MatmulDim::M) => self.instruction().row_cells,
-            Some(MatmulDim::N) => self.instruction().column_cells,
-            Some(MatmulDim::K) => self.step.cells(),
-            None => 1,
-        }
-    }
-
     /// What one cube covers of the output, with a stage `depth` cells deep.
     pub fn block(&self, depth: usize) -> ConvBlock {
         let (fragments, planes) = (
@@ -110,19 +97,6 @@ impl ConvTiles {
                 * planes.along_n.get(),
             depth,
         }
-    }
-
-    /// The edge of the innermost box along each dimension.
-    fn leaf_block(&self) -> impl Iterator<Item = (Dimension, usize)> {
-        let dimensions = self.roles.dimensions();
-        let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
-        [
-            (dimensions.m, self.instruction().row_cells),
-            (dimensions.n, self.instruction().column_cells),
-        ]
-        .into_iter()
-        .chain(beside)
-        .chain([(dimensions.k, self.step.cells())])
     }
 
     /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, their
@@ -247,6 +221,26 @@ impl ConvTiles {
             .batches(&self.roles.free.outer)
             .build()
     }
+}
+
+impl ConvTiles {
+    /// The rows, columns and depth of the instruction the plane contracts through.
+    fn instruction(&self) -> InstructionShape {
+        InstructionShape::from(&self.plane.instruction)
+    }
+
+    /// The edge of the innermost box along each dimension.
+    fn leaf_block(&self) -> impl Iterator<Item = (Dimension, usize)> {
+        let dimensions = self.roles.dimensions();
+        let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
+        [
+            (dimensions.m, self.instruction().row_cells),
+            (dimensions.n, self.instruction().column_cells),
+        ]
+        .into_iter()
+        .chain(beside)
+        .chain([(dimensions.k, self.step.cells())])
+    }
 
     fn leaf(&self, stage: (Dimension, usize)) -> Levels {
         let dimensions = self.roles.dimensions();
@@ -257,6 +251,21 @@ impl ConvTiles {
                 (dimensions.n, fragments.along_n.get()),
             ])
             .walk(&[stage])
+    }
+}
+
+/// The cells of `operand` one instruction tile holds along its innermost axis.
+fn run_cells(
+    roles: &ConvRoles,
+    instruction: &InstructionShape,
+    step: &ConvStep,
+    operand: MatmulOperand,
+) -> usize {
+    match roles.dimensions().dim(roles.inner.get(operand)) {
+        Some(MatmulDim::M) => instruction.row_cells,
+        Some(MatmulDim::N) => instruction.column_cells,
+        Some(MatmulDim::K) => step.cells(),
+        None => 1,
     }
 }
 

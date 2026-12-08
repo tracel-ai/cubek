@@ -248,9 +248,9 @@ mod tests {
     }
 
     /// Reads the field names a type's `Deserialize` declares, which are its stored names.
-    struct Recorder<'a>(&'a mut &'static [&'static str]);
+    struct FieldNameDeserializer<'a>(&'a mut &'static [&'static str]);
 
-    impl<'de> serde::Deserializer<'de> for Recorder<'_> {
+    impl<'de> serde::Deserializer<'de> for FieldNameDeserializer<'_> {
         type Error = serde::de::value::Error;
 
         fn deserialize_any<V: serde::de::Visitor<'de>>(
@@ -279,12 +279,11 @@ mod tests {
 
     fn stored_names<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
         let mut names: &'static [&'static str] = &[];
-        let _ = T::deserialize(Recorder(&mut names));
+        let _ = T::deserialize(FieldNameDeserializer(&mut names));
         names
     }
 
-    /// The stored names of a key and of its spatial dims are the ones they had before their fields
-    /// were renamed, so persisted keys still load.
+    /// A key and its spatial dims are stored under fixed field names, which persisted keys load by.
     #[test]
     fn a_key_keeps_the_names_it_was_stored_under() {
         assert_eq!(
@@ -311,7 +310,7 @@ mod tests {
         );
     }
 
-    /// The text a key logs under is the one it had before its fields were renamed.
+    /// A key logs under a fixed text: its type name, then each field by name and value.
     #[test]
     fn a_key_keeps_the_text_it_was_logged_under() {
         let element = ElemType::Float(FloatKind::F16);

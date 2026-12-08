@@ -12,7 +12,6 @@ pub struct ConvLauncher {
 }
 
 impl ConvLauncher {
-    /// A launcher by `strategy`.
     pub fn new(strategy: ConvRoutineKind) -> Self {
         Self { strategy }
     }

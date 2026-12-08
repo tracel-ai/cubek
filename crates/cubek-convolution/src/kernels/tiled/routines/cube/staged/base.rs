@@ -30,7 +30,7 @@ impl Routine for CubeStagedConvRoutine {
     /// The device's own: [`CubeStagedConvSettingsLister`].
     fn settings(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
         CubeStagedConvSettingsLister::on(hw)
-            .map(|candidates| candidates.list())
+            .map(|lister| lister.list())
             .unwrap_or_default()
     }
 

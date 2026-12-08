@@ -14,6 +14,28 @@ pub struct ConvBinding {
     pub bias: Option<TileTensorLaunch>,
 }
 
+/// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
+/// compiles. Only [`ConvRoutine::bind_prepared`] builds one, so the pairing of binding and
+/// blueprint is a guarantee of the value; that the blueprint fits the tensors is an Assumption of
+/// `bind_prepared`.
+#[derive(Debug)]
+pub struct ConvLaunch<B> {
+    binding: ConvBinding,
+    blueprint: B,
+}
+
+impl<B> ConvLaunch<B> {
+    /// `binding` for `blueprint`, built by `bind_prepared` alone.
+    pub(super) fn new(binding: ConvBinding, blueprint: B) -> Self {
+        Self { binding, blueprint }
+    }
+
+    /// The binding and the blueprint it was bound for.
+    pub fn into_parts(self) -> (ConvBinding, B) {
+        (self.binding, self.blueprint)
+    }
+}
+
 impl core::fmt::Debug for ConvBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ConvBinding").finish_non_exhaustive()

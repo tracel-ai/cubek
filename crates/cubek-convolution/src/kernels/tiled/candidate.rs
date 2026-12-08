@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
     use crate::kernels::tiled::ConvProblem;
-    use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, cpu, dense, nvidia};
+    use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
     use crate::kernels::tiled::{ConvRoutine, CubeStagedConvRoutine};
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings as Fragments;
@@ -293,12 +293,5 @@ mod tests {
             list.iter()
                 .all(|candidate| candidate.prepared(&key).is_none())
         );
-    }
-
-    /// A device with no plane instruction lists no cube staged setting.
-    #[test]
-    fn a_device_with_no_plane_instruction_lists_no_cube_staged_setting() {
-        assert!(CubeStagedConvRoutine::settings(&cpu(12, 12)).is_empty());
-        assert!(!CubeStagedConvRoutine::settings(&nvidia()).is_empty());
     }
 }
