@@ -52,6 +52,7 @@ fn only_a_cmma_output_is_masked_to_bounce() {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     assert!(masks_out(nvidia()));
@@ -76,6 +77,7 @@ fn a_cmma_output_whose_rows_are_not_stored_in_turn_is_masked() {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     assert!(masks_out(ConvolutionOperation::BackwardWeight, 1));
@@ -97,6 +99,7 @@ fn a_cmma_output_bound_at_other_strides_than_rows_is_masked() {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     let whole = settings::F2X2_P2X2_T16;
@@ -170,6 +173,7 @@ fn a_data_backward_over_overhanging_channels_reads_one_element_wide() {
         CubeStagedConvRoutine::prepare(&nvidia(), &data_backward(channels_out), &settings)
             .expect("cmma serves whole steps of channels")
             .0
+            .placement
             .widths
     };
     assert!(widths(32).lhs > 1);

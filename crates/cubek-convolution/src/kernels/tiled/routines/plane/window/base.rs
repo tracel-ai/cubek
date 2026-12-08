@@ -1,14 +1,14 @@
 use super::block::{BlockDepth, BlockForm};
+use super::blueprint::PlaneWindowConvBlueprint;
 use super::deal::{AcrossCounts, PlaneDeal};
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
-    ConvBinding, ConvPartitioning, ConvPhasing, ConvProblem, ConvRoutine, ConvStaging,
-    TileConvBlueprint,
+    ConvBinding, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine,
+    ConvStaging,
 };
 use core::num::NonZeroUsize;
 use cubecl::prelude::SequenceArg;
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::stage::Pipelining;
@@ -75,17 +75,6 @@ impl PlaneWindowConvRoutine {
         PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
     }
 
-    /// The dimensions the planes are laid over, and the extent of each as the launch reads it: a
-    /// plane past the end of one has nothing to do.
-    fn bounds(problem: &ConvProblem) -> (Vec<Dimension>, SequenceArg<usize>) {
-        let dimensions = problem.roles().plane_dimensions();
-        let mut extents = SequenceArg::new();
-        for &dimension in &dimensions {
-            extents.push(problem.extent(dimension));
-        }
-        (dimensions, extents)
-    }
-
     /// What the block's accesses require of every operand's width, by the dimension the operand
     /// runs along: down the contraction a vector of the block's depth, down the rows or the columns
     /// a vector of them, along neither one element at a time. A rhs running down the contraction is
@@ -149,7 +138,7 @@ impl Routine for PlaneWindowConvRoutine {
     type Problem = ConvProblem;
     type Microkernel = UnitRegistersMicrokernel;
     type Settings = PlaneWindowConvSettings;
-    type Blueprint = TileConvBlueprint<UnitRegistersMicrokernel>;
+    type Blueprint = PlaneWindowConvBlueprint;
     type Partitioning = ConvPartitioning;
 
     /// The largest block of the problem's form, then one cell, on the planes, blocks per plane and
@@ -190,6 +179,7 @@ impl Routine for PlaneWindowConvRoutine {
     ) {
         estimate.staging = Some(
             blueprint
+                .placement
                 .partitioning
                 .staging(&problem.elements, Pipelining::SINGLE),
         );
@@ -237,18 +227,24 @@ impl Routine for PlaneWindowConvRoutine {
             shared_memory: 0,
         };
         let build = |vectorization| {
-            TileConvBlueprint::new(
+            let (placement, grid) = ConvPlacement::new(
                 hw,
                 problem,
-                microkernel,
+                &roles,
                 partitioning.clone(),
                 vectorization,
                 ConvStaging::Direct,
                 cube,
-            )
+            )?;
+            let blueprint = PlaneWindowConvBlueprint {
+                microkernel,
+                placement,
+                bounded: roles.plane_dimensions(),
+            };
+            Ok((blueprint, grid))
         };
         let (blueprint, grid) = build(vectorization.clone())?;
-        if Self::check_lhs_vector_dimension(problem, blueprint.widths.lhs).is_ok() {
+        if Self::check_lhs_vector_dimension(problem, blueprint.placement.widths.lhs).is_ok() {
             return Ok((blueprint, grid));
         }
         // The leaf serves a one-wide input in every block, so the setting never declines here.
@@ -260,14 +256,13 @@ impl Routine for PlaneWindowConvRoutine {
     }
 }
 
-impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
+impl ConvRoutine for PlaneWindowConvRoutine {
+    fn placement(blueprint: &PlaneWindowConvBlueprint) -> &ConvPlacement {
+        &blueprint.placement
+    }
+
     /// Every plane of the launch, its units each on a block of the output.
-    fn dispatch(
-        &self,
-        problem: &ConvProblem,
-        binding: ConvBinding,
-        blueprint: TileConvBlueprint<UnitRegistersMicrokernel>,
-    ) {
+    fn dispatch(binding: ConvBinding, blueprint: &PlaneWindowConvBlueprint) {
         let ConvBinding {
             launcher,
             input,
@@ -275,7 +270,12 @@ impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
             out,
             bias,
         } = binding;
-        let (bounded, extents) = Self::bounds(problem);
+        let placement = &blueprint.placement;
+        let space = placement.partitioning.space();
+        let mut extents = SequenceArg::new();
+        for &dimension in &blueprint.bounded {
+            extents.push(space.extent(dimension));
+        }
         // SAFETY: every operand is a tile bound through the launcher, which masks the accesses a
         // box reaches past its tensor; the kernel indexes no buffer but through those tiles and
         // holds no shared memory.
@@ -290,10 +290,10 @@ impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
                 bias.into(),
                 launcher.partitioning_arg(),
                 blueprint.microkernel.software_matmul().split_edge(),
-                bounded,
-                problem.roles().bias_dimensions(),
+                blueprint.bounded.clone(),
+                placement.bias.clone(),
                 extents,
-                problem.kernel_elements(),
+                placement.elements,
             );
         }
     }
@@ -305,9 +305,8 @@ mod tests {
     use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, problems};
     use crate::kernels::tiled::routines::test_support::{dense, nvidia};
-    use crate::kernels::tiled::{ConvProblem, CubeStagedConvRoutine, TileConvBlueprint};
+    use crate::kernels::tiled::{ConvProblem, CubeStagedConvRoutine};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
     use cubek_std::{Hardware, UnitDispatch};
@@ -414,9 +413,12 @@ mod tests {
     fn a_forward_reads_its_rhs_as_wide_as_its_input() {
         let hw = cpu(THREADS, CORES);
         let blueprint = first_served(&hw, &on(ConvolutionOperation::Forward));
-        assert!(blueprint.widths.lhs > 1);
-        assert_eq!(blueprint.widths.rhs, blueprint.widths.lhs);
-        assert_eq!(blueprint.widths.out, 1);
+        assert!(blueprint.placement.widths.lhs > 1);
+        assert_eq!(
+            blueprint.placement.widths.rhs,
+            blueprint.placement.widths.lhs
+        );
+        assert_eq!(blueprint.placement.widths.out, 1);
     }
 
     /// An input vector not dividing the rows is narrowed to one that does, never declined.
@@ -428,8 +430,11 @@ mod tests {
             let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
                 .expect("the setting prepares");
             assert!(
-                PlaneWindowConvRoutine::check_lhs_vector_dimension(&problem, blueprint.widths.lhs)
-                    .is_ok()
+                PlaneWindowConvRoutine::check_lhs_vector_dimension(
+                    &problem,
+                    blueprint.placement.widths.lhs
+                )
+                .is_ok()
             );
         }
     }
@@ -511,10 +516,7 @@ mod tests {
         );
     }
 
-    fn first_served(
-        hw: &Hardware,
-        problem: &ConvProblem,
-    ) -> TileConvBlueprint<UnitRegistersMicrokernel> {
+    fn first_served(hw: &Hardware, problem: &ConvProblem) -> PlaneWindowConvBlueprint {
         PlaneWindowConvRoutine::settings(hw)
             .iter()
             .find_map(|settings| PlaneWindowConvRoutine::prepare(hw, problem, settings).ok())
@@ -523,12 +525,10 @@ mod tests {
     }
 
     /// The planes a cube of the prepared launch lays along the rows and the across dimension.
-    fn planes_of(
-        blueprint: &TileConvBlueprint<UnitRegistersMicrokernel>,
-        problem: &ConvProblem,
-    ) -> AcrossCounts {
+    fn planes_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> AcrossCounts {
         let roles = problem.roles();
         let order = blueprint
+            .placement
             .partitioning
             .tile_partitioning()
             .levels()
@@ -543,11 +543,8 @@ mod tests {
 
     /// The units a cube of the prepared launch holds, which take the launch's tiles in turns: one-unit
     /// planes, each holding one tile of a box of one.
-    fn units_of(
-        blueprint: &TileConvBlueprint<UnitRegistersMicrokernel>,
-        problem: &ConvProblem,
-    ) -> usize {
-        let partitioning = blueprint.partitioning.tile_partitioning();
+    fn units_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> usize {
+        let partitioning = blueprint.placement.partitioning.tile_partitioning();
         let order = partitioning
             .levels()
             .iter()

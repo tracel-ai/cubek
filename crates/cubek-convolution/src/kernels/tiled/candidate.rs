@@ -52,7 +52,7 @@ impl CubeStagedConvCandidate {
     pub fn launch(&self, tensors: ConvTensors) -> Result<(), Decline> {
         let problem = self.problem(tensors.problem())?;
         let prepared = self.candidate.prepare(&problem)?;
-        CubeStagedConvRoutine.launch_prepared(&problem, tensors, prepared)
+        CubeStagedConvRoutine::launch_prepared(&problem, tensors, prepared)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.
@@ -64,7 +64,10 @@ impl CubeStagedConvCandidate {
     pub fn serves(&self, tensors: &ConvTensors) -> Result<(), Decline> {
         let problem = self.problem(tensors.problem())?;
         let (blueprint, grid) = self.candidate.prepare(&problem)?;
-        tensors.clone().bind(&problem, &blueprint, &grid).map(drop)
+        tensors
+            .clone()
+            .bind(&problem, &blueprint.placement, &grid)
+            .map(drop)
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the

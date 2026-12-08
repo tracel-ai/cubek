@@ -1,8 +1,9 @@
+use super::CubeStagedConvBlueprint;
 use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
-    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
+    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvPlacement, ConvProblem,
+    ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
@@ -23,7 +24,7 @@ impl Routine for CubeStagedConvRoutine {
     type Problem = ConvProblem;
     type Microkernel = CubeStagedMicrokernel;
     type Settings = CubeStagedConvSettings;
-    type Blueprint = TileConvBlueprint<CubeStagedMicrokernel>;
+    type Blueprint = CubeStagedConvBlueprint;
     type Partitioning = ConvPartitioning;
 
     /// The device's own: [`CubeStagedConvCandidates`].
@@ -54,21 +55,17 @@ impl Routine for CubeStagedConvRoutine {
     ) {
         let item = problem.work_item();
         let microkernel = &blueprint.microkernel;
-        let stage = blueprint
-            .partitioning
-            .block()
-            .stage(problem.roles().dimensions());
+        let partitioning = &blueprint.placement.partitioning;
+        let stage = partitioning.block().stage(problem.roles().dimensions());
         estimate.staging = Some(CubeStaging {
             slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
             engine: microkernel.stage_engine(&item, &stage),
             fill: microkernel.contraction_fill(&item, &stage),
-            ..blueprint
-                .partitioning
-                .staging(&problem.elements, microkernel.pipelining)
+            ..partitioning.staging(&problem.elements, microkernel.pipelining)
         });
         blueprint
             .microkernel
-            .count_shared(&item, blueprint.partitioning.boxes(), estimate);
+            .count_shared(&item, partitioning.boxes(), estimate);
         blueprint
             .microkernel
             .plane
@@ -126,34 +123,40 @@ impl Routine for CubeStagedConvRoutine {
             plane_width: resolved.plane_width,
             shared_memory: resolved.shared_memory_bytes,
         };
-        TileConvBlueprint::new(
+        let (placement, grid) = ConvPlacement::new(
             hw,
             problem,
-            resolved.microkernel,
+            &roles,
             partitioning,
             vectorization,
             staging,
             cube,
-        )
+        )?;
+        let blueprint = CubeStagedConvBlueprint {
+            microkernel: resolved.microkernel,
+            placement,
+            contracted: roles.dimensions().k,
+        };
+        Ok((blueprint, grid))
     }
 }
 
-impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
+impl ConvRoutine for CubeStagedConvRoutine {
     fn flatten(settings: &CubeStagedConvSettings) -> ConvFlatten {
         settings.flatten
     }
 
+    fn placement(blueprint: &CubeStagedConvBlueprint) -> &ConvPlacement {
+        &blueprint.placement
+    }
+
     /// Every cube staging for its planes, which read the stage.
-    fn dispatch(
-        &self,
-        problem: &ConvProblem,
-        binding: ConvBinding,
-        blueprint: TileConvBlueprint<CubeStagedMicrokernel>,
-    ) {
+    fn dispatch(binding: ConvBinding, blueprint: &CubeStagedConvBlueprint) {
         let walk = CubeStagedWalk {
-            contracted: problem.roles().dimensions().k,
+            contracted: blueprint.contracted,
             ..blueprint.microkernel.walk()
         };
+        let placement = &blueprint.placement;
         let ConvBinding {
             launcher,
             input,
@@ -174,9 +177,9 @@ impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
                 bias.into(),
                 launcher.partitioning_arg(),
                 walk,
-                blueprint.partitioning.storage(),
-                problem.roles().bias_dimensions(),
-                problem.kernel_elements(),
+                placement.partitioning.storage(),
+                placement.bias.clone(),
+                placement.elements,
             );
         }
     }

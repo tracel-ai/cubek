@@ -1,5 +1,6 @@
 mod base;
 mod block;
+mod blueprint;
 mod deal;
 mod kernel;
 mod settings;

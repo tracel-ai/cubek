@@ -37,9 +37,9 @@ impl ConvRoutineKind {
             return Ok(());
         }
         match self {
-            Self::CubeStaged(Some(pinned)) => CubeStagedConvRoutine.launch_on(hw, tensors, pinned),
-            Self::CubeStaged(None) => CubeStagedConvRoutine.launch_first_served(hw, tensors),
-            Self::PlaneWindow => PlaneWindowConvRoutine.launch_first_served(hw, tensors),
+            Self::CubeStaged(Some(pinned)) => CubeStagedConvRoutine::launch_on(hw, tensors, pinned),
+            Self::CubeStaged(None) => CubeStagedConvRoutine::launch_first_served(hw, tensors),
+            Self::PlaneWindow => PlaneWindowConvRoutine::launch_first_served(hw, tensors),
         }
     }
 }

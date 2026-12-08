@@ -2,7 +2,7 @@ use super::axes;
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{
     B, CO, ChannelAxis, ConvBias, ConvBinding, ConvChannelOperands, ConvDecline, ConvGrouping,
-    ConvPhasing, ConvProblem, ConvRoles, SpatialDim, TileConvBlueprint,
+    ConvPhasing, ConvPlacement, ConvProblem, ConvRoles, SpatialDim,
 };
 use crate::launch::{ConvolutionInputs, SpatialExtent, SpatialWindow, TapCount};
 use cubecl::client::Client;
@@ -186,24 +186,24 @@ impl ConvTensors {
         .with_out_strides(self.out.strides.to_vec())
     }
 
-    /// These tensors of `problem` bound under the launcher `grid` spawns for `blueprint`, each
+    /// These tensors of `problem` bound under the launcher `grid` spawns for `placement`, each
     /// masked where the box overhangs it.
     ///
     /// # Errors
     ///
     /// A width the binding cannot serve one of the operands at.
-    pub fn bind<M>(
+    pub fn bind(
         self,
         problem: &ConvProblem,
-        blueprint: &TileConvBlueprint<M>,
+        placement: &ConvPlacement,
         grid: &Grid,
     ) -> Result<ConvBinding, Decline> {
-        let partitioning = &blueprint.partitioning;
+        let partitioning = &placement.partitioning;
         let roles = problem.roles();
         let launcher = grid.launcher(&self.client, || {
             (partitioning.kernel(&roles), partitioning.space().clone())
         })?;
-        let widths = blueprint.widths;
+        let widths = placement.widths;
         let input = launcher
             .arg(self.input, problem.elements.lhs)
             .gathered(problem.input_projection())
@@ -239,7 +239,7 @@ impl ConvTensors {
         let masked: Vec<_> = (roles.out_coordinates().into_iter())
             .map(|dimension| (dimension == roles.dimensions().m).then_some(Boundary::Zero))
             .collect();
-        out = match blueprint.masks_out && !out.spec().is_checked() {
+        out = match placement.masks_out && !out.spec().is_checked() {
             true => out.with_boundaries(&masked)?,
             false => out,
         };

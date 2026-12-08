@@ -1,4 +1,5 @@
-use super::{ConvPartitioning, ConvProblem, ConvStaging};
+use super::{ConvPartitioning, ConvProblem, ConvRoles, ConvStaging};
+use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, MaskedExtent, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
@@ -6,21 +7,25 @@ use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::routine::{CubeResources, Grid};
 
-/// What a launch compiles: the microkernel, the partitioning that places it, and the width each
-/// operand binds at.
+/// What every launch of a convolution compiles besides its microkernel: the partitioning that
+/// places it, the width each operand binds at and the dimensions and elements its kernel takes as
+/// comptime arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TileConvBlueprint<M> {
-    pub microkernel: M,
+pub struct ConvPlacement {
     pub partitioning: ConvPartitioning,
     pub widths: MatmulOperands<usize>,
     /// Whether the output is masked whatever its extent ([`ConvStaging::Masked`]).
     pub masks_out: bool,
+    /// The dimensions the bias is bound by ([`ConvRoles::bias_dimensions`]).
+    pub bias: Vec<Dimension>,
+    /// The sum, the input and the output element ([`ConvProblem::kernel_elements`]).
+    pub elements: [ElemType; 3],
 }
 
-impl<M> TileConvBlueprint<M> {
-    /// `microkernel` placed by `partitioning`, and the grid that spawns it with the resources
-    /// `cube` asks of each cube. Each operand `staging` names binds at the widest width this
-    /// device reads its element in that `vectorization` admits.
+impl ConvPlacement {
+    /// `partitioning` over `problem`, whose roles are `roles`, and the grid that spawns it with the
+    /// resources `cube` asks of each cube. Each operand `staging` names binds at the widest width
+    /// this device reads its element in that `vectorization` admits.
     ///
     /// # Errors
     ///
@@ -28,7 +33,7 @@ impl<M> TileConvBlueprint<M> {
     pub fn new(
         hw: &Hardware,
         problem: &ConvProblem,
-        microkernel: M,
+        roles: &ConvRoles,
         partitioning: ConvPartitioning,
         vectorization: Vectorization<MatmulOperand>,
         staging: ConvStaging,
@@ -37,22 +42,24 @@ impl<M> TileConvBlueprint<M> {
         let widths = Self::widths(
             hw,
             problem,
+            roles,
             &partitioning,
             vectorization,
             staging.operands(),
         );
         let grid = Grid::new(hw, partitioning.tile_partitioning(), cube)?;
-        let blueprint = Self {
-            microkernel,
+        let placement = Self {
             partitioning,
             widths,
             masks_out: staging.masks_out(),
+            bias: roles.bias_dimensions(),
+            elements: problem.kernel_elements(),
         };
-        Ok((blueprint, grid))
+        Ok((placement, grid))
     }
 }
 
-impl<M> TileConvBlueprint<M> {
+impl ConvPlacement {
     /// To the requirements the routine enqueued in `vectorization`, the binding adds its own for
     /// each of `operands`: its buffer's alignment and where its view starts, and the masking of an
     /// innermost run the tiles overhang. Each then binds at the widest width this device reads its
@@ -60,6 +67,7 @@ impl<M> TileConvBlueprint<M> {
     fn widths(
         hw: &Hardware,
         problem: &ConvProblem,
+        roles: &ConvRoles,
         partitioning: &ConvPartitioning,
         mut vectorization: Vectorization<MatmulOperand>,
         operands: &[MatmulOperand],
@@ -76,7 +84,7 @@ impl<M> TileConvBlueprint<M> {
                     problem.elements.get(operand).size(),
                 ),
             });
-            let innermost = problem.roles().inner.get(operand);
+            let innermost = roles.inner.get(operand);
             if partitioning.overhangs(innermost) {
                 vectorization.require(Self::masked(problem, partitioning, operand, innermost));
             }
