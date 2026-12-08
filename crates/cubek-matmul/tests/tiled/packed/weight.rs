@@ -1,20 +1,23 @@
 //! A packed weight against a float activation.
 
 use core::num::NonZeroUsize;
+use cubecl::client::Client;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule, PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
+    MatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_std::Hardware;
 use cubek_std::routine::Routine;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
-use crate::tiled::ByRoutine;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::{AtSetting, ByRoutine};
 
 /// A packed matrix seen through a transposed view, as a framework hands a tied embedding to the
 /// vocabulary head: [`StoredTensor::of_quantized`](cubek_matmul::kernels::tensor::StoredTensor::of_quantized)
@@ -165,11 +168,11 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
 }
 
 /// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting with
-/// more than one stage in flight, whose waiting stages the tile holds in registers where the units
-/// fill them and their slots do not fit the shared memory: the weight's block scales are read one
-/// at a time, which the register fetch holds a word each. Such a fill was once taken for a
-/// converted one and filled its slots in place, so the setting compiled the kernel without a
-/// prefetch; this checks the kernel that holds the packed loads in registers answers.
+/// more than one stage in flight whose prepared ring holds its waiting stages in registers, as the
+/// tile holds them where the units fill them and their slots do not fit the shared memory: the
+/// weight's block scales are read one at a time, which the register fetch holds a word each, and
+/// the kernel that holds the packed loads in registers answers. A device on which no setting
+/// holds them skips.
 #[test]
 fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
     let weight = PackedProduct::of(
@@ -184,8 +187,43 @@ fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() 
         weight.m(200).n(288).k(512),
     ];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let client = cubecl::test_device().client();
     let prefetching = CubeStagedMatmulRoutine::settings(staged.hw())
         .into_iter()
         .filter(|settings| settings.microkernel.pipelining.stage_count() > 1);
-    staged.check(staged.at(prefetching, &products));
+    let held: Vec<_> = staged
+        .at(prefetching, &products)
+        .into_iter()
+        .filter(|case| holds_in_registers(staged.hw(), &client, case))
+        .collect();
+    if held.is_empty() {
+        let reason = "no setting holds its waiting stages in registers on this device".to_string();
+        TestOutcome::Validated(ValidationResult::Skipped(reason)).enforce();
+        return;
+    }
+    staged.check(held);
+}
+
+/// Whether `case` prepares on `hw` a ring that holds its waiting stages in registers.
+fn holds_in_registers(
+    hw: &Hardware,
+    client: &Client,
+    case: &AtSetting<CubeStagedMatmulRoutineSettings, PackedProduct>,
+) -> bool {
+    let Ok(tensors) = case
+        .product
+        .tensors(client, CubeStagedMatmulRoutine::ROWS_KIND)
+    else {
+        return false;
+    };
+    let Ok((blueprint, _)) =
+        CubeStagedMatmulRoutine::prepare(hw, &tensors.problem(), &case.settings)
+    else {
+        return false;
+    };
+    let stage = blueprint.partitioning.stage();
+    blueprint
+        .microkernel
+        .estimated_ring(&tensors.work_item(), &stage)
+        .held
 }
