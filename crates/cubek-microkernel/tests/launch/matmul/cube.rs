@@ -7,8 +7,8 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
-    CubeMeet, CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings, CubeStagedBeside,
-    CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedWalk, cube_shuffle_microkernel,
+    CubeMeet, CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings, CubeStagedMicrokernel,
+    CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWalk, cube_shuffle_microkernel,
     cube_staged_microkernel,
 };
 use cubek_microkernel::matmul::{
@@ -199,9 +199,9 @@ impl CubeStagedLaunch {
             &contracted,
             item.packings(),
             &placed.cube_space(),
-            CubeStagedBeside::NOTHING,
+            CubeStagedNeighbours::NONE,
         )?;
-        if resolved.shared_memory > hw.shared_memory_budget() {
+        if resolved.shared_memory_bytes > hw.shared_memory_budget() {
             return Err(Decline::Unserved {
                 why: "the cube's stages hold more shared memory than the device has",
             });

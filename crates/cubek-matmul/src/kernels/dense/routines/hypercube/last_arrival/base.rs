@@ -10,7 +10,9 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::cube::{CubeStagedBeside, CubeStagedWindows, MatmulCubeWrite};
+use cubek_microkernel::matmul::cube::{
+    CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
+};
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
 };
@@ -277,8 +279,8 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         // A cube walks the boxes its run touches in turn, its stages live across them, so the
         // windows its fragments bounce through into its slot open beside the stages, as does the
         // word its last arrival learns its count in: its ring leaves room for both.
-        let beside = CubeStagedBeside {
-            windows: CubeStagedWindows::BesideStages,
+        let neighbours = CubeStagedNeighbours {
+            windows: CubeStagedWindowPlacement::BesideStages,
             routine_bytes: ARRIVAL_SLOT_BYTES,
         };
         let resolved = microkernel.cube.resolve(
@@ -288,7 +290,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             &view
                 .shared_partitioning(microkernel.cube.tiling(), &dimensions, target)
                 .cube_space(),
-            beside,
+            neighbours,
         )?;
         let partitioning =
             view.shared_partitioning(resolved.microkernel.launch_tiling(), &dimensions, target);
@@ -303,7 +305,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         let storage = resolved.storage;
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory,
+            shared_memory: resolved.shared_memory_bytes,
         };
         let microkernel = HypercubeStagedMicrokernel {
             cube: resolved.microkernel,

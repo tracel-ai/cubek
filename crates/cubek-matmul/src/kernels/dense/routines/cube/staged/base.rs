@@ -21,7 +21,7 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBeside, CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings,
+    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedNeighbours,
     CubeStagedResolved, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
     MatmulCubeSpace, MatmulCubeWrite,
 };
@@ -161,7 +161,7 @@ impl<'a> CubeStagedPlacement<'a> {
             &contracted,
             packings,
             &cube_space,
-            CubeStagedBeside::NOTHING,
+            CubeStagedNeighbours::NONE,
         )?;
         Ok(Self {
             problem,
@@ -372,7 +372,7 @@ impl<'a> CubeStagedPlacement<'a> {
         }
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory,
+            shared_memory: resolved.shared_memory_bytes,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let storage = resolved.storage;
