@@ -37,7 +37,7 @@ pub(crate) use bias::BiasTile;
 pub(crate) use binding::ConvBinding;
 pub(crate) use blueprint::TileConvBlueprint;
 pub(crate) use launch::ConvRoutine;
-pub(crate) use partitioning::{ConvPartitioning, ConvStep, ConvTiles, InstructionShape};
+pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
 pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount, WINDOW};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,

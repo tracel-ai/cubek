@@ -2,7 +2,7 @@ use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
     ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
-    ConvStep, ConvTiles, CubeStagedConvSettings, InstructionShape, TileConvBlueprint,
+    ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
@@ -92,12 +92,6 @@ impl Routine for CubeStagedConvRoutine {
             return Err(ConvDecline::StageNotInTiles.into());
         }
         let plane = settings.plane(hw, problem)?;
-        let depth = InstructionShape::from(&plane.instruction).depth;
-        if settings.flatten == ConvFlatten::Window
-            && !ConvStep::flattens_window_tighter(problem, depth)
-        {
-            return Err(ConvDecline::WindowNoTighter.into());
-        }
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();

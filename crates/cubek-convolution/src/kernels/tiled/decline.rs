@@ -69,9 +69,6 @@ pub enum ConvDecline {
     /// A setting that spreads planes across a dimension the problem does not have: a forward
     /// that flattens its batch into the rows and has no groups.
     NothingAcross,
-    /// A setting that flattens the window where walking it covers no fewer cells than the problem's
-    /// own step does.
-    WindowNoTighter,
     /// A setting whose stages are not cut into tiles of the instruction.
     StageNotInTiles,
 }
@@ -144,9 +141,6 @@ impl ConvDecline {
             }
             Self::NothingAcross => {
                 "the setting spreads planes across a dimension the problem does not have"
-            }
-            Self::WindowNoTighter => {
-                "a flattened window walks no fewer cells than the problem's own step does, so the setting flattens nothing worth the digits it reads"
             }
             Self::StageNotInTiles => {
                 "the tiled convolution's stages lie in tiles of the instruction"

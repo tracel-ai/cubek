@@ -177,7 +177,7 @@ impl ConvRoles {
     }
 
     /// The dimensions the flattened one ([`P`] or `WINDOW`) merges, outermost first: the batch and
-    /// the output dimensions, or the taps and the input channels. None where nothing is flattened.
+    /// the output dimensions, or the taps and the input channels. Empty where nothing is flattened.
     pub fn flattened_dimensions(&self) -> Vec<Dimension> {
         self.merged_by(self.flatten)
     }
@@ -433,10 +433,6 @@ impl ConvRoles {
             }
             flattened
         };
-        let inner = |dimension: Dimension| match merged.contains(&dimension) {
-            true => into,
-            false => dimension,
-        };
         self.free = ConvFreeDimensions::split(&flatten_all(&self.free.in_order()));
         self.contracted =
             ConvContractedDimensions::split(&flatten_all(&self.contracted.in_order()));
@@ -444,12 +440,20 @@ impl ConvRoles {
         self.lhs = flatten_all(&self.lhs);
         self.rhs = flatten_all(&self.rhs);
         self.inner = MatmulOperands {
-            lhs: inner(self.inner.lhs),
-            rhs: inner(self.inner.rhs),
-            out: inner(self.inner.out),
+            lhs: merged_as(self.inner.lhs, &merged, into),
+            rhs: merged_as(self.inner.rhs, &merged, into),
+            out: merged_as(self.inner.out, &merged, into),
         };
         self.flatten = flatten;
         self
+    }
+}
+
+/// `dimension`, or `into` where it is one of the `merged` dimensions.
+fn merged_as(dimension: Dimension, merged: &[Dimension], into: Dimension) -> Dimension {
+    match merged.contains(&dimension) {
+        true => into,
+        false => dimension,
     }
 }
 

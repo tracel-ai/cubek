@@ -144,7 +144,6 @@ impl Accepts {
         let message = format!("{error:?}");
         message.contains(why(ConvDecline::WgmmaUnserved))
             || message.contains(why(ConvDecline::Unflattenable))
-            || message.contains(why(ConvDecline::WindowNoTighter))
             || matches!(
                 error,
                 ConvSetupError::Matmul(MatmulSetupError::Unavailable(
@@ -302,6 +301,17 @@ mod cube {
         alexnet_like: conv(2, (3, 16), [35, 35], [11, 11], window([4, 4], [0, 0], [1, 1]));
         padded_3x3: conv(2, (3, 16), [9, 9], [3, 3], SAME);
         dilated: conv(2, (3, 16), [12, 12], [3, 3], DILATION_2);
+        strided_padded_unequal: conv(2, (3, 16), [13, 11], [5, 3], STRIDE_2);
+        groups_2: conv(2, (6, 16), [9, 9], [3, 3], SAME).groups(2);
+        one_channel_groups: conv(2, (16, 32), [9, 9], [3, 3], SAME).groups(16);
+        conv_1d: conv(2, (3, 16), [37], [7], SAME_1D);
+        conv_3d: conv(2, (3, 8), [5, 6, 7], [3, 3, 3], SAME_3D);
+    }
+
+    // The window read at the widest width the layout admits, which four channels make two or more.
+    cases! {
+        forward_window_widest, Forward;
+        four_channels: pinned(settings::F2X2_P2X2_T16.window_flattened()), Instruction, conv(2, (4, 16), [9, 9], [3, 3], SAME);
     }
 
     cube! {

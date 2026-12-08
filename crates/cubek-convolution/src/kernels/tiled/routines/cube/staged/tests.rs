@@ -218,14 +218,12 @@ fn a_stage_not_in_tiles_is_declined() {
 }
 
 /// The refusals the routine states for a setting its device lists: an instruction the device
-/// lacks, output positions with nothing to flatten, a window that flattens to no fewer cells, and a
-/// stage past the device's shared memory.
+/// lacks, output positions with nothing to flatten, and a stage past the device's shared memory.
 fn named(refusal: &Decline) -> bool {
     [
         Decline::from(ConvDecline::InstructionUnoffered),
         Decline::from(ConvDecline::RowsNotPicked),
         Decline::from(ConvDecline::Unflattenable),
-        Decline::from(ConvDecline::WindowNoTighter),
     ]
     .contains(refusal)
         || matches!(refusal, Decline::SharedMemoryPastDevice { .. })
@@ -295,20 +293,17 @@ fn planes_across_a_flattened_forward_are_declined() {
     );
 }
 
-/// Few channels leave a step of taps and channels mostly padding, which the flattened window fills,
-/// so it is served; many channels fill a step already, so it is declined by name.
+/// A flattened window prepares over few channels, where it fills the steps, and over many, where
+/// the race decides.
 #[test]
-fn a_flattened_window_is_served_where_it_walks_fewer_cells() {
+fn a_flattened_window_prepares_over_few_and_many_channels() {
     let settings = settings::F2X2_P2X2_T16.window_flattened().width_one();
     let prepare = |problem: ConvProblem| {
         let problem = flattened(&problem, &settings).expect("a forward flattens its window");
         CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err()
     };
     assert_eq!(prepare(problem("few_channels_deep_filter")), None);
-    assert_eq!(
-        prepare(problem("channels_64")),
-        Some(ConvDecline::WindowNoTighter.into())
-    );
+    assert_eq!(prepare(problem("channels_64")), None);
 }
 
 /// Flattened rows hold the batch, so a batch whose boxes outnumber the grid's `Y` still prepares:

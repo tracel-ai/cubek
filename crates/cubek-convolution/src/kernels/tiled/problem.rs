@@ -42,8 +42,7 @@ pub(crate) enum ConvDimension {
     Groups,
     /// The batch and the output positions flattened into one dimension.
     Positions,
-    /// Every cell one output reads: the kernel taps of every spatial dim and the input channels,
-    /// flattened. Distinct from [`SpatialWindow`], which is a dim's stride, padding and dilation.
+    /// The kernel taps of every spatial dim and the input channels flattened ([`WINDOW`]).
     Window,
     /// The output dimension of a spatial dim.
     Out(usize),
