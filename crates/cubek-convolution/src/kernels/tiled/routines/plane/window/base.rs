@@ -175,7 +175,9 @@ impl Routine for PlaneWindowConvRoutine {
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        partitioning.vectorize(vectorization);
+        for requirement in partitioning.fill_requirements() {
+            vectorization.require(requirement);
+        }
     }
 
     /// What one unit's box moves and computes: its rows of the input and its columns of the rhs

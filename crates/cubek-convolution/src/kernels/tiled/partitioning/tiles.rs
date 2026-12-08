@@ -30,12 +30,12 @@ impl From<&PlaneFragmentInstruction> for InstructionShape {
 /// The cuts a routine states over the output's rows and columns, and over the contraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvTiles {
-    roles: ConvRoles,
-    plane: PlaneFragmentMicrokernel,
-    settings: CubeStagedConvSettings,
-    step: ConvStep,
+    pub roles: ConvRoles,
+    pub plane: PlaneFragmentMicrokernel,
+    pub settings: CubeStagedConvSettings,
+    pub step: ConvStep,
     /// Elements one read of a stage fill brings along each input's innermost axis.
-    runs: MatmulOperands<usize>,
+    pub runs: MatmulOperands<usize>,
 }
 
 impl ConvTiles {

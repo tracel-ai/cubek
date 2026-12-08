@@ -1,8 +1,8 @@
 use super::{ConvBlock, ConvTiles};
 use crate::kernels::tiled::{ConvProblem, ConvRoles};
 use cubecl::ir::ElemType;
+use cubecl::tile::launch::VectorRequirement;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::space::PlaneOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, Space, StageStorage};
@@ -35,7 +35,7 @@ pub struct ConvPartitioning {
     /// How the stages hold their cells.
     storage: StageStorage,
     /// Contraction cells one owner walks over its box, the cut steps counted whole.
-    contracted: usize,
+    contracted_cells: usize,
 }
 
 impl ConvPartitioning {
@@ -55,7 +55,7 @@ impl ConvPartitioning {
             runs: tiles.runs(&block),
             block,
             storage,
-            contracted: tiles.contracted(problem),
+            contracted_cells: tiles.contracted(problem),
         }
     }
 
@@ -68,43 +68,7 @@ impl ConvPartitioning {
         blocks_per_plane: usize,
         order: PlaneOrder,
     ) -> Self {
-        let roles = problem.roles();
-        let dimensions = roles.dimensions();
-        let levels = microkernel
-            .block_tiling()
-            .units_distributed(dimensions.n, blocks_per_plane)
-            .launch_planes(&roles.plane_dimensions(), order)
-            .build();
-        let (rows, columns) = (microkernel.rows, microkernel.settings.columns.get());
-        let depth = microkernel.settings.depth.get();
-        let contracted = roles
-            .contracted
-            .in_order()
-            .iter()
-            .map(|&dimension| problem.extent(dimension))
-            .product();
-        let along = |dimension: Dimension| match dimensions.dim(dimension) {
-            Some(MatmulDim::K) => depth,
-            Some(MatmulDim::M) => rows,
-            Some(MatmulDim::N) => columns,
-            None => 1,
-        };
-        Self {
-            partitioning: Partitioning::new(problem.space(), levels),
-            runs: MatmulOperands {
-                lhs: along(roles.inner.lhs),
-                rhs: along(roles.inner.rhs),
-                out: along(roles.inner.out),
-            },
-            block: ConvBlock {
-                rows,
-                across: 1,
-                columns,
-                depth,
-            },
-            storage: StageStorage::STRIDED,
-            contracted,
-        }
+        placed_in_registers(problem, microkernel, blocks_per_plane, order)
     }
 
     /// The partitioning the tile engine places the kernel's cubes and planes by.
@@ -116,11 +80,7 @@ impl ConvPartitioning {
     /// freed, so one kernel serves every extent of it. What the blueprint decides on (overhangs,
     /// widths) is read off the problem's own space, never off this one.
     pub fn kernel(&self, roles: &ConvRoles) -> Partitioning {
-        let dynamic: Vec<Dimension> = roles.dynamic().into_iter().collect();
-        Partitioning::new(
-            self.partitioning.space().clone().with_dynamic(&dynamic),
-            self.partitioning.levels().to_vec(),
-        )
+        with_dynamic_dimension(&self.partitioning, roles)
     }
 
     /// The problem's space.
@@ -136,7 +96,7 @@ impl ConvPartitioning {
     /// Whether the tiles overhang a dimension the window gathers the input over, where a read past
     /// the real extents lands off the input whatever the padding.
     pub fn overhangs_gathered(&self, roles: &ConvRoles) -> bool {
-        (roles.gathered().into_iter()).any(|dimension| self.overhangs(dimension))
+        overhangs_any(&self.partitioning, &roles.gathered())
     }
 
     /// How the stages hold their cells.
@@ -146,7 +106,7 @@ impl ConvPartitioning {
 
     /// Stages one cube walks over the whole contraction.
     pub fn stages(&self) -> usize {
-        self.contracted.div_ceil(self.block.depth)
+        self.contracted_cells.div_ceil(self.block.depth)
     }
 
     /// `wanted` where the walk has a second stage to fill ahead, and one stage where it has not.
@@ -203,45 +163,118 @@ impl ConvPartitioning {
     /// Values of each operand one cube walks, each read once: its box's positions of the input and
     /// columns of the rhs over the whole contraction, and its box of the output.
     pub fn boxes(&self) -> MatmulOperands<u64> {
-        let (rows, columns) = (self.block.positions() as u64, self.block.columns as u64);
-        let contracted = self.contracted as u64;
-        MatmulOperands {
-            lhs: rows * contracted,
-            rhs: columns * contracted,
-            out: rows * columns,
-        }
+        values_walked(&self.block, self.contracted_cells)
     }
 
     /// How this partitioning's boxes lie over `problem`, along the rows, the positions across and
     /// the columns.
     pub fn coverage(&self, problem: &ConvProblem) -> ConvCoverage {
-        let roles = problem.roles();
-        let dimensions = roles.dimensions();
-        let block = self.block;
-        let extents = [
-            problem.extent(dimensions.m),
-            problem.across_extent(),
-            problem.extent(dimensions.n),
-        ];
-        let cuts = [block.rows, block.across, block.columns];
-        let boxes = [0, 1, 2].map(|dimension| extents[dimension].div_ceil(cuts[dimension]));
-        ConvCoverage {
-            covered_cells: (0..3)
-                .map(|dimension| boxes[dimension] * cuts[dimension])
-                .product(),
-            problem_cells: extents.iter().product(),
-            cube_count: boxes.iter().product::<usize>() * problem.outer_extent(),
-        }
+        coverage_of(&self.block, problem)
     }
 
     /// What a stage fill's own reads require of the inputs' widths: runs along each one's
     /// innermost axis.
-    pub fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
-        for operand in [MatmulOperand::Lhs, MatmulOperand::Rhs] {
-            vectorization.require(VectorRequirement::Access {
+    pub fn fill_requirements(&self) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> + '_ {
+        [MatmulOperand::Lhs, MatmulOperand::Rhs]
+            .into_iter()
+            .map(|operand| VectorRequirement::Access {
                 operand,
                 elements: self.runs.get(operand),
-            });
-        }
+            })
+    }
+}
+
+/// `partitioning` over `roles`' dimension left to the launch, so one kernel serves every extent of it.
+fn with_dynamic_dimension(partitioning: &Partitioning, roles: &ConvRoles) -> Partitioning {
+    let dynamic: Vec<Dimension> = roles.dynamic().into_iter().collect();
+    Partitioning::new(
+        partitioning.space().clone().with_dynamic(&dynamic),
+        partitioning.levels().to_vec(),
+    )
+}
+
+/// Whether the tiles of `partitioning` overhang any of `dimensions`.
+fn overhangs_any(partitioning: &Partitioning, dimensions: &[Dimension]) -> bool {
+    dimensions
+        .iter()
+        .any(|&dimension| partitioning.overhangs(dimension))
+}
+
+/// Values of each operand one cube of `block` walks over `contracted_cells`, each read once.
+fn values_walked(block: &ConvBlock, contracted_cells: usize) -> MatmulOperands<u64> {
+    let (rows, columns) = (block.positions() as u64, block.columns as u64);
+    let contracted = contracted_cells as u64;
+    MatmulOperands {
+        lhs: rows * contracted,
+        rhs: columns * contracted,
+        out: rows * columns,
+    }
+}
+
+/// How the boxes of `block` lie over `problem`, along the rows, the positions across and the
+/// columns.
+fn coverage_of(block: &ConvBlock, problem: &ConvProblem) -> ConvCoverage {
+    let roles = problem.roles();
+    let dimensions = roles.dimensions();
+    let extents = [
+        problem.extent(dimensions.m),
+        problem.across_extent(),
+        problem.extent(dimensions.n),
+    ];
+    let cuts = [block.rows, block.across, block.columns];
+    let boxes = [0, 1, 2].map(|dimension| extents[dimension].div_ceil(cuts[dimension]));
+    ConvCoverage {
+        covered_cells: (0..3)
+            .map(|dimension| boxes[dimension] * cuts[dimension])
+            .product(),
+        problem_cells: extents.iter().product(),
+        cube_count: boxes.iter().product::<usize>() * problem.outer_extent(),
+    }
+}
+
+/// The partitioning of a plane for every box of the output, `microkernel`'s units taking
+/// `blocks_per_plane` of them along the columns in turns.
+fn placed_in_registers(
+    problem: &ConvProblem,
+    microkernel: &UnitRegistersMicrokernel,
+    blocks_per_plane: usize,
+    order: PlaneOrder,
+) -> ConvPartitioning {
+    let roles = problem.roles();
+    let dimensions = roles.dimensions();
+    let levels = microkernel
+        .block_tiling()
+        .units_distributed(dimensions.n, blocks_per_plane)
+        .launch_planes(&roles.plane_dimensions(), order)
+        .build();
+    let (rows, columns) = (microkernel.rows, microkernel.settings.columns.get());
+    let depth = microkernel.settings.depth.get();
+    let contracted_cells = roles
+        .contracted
+        .in_order()
+        .iter()
+        .map(|&dimension| problem.extent(dimension))
+        .product();
+    let along = |dimension: Dimension| match dimensions.dim(dimension) {
+        Some(MatmulDim::K) => depth,
+        Some(MatmulDim::M) => rows,
+        Some(MatmulDim::N) => columns,
+        None => 1,
+    };
+    ConvPartitioning {
+        partitioning: Partitioning::new(problem.space(), levels),
+        runs: MatmulOperands {
+            lhs: along(roles.inner.lhs),
+            rhs: along(roles.inner.rhs),
+            out: along(roles.inner.out),
+        },
+        block: ConvBlock {
+            rows,
+            across: 1,
+            columns,
+            depth,
+        },
+        storage: StageStorage::STRIDED,
+        contracted_cells,
     }
 }

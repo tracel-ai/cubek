@@ -39,7 +39,9 @@ impl Routine for CubeStagedConvRoutine {
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        partitioning.vectorize(vectorization);
+        for requirement in partitioning.fill_requirements() {
+            vectorization.require(requirement);
+        }
     }
 
     /// The cube's staging, which its partitioning places, staged through shared memory as its
