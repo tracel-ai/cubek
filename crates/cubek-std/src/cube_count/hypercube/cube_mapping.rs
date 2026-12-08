@@ -1,6 +1,7 @@
 use cubecl::prelude::*;
 
-use crate::cube_count::{CubeCountPlan, CubeCountPlanKind, GlobalOrder, swizzle};
+use crate::cube_count::{CubeCountPlan, CubeCountPlanKind, GlobalOrder};
+use cubecl::tile::space::CubeOrder;
 
 #[derive(CubeType, CubeLaunch)]
 /// Runtime-side counterpart of [CubeCountPlan]: given the cube position,
@@ -121,14 +122,14 @@ impl CubeMappingStrategy {
         let z_pos = absolute_index / z_stride;
         let xy_pos = absolute_index % z_stride;
 
-        let (x_pos, y_pos) = match comptime!(global_order) {
+        let (x_pos, y_pos) = match global_order {
             GlobalOrder::RowMajor => ((xy_pos / y_cubes as usize) as u32, xy_pos as u32 % y_cubes),
             GlobalOrder::ColMajor => (xy_pos as u32 % x_cubes, (xy_pos / x_cubes as usize) as u32),
             GlobalOrder::SwizzleRow(w) => {
-                let (x, y) = swizzle(xy_pos, y_cubes as usize, w);
+                let (x, y) = CubeOrder::swizzle(xy_pos, y_cubes as usize, w);
                 (y, x)
             }
-            GlobalOrder::SwizzleCol(w) => swizzle(xy_pos, x_cubes as usize, w),
+            GlobalOrder::SwizzleCol(w) => CubeOrder::swizzle(xy_pos, x_cubes as usize, w),
         };
 
         (x_pos, y_pos, z_pos as u32)

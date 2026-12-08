@@ -1,7 +1,7 @@
 //! Splitting the contraction across *cubes*, and the two ways of putting the pieces back
 //! together.
 //!
-//! The sibling category [`split_k`](super::split_k) spends a plane's lanes on `K`. This one
+//! The sibling category [`split_k`](super::split_k) spends a plane's units on `K`. This one
 //! spends cubes on it, which is the lever that matters once a shape has too few output tiles to
 //! fill the device: `m = 1, n = 64` is 64 cubes however deep `K` is, and a GPU with more cores
 //! than that idles through the whole contraction no matter how well each cube is written.
@@ -10,10 +10,11 @@
 //!
 //! - `data_parallel`: `K` walked whole by each cube. The baseline, and the mapping that needs no
 //!   combine because there is nothing to combine.
-//! - `workspace`: `K` spelled as two axes, `(KB, KI)`, with the output bound over `[KB, M, N]` so
-//!   it *spans* the split. Nothing is partial, at the price of a `splits × m × n` buffer and a
-//!   second pass to fold it away. Both launches are timed, because both are the cost.
-//! - `atomic`: `K` cut at cube scope and the drain folding each cube's slice into the output
+//! - `workspace`: `K` spelled as two dimensions, `(KB, KI)`, with the output bound over
+//!   `[KB, M, N]` so it *spans* the split. Nothing is partial, at the price of a
+//!   `splits × m × n` buffer and a second pass to sum it away. Both launches are timed, because
+//!   both are the cost.
+//! - `atomic`: `K` cut at cube scope and the drain merging each cube's slice into the output
 //!   atomically. One launch, one buffer, and a result that is not bit-identical run to run.
 //!
 //! What the numbers are for: `workspace` and `atomic` compute the same thing and differ only in
@@ -21,7 +22,13 @@
 //! price of the atomics; the gap from `data_parallel` is what either of them buys. The split that
 //! wins at `splits = 1` is not a split at all, which is the control.
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
+use cubecl::tile::{
+    Launcher, Levels, Monoid, Partitioning, Projection, Semiring, SoftwareMatmul, Space, TileSpec,
+    TileTensor, TileTensorLaunch,
+    launch::{AccumulateArg, AccumulateArgLaunch, Grid},
+    layout::PhysicalAxisMap,
+};
 use cubecl::{
     CubeCount, CubeDim,
     benchmark::{Benchmark, ProfileDuration, TimingMethod},
@@ -31,118 +38,94 @@ use cubecl::{
     ir::{ElemType, FloatKind, Type},
     prelude::*,
 };
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
 use cubek_test_utils::{
     CatalogEntry, CategoryWork, ComputeWork, HostData, HostDataType, RunSamples, TileInput, client,
 };
-use cubek_tile::{
-    Accumulate, AccumulateArg, AccumulateArgLaunch, AccumulateExpand, Axis, Grid, Launcher, Levels,
-    Monoid, Partitioning, PhysicalAxisMap, Projection, RegisterBlock, Semiring, Space, TileArg,
-    TileArgLaunch, TileSpec,
-};
 
 /// Held fixed across mappings so the numbers compare the partitioning and not the instruction.
-const REGISTER_BLOCK: RegisterBlock = RegisterBlock::new(64);
-
-const M: Axis = Axis(0);
-const N: Axis = Axis(1);
-const K: Axis = Axis(2);
-/// `K` as two axes, for the mapping that binds the split into the output's own shape.
-const KB: Axis = Axis(3);
-const KI: Axis = Axis(4);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
 
 /// Columns each cube owns. Held at one so the mappings differ only in what they do with `K`.
 const COLS: usize = 1;
 /// The reduce pass's output tile: one row by this many columns, inside the leaf's unroll budget.
-const FOLD_COLS: usize = 32;
+const SUM_COLS: usize = 32;
 
 #[cube(launch)]
-fn plain_matmul<E: Numeric>(
-    a: &TileArg<'_, E, Const<1>>,
-    b: &TileArg<'_, E, Const<1>>,
-    c: &TileArg<'_, E, Const<1>>,
+fn plain_matmul(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
     space: Partitioning,
-    #[define(E)] _dtype: ElemType,
 ) {
-    let a = a.tile(comptime!(space.clone()));
-    let b = b.tile(comptime!(space.clone()));
-    let c = c.tile(comptime!(space.clone()));
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = c.tile_mut(&space);
     for region in space {
-        let mut c_cube = c.at(&region);
-        c_cube.mm_with(
-            &a.at(&region),
-            &b.at(&region),
-            REGISTER_BLOCK,
-            Semiring::SUM_PROD,
-        );
+        let mut c_cube = c
+            .at(&region)
+            .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+        c_cube.mm(&a.at(&region), &b.at(&region));
     }
 }
 
-/// This cube's slice of `K` contracted into a register block, drained through the atomic fold.
+/// This cube's slice of `K` contracted into a register block, drained through the atomic merge.
 #[cube(launch)]
 fn atomic_matmul<E: Numeric>(
-    a: &TileArg<'_, E, Const<1>>,
-    b: &TileArg<'_, E, Const<1>>,
-    out: &AccumulateArg<'_, E>,
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut AccumulateArg<'_, E>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
-    let a = a.tile(comptime!(space.clone()));
-    let b = b.tile(comptime!(space.clone()));
-    let c = out.tile::<Const<1>>(comptime!(space.clone()));
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = out.tile_mut(&space);
     for region in space {
         let mut c_cube = c.at(&region);
         let a_cube = a.at(&region);
         let b_cube = b.at(&region);
         let mut acc =
-            c_cube.block_accumulator::<E, E, E>(&a_cube, &b_cube, REGISTER_BLOCK, Monoid::Sum);
-        acc.mm(&a_cube, &b_cube, Semiring::SUM_PROD);
+            c_cube.register_accumulator::<E>(&a_cube, &b_cube, SOFTWARE_MATMUL, Semiring::SumProd);
+        acc.mma(&a_cube, &b_cube);
         c_cube.copy_cast_from(&acc);
     }
 }
 
-/// [`atomic_matmul`] with the cube's slice cut again across the plane's lanes: each lane
+/// [`atomic_matmul`] with the cube's slice cut again across the plane's units: each unit
 /// contracts its own slice into the block, the plane combines in registers at the drain.
 #[cube(launch)]
-fn atomic_matmul_lanes<E: Numeric>(
-    a: &TileArg<'_, E, Const<1>>,
-    b: &TileArg<'_, E, Const<1>>,
-    out: &AccumulateArg<'_, E>,
+fn atomic_matmul_units<E: Numeric>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut AccumulateArg<'_, E>,
     space: Partitioning,
     #[define(E)] _dtype: ElemType,
 ) {
-    let a = a.tile(comptime!(space.clone()));
-    let b = b.tile(comptime!(space.clone()));
-    let c = out.tile::<Const<1>>(comptime!(space.clone()));
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = out.tile_mut(&space);
     for cube in space {
         let c_cube = c.at(&cube);
         let a_cube = a.at(&cube);
         let b_cube = b.at(&cube);
-        let mut acc =
-            c_cube.block_accumulator::<E, E, E>(&a_cube, &b_cube, REGISTER_BLOCK, Monoid::Sum);
-        acc.zero();
-        for lane in cube {
-            let mut acc_lane = acc.at(&lane);
-            acc_lane.mma(&a_cube.at(&lane), &b_cube.at(&lane), Semiring::SUM_PROD);
+        let acc =
+            c_cube.register_accumulator::<E>(&a_cube, &b_cube, SOFTWARE_MATMUL, Semiring::SumProd);
+        for unit in cube {
+            let mut acc_unit = acc.at(&unit);
+            acc_unit.mma(&a_cube.at(&unit), &b_cube.at(&unit));
         }
-        for r0 in c_cube.walk().unrolled() {
-            let mut c_cube_w = c_cube.at(&r0);
-            c_cube_w.copy_cast_from(&acc.at(&r0));
-        }
+        acc.drained_into(&c_cube);
     }
 }
 
 #[cube(launch)]
-fn fold_splits<E: Numeric>(
-    partials: &TileArg<'_, E, Const<1>>,
-    out: &TileArg<'_, E, Const<1>>,
-    space: Partitioning,
-    #[define(E)] _dtype: ElemType,
-) {
-    let partials = partials.tile(comptime!(space.clone()));
-    let out = out.tile(comptime!(space.clone()));
+fn sum_splits(partials: &TileTensor<'_>, out: &mut TileTensor<'_>, space: Partitioning) {
+    let partials = partials.tile(&space);
+    let out = out.tile_mut(&space);
     for region in space {
         let mut out_cube = out.at(&region);
-        out_cube.reduce_axis(&partials.at(&region), Monoid::Sum);
+        out_cube.reduce_dimension(&partials.at(&region), Monoid::Sum);
     }
 }
 
@@ -150,19 +133,19 @@ fn fold_splits<E: Numeric>(
 pub enum Mapping {
     /// Each cube walks the whole `K`.
     DataParallel,
-    /// `K` as `(KB, KI)`, the output spanning `KB`, then a second pass folds it away.
+    /// `K` as `(KB, KI)`, the output spanning `KB`, then a second pass merges it away.
     Workspace { splits: usize },
-    /// `K` cut at cube scope, the drain folding atomically.
+    /// `K` cut at cube scope, the drain summing atomically.
     Atomic { splits: usize },
-    /// [`Atomic`](Mapping::Atomic) with the lanes given work of their own: each cube's slice of
-    /// `K` is cut again across the plane, so the lanes contract disjoint slices and combine in
-    /// registers before one fold per cube reaches memory.
+    /// [`Atomic`](Mapping::Atomic) with the units given work of their own: each cube's slice of
+    /// `K` is cut again across the plane, so the units contract disjoint slices and combine in
+    /// registers before one sum per cube reaches memory.
     ///
-    /// The other mappings put nothing on the lanes, and a cube launches a full plane whatever the
-    /// nest says, so their 32 lanes all run the same code over the same numbers and 31 of them
+    /// The other mappings put nothing on the units, and a cube launches a full plane whatever the
+    /// nest says, so their 32 units all run the same code over the same numbers and 31 of them
     /// are waste. That is not what a split should look like, and this is the comparison that says
     /// what it costs.
-    AtomicLanes { splits: usize },
+    AtomicUnits { splits: usize },
 }
 
 impl Mapping {
@@ -171,7 +154,7 @@ impl Mapping {
             Mapping::DataParallel => 1,
             Mapping::Workspace { splits }
             | Mapping::Atomic { splits }
-            | Mapping::AtomicLanes { splits } => splits,
+            | Mapping::AtomicUnits { splits } => splits,
         }
     }
 
@@ -180,7 +163,7 @@ impl Mapping {
             Mapping::DataParallel => "data_parallel".to_string(),
             Mapping::Workspace { splits } => format!("workspace_s{splits}"),
             Mapping::Atomic { splits } => format!("atomic_s{splits}"),
-            Mapping::AtomicLanes { splits } => format!("atomic_lanes_s{splits}"),
+            Mapping::AtomicUnits { splits } => format!("atomic_units_s{splits}"),
         }
     }
 
@@ -191,8 +174,8 @@ impl Mapping {
                 format!("K split {splits} ways, partials buffer + fold pass")
             }
             Mapping::Atomic { splits } => format!("K split {splits} ways, atomic drain"),
-            Mapping::AtomicLanes { splits } => {
-                format!("K split {splits} ways over cubes then again over lanes, atomic drain")
+            Mapping::AtomicUnits { splits } => {
+                format!("K split {splits} ways over cubes then again over units, atomic drain")
             }
         }
     }
@@ -212,6 +195,7 @@ impl Mapping {
                 );
                 let concrete = partitioning.space().clone();
                 Launcher::new(client, partitioning, &concrete, Grid::FromLevels)
+                    .unwrap_or_else(|decline| panic!("{decline}"))
             }
             Mapping::Workspace { .. } => {
                 let partitioning = Partitioning::new(
@@ -223,11 +207,12 @@ impl Mapping {
                 );
                 let concrete = partitioning.space().clone();
                 Launcher::new(client, partitioning, &concrete, Grid::FromLevels)
+                    .unwrap_or_else(|decline| panic!("{decline}"))
             }
-            // The cube's slice of K cut again across the plane: each lane contracts its own
-            // sixteenth (or whatever the lane count makes it), the plane combines in registers,
-            // and one fold per cube reaches memory.
-            Mapping::AtomicLanes { .. } => {
+            // The cube's slice of K cut again across the plane: each unit contracts its own
+            // sixteenth (or whatever the unit count makes it), the plane combines in registers,
+            // and one sum per cube reaches memory.
+            Mapping::AtomicUnits { .. } => {
                 let partitioning = Partitioning::new(
                     Space::new(&[(M, m), (N, n), (K, k)]),
                     Levels::leaf(&[(N, COLS), (K, k / splits / plane_size)])
@@ -237,29 +222,31 @@ impl Mapping {
                 );
                 let concrete = partitioning.space().clone();
                 Launcher::new(client, partitioning, &concrete, Grid::FromLevels)
+                    .unwrap_or_else(|decline| panic!("{decline}"))
             }
         }
     }
 
-    /// The fold pass's nest, for the mapping that has one.
-    fn fold_space(self, client: &Client, problem: Problem) -> Launcher {
+    /// The sum pass's nest, for the mapping that has one.
+    fn sum_space(self, client: &Client, problem: Problem) -> Launcher {
         let Problem { m, n, .. } = problem;
         {
             let partitioning = Partitioning::new(
                 Space::new(&[(M, m), (N, n), (KB, self.splits())]),
-                Levels::leaf(&[(M, 1), (N, FOLD_COLS)])
+                Levels::leaf(&[(M, 1), (N, SUM_COLS)])
                     .cubes(&[M, N])
                     .build(),
             );
             let concrete = partitioning.space().clone();
             Launcher::new(client, partitioning, &concrete, Grid::FromLevels)
+                .unwrap_or_else(|decline| panic!("{decline}"))
         }
     }
 
-    /// The lhs spec: `[M, K]` in memory either way, addressed by one logical axis or two.
+    /// The lhs spec: `[M, K]` in memory either way, addressed by one dimension or two.
     fn lhs_spec(self, inside: usize) -> TileSpec {
         match self {
-            Mapping::DataParallel | Mapping::Atomic { .. } | Mapping::AtomicLanes { .. } => {
+            Mapping::DataParallel | Mapping::Atomic { .. } | Mapping::AtomicUnits { .. } => {
                 TileSpec::direct(&[M, K])
             }
             Mapping::Workspace { .. } => TileSpec::new(Projection::new(
@@ -274,7 +261,7 @@ impl Mapping {
 
     fn rhs_spec(self, inside: usize) -> TileSpec {
         match self {
-            Mapping::DataParallel | Mapping::Atomic { .. } | Mapping::AtomicLanes { .. } => {
+            Mapping::DataParallel | Mapping::Atomic { .. } | Mapping::AtomicUnits { .. } => {
                 TileSpec::direct(&[K, N])
             }
             Mapping::Workspace { .. } => TileSpec::new(Projection::new(
@@ -306,17 +293,17 @@ struct Bound {
     mapping: Mapping,
     samples: usize,
     launcher: Launcher,
-    fold_space: Launcher,
+    sum_space: Launcher,
     cube_count: CubeCount,
     cube_dim: CubeDim,
-    fold_cube_count: CubeCount,
-    fold_cube_dim: CubeDim,
+    sum_cube_count: CubeCount,
+    sum_cube_dim: CubeDim,
     a: TileInput,
     b: TileInput,
     /// The destination the contraction writes: the output itself, or the partials buffer.
     c: TileInput,
     /// The final output, for the mapping whose contraction wrote partials.
-    folded: TileInput,
+    summed: TileInput,
     lhs_spec: TileSpec,
     rhs_spec: TileSpec,
     out_spec: TileSpec,
@@ -329,12 +316,12 @@ const RHS_SEED: u64 = 1;
 
 impl Bound {
     fn new(client: &Client, mapping: Mapping, problem: Problem) -> Self {
-        let lanes = client.properties().hardware.plane_size_max as usize;
+        let plane_units = client.properties().hardware.plane_size_max as usize;
         let Problem { m, n, k } = problem;
         let splits = mapping.splits();
         let inside = k / splits;
-        let launcher = mapping.launcher(client, problem, lanes);
-        let fold_space = mapping.fold_space(client, problem);
+        let launcher = mapping.launcher(client, problem, plane_units);
+        let sum_space = mapping.sum_space(client, problem);
 
         let a = TileInput::builder(client, Space::new(&[(M, m), (K, k)]))
             .untiled()
@@ -342,9 +329,9 @@ impl Bound {
         let b = TileInput::builder(client, Space::new(&[(K, k), (N, n)]))
             .untiled()
             .uniform(RHS_SEED, 0.0, 1.0);
-        // The contraction's destination: `[KB, M, N]` where the split is an axis of it, the plain
-        // output otherwise. Zeroed either way, which the atomic drain needs and the others do not
-        // mind.
+        // The contraction's destination: `[KB, M, N]` where the split is a dimension of it, the
+        // plain output otherwise. Zeroed either way, which the atomic drain needs and the others do
+        // not mind.
         let c = match mapping {
             Mapping::Workspace { .. } => {
                 TileInput::builder(client, Space::new(&[(KB, splits), (M, m), (N, n)]))
@@ -355,7 +342,7 @@ impl Bound {
                 .untiled()
                 .zeros(),
         };
-        let folded = TileInput::builder(client, Space::new(&[(M, m), (N, n)]))
+        let summed = TileInput::builder(client, Space::new(&[(M, m), (N, n)]))
             .untiled()
             .zeros();
 
@@ -366,14 +353,14 @@ impl Bound {
             samples: 1,
             cube_count: launcher.cube_count(),
             cube_dim: launcher.cube_dim(),
-            fold_cube_count: fold_space.cube_count(),
-            fold_cube_dim: fold_space.cube_dim(),
+            sum_cube_count: sum_space.cube_count(),
+            sum_cube_dim: sum_space.cube_dim(),
             launcher: launcher.clone(),
-            fold_space,
+            sum_space,
             a,
             b,
             c,
-            folded,
+            summed,
             lhs_spec: mapping.lhs_spec(inside),
             rhs_spec: mapping.rhs_spec(inside),
             out_spec: TileSpec::direct(&[M, N]),
@@ -387,7 +374,7 @@ impl Bound {
         self
     }
 
-    /// One full run of the mapping: the contraction, and the fold pass where there is one. Both
+    /// One full run of the mapping: the contraction, and the merge pass where there is one. Both
     /// launches, because the second pass is part of what the workspace mapping costs.
     fn launch(&self) {
         let dtype = f32::elem_type_native();
@@ -397,21 +384,21 @@ impl Bound {
                     &self.client,
                     self.cube_count.clone(),
                     self.cube_dim,
-                    TileArgLaunch::new(self.a.tensor_arg(1), self.lhs_spec.clone()),
-                    TileArgLaunch::new(self.b.tensor_arg(1), self.rhs_spec.clone()),
-                    AccumulateArgLaunch::new(self.c.tensor_arg(1), self.out_spec.clone()),
+                    TileTensorLaunch::new(self.a.tensor_arg(1), dtype, 1, self.lhs_spec.clone()),
+                    TileTensorLaunch::new(self.b.tensor_arg(1), dtype, 1, self.rhs_spec.clone()),
+                    AccumulateArgLaunch::new(self.c.tensor_arg(1), 1, self.out_spec.clone()),
                     self.launcher.partitioning_arg(),
                     dtype,
                 );
             }
-            Mapping::AtomicLanes { .. } => {
-                atomic_matmul_lanes::launch(
+            Mapping::AtomicUnits { .. } => {
+                atomic_matmul_units::launch(
                     &self.client,
                     self.cube_count.clone(),
                     self.cube_dim,
-                    TileArgLaunch::new(self.a.tensor_arg(1), self.lhs_spec.clone()),
-                    TileArgLaunch::new(self.b.tensor_arg(1), self.rhs_spec.clone()),
-                    AccumulateArgLaunch::new(self.c.tensor_arg(1), self.out_spec.clone()),
+                    TileTensorLaunch::new(self.a.tensor_arg(1), dtype, 1, self.lhs_spec.clone()),
+                    TileTensorLaunch::new(self.b.tensor_arg(1), dtype, 1, self.rhs_spec.clone()),
+                    AccumulateArgLaunch::new(self.c.tensor_arg(1), 1, self.out_spec.clone()),
                     self.launcher.partitioning_arg(),
                     dtype,
                 );
@@ -421,11 +408,15 @@ impl Bound {
                     &self.client,
                     self.cube_count.clone(),
                     self.cube_dim,
-                    TileArgLaunch::new(self.a.tensor_arg(1), self.lhs_spec.clone()),
-                    TileArgLaunch::new(self.b.tensor_arg(1), self.rhs_spec.clone()),
-                    TileArgLaunch::new(self.c.tensor_arg(1), TileSpec::direct(&[M, N])),
+                    TileTensorLaunch::new(self.a.tensor_arg(1), dtype, 1, self.lhs_spec.clone()),
+                    TileTensorLaunch::new(self.b.tensor_arg(1), dtype, 1, self.rhs_spec.clone()),
+                    TileTensorLaunch::new(
+                        self.c.tensor_arg(1),
+                        dtype,
+                        1,
+                        TileSpec::direct(&[M, N]),
+                    ),
                     self.launcher.partitioning_arg(),
-                    dtype,
                 );
             }
             Mapping::Workspace { .. } => {
@@ -433,20 +424,33 @@ impl Bound {
                     &self.client,
                     self.cube_count.clone(),
                     self.cube_dim,
-                    TileArgLaunch::new(self.a.tensor_arg(1), self.lhs_spec.clone()),
-                    TileArgLaunch::new(self.b.tensor_arg(1), self.rhs_spec.clone()),
-                    TileArgLaunch::new(self.c.tensor_arg(1), TileSpec::direct(&[KB, M, N])),
+                    TileTensorLaunch::new(self.a.tensor_arg(1), dtype, 1, self.lhs_spec.clone()),
+                    TileTensorLaunch::new(self.b.tensor_arg(1), dtype, 1, self.rhs_spec.clone()),
+                    TileTensorLaunch::new(
+                        self.c.tensor_arg(1),
+                        dtype,
+                        1,
+                        TileSpec::direct(&[KB, M, N]),
+                    ),
                     self.launcher.partitioning_arg(),
-                    dtype,
                 );
-                fold_splits::launch(
+                sum_splits::launch(
                     &self.client,
-                    self.fold_cube_count.clone(),
-                    self.fold_cube_dim,
-                    TileArgLaunch::new(self.c.tensor_arg(1), TileSpec::direct(&[KB, M, N])),
-                    TileArgLaunch::new(self.folded.tensor_arg(1), TileSpec::direct(&[M, N])),
-                    self.fold_space.partitioning_arg(),
-                    dtype,
+                    self.sum_cube_count.clone(),
+                    self.sum_cube_dim,
+                    TileTensorLaunch::new(
+                        self.c.tensor_arg(1),
+                        dtype,
+                        1,
+                        TileSpec::direct(&[KB, M, N]),
+                    ),
+                    TileTensorLaunch::new(
+                        self.summed.tensor_arg(1),
+                        dtype,
+                        1,
+                        TileSpec::direct(&[M, N]),
+                    ),
+                    self.sum_space.partitioning_arg(),
                 );
             }
         }
@@ -455,7 +459,7 @@ impl Bound {
     /// Where this mapping's answer ends up.
     fn result(&self) -> &TileInput {
         match self.mapping {
-            Mapping::Workspace { .. } => &self.folded,
+            Mapping::Workspace { .. } => &self.summed,
             _ => &self.c,
         }
     }
@@ -480,8 +484,8 @@ impl Benchmark for Bound {
         format!("split-cubes-{}", self.mapping.tag())
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {
@@ -493,10 +497,10 @@ impl Benchmark for Bound {
 /// shape first. The trap this one is really guarding is the atomic drain onto a buffer that was
 /// not zeroed, which reads as a plausible number rather than as garbage.
 fn verify(client: &Client, mapping: Mapping) -> Result<(), String> {
-    let lanes = client.properties().hardware.plane_size_max as usize;
+    let plane_units = client.properties().hardware.plane_size_max as usize;
     // Big enough that every mapping's cuts divide it: each cube's slice of `K` has to survive
     // being cut again across the plane.
-    let (m, n, k) = (2usize, FOLD_COLS, mapping.splits() * lanes * 2);
+    let (m, n, k) = (2usize, SUM_COLS, mapping.splits() * plane_units * 2);
     let problem = Problem { m, n, k };
     let bound = Bound::new(client, mapping, problem);
     bound.launch();
@@ -538,24 +542,24 @@ pub fn bench(
             problem.k
         ));
     }
-    let lanes = client.properties().hardware.plane_size_max as usize;
-    if let Mapping::AtomicLanes { .. } = mapping
-        && !(problem.k / splits).is_multiple_of(lanes)
+    let plane_units = client.properties().hardware.plane_size_max as usize;
+    if let Mapping::AtomicUnits { .. } = mapping
+        && !(problem.k / splits).is_multiple_of(plane_units)
     {
         return Err(format!(
-            "each cube's K slice ({}) must divide across the plane's {lanes} lanes",
+            "each cube's K slice ({}) must divide across the plane's {plane_units} units",
             problem.k / splits
         ));
     }
-    if !problem.n.is_multiple_of(FOLD_COLS) {
+    if !problem.n.is_multiple_of(SUM_COLS) {
         return Err(format!(
-            "n ({}) must be a multiple of the fold pass's {FOLD_COLS}-column tile",
+            "n ({}) must be a multiple of the fold pass's {SUM_COLS}-column tile",
             problem.n
         ));
     }
     if matches!(
         mapping,
-        Mapping::Atomic { .. } | Mapping::AtomicLanes { .. }
+        Mapping::Atomic { .. } | Mapping::AtomicUnits { .. }
     ) && !client
         .properties()
         .atomic_type_usage(Type::atomic(ElemType::Float(FloatKind::F32)))
@@ -597,9 +601,9 @@ const SHAPES: &[(&str, &str, usize, usize, usize)] = &[
 
 const MAPPINGS: &[Mapping] = &[
     Mapping::DataParallel,
-    Mapping::AtomicLanes { splits: 1 },
-    Mapping::AtomicLanes { splits: 4 },
-    Mapping::AtomicLanes { splits: 16 },
+    Mapping::AtomicUnits { splits: 1 },
+    Mapping::AtomicUnits { splits: 4 },
+    Mapping::AtomicUnits { splits: 16 },
     Mapping::Workspace { splits: 1 },
     Mapping::Workspace { splits: 4 },
     Mapping::Workspace { splits: 16 },
@@ -671,6 +675,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
         Some(CategoryWork {
             compute: Some(ComputeWork {

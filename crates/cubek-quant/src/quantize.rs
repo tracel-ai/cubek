@@ -14,14 +14,15 @@ use cubecl::{
     tensor_vector_size_parallel,
 };
 
+use crate::scale::inner_level;
 use crate::{
     layout::{ScalesLayout, ScalesViewMut, scales_view},
-    scale::{GlobalScale, Scale, split_levels},
+    scale::{CoarserScale, Scale, split_levels},
     utils::{check_block_size_compat, packed_storage_elem},
 };
 use crate::{
     layout::{ScalesView, scales_layout},
-    scheme::{QuantMode, QuantScheme, QuantStore, QuantValue, ScaleDtype},
+    scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype},
 };
 
 /// Scale a value into its quantization range, ready for the store to encode.
@@ -57,8 +58,16 @@ fn rounds_to_integers(quant: QuantValue) -> bool {
         | QuantValue::Q4F
         | QuantValue::Q4S
         | QuantValue::Q2F
-        | QuantValue::Q2S => true,
-        QuantValue::E5M2 | QuantValue::E4M3 | QuantValue::E2M1 => false,
+        | QuantValue::Q2S
+        | QuantValue::Index8
+        | QuantValue::Index4
+        | QuantValue::Index2 => true,
+        QuantValue::E5M2
+        | QuantValue::E4M3
+        | QuantValue::E2M1
+        | QuantValue::F32
+        | QuantValue::F16
+        | QuantValue::BF16 => false,
     }
 }
 
@@ -115,6 +124,16 @@ fn pack_q<F: Float, N: Size, QS: Int>(value: Vector<F, N>, #[comptime] quant: Qu
         | QuantValue::Q4S
         | QuantValue::Q2F
         | QuantValue::Q2S => integer_fields::<F, N>(value),
+        QuantValue::F32 | QuantValue::F16 | QuantValue::BF16 => {
+            comptime!(unreachable!(
+                "a float format is stored native, never packed in words"
+            ))
+        }
+        QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2 => {
+            comptime!(unreachable!(
+                "an index is a table entry, which no quantize kernel picks"
+            ))
+        }
     };
 
     // Shift and combine into QS (using i32 for sign extension)
@@ -159,7 +178,7 @@ fn write_scale<F: Float, FS: CubePrimitive>(
     in_pos: usize,
     scale: View<F, usize>,
     mut out_scale: ViewMut<FS, usize>,
-    global: &GlobalScale,
+    coarser: &CoarserScale,
     scales_layout: ScalesLayout,
     #[comptime] dtype: ScaleDtype,
 ) -> Scale<FS> {
@@ -173,20 +192,21 @@ fn write_scale<F: Float, FS: CubePrimitive>(
         out_scale.write(in_pos, inner);
     }
 
-    global.at::<FS>(inner)
+    coarser.at::<FS>(inner)
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn quantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
     input: LinearView<'_, Vector<F, N>>,
     scale: ScalesView<'_, F>,
-    global: ComptimeOption<LinearView<'_, f32>>,
+    coarser: ComptimeOption<ScalesView<'_, f32>>,
     range_min: InputScalar,
     range_max: InputScalar,
     mut output: LinearViewMut<'_, Vector<Q, N>>,
     out_scale: ScalesViewMut<'_, FS>,
-    out_global: ComptimeOption<LinearViewMut<'_, f32>>,
+    out_coarser: ComptimeOption<ScalesViewMut<'_, f32>>,
     scales_layout: ScalesLayout,
+    coarser_layout: ComptimeOption<ScalesLayout>,
     #[comptime] scheme: QuantScheme,
     #[define(F, FS, Q)] _dtypes: [ElemType; 3],
 ) {
@@ -196,15 +216,15 @@ fn quantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
 
     let native_packing = Q::packing_factor();
     let in_pos = ABSOLUTE_POS * input.vector_size() * native_packing;
-    let global = GlobalScale::read(global);
-    global.write(out_global);
+    let coarser = CoarserScale::read(&coarser, in_pos);
+    coarser.write(out_coarser, coarser_layout, in_pos);
     let scale = write_scale(
         in_pos,
         scale,
         out_scale,
-        &global,
+        &coarser,
         scales_layout,
-        scheme.scale_dtype(),
+        comptime!(inner_level(&scheme).dtype),
     );
 
     output.write(
@@ -223,13 +243,14 @@ fn quantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
 fn quantize_symmetric_packed_kernel<F: Float, N: Size, FS: Numeric, QS: Int>(
     input: LinearView<'_, Vector<F, N>>,
     scale: ScalesView<'_, F>,
-    global: ComptimeOption<LinearView<'_, f32>>,
+    coarser: ComptimeOption<ScalesView<'_, f32>>,
     range_min: InputScalar,
     range_max: InputScalar,
     mut output: LinearViewMut<'_, QS>,
     out_scale: ScalesViewMut<'_, FS>,
-    out_global: ComptimeOption<LinearViewMut<'_, f32>>,
+    out_coarser: ComptimeOption<ScalesViewMut<'_, f32>>,
     scales_layout: ScalesLayout,
+    coarser_layout: ComptimeOption<ScalesLayout>,
     #[comptime] scheme: QuantScheme,
     #[define(F, FS, QS)] _dtypes: [ElemType; 3],
 ) {
@@ -239,15 +260,15 @@ fn quantize_symmetric_packed_kernel<F: Float, N: Size, FS: Numeric, QS: Int>(
 
     let num_quants = scheme.num_quants();
     let packed_pos = ABSOLUTE_POS * num_quants;
-    let global = GlobalScale::read(global);
-    global.write(out_global);
+    let coarser = CoarserScale::read(&coarser, packed_pos);
+    coarser.write(out_coarser, coarser_layout, packed_pos);
     let scale = write_scale(
         packed_pos,
         scale,
         out_scale,
-        &global,
+        &coarser,
         scales_layout,
-        scheme.scale_dtype(),
+        comptime!(inner_level(&scheme).dtype),
     );
 
     if input.vector_size().comptime() == num_quants {
@@ -295,9 +316,9 @@ pub fn launch_ref(
     check_scale_bindings(scheme, scales.len());
     check_scale_bindings(scheme, out_scales.len());
 
-    let scale_dtype = ElemType::from_scale_dtype(scheme.scale_dtype());
-    let (scale, global) = split_levels(scales);
-    let (out_scale, out_global) = split_levels(out_scales);
+    let scale_dtype = ElemType::from_scale_dtype(inner_level(scheme).dtype);
+    let (scale, coarser) = split_levels(scales);
+    let (out_scale, out_coarser) = split_levels(out_scales);
 
     match scheme {
         QuantScheme {
@@ -308,9 +329,9 @@ pub fn launch_ref(
             input,
             scheme,
             scale,
-            global,
+            coarser,
             out_scale,
-            out_global,
+            out_coarser,
             output,
             input_elem,
             scale_dtype,
@@ -332,9 +353,9 @@ pub fn launch_ref(
                 input,
                 scheme,
                 scale,
-                global,
+                coarser,
                 out_scale,
-                out_global,
+                out_coarser,
                 output,
                 input_elem,
                 scale_dtype,
@@ -356,9 +377,9 @@ fn quantize_native(
     input: TensorBinding,
     scheme: &QuantScheme,
     scale: TensorBinding,
-    global: Option<TensorBinding>,
+    coarser: Option<TensorBinding>,
     out_scale: TensorBinding,
-    out_global: Option<TensorBinding>,
+    out_coarser: Option<TensorBinding>,
     output: TensorBinding,
     input_dtype: ElemType,
     scale_dtype: ElemType,
@@ -381,10 +402,9 @@ fn quantize_native(
 
     match scheme {
         QuantScheme {
-            mode: QuantMode::Symmetric,
             store: QuantStore::Native,
             ..
-        } => {
+        } if !scheme.value.is_index() => {
             // We could use vector_size = block_size if it's in the supported vector sizes.. but let's keep it simple
             check_block_size_compat(scheme, vector_size as usize);
 
@@ -393,7 +413,9 @@ fn quantize_native(
                 .max(scale.required_address_type(scale_dtype.size()))
                 .max(output.required_address_type(output_dtype.size()));
 
-            let scales_layout = scales_layout(&output, &scale, 1, scheme);
+            let blocks = inner_level(scheme).size;
+            let scales_layout = scales_layout(&output, &scale, 1, scheme, blocks);
+            let coarser_layout = CoarserScale::layout(&output, out_coarser.as_ref(), scheme);
 
             unsafe {
                 quantize_symmetric_native_kernel::launch_unchecked(
@@ -404,14 +426,15 @@ fn quantize_native(
                     vector_size,
                     linear_view(input),
                     // scale is computed based on input float dtype, but stored based on qparams precision
-                    scales_view(output.clone(), scale, 1, scheme),
-                    global.map(linear_view).into(),
+                    scales_view(output.clone(), scale, 1, scheme, blocks),
+                    CoarserScale::view(output.clone(), coarser, scheme).into(),
                     InputScalar::new(range_min, input_dtype),
                     InputScalar::new(range_max, input_dtype),
                     linear_view(output.clone()),
-                    scales_view(output, out_scale, 1, scheme),
-                    out_global.map(linear_view).into(),
+                    scales_view(output.clone(), out_scale, 1, scheme, blocks),
+                    CoarserScale::view(output, out_coarser, scheme).into(),
                     scales_layout,
+                    coarser_layout.into(),
                     *scheme,
                     [input_dtype, scale_dtype, output_dtype],
                 )
@@ -429,9 +452,9 @@ fn quantize_packed(
     input: TensorBinding,
     scheme: &QuantScheme,
     scale: TensorBinding,
-    global: Option<TensorBinding>,
+    coarser: Option<TensorBinding>,
     out_scale: TensorBinding,
-    out_global: Option<TensorBinding>,
+    out_coarser: Option<TensorBinding>,
     output: TensorBinding,
     input_dtype: ElemType,
     scale_dtype: ElemType,
@@ -441,10 +464,9 @@ fn quantize_packed(
     // Determine if we can use vectorized packing
     let mut can_vectorize = match scheme {
         QuantScheme {
-            mode: QuantMode::Symmetric,
             store: QuantStore::PackedU32(dim),
             ..
-        } => {
+        } if !scheme.value.is_index() => {
             // Check if packing dim is contiguous
             let ndims = input.shape.len();
             input.strides[ndims - 1 - *dim] == 1
@@ -477,7 +499,9 @@ fn quantize_packed(
 
     check_block_size_compat(scheme, num_quants); // 32 / 8 = 4
 
-    let scales_layout = scales_layout(&output, &scale, 1, scheme);
+    let blocks = inner_level(scheme).size;
+    let scales_layout = scales_layout(&output, &scale, 1, scheme, blocks);
+    let coarser_layout = CoarserScale::layout(&output, out_coarser.as_ref(), scheme);
 
     unsafe {
         quantize_symmetric_packed_kernel::launch_unchecked(
@@ -488,14 +512,15 @@ fn quantize_packed(
             vector_size,
             linear_view(input),
             // scale is computed based on input float dtype, but stored based on qparams precision
-            scales_view(output.clone(), scale, 1, scheme),
-            global.map(linear_view).into(),
+            scales_view(output.clone(), scale, 1, scheme, blocks),
+            CoarserScale::view(output.clone(), coarser, scheme).into(),
             InputScalar::new(range_min, input_dtype),
             InputScalar::new(range_max, input_dtype),
             linear_view(output.clone()),
-            scales_view(output, out_scale, 1, scheme),
-            out_global.map(linear_view).into(),
+            scales_view(output.clone(), out_scale, 1, scheme, blocks),
+            CoarserScale::view(output, out_coarser, scheme).into(),
             scales_layout,
+            coarser_layout.into(),
             *scheme,
             [input_dtype, scale_dtype, output_dtype],
         )

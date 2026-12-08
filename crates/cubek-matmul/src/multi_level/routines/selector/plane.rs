@@ -23,7 +23,8 @@ use crate::{
             tile::TileMatmulKind,
         },
         definition::{
-            BatchMatmulBlueprint, MultiRowStrategy, SwizzleModes, TilingScheme, adjust_dtypes,
+            BatchMatmulBlueprint, MultiRowStrategy, SwizzleModes, TilingScheme,
+            adjust_dtypes_with_tf32,
         },
         routines::selector::is_tiny,
         stage::SwizzleMode,
@@ -72,7 +73,12 @@ pub fn infer_blueprint_plane(
     vector_sizes: &MatmulVectorSizes,
     options: PlaneTilingBlueprintOptions,
 ) -> Result<(BatchMatmulBlueprint, MatmulElems), MatmulSetupError> {
-    adjust_dtypes(client, &mut dtypes, tile_matmul.requires_accelerator());
+    adjust_dtypes_with_tf32(
+        &client.properties().features,
+        &mut dtypes,
+        tile_matmul.requires_accelerator(),
+        problem.allow_tf32,
+    );
 
     if plane_dim == 1 {
         return Err(MatmulSetupError::Unavailable(
@@ -117,7 +123,10 @@ pub fn infer_blueprint_plane(
         if problem.m as u32 <= tile_size.m() * 4 || problem.n as u32 <= tile_size.n() * 4 {
             tile_factor = 8;
         }
-        max_plane_per_cube / (tile_factor * precision_factor)
+        // The compensation narrows the cube, never below one plane: a cube of one plane runs,
+        // and declining here would make the routine's availability hinge on where the problem
+        // falls inside its autotune bucket. A device that fits no plane in a cube still declines.
+        (max_plane_per_cube / (tile_factor * precision_factor)).max(max_plane_per_cube.min(1))
     });
 
     if row_count == 0 {

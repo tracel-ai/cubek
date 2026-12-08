@@ -10,8 +10,9 @@ use cubek_matmul::{
     multi_level::{
         components::tile::TileMatmulKind, definition::BatchMatmulBlueprint, routines::TilingArgs,
     },
-    routine::{BlueprintStrategy, Routine as MatmulRoutine},
+    routine::BlueprintStrategy,
 };
+use cubek_std::Hardware;
 
 use crate::{components::ConvolutionOperation, definition::ConvBlueprint};
 
@@ -24,19 +25,20 @@ fn blueprint_operation(blueprint: &ConvBlueprint) -> ConvolutionOperation {
 }
 
 use crate::{
-    components::{ConvSetupError, global::args::RuntimeArgs},
-    kernels::{backward_data, backward_weight, forward},
+    components::ConvSetupError,
+    kernels::{
+        backward_data, backward_weight, forward,
+        tiled::{ConvRoutineKind, ConvTensors},
+    },
     launch::{
         ConvAlgorithm, ConvolutionArgs, ConvolutionInputs, Strategy, strategy::AcceleratedTileKind,
+        unit,
     },
     routines::{
         Routine,
         simple::{
             SimpleAsyncCyclicConv, SimpleAsyncStridedConv, SimpleAsyncTmaConv,
             SimpleSyncCyclicConv, SimpleSyncStridedConv, SimpleSyncTilewiseConv,
-        },
-        specialized::{
-            SpecializedAsyncCyclicConv, SpecializedAsyncStridedConv, SpecializedTmaConv,
         },
     },
 };
@@ -47,6 +49,23 @@ pub(crate) fn tile_kind_to_dispatch(kind: AcceleratedTileKind) -> TileMatmulKind
         AcceleratedTileKind::Cmma => TileMatmulKind::Cmma,
         AcceleratedTileKind::Mma => TileMatmulKind::Mma,
     }
+}
+
+/// `inputs` launched by the tiled `routine`.
+#[allow(
+    clippy::result_large_err,
+    reason = "the launch error carries the refusal; boxing it would change every launch fn's signature"
+)]
+fn launch_tile<const N_SPATIAL: usize>(
+    routine: &ConvRoutineKind,
+    client: &Client,
+    inputs: ConvolutionInputs,
+    args: ConvolutionArgs<N_SPATIAL>,
+    dtypes: MatmulElems,
+) -> Result<(), ConvSetupError> {
+    let tensors = ConvTensors::of(client, inputs, &args.windows(), dtypes)?;
+    let hw = Hardware::from_client(client);
+    Ok(routine.launch_on(&hw, tensors)?)
 }
 
 /// The single public convolution entry point.
@@ -82,6 +101,10 @@ pub fn launch_ref<const N_SPATIAL: usize>(
             // default (it gets overwritten by the forced blueprint).
             (*algorithm, AcceleratedTileKind::Cmma, Some(matmul))
         }
+        Strategy::Unit(strategy) => {
+            return unit::launch(*strategy, client, inputs, args, dtypes);
+        }
+        Strategy::Tile(routine) => return launch_tile(routine, client, inputs, args, dtypes),
     };
 
     // Backward-data does not currently support the TMA reading strategy.
@@ -157,34 +180,6 @@ fn dispatch_routine<const N_SPATIAL: usize>(
             dtypes,
         ),
         ConvAlgorithm::SimpleAsyncTma => dispatch_inputs::<N_SPATIAL, SimpleAsyncTmaConv>(
-            client,
-            inputs,
-            args,
-            kind,
-            forced_matmul,
-            dtypes,
-        ),
-        ConvAlgorithm::SpecializedAsyncCyclic => {
-            dispatch_inputs::<N_SPATIAL, SpecializedAsyncCyclicConv>(
-                client,
-                inputs,
-                args,
-                kind,
-                forced_matmul,
-                dtypes,
-            )
-        }
-        ConvAlgorithm::SpecializedAsyncStrided => {
-            dispatch_inputs::<N_SPATIAL, SpecializedAsyncStridedConv>(
-                client,
-                inputs,
-                args,
-                kind,
-                forced_matmul,
-                dtypes,
-            )
-        }
-        ConvAlgorithm::SpecializedTma => dispatch_inputs::<N_SPATIAL, SpecializedTmaConv>(
             client,
             inputs,
             args,
@@ -268,14 +263,14 @@ where
 fn build_blueprint_strategy<Rt: Routine<Blueprint = BatchMatmulBlueprint>>(
     tile_matmul: TileMatmulKind,
     forced_matmul: Option<BatchMatmulBlueprint>,
-) -> BlueprintStrategy<RuntimeArgs, Rt::MatmulRoutine>
+) -> BlueprintStrategy<Rt::MatmulRoutine>
 where
     Rt::Strategy: TilingArgs,
 {
     match forced_matmul {
         Some(matmul) => BlueprintStrategy::Forced(matmul),
         None => {
-            let mut s = <Rt::MatmulRoutine as MatmulRoutine<RuntimeArgs>>::Strategy::default();
+            let mut s = <Rt::MatmulRoutine as cubek_std::legacy::Routine>::Strategy::default();
             s.set_tile_matmul(tile_matmul);
             BlueprintStrategy::Inferred(s)
         }

@@ -13,12 +13,15 @@ version.workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["std", "tiled", "multi-level", "cubecl/default"]
-std = ["cubecl/std"]
+std = ["cubecl/std", "cubek-std/std"]
 
 # The two kernel architectures. At least one is required; both are on by default.
-tiled = ["dep:cubek-tile"]
+tiled = ["cubecl/tile", "dep:cubek-quant", "dep:cubek-microkernel"]
 multi-level = []
 
 heavy = []
@@ -32,22 +35,30 @@ cpu-reference = ["dep:cubek-test-utils", "cubek-std/testing"]
 benchmarks = ["cpu-reference", "dep:cubek-quant", "cubecl/test-runtime"]
 
 [dependencies]
+cubek-microkernel = { workspace = true, optional = true, features = ["matmul", "row-store"] }
 cubek-quant = { workspace = true, optional = true, features = ["kernels"] }
+cubecl-environment = { workspace = true }
 cubek-std = { workspace = true }
-cubek-tile = { workspace = true, optional = true }
 cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["stdlib"] }
 cubecl-common = { workspace = true }
 
-bytemuck = { workspace = true }
 half = { workspace = true, features = ["bytemuck"] }
 serde = { workspace = true }
 
 [dev-dependencies]
+bytemuck = { workspace = true }
 # Enable reference helpers for tests without publishing a versioned self-dependency.
 cubek-matmul = { path = ".", default-features = false, features = ["cpu-reference"] }
 cubek-test-utils = { workspace = true }
 cubek-quant = { workspace = true, features = ["kernels"] }
+num-complex = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }
+# The AMD matrix cores' lanes, which the geometry tests place a target's fragments in.
+cubecl-ir = { workspace = true, features = ["amd"] }
+
+[[example]]
+name = "nvfp4_gemv"
+required-features = ["std", "tiled"]

@@ -1,15 +1,17 @@
-//! Tests for the routines written on the tile DSL.
+//! Tests for the routines written on the tile DSL, a folder a scope as `kernels` lays them out.
 
-mod cmma;
-mod pack;
-mod quant_gemv;
+mod base;
+mod cube;
+mod finish;
+mod grouped_rows;
+mod hypercube;
+mod packed;
+mod plane;
+mod storage;
+mod strategy;
+mod unit;
 
 #[cfg(feature = "benchmarks")]
 mod bench_catalog;
-#[cfg(feature = "extended")]
-mod cpu_gemm;
-#[cfg(feature = "benchmarks")]
-mod selector_probe;
-#[cfg(feature = "extended")]
-#[cfg(feature = "extended")]
-mod stride_zero;
+
+pub(crate) use base::*;

@@ -8,10 +8,9 @@ use cubecl::{
 use cubek_test_utils::RunSamples;
 
 use crate::eval::benchmarks::problem::{Distribution, RandomProblem};
-use crate::eval::benchmarks::strategy::RandomStrategy;
+use crate::kernels::RandomStrategy;
 use crate::{
-    PrngStrategy, random_bernoulli_with_strategy, random_normal_with_strategy,
-    random_uniform_with_strategy,
+    random_bernoulli_with_strategy, random_normal_with_strategy, random_uniform_with_strategy,
 };
 
 pub fn bench(
@@ -25,7 +24,7 @@ pub fn bench(
     let bench = RandomBench {
         shape: problem.shape.clone(),
         distribution: problem.distribution,
-        strategy: strategy.prng,
+        strategy: *strategy,
         client: client.clone(),
         samples: num_samples,
     };
@@ -41,7 +40,7 @@ pub fn bench(
 struct RandomBench {
     shape: Vec<usize>,
     distribution: Distribution,
-    strategy: PrngStrategy,
+    strategy: RandomStrategy,
     client: Client,
     samples: usize,
 }
@@ -61,14 +60,20 @@ impl Benchmark for RandomBench {
         let strategy = self.strategy;
 
         match self.distribution {
-            Distribution::Uniform(lower_bound, upper_bound) => {
-                random_uniform_with_strategy(client, lower_bound, upper_bound, out, dtype, strategy)
-            }
+            Distribution::Uniform(lower_bound, upper_bound) => random_uniform_with_strategy(
+                client,
+                lower_bound,
+                upper_bound,
+                out,
+                dtype,
+                strategy,
+                0,
+            ),
             Distribution::Normal(mean, std) => {
-                random_normal_with_strategy(client, mean, std, out, dtype, strategy)
+                random_normal_with_strategy(client, mean, std, out, dtype, strategy, 0)
             }
             Distribution::Bernoulli(probability) => {
-                random_bernoulli_with_strategy(client, probability, out, dtype, strategy)
+                random_bernoulli_with_strategy(client, probability, out, dtype, strategy, 0)
             }
         }
         .map_err(|e| format!("{e}"))
@@ -88,8 +93,8 @@ impl Benchmark for RandomBench {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {

@@ -7,7 +7,7 @@ use cubecl::std::tensor::{
     layout::{Coords1d, VirtualLayout, VirtualLayoutLaunch},
 };
 use cubecl::unexpanded;
-use cubek_std::{InputBinding, MatrixLayout, launch::tma::tma_operand};
+use cubek_std::{InputBinding, MatrixLayout, launch::tma::tma_operand_typed};
 
 pub use crate::routine::RuntimeConfig;
 use crate::{
@@ -156,13 +156,6 @@ pub trait MatmulArgs: Send + Sync + 'static + Clone {
     ) -> Self::Config {
         unexpanded!()
     }
-}
-
-#[derive(Clone, Copy)]
-/// Identification of the tensor input.
-pub enum TensorInputIdent {
-    Lhs,
-    Rhs,
 }
 
 #[derive(Clone)]
@@ -435,7 +428,7 @@ impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRo
         let lhs_dims = dims(&lhs, &problem.lhs_batches);
         let rhs_dims = dims(&rhs, &problem.rhs_batches);
 
-        let (lhs, lhs_transposed) = tma_operand(
+        let (lhs, lhs_transposed) = tma_operand_typed(
             lhs,
             lhs_dims.0,
             problem.lhs_layout,
@@ -443,7 +436,7 @@ impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRo
             dtypes.lhs_stage,
             blueprint.swizzle_modes().lhs.into(),
         );
-        let (rhs, rhs_transposed) = tma_operand(
+        let (rhs, rhs_transposed) = tma_operand_typed(
             rhs,
             rhs_dims.0,
             problem.rhs_layout,

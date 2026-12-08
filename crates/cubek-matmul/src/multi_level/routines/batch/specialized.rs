@@ -30,7 +30,7 @@ use crate::{
         },
         definition::{
             BatchMatmulBlueprint, CubeMappingLaunch, MultiRowStrategy, SwizzleModes, TilingScheme,
-            adjust_dtypes,
+            adjust_dtypes_with_tf32,
         },
         routines::{
             TilingArgs,
@@ -47,7 +47,7 @@ type SpecializedBatch<RC, L, AL> = PartitionedBatchMatmulFamily<
     RowMajorGlobalPartitionMatmul,
 >;
 
-/// Plane accelerated specialized matmul with TMA readers
+/// Plane accelerated specialized matmul with TMA readers.
 pub struct SpecializedAlgorithm<L = AsyncPartialTmaLoading, AL = SyncFullStridedLoading> {
     pub _phantom: PhantomData<(L, AL)>,
 }
@@ -83,14 +83,17 @@ impl From<()> for SpecializedStrategy {
     }
 }
 
+impl<L, AL> cubek_std::legacy::Routine for SpecializedAlgorithm<L, AL> {
+    type Strategy = SpecializedStrategy;
+    type Blueprint = BatchMatmulBlueprint;
+}
+
 impl<RC, L, AL> Routine<RC> for SpecializedAlgorithm<L, AL>
 where
     RC: RuntimeConfig,
     L: AsyncPartialLoadingStrategy<RC, Stage: StageFamily>,
     AL: FullLoadingStrategy<RC, Stage: StageFamily>,
 {
-    type Strategy = SpecializedStrategy;
-    type Blueprint = BatchMatmulBlueprint;
 }
 
 impl<RC, L, AL> BatchMatmulRoutine<RC> for SpecializedAlgorithm<L, AL>
@@ -157,7 +160,7 @@ where
     fn expand_blueprint(
         problem: &MatmulProblem,
         device_settings: &DeviceSettings,
-        strategy: &BlueprintStrategy<RC, Self>,
+        strategy: &BlueprintStrategy<Self>,
     ) -> Result<ExpandInfo<Self::Blueprint>, MatmulSetupError> {
         let mut dtypes = MatmulElems::from_globals(&problem.global_dtypes);
 
@@ -234,7 +237,12 @@ fn infer_blueprint_specialized(
     mut dtypes: MatmulElems,
     vector_sizes: &MatmulVectorSizes,
 ) -> Result<(BatchMatmulBlueprint, MatmulElems), MatmulSetupError> {
-    adjust_dtypes(client, &mut dtypes, tile_matmul.requires_accelerator());
+    adjust_dtypes_with_tf32(
+        &client.properties().features,
+        &mut dtypes,
+        tile_matmul.requires_accelerator(),
+        problem.allow_tf32,
+    );
 
     let supported = |m: u32, n: u32, k: u32| {
         tile_matmul.is_supported(

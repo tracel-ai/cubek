@@ -7,14 +7,26 @@ pub use cubek_random as random;
 #[cfg(feature = "reduce")]
 pub use cubek_reduce as reduce;
 
+#[cfg(feature = "rms-norm")]
+pub use cubek_rms_norm as rms_norm;
+
+#[cfg(feature = "swiglu")]
+pub use cubek_swiglu as swiglu;
+
 #[cfg(feature = "matmul")]
 pub use cubek_matmul as matmul;
+
+#[cfg(feature = "microkernel")]
+pub use cubek_microkernel as microkernel;
 
 #[cfg(feature = "convolution")]
 pub use cubek_convolution as convolution;
 
 #[cfg(feature = "attention")]
 pub use cubek_attention as attention;
+
+#[cfg(feature = "attention-backward")]
+pub use cubek_attention_backward as attention_backward;
 
 #[cfg(feature = "interpolate")]
 pub use cubek_interpolate as interpolate;
@@ -25,8 +37,8 @@ pub use cubek_pool as pool;
 #[cfg(feature = "stdlib")]
 pub use cubek_std as std;
 
-#[cfg(feature = "tile")]
-pub use cubek_tile as tile;
+#[cfg(feature = "stdlib")]
+pub use cubek_std::config;
 
 #[cfg(feature = "fft")]
 pub use cubek_fft as fft;

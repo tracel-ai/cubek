@@ -1,0 +1,126 @@
+use crate::matmul::{MatmulOperand, MatmulOperands, MatmulStage, MatmulWorkItem};
+use cubecl::tile::Space;
+use cubecl::tile::launch::{CopyEngine, MoveFill};
+use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
+use cubek_std::layout::BindingOrder;
+use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
+
+/// How a kernel's cubes stage their boxes through `K`, as the component that places the stage's
+/// reads states it: a staged cube for its ring, a routine for its own planes' or units' steps.
+///
+/// The value that component builds in its `estimate`; [`count`](Self::count) sets the estimate's
+/// staging from it, written once for every one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatmulStagingCount {
+    /// Elements of `K` one stage covers.
+    pub depth: usize,
+    /// Slots a cube's ring holds in shared memory.
+    pub slot_count: u32,
+    /// Stages in flight while one is contracted, that one included.
+    pub pipelining: Pipelining,
+    /// Elements of each operand a plane touches contiguously over the cube's walk: a line a later
+    /// stage finishes reading is one the cache still holds.
+    pub runs: MatmulOperands<usize>,
+    /// Times one cube reads each element of its box of each operand: once where it stages the box
+    /// for all its units, once per unit that reads it where each reads its own; for the output,
+    /// the passes a cube makes over it.
+    pub readers: MatmulOperands<u64>,
+    /// Atomic adds into shared memory one cube issues as it drains.
+    pub drain_atomics: u64,
+    /// The engine of the loads the units wait on: the units' own unless the cube's operands are
+    /// moved by another.
+    pub engine: CopyEngine,
+    /// What the fill computes on what it reads before the stage holds it: a copy unless the
+    /// cube's operands say otherwise.
+    pub fill: MoveFill,
+}
+
+impl MatmulStagingCount {
+    /// What a cube staging the space `cube_space` through a ring laid out as `ring` a step of
+    /// `stage` at a time counts, bound in the order `orders` says: both operands read once a cube,
+    /// in runs along their contiguous dimension over the whole walk, and the output written once
+    /// in runs of `out_run` elements, its stages filled by the units' own loads copying what they
+    /// read.
+    pub fn new(
+        cube_space: &Space,
+        stage: &MatmulStage,
+        orders: MatmulOperands<BindingOrder>,
+        ring: RingShape,
+        out_run: usize,
+    ) -> Self {
+        Self {
+            depth: stage.extent(K),
+            slot_count: ring.slot_count as u32,
+            pipelining: Pipelining {
+                in_flight_stage_count: core::num::NonZeroUsize::new(ring.in_flight)
+                    .expect("a ring holds a stage in flight"),
+                fragments: FragmentLoads::Whole,
+            },
+            runs: MatmulOperands {
+                lhs: stage.walk_run(cube_space, MatmulOperand::Lhs, orders),
+                rhs: stage.walk_run(cube_space, MatmulOperand::Rhs, orders),
+                out: out_run,
+            },
+            readers: MatmulOperands {
+                lhs: 1,
+                rhs: 1,
+                out: 1,
+            },
+            drain_atomics: 0,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
+        }
+    }
+
+    /// Set `estimate`'s staging to what one cube staging the space `cube_space` this way
+    /// moves and computes for `item`: it reads its box's rows of the lhs and columns of the rhs
+    /// over the `K` its stages cover, as many times over as each has readers, and passes over its
+    /// box of the output as many times as the output has readers. A box the problem's edge cuts
+    /// short is still read, computed and written whole, since that is what its cube spends.
+    pub fn count(&self, item: &MatmulWorkItem, cube_space: &Space, estimate: &mut KernelEstimate) {
+        let boxes = self.boxes(cube_space);
+        let stream = |operand: MatmulOperand| {
+            let size = item.elements.get(operand).size();
+            GlobalStream {
+                bytes: self.readers.get(operand) * boxes.get(operand) * size as u64,
+                run_bytes: self.runs.get(operand) * size,
+            }
+        };
+        let reads = vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)];
+        let writes = vec![stream(MatmulOperand::Out)];
+        estimate.staging = Some(CubeStaging {
+            shared_reads: 0,
+            shared_writes: 0,
+            operations: 2.0 * (boxes.lhs * cube_space.extent(N) as u64) as f64,
+            reads,
+            writes,
+            stages: self.stages(cube_space),
+            slot_count: self.slot_count,
+            drain_atomics: self.drain_atomics,
+            pipelining: self.pipelining,
+            engine: self.engine,
+            fill: self.fill,
+        });
+    }
+
+    /// Values of each operand one cube walks over the space `cube_space`, each read once: its box's
+    /// rows of the lhs and columns of the rhs over the `K` its stages cover, and its box of the
+    /// output.
+    pub fn boxes(&self, cube_space: &Space) -> MatmulOperands<u64> {
+        let (rows, columns) = (cube_space.extent(M) as u64, cube_space.extent(N) as u64);
+        let depth = self.stages(cube_space) * self.depth as u64;
+        MatmulOperands {
+            lhs: rows * depth,
+            rhs: depth * columns,
+            out: rows * columns,
+        }
+    }
+}
+
+impl MatmulStagingCount {
+    /// Stages one cube walks over the `K` of the space `cube_space`.
+    fn stages(&self, cube_space: &Space) -> u64 {
+        cube_space.extent(K).div_ceil(self.depth.max(1)) as u64
+    }
+}

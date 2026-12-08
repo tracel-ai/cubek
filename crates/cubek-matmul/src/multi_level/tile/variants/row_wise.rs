@@ -3,7 +3,7 @@ use cubecl::prelude::*;
 
 /// Below this value a row is treated as numerically zero. Above f16's
 /// smallest normal (~6.1e-5).
-pub const FULLY_MASKED_ROW_THRESHOLD: f32 = 1e-4;
+pub const FULLY_MASKED_ROW_THRESHOLD: f64 = 1e-4;
 
 #[derive(CubeType)]
 /// Contains one value per row of a fragment for which the unit contributes
@@ -52,10 +52,6 @@ impl<E: Numeric> RowWise<E> {
         for i in 0..self.num_rows {
             self.vals[i] = val;
         }
-    }
-
-    pub fn init_zero(&mut self) {
-        self.fill(E::from_int(0));
     }
 
     pub fn new_min_value(#[comptime] num_rows: usize) -> RowWise<E> {
@@ -110,10 +106,6 @@ impl<E: Numeric> RowWise<E> {
         for i in 0..self.num_rows {
             self.vals[i] = max(self.vals[i], other.vals[i]);
         }
-    }
-
-    pub fn replace_at(&mut self, i: usize, new_val: E) {
-        self.vals[i] = new_val;
     }
 
     pub fn cast_from<E2: Float>(row_wise: &RowWise<E>) -> RowWise<E2> {

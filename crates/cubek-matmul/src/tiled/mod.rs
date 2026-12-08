@@ -1,15 +1,12 @@
-//! Matmul routines written on the tile DSL.
+//! The tile DSL routines' launch strategy ([`Strategy`]), the storage relayout their tiled operands
+//! are laid in ([`storage`]) and their benchmarks. The routines themselves are
+//! [`kernels`](crate::kernels).
 
-pub mod cmma;
-pub mod cpu_gemm;
-pub mod pack;
-pub mod quant_gemv;
+pub mod storage;
 
-mod operands;
 #[allow(clippy::module_inception)]
 mod strategy;
 
-pub(crate) use operands::*;
 pub use strategy::Strategy;
 
 #[cfg(feature = "benchmarks")]

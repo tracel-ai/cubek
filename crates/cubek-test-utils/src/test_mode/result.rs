@@ -17,12 +17,14 @@
 //! 4. **Policy Decision**  
 //!    - Applies test mode to decide if the test passes [`TestDecision`].
 //!      - `Accept`: test passes.  
+//!      - `Skip(String)`: test passes without checking anything, and says why on stderr.  
 //!      - `Reject(String)`: test fails.  
 //!    - Call [`TestDecision::enforce`] to actually fail the test.
 
 use crate::test_mode::base::decide;
 use cubecl::prelude::Client;
-use std::fmt::Display;
+use cubecl::tile::launch::Decline;
+use std::fmt::{Debug, Display};
 
 /// CPU-only routines (e.g. `cpu_gemm`, where a plane is a thread) compute the wrong result
 /// on a GPU backend. Records a `Skipped` outcome and returns `true` when `client` is not a
@@ -33,23 +35,6 @@ pub fn skip_unless_cpu(client: &Client) -> bool {
         TestOutcome::Validated(ValidationResult::Skipped(
             "needs a CPU backend; this runtime reports no CPU cores".to_string(),
         ))
-        .enforce();
-        return true;
-    }
-    false
-}
-
-/// A kernel whose levels cut down to lanes needs a plane wide enough to hold them: a unit level
-/// must partition the plane exactly, so a plane of one lane (what the CPU runtime always reports)
-/// leaves such a partitioning with nothing to cut. Records a `Skipped` outcome and returns `true`
-/// when `client`'s plane is narrower than `lanes`, so the caller can bail out of the test.
-#[track_caller]
-pub fn skip_unless_plane_holds(client: &Client, lanes: u32) -> bool {
-    let plane = client.properties().hardware.plane_size_max;
-    if plane < lanes {
-        TestOutcome::Validated(ValidationResult::Skipped(format!(
-            "needs a plane of at least {lanes} lanes; this runtime reports {plane}"
-        )))
         .enforce();
         return true;
     }
@@ -79,6 +64,40 @@ pub enum ValidationResult {
     Skipped(String),
 }
 
+/// Why a kernel gave no result to check against its reference.
+#[derive(Debug)]
+pub enum KernelResultError {
+    /// Its routine refused the problem for this reason.
+    Refused(Decline),
+    /// It did not run for the reason given: it did not compile, or its inputs could not be built.
+    NotRun(String),
+}
+
+impl Display for KernelResultError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "declined: {why}"),
+            Self::NotRun(why) => f.write_str(why),
+        }
+    }
+}
+
+impl ExecutionOutcome {
+    /// `Ok` where the kernel ran, else [`KernelResultError::NotRun`] with why it did not.
+    pub fn into_kernel_result(self) -> Result<(), KernelResultError> {
+        match self {
+            Self::Executed => Ok(()),
+            Self::CompileError(why) => Err(KernelResultError::NotRun(why)),
+        }
+    }
+}
+
+impl From<String> for KernelResultError {
+    fn from(why: String) -> Self {
+        Self::NotRun(why)
+    }
+}
+
 #[derive(Debug)]
 /// The overall outcome of a test, combining execution and validation.
 /// Either the kernel was validated or failed to compile.
@@ -90,6 +109,25 @@ pub enum TestOutcome {
 }
 
 impl TestOutcome {
+    /// The outcome of a launch of `case` its scope refused for `why`: a skip, or a failure where
+    /// the scope claims the launch and finds it broken ([`Decline::Broken`]).
+    pub fn refused(case: &impl Debug, why: &Decline) -> Self {
+        let reason = format!("{case:?}: {why}");
+        match why.is_broken() {
+            true => TestOutcome::Validated(ValidationResult::Fail(reason)),
+            false => TestOutcome::Validated(ValidationResult::Skipped(reason)),
+        }
+    }
+
+    /// The outcome of a check of `case` whose kernel gave no result: [`refused`](Self::refused)
+    /// for a refusal, else a compile error.
+    pub fn unrun(case: &impl Debug, error: KernelResultError) -> Self {
+        match error {
+            KernelResultError::Refused(why) => Self::refused(case, &why),
+            KernelResultError::NotRun(why) => TestOutcome::CompileError(why),
+        }
+    }
+
     /// Apply the current test mode to this outcome and fail the test if rejected.
     ///
     /// Convenience wrapper for `decide(self).enforce()`: applies the
@@ -114,6 +152,9 @@ impl TestOutcome {
 pub enum TestDecision {
     /// The test is accepted (passes)
     Accept,
+    /// The test checked nothing, because the device cannot run it or its routine declines it:
+    /// it passes, and reports the skip on stderr
+    Skip(String),
     /// The test is rejected (fails)
     Reject(String),
 }
@@ -125,23 +166,25 @@ impl TestDecision {
     pub fn enforce(self) {
         match self {
             TestDecision::Accept => {}
+            TestDecision::Skip(reason) => report_skip(&reason),
             TestDecision::Reject(reason) => panic!("Test failed: {}", reason),
         }
     }
+}
+
+/// `reason` reported on the process's own stderr, which the test harness does not capture as it
+/// does `eprintln!`, so a skip shows in a run that passes.
+fn report_skip(reason: &str) {
+    use std::io::Write;
+    let test = std::thread::current();
+    let line = format!("SKIPPED {}: {reason}\n", test.name().unwrap_or("a test"));
+    // A skip that cannot be reported still passes.
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 impl ValidationResult {
     /// Convert a `ValidationResult` into a `TestOutcome`.
     pub fn as_test_outcome(self) -> TestOutcome {
         TestOutcome::Validated(self)
-    }
-}
-
-impl<E: Display> From<Result<(), E>> for ExecutionOutcome {
-    fn from(result: Result<(), E>) -> Self {
-        match result {
-            Ok(_) => ExecutionOutcome::Executed,
-            Err(err) => ExecutionOutcome::CompileError(format!("Test did not run: {}", err)),
-        }
     }
 }

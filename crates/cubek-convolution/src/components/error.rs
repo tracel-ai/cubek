@@ -1,5 +1,6 @@
 use core::fmt::Debug;
 use cubecl::server::LaunchError;
+use cubecl::tile::launch::Decline;
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
 use cubek_std::InvalidConfigError;
 
@@ -65,6 +66,16 @@ impl Debug for ConvSetupError {
 impl From<MatmulSetupError> for ConvSetupError {
     fn from(value: MatmulSetupError) -> Self {
         Self::Matmul(value)
+    }
+}
+
+/// A launch the tile engine refused, classified as the matmul classifies it
+/// ([`MatmulSetupError`]'s `From<Decline>`): past what the device holds, a feature it lacks; a
+/// [`Broken`](Decline::Broken) one, a bug in the routine; any other, a configuration the routine
+/// cannot run.
+impl From<Decline> for ConvSetupError {
+    fn from(decline: Decline) -> Self {
+        Self::Matmul(MatmulSetupError::from(decline))
     }
 }
 

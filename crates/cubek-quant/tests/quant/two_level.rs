@@ -14,9 +14,13 @@ use cubecl::{
     {zspace::Shape, zspace::shape},
 };
 use cubecl_common::e4m3;
-use cubek_quant::scheme::{QuantMode, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubek_quant::scheme::{
+    BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+};
 
 use super::harness::{dequantize, f32_tensor, quant_outputs, quantize, scale_shape};
+use super::{Needs, Quantized, RoundTrip};
+use cubek_test_utils::ScopeChecker;
 
 const M: usize = 8;
 const N: usize = 32;
@@ -27,20 +31,20 @@ const OUTER: f32 = 1.0 / (127.0 * 448.0);
 /// whether the block scales are narrow enough to need an global scale at all.
 fn two_level(store: QuantStore, block_dtype: ScaleDtype) -> QuantScheme {
     QuantScheme::default()
-        .per_block([BLOCK as u8], block_dtype)
-        .per_tensor(ScaleDtype::F32)
+        .with_levels([
+            BlockScale::per_block([BLOCK as u8], block_dtype),
+            BlockScale::per_tensor(ScaleDtype::F32),
+        ])
         .with_value(QuantValue::Q8S)
         .with_store(store)
-        .with_mode(QuantMode::Symmetric)
 }
 
 /// One level of the same shape, for the tests that hand it a binding it does not take.
 fn one_level(store: QuantStore, block_dtype: ScaleDtype) -> QuantScheme {
     QuantScheme::default()
-        .per_block([BLOCK as u8], block_dtype)
+        .with_levels([BlockScale::per_block([BLOCK as u8], block_dtype)])
         .with_value(QuantValue::Q8S)
         .with_store(store)
-        .with_mode(QuantMode::Symmetric)
 }
 
 /// The scheme for the tests about bindings, where nothing narrows and any mismatch is the
@@ -93,32 +97,31 @@ fn fixture_with(
     }
 }
 
-/// Round trip the fixture into an f16 output, the type narrow enough that a scale formed anywhere
-/// but in f32 flushes to zero on the way.
-fn round_trip_to_f16(f: &Fixture, scheme: &QuantScheme) -> Vec<half::f16> {
-    let (values, scales, out_global) = quantize(
-        &f.client,
-        scheme,
-        &f.input,
-        &f.scale,
-        Some(&f.global),
-        &f.shape,
-    );
-    let out = dequantize(
-        &f.client,
-        scheme,
-        &values,
-        &scales,
-        out_global.as_ref(),
-        &f.shape,
-        half::f16::elem_type_native(),
-    );
-
-    let computed = f
-        .client
-        .read_one_unchecked_tensor(out.into_copy_descriptor());
-
-    half::f16::from_bytes(&computed).to_vec()
+impl RoundTrip {
+    /// The packed two-level round trip of values sitting on `quant_level`'s integers, every one an
+    /// exact multiple of its block's effective scale, `global` times `scales`, into an f16 output:
+    /// the type narrow enough that a scale formed anywhere but in f32 flushes to zero on the way.
+    fn into_f16(
+        global: f32,
+        scales: Vec<f32>,
+        quant_level: impl Fn(usize) -> f32,
+        tolerance: f32,
+    ) -> Self {
+        let data: Vec<f32> = (0..M * N)
+            .map(|i| quant_level(i) * global * scales[i / BLOCK])
+            .collect();
+        Self {
+            scheme: packed_f32(),
+            shape: shape![M, N],
+            input: data.clone(),
+            scales,
+            global: Some(global),
+            out: half::f16::elem_type_native(),
+            expected: data,
+            tolerance,
+            needs: Needs::Nothing,
+        }
+    }
 }
 
 #[test]
@@ -164,20 +167,18 @@ fn dequantize_rejects_a_missing_global_scale() {
     );
 }
 
+/// The outputs reach about 0.03, where an f16 step is about 1.5e-5. The global scale sits in f16's
+/// subnormals, so a global scale narrowed to f16 lands about 2% off, far outside the tolerance.
 #[test]
 fn the_global_scale_is_read_as_f32_not_as_the_compute_type() {
-    let scheme = packed_f32();
-    let f = fixture(&scheme);
-    let restored = round_trip_to_f16(&f, &scheme);
-
-    assert_eq!(restored.len(), f.data.len());
-    for (i, (&actual, &expected)) in restored.iter().zip(f.data.iter()).enumerate() {
-        let actual = actual.to_f32();
-        assert!(
-            (actual - expected).abs() <= 1e-2,
-            "index {i}: got {actual}, expected {expected}"
-        );
-    }
+    let num_blocks = M * N / BLOCK;
+    let scales: Vec<f32> = (0..num_blocks).map(|b| 1.0 + b as f32 * 64.0).collect();
+    Quantized.check([RoundTrip::into_f16(
+        OUTER,
+        scales,
+        |i| (i % 9) as f32 - 4.0,
+        3e-5,
+    )]);
 }
 
 /// The effective scale is a tensor magnitude times a block spread, so it reaches further down than
@@ -186,33 +187,26 @@ fn the_global_scale_is_read_as_f32_not_as_the_compute_type() {
 /// tensor with it, so this asserts against the correctly rounded product instead.
 #[test]
 fn an_effective_scale_below_f16_still_scales_an_f16_output() {
-    let scheme = packed_f32();
     let global = 1e-6;
     let block = 0.01;
     // 1e-8, under half of f16's smallest subnormal, so a narrowed scale is exactly zero.
     let effective = global * block;
 
     let num_blocks = M * N / BLOCK;
-    let f = fixture_with(&scheme, global, vec![block; num_blocks], |i| {
-        (i % 255) as f32 - 127.0
-    });
-    let restored = round_trip_to_f16(&f, &scheme);
-
     // One f16 subnormal step, which is all the room the output type leaves at this magnitude.
     let ulp = half::f16::from_bits(1).to_f32();
-
-    assert_eq!(restored.len(), f.data.len());
-    assert!(
-        restored.iter().any(|v| v.to_f32() != 0.0),
-        "every value came back zero, the effective scale {effective} was flushed"
+    let trip = RoundTrip::into_f16(
+        global,
+        vec![block; num_blocks],
+        |i| (i % 255) as f32 - 127.0,
+        ulp,
     );
-    for (i, (&actual, &expected)) in restored.iter().zip(f.data.iter()).enumerate() {
-        let actual = actual.to_f32();
-        assert!(
-            (actual - expected).abs() <= ulp,
-            "index {i}: got {actual}, expected {expected} within {ulp}"
-        );
-    }
+    // Values a flushed scale would zero: a reconstruction of zeros fails the comparison.
+    assert!(
+        trip.expected.iter().any(|&value| value.abs() > ulp),
+        "the effective scale {effective} leaves no value a flush would change"
+    );
+    Quantized.check([trip]);
 }
 
 /// ue4m3 inner scales under an f32 global scale, the configuration the level exists for: one byte
@@ -290,6 +284,52 @@ fn ue4m3_block_scales_with_an_f32_global_scale_round_trip() {
         assert!(
             (actual - expected).abs() <= tolerance,
             "index {i}: got {actual}, expected {expected}"
+        );
+    }
+}
+
+/// A coarser level of one scale a row, over two blocks a row: each row's values come back under
+/// their own row's coarser scale, not the first row's.
+#[test]
+fn each_row_reads_its_own_coarser_scale() {
+    let client = cubecl::test_device().client();
+    let (rows, cols) = (4, 2 * BLOCK);
+    let shape = shape![rows, cols];
+    let row = BlockSize::with_rest(&[BlockExtent::WholeAxis], BlockExtent::VALUE);
+    let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)).with_levels([
+        BlockScale::per_block([BLOCK as u8], ScaleDtype::F32),
+        BlockScale::per_block(row, ScaleDtype::F32),
+    ]);
+
+    let coarser = [0.5f32, 3.0, 0.25, 7.0];
+    let finest: Vec<f32> = (0..rows * 2).map(|block| 1.0 + block as f32).collect();
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            ((col % 9) as f32 - 4.0) * coarser[row] * finest[row * 2 + col / BLOCK]
+        })
+        .collect();
+    let input = f32_tensor(&client, &data, shape.clone());
+    let finest = f32_tensor(&client, &finest, scale_shape(&scheme, &shape));
+    let coarser = f32_tensor(&client, &coarser, shape![rows, 1]);
+
+    let (values, stored, out_coarser) =
+        quantize(&client, &scheme, &input, &finest, Some(&coarser), &shape);
+    let out = dequantize(
+        &client,
+        &scheme,
+        &values,
+        &stored,
+        out_coarser.as_ref(),
+        &shape,
+        f32::elem_type_native(),
+    );
+
+    let bytes = client.read_one_unchecked_tensor(out.into_copy_descriptor());
+    for (i, (got, want)) in f32::from_bytes(&bytes).iter().zip(&data).enumerate() {
+        assert!(
+            (got - want).abs() <= want.abs() * 1e-6,
+            "{i}: {got} != {want}"
         );
     }
 }

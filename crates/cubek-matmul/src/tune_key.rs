@@ -3,7 +3,7 @@ use cubecl::{
     client::Client,
     ir::ElemType,
     quant::scheme::QuantScheme,
-    tune::anchor,
+    tune::Anchor,
     zspace::{Shape, Strides, Tiling, metadata::Metadata},
 };
 use cubek_std::{MatmulProblemSize, MatrixLayout, launch::tma::stride_align_bits};
@@ -44,31 +44,54 @@ pub struct MatmulProblemDefinition {
     pub matrix_layout_lhs: MatrixBatchLayout,
     pub matrix_layout_rhs: MatrixBatchLayout,
     /// How lhs is stored: plain rows, or storage tiles, which name the stage a routine reads it
-    /// in. A packed tensor's strides are row-major over its physical dims, so nothing above
-    /// tells it from its plain twin.
+    /// in and the order it reads them in. The layout and stride factors above read physical
+    /// strides as if they were a plain matrix's, so they cannot tell a tiled tensor apart.
     pub lhs_storage: StorageTileKey,
     pub rhs_storage: StorageTileKey,
+    /// Whether automatic F32-to-TF32 conversion is allowed. Part of the persisted
+    /// key because it changes which kernels are eligible, including under fusion.
+    pub allow_tf32: bool,
 }
 
-/// How a matrix operand is stored, for the key: plain, or in `rows x cols` storage tiles.
+/// How a matrix operand is stored, for the key: plain, or in storage tiles.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub enum StorageTileKey {
     Plain,
-    Tiled { rows: usize, cols: usize },
+    Tiled {
+        /// The matrix dims' pieces under the grid, level-major (each dim's coarsest first, level by
+        /// level): `[tr, tc]` for one level of `tr x tc` tiles.
+        tile: Vec<usize>,
+        /// Every matrix piece, the grid's included, from the one that steps fastest: an index
+        /// into the level-major list. It is what tells a grid ordered down the rows, or a tile
+        /// stored a column at a time, from the row-major one.
+        order: Vec<u8>,
+    },
 }
 
 impl StorageTileKey {
-    /// Off a binding's physical shape and tiling: the innermost two dims are the storage tile.
-    fn of(shape: &Shape, tiling: Tiling) -> Self {
-        if tiling.is_tiled() {
-            let rank = shape.len();
-            StorageTileKey::Tiled {
-                rows: shape[rank - 2],
-                cols: shape[rank - 1],
-            }
-        } else {
-            StorageTileKey::Plain
+    /// Off a binding's physical shape, strides and tiling; batch dims, stored plain, are left to
+    /// the rest of the key.
+    fn of(shape: &Shape, strides: &Strides, tiling: Tiling) -> Self {
+        if !tiling.is_tiled() {
+            return StorageTileKey::Plain;
         }
+        let logical_rank = tiling
+            .logical_rank(shape.len())
+            .expect("a binding's tiling describes its own rank");
+        let dims = tiling.physical_dims(logical_rank);
+        let matrix = &dims[logical_rank - 2..];
+        let deepest = matrix.iter().map(|dim| dim.len()).max().unwrap_or(0);
+        let pieces: Vec<usize> = (0..deepest)
+            .flat_map(|level| matrix.iter().filter_map(move |dim| dim.get(level).copied()))
+            .collect();
+        // The grid is each matrix dim's coarsest piece, the first two.
+        let tile = pieces[2..]
+            .iter()
+            .map(|&physical| shape[physical])
+            .collect();
+        let mut order: Vec<u8> = (0..pieces.len() as u8).collect();
+        order.sort_by_key(|&piece| strides[pieces[piece as usize]]);
+        StorageTileKey::Tiled { tile, order }
     }
 }
 
@@ -171,8 +194,8 @@ impl MatmulAutotuneKey {
         let m = lhs_logical[ndims - 2];
         let k = lhs_logical[ndims - 1];
         let n = rhs_logical[ndims - 1];
-        let lhs_storage = StorageTileKey::of(lhs_shape, lhs_tiling);
-        let rhs_storage = StorageTileKey::of(rhs_shape, rhs_tiling);
+        let lhs_storage = StorageTileKey::of(lhs_shape, lhs_strides, lhs_tiling);
+        let rhs_storage = StorageTileKey::of(rhs_shape, rhs_strides, rhs_tiling);
 
         let matrix_layout_lhs = matrix_batch_layout(lhs_strides, lhs_scheme);
         let matrix_layout_rhs = matrix_batch_layout(rhs_strides, rhs_scheme);
@@ -193,9 +216,9 @@ impl MatmulAutotuneKey {
         // bucket shares the kernel choice benchmarked on one representative,
         // and the launch still derives the legal line size from the real
         // tensors.
-        let m_anchored = anchor(m, None, None, None);
-        let n_anchored = anchor(n, None, None, None);
-        let k_anchored = anchor(k, None, None, None);
+        let m_anchored = Anchor::default().round(m);
+        let n_anchored = Anchor::default().round(n);
+        let k_anchored = Anchor::default().round(k);
 
         let lhs_pow2_factor = match matrix_layout_lhs {
             MatrixBatchLayout::Contiguous => pow2_factor(k_anchored),
@@ -232,6 +255,7 @@ impl MatmulAutotuneKey {
             matrix_layout_rhs,
             lhs_storage,
             rhs_storage,
+            cubek_std::config::MatmulConfig::get().allow_tf32,
         );
         let analysis = MatmulAutotuneAnalysis {
             // From the anchored dims, like every derived field above: the raw
@@ -326,11 +350,11 @@ mod tests {
         assert_ne!(key(64, 128, 64), key(1, 128, 64));
     }
 
-    /// A weight packed into storage tiles has row-major strides over its physical dims, so the
-    /// layout and stride factors cannot tell it from its plain twin: the key says how it is
-    /// stored, and reads the logical dims off the tiling rather than the physical shape.
+    /// A weight stored in row-major storage tiles has row-major strides over its physical dims,
+    /// so the layout and stride factors cannot tell it from its plain twin: the key says how it
+    /// is stored, and reads the logical dims off the tiling rather than the physical shape.
     #[test]
-    fn a_packed_operand_keys_apart_from_its_plain_twin() {
+    fn a_tiled_operand_keys_apart_from_its_plain_twin() {
         let (m, k, n, tk, tn) = (64usize, 256usize, 512usize, 16usize, 32usize);
         let plain = MatmulAutotuneKey::from_parts(
             &Shape::new([m, k]),
@@ -345,7 +369,7 @@ mod tests {
             None,
             None,
         );
-        let packed = MatmulAutotuneKey::from_parts(
+        let tiled = MatmulAutotuneKey::from_parts(
             &Shape::new([m, k]),
             &Shape::new([k / tk, n / tn, tk, tn]),
             &Strides::new(&[k, 1]),
@@ -358,20 +382,69 @@ mod tests {
             None,
             None,
         );
-        assert_ne!(plain, packed);
+        assert_ne!(plain, tiled);
         assert_eq!(
-            (
-                packed.definition.m,
-                packed.definition.n,
-                packed.definition.k
-            ),
+            (tiled.definition.m, tiled.definition.n, tiled.definition.k),
             (plain.definition.m, plain.definition.n, plain.definition.k)
         );
         assert_eq!(
-            packed.definition.rhs_storage,
-            StorageTileKey::Tiled { rows: tk, cols: tn }
+            tiled.definition.rhs_storage,
+            StorageTileKey::Tiled {
+                tile: vec![tk, tn],
+                order: vec![3, 2, 1, 0],
+            }
         );
-        assert_eq!(packed.definition.lhs_storage, StorageTileKey::Plain);
+        assert_eq!(tiled.definition.lhs_storage, StorageTileKey::Plain);
+    }
+
+    /// The same buffer, its dims listed in memory order or level-major, has one key.
+    #[test]
+    fn a_layout_keys_alike_however_its_dims_are_listed() {
+        let listed = StorageTileKey::of(
+            &Shape::new([4, 8, 2, 16]),
+            &Strides::new(&[256, 32, 16, 1]),
+            Tiling::from_physical_dims(&[[0, 3], [1, 2]]).unwrap(),
+        );
+        let level_major = StorageTileKey::of(
+            &Shape::new([4, 8, 16, 2]),
+            &Strides::new(&[256, 32, 1, 16]),
+            Tiling::new(&[2, 2]).unwrap(),
+        );
+        assert_eq!(listed, level_major);
+    }
+
+    /// The same tiles with the grid ordered down the rows: the same pieces, another order, so the
+    /// two tune apart.
+    #[test]
+    fn a_grid_order_keys_apart() {
+        let (m, k, n, tk, tn) = (64usize, 256usize, 512usize, 16usize, 32usize);
+        let key = |strides: &[usize]| {
+            MatmulAutotuneKey::from_parts(
+                &Shape::new([m, k]),
+                &Shape::new([k / tk, n / tn, tk, tn]),
+                &Strides::new(&[k, 1]),
+                &Strides::new(strides),
+                Tiling::UNTILED,
+                Tiling::new(&[2, 2]).unwrap(),
+                F32,
+                F32,
+                F32,
+                None,
+                None,
+            )
+            .definition
+            .rhs_storage
+        };
+        let across = key(&[n * tk, tk * tn, tn, 1]);
+        let down = key(&[tk * tn, k * tn, tn, 1]);
+        assert_ne!(across, down);
+        assert_eq!(
+            down,
+            StorageTileKey::Tiled {
+                tile: vec![tk, tn],
+                order: vec![3, 2, 0, 1],
+            }
+        );
     }
 
     /// The transposed (`MildlyPermuted`) arm must likewise use the actual column stride. The

@@ -13,6 +13,9 @@ version.workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["std", "cubecl/default"]
 std = ["cubecl/std"]
@@ -33,6 +36,8 @@ cubek-test-utils = { workspace = true, optional = true }
 cubecl = { workspace = true }
 
 num-complex = { workspace = true, optional = true }
+
+thiserror = { workspace = true }
 
 [dev-dependencies]
 cubek-fft = { path = ".", features = ["cpu-reference"] }

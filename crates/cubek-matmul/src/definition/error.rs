@@ -3,6 +3,7 @@ use cubek_std::{InvalidConfigError, MatrixLayout};
 use std::fmt::{Debug, Display};
 
 /// Errors that can occur during the setup phase of a matmul operation.
+#[non_exhaustive]
 pub enum MatmulSetupError {
     /// A required hardware or runtime feature is not available.
     Unavailable(MatmulAvailabilityError),
@@ -15,6 +16,11 @@ pub enum MatmulSetupError {
 
     /// An error happened during launch.
     Launch(LaunchError),
+
+    /// A launch found false what its routine prepared: a bug in the routine, never a feature the
+    /// device lacks nor a problem the routine refuses.
+    #[cfg(feature = "tiled")]
+    Broken(cubecl::tile::launch::Decline),
 }
 
 impl From<LaunchError> for MatmulSetupError {
@@ -65,6 +71,9 @@ pub enum MatmulAvailabilityError {
     /// TMA (Tensor Memory Access) is not available in the runtime.
     TmaUnavailable,
 
+    /// Async copy (`cp.async`) is not available in the runtime.
+    AsyncCopyUnavailable,
+
     /// Reinterpreting memory is unsupported in the current runtime.
     ReinterpretMemoryUnavailable,
 
@@ -89,6 +98,38 @@ impl From<InvalidConfigError> for MatmulSetupError {
 impl From<VectorizationError> for MatmulSetupError {
     fn from(value: VectorizationError) -> Self {
         Self::Vectorization(value)
+    }
+}
+
+/// A launch the tile engine refused past what the device holds is a feature the device lacks, so
+/// a caller falls back as it would without the feature; a [`Broken`](cubecl::tile::launch::Decline::Broken) decline is
+/// [`MatmulSetupError::Broken`], kept as it is; any other decline is a configuration the routine
+/// cannot run.
+#[cfg(feature = "tiled")]
+impl From<cubecl::tile::launch::Decline> for MatmulSetupError {
+    fn from(decline: cubecl::tile::launch::Decline) -> Self {
+        use cubecl::tile::launch::Decline;
+        match decline {
+            Decline::CubePastDevice { units, .. } => {
+                MatmulAvailabilityError::CubeDimTooBig(CubeDim::new_1d(units)).into()
+            }
+            Decline::CubeShapePastDevice {
+                shape: (x, y, z), ..
+            } => MatmulAvailabilityError::CubeDimTooBig(CubeDim::new_3d(x, y, z)).into(),
+            Decline::GridPastDevice {
+                count: (x, y, z), ..
+            } => MatmulAvailabilityError::CubeCountTooBig(CubeCount::new_3d(x, y, z)).into(),
+            Decline::SharedMemoryPastDevice { bytes, most } => {
+                MatmulAvailabilityError::SharedMemoryTooBig {
+                    requested: bytes,
+                    available: most,
+                }
+                .into()
+            }
+            Decline::PlanesUnavailable => MatmulAvailabilityError::PlaneOpsUnavailable.into(),
+            decline if decline.is_broken() => Self::Broken(decline),
+            decline => Self::InvalidConfig(Box::new(decline)),
+        }
     }
 }
 
@@ -122,6 +163,10 @@ impl Debug for MatmulSetupError {
             }
             MatmulSetupError::Launch(err) => {
                 writeln!(f, "Unable to launch matmul with err: {err:?}")
+            }
+            #[cfg(feature = "tiled")]
+            MatmulSetupError::Broken(decline) => {
+                writeln!(f, "Unable to launch matmul because a routine is {decline}")
             }
         }
     }
@@ -177,6 +222,9 @@ impl Debug for MatmulAvailabilityError {
             }
             MatmulAvailabilityError::TmaUnavailable => {
                 writeln!(f, "TMA is not available.")
+            }
+            MatmulAvailabilityError::AsyncCopyUnavailable => {
+                writeln!(f, "Async copy is not available.")
             }
             MatmulAvailabilityError::ReinterpretMemoryUnavailable => {
                 writeln!(f, "Memory reinterpretation is not available.")

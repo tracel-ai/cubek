@@ -6,7 +6,7 @@ use cubecl::std::{
     },
 };
 use cubecl::zspace::Shape;
-use cubecl_common::quant::scheme::QuantScheme;
+use cubecl_common::quant::scheme::{BlockExtent, BlockSize, QuantScheme};
 use cubek_std::MatrixLayout;
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Global layout that uses the last two dimensions and ignores all others.
-/// Same rules as cubek-tile's `TmaDynLayout` (dyn coords); keep the two in step.
+/// Same rules as the tile DSL's `TmaDynLayout` (dyn coords); keep the two in step.
 #[derive(CubeType, CubeLaunch, Clone, Copy)]
 pub struct SimpleTmaGlobalLayout {
     #[cube(comptime)]
@@ -69,6 +69,18 @@ pub struct GlobalLayoutConfig {
     pub matrix_layout: MatrixLayout,
     pub check_row_bounds: bool,
     pub check_col_bounds: bool,
+}
+
+impl GlobalLayoutConfig {
+    /// The config of a layout that sees the matmul's view transposed: its rows are the matmul's
+    /// columns and its columns the matmul's rows, so the bounds checks swap with them.
+    pub fn transposed(self) -> Self {
+        Self {
+            check_row_bounds: self.check_col_bounds,
+            check_col_bounds: self.check_row_bounds,
+            ..self
+        }
+    }
 }
 
 impl From<GlobalMemoryConfig> for GlobalLayoutConfig {
@@ -255,23 +267,26 @@ impl GlobalLayoutLaunch {
         let scales_layout = {
             let shape = (rows as u32, cols as u32);
 
-            if scheme.num_levels() > 1 {
+            if scheme.levels().count() > 1 {
                 unimplemented!(
                     "two-level quantization is not supported by the quantized matmul, got {scheme:?}"
                 );
             }
 
-            match scheme.block_size() {
-                None => GlobalScaleLayoutArgs::PerTensor { shape },
-                Some(block_size) => {
-                    let [block_row, block_col] = block_size.as_dim();
+            let level = scheme
+                .levels()
+                .next()
+                .expect("a quantized operand's scheme should state a scale level");
+            match level.size {
+                BlockSize::TENSOR => GlobalScaleLayoutArgs::PerTensor { shape },
+                block_size => {
                     // Scales are never vectorized because we require that `block_size >= vector_size * num_quants`.
                     let scales_layout =
                         GlobalLayoutLaunch::from_handle_batched(scales, problem, 1, config);
                     GlobalScaleLayoutArgs::BlockScaled(BlockScaledLayoutLaunch::new(
                         shape,
                         scales_layout,
-                        (block_row as u32, block_col as u32),
+                        block_size.extents_in(),
                     ))
                 }
             }
@@ -320,7 +335,7 @@ impl Layout for BatchLayout {
 
     #[allow(clippy::legacy_numeric_constants)]
     fn shape(&self) -> Self::Coordinates {
-        usize::max_value()
+        usize::MAX
     }
 
     fn is_in_bounds(&self, _pos: Self::Coordinates) -> bool {
@@ -355,7 +370,7 @@ impl Layout for NoopLayout {
 
     #[allow(clippy::legacy_numeric_constants)]
     fn shape(&self) -> Self::Coordinates {
-        usize::max_value()
+        usize::MAX
     }
 
     fn is_in_bounds(&self, _pos: Self::Coordinates) -> bool {
@@ -397,7 +412,7 @@ pub struct BlockScaledLayout {
     shape: Coords2d,
     scales_layout: GlobalLayout,
     #[cube(comptime)]
-    block_size: Coords2d,
+    block_size: [BlockExtent; 2],
 }
 
 #[cube]
@@ -405,13 +420,22 @@ impl BlockScaledLayout {
     pub fn new(
         shape: Coords2d,
         scales_layout: GlobalLayout,
-        #[comptime] block_size: Coords2d,
+        #[comptime] block_size: [BlockExtent; 2],
     ) -> Self {
         BlockScaledLayout {
             shape,
             scales_layout,
             block_size,
         }
+    }
+}
+
+/// The block `position` is in along an axis its blocks reach `extent` of.
+#[cube]
+fn block_along(position: u32, #[comptime] extent: BlockExtent) -> u32 {
+    match extent {
+        BlockExtent::Values(values) => position / comptime!(values.get() as u32),
+        BlockExtent::WholeAxis => 0u32.runtime(),
     }
 }
 
@@ -431,8 +455,8 @@ impl Layout for GlobalScaleLayout {
                 } = layout.clone();
 
                 let (batch, row, col) = coords;
-                let (block_row, block_col) = block_size;
-                let (row, col) = (row / block_row, col / block_col);
+                let row = block_along(row, comptime!(block_size[0]));
+                let col = block_along(col, comptime!(block_size[1]));
                 scales_layout.to_source_pos((batch, row, col))
             }
         }

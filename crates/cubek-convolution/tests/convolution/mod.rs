@@ -1,12 +1,14 @@
-#![allow(missing_docs)]
+//! A file per routine, each against the host's passes in [`base`].
 
-pub mod basic;
+mod base;
 #[cfg(feature = "benchmarks")]
-pub mod bench_catalog;
-pub mod depthwise;
-#[cfg(feature = "extended")]
-pub mod extended;
-#[cfg(feature = "full")]
-pub mod full;
+mod bench_catalog;
+mod depthwise;
+mod direct;
+mod im2col;
+mod multi_level;
+mod split;
+mod tile;
+mod unit;
 
-pub mod launcher_strategy;
+pub(crate) use base::*;

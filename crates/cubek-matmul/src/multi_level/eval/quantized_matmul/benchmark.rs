@@ -79,19 +79,19 @@ struct QuantOperand {
 
 enum Operand {
     Float(TensorHandle),
-    Quant(QuantOperand),
+    Quant(Box<QuantOperand>),
 }
 
 impl Clone for Operand {
     fn clone(&self) -> Self {
         match self {
             Self::Float(t) => Self::Float(t.clone()),
-            Self::Quant(q) => Self::Quant(QuantOperand {
+            Self::Quant(q) => Self::Quant(Box::new(QuantOperand {
                 data: q.data.clone(),
                 scale: q.scale.clone(),
                 shape: q.shape.clone(),
                 scheme: q.scheme,
-            }),
+            })),
         }
     }
 }
@@ -122,19 +122,21 @@ struct QuantMatmulInputs {
 }
 
 pub(super) fn scales_shape(scheme: &QuantScheme, shape: &[usize]) -> Vec<usize> {
-    if scheme.num_levels() > 1 {
+    if scheme.levels().count() > 1 {
         unimplemented!("two-level quantization is not supported here, got {scheme:?}");
     }
 
-    let Some(block) = scheme.block_size() else {
-        return vec![1; shape.len()];
-    };
-
-    let block_dims = block.to_dim_vec(shape.len());
     shape
         .iter()
-        .zip(block_dims.iter())
-        .map(|(d, b)| d / (*b as usize))
+        .zip(
+            scheme
+                .levels()
+                .next()
+                .expect("a quantized operand's scheme should state a scale level")
+                .size
+                .values(shape),
+        )
+        .map(|(dim, block)| dim / block)
         .collect()
 }
 
@@ -239,13 +241,13 @@ impl Benchmark for QuantMatmulBench {
             Mode::Quant { scheme, side } => {
                 let lhs = match side {
                     QuantSide::LhsOnly | QuantSide::Both => {
-                        Operand::Quant(quantize_operand(client, lhs_float, &scheme))
+                        Operand::Quant(Box::new(quantize_operand(client, lhs_float, &scheme)))
                     }
                     QuantSide::RhsOnly => Operand::Float(lhs_float),
                 };
                 let rhs = match side {
                     QuantSide::RhsOnly | QuantSide::Both => {
-                        Operand::Quant(quantize_operand(client, rhs_float, &scheme))
+                        Operand::Quant(Box::new(quantize_operand(client, rhs_float, &scheme)))
                     }
                     QuantSide::LhsOnly => Operand::Float(rhs_float),
                 };
@@ -294,8 +296,8 @@ impl Benchmark for QuantMatmulBench {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<cubecl::benchmark::ProfileDuration, String> {
@@ -329,11 +331,8 @@ fn validate_spec(problem: &QuantizedMatmulProblem) -> Result<(), String> {
                 "{label} pack axis={last} incompatible with num_quants={nq}"
             ));
         }
-        if scheme.block_size().is_some() {
-            let scales = scales_shape(&scheme, shape);
-            if scales.contains(&0) {
-                return Err(format!("{label} block size exceeds a dim in {shape:?}"));
-            }
+        if scales_shape(&scheme, shape).contains(&0) {
+            return Err(format!("{label} block size exceeds a dim in {shape:?}"));
         }
         Ok(())
     };

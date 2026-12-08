@@ -9,22 +9,11 @@ use crate::{
     definition::{MatmulElems, MatmulSetupError},
     multi_level::{
         components::{
-            global::read::{
-                async_full_cyclic, async_full_strided,
-                async_partial_cyclic::AsyncPartialCyclicLoading,
-                async_partial_strided::AsyncPartialStridedLoading, sync_full_strided,
-                sync_full_tilewise,
-            },
-            tile::TileMatmulKind,
+            global::read::async_partial_cyclic::AsyncPartialCyclicLoading, tile::TileMatmulKind,
         },
         routines::{
             batch::{
-                double_buffering::{
-                    AsyncCyclicDoubleBufferingAlgorithm, AsyncStridedDoubleBufferingAlgorithm,
-                    CyclicDoubleBufferingAlgorithm, DoubleBufferingArgs,
-                    HybridDoubleBufferingAlgorithm, TilewiseDoubleBufferingAlgorithm,
-                    TmaDoubleBufferingAlgorithm,
-                },
+                double_buffering::{CyclicDoubleBufferingAlgorithm, DoubleBufferingArgs},
                 double_unit::DoubleUnitAlgorithm,
                 gemv_innerproduct::{
                     DoubleVecMatInnerProductAlgorithm, VecMatInnerProductAlgorithm,
@@ -41,22 +30,21 @@ use crate::{
             },
             naive::launch as launch_naive,
         },
-        tile::{ColMajorTilingOrder, RowMajorTilingOrder},
+        tile::ColMajorTilingOrder,
     },
-    routine::{BlueprintStrategy, Routine},
+    routine::BlueprintStrategy,
 };
 
 /// Returns a clone of `sel` with `args.tile_matmul` overridden to `kind` when
 /// in Inferred mode. Forced mode is left untouched since the user-supplied
 /// blueprint already carries a `tile_matmul`.
-fn stamp_kind<RC, A>(
-    sel: &BlueprintStrategy<RC, A>,
+fn stamp_kind<A>(
+    sel: &BlueprintStrategy<A>,
     kind: TileMatmulKind,
     set: impl FnOnce(&mut A::Strategy, TileMatmulKind),
-) -> BlueprintStrategy<RC, A>
+) -> BlueprintStrategy<A>
 where
-    RC: crate::multi_level::args::RuntimeConfig,
-    A: Routine<RC>,
+    A: cubek_std::legacy::Routine<Strategy: Clone, Blueprint: Clone>,
 {
     let mut sel = sel.clone();
     if let BlueprintStrategy::Inferred(args) = &mut sel {
@@ -78,119 +66,30 @@ fn set_specialized(args: &mut SpecializedStrategy, kind: TileMatmulKind) {
     args.tile_matmul = kind;
 }
 
-#[allow(clippy::type_complexity)]
 #[derive(Clone)]
 pub enum Strategy {
-    SimpleCyclicCmma(BlueprintStrategy<(), SimpleAlgorithm>),
-    SimpleCyclicMma(BlueprintStrategy<(), SimpleAlgorithm>),
-    SimpleStridedCmma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                sync_full_strided::SyncFullStridedLoading,
-                sync_full_strided::SyncFullStridedLoading,
-            >,
-        >,
-    ),
-    SimpleStridedMma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                sync_full_strided::SyncFullStridedLoading,
-                sync_full_strided::SyncFullStridedLoading,
-            >,
-        >,
-    ),
-    SimpleTilewiseCmma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                sync_full_tilewise::SyncFullTilewiseLoading<ColMajorTilingOrder>,
-                sync_full_tilewise::SyncFullTilewiseLoading<RowMajorTilingOrder>,
-            >,
-        >,
-    ),
-    SimpleTilewiseMma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                sync_full_tilewise::SyncFullTilewiseLoading<ColMajorTilingOrder>,
-                sync_full_tilewise::SyncFullTilewiseLoading<RowMajorTilingOrder>,
-            >,
-        >,
-    ),
-    SimpleAsyncStridedCmma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                async_full_strided::AsyncFullStridedLoading,
-                async_full_strided::AsyncFullStridedLoading,
-                async_full_strided::AsyncFullStridedLoading,
-            >,
-        >,
-    ),
-    SimpleAsyncStridedMma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                async_full_strided::AsyncFullStridedLoading,
-                async_full_strided::AsyncFullStridedLoading,
-                async_full_strided::AsyncFullStridedLoading,
-            >,
-        >,
-    ),
-    SimpleAsyncCyclicCmma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                async_full_cyclic::AsyncFullCyclicLoading<ColMajorTilingOrder>,
-                async_full_cyclic::AsyncFullCyclicLoading<RowMajorTilingOrder>,
-                async_full_cyclic::AsyncFullCyclicLoading<RowMajorTilingOrder>,
-            >,
-        >,
-    ),
-    SimpleAsyncCyclicMma(
-        BlueprintStrategy<
-            (),
-            SimpleAlgorithm<
-                async_full_cyclic::AsyncFullCyclicLoading<ColMajorTilingOrder>,
-                async_full_cyclic::AsyncFullCyclicLoading<RowMajorTilingOrder>,
-                async_full_cyclic::AsyncFullCyclicLoading<RowMajorTilingOrder>,
-            >,
-        >,
-    ),
-    SimpleTmaCmma(BlueprintStrategy<(), SimpleTmaAlgorithm>),
-    SimpleTmaMma(BlueprintStrategy<(), SimpleTmaAlgorithm>),
-    DoubleCyclicCmma(BlueprintStrategy<(), CyclicDoubleBufferingAlgorithm>),
-    DoubleCyclicMma(BlueprintStrategy<(), CyclicDoubleBufferingAlgorithm>),
-    DoubleTilewiseCmma(BlueprintStrategy<(), TilewiseDoubleBufferingAlgorithm>),
-    DoubleTilewiseMma(BlueprintStrategy<(), TilewiseDoubleBufferingAlgorithm>),
-    DoubleHybridCmma(BlueprintStrategy<(), HybridDoubleBufferingAlgorithm>),
-    DoubleHybridMma(BlueprintStrategy<(), HybridDoubleBufferingAlgorithm>),
-    DoubleAsyncCyclicCmma(BlueprintStrategy<(), AsyncCyclicDoubleBufferingAlgorithm>),
-    DoubleAsyncCyclicMma(BlueprintStrategy<(), AsyncCyclicDoubleBufferingAlgorithm>),
-    DoubleAsyncStridedCmma(BlueprintStrategy<(), AsyncStridedDoubleBufferingAlgorithm>),
-    DoubleAsyncStridedMma(BlueprintStrategy<(), AsyncStridedDoubleBufferingAlgorithm>),
-    DoubleTmaCmma(BlueprintStrategy<(), TmaDoubleBufferingAlgorithm>),
-    DoubleTmaMma(BlueprintStrategy<(), TmaDoubleBufferingAlgorithm>),
+    SimpleCyclicCmma(BlueprintStrategy<SimpleAlgorithm>),
+    SimpleCyclicMma(BlueprintStrategy<SimpleAlgorithm>),
+    SimpleTmaCmma(BlueprintStrategy<SimpleTmaAlgorithm>),
+    SimpleTmaMma(BlueprintStrategy<SimpleTmaAlgorithm>),
+    DoubleCyclicCmma(BlueprintStrategy<CyclicDoubleBufferingAlgorithm>),
+    DoubleCyclicMma(BlueprintStrategy<CyclicDoubleBufferingAlgorithm>),
     SpecializedCyclicCmma(
-        BlueprintStrategy<(), SpecializedAlgorithm<AsyncPartialCyclicLoading<ColMajorTilingOrder>>>,
+        BlueprintStrategy<SpecializedAlgorithm<AsyncPartialCyclicLoading<ColMajorTilingOrder>>>,
     ),
     SpecializedCyclicMma(
-        BlueprintStrategy<(), SpecializedAlgorithm<AsyncPartialCyclicLoading<ColMajorTilingOrder>>>,
+        BlueprintStrategy<SpecializedAlgorithm<AsyncPartialCyclicLoading<ColMajorTilingOrder>>>,
     ),
-    SpecializedStridedCmma(BlueprintStrategy<(), SpecializedAlgorithm<AsyncPartialStridedLoading>>),
-    SpecializedStridedMma(BlueprintStrategy<(), SpecializedAlgorithm<AsyncPartialStridedLoading>>),
-    SpecializedTmaCmma(BlueprintStrategy<(), SpecializedAlgorithm>),
-    SpecializedTmaMma(BlueprintStrategy<(), SpecializedAlgorithm>),
-    OrderedDoubleCmma(BlueprintStrategy<(), OrderedDoubleBufferingAlgorithm>),
-    OrderedDoubleMma(BlueprintStrategy<(), OrderedDoubleBufferingAlgorithm>),
-    SimpleUnit(BlueprintStrategy<(), SimpleUnitAlgorithm>),
-    DoubleUnit(BlueprintStrategy<(), DoubleUnitAlgorithm>),
-    SimpleVecMat(BlueprintStrategy<(), VecMatInnerProductAlgorithm>),
-    DoubleVecMat(BlueprintStrategy<(), DoubleVecMatInnerProductAlgorithm>),
-    GemvUnitPerpendicular(BlueprintStrategy<(), GemvUnitPerpendicularRoutine>),
-    Gemm(BlueprintStrategy<(), GemmRoutine>),
+    SpecializedTmaCmma(BlueprintStrategy<SpecializedAlgorithm>),
+    SpecializedTmaMma(BlueprintStrategy<SpecializedAlgorithm>),
+    OrderedDoubleCmma(BlueprintStrategy<OrderedDoubleBufferingAlgorithm>),
+    OrderedDoubleMma(BlueprintStrategy<OrderedDoubleBufferingAlgorithm>),
+    SimpleUnit(BlueprintStrategy<SimpleUnitAlgorithm>),
+    DoubleUnit(BlueprintStrategy<DoubleUnitAlgorithm>),
+    SimpleVecMat(BlueprintStrategy<VecMatInnerProductAlgorithm>),
+    DoubleVecMat(BlueprintStrategy<DoubleVecMatInnerProductAlgorithm>),
+    GemvUnitPerpendicular(BlueprintStrategy<GemvUnitPerpendicularRoutine>),
+    Gemm(BlueprintStrategy<GemmRoutine>),
     Naive,
 }
 
@@ -199,40 +98,12 @@ impl Display for Strategy {
         match self {
             Strategy::SimpleCyclicCmma(s) => write!(f, "matmul_simple_cyclic_cmma{}", s),
             Strategy::SimpleCyclicMma(s) => write!(f, "matmul_simple_cyclic_mma{}", s),
-            Strategy::SimpleStridedCmma(s) => write!(f, "matmul_simple_strided_cmma{}", s),
-            Strategy::SimpleStridedMma(s) => write!(f, "matmul_simple_strided_mma{}", s),
-            Strategy::SimpleTilewiseCmma(s) => write!(f, "matmul_simple_tilewise_cmma{}", s),
-            Strategy::SimpleTilewiseMma(s) => write!(f, "matmul_simple_tilewise_mma{}", s),
-            Strategy::SimpleAsyncStridedCmma(s) => {
-                write!(f, "matmul_simple_async_strided_cmma{}", s)
-            }
-            Strategy::SimpleAsyncStridedMma(s) => write!(f, "matmul_simple_async_strided_mma{}", s),
-            Strategy::SimpleAsyncCyclicCmma(s) => write!(f, "matmul_simple_async_cyclic_cmma{}", s),
-            Strategy::SimpleAsyncCyclicMma(s) => write!(f, "matmul_simple_async_cyclic_mma{}", s),
             Strategy::SimpleTmaCmma(s) => write!(f, "matmul_simple_tma_cmma{}", s),
             Strategy::SimpleTmaMma(s) => write!(f, "matmul_simple_tma_mma{}", s),
             Strategy::DoubleCyclicCmma(s) => write!(f, "matmul_double_cyclic_cmma{}", s),
             Strategy::DoubleCyclicMma(s) => write!(f, "matmul_double_cyclic_mma{}", s),
-            Strategy::DoubleTilewiseCmma(s) => write!(f, "matmul_double_tilewise_cmma{}", s),
-            Strategy::DoubleTilewiseMma(s) => write!(f, "matmul_double_tilewise_mma{}", s),
-            Strategy::DoubleHybridCmma(s) => write!(f, "matmul_double_hybrid_cmma{}", s),
-            Strategy::DoubleHybridMma(s) => write!(f, "matmul_double_hybrid_mma{}", s),
-            Strategy::DoubleAsyncCyclicCmma(s) => {
-                write!(f, "matmul_double_async_cyclic_cmma{}", s)
-            }
-            Strategy::DoubleAsyncCyclicMma(s) => write!(f, "matmul_double_async_cyclic_mma{}", s),
-            Strategy::DoubleAsyncStridedCmma(s) => {
-                write!(f, "matmul_double_async_strided_cmma{}", s)
-            }
-            Strategy::DoubleAsyncStridedMma(s) => write!(f, "matmul_double_async_strided_mma{}", s),
-            Strategy::DoubleTmaCmma(s) => write!(f, "matmul_double_tma_cmma{}", s),
-            Strategy::DoubleTmaMma(s) => write!(f, "matmul_double_tma_mma{}", s),
             Strategy::SpecializedCyclicCmma(s) => write!(f, "matmul_specialized_cyclic_cmma{}", s),
             Strategy::SpecializedCyclicMma(s) => write!(f, "matmul_specialized_cyclic_mma{}", s),
-            Strategy::SpecializedStridedCmma(s) => {
-                write!(f, "matmul_specialized_strided_cmma{}", s)
-            }
-            Strategy::SpecializedStridedMma(s) => write!(f, "matmul_specialized_strided_mma{}", s),
             Strategy::SpecializedTmaCmma(s) => write!(f, "matmul_specialized_tma_cmma{}", s),
             Strategy::SpecializedTmaMma(s) => write!(f, "matmul_specialized_tma_mma{}", s),
             Strategy::OrderedDoubleCmma(s) => write!(f, "matmul_ordered_double_cmma{}", s),
@@ -259,7 +130,7 @@ impl Strategy {
         dtypes: &mut MatmulElems,
     ) -> Result<(), MatmulSetupError> {
         use TileMatmulKind::{Cmma, Mma};
-        // Every routine here reads rows off its operands' strides, and would read a packed
+        // Every routine here reads rows off its operands' strides, and would read a tiled
         // buffer's tiles as rows; a storage-tiled operand rides the tiled cmma routine.
         for (name, binding) in [("lhs", lhs.data()), ("rhs", rhs.data())] {
             if binding.tiling.is_tiled() {
@@ -279,70 +150,6 @@ impl Strategy {
                 dtypes,
             ),
             Strategy::SimpleCyclicMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleStridedCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleStridedMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleTilewiseCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleTilewiseMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleAsyncStridedCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleAsyncStridedMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleAsyncCyclicCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_simple),
-                dtypes,
-            ),
-            Strategy::SimpleAsyncCyclicMma(s) => launch_tiling::launch_ref(
                 client,
                 lhs,
                 rhs,
@@ -382,86 +189,6 @@ impl Strategy {
                 &stamp_kind(s, Mma, set_double),
                 dtypes,
             ),
-            Strategy::DoubleTilewiseCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleTilewiseMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleHybridCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleHybridMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleAsyncCyclicCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleAsyncCyclicMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleAsyncStridedCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleAsyncStridedMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleTmaCmma(s) => launch_tiling::launch_ref_tma(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_double),
-                dtypes,
-            ),
-            Strategy::DoubleTmaMma(s) => launch_tiling::launch_ref_tma(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_double),
-                dtypes,
-            ),
             Strategy::SpecializedCyclicCmma(s) => launch_tiling::launch_ref(
                 client,
                 lhs,
@@ -471,22 +198,6 @@ impl Strategy {
                 dtypes,
             ),
             Strategy::SpecializedCyclicMma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Mma, set_specialized),
-                dtypes,
-            ),
-            Strategy::SpecializedStridedCmma(s) => launch_tiling::launch_ref(
-                client,
-                lhs,
-                rhs,
-                out,
-                &stamp_kind(s, Cmma, set_specialized),
-                dtypes,
-            ),
-            Strategy::SpecializedStridedMma(s) => launch_tiling::launch_ref(
                 client,
                 lhs,
                 rhs,
@@ -512,7 +223,7 @@ impl Strategy {
             ),
             // Ordered loading carries a hard divisibility constraint on the
             // *device's* plane size (each loading plane must own a whole
-            // number of vectors per lane), so a selection recorded on one
+            // number of vectors per unit), so a selection recorded on one
             // device (or under an older selector) can be invalid on
             // another. The entry stays reliable by degrading to the universal
             // unit kernel on an invalid config, like the gemv/gemm routines

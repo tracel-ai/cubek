@@ -4,254 +4,166 @@
 //! against a representative shape; that is enough to catch selector regressions
 //! without blowing up compile time.
 
-use cubek_matmul::multi_level::Strategy as MultiLevel;
+use cubecl::prelude::*;
+use cubek_matmul::{
+    definition::MatmulElems,
+    multi_level::{Strategy as MultiLevel, definition::adjust_dtypes},
+};
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
-use crate::harness::{client, f16_elems, square, test_matmul_strategy};
+use crate::matmul::{ByStrategy, Declines, F16, F32, Product};
 
 #[test]
 fn simple_cyclic_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleCyclicCmma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::SimpleCyclicCmma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
+}
+
+/// A small f32 problem runs rather than declining: a routine that runs at 37 rows also runs at 32,
+/// since autotune buckets the two together. Asserted as executed on a device with cmma, where the
+/// default test policy would accept the decline; reported as skipped on one without. A device
+/// can offer cmma for narrower types only: Vulkan on NVIDIA has f16 and bf16 but no f32 or tf32.
+#[test]
+fn simple_cyclic_cmma_runs_a_small_f32_problem() {
+    let client = cubecl::test_device().client();
+    let mut dtypes = MatmulElems::from_single_dtype(f32::elem_type_native());
+    adjust_dtypes(&client, &mut dtypes, true);
+    let offered = client.properties().features.matmul.cmma.iter().any(|cfg| {
+        cfg.a_type == dtypes.lhs_register
+            && cfg.b_type == dtypes.rhs_register
+            && cfg.cd_type == dtypes.acc_register
+    });
+    if !offered {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device offers no cmma instruction for an f32 matmul".to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let cmma = ByStrategy::new(
+        MultiLevel::SimpleCyclicCmma(Default::default()),
+        Declines::Never,
+    );
+    cmma.check([Product::of(F32).m(32).n(32).k(64).in_eighths()]);
 }
 
 #[test]
 fn simple_cyclic_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleCyclicMma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::SimpleCyclicMma(Default::default()),
+        Declines::AsItStates,
     );
-}
-
-#[test]
-fn simple_strided_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleStridedCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_strided_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleStridedMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_tilewise_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleTilewiseCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_tilewise_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleTilewiseMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_async_strided_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleAsyncStridedCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_async_strided_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleAsyncStridedMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_async_cyclic_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleAsyncCyclicCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn simple_async_cyclic_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SimpleAsyncCyclicMma(Default::default()).into(),
-    );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn double_cyclic_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleCyclicCmma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::DoubleCyclicCmma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn double_cyclic_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleCyclicMma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::DoubleCyclicMma(Default::default()),
+        Declines::AsItStates,
     );
-}
-
-#[test]
-fn double_tilewise_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleTilewiseCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_tilewise_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleTilewiseMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_hybrid_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleHybridCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_hybrid_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleHybridMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_async_cyclic_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleAsyncCyclicCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_async_cyclic_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleAsyncCyclicMma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_async_strided_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleAsyncStridedCmma(Default::default()).into(),
-    );
-}
-
-#[test]
-fn double_async_strided_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::DoubleAsyncStridedMma(Default::default()).into(),
-    );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn specialized_cyclic_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SpecializedCyclicCmma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::SpecializedCyclicCmma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn specialized_cyclic_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SpecializedCyclicMma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::SpecializedCyclicMma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
+/// The specialized routine loads on its load-only planes whatever load flows a forced blueprint
+/// carries. Regression for a blueprint left at the default flows: the cube was sized for
+/// load-only planes while the stages and readers expected the compute planes to load, so part of
+/// every stage was never loaded. Two compute planes per stage leave a stage the load-only plane
+/// covers only if the flows agree.
 #[test]
-fn specialized_strided_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SpecializedStridedCmma(Default::default()).into(),
-    );
-}
+fn specialized_cyclic_cmma_runs_a_forced_blueprint_with_default_load_flows() {
+    use cubek_matmul::{
+        multi_level::{
+            PartitionSize, StageSize,
+            components::{stage::PartitionBuffering, tile::TileMatmulKind},
+            definition::{BatchMatmulBlueprint, TilingScheme},
+        },
+        routine::BlueprintStrategy,
+    };
 
-#[test]
-fn specialized_strided_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::SpecializedStridedMma(Default::default()).into(),
+    let client = cubecl::test_device().client();
+    let product = Product::of(F16).m(256).n(256).k(256);
+    let tiling_scheme = TilingScheme::builder()
+        .with_tile_size((16, 16, 16).into())
+        .with_partition_size(PartitionSize { m: 1, n: 1, k: 1 })
+        .with_stage_size(StageSize { m: 2, n: 1, k: 1 })
+        .build()
+        .unwrap();
+    let blueprint = BatchMatmulBlueprint::builder(
+        TileMatmulKind::Cmma,
+        tiling_scheme,
+        client.properties().hardware.plane_size_max,
+        &product.problem(),
+    )
+    .partition_buffering(PartitionBuffering::Single)
+    .build();
+    let forced = ByStrategy::new(
+        MultiLevel::SpecializedCyclicCmma(BlueprintStrategy::Forced(blueprint)),
+        Declines::AsItStates,
     );
+    forced.check([product]);
 }
 
 #[test]
 fn ordered_double_cmma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::OrderedDoubleCmma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::OrderedDoubleCmma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn ordered_double_mma() {
-    test_matmul_strategy(
-        client(),
-        square(256, f16_elems()),
-        MultiLevel::OrderedDoubleMma(Default::default()).into(),
+    let routine = ByStrategy::new(
+        MultiLevel::OrderedDoubleMma(Default::default()),
+        Declines::AsItStates,
     );
+    routine.check([Product::of(F16).m(256).n(256).k(256)]);
 }
 
 #[test]
 fn simple_cyclic_cmma_small_k_and_partial_line_width_rows_stay_correct() {
-    use crate::harness::{f32_elems, rect};
+    let cmma = ByStrategy::new(
+        MultiLevel::SimpleCyclicCmma(Default::default()),
+        Declines::AsItStates,
+    );
+    let products = [
+        Product::of(F32).m(382).n(10).k(1).in_eighths(),
+        Product::of(F32).m(382).n(10).k(3).in_eighths(),
+        Product::of(F32).m(4096).n(14).k(5).in_eighths(),
+    ];
     for _ in 0..20 {
-        for (m, n, k) in [(382, 10, 1), (382, 10, 3), (4096, 14, 5)] {
-            test_matmul_strategy(
-                client(),
-                rect(m, n, k, f32_elems()),
-                MultiLevel::SimpleCyclicCmma(Default::default()).into(),
-            );
-        }
+        cmma.check(products.clone());
     }
 }

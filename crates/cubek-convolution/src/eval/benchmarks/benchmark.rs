@@ -12,10 +12,16 @@ use cubek_matmul::{
     definition::MatmulElems,
     definition::{MatmulPrecision, MatrixPrecision},
 };
-use cubek_std::InputBinding;
+use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{RunSamples, TestInput};
 
-use crate::{ConvolutionInputs, Strategy, eval::benchmarks::problem::Conv2dProblem, launch_ref};
+use crate::{
+    ConvolutionInputs, Strategy,
+    components::ConvolutionOperation,
+    eval::benchmarks::problem::{Conv2dElement, Conv2dProblem},
+    kernels::tiled::{ConvBias, ConvRoutineKind, ConvTensors, CubeStagedConvCandidate},
+    launch_ref,
+};
 
 type LhsG<MP> = <<MP as MatmulPrecision>::Lhs as MatrixPrecision>::Global;
 type LhsS<MP> = <<MP as MatmulPrecision>::Lhs as MatrixPrecision>::Stage;
@@ -28,12 +34,30 @@ pub fn bench(
     problem: &Conv2dProblem,
     num_samples: usize,
 ) -> Result<RunSamples, String> {
+    match problem.element {
+        Conv2dElement::F16 => bench_as::<half::f16>(strategy, problem, num_samples),
+        Conv2dElement::F32 => bench_as::<f32>(strategy, problem, num_samples),
+    }
+}
+
+fn bench_as<MP: MatmulPrecision>(
+    strategy: &Strategy,
+    problem: &Conv2dProblem,
+    num_samples: usize,
+) -> Result<RunSamples, String> {
     let device = cubecl::test_device();
     let client = device.client();
 
-    let bench = Conv2dBench::<half::f16> {
+    let candidate = match strategy {
+        Strategy::Tile(ConvRoutineKind::CubeStaged(Some(settings))) => Some(
+            CubeStagedConvCandidate::new(*settings, &Hardware::from_client(&client)),
+        ),
+        _ => None,
+    };
+    let bench = Conv2dBench::<MP> {
         problem: problem.clone(),
         strategy: strategy.clone(),
+        candidate,
         device,
         client,
         samples: num_samples,
@@ -51,77 +75,99 @@ pub fn bench(
 struct Conv2dBench<MP> {
     problem: Conv2dProblem,
     strategy: Strategy,
+    /// A pinned cube staged setting, launched as a caller that raced it does: prepared once for
+    /// the problem, so a sample times the launch and not the preparation.
+    candidate: Option<CubeStagedConvCandidate>,
     device: cubecl::Device,
     client: Client,
     samples: usize,
     _phantom: PhantomData<MP>,
 }
 
-fn make_uniform_4d(client: &Client, shape: [usize; 4], dtype: ElemType, seed: u64) -> TensorHandle {
-    TestInput::builder(client.clone(), Shape::new(shape))
+fn make_uniform(client: &Client, shape: &[usize], dtype: ElemType, seed: u64) -> TensorHandle {
+    TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
         .dtype(dtype)
         .uniform(seed, 0.0, 1.0)
         .generate_without_host_data()
 }
 
+impl<MP> Conv2dBench<MP> {
+    /// `inputs` launched by `candidate`, which prepared the problem on its first launch.
+    fn launch_candidate(
+        &self,
+        candidate: &CubeStagedConvCandidate,
+        inputs: ConvolutionInputs,
+        elems: MatmulElems,
+    ) -> Result<(), String> {
+        let window = self.problem.args.windows();
+        let tensors = ConvTensors::of(&self.client, inputs, &window, elems)
+            .map_err(|it| format!("{it:?}"))?;
+        candidate.launch(tensors).map_err(|it| format!("{it:?}"))
+    }
+}
+
+const NO_TRANSPOSED_FORWARD: &str = "the benchmark has no transposed forward";
+
 impl<MP: MatmulPrecision> Benchmark for Conv2dBench<MP> {
-    type Input = (TensorHandle, TensorHandle, TensorHandle);
+    type Input = (TensorHandle, TensorHandle, Option<TensorHandle>);
     type Output = ();
 
+    /// The operation's lhs and rhs, NHWC but the `[co, kh, kw, ci]` weight: the layout
+    /// `launch_ref` reads.
     fn prepare(&self) -> Self::Input {
         let client = self.device.client();
-
-        let input = make_uniform_4d(
-            &client,
-            self.problem.input_shape,
-            LhsG::<MP>::elem_type_native(),
-            0,
-        );
-        let weight = make_uniform_4d(
-            &client,
-            self.problem.weight_shape,
-            RhsG::<MP>::elem_type_native(),
-            1,
-        );
-        let bias = TestInput::builder(client.clone(), Shape::from(vec![self.problem.bias_shape]))
-            .dtype(AccG::<MP>::elem_type_native())
-            .layout(cubek_test_utils::StridedLayout::Explicit(vec![1]))
-            .uniform(2, 0.0, 1.0)
-            .generate_without_host_data();
-
-        (input, weight, bias)
+        let [lhs, rhs, out] = self.problem.shapes();
+        let bias = (self.problem.bias == ConvBias::PerChannel)
+            .then(|| make_uniform(&client, &out[3..], AccG::<MP>::elem_type_native(), 2));
+        (
+            make_uniform(&client, &lhs, LhsG::<MP>::elem_type_native(), 0),
+            make_uniform(&client, &rhs, RhsG::<MP>::elem_type_native(), 1),
+            bias,
+        )
     }
 
-    fn execute(&self, (input, weight, bias): Self::Input) -> Result<(), String> {
+    fn execute(&self, (lhs, rhs, bias): Self::Input) -> Result<(), String> {
         let client = self.device.client();
-        let [n, _, h_in, w_in] = self.problem.input_shape;
-        let [c_out, _, k_h, k_w] = self.problem.weight_shape;
-        let [s_h, s_w] = self.problem.args.stride;
-        let [p_h, p_w] = self.problem.args.padding;
-        let [d_h, d_w] = self.problem.args.dilation;
-
-        let h_out = (h_in + 2 * p_h - d_h * (k_h - 1) - 1) / s_h + 1;
-        let w_out = (w_in + 2 * p_w - d_w * (k_w - 1) - 1) / s_w + 1;
-
+        let [_, _, out] = self.problem.shapes();
         let elems = MatmulElems::new_deprecated::<MP>();
+        let out: TensorHandle = TensorHandle::empty(&client, out.to_vec(), elems.acc_global);
+        let (lhs, rhs) = (
+            InputBinding::Normal(lhs.binding(), elems.lhs_global),
+            InputBinding::Normal(rhs.binding(), elems.rhs_global),
+        );
 
-        let out: TensorHandle =
-            TensorHandle::empty(&client, vec![n, c_out, h_out, w_out], elems.acc_global);
-
-        launch_ref::<2>(
-            &self.strategy,
-            &self.client,
-            ConvolutionInputs::Forward {
-                input: InputBinding::Normal(input.binding(), elems.lhs_global),
-                weight: InputBinding::Normal(weight.binding(), elems.rhs_global),
-                bias: Some(InputBinding::Normal(bias.binding(), elems.acc_global)),
+        use ConvolutionOperation as Operation;
+        let inputs = match self.problem.operation {
+            Operation::Forward => ConvolutionInputs::Forward {
+                input: lhs,
+                weight: rhs,
+                bias: bias.map(|bias| InputBinding::Normal(bias.binding(), elems.acc_global)),
                 out: out.binding(),
             },
-            self.problem.args.clone(),
-            elems,
-        )
-        .map_err(|it| format!("{it:?}"))?;
-        Ok(())
+            Operation::BackwardData => ConvolutionInputs::BackwardData {
+                out_grad: lhs,
+                weights: rhs,
+                in_grad: out.binding(),
+            },
+            Operation::BackwardWeight => ConvolutionInputs::BackwardWeight {
+                input: lhs,
+                out_grad: rhs,
+                weight_grad: out.binding(),
+            },
+            Operation::ForwardTransposed => return Err(NO_TRANSPOSED_FORWARD.to_string()),
+        };
+
+        match &self.candidate {
+            Some(candidate) => self.launch_candidate(candidate, inputs, elems),
+            None => launch_ref::<2>(
+                &self.strategy,
+                &self.client,
+                inputs,
+                self.problem.args,
+                elems,
+            )
+            .map_err(|it| format!("{it:?}")),
+        }
     }
 
     fn num_samples(&self) -> usize {
@@ -130,9 +176,16 @@ impl<MP: MatmulPrecision> Benchmark for Conv2dBench<MP> {
 
     fn name(&self) -> String {
         let client = self.device.client();
+        let op = match self.problem.operation {
+            ConvolutionOperation::Forward => "conv2d",
+            ConvolutionOperation::BackwardData => "conv2d-bwd-data",
+            ConvolutionOperation::BackwardWeight => "conv2d-bwd-weight",
+            ConvolutionOperation::ForwardTransposed => "conv2d-transposed",
+        };
         format!(
-            "{}-conv2d-{}-{}-{}-{}",
+            "{}-{}-{}-{}-{}-{}",
             client.name(),
+            op,
             LhsG::<MP>::elem_type_native(),
             LhsS::<MP>::elem_type_native(),
             AccR::<MP>::elem_type_native(),
@@ -141,8 +194,8 @@ impl<MP: MatmulPrecision> Benchmark for Conv2dBench<MP> {
         .to_lowercase()
     }
 
-    fn sync(&self) {
-        future::block_on(self.client.sync()).unwrap()
+    fn sync(&self) -> Result<(), String> {
+        future::block_on(self.client.sync()).map_err(|err| format!("{err}"))
     }
 
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {

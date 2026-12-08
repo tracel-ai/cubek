@@ -24,7 +24,7 @@ pub fn launch_kernel_concrete<MA: MatmulArgs<Config = ()>, A: BatchMatmulRoutine
     out: TensorBinding,
     problem: MatmulProblem,
     vector_sizes: MatmulVectorSizes,
-    blueprint_strategy: &BlueprintStrategy<(), A>,
+    blueprint_strategy: &BlueprintStrategy<A>,
     dtypes: &mut MatmulElems,
 ) -> Result<(), MatmulSetupError>
 where
@@ -43,6 +43,10 @@ where
     let device_settings = A::device_settings(client, view_vector_sizes);
     let expand_info = A::expand_blueprint(&problem, &device_settings, blueprint_strategy)?;
     let launch_info = A::prepare(&problem, &device_settings, expand_info)?;
+
+    // Argument factories (notably TMA descriptors) must use the same resolved
+    // types as the kernel, including automatic F32-to-TF32 selection.
+    *dtypes = launch_info.dtypes.clone();
 
     let input = <InputArg<MA> as ConcreteInputsFactory<A>>::create(
         lhs,
@@ -72,7 +76,7 @@ pub fn launch_kernel_virtual<MA: MatmulArgs, A: BatchMatmulRoutine<MA::Config>>(
     config: ConfigRuntimeArg<MA>,
     problem: MatmulProblem,
     view_vector_sizes: MatmulVectorSizes,
-    blueprint_strategy: &BlueprintStrategy<MA::Config, A>,
+    blueprint_strategy: &BlueprintStrategy<A>,
 ) -> Result<(), MatmulSetupError> {
     let device_settings = A::device_settings(client, view_vector_sizes);
     let expand_info = A::expand_blueprint(&problem, &device_settings, blueprint_strategy)?;

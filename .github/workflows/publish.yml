@@ -15,8 +15,9 @@ on:
 jobs:
   publish-cubek-random:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-random
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
@@ -24,9 +25,7 @@ jobs:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
   publish-cubek-test-utils:
-    needs:
-      - publish-cubek-tile
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-test-utils
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
@@ -35,9 +34,9 @@ jobs:
 
   publish-cubek-quant:
     needs:
-      - publish-cubek-tile
       - publish-cubek-test-utils
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+      - publish-cubek-std
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-quant
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
@@ -46,23 +45,34 @@ jobs:
 
   publish-cubek-reduce:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-reduce
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
+  publish-cubek-microkernel:
+    needs:
+      - publish-cubek-std
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
+    with:
+      crate: cubek-microkernel
+      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+
   publish-cubek-matmul:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-reduce
       - publish-cubek-quant
-      - publish-cubek-tile
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-matmul
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
@@ -75,7 +85,7 @@ jobs:
       - publish-cubek-matmul
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-convolution
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
@@ -84,13 +94,28 @@ jobs:
 
   publish-cubek-attention:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-reduce
       - publish-cubek-matmul
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-attention
+      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+
+  publish-cubek-attention-backward:
+    needs:
+      - publish-cubek-attention
+      - publish-cubek-matmul
+      - publish-cubek-microkernel
+      - publish-cubek-test-utils
+      - publish-cubek-std
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
+    with:
+      crate: cubek-attention-backward
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
@@ -99,37 +124,33 @@ jobs:
     needs:
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-fft
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
-  
+
   publish-cubek-interpolate:
     needs:
+      - publish-cubek-microkernel
       - publish-cubek-test-utils
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+      - publish-cubek-std
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-interpolate
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
-  
+
   publish-cubek-pool:
     needs:
+      - publish-cubek-microkernel
+      - publish-cubek-std
       - publish-cubek-test-utils
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-pool
-      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
-    secrets:
-      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
-
-  publish-cubek-tile:
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
-    with:
-      crate: cubek-tile
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
@@ -137,15 +158,45 @@ jobs:
   publish-cubek-std:
     needs:
       - publish-cubek-test-utils
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek-std
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
+  publish-cubek-rms-norm:
+    needs:
+      - publish-cubek-matmul
+      - publish-cubek-microkernel
+      - publish-cubek-std
+      - publish-cubek-test-utils
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
+    with:
+      crate: cubek-rms-norm
+      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+
+  publish-cubek-swiglu:
+    needs:
+      - publish-cubek-matmul
+      - publish-cubek-microkernel
+      - publish-cubek-std
+      - publish-cubek-test-utils
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
+    with:
+      crate: cubek-swiglu
+      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+
   publish-cubek:
     needs:
+      - publish-cubek-rms-norm
+      - publish-cubek-swiglu
+      - publish-cubek-microkernel
+      - publish-cubek-attention-backward
       - publish-cubek-random
       - publish-cubek-reduce
       - publish-cubek-quant
@@ -155,10 +206,9 @@ jobs:
       - publish-cubek-fft
       - publish-cubek-interpolate
       - publish-cubek-pool
-      - publish-cubek-tile
       - publish-cubek-test-utils
       - publish-cubek-std
-    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v11
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubek
       dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}

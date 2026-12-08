@@ -1,7 +1,6 @@
 //! Benchmark registry for cubek.
 
-pub use cubek_attention::eval::backward::benchmarks as attention_backward;
-pub use cubek_attention::eval::forward::benchmarks as attention;
+pub use cubek_attention_backward::eval::benchmarks as attention_backward;
 pub use cubek_convolution::eval::benchmarks as conv2d;
 pub use cubek_convolution::eval::benchmarks::depthwise;
 pub use cubek_convolution::eval::benchmarks::direct as direct_conv;
@@ -11,8 +10,6 @@ pub use cubek_matmul::eval::benchmarks::gemm;
 pub use cubek_matmul::eval::benchmarks::gemm_cpu;
 pub use cubek_matmul::multi_level::eval::gemv;
 pub use cubek_matmul::multi_level::eval::quantized_matmul;
-pub use cubek_matmul::tiled::eval::gemm_cpu_tiled;
-pub use cubek_matmul::tiled::eval::gemm_storage;
 pub use cubek_matmul::tiled::eval::split_cubes;
 pub use cubek_matmul::tiled::eval::split_k;
 pub use cubek_matmul::tiled::eval::tile_quant_stage;
@@ -31,16 +28,13 @@ pub use cubek_test_utils::{
 /// Every benchmark category compiled into this build of the registry.
 pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
     &[
-        &crate::attention::Category,
         &crate::attention_backward::Category,
         &crate::contiguous::Category,
         &crate::conv2d::Category,
         &crate::depthwise::Category,
         &crate::fft::Category,
         &crate::gemm::Category,
-        &crate::gemm_storage::Category,
         &crate::gemm_cpu::Category,
-        &crate::gemm_cpu_tiled::Category,
         &crate::gemv::Category,
         &crate::interpolate::Category,
         &crate::interpolate::CpuCategory,
@@ -48,7 +42,7 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::pool::Category,
         &crate::quantized_matmul::Category,
         &crate::random::Category,
-        &crate::reduce::Category,
+        &crate::reduce::ReduceCategory,
         &crate::split_cubes::Category,
         &crate::split_k::Category,
         &crate::tile_quant_stage::Category,
@@ -198,12 +192,16 @@ pub fn run_category(category: &dyn BenchmarkCategory) {
 }
 
 /// Generate the `fn main()` for a per-category bench file. Pass the category
-/// module name (e.g. `gemm`); the macro resolves to `$crate::gemm::Category`.
+/// module name (e.g. `gemm`); the macro resolves to `$crate::gemm::Category`, or to
+/// `$crate::reduce::ReduceCategory` given the type after the module (`reduce, ReduceCategory`).
 #[macro_export]
 macro_rules! run_bench {
     ($category:ident) => {
+        $crate::run_bench!($category, Category);
+    };
+    ($category:ident, $ty:ident) => {
         fn main() {
-            $crate::run_category(&$crate::$category::Category);
+            $crate::run_category(&$crate::$category::$ty);
         }
     };
 }

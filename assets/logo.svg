@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- CubeK's mark: a capital K in deep blue, folded like a ribbon in the
+     manner of the Tracel mark and Track's t. The arm and the leg are one
+     band folding at the stem: the arm is its lit face reaching up, the leg
+     curls down into a foot, and the stem stands behind in shadow. It stands
+     on whatever is behind it, and the view box is cropped to the letter. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 6 92 96">
+  <defs>
+    <linearGradient id="band" gradientUnits="userSpaceOnUse" x1="30" y1="54" x2="86" y2="96">
+      <stop offset="0" stop-color="#0A3576"/>
+      <stop offset="0.45" stop-color="#0F4FA6"/>
+      <stop offset="1" stop-color="#1C74D4"/>
+    </linearGradient>
+    <linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="0" y1="10" x2="0" y2="98">
+      <stop offset="0" stop-color="#061B45"/>
+      <stop offset="1" stop-color="#0D3B80"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="36" y1="62" x2="80" y2="20">
+      <stop offset="0" stop-color="#0B3D86"/>
+      <stop offset="0.6" stop-color="#2F86E0"/>
+      <stop offset="1" stop-color="#A8D8FF"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M30 20 V88" stroke="url(#shadow)" stroke-width="22"/>
+    <path d="M34 58 L76 22" stroke="url(#fold)" stroke-width="22"/>
+    <path d="M34 58 L46 61 Q60 65 63 78 Q66 90 80 90 H84" stroke="url(#band)" stroke-width="22"/>
+  </g>
+</svg>

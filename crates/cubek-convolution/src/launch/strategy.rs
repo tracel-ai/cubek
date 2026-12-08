@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::definition::ConvBlueprint;
+use crate::{definition::ConvBlueprint, kernels::tiled::ConvRoutineKind, launch::UnitStrategy};
 
 /// Top-level user-facing strategy for `launch_ref`.
 ///
@@ -25,11 +25,20 @@ pub enum Strategy {
         algorithm: ConvAlgorithm,
         blueprint: ConvBlueprint,
     },
+    /// F32 register-tiled implicit convolution, for devices without a usable
+    /// accelerated matmul. It takes its own strategy because it has no tile-matmul
+    /// kind to pick, and its forced tilings span regimes autotune chooses from.
+    Unit(UnitStrategy),
+    /// The forward, the weight backward or the data backward of a convolution over any number
+    /// of spatial dims, with the channels in groups where the weight's input channels state them
+    /// (not one input and one output channel a group), as one tile contraction over a gathered
+    /// input, through the routine named. A forward bias is a vector of the output channels, in
+    /// the output's element.
+    Tile(ConvRoutineKind),
 }
 
-/// The convolution-side algorithm enum. Subsumes the previous
-/// `ReadingStrategy` axis and the Simple/Specialized split. A single value
-/// here picks one concrete `Routine` impl (see `crate::routines`).
+/// The convolution-side algorithm enum. A single value here picks one concrete
+/// `Routine` impl (see `crate::routines`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConvAlgorithm {
     SimpleSyncCyclic,
@@ -38,9 +47,6 @@ pub enum ConvAlgorithm {
     SimpleAsyncCyclic,
     SimpleAsyncStrided,
     SimpleAsyncTma,
-    SpecializedAsyncCyclic,
-    SpecializedAsyncStrided,
-    SpecializedTma,
 }
 
 impl Display for ConvAlgorithm {
@@ -52,9 +58,6 @@ impl Display for ConvAlgorithm {
             ConvAlgorithm::SimpleAsyncCyclic => "simple_async_cyclic",
             ConvAlgorithm::SimpleAsyncStrided => "simple_async_strided",
             ConvAlgorithm::SimpleAsyncTma => "simple_async_tma",
-            ConvAlgorithm::SpecializedAsyncCyclic => "specialized_async_cyclic",
-            ConvAlgorithm::SpecializedAsyncStrided => "specialized_async_strided",
-            ConvAlgorithm::SpecializedTma => "specialized_tma",
         };
         f.write_str(s)
     }
@@ -88,6 +91,8 @@ impl Display for Strategy {
                 algorithm,
                 blueprint: _,
             } => write!(f, "{algorithm}_forced"),
+            Strategy::Unit(strategy) => write!(f, "{strategy}"),
+            Strategy::Tile(routine) => write!(f, "{routine}"),
         }
     }
 }

@@ -1,0 +1,409 @@
+use crate::Hardware;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::launch::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
+use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage};
+
+/// Bits one load of a register fetch is counted to move, where the widths an operand binds at
+/// are not yet known: the widest load every target issues.
+pub const PREFETCH_LOAD_BITS: usize = 128;
+
+/// One operand's box of a stage, as the ring that holds it reads it: what a stage of it costs in
+/// shared memory, and in registers where the stages after it wait there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedOperand {
+    /// The element the stage holds it in.
+    pub element: ElemType,
+    /// Its box of one stage, over its own dimensions.
+    pub space: Space,
+    /// The dimension it is bound innermost along, which the stage's rows run along.
+    pub innermost: Dimension,
+    /// What its fill does to it on the way into the stage: what the tile's register fetch holds
+    /// of it, and whether an engine moving memory to memory can move it at all.
+    pub fill: MoveFill,
+    /// The engine that moves it into its stage, as the tile's Lowering chooses it
+    /// ([`Hardware::stage_engine`](crate::Hardware::stage_engine)).
+    pub engine: CopyEngine,
+    /// The contraction it is a factor of, where a matrix instruction's fragments read its stage:
+    /// what the tile lays such a stage out by.
+    pub contraction: Option<StagedContraction>,
+}
+
+/// The contraction a staged operand is a factor of: what the tile lays its stage out by where a
+/// matrix instruction's fragments read it ([`StageStorage::ordered_for_fragments`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedContraction {
+    /// The dimension the contraction sums the operand along.
+    pub contracted: Dimension,
+}
+
+/// 32-bit registers one unit holds while it fills its share of a stage
+/// ([`StagedOperand::fill_registers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FillRegisters {
+    /// The lines it loads, as they arrive: a decoding fill's packed words and scale words.
+    pub fetched: usize,
+    /// The values a decoding fill decodes them into before storing them, nothing for a copy.
+    pub decoded: usize,
+    /// One address per load, which a walk holding stages in registers hoists out of its loop.
+    pub addresses: usize,
+}
+
+impl FillRegisters {
+    /// This fill and `other` held by one unit at once, as a stage of two operands is filled.
+    pub fn beside(self, other: FillRegisters) -> FillRegisters {
+        FillRegisters {
+            fetched: self.fetched + other.fetched,
+            decoded: self.decoded + other.decoded,
+            addresses: self.addresses + other.addresses,
+        }
+    }
+
+    /// This fill repeated over `blocks` blocks of `K`, as a stage of several scale blocks is
+    /// filled one block's lines after another.
+    pub fn over_blocks(self, blocks: usize) -> FillRegisters {
+        FillRegisters {
+            fetched: self.fetched * blocks,
+            decoded: self.decoded * blocks,
+            addresses: self.addresses * blocks,
+        }
+    }
+
+    /// Registers held at once while the stage is decoded: its lines and what they decode into.
+    pub fn decoding(&self) -> usize {
+        self.fetched + self.decoded
+    }
+}
+
+/// How an operand's cells lie in its buffer, which the tile lays a stage of it out by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperandSource {
+    /// Each of its dimensions stored as axes of its own.
+    Direct,
+    /// Gathered by a projection, as a convolution's windows are.
+    Gathered,
+}
+
+impl StagedOperand {
+    /// An operand stored in `element` whose fill converts it only where no buffer stores
+    /// `element`, e2m1 or tf32, moved into its stage by the units until
+    /// [`moved_on`](Self::moved_on) says otherwise.
+    pub fn new(element: ElemType, space: Space, innermost: Dimension) -> Self {
+        let in_words = [FloatKind::E2M1, FloatKind::TF32]
+            .map(ElemType::Float)
+            .contains(&element);
+        Self {
+            element,
+            space,
+            innermost,
+            fill: match in_words {
+                true => MoveFill::Converted,
+                false => MoveFill::AsStored,
+            },
+            engine: CopyEngine::Units,
+            contraction: None,
+        }
+    }
+
+    /// This operand as a factor of a contraction summing it along `contracted`.
+    pub fn contracted_along(self, contracted: Dimension) -> Self {
+        Self {
+            contraction: Some(StagedContraction { contracted }),
+            ..self
+        }
+    }
+
+    /// This operand with a fill that decodes it from values of `value_bits` packed into words,
+    /// under block scales stored as packed words or a scale alone.
+    pub fn decoded_by_fill(self, value_bits: usize) -> Self {
+        Self {
+            fill: MoveFill::Decoded { value_bits },
+            ..self
+        }
+    }
+
+    /// This operand with a fill that converts it, as one rounding it to tf32 or reading it at
+    /// another element does.
+    pub fn converted_by_fill(self) -> Self {
+        Self {
+            fill: MoveFill::Converted,
+            ..self
+        }
+    }
+
+    /// This operand moved into its stage by `engine`: the TMA engine where the launch binds it as
+    /// a tensor map the tile reads.
+    pub fn filled_by(self, engine: CopyEngine) -> Self {
+        Self { engine, ..self }
+    }
+
+    /// This operand moved by the engine the tile's Lowering chooses for it on `hw`, bound as a
+    /// buffer ([`Hardware::stage_engine`]): the units where its fill converts or decodes it, the
+    /// copy engine where the device has it and its widest line is one the engine moves whole, the
+    /// units otherwise. Asked before the operands' widths are settled and with no edge known, so
+    /// it is the engine of its widest binding read inside the problem.
+    pub fn moved_on(self, hw: &Hardware) -> Self {
+        let line_bits = hw.vector_ceiling(self.element) * self.element.size_bits();
+        let source = MoveSource {
+            memory: MemoryKind::Global,
+            fill: self.fill,
+            line_bits,
+            edge: None,
+            lies_in_order: true,
+            tensor_map: None,
+        };
+        let destination = MoveDestination {
+            memory: MemoryKind::Shared,
+            space: self.space.clone(),
+            line_bits,
+            element: self.element,
+        };
+        self.filled_by(hw.stage_engine(&source, &destination))
+    }
+
+    /// The fill of a stage of `operands`, their costliest: one that decodes where any operand's
+    /// fill decodes, the first such operand's, else one that converts where any converts, else
+    /// one that copies.
+    pub fn stage_fill(operands: &[StagedOperand]) -> MoveFill {
+        let decoded = operands
+            .iter()
+            .map(|operand| operand.fill)
+            .find(|fill| matches!(fill, MoveFill::Decoded { .. }));
+        let converted = operands
+            .iter()
+            .any(|operand| operand.fill == MoveFill::Converted);
+        match (decoded, converted) {
+            (Some(fill), _) => fill,
+            (None, true) => MoveFill::Converted,
+            (None, false) => MoveFill::AsStored,
+        }
+    }
+
+    /// Whether the tile holds the stages of `operands` waiting behind the one contracted in the
+    /// units' registers, given more than one in flight: where the units fill every one of them
+    /// and its fill is one the register fetch holds, a copy or a decode. Where it holds them is
+    /// the tile's alone; this is what a kernel selection sizes shared memory by before the kernel
+    /// expands, never refusing an operand the fetch might hold.
+    pub fn held_in_registers(operands: &[StagedOperand]) -> bool {
+        operands.iter().all(|operand| {
+            operand.engine == CopyEngine::Units && operand.fill != MoveFill::Converted
+        })
+    }
+
+    /// The engine of a stage of `operands` whose wait the units see: the units where they fill
+    /// any operand, else the engine of the first.
+    pub fn stage_engine(operands: &[StagedOperand]) -> CopyEngine {
+        let engines = operands.iter().map(|operand| operand.engine);
+        match engines.clone().any(|engine| engine == CopyEngine::Units) {
+            true => CopyEngine::Units,
+            false => engines.into_iter().next().unwrap_or(CopyEngine::Units),
+        }
+    }
+
+    /// Elements one stage holds of it.
+    pub fn cells(&self) -> usize {
+        self.space
+            .dimensions()
+            .map(|dimension| self.space.extent(dimension))
+            .product()
+    }
+
+    /// Bytes one stage holds of it on `hw`, read from `source` and laid out as `storage`, at its
+    /// most over every width it could bind at, since the widths are not yet settled. A factor of a
+    /// contraction copied as it lies is sized as the tile lays it for the fragments that read it
+    /// ([`StageStorage::bytes_read_by_fragments`]).
+    pub fn bytes(&self, hw: &Hardware, source: OperandSource, storage: &StageStorage) -> usize {
+        let rows = self.rows();
+        let row = self.space.extent(self.innermost);
+        let bits = self.element.size_bits();
+        let read_by_fragments = self.contraction.filter(|_| self.fill == MoveFill::AsStored);
+        let laid = |width: usize| match read_by_fragments {
+            Some(contraction) => storage.bytes_read_by_fragments(
+                &FactorStage {
+                    space: rows.clone(),
+                    contracted: Some(contraction.contracted),
+                    elem_bits: bits,
+                    vector_value_count: width,
+                    delivery: self.engine,
+                    // A fill that copies the operand as stored copies its values as they lie.
+                    source: StageSource {
+                        served: true,
+                        plain: true,
+                        own_width: true,
+                        memory: true,
+                        direct: source == OperandSource::Direct,
+                    },
+                },
+                &hw.target.mma,
+            ),
+            None => storage.bytes(&rows, width, bits),
+        };
+        self.widths(hw)
+            .filter(|&width| row.is_multiple_of(width) && (width * bits).is_multiple_of(8))
+            .map(laid)
+            .max()
+            .expect("a row holds whole bytes")
+    }
+
+    /// Its box with the dimension it is bound innermost along last, which the stage's rows run
+    /// along.
+    fn rows(&self) -> Space {
+        let dimensions: Vec<(Dimension, usize)> = self
+            .space
+            .dimensions()
+            .filter(|&dimension| dimension != self.innermost)
+            .chain([self.innermost])
+            .map(|dimension| (dimension, self.space.extent(dimension)))
+            .collect();
+        Space::new(&dimensions)
+    }
+
+    /// What one of `units` units holds while it fills its share of one stage of it, each load a
+    /// line of [`PREFETCH_LOAD_BITS`] of the element its stage holds, as the tile's register
+    /// fetch counts them: the lines it loads (a decoding fill's packed words and the word of each
+    /// line's block scale); what a decoding fill turns them into, every line at once before it
+    /// stores them; and the address of each load, two a line for a decoding fill, whose words and
+    /// scale word load apart. Nothing for an engine that moves memory to memory, which holds no
+    /// line in a unit's registers.
+    pub fn fill_registers(&self, units: usize) -> FillRegisters {
+        if self.engine != CopyEngine::Units {
+            return FillRegisters::default();
+        }
+        let bits = self.element.size_bits();
+        let width = (PREFETCH_LOAD_BITS / bits).max(1);
+        // Each unit takes its turn over the stage's lines, the last turn ragged.
+        let turns = self.cells().div_ceil(width).div_ceil(units.max(1));
+        let lines = (turns * width * bits).div_ceil(u32::BITS as usize);
+        match self.fill {
+            MoveFill::Decoded { value_bits } => FillRegisters {
+                fetched: turns * ((width * value_bits).div_ceil(u32::BITS as usize) + 1),
+                decoded: lines,
+                addresses: 2 * turns,
+            },
+            MoveFill::AsStored | MoveFill::Converted => FillRegisters {
+                fetched: lines,
+                decoded: 0,
+                addresses: turns,
+            },
+        }
+    }
+
+    /// Every width it could bind at on `hw`: the powers of two up to the widest line `hw` reads.
+    fn widths(&self, hw: &Hardware) -> impl Iterator<Item = usize> {
+        (0..=hw.vector_ceiling(self.element).ilog2()).map(|power| 1 << power)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices;
+    use crate::matmul_dimensions::{K, M};
+
+    fn operand(fill: MoveFill) -> StagedOperand {
+        StagedOperand {
+            fill,
+            ..StagedOperand::new(
+                ElemType::Float(FloatKind::F16),
+                Space::new(&[(M, 16), (K, 32)]),
+                K,
+            )
+        }
+    }
+
+    #[test]
+    fn a_stage_of_copies_is_filled_as_stored() {
+        let operands = [operand(MoveFill::AsStored), operand(MoveFill::AsStored)];
+        assert_eq!(StagedOperand::stage_fill(&operands), MoveFill::AsStored);
+    }
+
+    #[test]
+    fn a_stage_with_a_converted_operand_is_converted() {
+        let operands = [operand(MoveFill::AsStored), operand(MoveFill::Converted)];
+        assert_eq!(StagedOperand::stage_fill(&operands), MoveFill::Converted);
+    }
+
+    #[test]
+    fn a_decoded_operand_outweighs_a_converted_one() {
+        let decoded = MoveFill::Decoded { value_bits: 4 };
+        let operands = [operand(MoveFill::Converted), operand(decoded)];
+        assert_eq!(StagedOperand::stage_fill(&operands), decoded);
+    }
+
+    /// 512 `f16` values over 32 units, eight a 128-bit line: two loads a unit, each held whole and
+    /// addressed.
+    #[test]
+    fn a_copied_fill_holds_its_lines_and_their_addresses() {
+        let registers = operand(MoveFill::AsStored).fill_registers(32);
+        assert_eq!(
+            registers,
+            FillRegisters {
+                fetched: 2 * 4,
+                decoded: 0,
+                addresses: 2,
+            }
+        );
+    }
+
+    /// The same stage decoded from 4-bit values: each line one packed word and one scale word,
+    /// each loaded, and addressed, apart, and decoded into the line a copy would hold.
+    #[test]
+    fn a_decoded_fill_holds_its_words_what_they_decode_into_and_two_addresses_a_line() {
+        let registers = operand(MoveFill::Decoded { value_bits: 4 }).fill_registers(32);
+        assert_eq!(
+            registers,
+            FillRegisters {
+                fetched: 2 * (1 + 1),
+                decoded: 2 * 4,
+                addresses: 2 * 2,
+            }
+        );
+    }
+
+    /// An engine moving memory to memory holds no line of the fill in a unit's registers.
+    #[test]
+    fn a_fill_by_an_engine_holds_no_register() {
+        let registers = operand(MoveFill::AsStored)
+            .filled_by(CopyEngine::AsyncCopy)
+            .fill_registers(32);
+        assert_eq!(registers, FillRegisters::default());
+    }
+
+    /// The units fill a converted or decoded operand on every device, the copy engine an operand
+    /// copied as stored where the device has one, and the units where it has none.
+    #[test]
+    fn an_operand_is_moved_by_the_engine_the_tile_chooses() {
+        let decoded = operand(MoveFill::Decoded { value_bits: 4 });
+        let stored = operand(MoveFill::AsStored);
+        let h100 = devices::h100();
+        assert_eq!(decoded.clone().moved_on(&h100).engine, CopyEngine::Units);
+        assert_eq!(
+            operand(MoveFill::Converted).moved_on(&h100).engine,
+            CopyEngine::Units
+        );
+        assert_eq!(stored.clone().moved_on(&h100).engine, CopyEngine::AsyncCopy);
+        assert_eq!(
+            stored.moved_on(&devices::strix_halo()).engine,
+            CopyEngine::Units
+        );
+    }
+
+    /// The tile holds stages waiting behind the contracted one in registers only where the units
+    /// fill every operand and none is converted.
+    #[test]
+    fn stages_are_held_in_registers_only_where_the_units_copy_or_decode_every_operand() {
+        let decoded = operand(MoveFill::Decoded { value_bits: 4 });
+        let stored = operand(MoveFill::AsStored);
+        assert!(StagedOperand::held_in_registers(&[
+            stored.clone(),
+            decoded.clone()
+        ]));
+        assert!(!StagedOperand::held_in_registers(&[
+            stored.clone(),
+            operand(MoveFill::Converted)
+        ]));
+        assert!(!StagedOperand::held_in_registers(&[
+            stored.filled_by(CopyEngine::AsyncCopy),
+            decoded
+        ]));
+    }
+}

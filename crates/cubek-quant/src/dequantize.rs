@@ -1,20 +1,17 @@
 #![allow(missing_docs)] // pub cube modules
 
-use cubecl::{
-    calculate_cube_count_elemwise,
-    ir::{ElemType, types::Fp8Format},
-    post_processing::minifloat::fp8_bits_to_f32,
-};
+use crate::scale::inner_level;
+use cubecl::{calculate_cube_count_elemwise, ir::ElemType};
 use cubecl::{features::TypeUsage, tensor_vector_size_parallel};
 use cubecl::{prelude::*, std::tensor::layout::linear::LinearViewMut};
 
 use crate::{
     layout::{ScalesView, scales_view},
-    scale::{Scales, split_levels},
-    scheme::{QuantMode, QuantScheme, QuantStore, QuantValue},
+    scale::{CoarserScale, Scales, split_levels},
+    scheme::{QuantScheme, QuantStore, QuantValue},
     utils::packed_storage_elem,
 };
-use cubecl::std::quant::{check_scale_bindings, fp4::e2m1_bits_to_float};
+use cubecl::std::quant::{check_scale_bindings, unpack_cast_u32};
 use cubecl::std::tensor::{
     View,
     layout::linear::{LinearView, linear_view},
@@ -34,7 +31,7 @@ pub fn dequantize_symmetric_packed_values<
 >(
     position: usize,
     values: &View<Vector<QI, NQ>, usize>,
-    scales: &Scales<'_, FS>,
+    scales: &Scales<'_, '_, FS>,
     #[comptime] scheme: QuantScheme,
 ) -> Array<Vector<F, NF>> {
     dequantize_symmetric_packed_value_at::<F, NF, FS, QI, NQ>(
@@ -59,7 +56,7 @@ pub fn dequantize_symmetric_packed_value_at<
 >(
     position: usize,
     values: Vector<QI, NQ>,
-    scales: &Scales<'_, FS>,
+    scales: &Scales<'_, '_, FS>,
     #[comptime] scheme: QuantScheme,
 ) -> Array<Vector<F, NF>> {
     dequantize_symmetric_packed_value::<F, NF, FS, QI, NQ>(values, scales, position, scheme)
@@ -78,7 +75,7 @@ pub fn dequantize_symmetric_packed_value<
     NQ: Size,
 >(
     values: Vector<QS, NQ>,
-    scales: &Scales<'_, FS>,
+    scales: &Scales<'_, '_, FS>,
     position: usize,
     #[comptime] scheme: QuantScheme,
 ) -> Array<Vector<F, NF>> {
@@ -88,7 +85,11 @@ pub fn dequantize_symmetric_packed_value<
 
     #[unroll]
     for i in 0..vector_size_values {
-        let floats = unpack_q::<F, NF, QS>(values.extract(i), scheme.value, scheme.store);
+        let floats = unpack_cast_u32::<F, Const<1>, NF>(
+            Vector::cast_from(values.extract(i)),
+            ComptimeOption::new_None(),
+            scheme,
+        );
         let scale = scales.read((position * vector_size_values) + i * num_quants);
         tmp[i] = scale.dequantize_symmetric::<F, NF>(floats);
     }
@@ -96,79 +97,11 @@ pub fn dequantize_symmetric_packed_value<
     tmp
 }
 
-/// Unpack a quantized integer into a vector of floating-point values, according to the specified quantization input type.
-///
-/// This handles types where multiple quantized values are packed into a single integer (the stored quantization type).
-#[allow(clippy::explicit_counter_loop)]
-#[cube]
-fn unpack_q<F: Float, NF: Size, QS: Int>(
-    value: QS,
-    #[comptime] quant: QuantValue,
-    #[comptime] store: QuantStore,
-) -> Vector<F, NF> {
-    let size_quant = quant.size_bits();
-    let size_store = store.size_bits(&quant);
-    let num_quant = size_store / size_quant;
-
-    let mask = QS::from_int((1 << size_quant) - 1);
-
-    // The raw fields, before anything decides what they mean.
-    let mut fields = Vector::<u32, NF>::empty();
-    #[unroll]
-    for position in 0..num_quant {
-        let offset = QS::cast_from(position * size_quant);
-        fields.insert(position, u32::cast_from((value >> offset) & mask));
-    }
-
-    match quant {
-        // A field is a minifloat *code*, not a small signed integer — `e2m1` disagrees with one on
-        // every magnitude below 2, and `e4m3` reads its own top half as negative. Decoded in
-        // software so the read lowers on every backend rather than only where the conversion
-        // intrinsic exists. Mirrors `encode_minifloat` in `quantize.rs`.
-        QuantValue::E2M1 => e2m1_bits_to_float::<F, NF>(fields),
-        QuantValue::E4M3 => Vector::cast_from(fp8_bits_to_f32::<NF>(fields, Fp8Format::E4M3)),
-        QuantValue::E5M2 => Vector::cast_from(fp8_bits_to_f32::<NF>(fields, Fp8Format::E5M2)),
-        QuantValue::Q8F
-        | QuantValue::Q8S
-        | QuantValue::Q4F
-        | QuantValue::Q4S
-        | QuantValue::Q2F
-        | QuantValue::Q2S => integer_fields_to_float::<F, NF>(fields, num_quant, size_quant),
-    }
-}
-
-/// Read each field as a two's complement integer of `size_quant` bits, which for the integer
-/// formats is both the code and the magnitude it stands for.
-#[cube]
-fn integer_fields_to_float<F: Float, NF: Size>(
-    fields: Vector<u32, NF>,
-    #[comptime] num_quant: usize,
-    #[comptime] size_quant: usize,
-) -> Vector<F, NF> {
-    let sign_bit = 1u32 << (size_quant - 1);
-    let two_pow_n = 1 << size_quant;
-
-    let mut output = Vector::empty();
-    #[unroll]
-    for position in 0..num_quant {
-        let raw = fields.extract(position);
-
-        // Branchless two's complement conversion
-        // If raw >= 2^(n-1), then result = raw - 2^n
-        let raw_i32 = i32::cast_from(raw);
-        let is_negative = i32::cast_from(raw >= sign_bit); // 1 if negative, 0 if positive
-        let signed_value = raw_i32 - (is_negative * two_pow_n);
-
-        output.insert(position, F::cast_from(signed_value));
-    }
-    output
-}
-
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn dequantize_symmetric_packed_kernel<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
     input: LinearView<'_, Vector<QS, NQ>>,
     scales: ScalesView<'_, FS>,
-    global: ComptimeOption<LinearView<'_, f32>>,
+    coarser: ComptimeOption<ScalesView<'_, f32>>,
     mut output: LinearViewMut<'_, Vector<F, NF>>,
     #[comptime] scheme: QuantScheme,
     #[define(F, FS, QS)] _dtypes: [ElemType; 3],
@@ -187,7 +120,7 @@ fn dequantize_symmetric_packed_kernel<F: Float, NF: Size, FS: Numeric, QS: Int, 
     let values = input.read(ABSOLUTE_POS);
     let packed_pos = ABSOLUTE_POS * scheme.num_quants();
 
-    let scales = Scales::<FS>::new(&scales, global);
+    let scales = Scales::<FS>::new(scales, coarser);
     let out =
         dequantize_symmetric_packed_value::<F, NF, FS, QS, NQ>(values, &scales, packed_pos, scheme);
 
@@ -201,7 +134,7 @@ fn dequantize_symmetric_packed_kernel<F: Float, NF: Size, FS: Numeric, QS: Int, 
 fn dequantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
     input: LinearView<'_, Vector<Q, N>>,
     scale: ScalesView<'_, FS>,
-    global: ComptimeOption<LinearView<'_, f32>>,
+    coarser: ComptimeOption<ScalesView<'_, f32>>,
     mut output: LinearViewMut<'_, Vector<F, N>>,
     #[define(F, FS, Q)] _dtypes: [ElemType; 3],
 ) {
@@ -210,7 +143,7 @@ fn dequantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric
     }
 
     let native_packing = Q::packing_factor();
-    let scales = Scales::<FS>::new(&scale, global);
+    let scales = Scales::<FS>::new(scale, coarser);
     // Absolute pos is the logical position the scale is looked up by, not a layout index
     let scale = scales.read(ABSOLUTE_POS * input.vector_size() * native_packing);
 
@@ -232,8 +165,8 @@ pub fn launch_ref(
 ) -> Result<(), LaunchError> {
     check_scale_bindings(scheme, scales.len());
 
-    let scale_dtype: ElemType = ElemType::from_scale_dtype(scheme.scale_dtype());
-    let (scale, global) = split_levels(scales);
+    let scale_dtype: ElemType = ElemType::from_scale_dtype(inner_level(scheme).dtype);
+    let (scale, coarser) = split_levels(scales);
 
     match scheme {
         QuantScheme {
@@ -244,7 +177,7 @@ pub fn launch_ref(
             input,
             *scheme,
             scale,
-            global,
+            coarser,
             output,
             output_dtype,
             scale_dtype,
@@ -266,7 +199,7 @@ pub fn launch_ref(
                 input,
                 *scheme,
                 scale,
-                global,
+                coarser,
                 output,
                 output_dtype,
                 scale_dtype,
@@ -288,7 +221,7 @@ fn dequantize_packed(
     input: TensorBinding,
     scheme: QuantScheme,
     scale: TensorBinding,
-    global: Option<TensorBinding>,
+    coarser: Option<TensorBinding>,
     output: TensorBinding,
     output_dtype: ElemType,
     scale_dtype: ElemType,
@@ -321,9 +254,8 @@ fn dequantize_packed(
     match scheme {
         QuantScheme {
             store: QuantStore::PackedU32(_),
-            mode: QuantMode::Symmetric,
             ..
-        } => unsafe {
+        } if !scheme.value.is_index() => unsafe {
             dequantize_symmetric_packed_kernel::launch_unchecked(
                 client,
                 cube_count,
@@ -332,8 +264,8 @@ fn dequantize_packed(
                 vector_size_out,
                 vector_size_in,
                 linear_view(input.clone()),
-                scales_view(input, scale, 1, &scheme),
-                global.map(linear_view).into(),
+                scales_view(input.clone(), scale, 1, &scheme, inner_level(&scheme).size),
+                CoarserScale::view(input, coarser, &scheme).into(),
                 linear_view(output),
                 scheme,
                 [output_dtype, scale_dtype, input_dtype],
@@ -351,7 +283,7 @@ fn dequantize_native(
     input: TensorBinding,
     scheme: QuantScheme,
     scale: TensorBinding,
-    global: Option<TensorBinding>,
+    coarser: Option<TensorBinding>,
     output: TensorBinding,
     output_dtype: ElemType,
     scale_dtype: ElemType,
@@ -373,10 +305,9 @@ fn dequantize_native(
 
     match scheme {
         QuantScheme {
-            mode: QuantMode::Symmetric,
             store: QuantStore::Native,
             ..
-        } => {
+        } if !scheme.value.is_index() => {
             let address_type = input
                 .required_address_type(input_dtype.size())
                 .max(scale.required_address_type(scale_dtype.size()))
@@ -390,8 +321,8 @@ fn dequantize_native(
                     address_type,
                     vector_size,
                     linear_view(input.clone()),
-                    scales_view(input, scale, 1, &scheme),
-                    global.map(linear_view).into(),
+                    scales_view(input.clone(), scale, 1, &scheme, inner_level(&scheme).size),
+                    CoarserScale::view(input, coarser, &scheme).into(),
                     linear_view(output),
                     [output_dtype, scale_dtype, input_dtype],
                 )

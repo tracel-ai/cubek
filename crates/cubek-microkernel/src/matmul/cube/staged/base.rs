@@ -1,0 +1,1539 @@
+use crate::matmul::MatmulBlocks;
+use crate::matmul::cube::{
+    CubeStagedFill, CubeStagedFillingDecline, CubeStagedMicrokernelSettings, CubeStagedStore,
+    CubeStagedWalk, CubeStagedWgmmaDecline, MatmulCubeSpace, MatmulPlaneLayout,
+};
+use crate::matmul::plane::{
+    PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+};
+use crate::matmul::{
+    MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
+    MatmulOperands, MatmulRead, MatmulStage, MatmulStagingCount, MatmulWorkItem,
+};
+use core::num::NonZeroUsize;
+use cubecl::cmma::MatrixLayout;
+use cubecl::ir::ElemType;
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::space::ComputeScope;
+use cubecl::tile::space::Coverage;
+use cubecl::tile::stage::{Pipelining, RingShape, StagedOperands};
+use cubecl::tile::{BaseRegion, Dimension, FragmentSource, Levels, Scratch, Space, StageStorage};
+use cubek_std::Hardware;
+use cubek_std::layout::BindingOrder;
+use cubek_std::layout::stored::{BlockScales, OuterScale, Packing};
+use cubek_std::matmul_dimensions::{K, KB, M, N};
+use cubek_std::microkernel::{
+    CubePlanes, FillRegisters, KernelEstimate, Microkernel, RingRoom, StageLayout, StagedOperand,
+};
+
+/// A box of the output one cube owns: it stages the box's rows of the lhs and columns of the rhs
+/// a step of `K` at a time, and its planes each run a [`PlaneFragmentMicrokernel`] out of every
+/// stage.
+///
+/// Its planes lie over the box along `m` and `n`, each owning a tile of it: independent work,
+/// sharing nothing but the stage the cube fills for all of them. They may also lie along `K`,
+/// each contracting its own slice of every step of the same tile, their partials merged in
+/// shared memory: the cube's planes splitting `K` ([`CubeStagedDrain`]).
+///
+/// Its settings, with the plane's settings replaced by the plane microkernel the hardware
+/// settled. The scratch and the ring are the settings' requests until it is resolved against the
+/// box a routine places it in ([`resolve`](Self::resolve)). Who fills its stages and who stores
+/// its box are the routine's structure: [`candidates`](Microkernel::candidates) fill by the units
+/// and store by the fragments, and a routine of another engine sets its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeStagedMicrokernel {
+    /// What each of its planes runs.
+    pub plane: PlaneFragmentMicrokernel,
+    /// Its planes along `m` and `n`, each owning its own tile of the box.
+    pub planes: MatmulPlaneLayout,
+    /// Planes sharing each tile, each on its own slice of every step of `K`.
+    pub planes_along_k: NonZeroUsize,
+    /// The window each plane's fragments bounce through where they cannot land on their own.
+    pub scratch: Scratch,
+    /// The inputs it stages, its planes reading the other where it lies.
+    pub staged: StagedOperands,
+    /// Stages in flight while its planes contract one, that one included.
+    pub pipelining: Pipelining,
+    /// Who fills them: the engine the tile moves an operand copied as stored with, and the planes
+    /// set aside to fill.
+    pub fill: CubeStagedFill,
+    /// How a stage its units copy lays out the rows its fragments load
+    /// ([`CubeStagedMicrokernelSettings::stage_layout`]); the default's where a box lands it.
+    pub stage_layout: StageLayout,
+    /// Who stores its box of the output: the routine's.
+    pub store: CubeStagedStore,
+    /// What one stage spans along the contraction.
+    pub depth: CubeStagedDepth,
+    /// How its planes read each operand out of the stages.
+    pub reads: MatmulOperands<MatmulRead>,
+    /// The block-split space it planned on, every packed input at the reads it takes: the widest
+    /// its stage holds whole, where the stage is decoded ([`MatmulBlocks::within`]), or its
+    /// planes', where they read the stage as stored. `None` over float inputs.
+    pub planned: Option<MatmulBlocks>,
+}
+
+/// What one stage of a cube spans along the contraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeStagedDepth {
+    /// Its planes' steps of `K`.
+    Steps,
+    /// This many scale blocks of a packed input along `KB`, its planes' steps walking inside each
+    /// one: the stage of a product over a block-split space.
+    ScaleBlocks(NonZeroUsize),
+}
+
+/// How a cube microkernel's planes reach its output once the walk ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeStagedDrain {
+    /// One plane along `K`: each plane drains its own tile, through a scratch window where its
+    /// fragment cannot land its cells on its own.
+    EachPlane,
+    /// `planes`, at least two, along the dimension `along` the walk contracts: every plane
+    /// replaces a slot of its own in shared memory with its partial of the tile, and the cube adds
+    /// the slots cell by cell as it copies the sum out, once it has synchronized: no atomics.
+    Merged {
+        along: Dimension,
+        planes: NonZeroUsize,
+    },
+}
+
+impl CubeStagedMicrokernel {
+    /// What a packed item whose scales do not group `K` is declined with.
+    pub const UNGROUPED_K: Decline = Decline::Unserved {
+        why: "the packed staged matmul stages K a scale block at a time, and this packed input's scales do not group K",
+    };
+
+    /// What a fill that an engine moves is declined with, its planes reading an input in place: the
+    /// engine moves both inputs as they are bound for it.
+    pub const IN_PLACE_BY_ENGINE: Decline = Decline::Unserved {
+        why: "a copy engine lands every input it fills in a stage, so it reads none where it lies",
+    };
+
+    /// The microkernel `settings` ask for, its planes running `plane`, a stage spanning `depth`
+    /// along the contraction, each operand read as `reads` says.
+    pub fn new(
+        settings: &CubeStagedMicrokernelSettings,
+        plane: PlaneFragmentMicrokernel,
+        depth: CubeStagedDepth,
+        reads: MatmulOperands<MatmulRead>,
+    ) -> Self {
+        Self {
+            plane,
+            planes: settings.planes,
+            planes_along_k: settings.planes_along_k,
+            scratch: settings.scratch,
+            staged: settings.staged,
+            pipelining: settings.pipelining,
+            fill: CubeStagedFill::BY_UNITS,
+            stage_layout: settings.stage_layout,
+            store: CubeStagedStore::Fragments,
+            depth,
+            reads,
+            planned: None,
+        }
+    }
+
+    /// The packed inputs' scale block along `K`: a stage holds whole ones of each. `None` where a
+    /// packed input's scales do not group `K`, or two packed inputs group it differently.
+    pub(crate) fn block(item: &MatmulWorkItem) -> Option<usize> {
+        let space = item.blocks?;
+        let mut blocks = MatmulOperand::INPUTS
+            .into_iter()
+            .filter(|&operand| space.packings.get(operand).is_some())
+            .map(|operand| {
+                let packed = space.operand(operand);
+                match packed.scaled_along() {
+                    Some(dimension) if dimension == K => packed.grouping(K, space.k),
+                    _ => None,
+                }
+            });
+        let block = blocks.next()??;
+        blocks.all(|other| other == Some(block)).then_some(block)
+    }
+
+    /// The item its planes contract, of `item`: `item` itself where every input is float, or its
+    /// inputs read at the element its fill rounds them to; its packed inputs decoded where its
+    /// fill decodes them into the stages
+    /// ([`MatmulWorkItem::decoded`]); read as stored where it stages them as they lie
+    /// ([`MatmulWorkItem::as_stored`]).
+    pub fn contracted(&self, item: &MatmulWorkItem) -> MatmulWorkItem {
+        match (item.blocks, self.walk().decoded()) {
+            (None, None) => *item,
+            (None, Some(read)) => item.read_as(read),
+            (Some(_), Some(_)) => item.decoded(),
+            (Some(_), None) => item
+                .as_stored()
+                .expect("a microkernel staging packed inputs as they lie reads them as stored"),
+        }
+    }
+
+    /// The planes of an item it stages as it lies, a float one or one read as stored: where its
+    /// inputs may be rounded ([`MatmulWorkItem::rounded`]), first every plane on a matrix
+    /// instruction over the rounded inputs, which the units' fill decodes into its stages as it
+    /// loads them; then every plane microkernel this device offers for `item`, at the settings'
+    /// layout and requests.
+    ///
+    /// Rounded first, as the multi-level routines promote an `f32` product to tf32 where they
+    /// may: on a device whose matrix instructions take no `f32`, no exact plane runs.
+    fn as_stored_candidates(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMicrokernelSettings,
+    ) -> Vec<Self> {
+        let mut candidates = Vec::new();
+        if let Some(read) = item.rounded() {
+            let reads = MatmulOperands {
+                lhs: MatmulRead::Dequantized(read),
+                rhs: MatmulRead::Dequantized(read),
+                out: MatmulRead::AsBound,
+            };
+            candidates.extend(
+                PlaneFragmentMicrokernel::candidates(hw, &item.read_as(read), &settings.plane)
+                    .map(|plane| Self::new(settings, plane, CubeStagedDepth::Steps, reads)),
+            );
+        }
+        // A packed rhs's plane reads the stage as the rhs is stored, `K` in its blocks.
+        candidates.extend(
+            PlaneFragmentMicrokernel::candidates(hw, item, &settings.plane)
+                .map(|plane| match plane.blocks {
+                    Some(_) => plane.reading_a_stage_as_stored(),
+                    None => plane,
+                })
+                .map(|plane| {
+                    Self::new(
+                        settings,
+                        plane,
+                        CubeStagedDepth::Steps,
+                        MatmulOperands::AS_BOUND,
+                    )
+                }),
+        );
+        candidates
+    }
+
+    /// The planes over the block-split space of `item`: first those reading its packed inputs as
+    /// stored ([`MatmulWorkItem::as_stored`]), where the device has an instruction over their
+    /// values, then those on the stages they are decoded into
+    /// ([`decoding_candidates`](Self::decoding_candidates)).
+    fn candidates_in_blocks(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMicrokernelSettings,
+    ) -> Vec<Self> {
+        // A stage read as stored is one step of the instruction: deeper ones are the decoding
+        // planes' alone.
+        let one_step = settings.stage_steps.get() == 1;
+        let mut candidates: Vec<Self> = match item.as_stored() {
+            Some(stored) if one_step => Self::as_stored_candidates(hw, &stored, settings)
+                .into_iter()
+                .map(|candidate| Self {
+                    planned: candidate.plane.blocks,
+                    ..candidate
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        candidates.extend(Self::decoding_candidates(hw, item, settings));
+        candidates
+    }
+
+    /// The planes against the packed inputs of `item`, at `settings` counted in its steps: the
+    /// float product's plane microkernels on the decoded stages, the tile layer's instruction
+    /// first, one for each matrix instruction under which a step of `K`, the stage, is
+    /// whole scale blocks, each a whole number of the instruction's steps. A plane holds the
+    /// settings' steps of `M` and `N` and walks the settings' steps of `K` through each stage
+    /// ([`CubeStagedMicrokernelSettings::stage_steps`]), block by block, in the instruction's
+    /// calls ([`BaseRegion::instructions`]). The units filling each stage decode every packed input into
+    /// [`MatmulWorkItem::decoded_element`].
+    fn decoding_candidates(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMicrokernelSettings,
+    ) -> Vec<Self> {
+        // The step is planned on every packed input's finest reads, which every wider read is
+        // whole numbers of; the inputs are then read as widely as they were bound and the stage,
+        // the window its units fill, holds whole.
+        let Some(space) = item.blocks else {
+            return Vec::new();
+        };
+        let finest = space.finest();
+        let item = &item.with_blocks(finest);
+        let (block, read) = (Self::block(item), item.decoded_element());
+        let vectors = item.blocks.map(|space| {
+            space
+                .operands()
+                .vector_region(hw, &MatmulOperands::all(read))
+        });
+        block
+            .and_then(|block| {
+                PlaneFragmentMicrokernel::decoding_plane(
+                    hw,
+                    &item.decoded(),
+                    &PlaneFragmentMicrokernelSettings::DEFAULT,
+                    block,
+                )
+            })
+            .into_iter()
+            .filter_map(|plane| {
+                let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
+                let region =
+                    BaseRegion::new(vectors.as_ref()?, Space::new(&[(M, m), (N, n), (K, k)]));
+                let block = Space::new(&[(K, block?)]);
+                let blocks = region.space().count_along(K, &block)?;
+                let depth = block.count_along(K, region.instruction())?;
+                let plane = PlaneFragmentMicrokernel {
+                    settings: PlaneFragmentMicrokernelSettings {
+                        along_m: settings
+                            .plane
+                            .along_m
+                            .checked_mul(NonZeroUsize::new(region.instructions(M))?)?,
+                        along_n: settings
+                            .plane
+                            .along_n
+                            .checked_mul(NonZeroUsize::new(region.instructions(N))?)?,
+                        depth: NonZeroUsize::new(depth)?,
+                        ..plane.settings
+                    },
+                    ..plane
+                };
+                let stage_blocks = NonZeroUsize::new(blocks)?.checked_mul(settings.stage_steps)?;
+                let window = stage_blocks.get() * block.along(K);
+                Some(Self {
+                    planned: Some(space.within(window, window)?),
+                    ..Self::new(
+                        settings,
+                        plane,
+                        CubeStagedDepth::ScaleBlocks(stage_blocks),
+                        item.decoding_reads(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// How its planes reach its output: each its own tile, or merged along `K`.
+    pub(crate) fn drain(&self) -> CubeStagedDrain {
+        match self.planes_along_k.get() {
+            1 => CubeStagedDrain::EachPlane,
+            _ => CubeStagedDrain::Merged {
+                along: self.walked(),
+                planes: self.planes_along_k,
+            },
+        }
+    }
+
+    /// The dimension its walk contracts a stage at a time, which planes along `K` split: `KB` for
+    /// a stage of scale blocks, its planes' own otherwise.
+    fn walked(&self) -> Dimension {
+        match self.depth {
+            CubeStagedDepth::Steps => self.plane.walked(),
+            CubeStagedDepth::ScaleBlocks(_) => KB,
+        }
+    }
+
+    /// What the cube's step reads of this microkernel.
+    pub fn walk(&self) -> CubeStagedWalk {
+        CubeStagedWalk {
+            drain: self.drain(),
+            filling_planes: self.fill.filling_planes,
+            pipelining: self.pipelining,
+            scratch: self.scratch,
+            staged: self.staged,
+            store: self.store,
+            reads: self.reads,
+            rows_along: self.plane.settings.rows_along,
+            contracted: K,
+        }
+    }
+
+    /// What its kernel's planes load `input` of `item` from, as the tile layer states it where
+    /// the kernel opens the sum on it ([`CubeStagedWalk::open_sum`]): values its fill decodes,
+    /// packed fields or the words of a float its stages hold as another
+    /// ([`FragmentSource::Decoded`]); a float input's values as bound, as the TMA engine lands
+    /// them where it fills the stages. `None` for packed codes staged as they are stored, whose
+    /// source the scales the routine binds beside them decide.
+    fn fragment_source(
+        &self,
+        item: &MatmulWorkItem,
+        input: MatmulOperand,
+    ) -> Option<FragmentSource> {
+        let element = item.elements.get(input);
+        let packed = item
+            .blocks
+            .is_some_and(|blocks| blocks.packings.get(input).is_some());
+        let decoded = match self.reads.get(input) {
+            MatmulRead::Dequantized(read) => packed || read != element,
+            MatmulRead::AsBound => false,
+        };
+        match (decoded, packed, self.fill.engine) {
+            (true, _, _) => Some(FragmentSource::Decoded),
+            (false, true, _) => None,
+            (false, false, CopyEngine::Tma) => Some(FragmentSource::Landed(element)),
+            (false, false, _) => Some(FragmentSource::Values(element)),
+        }
+    }
+
+    /// This microkernel with its planes as the tile layer opens its kernel's sum on `item`'s
+    /// inputs, as the kernel does ([`PlaneFragmentMicrokernel::opened_on`]): the planes the tile
+    /// cuts take its pick for those sources, the others keep theirs where it is the tile's pick.
+    /// `None` where the tile picks nothing for them, or another instruction than the planes
+    /// state: the kernel would contract through another instruction than the plan sized, or find
+    /// none and fail to expand. Its planes as they are where an input's source is not stated
+    /// here: packed codes staged as they are stored.
+    pub fn summed(self, hw: &Hardware, item: &MatmulWorkItem) -> Option<Self> {
+        let source = |input| self.fragment_source(item, input);
+        let (Some(lhs), Some(rhs)) = (source(MatmulOperand::Lhs), source(MatmulOperand::Rhs))
+        else {
+            return Some(self);
+        };
+        Some(Self {
+            plane: self.plane.opened_on(hw, item, lhs, rhs)?,
+            ..self
+        })
+    }
+
+    /// How many times `operand`, an input, is read from global memory where a stage of it is read
+    /// `staged` times: once by each plane contracting it where it is not staged.
+    fn readers(&self, operand: MatmulOperand, staged: u64) -> u64 {
+        let planes = match operand {
+            MatmulOperand::Lhs => self.planes.along_n.get(),
+            _ => self.planes.along_m.get(),
+        };
+        match self.stages(operand) {
+            true => staged,
+            false => planes as u64,
+        }
+    }
+
+    /// Whether it stages `operand`, an input.
+    pub fn stages(&self, operand: MatmulOperand) -> bool {
+        operand.staged_by(self.staged)
+    }
+
+    /// Whether its planes read the input it does not stage where that input lies: not a packed one,
+    /// which only a fill decodes, nor any where the fragment API loads its fragments, off a pointer
+    /// and a stride that an input in global memory, cut short by the problem's edge or stored in
+    /// tiles, does not lie as. A microkernel staging both always does.
+    fn reads_unstaged_where_it_lies(&self, item: &MatmulWorkItem) -> bool {
+        let decoded = |operand| {
+            item.blocks
+                .is_some_and(|blocks| blocks.packings.get(operand).is_some())
+                || self.reads.get(operand) != MatmulRead::AsBound
+        };
+        let units_load = matches!(self.plane.instruction, PlaneFragmentInstruction::Mma { .. });
+        MatmulOperand::INPUTS
+            .into_iter()
+            .filter(|&operand| !self.stages(operand))
+            .all(|operand| units_load && !decoded(operand))
+    }
+
+    /// Planes one cube holds that contract: its layout along `m` and `n` times the planes along
+    /// `K`, each a group of the planes its instruction spans.
+    fn contracting_planes(&self) -> usize {
+        self.planes.count() * self.planes_along_k.get() * self.plane.instruction.planes()
+    }
+
+    /// The box one step of its walk through `K` stages, in the space `cube_space` its cube covers:
+    /// the first level of its [`tiling`](Self::tiling) that walks `K` (its blocks, in a
+    /// block-split space), cut from that space.
+    pub fn stage(&self, cube_space: &MatmulCubeSpace) -> MatmulStage {
+        let walked = cube_space.dimensions_kind.walked();
+        let mut enclosing = cube_space.space.clone();
+        for level in self.tiling().build() {
+            let tile = level.child(&enclosing);
+            if level.coverage() == Coverage::Walk && level.tile(walked).is_some() {
+                let dimensions = cube_space.dimensions_kind.stage_dimensions();
+                return MatmulStage::new(tile, dimensions);
+            }
+            enclosing = tile;
+        }
+        unreachable!("a staged cube's tiling walks `K`")
+    }
+
+    /// The levels a cube launches: its [`tiling`](Self::tiling), beside the planes its fill sets
+    /// aside to fill the stages. Those take no tile of any level, so they change no box or stage
+    /// the tiling's placement gave; launched over its tiling instead, a cube would hold too few
+    /// planes for its fill.
+    pub fn launch_tiling(&self) -> Levels {
+        self.tiling().filled_by(self.fill.filling_planes)
+    }
+
+    /// Whether a masked output makes the planes bounce their fragments through scratch: the
+    /// instruction bounces its cells and the planes store their fragments into the output
+    /// itself. The one place the rule lives; a launch that must bounce masks its output.
+    pub fn bounces_masked_output(&self) -> bool {
+        self.plane.cost.bounced_cell.is_some() && self.store == CubeStagedStore::Fragments
+    }
+
+    /// This microkernel as `hw` runs it for `item`, handed the box `cube_space` (of its
+    /// [`tiling`](Self::tiling) placed over the problem): its ring and scratch decided, how its
+    /// stages hold their cells, the width of its planes and the shared memory a cube holds. The
+    /// routine launches it over its [`launch_tiling`](Self::launch_tiling). Whether its fill and
+    /// store engines serve the problem's buffers is the routine's to check.
+    ///
+    /// Its fragments bounce through a scratch wherever they cannot land their cells on their own:
+    /// into an output they add into, where the planes merge along `K`, and into one they cannot
+    /// address whole, a tile the output's edge cuts short, an output not laid in rows or a sink. A
+    /// manual fragment's cells
+    /// land on their own.
+    ///
+    /// Whether this problem's edge cuts a tile short reads the exact `m`, which a tune key
+    /// anchors, and an output's layout is not in the key: the problem a candidate is ranked on and the
+    /// one it launches on can differ on these alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
+    /// the bounce itself reads the window wherever its fragments *can* bounce: the shared memory
+    /// it holds charges that window, and planes set aside to fill a stage are refused wherever a
+    /// fragment can bounce.
+    ///
+    /// # Errors
+    ///
+    /// A matrix instruction on a device that commits to no plane width; planes set aside to fill
+    /// where they cannot be ([`CubeStagedFillingDecline`]); a plane group MMA its fill and drain do
+    /// not serve (`CubeStagedWgmmaDecline`).
+    ///
+    /// `packings` are the packed inputs of the item as stated, before
+    /// [`contracted`](Self::contracted) decodes them away: a fill decoding one is what a ring holds
+    /// in registers.
+    pub fn resolve(
+        self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
+        cube_space: &MatmulCubeSpace,
+    ) -> Result<CubeStagedResolved, Decline> {
+        let placed = CubeStagedBox {
+            stage: self.stage(cube_space),
+            contracting_planes: self.contracting_planes(),
+            masks_output: cube_space.overhangs_output || self.masks_output(item.layouts.out),
+            storage: None,
+        };
+        self.resolve_in(hw, item, packings, &placed)
+    }
+
+    /// The storage a stage lands in when `engine` copies it line by line, with the layout it
+    /// copies it in.
+    fn copied_stage_storage(
+        &self,
+        engine: CopyEngine,
+        stage: &MatmulStage,
+    ) -> (StageStorage, StageLayout) {
+        let storage = self.plane.stage_storage(self.stage_layout, engine, stage);
+        (storage, self.stage_layout)
+    }
+
+    /// [`resolve`](Self::resolve) for a routine that places the box and lays the stages out
+    /// itself ([`CubeStagedBox`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`resolve`](Self::resolve).
+    pub fn resolve_in(
+        self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
+        placed: &CubeStagedBox,
+    ) -> Result<CubeStagedResolved, Decline> {
+        let stage = &placed.stage;
+        let plane_width = self.plane.instruction.units(hw)?;
+        let operands = self.staged_operands(item, stage, packings);
+        let by_engine = operands
+            .iter()
+            .any(|operand| operand.engine != CopyEngine::Units);
+        if self.staged != StagedOperands::Both && by_engine {
+            return Err(Self::IN_PLACE_BY_ENGINE);
+        }
+        let instruction = self.plane.instruction;
+        let merges = matches!(self.drain(), CubeStagedDrain::Merged { .. });
+        // A box the TMA engine stores is drained whole into shared memory first, and the
+        // descriptor clips it at the output's edge: no fragment's window is cut short there.
+        let cut_short = placed.masks_output && self.bounces_masked_output();
+        let window = match self.plane.cost.bounced_cell {
+            Some(_) => self.scratch.at_least_bouncing(true),
+            None => Scratch::None,
+        };
+        let bounces = merges || cut_short || item.destination == MatmulDestination::Sink;
+        let scratch = match bounces {
+            true => window,
+            false => Scratch::None,
+        };
+        let fill = self.fill;
+        if fill.filling_planes > 0
+            && let Some(decline) = CubeStagedFillingDecline::new(
+                fill.engine,
+                self.pipelining,
+                window,
+                self.planes_along_k,
+            )
+        {
+            return Err(decline.into());
+        }
+        if let PlaneFragmentInstruction::Wgmma { .. } = instruction
+            && let Some(decline) = CubeStagedWgmmaDecline::new(&fill, self.planes_along_k, merges)
+        {
+            return Err(decline.into());
+        }
+        // A box lands a stage as one run of whole rows, as the instruction reads it; the units
+        // copy it in the layout the setting names, its rows arranged as the instruction reads
+        // them. Under a box the setting names nothing, so it resolves to the default's, and a table
+        // sees one launch rather than timing its twins. A storage the routine lays out is the one
+        // launched, whatever the setting.
+        let (storage, stage_layout) = match (&placed.storage, fill.engine) {
+            (Some(storage), _) => (storage.clone(), CubeStagedMicrokernelSettings::SWIZZLED),
+            (None, CopyEngine::Tma) => (
+                self.plane.landed_stage_storage(stage),
+                CubeStagedMicrokernelSettings::SWIZZLED,
+            ),
+            (
+                None,
+                engine @ (CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix),
+            ) => self.copied_stage_storage(engine, stage),
+        };
+        let microkernel = Self {
+            scratch,
+            stage_layout,
+            ..self
+        };
+        let memory = microkernel.shared_memory_of(
+            placed.contracting_planes,
+            hw,
+            item,
+            stage,
+            &storage,
+            window,
+        );
+        Ok(CubeStagedResolved {
+            microkernel,
+            storage,
+            plane_width,
+            shared_memory: memory.windows_in_stages,
+            shared_memory_beside_windows: memory.windows_beside_stages,
+        })
+    }
+
+    /// Bytes of shared memory one cube holds staging `stage` on `hw`: its ring's stages of the
+    /// operands it stages, laid out as `storage`, with the words of block scales a block-scaled
+    /// instruction's stages keep beside them, or the `window` each contracting plane's fragments
+    /// bounce through once the stages are freed, whichever is larger; where its planes merge along
+    /// `K`, the accumulator over the box, one sum a cell; and where the TMA engine stores the box,
+    /// the box it is drained into. The accumulator is opened once the walk has freed the ring,
+    /// beside the windows, in the stages' bytes. The box is opened before the walk, so it sits
+    /// beside the stages, except beside planes set aside to fill, which open it once the walk has
+    /// freed the ring.
+    pub fn shared_memory(
+        &self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        storage: &StageStorage,
+        window: Scratch,
+    ) -> usize {
+        self.shared_memory_of(self.contracting_planes(), hw, item, stage, storage, window)
+            .windows_in_stages
+    }
+
+    /// [`shared_memory`](Self::shared_memory) of a cube holding `planes` contracting planes,
+    /// both where its windows open in the stages' freed bytes and where they open beside them.
+    fn shared_memory_of(
+        &self,
+        planes: usize,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        storage: &StageStorage,
+        window: Scratch,
+    ) -> CubeStagedSharedMemory {
+        let accumulator = match self.drain() {
+            CubeStagedDrain::EachPlane => 0,
+            CubeStagedDrain::Merged { planes, .. } => {
+                planes.get()
+                    * stage
+                        .operand_space(MatmulOperand::Out, self.plane.orders)
+                        .cells()
+                    * item.sum.size()
+            }
+        };
+        let windows = planes * self.plane.scratch_bytes(item, window);
+        let scales = self.scale_bytes(item, stage);
+        let stored = self
+            .store
+            .box_bytes(stage, item.elements.get(MatmulOperand::Out).size());
+        let stage_bytes = stage.bytes(
+            hw,
+            self.staged,
+            item,
+            storage,
+            self.plane.orders,
+            self.fill.engine,
+        ) + scales;
+        let device_bytes = hw.properties.hardware.max_shared_memory_size;
+        let stages = self.ring(item, stage, stage_bytes, device_bytes).slot_count * stage_bytes;
+        // The box planes set aside to fill drain into opens once the walk has freed its stages;
+        // otherwise it sits beside them.
+        let held = |staged: usize| match self.fill.filling_planes > 0 {
+            true => staged.max(stored),
+            false => staged + stored,
+        };
+        // The windows and the accumulator open once the walk has freed its stages, and take
+        // their bytes (`CubeStagedWalk::drain_sum`, `cube_staged_microkernel`), or open beside
+        // them where the stages stay live.
+        CubeStagedSharedMemory {
+            windows_in_stages: held(stages.max(windows + accumulator)),
+            windows_beside_stages: held(stages + windows + accumulator),
+        }
+    }
+
+    /// Bytes one stage's block scales take beside its values, where its planes read the packed
+    /// inputs as stored (the block-scaled instruction, or fragments that decode as they load):
+    /// a scale a row of each packed input and a block of `K`, one byte each. Beside a box the TMA
+    /// engine lands, each operand's box may also sit up to its alignment past the scale words
+    /// staged before it. None where the fill decodes the packed inputs into the stages.
+    fn scale_bytes(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> usize {
+        let Some(blocks) = item.blocks else {
+            return 0;
+        };
+        if self.walk().decoded().is_some() {
+            return 0;
+        }
+        let dimensions = stage.dimensions();
+        let rows: usize = MatmulOperand::INPUTS
+            .into_iter()
+            .filter(|&operand| blocks.packings.get(operand).is_some())
+            .flat_map(|operand| operand.dims())
+            .filter(|&dim| dim != MatmulDim::K)
+            .map(|dim| stage.extent(dimensions.of(dim)))
+            .sum();
+        let scales = rows * stage.extent(KB);
+        let landing = match self.fill.engine {
+            CopyEngine::Tma => 2 * CopyEngine::TMA_STAGE_ALIGNMENT,
+            CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => 0,
+        };
+        scales + landing
+    }
+}
+
+impl CubeStagedMicrokernel {
+    /// The operands one stage `stage` holds of `item`, `packings` its packed inputs as stated,
+    /// each moved by the engine its fill takes ([`CubeStagedFill::engine_of`]).
+    pub fn staged_operands(
+        &self,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        packings: MatmulOperands<Option<Packing>>,
+    ) -> Vec<StagedOperand> {
+        stage
+            .operands(
+                self.staged,
+                item.elements,
+                self.plane.orders,
+                self.walk().reads,
+                packings,
+            )
+            .into_iter()
+            .map(|operand| {
+                let engine = self.fill.engine_of(operand.fill);
+                operand.filled_by(engine)
+            })
+            .collect()
+    }
+
+    /// Whether the tile holds the stages waiting behind the one its planes contract in the units'
+    /// registers ([`StagedOperand::held_in_registers`]): where the units fill every operand it
+    /// stages, no plane is set aside to fill them, and none is converted on its way in.
+    fn held_in_registers(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> bool {
+        let operands = self.staged_operands(item, stage, item.packings());
+        self.fill.filling_planes == 0 && StagedOperand::held_in_registers(&operands)
+    }
+
+    /// How the tile lays out its ring of stages of `stage` for `item`, each `stage_bytes`, in a
+    /// cube's `device_bytes` of shared memory: its slots and where the stages waiting behind the
+    /// contracted one are held.
+    fn ring(
+        &self,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        stage_bytes: usize,
+        device_bytes: usize,
+    ) -> RingShape {
+        let room = RingRoom {
+            stage_bytes,
+            device_bytes,
+        };
+        room.layout(self.pipelining, self.held_in_registers(item, stage))
+            .shape
+    }
+}
+
+/// The box a routine places a cube microkernel in where it states the stage itself rather than
+/// by the microkernel's own tiling.
+#[derive(Debug, Clone)]
+pub struct CubeStagedBox {
+    /// The box one step of the walk through the contraction stages.
+    pub stage: MatmulStage,
+    /// Planes a cube holds that contract.
+    pub contracting_planes: usize,
+    /// Whether the output's writes are masked, as they are where the boxes overhang it
+    /// ([`MatmulCubeSpace::overhangs_output`]) or its layout asks it
+    /// ([`MatmulMicrokernel::masks_output`]). A masked write is one a fragment's store
+    /// cannot make, so a fragment bounces through scratch
+    /// ([`CubeStagedMicrokernel::bounces_masked_output`]).
+    pub masks_output: bool,
+    /// How the stages hold their cells, where the routine lays them out and the microkernel's
+    /// layout does not.
+    pub storage: Option<StageStorage>,
+}
+
+/// A cube microkernel resolved against its box ([`CubeStagedMicrokernel::resolve`]), and what
+/// resolving decided: how its stages hold their cells, the width of its planes, and the bytes of
+/// shared memory one cube holds.
+#[derive(Debug, Clone)]
+pub struct CubeStagedResolved {
+    pub microkernel: CubeStagedMicrokernel,
+    pub storage: StageStorage,
+    pub plane_width: u32,
+    pub shared_memory: usize,
+    /// Bytes of shared memory one cube holds where the windows its planes' fragments bounce
+    /// through open beside its stages rather than in their bytes: what a cube holds that walks
+    /// several boxes in turn, its stages live across them.
+    pub shared_memory_beside_windows: usize,
+}
+
+/// Bytes of shared memory one cube holds, by where the windows its fragments bounce through as
+/// its sum drains open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CubeStagedSharedMemory {
+    /// In the stages' bytes, once the walk has freed them.
+    windows_in_stages: usize,
+    /// Beside the stages, which stay live.
+    windows_beside_stages: usize,
+}
+
+impl Microkernel for CubeStagedMicrokernel {
+    type WorkItem = MatmulWorkItem;
+    type Settings = CubeStagedMicrokernelSettings;
+    type Operand = MatmulOperand;
+    type CubeSpace = MatmulCubeSpace;
+
+    const DECLINE: &'static str = "this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps";
+
+    /// A star around the default, one dimension a setting names at a time: the fragment grid, the
+    /// plane layout. Then the named boxes a star moving one dimension never reaches — the deep
+    /// ones, two instruction steps of `K` a stage, which read longer runs of a col rhs's rows; the
+    /// small ones a short problem fills the device with; the small cubes, one to four planes on a
+    /// line each holding a deep grid, where a small instruction (Metal's `8×8×8` simdgroup matrix)
+    /// contracts more per shared read and more cubes fit a core — the named ones with a second
+    /// stage in flight. The instruction is the tile layer's
+    /// ([`Instruction::for_accumulator`](cubecl::tile::Instruction::for_accumulator)), never a
+    /// setting.
+    ///
+    /// Then the default's grid on two by two planes and the small cube four fragments deep on two
+    /// planes, each with its stage's rows in order ([`StageLayout::Blocks`]): a col rhs's
+    /// fragments load down `K`, where the padding that spreads a row rhs's loads across banks
+    /// can cost more than the conflicts it saves.
+    ///
+    /// Then the planes splitting `K`
+    /// ([`SPLIT_ALONG_K`](CubeStagedMicrokernelSettings::SPLIT_ALONG_K)), then two and eight of
+    /// them, the whole partition resident in the scratch, a second stage in flight, on four and
+    /// two planes along `K`, and on two along `n` of two along `K` each
+    /// ([`SPLIT_ALONG_K_ON_TWO_ALONG_N`](CubeStagedMicrokernelSettings::SPLIT_ALONG_K_ON_TWO_ALONG_N));
+    /// and a box one fragment high
+    /// ([`SPLIT_ALONG_K_ONE_FRAGMENT_HIGH`](CubeStagedMicrokernelSettings::SPLIT_ALONG_K_ONE_FRAGMENT_HIGH)),
+    /// one stage and two in flight.
+    ///
+    /// The engine that fills the stages is the tile's, never a setting: no two settings differ
+    /// in it.
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        use PlaneFragmentMicrokernelSettings as Plane;
+        let lead = Self::Settings::DEFAULT;
+        let count = |n: usize| NonZeroUsize::new(n).unwrap();
+        let layout = MatmulPlaneLayout::new;
+        let boxed = |(rows, columns, depth), (plane_rows, plane_columns)| {
+            Self::Settings::boxed(
+                Plane::grid(rows, columns, depth),
+                layout(plane_rows, plane_columns),
+            )
+        };
+
+        let grids = [(4, 4, 2), (2, 4, 1), (4, 2, 1), (2, 2, 1)]
+            .map(|grid| boxed(grid, (lead.planes.along_m.get(), lead.planes.along_n.get())));
+        let layouts = [(2, 2), (4, 2), (4, 4)].map(|planes| boxed((4, 4, 1), planes));
+
+        let deep = grids[0];
+        let deep_on_2x2 = boxed((4, 4, 2), (2, 2));
+        let deep_on_4x2 = boxed((4, 4, 2), (4, 2));
+        let small_on_2x1 = boxed((2, 4, 2), (2, 1));
+        let small_on_2x2 = boxed((2, 4, 2), (2, 2));
+        let small_cubes = [
+            ((4, 4, 2), (1, 2)),
+            ((8, 2, 2), (1, 2)),
+            ((2, 4, 4), (2, 1)),
+            ((4, 4, 2), (4, 1)),
+            ((8, 4, 2), (4, 1)),
+        ]
+        .map(|(grid, planes)| boxed(grid, planes));
+        let in_order = |settings: Self::Settings| Self::Settings {
+            stage_layout: StageLayout::Blocks,
+            ..settings
+        };
+        let rows_in_order = [layouts[0], small_cubes[2]].map(in_order);
+        let boxes = [deep_on_2x2, deep_on_4x2, small_on_2x1, small_on_2x2];
+
+        let double = Pipelining::DOUBLE;
+        // Whether a second stage takes a slot of its own or waits in the units' registers, and
+        // whether two slots fit the device's shared memory (a deep box on eight planes stages
+        // 40 KB padded, past a core of 64 KB), is the tile's: each box is listed once.
+        let rings = [
+            lead.pipelined(double),
+            deep.pipelined(double),
+            deep_on_2x2.pipelined(double),
+            deep_on_4x2.pipelined(double),
+            small_on_2x1.pipelined(double),
+            small_on_2x2.pipelined(double),
+        ];
+        let split_lead = Self::Settings::SPLIT_ALONG_K;
+        let split = |planes_along_k| Self::Settings {
+            planes_along_k: count(planes_along_k),
+            ..split_lead
+        };
+        let on_two_along_n = Self::Settings::SPLIT_ALONG_K_ON_TWO_ALONG_N;
+        let short = Self::Settings::SPLIT_ALONG_K_ONE_FRAGMENT_HIGH;
+        let splits = [
+            split(2),
+            split(8),
+            Self::Settings {
+                scratch: Scratch::WholeGrid,
+                ..split_lead
+            },
+            split_lead.pipelined(double),
+            split(2).pipelined(double),
+            on_two_along_n.pipelined(double),
+            short,
+            short.pipelined(double),
+        ];
+
+        [lead]
+            .into_iter()
+            .chain(grids)
+            .chain(layouts)
+            .chain(boxes)
+            .chain(small_cubes)
+            .chain(rings)
+            .chain(rows_in_order)
+            .chain([split_lead])
+            .chain(splits)
+            .collect()
+    }
+
+    /// Items on matmul's own dimensions, which it places and stages in; a packed one, against a
+    /// packed input whose scales group `K`, which it stages a block at a time.
+    fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
+        match item.blocks {
+            None => MatmulCubeSpace::admits(item),
+            Some(_) => Self::block(item).map(|_| ()).ok_or(Self::UNGROUPED_K),
+        }
+    }
+
+    /// Where the settings put the planes on plane groups, that the plane group MMA's rules do not
+    /// hold for this device or product; [`DECLINE`](Self::DECLINE) otherwise.
+    fn decline(settings: &Self::Settings) -> &'static str {
+        match settings.plane.holder {
+            ComputeScope::MMA_PLANE_GROUP => {
+                "this setting deals tiles to plane groups, whose plane group MMA this device or \
+                 product does not take"
+            }
+            _ => Self::DECLINE,
+        }
+    }
+
+    /// Every plane microkernel this device offers, at the settings' layout and requests; against
+    /// packed inputs, those over their block-split space
+    /// (`candidates_in_blocks`). Each one whose sum the tile layer opens in the instruction its
+    /// planes run, its planes as that sum opens ([`summed`](CubeStagedMicrokernel::summed)).
+    fn candidates(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &Self::Settings,
+    ) -> impl Iterator<Item = Self> {
+        let candidates: Vec<Self> = match item.blocks {
+            None => Self::as_stored_candidates(hw, item, settings),
+            Some(_) => Self::candidates_in_blocks(hw, item, settings),
+        };
+        candidates
+            .into_iter()
+            .filter_map(|candidate| candidate.summed(hw, item))
+            .filter(|candidate| candidate.reads_unstaged_where_it_lies(item))
+    }
+    /// Its ring reads both operands out of their tiles a stage at a time, in stretches of the
+    /// stage's extent along each one's contiguous dimension, one element wide where the TMA engine
+    /// fills it. Each plane drains its tile, into the output or merged along `K` into its slot in
+    /// shared memory, which the cube copies out at the output's width, in the lines the tile writes
+    /// it in ([`StepCost::line_requirement`](cubecl::tile::StepCost::line_requirement)). Its
+    /// planes' reads are the plane microkernel's.
+    fn vectorize(
+        &self,
+        cube_space: &MatmulCubeSpace,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        self.stage(cube_space)
+            .require_runs(self.staged, self.plane.orders, vectorization);
+        self.fill.vectorize(vectorization);
+        self.store.vectorize(vectorization);
+        let innermost = self.plane.orders.innermost(MatmulOperand::Out);
+        vectorization.require(VectorRequirement::Access {
+            operand: MatmulOperand::Out,
+            elements: cube_space.leaf.extent(MatmulDimensions::MNK.of(innermost)),
+        });
+        // A plane drains its tile, into the output or into its slot, in lines as wide as the tile
+        // writes it: a leaf's run where its sum bounces through shared memory, the lines its
+        // units hold where they write their cells out of their registers.
+        let lines = match innermost {
+            MatmulDim::N => MatrixLayout::RowMajor,
+            MatmulDim::M | MatmulDim::K => MatrixLayout::ColMajor,
+        };
+        vectorization.require(self.plane.cost.line_requirement(MatmulOperand::Out, lines));
+        self.plane.vectorize(&(), vectorization);
+    }
+
+    /// Its ring, staging a step of `K` at a time for all its planes: rows of the lhs contiguous
+    /// along the whole of `K` a cube walks, of the rhs along the stage's `n`, or along the whole of
+    /// `K` for a col rhs bound in its buffer's order. Its drain: each plane writing its tile a
+    /// row of it at a time, or every plane writing its partial box into its slot before the cube
+    /// copies their sum out a row of the box at a time, with no atomics. Then its planes'
+    /// microkernel, for the work.
+    fn estimate(
+        &self,
+        item: &MatmulWorkItem,
+        cube_space: &MatmulCubeSpace,
+        planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        let extents = &cube_space.space;
+        let stage = &self.stage(cube_space);
+        let out_run = match self.drain() {
+            CubeStagedDrain::EachPlane => self.plane.tile_extent(N),
+            CubeStagedDrain::Merged { .. } => extents.extent(N),
+        };
+        let mut staging = MatmulStagingCount {
+            engine: self.stage_engine(item, stage),
+            fill: self.stage_fill(item, stage),
+            ..MatmulStagingCount::new(
+                &cube_space.space,
+                stage,
+                self.plane.orders,
+                self.estimated_ring(item, stage),
+                out_run,
+            )
+        };
+        // An input read where it lies is read by every plane that contracts it.
+        staging.readers.lhs = self.readers(MatmulOperand::Lhs, staging.readers.lhs);
+        staging.readers.rhs = self.readers(MatmulOperand::Rhs, staging.readers.rhs);
+        staging.count(item, &cube_space.space, estimate);
+        self.count_shared(item, staging.boxes(&cube_space.space), estimate);
+        self.plane.estimate(item, &(), planes, estimate);
+        self.count_fill(item, stage, planes, estimate);
+    }
+}
+
+impl CubeStagedMicrokernel {
+    /// What its fill computes on `item`'s inputs on their way into `stage`, their costliest
+    /// ([`StagedOperand::stage_fill`]).
+    pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
+        StagedOperand::stage_fill(&self.staged_operands(item, stage, item.packings()))
+    }
+
+    /// The engine of the loads its units wait on filling `stage` for `item`
+    /// ([`StagedOperand::stage_engine`]).
+    pub fn stage_engine(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> CopyEngine {
+        StagedOperand::stage_engine(&self.staged_operands(item, stage, item.packings()))
+    }
+
+    /// The ring an estimate counts, which knows no device: laid out as on a device whose shared
+    /// memory holds two slots wherever the tile would take two.
+    pub fn estimated_ring(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> RingShape {
+        self.ring(item, stage, 0, usize::MAX)
+    }
+
+    /// Set `estimate`'s work to the registers one unit of `planes` holds at its peak: its plane's
+    /// accumulators and a step's fragments, beside what its fill holds of every block of `K` the
+    /// stage spans ([`StagedOperand::fill_registers`]). One stage in flight, the lines a fill has
+    /// issued are live beside the fragments, each decoded as it lands. More, and the units hold
+    /// the stages waiting behind the contracted one in registers, `n - 1` of them, each with the
+    /// address of each load, decoded all at once as each is stored, beside what they decode into.
+    /// An engine moving memory to memory holds nothing of the fill.
+    pub fn count_fill(
+        &self,
+        item: &MatmulWorkItem,
+        stage: &MatmulStage,
+        planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        let Some(work) = estimate.work.as_mut() else {
+            return;
+        };
+        let operands = self.staged_operands(item, stage, item.packings());
+        let fill = operands
+            .iter()
+            .map(|operand| operand.fill_registers(planes.count * planes.width))
+            .fold(FillRegisters::default(), FillRegisters::beside)
+            .over_blocks(stage.blocks());
+        let accumulator = self.plane.accumulator_registers(item, planes.width);
+        let fragments = work.registers.saturating_sub(accumulator) as usize;
+        let ring = self.estimated_ring(item, stage);
+        let held = match ring.held {
+            true => {
+                let waiting = ring.register_buffer_count();
+                fragments + waiting * (fill.fetched + fill.addresses) + fill.decoded
+            }
+            false => fragments + fill.fetched,
+        };
+        work.registers = accumulator + held as u32;
+    }
+}
+
+impl CubeStagedMicrokernel {
+    /// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of
+    /// each input of `item`: the cube writes its box of every input it stages once, as its stages
+    /// hold it, and each of its planes reads its own rows of the lhs and columns of the rhs, so a
+    /// box of the lhs is read once for every plane along `N`, and a box of the rhs once for every
+    /// plane along `M`. An input its planes read where it lies moves nothing through shared
+    /// memory.
+    pub fn count_shared(
+        &self,
+        item: &MatmulWorkItem,
+        boxes: MatmulOperands<u64>,
+        estimate: &mut KernelEstimate,
+    ) {
+        let Some(staging) = estimate.staging.as_mut() else {
+            return;
+        };
+        let lhs = self.stage_bytes(item, MatmulOperand::Lhs, boxes.lhs);
+        let rhs = self.stage_bytes(item, MatmulOperand::Rhs, boxes.rhs);
+        let along_m = self.planes.along_m.get() as u64;
+        let along_n = self.planes.along_n.get() as u64;
+        staging.shared_writes = lhs + rhs;
+        staging.shared_reads = along_n * lhs + along_m * rhs;
+    }
+}
+
+impl CubeStagedMicrokernel {
+    /// Bytes its stages hold of `values` values of `input`, an input of `item`: none where it does
+    /// not stage it; at the element its fill decodes them into where it does, without their
+    /// scales; a packed input's words and block scales where it stages them as they are stored, a
+    /// float one's values as bound.
+    fn stage_bytes(&self, item: &MatmulWorkItem, input: MatmulOperand, values: u64) -> u64 {
+        if !self.stages(input) {
+            return 0;
+        }
+        match (self.reads.get(input).staged(), item.packings().get(input)) {
+            (Some(decoded), _) => values * decoded.size() as u64,
+            (None, Some(packing)) => packing.bytes(values as usize) as u64,
+            (None, None) => values * item.elements.get(input).size() as u64,
+        }
+    }
+}
+
+/// Its planes' microkernel, and the scale blocks a stage holds where it holds them.
+impl core::fmt::Display for CubeStagedMicrokernel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.plane.fmt(f)?;
+        match self.depth {
+            CubeStagedDepth::Steps => Ok(()),
+            CubeStagedDepth::ScaleBlocks(blocks) => write!(f, " blocks={blocks}"),
+        }
+    }
+}
+
+impl MatmulMicrokernel for CubeStagedMicrokernel {
+    /// The levels inside one cube's box, which a routine places the cubes around: the plane's own,
+    /// distributed over the cube's planes along its rows and columns and, where they split it, the
+    /// contraction, walked through all of it a stage at a time. Every box and stage it gives is
+    /// the cube's, whatever its fill turns out to set aside.
+    ///
+    /// A stage of scale blocks walks `KB`, its planes' steps inside each block
+    /// (`PlaneFragmentMicrokernel::tiling_over`), and its planes split `KB`.
+    ///
+    /// An instruction several planes issue together, a plane group MMA's, distributes the box over
+    /// groups of them instead: the layout counts groups.
+    fn tiling(&self) -> Levels {
+        let MatmulDimensions { m, n, .. } = self.plane.dimensions;
+        let walked = self.walked();
+        let tiling = match self.depth {
+            CubeStagedDepth::Steps => self.plane.tiling(),
+            CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
+        };
+        let mut planes = vec![
+            (m, self.planes.along_m.get()),
+            (n, self.planes.along_n.get()),
+        ];
+        if self.planes_along_k.get() > 1 {
+            planes.push((walked, self.planes_along_k.get()));
+        }
+        let tiling = match self.plane.instruction.planes() {
+            1 => tiling.planes(&planes),
+            group => tiling.plane_groups(group, &planes),
+        };
+        tiling.walk_every(&[walked])
+    }
+
+    /// Its planes' order: they read the rhs's tiles out of its stages.
+    fn orders(&self) -> MatmulOperands<BindingOrder> {
+        self.plane.orders
+    }
+
+    /// Its planes', where they store their fragments into the output themselves.
+    fn masks_output(&self, out: MatmulLayout) -> bool {
+        self.store == CubeStagedStore::Fragments && self.plane.masks_output(out)
+    }
+
+    fn fills_by_tma(&self) -> bool {
+        self.fill.engine == CopyEngine::Tma
+    }
+
+    /// As their words where its planes' instruction is block-scaled and takes a word of them as its
+    /// scale register: the word's blocks are one step of it, NVFP4's four of sixteen under a step
+    /// of 64. As fields otherwise, each read and narrowed as the planes load it, kept beside the
+    /// values: MXFP8's word of four `ue8m0` scales covers four of its steps of 32.
+    fn block_scales(&self) -> BlockScales {
+        match self.plane.instruction.form() {
+            Some(form) if self.plane.instruction.scale_word_is_a_step(form) => BlockScales::Words,
+            Some(_) | None => BlockScales::Fields,
+        }
+    }
+
+    /// Its planes'.
+    fn outer_scale(&self) -> OuterScale {
+        self.plane.outer_scale()
+    }
+
+    /// Its walk's ([`CubeStagedWalk::decoded`]).
+    fn decoded_stage(&self) -> Option<ElemType> {
+        self.walk().decoded()
+    }
+
+    fn planned_space(&self) -> Option<MatmulBlocks> {
+        self.planned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulReading, MatmulRows};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
+    use cubecl::tile::Instruction;
+    use cubek_std::devices;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order;
+    use cubek_std::microkernel::OperandSource;
+
+    /// The settings list each setting once on every device stub: a race never measures the same
+    /// candidate twice, which merging the rings that differed only in where a waiting stage sat
+    /// would otherwise do.
+    #[test]
+    fn the_settings_list_each_setting_once() {
+        for hw in [
+            devices::strix_halo(),
+            devices::rdna_range(),
+            devices::h100(),
+            devices::rtx_pro_6000(),
+            devices::m2_pro(),
+            devices::cpu_12(),
+        ] {
+            let listed = CubeStagedMicrokernel::settings(&hw);
+            for (index, settings) in listed.iter().enumerate() {
+                assert!(
+                    !listed[..index].contains(settings),
+                    "{settings} is listed twice on {hw:?}"
+                );
+            }
+        }
+    }
+
+    /// A cmma output laid in rows is stored by the fragments; one laid any other way is masked.
+    #[test]
+    fn a_cmma_output_is_masked_unless_laid_in_rows() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let shape = MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f16,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let hw = devices::offering_cmma(devices::h100(), [shape]);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f16,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let cube = CubeStagedMicrokernel::best(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+            .expect("the device offers the instruction");
+        assert!(!cube.masks_output(MatmulLayout::Row));
+        assert!(cube.masks_output(MatmulLayout::Col));
+        assert!(cube.masks_output(MatmulLayout::Strided));
+    }
+
+    /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
+    /// layer names no element two decoded inputs contract at: the sum its kernel would open has no
+    /// instruction, so no plane on the device's tf32 instruction is admitted, rather than one
+    /// whose kernel fails to expand. Read as stored, it runs no plane either, as the device offers
+    /// no instruction for `f32`.
+    #[test]
+    fn a_product_decoding_both_inputs_admits_no_plane_its_sum_has_no_instruction_for() {
+        let (f32, tf32) = (
+            ElemType::Float(FloatKind::F32),
+            ElemType::Float(FloatKind::TF32),
+        );
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: tf32,
+                b_type: tf32,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 8,
+            }],
+        );
+        let item = |reading| MatmulWorkItem {
+            elements: MatmulOperands::all(f32),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let settings = CubeStagedMicrokernelSettings::DEFAULT;
+        let rounded = item(MatmulReading::Rounded);
+        assert!(
+            PlaneFragmentMicrokernel::candidates(&hw, &rounded.read_as(tf32), &settings.plane)
+                .any(|plane| plane.tile_instruction() == Instruction::Cmma),
+            "the device's tf32 instruction is listed for the rounded inputs"
+        );
+        let opened = Instruction::for_accumulator(
+            &hw.properties,
+            &hw.target,
+            ComputeScope::Plane,
+            FragmentSource::Decoded,
+            FragmentSource::Decoded,
+            f32,
+            [16, 16, 8],
+        );
+        assert_eq!(opened, None);
+        let rounded = CubeStagedMicrokernel::best(&hw, &rounded, &settings);
+        assert!(rounded.is_err(), "{rounded:?}");
+        let exact = CubeStagedMicrokernel::best(&hw, &item(MatmulReading::AsStored), &settings);
+        assert!(exact.is_err(), "{exact:?}");
+    }
+
+    /// A packed input its fill decodes contracts at the float input's element, and its planes are
+    /// admitted; two decoded inputs, NVFP4 against NVFP4, name no element, so the sum the kernel
+    /// would open has no instruction and no plane is admitted, rather than one whose kernel fails
+    /// to expand.
+    #[test]
+    fn decoded_inputs_are_admitted_only_beside_a_float_one() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let nvfp4 = nvfp4();
+        let item = |lhs| decoding_nvfp4(lhs, f16, f32);
+        let settings = CubeStagedMicrokernelSettings::DEFAULT;
+        let one = CubeStagedMicrokernel::best(&hw, &item(None), &settings).unwrap();
+        assert_eq!(one.decoded_stage(), Some(f16));
+        let both = CubeStagedMicrokernel::best(&hw, &item(nvfp4), &settings);
+        assert!(both.is_err(), "{both:?}");
+    }
+
+    /// A device whose deepest 16-bit instruction is deeper than an NVFP4 scale block, as RDNA's
+    /// two WMMA calls deep are, still stages a decoded rhs: on the deepest instruction a block
+    /// holds whole, since the stage is walked a block at a time.
+    #[test]
+    fn a_decoded_stage_takes_an_instruction_a_scale_block_holds_whole() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let shape = |k| MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f32,
+            m: 16,
+            n: 16,
+            k,
+        };
+        let hw = devices::offering_cmma(devices::h100(), [shape(16), shape(32)]);
+        let item = decoding_nvfp4(None, f16, f32);
+        let staged =
+            CubeStagedMicrokernel::best(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+                .unwrap();
+        let [_, _, (_, k)] = staged.plane.instruction.shape();
+        assert_eq!(k, 16);
+    }
+
+    /// An input its planes read where it lies moves nothing through shared memory: a cube staging
+    /// only the rhs, four planes along `N`, counts the rhs's box written once and read by its one
+    /// plane along `M`, and none of the lhs.
+    #[test]
+    fn an_input_read_where_it_lies_counts_no_shared_traffic() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: ElemType::Float(FloatKind::F32),
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let staged = CubeStagedMicrokernel::best(
+            &offering_f16(),
+            &item,
+            &CubeStagedMicrokernelSettings::DEFAULT,
+        )
+        .unwrap();
+        let rhs_only = CubeStagedMicrokernel {
+            staged: StagedOperands::Rhs,
+            planes: MatmulPlaneLayout::new(1, 4),
+            ..staged
+        };
+        let mut estimate = staged_estimate();
+        rhs_only.count_shared(&item, BOXES, &mut estimate);
+        let staging = estimate.staging.unwrap();
+        let rhs = BOXES.rhs * f16.size() as u64;
+        assert_eq!(staging.shared_writes, rhs);
+        assert_eq!(staging.shared_reads, rhs);
+    }
+
+    /// A packed input its fill decodes is held in its stages at the element it decodes into, not
+    /// as its words: an NVFP4 rhs decoded to `f16` moves two bytes a value through shared memory.
+    #[test]
+    fn a_decoded_stage_counts_its_decoded_bytes() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = decoding_nvfp4(None, f16, ElemType::Float(FloatKind::F32));
+        let staged = CubeStagedMicrokernel::best(
+            &offering_f16(),
+            &item,
+            &CubeStagedMicrokernelSettings::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(staged.decoded_stage(), Some(f16));
+        let mut estimate = staged_estimate();
+        staged.count_shared(&item, BOXES, &mut estimate);
+        let bytes = (BOXES.lhs + BOXES.rhs) * f16.size() as u64;
+        assert_eq!(estimate.staging.unwrap().shared_writes, bytes);
+    }
+
+    /// Values of each operand one cube walks in the shared-traffic tests.
+    const BOXES: MatmulOperands<u64> = MatmulOperands {
+        lhs: 128 * 4096,
+        rhs: 4096 * 256,
+        out: 128 * 256,
+    };
+
+    /// An H100 offering the `16×16×16` instruction for `f16`, summed in `f32`.
+    fn offering_f16() -> Hardware {
+        let f16 = ElemType::Float(FloatKind::F16);
+        devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    /// An estimate whose staging moves nothing through shared memory yet.
+    fn staged_estimate() -> KernelEstimate {
+        KernelEstimate {
+            cubes: Some(1),
+            cube: cubek_std::microkernel::CubeFootprint {
+                units: 128,
+                shared_memory: 0,
+            },
+            demand: None,
+            staging: Some(cubek_std::microkernel::CubeStaging {
+                operations: 0.0,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                stages: 1,
+                slot_count: 1,
+                drain_atomics: 0,
+                shared_reads: 0,
+                shared_writes: 0,
+                pipelining: Pipelining::SINGLE,
+                engine: CopyEngine::Units,
+                fill: MoveFill::AsStored,
+            }),
+            work: None,
+        }
+    }
+
+    fn nvfp4() -> Option<Packing> {
+        Some(Packing {
+            operand: Operand::packed(K, 8, K, cubek_std::NVFP4_BLOCK, 4),
+            scheme: tile_order::nvfp4_scheme(),
+        })
+    }
+
+    /// A 512 by 4096 by 4096 product of an NVFP4 rhs, against `lhs` packed the same or float in
+    /// `element`, summed in `sum`.
+    fn decoding_nvfp4(lhs: Option<Packing>, element: ElemType, sum: ElemType) -> MatmulWorkItem {
+        let rhs = nvfp4();
+        let element_of = |packing: Option<Packing>| match packing {
+            Some(_) => ElemType::Float(FloatKind::E2M1),
+            None => element,
+        };
+        MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs: element_of(lhs),
+                rhs: element_of(rhs),
+                out: element,
+            },
+            sum,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: Some(MatmulBlocks {
+                packings: MatmulOperands {
+                    lhs,
+                    rhs,
+                    out: None,
+                },
+                m: 512,
+                n: 4096,
+                k: 4096,
+            }),
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        }
+    }
+}

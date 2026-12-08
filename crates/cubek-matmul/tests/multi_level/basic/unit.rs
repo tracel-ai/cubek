@@ -1,29 +1,26 @@
 //! Inferred-blueprint smoke tests for unit-based routines.
-//!
-//! The interleaved routine is not covered here because its tile matmul
-//! requires `tile.k % plane_dim == 0`, which the inferred selector doesn't
-//! enforce: a forced-blueprint variant lives in `extended/tiling_scheme.rs`.
 
 use cubek_matmul::multi_level::Strategy as MultiLevel;
+use cubek_test_utils::ScopeChecker;
 
-use crate::harness::{client, f16_elems, square, test_matmul_strategy};
+use crate::matmul::{ByStrategy, Declines, F16, Product};
 
 #[cfg(feature = "heavy")]
 #[test]
 fn simple_unit() {
-    test_matmul_strategy(
-        client(),
-        square(64, f16_elems()),
-        MultiLevel::SimpleUnit(Default::default()).into(),
+    let unit = ByStrategy::new(
+        MultiLevel::SimpleUnit(Default::default()),
+        Declines::AsItStates,
     );
+    unit.check([Product::of(F16).m(64).n(64).k(64)]);
 }
 
 #[cfg(feature = "heavy")]
 #[test]
 fn double_unit() {
-    test_matmul_strategy(
-        client(),
-        square(64, f16_elems()),
-        MultiLevel::DoubleUnit(Default::default()).into(),
+    let unit = ByStrategy::new(
+        MultiLevel::DoubleUnit(Default::default()),
+        Declines::AsItStates,
     );
+    unit.check([Product::of(F16).m(64).n(64).k(64)]);
 }

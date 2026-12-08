@@ -4,8 +4,9 @@ use cubecl::{
 };
 use cubek_matmul::definition::{AccumulatorOperand, MatmulGlobalElems, MatmulProblem};
 use cubek_std::MatrixLayout;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConvolutionOperation {
     Forward,
     BackwardData,
@@ -97,13 +98,25 @@ impl ConvolutionProblem {
             lhs_scheme: None,
             rhs_scheme: None,
             global_dtypes: self.global_dtypes.clone(),
+            // Convolution retains its existing precision policy even when
+            // ordinary matmul disables automatic TF32 conversion.
+            allow_tf32: true,
             address_type: self.address_type,
             accumulator,
         }
     }
 
     pub fn should_check_channel(&self) -> bool {
-        self.channels != self.padded_channels
+        // Data gradients contract over the forward output channels. Comparing
+        // C_in misses the tail when it happens to equal padded C_out (8 -> 7,
+        // for example), allowing the im2col/weight readers to consume padding.
+        let channels = match self.operation {
+            ConvolutionOperation::BackwardData | ConvolutionOperation::ForwardTransposed => {
+                self.out_channels
+            }
+            _ => self.channels,
+        };
+        channels != self.padded_channels
     }
 
     pub fn should_check_spatial_bounds(&self) -> bool {

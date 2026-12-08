@@ -7,25 +7,28 @@
 //! over channels, so a stage hierarchy sized for one has nothing to size here.
 //!
 //! What it is instead: a dense convolution contracts input channels into output channels, so the
-//! channel pair appears in the two operands and not in the accumulator. A depthwise one has no
-//! such pairing — each channel carries its own filter and reaches exactly one output channel — so
-//! a single channel axis appears in *all three* operands. That makes it a batch axis, and the
-//! contraction is over the window taps alone. Written that way it is a space and a projection,
+//! channel pair appears in the two operands and not in the accumulator. A depthwise one has no such
+//! pairing — each channel carries its own filter and reaches exactly one output channel — so a
+//! single channel dimension appears in *all three* operands. That makes it a batch dimension, and
+//! the contraction is over the window taps alone. Written that way it is a space and a projection,
 //! and `Tile::mma` is the whole body.
 //!
-//! Everything about the layout follows from that one axis. Channels stay innermost (NHWC) and are
-//! what the lanes are spent on, so consecutive lanes read consecutive channels of one pixel and
-//! the read coalesces; and they are what every operand is *lined* along, so one instruction moves
-//! a lane's whole cell. A depthwise pass has too little arithmetic per byte to be anything but
+//! Everything about the layout follows from that one dimension. Channels stay innermost (NHWC) and
+//! are what the units are spent on, so consecutive units read consecutive channels of one pixel and
+//! the read coalesces; and they are what every operand is *lined* along, so one instruction moves a
+//! unit's whole cell. A depthwise pass has too little arithmetic per byte to be anything but
 //! bandwidth-bound, and both of those are what let it reach the bandwidth.
 
+use cubecl::tile::kind::Boundary;
+use cubecl::tile::launch::Grid;
+use cubecl::tile::layout::PhysicalAxisMap;
+use cubecl::tile::*;
 use cubecl::{
     prelude::*,
     server::LaunchError,
     zspace::{Shape, Strides},
 };
 use cubek_std::InputBinding;
-use cubek_tile::*;
 
 use crate::{components::ConvSetupError, launch::ConvolutionArgs};
 
@@ -34,24 +37,24 @@ use crate::{components::ConvSetupError, launch::ConvolutionArgs};
 /// 64 scalars is the register budget, which at four channels to a line is the same sixteen cells
 /// every tiling here blocks into. The edge split earns its second copy of the walk because a
 /// window this wide leaves most instances clear of the padded border, and they should not pay a
-/// guard for the few that straddle it. Lane fan-out does not: the lines run along the channel,
+/// guard for the few that straddle it. Unit fan-out does not: the lines run along the channel,
 /// not along `K`.
-const REGISTER_BLOCK: RegisterBlock = RegisterBlock::new(64).split_edge();
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(64).split_edge();
 
-// Output positions, the channel axis every operand shares, and the window taps.
-const B: Axis = Axis(0);
-const OH: Axis = Axis(1);
-const OW: Axis = Axis(2);
-const C: Axis = Axis(3);
-const RH: Axis = Axis(4);
-const RW: Axis = Axis(5);
+// Output positions, the channel dimension every operand shares, and the window taps.
+const B: Dimension = Dimension(0);
+const OH: Dimension = Dimension(1);
+const OW: Dimension = Dimension(2);
+const C: Dimension = Dimension(3);
+const RH: Dimension = Dimension(4);
+const RW: Dimension = Dimension(5);
 
-/// What a partitioning over these axes prints as ([`Partitioning::labelled`]): an [`Axis`] is an
-/// index, and only the kernel that assigned it knows what it stands for.
+/// What a partitioning over these dimensions prints as ([`Partitioning::labelled`]): a
+/// [`Dimension`] is an index, and only the kernel that assigned it knows what it stands for.
 ///
 /// Only tests print one today. It widens when a caller does.
 #[cfg(test)]
-const LABELS: [(Axis, &str); 6] = [
+const LABELS: [(Dimension, &str); 6] = [
     (B, "b"),
     (OH, "oh"),
     (OW, "ow"),
@@ -79,8 +82,8 @@ pub struct DepthwiseSpace {
 }
 
 impl DepthwiseSpace {
-    /// The space's axes and their extents, every one static.
-    pub fn extents(&self) -> Vec<(Axis, usize)> {
+    /// The space's dimensions and their extents, every one static.
+    pub fn extents(&self) -> Vec<(Dimension, usize)> {
         vec![
             (B, self.b),
             (OH, self.oh),
@@ -94,20 +97,20 @@ impl DepthwiseSpace {
     /// Three levels, outermost first. The first separates the output across the launch grid: an
     /// all-`sequential` level would put the whole convolution in one instance, which is a
     /// correct kernel and a useless one. The next two separate what one cube took across the
-    /// cube's own threads: rows go to planes, channels to lanes. The taps stay whole
+    /// cube's own threads: rows go to planes, channels to units. The taps stay whole
     /// throughout: they are the contraction, and every tap of one output position accumulates
     /// into the same register.
-    /// The levels, stated **from the leaf up, in counts**: one lane's channel line by the
-    /// cube's columns by one row; the plane's lanes across channels, in turns; the channel lines
-    /// a lane holds past its first, where the tile is wider than the plane; the cube's rows
-    /// across its planes; and a cube per box, the taps whole. The channel axis takes `X` so
+    /// The levels, stated **from the leaf up, in counts**: one unit's channel line by the
+    /// cube's columns by one row; the plane's units across channels, in turns; the channel lines
+    /// a unit holds past its first, where the tile is wider than the plane; the cube's rows
+    /// across its planes; and a cube per box, the taps whole. The channel dimension takes `X` so
     /// that the fastest-moving cube index is the one memory is contiguous along.
     ///
-    /// Round-robin across the lanes, so a lane holding several channel lines takes every
+    /// Round-robin across the units, so a unit holding several channel lines takes every
     /// `plane_size`-th rather than a contiguous run: a contiguous run puts a stride between
-    /// what neighbouring lanes read and breaks the coalescing the whole NHWC layout is for.
-    /// Columns stay whole: they are the register block, not a split. The walk over a lane's
-    /// further lines is stated only where there are any — the old lanes level was that walk
+    /// what neighbouring units read and breaks the coalescing the whole NHWC layout is for.
+    /// Columns stay whole: they are the register block, not a split. The walk over a unit's
+    /// further lines is stated only where there are any — the old units level was that walk
     /// as well, its length found by dividing the tile.
     pub fn levels(&self) -> Vec<Level> {
         let Self {
@@ -121,14 +124,14 @@ impl DepthwiseSpace {
         let plane_c = width * plane_size;
         assert!(
             tile_c.is_multiple_of(plane_c),
-            "DepthwiseSpace: {plane_size} lanes of {width} channels do not divide a tile of {tile_c}"
+            "DepthwiseSpace: {plane_size} units of {width} channels do not divide a tile of {tile_c}"
         );
-        let lanes = Levels::leaf(&[(C, width), (OW, cols), (OH, 1)])
+        let plane_units = Levels::leaf(&[(C, width), (OW, cols), (OH, 1)])
             .units(&[(C, plane_size)])
             .interleaved(C);
         let lines = match tile_c / plane_c {
-            1 => lanes,
-            further => lanes.walk(&[(C, further)]),
+            1 => plane_units,
+            further => plane_units.walk(&[(C, further)]),
         };
         lines
             .planes(&[(OH, rows)])
@@ -160,60 +163,42 @@ impl DepthwiseSpace {
     }
 }
 
-/// `out[b, oh, ow, c] = Σ_{rh, rw} w[rh, rw, c] · input[b, oh*sh + rh*dh - ph, ow*sw + rw*dw - pw, c]`
+/// `out[b, oh, ow, c] = Σ_{rh, rw} w[rh, rw, c] · input[b, oh*sh + rh*dh - ph, ow*sw + rw*dw - pw,
+/// c]`
 ///
-/// The same leaf the dense convolution runs. `C` being one of the accumulator's own axes is what
-/// makes it batched rather than contracted; the leaf reads that off the spaces.
+/// The same leaf the dense convolution runs. `C` being one of the accumulator's own dimensions is
+/// what makes it batched rather than contracted; the leaf reads that off the spaces.
 ///
 /// The filter is the *lhs* and the map the rhs, which is not arbitrary: the leaf serves the rhs in
-/// lines along the accumulator's innermost axis, and that axis is the channel. The filter follows
-/// it there (one filter value per channel of the cell), which is what a batched contraction
-/// needs and what `V > 1` is.
+/// lines along the accumulator's innermost dimension, and that dimension is the channel. The filter
+/// follows it there (one filter value per channel of the cell), which is what a batched contraction
+/// needs and what a width over one is.
 ///
 /// Three levels: this cube's box of the output with the taps whole, this plane's row of it, then
-/// this lane's channel lines, whose column block the leaf walks with the whole tap window at
+/// this unit's channel lines, whose column block the leaf walks with the whole tap window at
 /// each cell.
 #[cube(launch)]
-fn depthwise_kernel<E: Numeric, V: Size>(
-    weight: &TileArg<'_, E, V>,
-    input: &TileArg<'_, E, V>,
-    out: &TileArg<'_, E, V>,
+fn depthwise_kernel(
+    weight: &TileTensor<'_>,
+    input: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
     space: Partitioning,
-    #[define(E)] _dtype: ElemType,
 ) {
-    let weight = weight.tile(comptime!(space.clone()));
-    let input = input.tile(comptime!(space.clone()));
-    let out = out.tile(comptime!(space.clone()));
+    let weight = weight.tile(&space);
+    let input = input.tile(&space);
+    let out = out.tile_mut(&space);
 
-    // Three levels, or four where a lane holds channel lines past its first: then the plane's
-    // walk is over those lines and the lanes sit under it.
-    let lines_below_the_lanes = comptime!(space.levels().len() > 3);
     for cube in space {
         let out = out.at(&cube);
         let weight = weight.at(&cube);
         let input = input.at(&cube);
         for plane in cube {
-            for step in plane {
-                if lines_below_the_lanes {
-                    for lane in step {
-                        let mut out = out.at(&lane);
-                        out.mm_with(
-                            &weight.at(&lane),
-                            &input.at(&lane),
-                            REGISTER_BLOCK,
-                            Semiring::SUM_PROD,
-                        );
-                    }
-                } else {
-                    let lane = step;
-                    let mut out = out.at(&lane);
-                    out.mm_with(
-                        &weight.at(&lane),
-                        &input.at(&lane),
-                        REGISTER_BLOCK,
-                        Semiring::SUM_PROD,
-                    );
-                }
+            // The plane's units, under its walk over channel lines where a unit holds several.
+            for unit in plane.leaves() {
+                let mut out = out
+                    .at(&unit)
+                    .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
+                out.mm(&weight.at(&unit), &input.at(&unit));
             }
         }
     }
@@ -224,14 +209,15 @@ fn depthwise_kernel<E: Numeric, V: Size>(
 /// The three numbers are three different jobs, which is why they are not one "tile size":
 ///
 /// - `rows` is the plane count. One plane per output row, so it is what fills the cube.
-/// - `cols` is the accumulator block one lane keeps in registers. Every column of it re-reads
+/// - `cols` is the accumulator block one unit keeps in registers. Every column of it re-reads
 ///   the same filter and overlapping input, so it is what amortises both.
-/// - `chans` is how many channel *lines* one lane owns. Lanes are dealt lines interleaved, so
-///   whatever this is, consecutive lanes still read consecutive channels and the read coalesces.
+/// - `chans` is how many channel *lines* one unit owns. The lines are distributed to the units
+///   interleaved, so whatever this is, consecutive units still read consecutive channels and the
+///   read coalesces.
 /// - `lines` is how many channels one of those lines covers — the width every operand is served
 ///   in. It is the one knob that trades the two things a depthwise pass is limited by against
 ///   each other, which is why it is stated and not derived: a wider line is fewer instructions
-///   per channel, and also more registers per lane and a wider channel tile, so fewer lanes with
+///   per channel, and also more registers per unit and a wider channel tile, so fewer units with
 ///   anything to do when the block is narrow. It is a ceiling, not a demand — the launch drops to
 ///   what the buffers can actually be served in.
 ///
@@ -245,13 +231,13 @@ pub struct DepthwiseTiling {
 }
 
 impl Default for DepthwiseTiling {
-    /// Four planes of one row each, four output columns per lane, scalar channels.
+    /// Four planes of one row each, four output columns per unit, scalar channels.
     ///
-    /// Small on both spatial axes on purpose: the window overlaps, so a cube's halo is what it
-    /// re-reads, but a *wide* tile is also what pushes its far corner past the padded border and
-    /// costs every instance in it the guarded walk. Four each is where those two meet on the
-    /// shapes an encoder actually runs. The line width is the knob worth deciding per problem,
-    /// which [`for_problem`](Self::for_problem) is.
+    /// Small on both spatial dimensions on purpose: the window overlaps, so a cube's halo is what
+    /// it re-reads, but a *wide* tile is also what pushes its far corner past the padded border and
+    /// costs every instance in it the guarded walk. Four each is where those two meet on the shapes
+    /// an encoder actually runs. The line width is the knob worth deciding per problem, which
+    /// [`for_problem`](Self::for_problem) is.
     fn default() -> Self {
         Self {
             rows: 4,
@@ -269,16 +255,16 @@ impl DepthwiseTiling {
     /// reaches it.
     const INSTRUCTION_BOUND_TAPS: usize = 25;
 
-    /// ...and the channel axis has to stay wide enough to fill the grid once a wide line has
+    /// ...and the channel dimension has to stay wide enough to fill the grid once a wide line has
     /// divided its parallelism. Below this many cube-widths of channels, widening starves the
     /// grid instead of the bus.
-    const WIDE_BLOCK_LANE_MULTIPLE: usize = 8;
+    const WIDE_BLOCK_UNIT_MULTIPLE: usize = 8;
 
     /// The tiling to run a problem of this shape under.
     ///
     /// Only [`lines`](Self::lines) is decided here, and it is close to a single question: is this
     /// convolution short of instructions or short of bandwidth? A wide line is four times fewer
-    /// instructions per channel, and also four times the registers per lane and a four-times
+    /// instructions per channel, and also four times the registers per unit and a four-times
     /// wider channel tile. A deep window over a wide block is instruction-bound and takes the
     /// trade; everything else is already reading memory as fast as the device will read it, and
     /// pays the registers for nothing.
@@ -287,9 +273,9 @@ impl DepthwiseTiling {
     /// hardware puts it, so this is a derivation a device is allowed to disagree with. The
     /// `depthwise` benchmark catalogue is the instrument that settles it: running its `Fixed`
     /// entries against `Routine` is what says whether this rule still picks the right line.
-    pub fn for_problem(channels: usize, taps: usize, lanes: usize) -> Self {
+    pub fn for_problem(channels: usize, taps: usize, plane_units: usize) -> Self {
         let deep_window = taps >= Self::INSTRUCTION_BOUND_TAPS;
-        let wide_block = channels >= Self::WIDE_BLOCK_LANE_MULTIPLE * lanes;
+        let wide_block = channels >= Self::WIDE_BLOCK_UNIT_MULTIPLE * plane_units;
 
         Self {
             lines: match deep_window && wide_block {
@@ -314,21 +300,21 @@ impl DepthwiseTiling {
 
     /// The channel edge one cube owns, checked because every factor is public configuration or
     /// runtime hardware data.
-    fn channel_tile(self, lanes: usize, width: usize) -> Result<usize, ConvSetupError> {
-        let tile = lanes
+    fn channel_tile(self, plane_units: usize, width: usize) -> Result<usize, ConvSetupError> {
+        let tile = plane_units
             .checked_mul(width)
             .and_then(|tile| tile.checked_mul(self.chans))
             .ok_or_else(|| {
                 ConvSetupError::InvalidConfig(Box::new(format!(
-                    "depthwise channel tile overflows: {lanes} lanes * {width} channels/line * {} \
-                     lines/lane",
+                    "depthwise channel tile overflows: {plane_units} units * {width} channels/line * {} \
+                     lines/unit",
                     self.chans
                 )))
             })?;
         if tile == 0 {
             return Err(ConvSetupError::InvalidConfig(Box::new(format!(
-                "depthwise channel tile must be non-zero, got {lanes} lanes * {width} \
-                 channels/line * {} lines/lane",
+                "depthwise channel tile must be non-zero, got {plane_units} units * {width} \
+                 channels/line * {} lines/unit",
                 self.chans
             ))));
         }
@@ -340,7 +326,7 @@ impl DepthwiseTiling {
     fn plan(
         &self,
         geometry: &Geometry,
-        lanes: usize,
+        plane_units: usize,
         tile_c: usize,
         width: usize,
     ) -> DepthwiseSpace {
@@ -355,7 +341,7 @@ impl DepthwiseTiling {
             cols: self.cols,
             tile_c,
             width,
-            plane_size: lanes,
+            plane_size: plane_units,
         }
     }
 }
@@ -364,7 +350,7 @@ impl DepthwiseTiling {
 /// positional triple lets two of them be swapped without a word from the compiler.
 ///
 /// NHWC maps, and Burn's `[out_channels, kh, kw, in_channels / groups]` filter — whose trailing
-/// axis is 1 for a depthwise convolution.
+/// dimension is 1 for a depthwise convolution.
 pub struct DepthwiseTensors {
     pub input: TensorBinding,
     pub weight: TensorBinding,
@@ -400,10 +386,10 @@ pub fn launch_depthwise(
     strategy: DepthwiseStrategy,
 ) -> Result<(), ConvSetupError> {
     let geometry = Geometry::new(&tensors, args, groups)?;
-    let lanes = plane_lanes(client);
+    let plane_units = plane_units(client);
     let tiling = match strategy {
         DepthwiseStrategy::Routine => {
-            DepthwiseTiling::for_problem(geometry.c, geometry.taps(), lanes)
+            DepthwiseTiling::for_problem(geometry.c, geometry.taps(), plane_units)
         }
         DepthwiseStrategy::Fixed(tiling) => tiling,
     }
@@ -426,8 +412,8 @@ pub fn launch_depthwise(
         tiling.lines,
         &[&input, &weight, &out],
     );
-    let tile_c = tiling.channel_tile(lanes, width)?;
-    let plan = tiling.plan(&geometry, lanes, tile_c, width);
+    let tile_c = tiling.channel_tile(plane_units, width)?;
+    let plan = tiling.plan(&geometry, plane_units, tile_c, width);
     let launch = {
         let partitioning = plan.partitioning();
         let concrete = partitioning.space().clone();
@@ -440,14 +426,14 @@ pub fn launch_depthwise(
                 cube_count,
                 cube_dim,
             },
-        )
+        )?
     };
 
-    // A tile that does not divide its axis leaves the last cube short, and a short cube's
+    // A tile that does not divide its dimension leaves the last cube short, and a short cube's
     // terminal tile is still the full comptime size — so the cells past the end are addressed and
-    // have to be guarded. Per axis, because the guard is real work per access and the axes that
-    // need one are rarely the same: a 48x48 map divides evenly by any tile here while a
-    // 24-channel block never fills one lane-width.
+    // have to be guarded. Per dimension, because the guard is real work per access and the
+    // dimensions that need one are rarely the same: a 48x48 map divides evenly by any tile here
+    // while a 24-channel block never fills one plane's width of channels.
     let ragged_c = !geometry.c.is_multiple_of(tile_c);
     let ragged_oh = !geometry.oh.is_multiple_of(tiling.rows);
     let ragged_ow = !geometry.ow.is_multiple_of(tiling.cols);
@@ -459,14 +445,14 @@ pub fn launch_depthwise(
 
     // Two gathered physical axes, one per spatial pair, each carrying its padding as the
     // projection's constant term. Batch and channel ride identity. The channel comes last in the
-    // logical order because that is the axis the operand lines along, and the innermost logical
-    // axis is the one a line covers.
+    // logical order because that is the dimension the operand lines along, and the innermost
+    // logical dimension is the one a line covers.
     let in_spec = TileSpec::new(Projection::new(
         &[B, OH, OW, RH, RW, C],
         &[
             PhysicalAxisMap::of(B),
-            PhysicalAxisMap::affine_with_offset(&[(OH, sh), (RH, dh)], -(ph as isize)),
-            PhysicalAxisMap::affine_with_offset(&[(OW, sw), (RW, dw)], -(pw as isize)),
+            PhysicalAxisMap::affine(&[(OH, sh), (RH, dh)]).shifted(-(ph as isize)),
+            PhysicalAxisMap::affine(&[(OW, sw), (RW, dw)]).shifted(-(pw as isize)),
             PhysicalAxisMap::of(C),
         ],
     ))
@@ -495,12 +481,10 @@ pub fn launch_depthwise(
         client,
         launch.cube_count(),
         launch.cube_dim(),
-        width,
-        TileArgLaunch::new(weight.into_tensor_arg(), w_spec),
-        TileArgLaunch::new(input.into_tensor_arg(), in_spec),
-        TileArgLaunch::new(out.into_tensor_arg(), out_spec),
+        TileTensorLaunch::new(weight.into_tensor_arg(), dtype, width, w_spec),
+        TileTensorLaunch::new(input.into_tensor_arg(), dtype, width, in_spec),
+        TileTensorLaunch::new(out.into_tensor_arg(), dtype, width, out_spec),
         launch.partitioning_arg(),
-        dtype,
     );
 
     Ok(())
@@ -561,7 +545,7 @@ impl Geometry {
             ow: tensors.out.shape[2],
             c: input_channels,
             // Burn hands weights as [out_channels, kh, kw, in_channels / groups]; depthwise makes
-            // that last axis 1, so the filter is [c, kh, kw] with the channel outermost.
+            // that last dimension 1, so the filter is [c, kh, kw] with the channel outermost.
             rh: tensors.weight.shape[1],
             rw: tensors.weight.shape[2],
             stride: args.stride,
@@ -644,24 +628,24 @@ fn spatial_bounds_required(
 ///
 /// `plane_size_max` deliberately, and it is only safe because this kernel issues no plane
 /// instruction: the leaf is [`Instruction::Registers`], the taps contract into a register rather
-/// than across lanes, and `planes()`/[`Coverage::PlaneLanes`] here distribute work rather than
+/// than across units, and `planes()`/[`Coverage::PlaneUnits`] here distribute work rather than
 /// cooperate. So the width is a coalescing decision, and a device honouring a narrower one still
-/// gets every lane of the tile from a real thread — `Space::cube_dim` sizes the launch from the
+/// gets every unit of the tile from a real thread — `Space::cube_dim` sizes the launch from the
 /// same number.
 ///
 /// The moment a plane reduction appears in this kernel that stops being true: wgpu reports a
 /// range on AMD RDNA (32/64) and Intel (8/32), and a reduction sized to the max would cover a
 /// fraction of its row on a device honouring the min.
-fn plane_lanes(client: &Client) -> usize {
+fn plane_units(client: &Client) -> usize {
     client.properties().hardware.plane_size_max as usize
 }
 
-/// The boundary an axis needs, or `None` when every read along it is in bounds by construction.
+/// The boundary a dimension needs, or `None` when every read along it is in bounds by construction.
 fn guard(ragged: bool) -> Option<Boundary> {
     ragged.then_some(Boundary::Zero)
 }
 
-/// The widest line the channel axis can be served in across all three operands, up to what the
+/// The widest line the channel dimension can be served in across all three operands, up to what the
 /// tiling asked for.
 ///
 /// Every gate below the request is a fact about the buffers rather than a preference: the channel
@@ -698,8 +682,8 @@ mod tests {
     use super::*;
 
     /// A `5x5` pass over a `56x56` map of 512 channels, four planes of one row, four output
-    /// columns a lane, on a 32-lane plane. The channel tile is what the caller varies: it is
-    /// `plane_size * width * chans`, and it alone decides whether a lane holds one channel line
+    /// columns a unit, on a 32-unit plane. The channel tile is what the caller varies: it is
+    /// `plane_size * width * chans`, and it alone decides whether a unit holds one channel line
     /// or several.
     fn plan(width: usize, chans: usize) -> DepthwiseSpace {
         DepthwiseSpace {
@@ -718,7 +702,7 @@ mod tests {
     }
 
     /// The three levels as a table, leaf up: each row's tile is the row below it times the count
-    /// beside it, so a tiling that stops dividing an axis where it meant to keep going shows up
+    /// beside it, so a tiling that stops dividing a dimension where it meant to keep going shows up
     /// as a row that no longer multiplies out. The taps never divide: they are the contraction,
     /// and every one accumulates into the same register.
     #[test]
@@ -726,36 +710,36 @@ mod tests {
         assert_eq!(
             plan(1, 1).partitioning().table(&LABELS).to_string(),
             [
-                "        b × oh × ow ×  c × rh × rw    b × oh × ow ×   c × rh × rw",
+                "                             b × oh × ow ×  c × rh × rw    b × oh × ow ×   c × rh × rw",
                 "",
-                "  ◦     · ×  · ×  · ×  · ×  · ×  ·    1 ×  1 ×  4 ×   1 ×  5 ×  5",
-                "  ▪     · ×  · ×  · × 32 ×  · ×  ·    1 ×  1 ×  4 ×  32 ×  5 ×  5",
-                "  ▤     · ×  4 ×  · ×  · ×  · ×  ·    1 ×  4 ×  4 ×  32 ×  5 ×  5",
-                "  ▣     2 × 14 × 14 × 16 ×  · ×  ·    2 × 56 × 56 × 512 ×  5 ×  5",
+                "  ◦                          · ×  · ×  · ×  · ×  · ×  ·    1 ×  1 ×  4 ×   1 ×  5 ×  5",
+                "  ▪  32 units interleaved    · ×  · ×  · × 32 ×  · ×  ·    1 ×  1 ×  4 ×  32 ×  5 ×  5",
+                "  ▤  4 planes a cube         · ×  4 ×  · ×  · ×  · ×  ·    1 ×  4 ×  4 ×  32 ×  5 ×  5",
+                "  ▣  6272 cubes              2 × 14 × 14 × 16 ×  · ×  ·    2 × 56 × 56 × 512 ×  5 ×  5",
                 "",
-                "        └─ count ────────────────┘    └─ tile ──────────────────┘",
+                "                             └─ count ────────────────┘    └─ tile ──────────────────┘",
             ]
             .join("\n")
         );
     }
 
     /// A channel tile wider than one pass of the plane's lines adds a fourth level, which is the
-    /// walk the kernel's `lines_below_the_lanes` branch runs: the lanes sit under it, and a lane
+    /// walk the kernel's `lines_below_the_units` branch runs: the units sit under it, and a unit
     /// takes every 32nd line rather than a contiguous run.
     #[test]
-    fn a_lane_holding_several_channel_lines_walks_them() {
+    fn a_unit_holding_several_channel_lines_walks_them() {
         assert_eq!(
             plan(4, 2).partitioning().table(&LABELS).to_string(),
             [
-                "        b × oh × ow ×  c × rh × rw    b × oh × ow ×   c × rh × rw",
+                "                             b × oh × ow ×  c × rh × rw    b × oh × ow ×   c × rh × rw",
                 "",
-                "  ◦     · ×  · ×  · ×  · ×  · ×  ·    1 ×  1 ×  4 ×   4 ×  5 ×  5",
-                "  ▪     · ×  · ×  · × 32 ×  · ×  ·    1 ×  1 ×  4 × 128 ×  5 ×  5",
-                "  ↻     · ×  · ×  · ×  2 ×  · ×  ·    1 ×  1 ×  4 × 256 ×  5 ×  5",
-                "  ▤     · ×  4 ×  · ×  · ×  · ×  ·    1 ×  4 ×  4 × 256 ×  5 ×  5",
-                "  ▣     2 × 14 × 14 ×  2 ×  · ×  ·    2 × 56 × 56 × 512 ×  5 ×  5",
+                "  ◦                          · ×  · ×  · ×  · ×  · ×  ·    1 ×  1 ×  4 ×   4 ×  5 ×  5",
+                "  ▪  32 units interleaved    · ×  · ×  · × 32 ×  · ×  ·    1 ×  1 ×  4 × 128 ×  5 ×  5",
+                "  ↻  2 steps                 · ×  · ×  · ×  2 ×  · ×  ·    1 ×  1 ×  4 × 256 ×  5 ×  5",
+                "  ▤  4 planes a cube         · ×  4 ×  · ×  · ×  · ×  ·    1 ×  4 ×  4 × 256 ×  5 ×  5",
+                "  ▣  784 cubes               2 × 14 × 14 ×  2 ×  · ×  ·    2 × 56 × 56 × 512 ×  5 ×  5",
                 "",
-                "        └─ count ────────────────┘    └─ tile ──────────────────┘",
+                "                             └─ count ────────────────┘    └─ tile ──────────────────┘",
             ]
             .join("\n")
         );

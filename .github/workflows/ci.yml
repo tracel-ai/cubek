@@ -13,7 +13,9 @@ on:
       - "!LICENSE-APACHE"
       - "!LICENSE-MIT"
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, closed]
+    branches:
+      - main
     paths:
       - "Cargo.lock"
       - "**.rs"
@@ -28,11 +30,15 @@ env:
   RUST_PREVIOUS_VERSION: 1.95.0
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A merged PR's ref becomes main. Keep it in its PR group so closing it
+  # cancels its remaining jobs without interrupting the main branch run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   prepare-checks:
+    # Draft and closed PR events can still cancel previous runs through concurrency.
+    if: github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     outputs:
       rust-prev-version: ${{ env.RUST_PREVIOUS_VERSION }}
@@ -55,7 +61,7 @@ jobs:
         uses: actions/checkout@v6
       # --------------------------------------------------------------------------------
       - name: Install Rust
-        uses: tracel-ai/github-actions/install-rust@v11
+        uses: tracel-ai/github-actions/install-rust@v12
         with:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-linux
@@ -72,9 +78,10 @@ jobs:
         run: cargo xtask check lint
       # --------------------------------------------------------------------------------
       # The test job only runs the light tier, so nothing else ever compiles the
-      # `extended` tests.
+      # `extended` tests. A `comptime!` the `#[cube]` macro doesn't need is a warning
+      # here too, so the wrappers don't come back.
       - name: Lint extended tests
-        run: cargo clippy --tests --features extended -- -D warnings
+        run: cargo clippy --tests --features extended,cubecl/warn-redundant-comptime,cubecl/warn-redundant-allow -- -D warnings
       # --------------------------------------------------------------------------------
       # Every other job compiles both of cubek-matmul's architectures, so nothing else
       # would notice a `#[cfg]` that stopped being true. These two build each
@@ -86,7 +93,7 @@ jobs:
         run: cargo clippy -p cubek-matmul --no-default-features --features std,multi-level,extended,cubecl/cpu --tests -- -D warnings
       # --------------------------------------------------------------------------------
       - name: Typos
-        uses: tracel-ai/github-actions/check-typos@v11
+        uses: tracel-ai/github-actions/check-typos@v12
 
   documentation:
     runs-on: ubuntu-24.04
@@ -102,7 +109,7 @@ jobs:
         uses: actions/checkout@v6
       # --------------------------------------------------------------------------------
       - name: Install Rust
-        uses: tracel-ai/github-actions/install-rust@v11
+        uses: tracel-ai/github-actions/install-rust@v12
         with:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-linux
@@ -129,17 +136,17 @@ jobs:
         uses: actions/checkout@v6
       # --------------------------------------------------------------------------------
       - name: Install Rust
-        uses: tracel-ai/github-actions/install-rust@v11
+        uses: tracel-ai/github-actions/install-rust@v12
         with:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-linux
           apt-packages: build-essential
       # --------------------------------------------------------------------------------
       - name: Install Mesa
-        uses: tracel-ai/github-actions/install-mesa@v11
+        uses: tracel-ai/github-actions/install-mesa@v12
       # --------------------------------------------------------------------------------
       - name: Install Vulkan SDK
-        uses: tracel-ai/github-actions/install-vulkan-sdk@v11
+        uses: tracel-ai/github-actions/install-vulkan-sdk@v12
       # --------------------------------------------------------------------------------
       - name: Tests
         run: cargo xtask test --ci

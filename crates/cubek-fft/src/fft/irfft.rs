@@ -115,7 +115,7 @@ pub fn irfft_launch_padded(
         return Ok(());
     }
 
-    if n_fft > max_shared_fft_n(client) {
+    if n_fft > max_shared_fft_n(client, dtype) {
         return irfft_large_launch(
             client,
             spectrum_re,
@@ -133,7 +133,7 @@ pub fn irfft_launch_padded(
     let cube_dim = CubeDim::new_1d(threads_per_cube as u32);
     let cube_count = cubecl::calculate_cube_count_elemwise(client, count, CubeDim::new_single());
 
-    irfft_kernel::launch::<f32>(
+    irfft_kernel::launch(
         client,
         cube_count,
         cube_dim,
@@ -146,6 +146,7 @@ pub fn irfft_launch_padded(
         log2_n,
         threads_per_cube,
         dim,
+        dtype,
     );
     Ok(())
 }
@@ -161,6 +162,7 @@ fn irfft_kernel<F: Float>(
     #[comptime] log2_n: usize,
     #[comptime] threads_per_cube: usize,
     #[comptime] dim: usize,
+    #[define(F)] _dtype: ElemType,
 ) {
     let window_index = CUBE_POS;
     if (window_index as u32) >= num_windows {
@@ -174,7 +176,7 @@ fn irfft_kernel<F: Float>(
     let mut shared_re = Shared::new_slice(n_fft);
     let mut shared_im = Shared::new_slice(n_fft);
 
-    let n_freq = comptime![n_fft / 2 + 1];
+    let n_freq = n_fft / 2 + 1;
 
     let mut k = UNIT_POS as usize;
     while k < n_fft {
@@ -182,16 +184,12 @@ fn irfft_kernel<F: Float>(
         let src_bin = select(k < n_freq, k, n_fft - k);
         let active = src_bin < spec_bins as usize;
         let src_bin = select(active, src_bin, 0);
-        let im_sign = select(k < n_freq, F::new(1.0_f32), F::new(-1.0_f32));
-        shared_re[dst] = select(
-            active,
-            spectrum_re_view.read_checked(src_bin),
-            F::new(0.0_f32),
-        );
+        let im_sign = select(k < n_freq, F::new(1.0), F::new(-1.0));
+        shared_re[dst] = select(active, spectrum_re_view.read_checked(src_bin), F::new(0.0));
         shared_im[dst] = select(
             active,
             spectrum_im_view.read_checked(src_bin) * im_sign,
-            F::new(0.0_f32),
+            F::new(0.0),
         );
         k += threads_per_cube;
     }
@@ -206,7 +204,7 @@ fn irfft_kernel<F: Float>(
         FftMode::Inverse,
     );
 
-    let scale = F::new(1.0_f32) / F::cast_from(n_fft);
+    let scale = F::new(1.0) / F::cast_from(n_fft);
     let mut i = UNIT_POS as usize;
     while i < n_fft {
         signal_view.write_checked(i, shared_re[i] * scale);

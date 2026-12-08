@@ -83,6 +83,17 @@ pub fn validate_async_barrier(device_props: &DeviceProperties) -> Result<(), Inv
     Ok(())
 }
 
+/// The error of a [`ReaderMode::Strict`] reader whose loading units do not divide the vectors of
+/// its stage evenly.
+pub(crate) fn unevenly_split_stage(stage_vectors: u32, loading_units: u32) -> InvalidConfigError {
+    Box::new(format!(
+        "Too many data will be loaded, resulting in out of bounds: {loading_units} loading units \
+         do not divide the {stage_vectors} vectors of the stage evenly. Use `ReaderMode::Relaxed` \
+         to load an unevenly split stage, or set the vector size and number of planes so that the \
+         units divide the stage."
+    ))
+}
+
 /// Validates if async copy instructions is available on the current device.
 pub fn validate_async_copy(
     device_props: &DeviceProperties,
@@ -108,15 +119,6 @@ pub fn validate_async_copy(
     //         "Async copy doesn't support dequantizing on global read",
     //     ));
     // }
-
-    Ok(())
-}
-
-/// Validates if swizzling is disabled, for loaders that can't support it.
-pub fn validate_noswizzle(config: StageMemoryConfig) -> Result<(), InvalidConfigError> {
-    if config.swizzle != SwizzleMode::None {
-        return Err(Box::new("This loader doesn't support swizzling"));
-    }
 
     Ok(())
 }
@@ -249,25 +251,6 @@ pub fn validate_tma_with_problem(
     }
 
     Ok(())
-}
-
-/// Dummy trait implementation
-pub struct NoLoadingValidation {}
-impl LoadingValidation for NoLoadingValidation {
-    fn validate_with_config(
-        _device_props: &DeviceProperties,
-        _config: &GlobalReaderConfig,
-    ) -> Result<(), InvalidConfigError> {
-        Ok(())
-    }
-
-    fn validate_with_problem(
-        _problem: &MatmulProblem,
-        _dtypes: &MatmulElems,
-        _ident: StageIdent,
-    ) -> Result<(), InvalidConfigError> {
-        Ok(())
-    }
 }
 
 #[derive(Default, Copy, Clone, Debug, Hash, PartialEq, Eq)]

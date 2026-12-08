@@ -1,0 +1,191 @@
+//! A packed weight against a float activation.
+
+use core::num::NonZeroUsize;
+use cubecl::tile::stage::Pipelining;
+use cubek_matmul::kernels::{
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule, PlaneShuffleMatmulRoutine,
+};
+use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_std::routine::Routine;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
+
+use crate::matmul::Declines;
+use crate::tiled::ByRoutine;
+use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+
+/// A packed matrix seen through a transposed view, as a framework hands a tied embedding to the
+/// vocabulary head: [`StoredTensor::of_quantized`](cubek_matmul::kernels::tensor::StoredTensor::of_quantized)
+/// reads it as the matrix it views, and the shuffle routines a decode step races answer its
+/// product. It refused the view once, its words not row-major under it, and the framework
+/// dequantized the whole head on every step.
+#[test]
+fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
+    let head = PackedProduct::of(
+        Stored::Bf16,
+        Stored::PackedViewedTransposed {
+            format: PackedFormat::Nvfp4,
+            seed: 3,
+        },
+    )
+    .m(4)
+    .n(96)
+    .k(512);
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(),
+        core::slice::from_ref(&head),
+    ));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &[head],
+    ));
+}
+
+/// The cube shuffle's split of `K` against an NVFP4 weight, as a decode step runs a projection:
+/// the weight read a scale block at a time, its scales a byte each, every plane of a cube one turn
+/// of `K`, the cubes walking runs of the boxes of columns. One, three and eight rows against
+/// weights whose `K` takes three to twenty-four planes, their columns a whole number of
+/// eight-column boxes or not, the planes taking `K` in runs or in turns
+/// ([`LoadingSchedule::ONE_TRANSACTION`]), where a turn the planes do not fill is the last. Before
+/// a read could take two words, the words were bound a read a stored word, so a read of a block
+/// stepped its rows twice as far and read past the weight.
+///
+/// A device it prepares on prepares every shape here: where the first is declined, a device that
+/// commits to no plane width, every one is a skip; elsewhere none may be declined.
+#[test]
+fn the_split_k_answers_a_decode_step() {
+    let decode = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Nvfp4,
+            seed: 3,
+        },
+    );
+    let products = [
+        decode.clone().m(1).n(64).k(2048),
+        decode.clone().m(1).n(44).k(4096),
+        decode.clone().m(3).n(40).k(1536),
+        decode.clone().m(8).n(72).k(4096),
+        decode.m(1).n(48).k(12288),
+    ];
+    let settings = [
+        LoadingSchedule::SPLIT_K.settings(),
+        LoadingSchedule::ONE_TRANSACTION.settings(),
+    ];
+    let probe = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let first = probe.at(settings, &products[..1]);
+    let declines = match probe.outcome(&cubecl::test_device().client(), &first[0]) {
+        TestOutcome::Validated(ValidationResult::Skipped(_)) => Declines::AsItStates,
+        _ => Declines::Never,
+    };
+    let split = ByRoutine::new(CubeShuffleMatmulRoutine, declines);
+    split.check(split.at(settings, &products));
+}
+
+/// A packed weight against a `bf16` activation at a prompt's rows, as a 4-bit model's prefill runs
+/// a projection, at every packed setting of the routines staging it, the cube staged one's and
+/// the hypercube's: NVFP4, MXFP4 and MXFP8, at a whole box and at rows and columns no box
+/// divides. Every box reads the weight as widely as its stage, its window and its units' runs
+/// hold whole: MXFP4's four 32-wide blocks once staged 128 of `K` a step, and on an RTX PRO 6000
+/// the boxes leading NVFP4 outgrew shared memory on MXFP4 alone; the copy engine's boxes staged
+/// as stored once panicked compiling on MXFP4, their window of 64 holding half a word of its
+/// scales, and its 32-value loads longer than a unit's run of 16.
+#[test]
+fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
+    let products: Vec<PackedProduct> = [
+        PackedFormat::Nvfp4,
+        PackedFormat::Mxfp4,
+        PackedFormat::Mxfp8,
+    ]
+    .into_iter()
+    .flat_map(|format| {
+        let projection = PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 5 });
+        [
+            projection.clone().m(128).n(128).k(2048),
+            projection.m(33).n(96).k(1024),
+        ]
+    })
+    .collect();
+    let client = cubecl::test_device().client();
+    // A device that runs no plane of these settings offers none or declines them, which skips;
+    // one that runs them must launch at least one.
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let cases = staged.at(
+        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        &products,
+    );
+    match cases.first().map(|first| staged.outcome(&client, first)) {
+        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => staged.check(cases),
+        Some(_) => staged.check_some(cases),
+    }
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    let cases = hypercube.at(
+        HypercubeLastArrivalMatmulRoutine.packed_settings(hypercube.hw()),
+        &products,
+    );
+    match cases.first().map(|first| hypercube.outcome(&client, first)) {
+        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => hypercube.check(cases),
+        Some(_) => hypercube.check_some(cases),
+    }
+}
+
+/// A hypercube box whose stages take most of the device's shared memory, against a packed weight
+/// it decodes into its stages: every byte its cubes allocate is one its prepare counted, so the
+/// box answers or is declined, never accepted and then refused by the device. Four by four
+/// fragments on four by two planes, a second stage in flight, against MXFP4 at a prompt's rows,
+/// once asked for 65540 bytes of a 64 KiB device at launch where prepare had counted 36868.
+#[test]
+fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
+    let product = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 5,
+        },
+    )
+    .m(128)
+    .n(128)
+    .k(2048);
+    let settings = HypercubeLastArrivalMatmulRoutineSettings {
+        microkernel: HypercubeStagedMicrokernelSettings {
+            cube: CubeStagedMicrokernelSettings::boxed(
+                PlaneFragmentMicrokernelSettings::grid(4, 4, 1),
+                MatmulPlaneLayout::new(4, 2),
+            )
+            .pipelined(Pipelining::DOUBLE),
+        },
+        cubes_per_worker: NonZeroUsize::MIN,
+    };
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at([settings], &[product]));
+}
+
+/// A q4 weight against a `bf16` activation at a prompt's rows, through every float setting with
+/// more than one stage in flight, whose waiting stages the tile holds in registers where the units
+/// fill them: the weight's block scales are read one at a time,
+/// which the register fetch holds a word each. Such a fill was once taken for a converted one and
+/// filled its slots in place, so the setting compiled the kernel without a prefetch; this checks
+/// the kernel that holds the packed loads in registers answers.
+#[test]
+fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 7,
+        },
+    );
+    let products = [
+        weight.clone().m(33).n(96).k(1024),
+        weight.m(200).n(288).k(512),
+    ];
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let prefetching = CubeStagedMatmulRoutine::settings(staged.hw())
+        .into_iter()
+        .filter(|settings| settings.microkernel.pipelining.stage_count() > 1);
+    staged.check(staged.at(prefetching, &products));
+}

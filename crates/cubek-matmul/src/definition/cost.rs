@@ -1,7 +1,7 @@
 use cubecl::{
     client::Client,
     std::throughput::measure_peak_throughput,
-    throughput::{ThroughputKey, compute_throughput_key, select_cmma_tile},
+    throughput::{CmmaDims, ThroughputKey},
     tune::Work,
 };
 
@@ -9,19 +9,23 @@ use crate::definition::{MatmulElems, MatmulGlobalElems, MatmulProblem};
 
 /// Unconstrained tile selection matches what the hardware can do rather than what a
 /// problem's own padding limits allow, so a small `m` is still judged against peak.
-const UNCONSTRAINED: (usize, usize, usize) = (usize::MAX, usize::MAX, usize::MAX);
+const UNCONSTRAINED: CmmaDims = CmmaDims {
+    m: usize::MAX,
+    n: usize::MAX,
+    k: usize::MAX,
+};
 
 /// The throughput key a matmul over these register types probes.
 pub fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
-    let cmma_tile = select_cmma_tile(
-        client,
+    let cmma_tile = CmmaDims::largest_supported(
+        &client.properties().features,
         elems.lhs_register,
         elems.rhs_register,
         elems.acc_register,
         UNCONSTRAINED,
     );
 
-    compute_throughput_key(cmma_tile, elems.lhs_register, elems.acc_register)
+    ThroughputKey::compute(cmma_tile, elems.lhs_register, elems.acc_register)
 }
 
 /// The device's measured arithmetic peak, in ops/s, for a bench row over these register
@@ -47,6 +51,18 @@ pub struct MatmulCost {
     pub k: usize,
     /// Global element types of the operands.
     pub elems: MatmulGlobalElems,
+    /// How many bytes the inputs are stored in.
+    pub inputs: MatmulInputBytes,
+}
+
+/// How many bytes a matmul's inputs are stored in, which [`MatmulCost::traffic`] reads them as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatmulInputBytes {
+    /// Every element at its global type's size.
+    Dense,
+    /// The bytes each input's buffers hold, a packed input's codes and scales together. The
+    /// element types still name what the product computes in.
+    Stored { lhs: usize, rhs: usize },
 }
 
 impl MatmulCost {
@@ -61,8 +77,13 @@ impl MatmulCost {
     pub fn traffic(&self) -> (usize, usize) {
         let elements = |rows: usize, cols: usize| self.batches * rows * cols;
 
-        let read = elements(self.m, self.k) * self.elems.lhs.size()
-            + elements(self.k, self.n) * self.elems.rhs.size();
+        let read = match self.inputs {
+            MatmulInputBytes::Dense => {
+                elements(self.m, self.k) * self.elems.lhs.size()
+                    + elements(self.k, self.n) * self.elems.rhs.size()
+            }
+            MatmulInputBytes::Stored { lhs, rhs } => lhs + rhs,
+        };
         let written = elements(self.m, self.n) * self.elems.out.size();
 
         (read, written)
@@ -92,6 +113,7 @@ impl From<&MatmulProblem> for MatmulCost {
             n: problem.n,
             k: problem.k,
             elems: problem.global_dtypes.clone(),
+            inputs: MatmulInputBytes::Dense,
         }
     }
 }
@@ -118,6 +140,7 @@ mod tests {
             n: 3,
             k: 4,
             elems: f32_elems(),
+            inputs: MatmulInputBytes::Dense,
         }
     }
 
@@ -159,5 +182,15 @@ mod tests {
         };
 
         assert_eq!(batched.work().bytes, 8 * cost().work().bytes);
+    }
+
+    #[test]
+    fn stored_inputs_count_their_bytes_and_the_output_its_elements() {
+        let stored = MatmulCost {
+            inputs: MatmulInputBytes::Stored { lhs: 5, rhs: 7 },
+            ..cost()
+        };
+
+        assert_eq!(stored.traffic(), (12, 6 * 4));
     }
 }
