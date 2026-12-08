@@ -596,6 +596,7 @@ impl CubeStagedMicrokernel {
             placed.contracting_planes,
             hw,
             item,
+            packings,
             stage,
             &storage,
             window,
@@ -626,8 +627,16 @@ impl CubeStagedMicrokernel {
         storage: &StageStorage,
         window: Scratch,
     ) -> usize {
-        self.shared_memory_of(self.contracting_planes(), hw, item, stage, storage, window)
-            .windows_in_stages
+        self.shared_memory_of(
+            self.contracting_planes(),
+            hw,
+            item,
+            item.packings(),
+            stage,
+            storage,
+            window,
+        )
+        .windows_in_stages
     }
 
     /// [`shared_memory`](Self::shared_memory) of a cube holding `planes` contracting planes,
@@ -637,6 +646,7 @@ impl CubeStagedMicrokernel {
         planes: usize,
         hw: &Hardware,
         item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
         stage: &MatmulStage,
         storage: &StageStorage,
         window: Scratch,
@@ -665,7 +675,10 @@ impl CubeStagedMicrokernel {
             self.fill.engine,
         ) + scales;
         let device_bytes = hw.properties.hardware.max_shared_memory_size;
-        let stages = self.ring(item, stage, stage_bytes, device_bytes).slot_count * stage_bytes;
+        let stages = self
+            .ring(item, packings, stage, stage_bytes, device_bytes)
+            .slot_count
+            * stage_bytes;
         // The box planes set aside to fill drain into opens once the walk has freed its stages;
         // otherwise it sits beside them.
         let held = |staged: usize| match self.fill.filling_planes > 0 {
@@ -738,8 +751,14 @@ impl CubeStagedMicrokernel {
     /// Whether the tile holds the stages waiting behind the one its planes contract in the units'
     /// registers ([`StagedOperand::held_in_registers`]): where the units fill every operand it
     /// stages, no plane is set aside to fill them, and none is converted on its way in.
-    fn held_in_registers(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> bool {
-        let operands = self.staged_operands(item, stage, item.packings());
+    /// `packings` are the packed inputs as stated, which a decoded `item` no longer carries.
+    fn held_in_registers(
+        &self,
+        item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
+        stage: &MatmulStage,
+    ) -> bool {
+        let operands = self.staged_operands(item, stage, packings);
         self.fill.filling_planes == 0 && StagedOperand::held_in_registers(&operands)
     }
 
@@ -749,6 +768,7 @@ impl CubeStagedMicrokernel {
     fn ring(
         &self,
         item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
         stage: &MatmulStage,
         stage_bytes: usize,
         device_bytes: usize,
@@ -757,7 +777,7 @@ impl CubeStagedMicrokernel {
             stage_bytes,
             device_bytes,
         };
-        room.layout(self.pipelining, self.held_in_registers(item, stage))
+        room.layout(self.pipelining, self.held_in_registers(item, packings, stage))
             .shape
     }
 }
@@ -1048,7 +1068,7 @@ impl CubeStagedMicrokernel {
     /// The ring an estimate counts, which knows no device: laid out as on a device whose shared
     /// memory holds two slots wherever the tile would take two.
     pub fn estimated_ring(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> RingShape {
-        self.ring(item, stage, 0, usize::MAX)
+        self.ring(item, item.packings(), stage, 0, usize::MAX)
     }
 
     /// Set `estimate`'s work to the registers one unit of `planes` holds at its peak: its plane's
