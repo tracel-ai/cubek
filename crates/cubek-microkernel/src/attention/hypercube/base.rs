@@ -72,7 +72,7 @@ impl Microkernel for HypercubeAttentionMicrokernel {
 
     /// Its cube's, walking a cube's run of the keys as it would walk them all; then its own: the
     /// cube's partial of each row of its box, a row of the value dim, its max and its sum,
-    /// written to its slot and read back by the merge.
+    /// written to its slot. A routine that merges in the same launch counts the merge's read.
     fn estimate(
         &self,
         item: &AttentionWorkItem,
@@ -81,20 +81,23 @@ impl Microkernel for HypercubeAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.cube.estimate(item, cube_space, planes, estimate);
-        let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
-        let size = item.sum.size();
-        let partial = GlobalStream {
-            bytes: rows * (item.val_dim as u64 + 2) * size as u64,
-            run_bytes: item.val_dim * size,
-        };
         if let Some(staging) = estimate.staging.as_mut() {
-            staging.reads.push(partial);
-            staging.writes.push(partial);
+            staging.writes.push(Self::partial_stream(item, cube_space));
         }
     }
 }
 
 impl HypercubeAttentionMicrokernel {
+    /// Global stream of one cube's partial for its box: `rows` of `val_dim` elements plus max and
+    /// sum, in the accumulator format.
+    pub fn partial_stream(item: &AttentionWorkItem, cube_space: &Space) -> GlobalStream {
+        let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
+        let size = item.sum.size();
+        GlobalStream {
+            bytes: rows * (item.val_dim as u64 + 2) * size as u64,
+            run_bytes: item.val_dim * size,
+        }
+    }
     /// Bytes of shared memory one cube holds on `hw`, its stages held as `storage`: what its cube
     /// walks with, then what its planes leave their slots through, in the bytes the walk's stages
     /// free. Each cube walks its run once.

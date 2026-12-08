@@ -61,14 +61,11 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
             #[unroll]
             for p in 0..per_key {
                 let line = walk.lane + p * units_per_key;
-                let mut value = Vector::<E, N>::cast_from(0u32);
-                if comptime!(lines.is_multiple_of(units_per_key)) {
-                    if seen {
-                        value = read.read(at * lines + line);
-                    }
-                } else if line < lines && seen {
-                    value = read.read(at * lines + line);
-                }
+                let value = if line_active(line, lines, units_per_key, seen) {
+                    read.read(at * lines + line)
+                } else {
+                    Vector::<E, N>::cast_from(0u32)
+                };
 
                 loaded[c * per_key + p] = value;
             }
@@ -99,5 +96,21 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
             scale: self.scale,
             element: PhantomData,
         }
+    }
+}
+
+/// Whether `line` is within `lines` and its key is `seen`, folding away the line bound at
+/// compile time when `units_per_key` divides `lines`.
+#[cube]
+fn line_active(
+    line: usize,
+    #[comptime] lines: usize,
+    #[comptime] units_per_key: usize,
+    seen: bool,
+) -> bool {
+    if comptime!(lines.is_multiple_of(units_per_key)) {
+        seen
+    } else {
+        line < lines && seen
     }
 }

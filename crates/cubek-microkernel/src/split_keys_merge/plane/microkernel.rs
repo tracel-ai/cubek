@@ -10,6 +10,17 @@ use cubecl::{self as cubecl, cube, prelude::*};
 ///
 /// The slots lie as [`SlotBox`] states; `out` is the attention's output,
 /// `[b, kv, g, q, dv]` at its own strides, and `logsumexp` `[b, kv, g, q]` at its own.
+///
+/// # Assumptions
+///
+/// - `active_splits <= slots.splits` and every slot in `0..active_splits` of `slot_box` has been
+///   written before this microkernel runs.
+/// - Called by one full plane of `slots.units` units (`UNIT_POS_PLANE < slots.units`).
+///
+/// # Guarantees
+///
+/// - Reads only slots `0..active_splits` and writes the normalized merged output (and `logsumexp`
+///   when present) for `0..slot_box.seq_q.min(queries)`.
 #[cube]
 pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.

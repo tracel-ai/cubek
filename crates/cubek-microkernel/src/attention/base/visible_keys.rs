@@ -204,9 +204,7 @@ impl VisibleKeys {
         #[comptime] keys_per_step: usize,
         #[comptime] in_turns: usize,
     ) -> usize {
-        // The region's last query sees below its reach.
-        let reach = region.origin(Q) + region_queries + self.queries_end as usize;
-        let visible = self.seen_below(reach).div_ceil(keys_per_step);
+        let visible = self.visible_steps(region, region_queries, keys_per_step);
         VisibleKeys::past(visible, region.origin(S) / keys_per_step).div_ceil(in_turns)
     }
 
@@ -220,8 +218,7 @@ impl VisibleKeys {
         #[comptime] keys_per_step: usize,
         #[comptime] cubes: usize,
     ) -> usize {
-        let reach = region.origin(Q) + region_queries + self.queries_end as usize;
-        let visible = self.seen_below(reach).div_ceil(keys_per_step);
+        let visible = self.visible_steps(region, region_queries, keys_per_step);
         visible.min(cubes).max(1usize)
     }
 
@@ -233,6 +230,18 @@ impl VisibleKeys {
 
 #[cube]
 impl VisibleKeys {
+    /// Count of `keys_per_step`-wide key steps visible to the last of the first `region_queries`
+    /// queries of `region`.
+    fn visible_steps(
+        &self,
+        region: &Region,
+        #[comptime] region_queries: usize,
+        #[comptime] keys_per_step: usize,
+    ) -> usize {
+        // The region's last query sees below its reach.
+        let reach = region.origin(Q) + region_queries + self.queries_end as usize;
+        self.seen_below(reach).div_ceil(keys_per_step)
+    }
     /// `sequence`, a sequence's entry of a tensor holding `entries`, read as the last past them.
     fn capped_entry(sequence: usize, entries: usize) -> usize {
         sequence.min(entries - 1)

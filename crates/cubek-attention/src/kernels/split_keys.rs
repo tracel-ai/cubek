@@ -8,7 +8,8 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::microkernel::KernelEstimate;
+use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 
 /// Attention in two launches, each its own routine: the partial routine `R`, whose cubes sharing a
 /// box of queries each leave their run of the keys in a slot, then the split-keys merge of the
@@ -44,6 +45,27 @@ where
             self.partial.merge_shape(problem, blueprint),
             self.partial.slot_width(blueprint),
         )
+    }
+
+    /// Both launches' estimates for `problem` on `hw` at `settings`: the partial routine's, then
+    /// the split-keys merge's ([`PlaneSplitKeysMergeRoutine::estimate`]).
+    ///
+    /// # Errors
+    ///
+    /// Why either launch declines `problem` on `hw`.
+    pub fn estimates(
+        &self,
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        settings: &R::Settings,
+    ) -> Result<[KernelEstimate; 2], Decline> {
+        let (blueprint, grid) = R::prepare(hw, problem, settings)?;
+        let mut partial = KernelEstimate::from(&grid);
+        R::estimate(problem, &blueprint, &grid, &mut partial);
+        partial.demand = Some(problem.demand());
+        let merge_bp = self.merge(hw, problem, &blueprint)?;
+        let merge = PlaneSplitKeysMergeRoutine.estimate(problem, &merge_bp);
+        Ok([partial, merge])
     }
 
     /// Both launches in order over `tensors`: the partial routine's `blueprint` on `grid`, then
