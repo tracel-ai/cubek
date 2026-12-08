@@ -8,7 +8,8 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::microkernel::KernelEstimate;
+use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 
 /// Attention in two launches, each its own routine: the partial routine `R`, whose cubes sharing a
 /// box of queries each leave their run of the keys in a slot, then the split-keys merge of the
@@ -44,6 +45,27 @@ where
             self.partial.merge_shape(problem, blueprint),
             self.partial.slot_width(blueprint),
         )
+    }
+
+    /// Both launches' estimates for `problem` on `hw` at `settings`: the partial routine's, then
+    /// the split-keys merge's ([`PlaneSplitKeysMergeRoutine::estimate`]).
+    ///
+    /// # Errors
+    ///
+    /// Why either launch declines `problem` on `hw`.
+    pub fn estimates(
+        &self,
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        settings: &R::Settings,
+    ) -> Result<[KernelEstimate; 2], Decline> {
+        let (blueprint, grid) = R::prepare(hw, problem, settings)?;
+        let mut partial = KernelEstimate::from(&grid);
+        R::estimate(problem, &blueprint, &grid, &mut partial);
+        partial.demand = Some(problem.demand());
+        let merge_bp = self.merge(hw, problem, &blueprint)?;
+        let merge = PlaneSplitKeysMergeRoutine.estimate(problem, &merge_bp);
+        Ok([partial, merge])
     }
 
     /// Both launches in order over `tensors`: the partial routine's `blueprint` on `grid`, then
@@ -173,5 +195,39 @@ mod tests {
                 &[qwen(1, 4096), qwen(16, 1000)],
             );
         }
+    }
+
+    #[test]
+    fn estimates_returns_partial_and_merge_for_supported_problem() {
+        let hw = devices::h100();
+        let split = SplitKeysAttention {
+            partial: HypercubeShufflePartialAttentionRoutine::new(),
+        };
+        let settings = HypercubeShufflePartialAttentionRoutine::settings(&hw)
+            .into_iter()
+            .next()
+            .expect("h100 lists shuffle settings");
+        let problem = AttentionRoutineProblem::dense((1, 32, 8), (1, 512), (128, 128), F16);
+
+        let [partial, merge] = split
+            .estimates(&hw, &problem, &settings)
+            .expect("h100 estimates split-keys shuffle");
+        assert!(partial.demand.is_some());
+        assert_eq!(merge.staging.expect("merge has staging").reads.len(), 1);
+    }
+
+    #[test]
+    fn estimates_returns_err_when_partial_declines() {
+        let hw = devices::wgpu_no_subgroups();
+        let split = SplitKeysAttention {
+            partial: HypercubeShufflePartialAttentionRoutine::new(),
+        };
+        let settings = HypercubeShufflePartialAttentionRoutine::settings(&devices::h100())
+            .into_iter()
+            .next()
+            .expect("h100 lists shuffle settings");
+        let problem = AttentionRoutineProblem::dense((1, 32, 8), (1, 512), (128, 128), F16);
+
+        assert!(split.estimates(&hw, &problem, &settings).is_err());
     }
 }

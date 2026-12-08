@@ -618,8 +618,8 @@ pub(crate) fn estimate_in_blocks(
     let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
     {
         Some(packing) => GlobalStream {
-            bytes: packing.values_bytes(extent * k) as u64,
-            run_bytes: packing.values_bytes(run(operand)),
+            bytes: packing.bytes(extent * k) as u64,
+            run_bytes: packing.bytes(run(operand)),
         },
         None => GlobalStream {
             bytes: (extent * k * size(operand)) as u64,
