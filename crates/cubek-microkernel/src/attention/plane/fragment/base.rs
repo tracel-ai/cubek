@@ -67,8 +67,8 @@ impl PlaneFragmentAttentionMicrokernel {
         self.settings.score
     }
 
-    /// Where the plane keeps its query across the walk: its settings', which
-    /// [`holds_query`](Self::holds_query) says the plane can.
+    /// Where the plane keeps its query across the walk: its settings', which `holds_query` says
+    /// the plane can.
     pub fn query_holder(&self) -> QueryHolder {
         self.settings.query
     }
