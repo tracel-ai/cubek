@@ -75,8 +75,10 @@ pub struct CubeStaging {
     ///
     /// [`StagedOperand::stage_engine`]: crate::microkernel::StagedOperand::stage_engine
     pub engine: CopyEngine,
-    /// What the fill computes on what it reads before the stage holds it, its operands'
-    /// costliest ([`StagedOperand::stage_fill`]): as stored for every kernel that stages nothing.
+    /// What the units compute on what they read before contracting it, its operands' costliest:
+    /// what the fill computes before the stage holds it ([`StagedOperand::stage_fill`]), or a
+    /// decode the planes run as they load the fragments of an operand the stage holds as stored.
+    /// As stored for every kernel that stages nothing.
     ///
     /// [`StagedOperand::stage_fill`]: crate::microkernel::StagedOperand::stage_fill
     pub fill: MoveFill,
@@ -89,14 +91,18 @@ impl CubeStaging {
     /// the units' own loads overlap only as far as the scheduler and the compiler interleave them,
     /// and a stage loaded ahead into registers is one the compiler is told to load ahead. A walk
     /// the units fill and decode hides as one stage does at any depth: they decode each stage
-    /// between its loads and its store, in the stream of instructions the contraction issues
-    /// from, so a stage loaded ahead hides its loads' latency and none of its decode. A walk an
-    /// engine fills stays at full overlap whatever its units decode.
+    /// between its loads and its store, or each fragment as they load it, in the stream of
+    /// instructions the contraction issues from, so a stage loaded ahead hides its loads' latency
+    /// and none of its decode. A walk an engine fills stays at full overlap whatever its units
+    /// decode.
     ///
     /// Provisional: the two loads by units are fit on f16 matmuls of one NVIDIA (L4) and one AMD
-    /// (Radeon 8060S) device, a fill stored as it is. A decode by the units is fit on NVFP4 weights
-    /// of the Radeon 8060S, whose rings of two and three stages ran no faster than their prediction
-    /// at one stage. Every other device the units decode on (other RDNA3 parts, wgpu and Metal
+    /// (Radeon 8060S) device, a fill stored as it is. A decode by the units is fit on NVFP4
+    /// weights: of the Radeon 8060S, whose rings of two and three stages ran no faster than their
+    /// prediction at one stage; and of the Radeon AI PRO R9700, whose rings decoding in their fill
+    /// ran, at one stage's overlap, within a tenth of the ratio to their prediction its
+    /// single-stage boxes ran at, and whose boxes the planes decode at the fragments ran 1.6 to 5
+    /// times that ratio. Every other device the units decode on (other RDNA3 parts, wgpu and Metal
     /// devices, NVIDIA's fills by units) and every other decoded format (MXFP4's blocks of 32,
     /// 8-bit codes) take one stage's overlap unmeasured. The engines are not yet measured and stand
     /// at full overlap, one stage in flight included, whose loads are waited as soon as they are

@@ -1013,7 +1013,7 @@ impl Microkernel for CubeStagedMicrokernel {
         };
         let mut staging = MatmulStagingCount {
             engine: self.stage_engine(item, stage),
-            fill: self.stage_fill(item, stage),
+            fill: self.contraction_fill(item, stage),
             ..MatmulStagingCount::new(
                 &cube_space.space,
                 stage,
@@ -1037,6 +1037,20 @@ impl CubeStagedMicrokernel {
     /// ([`StagedOperand::stage_fill`]).
     pub fn stage_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
         StagedOperand::stage_fill(&self.staged_operands(item, stage, item.packings()))
+    }
+
+    /// What its units compute on `item`'s inputs between loading them and contracting them over
+    /// `stage`, their costliest as [`StagedOperand::stage_fill`] ranks them: what its fill
+    /// computes ([`stage_fill`](Self::stage_fill)), or, where it stages a packed rhs as stored and
+    /// its planes decode it as they load its fragments, that decode, unless the fill decodes too.
+    pub fn contraction_fill(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> MoveFill {
+        let fill = self.stage_fill(item, stage);
+        match (fill, self.fragment_decoded(item)) {
+            (MoveFill::Decoded { .. }, _) | (_, None) => fill,
+            (_, Some(packing)) => MoveFill::Decoded {
+                value_bits: packing.value_bits(),
+            },
+        }
     }
 
     /// The engine of the loads its units wait on filling `stage` for `item`
@@ -1093,8 +1107,15 @@ impl CubeStagedMicrokernel {
     /// each input of `item`: the cube writes its box of every input it stages once, as its stages
     /// hold it, and each of its planes reads its own rows of the lhs and columns of the rhs, so a
     /// box of the lhs is read once for every plane along `N`, and a box of the rhs once for every
-    /// plane along `M`. An input its planes read where it lies moves nothing through shared
-    /// memory.
+    /// plane along `M`. In a walk its units fill
+    /// ([`filled_by_units`](cubek_std::microkernel::CubeStaging::filled_by_units)), a packed rhs
+    /// its planes decode as they load its fragments is read at the lhs's element, the one they
+    /// decode it into: every plane decodes every value it reads, which costs it at least what
+    /// reading the value decoded would. A walk an engine fills reads it as its stages hold it. An
+    /// input its planes read where it lies moves nothing through shared memory.
+    ///
+    /// Provisional: the decoded reads are measured on NVFP4 weights of the Radeon AI PRO R9700
+    /// alone, where the units fill such walks; an engine-filled walk's are not yet measured.
     pub fn count_shared(
         &self,
         item: &MatmulWorkItem,
@@ -1106,14 +1127,26 @@ impl CubeStagedMicrokernel {
         };
         let lhs = self.stage_bytes(item, MatmulOperand::Lhs, boxes.lhs);
         let rhs = self.stage_bytes(item, MatmulOperand::Rhs, boxes.rhs);
+        let rhs_read = match self.fragment_decoded(item) {
+            Some(_) if staging.filled_by_units() => boxes.rhs * item.elements.lhs.size() as u64,
+            _ => rhs,
+        };
         let along_m = self.planes.along_m.get() as u64;
         let along_n = self.planes.along_n.get() as u64;
         staging.shared_writes = lhs + rhs;
-        staging.shared_reads = along_n * lhs + along_m * rhs;
+        staging.shared_reads = along_n * lhs + along_m * rhs_read;
     }
 }
 
 impl CubeStagedMicrokernel {
+    /// The packed rhs of `item` it stages as stored and its planes decode as they load its
+    /// fragments.
+    fn fragment_decoded(&self, item: &MatmulWorkItem) -> Option<Packing> {
+        let packing = item.packings().rhs?;
+        let as_stored = self.stages(MatmulOperand::Rhs) && self.reads.rhs.staged().is_none();
+        (as_stored && self.plane.decodes_packed_rhs()).then_some(packing)
+    }
+
     /// Bytes its stages hold of `values` values of `input`, an input of `item`: none where it does
     /// not stage it; at the element its fill decodes them into where it does, without their
     /// scales; a packed input's words and block scales where it stages them as they are stored, a

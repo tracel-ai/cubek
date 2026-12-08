@@ -34,7 +34,7 @@ mod base {
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
     use cubek_std::layout::{BindingOrder, tile_order};
     use cubek_std::matmul_dimensions::{K, M, N};
-    use cubek_std::microkernel::{Microkernel, StageLayout};
+    use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
     use cubek_std::routine::{Grid, Routine};
     use cubek_std::{Hardware, devices};
 
@@ -677,6 +677,27 @@ mod base {
         Hardware::new(hw.properties.clone(), &TargetProperties { mma })
     }
 
+    /// An `f16` activation of 200 rows against an NVFP4 weight of 288 columns, over 512 of `K`:
+    /// rows and columns no box divides.
+    fn against_an_nvfp4_weight() -> MatmulRoutineProblem {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        MatmulRoutineProblem::packed(
+            200,
+            288,
+            512,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        )
+    }
+
     /// The boxes staging a packed rhs as it is stored, its planes decoding it as each fragment
     /// loads, are listed where a plane decodes each code once: on RDNA4, whose lane map holds each
     /// cell of a fragment in one unit, the cube staged routine and the hypercube both prepare the
@@ -689,29 +710,10 @@ mod base {
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
         };
         use cubecl::ir::amd::AmdWmma;
-        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
 
-        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
-            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
-            BlockScale::per_tensor(ScaleDtype::F32),
-        ]);
-        let weight = Packing {
-            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
-            scheme,
-        };
-        let problem = MatmulRoutineProblem::packed(
-            200,
-            288,
-            512,
-            F16,
-            MatmulOperands {
-                lhs: None,
-                rhs: Some(weight),
-                out: None,
-            },
-        );
+        let problem = against_an_nvfp4_weight();
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
             .into_iter()
             .chain(CubeStagedMatmulRoutine::STORED_TALL);
@@ -749,6 +751,92 @@ mod base {
                 "{settings}"
             );
         }
+    }
+
+    /// The tall box's blueprint against [`against_an_nvfp4_weight`] on RDNA4, which stages the
+    /// weight as it is stored and decodes it as each fragment loads, and its estimate.
+    fn tall_box_decoding_at_its_fragments() -> (CubeStagedMatmulRoutineBlueprint, KernelEstimate) {
+        use cubecl::ir::amd::AmdWmma;
+
+        let problem = against_an_nvfp4_weight();
+        let tall =
+            CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
+        let (blueprint, grid) =
+            CubeStagedMatmulRoutine::prepare(&rocm_rdna(AmdWmma::Rdna4), &problem, &tall)
+                .expect("RDNA4 runs the tall box");
+        let mut estimate = KernelEstimate::from(&grid);
+        CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+        (blueprint, estimate)
+    }
+
+    /// Bytes of the lhs `blueprint`'s cube stages over all of `K` against
+    /// [`against_an_nvfp4_weight`], at the activation's two bytes a value: none where its planes
+    /// read it where it lies.
+    fn staged_lhs_bytes(blueprint: &CubeStagedMatmulRoutineBlueprint) -> u64 {
+        let k = against_an_nvfp4_weight().k as u64;
+        match blueprint.microkernel.stages(MatmulOperand::Lhs) {
+            true => blueprint.partitioning.rows() * k * F16.size() as u64,
+            false => 0,
+        }
+    }
+
+    /// A packed rhs staged as it is stored, its planes decoding each fragment as it loads, is
+    /// estimated as the units decoding it: its staging states the decode as what they compute
+    /// before contracting.
+    #[test]
+    fn a_packed_rhs_its_planes_decode_is_estimated_as_decoded() {
+        let (_, estimate) = tall_box_decoding_at_its_fragments();
+        let staging = estimate.staging.expect("a staged estimate");
+        assert_eq!(staging.fill, MoveFill::Decoded { value_bits: 4 });
+    }
+
+    /// In a walk the units fill, every plane along `M` reads a packed rhs it decodes as each
+    /// fragment loads at the activation's two bytes a value, though the stage holds its words.
+    #[test]
+    fn a_packed_rhs_its_planes_decode_is_read_at_the_element_it_decodes_into() {
+        let (blueprint, estimate) = tall_box_decoding_at_its_fragments();
+        let staging = estimate.staging.expect("a staged estimate");
+        let microkernel = &blueprint.microkernel;
+        let k = against_an_nvfp4_weight().k as u64;
+        let lhs = staged_lhs_bytes(&blueprint);
+        let rhs_decoded = blueprint.partitioning.columns() * k * F16.size() as u64;
+        let along_m = microkernel.planes.along_m.get() as u64;
+        let along_n = microkernel.planes.along_n.get() as u64;
+        assert!(staging.filled_by_units());
+        assert_eq!(staging.shared_reads, along_n * lhs + along_m * rhs_decoded);
+        assert!(
+            staging.shared_writes < lhs + rhs_decoded,
+            "the stage holds the words"
+        );
+    }
+
+    /// A walk an engine fills reads a packed rhs its planes decode as its stages hold it, its
+    /// words, whatever they decode: the decoded reads are measured where the units fill alone.
+    #[test]
+    fn an_engine_filled_walk_reads_a_packed_rhs_as_its_stages_hold_it() {
+        let (blueprint, mut estimate) = tall_box_decoding_at_its_fragments();
+        let problem = against_an_nvfp4_weight();
+        let k = problem.k as u64;
+        let (rows, columns) = (
+            blueprint.partitioning.rows(),
+            blueprint.partitioning.columns(),
+        );
+        let boxes = MatmulOperands {
+            lhs: rows * k,
+            rhs: columns * k,
+            out: rows * columns,
+        };
+        estimate.staging.as_mut().expect("a staged estimate").engine = CopyEngine::Tma;
+        blueprint
+            .microkernel
+            .count_shared(&work_item_of(&problem), boxes, &mut estimate);
+        let staging = estimate.staging.expect("a staged estimate");
+        let microkernel = &blueprint.microkernel;
+        let lhs = staged_lhs_bytes(&blueprint);
+        let rhs_words = staging.shared_writes - lhs;
+        let along_m = microkernel.planes.along_m.get() as u64;
+        let along_n = microkernel.planes.along_n.get() as u64;
+        assert_eq!(staging.shared_reads, along_n * lhs + along_m * rhs_words);
     }
 
     /// The TMA engine stores a box wherever a descriptor addresses the output, each cube writing

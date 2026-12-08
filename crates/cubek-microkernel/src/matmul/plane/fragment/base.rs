@@ -1241,9 +1241,15 @@ impl PlaneFragmentMicrokernel {
     /// the rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
     /// block-scaled instruction's.
     pub fn decoding_run(&self, hw: &Hardware) -> Option<usize> {
-        let decodes = self.blocks.is_some() && !self.instruction.block_scaled();
         let run = Self::decoding_values(hw)?;
-        decodes.then(|| self.settings.depth.get() * run)
+        self.decodes_packed_rhs()
+            .then(|| self.settings.depth.get() * run)
+    }
+
+    /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
+    /// rhs on any instruction but the block-scaled one, which reads the codes as they lie.
+    pub fn decodes_packed_rhs(&self) -> bool {
+        self.blocks.is_some() && !self.instruction.block_scaled()
     }
 
     /// The extent along `dim` of the leaf a unit reads: one fragment's tile, as deep as its
