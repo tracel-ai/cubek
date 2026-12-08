@@ -30,10 +30,10 @@ const STRIDE_2: [SpatialWindow; 2] = [window(2, 1, 1); 2];
 /// A launch of dense half precision operands to refuse, shaped as stated; `quantized` makes the
 /// lhs a quantized one, which is declined whatever else the launch states.
 struct Refused {
-    operation: ConvolutionOperation,
-    quantized: bool,
-    shapes: Vec<Vec<usize>>,
-    window: [SpatialWindow; 2],
+    pub operation: ConvolutionOperation,
+    pub quantized: bool,
+    pub shapes: Vec<Vec<usize>>,
+    pub window: [SpatialWindow; 2],
 }
 
 impl Refused {
