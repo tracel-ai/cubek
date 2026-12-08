@@ -14,7 +14,7 @@ use cubecl::tile::{TileSpec, TileTensorLaunch};
 use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_microkernel::attention::{B, S};
+use cubek_microkernel::attention::{AttentionRead, B, S};
 
 /// What an attention routine declines where a packed cache is read through an index list.
 pub const INDEXED_KEYS_UNREAD: Decline = Decline::Unserved {
@@ -73,9 +73,19 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
     why: "a cache's scale is one f32 over its whole side",
 };
 
+/// What an attention declines before preparing anything: a reading its caller names that no
+/// routine offers. The score's operands are read at the keys' element or the query's, the value's
+/// at the values' element or the query's, the values widened wherever the keys are, and a packed
+/// cache only as it decodes.
+pub const ATTENTION_READ_UNOFFERED: Decline = Decline::Unserved {
+    why: "a named reading reads the keys as stored or at the query's element, the values as \
+          stored or at the query's element, the values widened wherever the keys are, over a \
+          float cache",
+};
+
 /// The keys and values an attention reads, and where each sequence's positions lie in them.
 ///
-/// Four choices, of which the entry declines the combinations no routine reads
+/// Five choices, of which the entry declines the combinations no routine reads
 /// ([`AttentionTensors::attention`](crate::kernels::AttentionTensors::attention)):
 /// - what is stored, the [`cache`](Self::cache): float keys and values, or a packed cache;
 /// - what each side of a float cache is multiplied by, the [`scales`](Self::scales): nothing, or
@@ -83,7 +93,9 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
 /// - where a position lies, the [`pages`](Self::pages): along each sequence's own positions, or in
 ///   pools of pages a table names;
 /// - which positions a sequence reads, the [`blocks`](Self::blocks): every attended one, or the
-///   blocks of consecutive positions its list names.
+///   blocks of consecutive positions its list names;
+/// - which elements the routines read a float cache in, the [`read`](Self::read): those they
+///   offer, or the one its caller names.
 ///
 /// A source only says how a tile of positions `[p, p + T)` of sequence `b` and key head `h` is
 /// loaded: the attention gives the same answer wherever the pages break, so neither the pages nor
@@ -101,6 +113,9 @@ pub struct KvSource {
     pub blocks: Option<KeyBlocks>,
     /// The scale each side of a float cache is stored under.
     pub scales: CacheScales,
+    /// The elements the routines read the query, keys and values in. `None` where they read the
+    /// cache as stored, or widened where its layout allows it, as they choose.
+    pub read: Option<AttentionRead>,
 }
 
 /// The one scale each side of a float cache is stored under, over the whole tensor: the keys the
@@ -159,6 +174,7 @@ impl KvSource {
             pages: None,
             blocks: None,
             scales: CacheScales::default(),
+            read: None,
         }
     }
 
@@ -183,6 +199,15 @@ impl KvSource {
     /// ([`scales`](Self::scales)).
     pub fn scaled(self, scales: CacheScales) -> Self {
         Self { scales, ..self }
+    }
+
+    /// The same source, its float cache read at `read` alone ([`read`](Self::read)): the
+    /// precision a lossy reading trades is its caller's to ask for.
+    pub fn read_at(self, read: AttentionRead) -> Self {
+        Self {
+            read: Some(read),
+            ..self
+        }
     }
 
     /// This source read as pools of pages of one block each, where it lists blocks, `visibility`
@@ -275,6 +300,7 @@ impl KvSource {
             },
             blocks: None,
             scales: self.scales,
+            read: self.read,
         }
     }
 
@@ -297,6 +323,27 @@ impl KvSource {
             }
         }
         Ok(())
+    }
+
+    /// Whether the routines offer the reading the caller named, the query stored in `query`.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_READ_UNOFFERED`].
+    pub(crate) fn admit_read(&self, query: ElemType) -> Result<(), Decline> {
+        let Some(read) = self.read else {
+            return Ok(());
+        };
+        let AttentionCache::Float { key, value } = &self.cache else {
+            return Err(ATTENTION_READ_UNOFFERED);
+        };
+        let score_offered = read.score == key.elem || read.score == query;
+        let value_offered = read.value == value.elem || read.value == query;
+        let values_follow_keys = read.score == key.elem || read.value == query;
+        match score_offered && value_offered && values_follow_keys {
+            true => Ok(()),
+            false => Err(ATTENTION_READ_UNOFFERED),
+        }
     }
 
     /// Whether `key` and `value` agree on all but their last dim.
@@ -500,11 +547,76 @@ mod tests {
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
+    use cubecl::ir::FloatKind;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
     use cubek_matmul::kernels::tensor::PlainTensor;
+    use cubek_microkernel::attention::AttentionRead;
     use cubek_std::Hardware;
     use cubek_test_utils::{HostData, HostDataType, TestInput, ValidationResult};
+
+    /// A named reading reads each side as stored or at the query's element, the values widened
+    /// wherever the keys are: an `f16` query over an `e4m3` cache in pages may read it as
+    /// stored, its values widened, or both sides widened, never its keys widened alone, and a
+    /// packed cache at no named reading.
+    #[test]
+    fn a_named_reading_widens_the_values_wherever_the_keys_are() {
+        let client: Client = cubecl::test_device().client();
+        let tensor = |shape: &[usize], element: ElemType| {
+            PlainTensor::of_handle(
+                TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                    .dtype(element)
+                    .zeros()
+                    .generate_without_host_data(),
+            )
+        };
+        let (f16, f32, u32) = (
+            ElemType::Float(FloatKind::F16),
+            f32::elem_type_native(),
+            u32::elem_type_native(),
+        );
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let dense = || AttentionQueries::Dense {
+            query: tensor(&[1, 4, 3, 8], f16),
+            lengths: tensor(&[1], u32),
+        };
+        let paged = |read| {
+            KvSource::new(AttentionCache::Float {
+                key: tensor(&[2, 2, 16, 8], e4m3),
+                value: tensor(&[2, 2, 16, 8], e4m3),
+            })
+            .paged(tensor(&[1, 2], u32))
+            .read_at(read)
+        };
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let attention = |kv| {
+            AttentionTensors::attention(&client, dense(), kv, scoring)
+                .map(|_| ())
+                .err()
+        };
+        let read = |score, value| AttentionRead { score, value };
+
+        assert_eq!(attention(paged(read(e4m3, e4m3))), None);
+        assert_eq!(attention(paged(read(e4m3, f16))), None);
+        assert_eq!(attention(paged(read(f16, f16))), None);
+        assert_eq!(
+            attention(paged(read(f16, e4m3))),
+            Some(ATTENTION_READ_UNOFFERED)
+        );
+        assert_eq!(
+            attention(paged(read(f32, f32))),
+            Some(ATTENTION_READ_UNOFFERED)
+        );
+        let operand = || PackedAttentionOperand {
+            words: tensor(&[2, 2, 4, 1], u32),
+            norms: tensor(&[2, 2, 4, 1], f32),
+            codebook: tensor(&[16], f32),
+        };
+        let bits = KvBitWidths { key: 4, value: 4 };
+        let packed = PackedAttentionCache::new(operand(), operand(), bits, None);
+        let packed = KvSource::new(AttentionCache::Packed(packed)).read_at(read(f16, f16));
+        assert_eq!(attention(packed), Some(ATTENTION_READ_UNOFFERED));
+    }
 
     /// A packed cache under per-tensor scales, and blocks of keys listed over a packed cache, at a
     /// causal visibility or straddling a page, are each declined by the one entry, before any

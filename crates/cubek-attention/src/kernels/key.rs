@@ -20,16 +20,20 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_microkernel::attention::AttentionOperands;
+use cubek_microkernel::attention::{AttentionOperands, AttentionRead};
 use serde::{Deserialize, Serialize};
 
 /// The elements an [`AttentionKey`]'s operands are read in: the query's, which the output is
-/// written in, and the keys' and the values' each its own.
+/// written in, the keys' and the values' each its own, and the reading its caller names, if any
+/// ([`AttentionRoutineProblem::read`]).
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AttentionKeyElements {
     pub query: ElemType,
     pub key: ElemType,
     pub value: ElemType,
+    /// Absent from a key stored before a caller could name a reading, which named none.
+    #[serde(default)]
+    pub read: Option<AttentionRead>,
 }
 
 impl AttentionKeyElements {
@@ -39,6 +43,7 @@ impl AttentionKeyElements {
             query: elem,
             key: elem,
             value: elem,
+            read: None,
         }
     }
 }
@@ -224,6 +229,7 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
                 Some(page_size) => AttentionCacheLayout::Pages { page_size },
                 None => AttentionCacheLayout::Sequences,
             },
+            read: elements.read,
             packed_queries: key.packed_queries(),
         })
     }

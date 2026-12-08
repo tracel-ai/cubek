@@ -251,6 +251,7 @@ impl AttentionTuneInputs {
                 query: self.query.elem,
                 key: self.key.elem,
                 value: self.value.elem,
+                read: self.tensors.kv().read,
             },
             heads,
             self.kv_heads(),

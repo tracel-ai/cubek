@@ -31,8 +31,12 @@ pub enum AttentionReading {
     /// As stored, or rounded to an element a matrix instruction takes.
     Rounded,
     /// The keys and values as stored only: a pool read through a page table is bound as stored,
-    /// never as words. The query, which no table places, may still be converted.
+    /// never as words, unless its caller names a reading. The query, which no table places, may
+    /// still be converted.
     AsStored,
+    /// Only the one its caller names, whatever the cache's layout: a lossy reading, as an FP8
+    /// cache's keys and values widened to the query's element, is its caller's to ask for.
+    Named(AttentionRead),
 }
 
 /// How an attention's keys and values lie in memory.
@@ -50,7 +54,7 @@ pub enum AttentionCacheKind {
 /// keys reach the score's in `score`; the values, and the probabilities cast to sit beside them,
 /// reach the value's in `value`. Each side of a cache may be stored in its own element, as an FP8
 /// cache's `e4m3` keys beside 16-bit values, so the two may differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AttentionRead {
     pub score: ElemType,
     pub value: ElemType,
@@ -125,29 +129,14 @@ impl AttentionWorkItem {
     /// where the reading allows it, at the query's, the values widened to the element the model
     /// computes in. `f32` throughout is also rounded to tf32, ten bits of mantissa, the
     /// instruction an NVIDIA GPU offers `f32` operands, the sum staying `f32`.
+    ///
+    /// A [named](AttentionReading::Named) reading is the only one.
     pub fn readings(&self) -> impl Iterator<Item = AttentionRead> {
-        let AttentionOperands {
-            query, key, value, ..
-        } = self.elements;
-        let converted = self.reading == AttentionReading::Rounded;
-        let scores = [Some(key), (converted && query != key).then_some(query)];
-        let values = [Some(value), (converted && query != value).then_some(query)];
-        let f32 = ElemType::Float(FloatKind::F32);
-        let tf32 = (converted
-            && AttentionRead::all(f32) == AttentionRead { score: key, value }
-            && query == f32)
-            .then(|| AttentionRead::all(ElemType::Float(FloatKind::TF32)));
-        let pairs: Vec<_> = scores
-            .into_iter()
-            .flatten()
-            .flat_map(|score| {
-                values
-                    .into_iter()
-                    .flatten()
-                    .map(move |value| AttentionRead { score, value })
-            })
-            .collect();
-        pairs.into_iter().chain(tf32)
+        match self.reading {
+            AttentionReading::Named(read) => vec![read],
+            AttentionReading::Rounded | AttentionReading::AsStored => self.offered_readings(),
+        }
+        .into_iter()
     }
 
     /// The keys and the values as a kernel reading them at `read` opens its sums on them, in the
@@ -262,5 +251,83 @@ impl AttentionWorkItem {
             ]),
             D,
         )
+    }
+}
+
+impl AttentionWorkItem {
+    /// The readings [`readings`](Self::readings) offers where its caller names none: the cache as
+    /// stored first, then each side widened to the query's element where the reading rounds.
+    fn offered_readings(&self) -> Vec<AttentionRead> {
+        let AttentionOperands {
+            query, key, value, ..
+        } = self.elements;
+        let converted = self.reading == AttentionReading::Rounded;
+        let scores = [Some(key), (converted && query != key).then_some(query)];
+        let values = [Some(value), (converted && query != value).then_some(query)];
+        let f32 = ElemType::Float(FloatKind::F32);
+        let tf32 = (converted
+            && AttentionRead::all(f32) == AttentionRead { score: key, value }
+            && query == f32)
+            .then(|| AttentionRead::all(ElemType::Float(FloatKind::TF32)));
+        let pairs: Vec<_> = scores
+            .into_iter()
+            .flatten()
+            .flat_map(|score| {
+                values
+                    .into_iter()
+                    .flatten()
+                    .map(move |value| AttentionRead { score, value })
+            })
+            .collect();
+        pairs.into_iter().chain(tf32).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+
+    /// An `f16` query over an `e4m3` cache in pages, read as `reading` says.
+    fn paged_e4m3(reading: AttentionReading) -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: E4M3,
+                value: E4M3,
+                out: F16,
+            },
+            sum: ElemType::Float(FloatKind::F32),
+            reading,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        }
+    }
+
+    /// A pool of pages is read as stored where its caller names no reading, and at the one its
+    /// caller names alone otherwise, each side decoded where the reading widens it.
+    #[test]
+    fn a_named_reading_is_the_only_one_a_paged_cache_is_read_at() {
+        let as_stored: Vec<_> = paged_e4m3(AttentionReading::AsStored).readings().collect();
+        assert_eq!(as_stored, [AttentionRead::all(E4M3)]);
+
+        let widened = AttentionRead {
+            score: E4M3,
+            value: F16,
+        };
+        let named = paged_e4m3(AttentionReading::Named(widened));
+        assert_eq!(named.readings().collect::<Vec<_>>(), [widened]);
+        assert_eq!(
+            named.stage_sources(widened),
+            [FragmentSource::Values(E4M3), FragmentSource::Decoded]
+        );
+        assert_eq!(
+            named.stage_sources(AttentionRead::all(F16)),
+            [FragmentSource::Decoded, FragmentSource::Decoded]
+        );
     }
 }

@@ -15,7 +15,7 @@ use cubek_attention::kernels::{
     CacheScales, DirectAttention, KvSource, ScoreScale, SplitKeysAttention,
 };
 use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_microkernel::attention::{AttentionRead, AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
@@ -45,6 +45,9 @@ pub(crate) struct AttentionCase {
     /// The positions a page holds where the cache lies in pools of pages, its sequences' pages in
     /// another order than their positions. `None` where each sequence lies whole.
     pub page_size: Option<NonZeroUsize>,
+    /// The reading the caller names, the only one a routine tries. `None` where the routines read
+    /// the cache as they choose.
+    pub read: Option<AttentionRead>,
 }
 
 /// The scale over every key, and the one over every value, a cache quantized per tensor is
@@ -78,6 +81,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     values: FloatKind::F16,
     scales: None,
     page_size: None,
+    read: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -167,6 +171,36 @@ pub(crate) const fn paged_caches(case: AttentionCase) -> [AttentionCase; 2] {
 
 /// The wide prompt over a paged cache.
 pub(crate) const PROMPTS_WIDE_PAGED: [AttentionCase; 2] = paged_caches(PROMPT_WIDE);
+
+/// `case` over an `e4m3` cache in pages of 64 positions, read at the readings a caller may name
+/// beside the cache as stored: the values widened to the query's `f16`, and both sides widened.
+pub(crate) const fn widened_paged_readings(case: AttentionCase) -> [AttentionCase; 2] {
+    let [_, paged] = paged_caches(case);
+    let (e4m3, f16) = (
+        ElemType::Float(FloatKind::E4M3),
+        ElemType::Float(FloatKind::F16),
+    );
+    [
+        AttentionCase {
+            read: Some(AttentionRead {
+                score: e4m3,
+                value: f16,
+            }),
+            ..paged
+        },
+        AttentionCase {
+            read: Some(AttentionRead {
+                score: f16,
+                value: f16,
+            }),
+            ..paged
+        },
+    ]
+}
+
+/// The wide prompt over an `e4m3` paged cache at each widened reading.
+pub(crate) const PROMPTS_WIDE_PAGED_WIDENED: [AttentionCase; 2] =
+    widened_paged_readings(PROMPT_WIDE);
 
 /// The prompt of head dim 256 over a paged cache.
 pub(crate) const PROMPTS_HEAD_DIM_256_PAGED: [AttentionCase; 2] = paged_caches(PROMPT_HEAD_DIM_256);
@@ -441,6 +475,10 @@ impl AttentionCase {
             None => CacheScales::default(),
         };
         let source = KvSource::new(AttentionCache::Float { key, value }).scaled(scales);
+        let source = match self.read {
+            Some(read) => source.read_at(read),
+            None => source,
+        };
         let source = match self.page_size {
             Some(page_size) => {
                 let per_sequence = self.seq_kv.div_ceil(page_size.get());
@@ -606,10 +644,12 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
     /// `f16` inputs, and a softmax the device's `exp` takes. Over `e4m3` values the probabilities
     /// are cast to `e4m3` beside them, where the device multiplies them on its FP8 instruction:
     /// three bits of mantissa, a relative step of 2⁻⁴ on each weight, which the output carries
-    /// times the values, so under the values' scale where they have one.
+    /// times the values, so under the values' scale where they have one. Values a named reading
+    /// widens are multiplied beside probabilities of the query's element.
     fn tolerance(&self, case: &Self::Case) -> f32 {
-        match case.case.values {
-            FloatKind::E4M3 => {
+        let values = ElemType::Float(case.case.values);
+        match case.case.read.map_or(values, |read| read.value) {
+            ElemType::Float(FloatKind::E4M3) => {
                 let scale = case.case.scales.map_or(1.0, |scales| scales.value.max(1.0));
                 2e-2 * scale
             }

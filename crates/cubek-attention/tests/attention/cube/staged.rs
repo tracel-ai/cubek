@@ -13,7 +13,7 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_WIDE, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_WIDENED, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube staged routine's lead on every prompt case.
@@ -132,6 +132,16 @@ fn a_query_held_in_registers_reads_a_paged_cache() {
 fn the_cube_staged_routine_reads_a_paged_cache() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED));
+}
+
+/// An `e4m3` cache in pages read at the readings a caller names: the values widened to the query's
+/// `f16`, and both sides widened, each widened side bound as its words and decoded by its stage
+/// from the page its table names. The lead, and a held query beside values along the keys.
+#[test]
+fn a_paged_e4m3_cache_reads_widened_where_its_caller_names_it() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_WIDENED));
+    forward.check(forward.at(held_queries(), &PROMPTS_WIDE_PAGED_WIDENED));
 }
 
 /// Every setting the routine lists at a head dim of 256, where the output's rows a correction

@@ -9,8 +9,8 @@ use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{
-    AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
-    B, D, DV, G, KV, Q, S,
+    AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionRead, AttentionReading,
+    AttentionWorkItem, B, D, DV, G, KV, Q, S,
 };
 use cubek_std::routine::EstimatedProblem;
 
@@ -42,6 +42,9 @@ pub struct AttentionRoutineProblem {
     pub start_bytes: AttentionOperands<u64>,
     /// How the keys and values lie.
     pub cache: AttentionCacheLayout,
+    /// The elements its caller asks the operands be read in, the only reading a routine then
+    /// tries; where none is named, the cache is read as stored or rounded as its layout allows.
+    pub read: Option<AttentionRead>,
     /// Whether every sequence's queries lie end to end, each sequence's run placed by its
     /// cumulative count: `seq_q` is then the longest run.
     pub packed_queries: bool,
@@ -110,9 +113,10 @@ impl AttentionRoutineProblem {
         AttentionWorkItem {
             elements: self.elements,
             sum: Self::SUM,
-            reading: match self.cache {
-                AttentionCacheLayout::Pages { .. } => AttentionReading::AsStored,
-                AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => {
+            reading: match (self.read, self.cache) {
+                (Some(read), _) => AttentionReading::Named(read),
+                (None, AttentionCacheLayout::Pages { .. }) => AttentionReading::AsStored,
+                (None, AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_)) => {
                     AttentionReading::Rounded
                 }
             },
@@ -181,6 +185,7 @@ impl AttentionRoutineProblem {
                 out: 0,
             },
             cache: AttentionCacheLayout::Sequences,
+            read: None,
             packed_queries: false,
         }
     }

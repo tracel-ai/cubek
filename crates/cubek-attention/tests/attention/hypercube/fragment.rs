@@ -4,7 +4,10 @@
 use cubek_attention::kernels::HypercubeFragmentPartialAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR};
+use crate::attention::{
+    Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED_WIDENED,
+    PROMPTS_WIDE_PER_TENSOR,
+};
 
 /// The routine's lead, merged, on every prompt case.
 #[test]
@@ -47,4 +50,17 @@ fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
         .into_iter()
         .filter(|settings| settings.cubes_along_keys.get() == 8);
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// Every microkernel setting the routine lists, on eight cubes a box, over an `e4m3` cache in
+/// pages read at the readings a caller names: the values widened to the query's `f16`, and both
+/// sides widened, each decoded by its stage from the page its table names.
+#[test]
+fn every_hypercube_fragment_microkernel_reads_a_paged_e4m3_cache_widened() {
+    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    let eight_cubes = forward
+        .settings()
+        .into_iter()
+        .filter(|settings| settings.cubes_along_keys.get() == 8);
+    forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PAGED_WIDENED));
 }

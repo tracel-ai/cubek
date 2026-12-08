@@ -164,8 +164,9 @@ impl AttentionTensors {
     /// # Errors
     ///
     /// [`ATTENTION_ELEMENT_UNVERIFIED`], [`PACKED_WIDTH_UNREAD`] and [`ATTENTION_GROUP_UNEVEN`]:
-    /// what the routines decline whatever the device; [`SCALED_PACKED_UNREAD`] and what
-    /// [`KvSource::read_as_block_pages`] declines: sources no routine reads;
+    /// what the routines decline whatever the device; [`SCALED_PACKED_UNREAD`],
+    /// [`ATTENTION_READ_UNOFFERED`] and what [`KvSource::read_as_block_pages`] declines: sources no
+    /// routine reads;
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run; and
     /// [`ATTENTION_QUERIES_UNREAD`], [`ATTENTION_QUERIES_UNCOUNTED`],
     /// [`ATTENTION_LENGTHS_UNREAD`] and [`CACHE_SEQUENCES_DISAGREE`]: operands that state no
@@ -201,6 +202,7 @@ impl AttentionTensors {
             AttentionCache::Packed(_) if kv.scales.any() => return Err(SCALED_PACKED_UNREAD),
             AttentionCache::Packed(cache) => Self::admit_packed(client, &query, cache)?,
         }
+        kv.admit_read(query.elem)?;
         let sequences = query.shape()[0];
         kv.admit_sequences(sequences)?;
         let lengths = Self::one_per_sequence(lengths, sequences)?;
@@ -453,6 +455,7 @@ impl AttentionTensors {
                 out: start(&self.out_view),
             },
             cache: self.kv.layout(),
+            read: self.kv.read,
             packed_queries: self.query_runs.is_some(),
         }
     }
