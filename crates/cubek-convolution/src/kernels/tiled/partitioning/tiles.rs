@@ -140,7 +140,7 @@ impl ConvTiles {
         steps: usize,
     ) -> usize {
         self.block(steps * self.instruction().depth)
-            .stage(self.roles.dimensions())
+            .stage(&self.roles)
             .bytes(
                 hw,
                 StagedOperands::Both,

@@ -52,10 +52,7 @@ impl Routine for CubeStagedConvRoutine {
     ) {
         let item = problem.work_item();
         let microkernel = &blueprint.microkernel;
-        let stage = blueprint
-            .partitioning
-            .block()
-            .stage(problem.roles().dimensions());
+        let stage = blueprint.partitioning.block().stage(&problem.roles());
         estimate.staging = Some(CubeStaging {
             slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
             engine: microkernel.stage_engine(&item, &stage),
@@ -110,7 +107,7 @@ impl Routine for CubeStagedConvRoutine {
             false => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
-            stage: partitioning.block().stage(roles.dimensions()),
+            stage: partitioning.block().stage(&roles),
             contracting_planes: settings.planes() * plane.instruction.planes(),
             masks_output: bounces,
             storage: Some(partitioning.storage()),
