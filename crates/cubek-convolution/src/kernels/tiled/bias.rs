@@ -69,12 +69,21 @@ pub fn plane_bias_add_inside<EO: Float>(
 ) {
     #[comptime]
     match bias {
-        ComptimeOption::Some(_) => {
-            if inside {
-                plane_bias_add::<EO>(bias, out, plane);
-            }
-        }
+        ComptimeOption::Some(_) => plane_bias_add_where::<EO>(bias, out, plane, inside),
         ComptimeOption::None => {}
+    }
+}
+
+/// [`plane_bias_add`] where `inside` holds at run time.
+#[cube]
+fn plane_bias_add_where<EO: Float>(
+    bias: &ComptimeOption<Tile>,
+    out: &Tile,
+    plane: &Region,
+    inside: bool,
+) {
+    if inside {
+        plane_bias_add::<EO>(bias, out, plane);
     }
 }
 

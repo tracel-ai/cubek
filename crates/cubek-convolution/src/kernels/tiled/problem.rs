@@ -36,7 +36,7 @@ pub const PHASE: [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] = spatial_lab
 
 /// The dimension of each spatial dim for the `part` of its labels: its out, tap or phase.
 const fn spatial_labels(part: u8) -> [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] {
-    let mut labels = [Dimension(0); ConvDimension::MAX_SPATIAL_DIM_COUNT];
+    let mut labels = [B; ConvDimension::MAX_SPATIAL_DIM_COUNT];
     let mut dim = 0;
     while dim < labels.len() {
         let first =

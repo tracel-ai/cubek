@@ -1,5 +1,5 @@
 use super::tensors::ConvOperands;
-use super::{ConvPhasing, ConvPlacement, ConvProblem};
+use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline};
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -15,9 +15,11 @@ pub struct ConvBinding {
 }
 
 /// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
-/// compiles. Only [`ConvRoutine::bind_prepared`] builds one, so the pairing of binding and
-/// blueprint is a guarantee of the value; that the blueprint fits the tensors is an Assumption of
-/// `bind_prepared`.
+/// compiles.
+///
+/// # Guarantees
+///
+/// The binding was bound for the blueprint the value holds: it binds them together.
 #[derive(Debug)]
 pub struct ConvLaunch<B> {
     binding: ConvBinding,
@@ -25,9 +27,23 @@ pub struct ConvLaunch<B> {
 }
 
 impl<B> ConvLaunch<B> {
-    /// `binding` for `blueprint`, built by `bind_prepared` alone.
-    pub(super) fn new(binding: ConvBinding, blueprint: B) -> Self {
-        Self { binding, blueprint }
+    /// `operands` of `problem` bound under `launcher` for `blueprint`, the routine `R`'s.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`ConvBinding::bind`], for the placement of `blueprint`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ConvBinding::bind`].
+    pub fn bind<R: ConvRoutine<Blueprint = B> + ?Sized>(
+        launcher: Launcher,
+        operands: ConvOperands,
+        problem: &ConvProblem,
+        blueprint: B,
+    ) -> Result<Self, Decline> {
+        let binding = ConvBinding::bind(launcher, operands, problem, R::placement(&blueprint))?;
+        Ok(Self { binding, blueprint })
     }
 
     /// The binding and the blueprint it was bound for.

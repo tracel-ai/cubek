@@ -1,6 +1,4 @@
-use super::{
-    ConvBinding, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors,
-};
+use super::{ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
@@ -91,8 +89,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         let launcher = grid.launcher(&operands.client, || {
             (partitioning.kernel(&roles), partitioning.space().clone())
         })?;
-        let binding = ConvBinding::bind(launcher, operands, problem, placement)?;
-        Ok(ConvLaunch::new(binding, blueprint))
+        ConvLaunch::bind::<Self>(launcher, operands, problem, blueprint)
     }
 
     /// The convolution `tensors` state, prepared for `hw` at `settings` and launched on their
