@@ -6,7 +6,8 @@ use crate::kernels::tiled::{
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBox, CubeStagedDepth, CubeStagedMicrokernel, CubeStagedNeighbours, CubeStagedWalk,
+    CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMicrokernel, CubeStagedNeighbours,
+    CubeStagedWalk,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -101,6 +102,7 @@ impl Routine for CubeStagedConvRoutine {
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
         );
+        microkernel.fill = CubeStagedFill::on(hw);
         let bounces = microkernel.bounces_masked_output();
         let item = problem.work_item();
         let staging = match bounces || microkernel.masks_output(item.layouts.out) {

@@ -269,7 +269,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             microkernel.block_scales(),
             microkernel.cube.fill.engine == cubecl::tile::launch::CopyEngine::Tma,
         )?;
-        if microkernel.cube.walk().decoded().is_some() {
+        if microkernel.cube.decoded().is_some() {
             view.check_reads(hw)?;
         }
         let target = Self::cubes(hw, settings)?;
@@ -628,16 +628,12 @@ mod tests {
     /// one is held in registers behind one slot.
     #[test]
     fn its_ring_is_laid_out_in_the_room_left_beside_its_arrival_word() {
-        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
-        use cubecl::tile::stage::RingFill;
         use cubek_microkernel::matmul::MatmulOperands;
         use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
 
         let hw = offering(devices::strix_halo());
-        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
-            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
-            BlockScale::per_tensor(ScaleDtype::F32),
-        ]);
+        let scheme = tile_order::nvfp4_scheme();
         let weight = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
             scheme,
@@ -653,6 +649,9 @@ mod tests {
                 out: None,
             },
         );
+        let item = MatmulView::new(&problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)
+            .expect("the packed view builds")
+            .work_item();
         let name = "hypercube-last-arrival-matmul units=4x2x1 planes=2x2 scratch=none \
                     stages_in_flight=2 stage_steps=4 cubes_per_worker=1";
         let settings = HypercubeLastArrivalMatmulRoutine
@@ -671,7 +670,10 @@ mod tests {
         let beside = hw.shared_memory_budget() - room.budget_bytes;
         assert!(beside >= ARRIVAL_SLOT_BYTES, "{beside}");
         assert_eq!(room.stage_bytes, 36864);
-        let ring = room.layout(Pipelining::DOUBLE, RingFill::Decoded);
+        let ring = blueprint
+            .microkernel
+            .cube
+            .estimated_ring(&item, &blueprint.partitioning.stage());
         assert_eq!((ring.slot_count, ring.held), (1, true));
         assert_eq!(grid.shared_memory, room.stage_bytes + beside);
     }

@@ -140,7 +140,7 @@ impl PackedProduct {
     /// # Errors
     ///
     /// What [`MatmulTensors::new`] declines.
-    pub(crate) fn tensors(
+    pub fn tensors(
         &self,
         client: &Client,
         rows_kind: MatmulRowsKind,

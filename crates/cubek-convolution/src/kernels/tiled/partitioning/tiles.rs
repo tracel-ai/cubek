@@ -147,7 +147,9 @@ impl ConvTiles {
                 item,
                 storage,
                 self.plane.orders,
-                CopyEngine::Units,
+                cubek_microkernel::matmul::MatmulOperands::AS_BOUND,
+                item.packings(),
+                |_| CopyEngine::Units,
             )
     }
 

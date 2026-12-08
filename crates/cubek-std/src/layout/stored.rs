@@ -890,6 +890,26 @@ impl Packing {
             .is_multiple_of(u8::BITS as usize)
     }
 
+    /// Bytes one innermost block scale holds (`ue4m3` and `ue8m0` a byte, `f16` two, `f32` four).
+    pub fn block_scale_bytes(&self) -> usize {
+        ElemType::from_scale_dtype(self.block_scales().dtype).size()
+    }
+
+    /// Whether the tile layer's register fetch can hold this packing's scales between a fill's
+    /// loads and its stores: one-byte innermost block scales (packed in words or read plain a
+    /// byte each) with every coarser scale level per-tensor.
+    pub fn scales_fetchable_as_stored(&self) -> bool {
+        let one_byte_inner = self.block_scale_bytes() == 1;
+        let whole_outer = self.scheme.levels().skip(1).all(|level| {
+            level
+                .size
+                .extents_in::<2>()
+                .into_iter()
+                .all(|extent| extent == BlockExtent::WholeAxis)
+        });
+        one_byte_inner && whole_outer
+    }
+
     /// Bits one value holds, packed.
     pub fn value_bits(&self) -> usize {
         self.scheme.size_bits_stored() / self.scheme.num_quants()
@@ -1275,5 +1295,37 @@ mod tests {
             super::OuterScale::Kept.read_in(e4m3),
             super::OuterScale::Factored
         );
+    }
+
+    /// Only one-byte innermost block scales under per-tensor outer scales are fetchable as stored
+    /// by the tile layer's register prefetch.
+    #[test]
+    fn scales_fetchable_as_stored_matches_tile_register_fetch() {
+        use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+        let packing = |scheme: QuantScheme| Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("scheme groups K"),
+            scheme,
+        };
+        let nvfp4 = packing(tile_order::nvfp4_scheme());
+        let mxfp4 = packing(
+            QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1))
+                .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]),
+        );
+        let q4 = packing(
+            QuantScheme::new(QuantValue::Q4S, QuantStore::PackedU32(1))
+                .with_levels([BlockScale::per_block([32, 1], ScaleDtype::F32)]),
+        );
+        let mxfp4_row_factored = {
+            let scheme = QuantScheme::mxfp4_row_factored();
+            Packing {
+                operand: Operand::of_scheme(&scheme, K, [N, K]).expect("scheme groups K"),
+                scheme,
+            }
+        };
+        assert!(nvfp4.scales_fetchable_as_stored());
+        assert!(mxfp4.scales_fetchable_as_stored());
+        assert!(!q4.scales_fetchable_as_stored());
+        assert!(!mxfp4_row_factored.scales_fetchable_as_stored());
     }
 }

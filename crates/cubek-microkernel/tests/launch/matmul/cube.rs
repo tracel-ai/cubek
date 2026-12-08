@@ -88,9 +88,9 @@ impl MatmulLaunch for CubeShuffleLaunch {
         let launcher = self
             .one_cube
             .launcher(client, microkernel.plane.plane_width() as u32)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; its shared memory is the cube's one
         // accumulator, which its planes meet in.
@@ -184,7 +184,7 @@ impl CubeStagedLaunch {
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie.
         let microkernel = CubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.walk().decoded().is_none())
+            .find(|candidate| candidate.decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every cube staged candidate decodes its stages, which bind words",
             })?;
@@ -242,9 +242,9 @@ impl MatmulLaunch for CubeStagedLaunch {
         out: TensorArg,
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, self.plane_width)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; its shared memory is its stages.
         unsafe {

@@ -2,13 +2,13 @@ use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead, MatmulWorkItem,
 };
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Space, StageStorage};
-use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 use cubek_std::microkernel::StagedOperand;
+use cubek_std::{Hardware, value_element};
 
 /// The box one step of a walk through `K` stages of its operands: a cube's, or a plane's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,24 +102,39 @@ impl MatmulStage {
         packings: MatmulOperands<Option<Packing>>,
     ) -> Vec<StagedOperand> {
         let held = MatmulOperand::staged(staged).map(|operand| {
-            let staged = StagedOperand::new(
-                elements.get(operand),
-                self.space
-                    .subspace(&operand.dims().map(|dim| self.dimensions.of(dim))),
-                self.dimensions.of(orders.innermost(operand)),
-            );
+            let space = self
+                .space
+                .subspace(&operand.dims().map(|dim| self.dimensions.of(dim)));
+            let innermost = self.dimensions.of(orders.innermost(operand));
             match (reads.get(operand).staged(), packings.get(operand)) {
-                (Some(_), Some(packing)) => staged.decoded_by_fill(packing.value_bits()),
-                (Some(_), _) => staged.converted_by_fill(),
-                (None, _) => staged,
+                (Some(_), Some(packing)) => {
+                    let staged = StagedOperand::new(elements.get(operand), space, innermost)
+                        .decoded_by_fill(packing.value_bits());
+                    match packing.scales_fetchable_as_stored() {
+                        true => staged,
+                        false => staged.without_register_fetch(),
+                    }
+                }
+                (Some(_), None) => {
+                    StagedOperand::new(elements.get(operand), space, innermost).converted_by_fill()
+                }
+                (None, Some(packing)) => StagedOperand::new(
+                    value_element(packing.scheme.value).unwrap_or(elements.get(operand)),
+                    space,
+                    innermost,
+                )
+                .with_scales_beside(),
+                (None, None) => StagedOperand::new(elements.get(operand), space, innermost),
             }
         });
         held.collect()
     }
 
     /// Bytes one stage holds of the operands `staged` names of `item` on `hw`, laid out as
-    /// `storage`, bound in the order `orders` says and moved in by `engine`: every block it holds,
-    /// each laid out as the tile lays each factor for the fragments that read it.
+    /// `storage`, bound in the order `orders` says, read as `reads` says over `packings`, and
+    /// moved in by `engine_of`: every block it holds, each laid out as the tile lays each factor
+    /// for the fragments that read it.
+    #[allow(clippy::too_many_arguments)]
     pub fn bytes(
         &self,
         hw: &Hardware,
@@ -127,17 +142,14 @@ impl MatmulStage {
         item: &MatmulWorkItem,
         storage: &StageStorage,
         orders: MatmulOperands<BindingOrder>,
-        engine: CopyEngine,
+        reads: MatmulOperands<MatmulRead>,
+        packings: MatmulOperands<Option<Packing>>,
+        engine_of: impl Fn(MoveFill) -> CopyEngine,
     ) -> usize {
-        let operands = self.operands(
-            staged,
-            item.elements,
-            orders,
-            MatmulOperands::all(MatmulRead::AsBound),
-            MatmulOperands::all(None),
-        );
+        let operands = self.operands(staged, item.elements, orders, reads, packings);
         let block: usize = (MatmulOperand::staged(staged).zip(operands))
             .map(|(operand, staged)| {
+                let engine = engine_of(staged.fill);
                 staged
                     .contracted_along(self.dimensions.k)
                     .filled_by(engine)
@@ -248,7 +260,9 @@ mod tests {
                 &item,
                 &storage,
                 orders,
-                CopyEngine::Units,
+                MatmulOperands::AS_BOUND,
+                MatmulOperands::all(None),
+                |_| CopyEngine::Units,
             )
         };
         let (rows_of_k, rows_of_m) = (16 * (64 + 16), 32 * (32 + 16));

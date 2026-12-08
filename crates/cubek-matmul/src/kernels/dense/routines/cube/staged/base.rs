@@ -133,7 +133,7 @@ impl<'a> CubeStagedPlacement<'a> {
             Some(microkernel) => microkernel,
             None => Self::pick(hw, &item, settings, fill, store)?,
         };
-        if microkernel.walk().decoded().is_some() {
+        if microkernel.decoded().is_some() {
             view.check_reads(hw)?;
         }
         if microkernel.plane.instruction.block_scaled() {
@@ -207,9 +207,7 @@ impl<'a> CubeStagedPlacement<'a> {
         CubeStagedMicrokernel::admits(item)?;
         let landed = fill.engine == CopyEngine::Tma;
         CubeStagedMicrokernel::candidates(hw, item, settings)
-            .filter(|candidate| {
-                !landed || item.blocks.is_some() || candidate.walk().decoded().is_none()
-            })
+            .filter(|candidate| !landed || item.blocks.is_some() || candidate.decoded().is_none())
             .find_map(|candidate| {
                 CubeStagedMicrokernel {
                     fill,

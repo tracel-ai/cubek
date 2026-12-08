@@ -68,7 +68,7 @@ impl HypercubeStagedLaunch {
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie, as the cube's launch takes.
         let microkernel = HypercubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.cube.walk().decoded().is_none())
+            .find(|candidate| candidate.cube.decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every hypercube staged candidate decodes its stages, which bind words",
             })?;
@@ -184,9 +184,9 @@ impl HypercubeStagedLaunch {
             cube_dim: partitioning.cube_dim(self.plane_width),
         };
         let launcher = Launcher::new(client, partitioning.clone(), partitioning.space(), grid)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound(operands, self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, operands, self.rhs_layout(), self.widths);
         let slots = TensorHandle::empty(
             client,
             partitioning.arrival_slots(&[M, N]),

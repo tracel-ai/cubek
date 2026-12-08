@@ -207,7 +207,9 @@ mod base {
             &work_item_of(&col_rhs()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert!(small_grid.shared_memory < 2 * stage, "{small_grid:?}");
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
@@ -642,7 +644,9 @@ mod base {
             &work_item_of(&problem),
             &single.shared_memory,
             single.microkernel.plane.orders,
-            single.microkernel.fill.engine,
+            single.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| single.microkernel.fill.engine_of(fill),
         );
         assert_eq!(double_grid.shared_memory - single_grid.shared_memory, stage);
         assert_eq!(double.microkernel.pipelining, Pipelining::DOUBLE);
@@ -1343,7 +1347,9 @@ mod base {
                     &work_item_of(&problem),
                     storage,
                     blueprint.microkernel.plane.orders,
-                    blueprint.microkernel.fill.engine,
+                    blueprint.microkernel.reads,
+                    MatmulOperands::all(None),
+                    |fill| blueprint.microkernel.fill.engine_of(fill),
                 )
             };
             assert_eq!(bytes(&tiled(RowChunks::Padded)), 12288 + (128 + 256) * 16);
@@ -1387,7 +1393,9 @@ mod base {
             &work_item_of(&problem()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert_eq!(bytes, 12288);
     }
@@ -2243,12 +2251,7 @@ mod base {
 
     /// An NVFP4 weight of `n` columns and `k` rows against an `f16` activation of `m` rows.
     fn nvfp4_weight(m: usize, n: usize, k: usize) -> MatmulRoutineProblem {
-        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
-
-        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
-            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
-            BlockScale::per_tensor(ScaleDtype::F32),
-        ]);
+        let scheme = tile_order::nvfp4_scheme();
         let weight = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
             scheme,

@@ -87,6 +87,16 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
     /// Set in `estimate` the parts this microkernel owns of a kernel running `item`, each of its
     /// cubes of `planes` covering `cube_space`, then hand `estimate` to the microkernel it is built from:
     /// the staging where it places the stage's reads, the work where its units hold it.
+    ///
+    /// # Assumptions
+    ///
+    /// - Any microkernel whose routine resolves it against a device and box has been resolved
+    ///   before estimating.
+    ///
+    /// # Panics
+    ///
+    /// An implementation that requires resolution may panic if called on an unresolved
+    /// microkernel.
     fn estimate(
         &self,
         item: &Self::WorkItem,
