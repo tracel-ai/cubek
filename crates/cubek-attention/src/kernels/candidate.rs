@@ -8,7 +8,8 @@ use crate::kernels::{
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::routine::{PreparedLaunches, Routine};
+use cubek_std::microkernel::KernelEstimate;
+use cubek_std::routine::{EstimatedProblem, PreparedLaunches, Routine};
 use std::sync::Arc;
 
 /// A routine of the attention family at one of its settings, prepared for the device it was listed
@@ -74,6 +75,23 @@ where
         + Routine<Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
         + Copy,
 {
+    /// Both launches' estimates for the problem `key` describes: the partial routine's, then the
+    /// split-keys merge's ([`PlaneSplitKeysMergeRoutine::estimate`]). `None` where either launch
+    /// declines the problem on the device the candidate was listed for.
+    pub fn estimates_split_keys(&self, key: &AttentionKey) -> Option<[KernelEstimate; 2]> {
+        let problem = AttentionRoutineProblem::try_from(key).ok()?;
+        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        let mut partial = KernelEstimate::from(&grid);
+        R::estimate(&problem, &blueprint, &grid, &mut partial);
+        partial.demand = Some(problem.demand());
+        let split = SplitKeysAttention {
+            partial: self.routine,
+        };
+        let merge_bp = split.merge(&self.hw, &problem, &blueprint).ok()?;
+        let merge = crate::kernels::PlaneSplitKeysMergeRoutine.estimate(&problem, &merge_bp);
+        Some([partial, merge])
+    }
+
     /// The attention `inputs` state, written into their output by this candidate's partial
     /// routine at its setting, then the split-keys merge ([`SplitKeysAttention`]), on the device
     /// the candidate was listed for, the partial routine's launch prepared once a problem

@@ -124,6 +124,14 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     }
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, merge.seq_q);
     hypercube_split_keys_merge_microkernel::<EA, E, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, merge,
+        &slot_box,
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        arrivals,
+        merge.cubes,
+        merge,
     );
 }

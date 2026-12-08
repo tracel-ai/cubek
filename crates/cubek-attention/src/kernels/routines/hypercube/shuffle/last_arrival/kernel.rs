@@ -3,7 +3,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_unstaged_attention_partial_microkernel;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 use cubek_microkernel::split_keys_merge::hypercube::{
     HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
 };
@@ -69,39 +69,56 @@ pub fn hypercube_attention_arrival_kernel<
         &mask,
         visibility,
     );
-    let steps = visible.steps(
+    let active_cubes = visible.active_cubes(
         &first_step,
         microkernel.cube.seq_q(),
         microkernel.cube.region_keys(),
         merge.cubes,
     );
+    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
+    if cube_slot < active_cubes {
+        let steps = visible.steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+            merge.cubes,
+        );
 
-    let slot_box = cube_unstaged_attention_partial_microkernel::<
-        EA,
-        EQ,
-        N,
-        TileStepReads<EK>,
-        TileStepReads<EV>,
-    >(
-        run,
-        // The query spans no key: its box is the first step's.
-        &q.at(&first_step),
-        &key,
-        &value,
-        &visible,
-        steps,
-        EA::cast_from(scale),
-        slot_out,
-        slot_max,
-        slot_sum,
-        microkernel.cube,
-        merge.slots.splits,
-        merge.slots.val_dim,
-    );
+        let slot_box = cube_unstaged_attention_partial_microkernel::<
+            EA,
+            EQ,
+            N,
+            TileStepReads<EK>,
+            TileStepReads<EV>,
+        >(
+            run,
+            // The query spans no key: its box is the first step's.
+            &q.at(&first_step),
+            &key,
+            &value,
+            &visible,
+            steps,
+            EA::cast_from(scale),
+            slot_out,
+            slot_max,
+            slot_sum,
+            microkernel.cube,
+            merge.slots.splits,
+            merge.slots.val_dim,
+        );
 
-    hypercube_split_keys_merge_microkernel::<EA, EO, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, merge,
-    );
+        hypercube_split_keys_merge_microkernel::<EA, EO, N>(
+            &slot_box,
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            arrivals,
+            active_cubes,
+            merge,
+        );
+    }
 }
 
 /// [`hypercube_attention_arrival_kernel`] over a packed cache, its planes decoding the keys and
@@ -157,15 +174,28 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         &mask,
         visibility,
     );
-    let steps = visible.steps(
+    let active_cubes = visible.active_cubes(
         &first_step,
         microkernel.cube.seq_q(),
         microkernel.cube.region_keys(),
         merge.cubes,
     );
+    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
+    if cube_slot < active_cubes {
+        let steps = visible.steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+            merge.cubes,
+        );
 
-    let slot_box =
-        cube_unstaged_attention_partial_microkernel::<EA, E, N, PackedStepReads, PackedStepReads>(
+        let slot_box = cube_unstaged_attention_partial_microkernel::<
+            EA,
+            E,
+            N,
+            PackedStepReads,
+            PackedStepReads,
+        >(
             run,
             // The query spans no key: its box is the first step's.
             &q.at(&first_step),
@@ -182,15 +212,17 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
             merge.slots.val_dim,
         );
 
-    // A packed cache is read for inference: no backward pass reads its logsumexp.
-    hypercube_split_keys_merge_microkernel::<EA, E, N>(
-        &slot_box,
-        slot_out,
-        slot_max,
-        slot_sum,
-        out,
-        ComptimeOption::new_None(),
-        arrivals,
-        merge,
-    );
+        // A packed cache is read for inference: no backward pass reads its logsumexp.
+        hypercube_split_keys_merge_microkernel::<EA, E, N>(
+            &slot_box,
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            ComptimeOption::new_None(),
+            arrivals,
+            active_cubes,
+            merge,
+        );
+    }
 }

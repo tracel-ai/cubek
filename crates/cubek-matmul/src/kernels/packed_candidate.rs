@@ -6,8 +6,8 @@ use crate::kernels::tensor::{PlainTensor, StoredRead};
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
     CubeStagedMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings, ListedFor,
-    MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulTuneKey,
-    PlaneShuffleMatmulRoutineSettings,
+    MatmulBlueprint, MatmulRoutine, MatmulRoutinePrepared, MatmulRoutineProblem, MatmulTensors,
+    MatmulTuneKey, PlaneShuffleMatmulRoutineSettings,
 };
 use cubecl::std::tensor::TensorHandle;
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -88,6 +88,25 @@ impl<R: Routine<Problem = MatmulRoutineProblem>> MatmulPackedCandidate<R> {
         R::estimate(&problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
         Some(estimate)
+    }
+
+    /// The launch this candidate prepares for the packed problem `key` describes
+    /// ([`MatmulTuneKey::packed_problem`]), or `None` for a float key, a packed input no read
+    /// takes as the key states it, or a problem the routine declines.
+    pub fn prepared<M: MatmulMicrokernel, SM>(
+        &self,
+        key: &MatmulTuneKey,
+    ) -> Option<MatmulRoutinePrepared<M, SM>>
+    where
+        R: Routine<
+                Problem = MatmulRoutineProblem,
+                Microkernel = M,
+                Blueprint = MatmulBlueprint<M, SM>,
+            >,
+    {
+        let problem = key.packed_problem(&self.hw)?;
+        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        Some(MatmulRoutinePrepared::new(blueprint, grid.launch.cube_dim))
     }
 }
 

@@ -62,7 +62,11 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
             for p in 0..per_key {
                 let line = walk.lane + p * units_per_key;
                 let mut value = Vector::<E, N>::cast_from(0u32);
-                if line < lines && seen {
+                if comptime!(lines.is_multiple_of(units_per_key)) {
+                    if seen {
+                        value = read.read(at * lines + line);
+                    }
+                } else if line < lines && seen {
                     value = read.read(at * lines + line);
                 }
 

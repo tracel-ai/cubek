@@ -19,6 +19,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
     mut logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_box: &SlotBox,
+    active_splits: usize,
     #[comptime] slots: SlotShape,
     #[comptime] queries: usize,
 ) {
@@ -37,7 +38,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
                 slot_max,
                 slot_sum,
                 slot_box.first_row + r,
-                slots.splits,
+                active_splits,
                 slots,
             );
 
