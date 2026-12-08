@@ -305,10 +305,15 @@ impl CubeStagedMatmulRoutine {
                 })
             })
             .filter(|_| hw.contracts_fp8_in_registers());
-        staged
-            .into_iter()
-            .map(CubeStagedMatmulRoutineSettings::on_grid)
-            .chain(lhs_in_place)
+        // R24 spike (item 1): a race stops at the first setting within its time limit, and on an
+        // R9700 a both-staged box met it tenth, before any lhs-in-place box ran; where the units
+        // contract 8-bit values themselves, the boxes reading the lhs where it lies race first.
+        lhs_in_place
+            .chain(
+                staged
+                    .into_iter()
+                    .map(CubeStagedMatmulRoutineSettings::on_grid),
+            )
             .collect()
     }
 
