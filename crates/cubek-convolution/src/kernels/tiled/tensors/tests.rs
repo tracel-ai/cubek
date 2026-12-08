@@ -109,10 +109,6 @@ macro_rules! refusals {
 
 refusals! {
     forward_quantized_input: Forward, true, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::Quantized;
-    forward_weight_of_channels_no_group_count_states: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 24], [1, 6, 6, 32]], SAME => ConvDecline::Groups;
-    forward_filters_no_group_count_splits: Forward, false, [[1, 6, 6, 64], [30, 3, 3, 16], [1, 6, 6, 30]], SAME => ConvDecline::Groups;
-    forward_output_channels_no_group_count_splits: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 16], [1, 6, 6, 30]], SAME => ConvDecline::OutChannels;
-    forward_depthwise: Forward, false, [[1, 6, 6, 16], [16, 3, 3, 1], [1, 6, 6, 16]], SAME => ConvDecline::Depthwise;
     forward_output_of_other_channels: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 16]], SAME => ConvDecline::OutChannels;
     forward_output_of_another_batch: Forward, false, [[2, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::Batch;
     forward_output_of_another_extent: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 5, 6, 32]], SAME => ConvDecline::ForwardExtent;

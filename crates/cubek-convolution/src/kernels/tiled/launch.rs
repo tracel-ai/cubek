@@ -4,8 +4,9 @@ use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
 
 /// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
-/// compiles. Only [`ConvRoutine::bind_prepared`] builds one, so the pairing is a guarantee of the
-/// value and never a caller's assumption.
+/// compiles. Only [`ConvRoutine::bind_prepared`] builds one, so the pairing of binding and
+/// blueprint is a guarantee of the value; that the blueprint fits the tensors is an Assumption of
+/// `bind_prepared`.
 #[derive(Debug)]
 pub struct ConvLaunch<B> {
     binding: ConvBinding,

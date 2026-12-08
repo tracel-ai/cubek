@@ -296,10 +296,10 @@ fn planes_across_a_flattened_forward_are_declined() {
 /// they ride `X`.
 #[test]
 fn flattened_rows_of_a_large_batch_ride_the_grid_x() {
-    const BATCH: usize = 2048;
+    const BATCH_COUNT: usize = 2048;
     let settings = settings::F2X2_P2X2_T16.flattened();
     let large = Conv2dProblem {
-        input_shape: [BATCH, 64, 58, 58],
+        input_shape: [BATCH_COUNT, 64, 58, 58],
         ..dense()
     };
     let problem = flattened(&ConvProblem::from(&large), &settings);

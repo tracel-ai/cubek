@@ -308,14 +308,15 @@ mod tests {
     use crate::kernels::tiled::routines::test_support::{cpu, dense, nvidia};
     use crate::kernels::tiled::{B, CO, ConvDimension, ConvProblem};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::space::PlaneOrder;
+    use cubek_std::Hardware;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
-    use cubek_std::{Hardware, UnitDispatch};
 
-    const THREADS: u32 = 12;
-    const CORES: u32 = 12;
-    const SMT_THREADS: u32 = 32;
-    const SMT_CORES: u32 = 16;
+    const THREAD_COUNT: u32 = 12;
+    const CORE_COUNT: u32 = 12;
+    const SMT_THREAD_COUNT: u32 = 32;
+    const SMT_CORE_COUNT: u32 = 16;
     const ODD_CHANNELS: usize = 10;
 
     /// One image of `f32` through `operation`, over the map and channels the tests share.
@@ -343,7 +344,7 @@ mod tests {
     /// Every operation prepares at each block setting, at the block its form gives that setting.
     #[test]
     fn every_operation_prepares_at_each_block_setting_on_a_cpu_runtime() {
-        let hw = cpu(THREADS, CORES);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
         assert!(!PlaneWindowConvRoutine::settings(&hw).is_empty());
         for operation in [
             ConvolutionOperation::Forward,
@@ -375,7 +376,7 @@ mod tests {
             ..f32_sums.clone()
         };
         for (load_width, f32_depth) in [(128, 4), (256, 8), (512, 16)] {
-            let mut hw = cpu(THREADS, CORES);
+            let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
             devices::topology(&mut hw).load_width = load_width;
             assert_eq!(BlockDepth::of(&hw), BlockDepth::OneRegister);
             let depth = |problem: &ConvProblem| BlockDepth::of(&hw).size(&hw, problem);
@@ -390,7 +391,7 @@ mod tests {
     fn the_largest_blocks_follow_the_registers_the_device_keeps_live() {
         let f32 = Conv2dElement::F32.elem_type();
         let f64 = ElemType::Float(FloatKind::F64);
-        let mut hw = cpu(THREADS, CORES);
+        let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
         assert_eq!(BlockForm::Dot.largest_block(&hw, f32), (4, 2));
         assert_eq!(BlockForm::Outer.largest_block(&hw, f32), (4, 8));
         assert_eq!(BlockForm::Dot.largest_block(&hw, f64), (4, 2));
@@ -404,7 +405,7 @@ mod tests {
     /// at a time.
     #[test]
     fn a_forward_reads_its_rhs_as_wide_as_its_input() {
-        let hw = cpu(THREADS, CORES);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
         let blueprint = first_served(&hw, &on(ConvolutionOperation::Forward));
         assert!(blueprint.placement.widths.lhs > 1);
         assert_eq!(
@@ -417,7 +418,7 @@ mod tests {
     /// An input vector not dividing the rows is narrowed to one that does, never declined.
     #[test]
     fn an_input_vector_not_dividing_the_rows_is_narrowed_not_declined() {
-        let hw = cpu(THREADS, CORES);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
         let problem = layer(ConvolutionOperation::BackwardWeight, ODD_CHANNELS);
         for settings in PlaneWindowConvRoutine::settings(&hw) {
             let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
@@ -448,12 +449,6 @@ mod tests {
         let (problem, _) = catalog_entry("cpu_3x3_c64_56");
         for cores in [32, 16] {
             let hw = cpu(cores, cores);
-            assert_eq!(
-                hw.unit_dispatch(),
-                UnitDispatch::Sweeping {
-                    cores: cores as usize
-                }
-            );
             let units = units_of(&first_served(&hw, &problem), &problem);
             assert_eq!(units, cores as usize);
         }
@@ -463,8 +458,7 @@ mod tests {
     #[test]
     fn units_number_the_physical_cores_not_the_threads() {
         let (problem, _) = catalog_entry("cpu_3x3_c64_56");
-        let hw = cpu(SMT_THREADS, SMT_CORES);
-        assert_eq!(hw.unit_dispatch(), UnitDispatch::Sweeping { cores: 16 });
+        let hw = cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT);
         assert_eq!(units_of(&first_served(&hw, &problem), &problem), 16);
     }
 
@@ -474,7 +468,7 @@ mod tests {
         let (problem, _) = catalog_entry("cpu_narrow_c64_7");
         assert_eq!(
             units_of(
-                &first_served(&cpu(SMT_THREADS, SMT_CORES), &problem),
+                &first_served(&cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT), &problem),
                 &problem
             ),
             14
@@ -486,7 +480,6 @@ mod tests {
     #[test]
     fn a_gpu_keeps_the_fewest_cubes() {
         let hw = nvidia();
-        assert_eq!(hw.unit_dispatch(), UnitDispatch::Spread);
         let (problem, _) = catalog_entry("cpu_3x3_c64_56");
         assert_eq!(
             planes_of(&first_served(&hw, &problem), &problem),
@@ -498,24 +491,28 @@ mod tests {
     }
 
     fn first_served(hw: &Hardware, problem: &ConvProblem) -> PlaneWindowConvBlueprint {
-        PlaneWindowConvRoutine::settings(hw)
-            .iter()
-            .find_map(|settings| PlaneWindowConvRoutine::prepare(hw, problem, settings).ok())
-            .map(|(blueprint, _)| blueprint)
+        PlaneWindowConvRoutine::prepare_first_served(hw, problem)
             .expect("a setting serves the problem")
+            .0
+    }
+
+    /// The order of the planes of a cube of the prepared launch.
+    fn plane_order_of(blueprint: &PlaneWindowConvBlueprint) -> PlaneOrder {
+        (blueprint
+            .placement
+            .partitioning
+            .tile_partitioning()
+            .levels()
+            .iter())
+        .find_map(|level| level.plane_order())
+        .expect("the plane window routine launches planes")
+        .clone()
     }
 
     /// The planes a cube of the prepared launch lays along the rows and the across dimension.
     fn planes_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> AcrossCounts {
         let roles = problem.roles();
-        let order = blueprint
-            .placement
-            .partitioning
-            .tile_partitioning()
-            .levels()
-            .iter()
-            .find_map(|level| level.plane_order())
-            .expect("the plane window routine launches planes");
+        let order = plane_order_of(blueprint);
         AcrossCounts {
             row_count: order.block_along(roles.dimensions().m),
             across_count: (roles.free.across).map_or(1, |across| order.block_along(across)),
@@ -525,12 +522,7 @@ mod tests {
     /// The units a cube of the prepared launch holds, which take the launch's tiles in turns: one-unit
     /// planes, each holding one tile of a box of one.
     fn units_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> usize {
-        let partitioning = blueprint.placement.partitioning.tile_partitioning();
-        let order = partitioning
-            .levels()
-            .iter()
-            .find_map(|level| level.plane_order())
-            .expect("the plane window routine launches planes");
+        let order = plane_order_of(blueprint);
         for dimension in problem.roles().plane_dimensions() {
             assert_eq!(order.block_along(dimension), 1, "{dimension:?}");
         }

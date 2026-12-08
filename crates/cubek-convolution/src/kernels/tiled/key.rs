@@ -146,6 +146,8 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::Conv2dProblem;
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
+    use crate::launch::SpatialWindow;
+    use cubecl::ir::FloatKind;
     use cubek_std::devices::topology;
 
     fn key(problem: Conv2dProblem) -> CubeStagedConvTuneKey {
@@ -243,5 +245,102 @@ mod tests {
             })
         };
         assert_eq!(batched(1200), batched(1201));
+    }
+
+    /// Reads the field names a type's `Deserialize` declares, which are its stored names.
+    struct Recorder<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for Recorder<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("recorded"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(serde::de::Error::custom("recorded"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+
+    fn stored_names<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+        let mut names: &'static [&'static str] = &[];
+        let _ = T::deserialize(Recorder(&mut names));
+        names
+    }
+
+    /// The stored names and the logged text of a key are the ones the key had before its fields
+    /// were renamed, so persisted keys still load and the logs still read alike.
+    #[test]
+    fn a_key_keeps_the_names_it_was_stored_and_logged_under() {
+        assert_eq!(
+            stored_names::<CubeStagedConvTuneKey>(),
+            [
+                "operation",
+                "lhs",
+                "rhs",
+                "out",
+                "sum",
+                "batch",
+                "groups",
+                "channels_in",
+                "channels_out",
+                "spatial",
+                "bias",
+                "lhs_width",
+                "rhs_width",
+            ]
+        );
+        assert_eq!(
+            stored_names::<SpatialDim>(),
+            ["gathered", "kernel", "out", "window"]
+        );
+        let element = ElemType::Float(FloatKind::F16);
+        let key = CubeStagedConvTuneKey {
+            operation: ConvolutionOperation::Forward,
+            lhs: element,
+            rhs: element,
+            out: element,
+            sum: element,
+            batch_count: 2,
+            group_count: 1,
+            in_channel_count: 64,
+            out_channel_count: 32,
+            spatial: vec![SpatialDim {
+                gathered_cells: 6,
+                tap_count: 3,
+                out_cells: 6,
+                window: SpatialWindow {
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
+                },
+            }],
+            bias: ConvBias::Absent,
+            lhs_width_elems: 8,
+            rhs_width_elems: 4,
+        };
+        assert_eq!(
+            key.to_string(),
+            "CubeStagedConvTuneKey - Operation: Forward, Lhs: Float(F16), Rhs: Float(F16), \
+             Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
+             ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
+             SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
+             LhsWidth: 8, RhsWidth: 4"
+        );
     }
 }

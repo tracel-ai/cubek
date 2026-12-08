@@ -1,4 +1,4 @@
-use crate::kernels::tiled::{BiasTile, plane_bias_add, wait_for_plane};
+use crate::kernels::tiled::{bias_tile, plane_bias_add, wait_for_plane};
 use cubecl::tile::{Dimension, Partitioning, Region, SoftwareMatmul, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::plane::plane_window_microkernel;
@@ -37,7 +37,7 @@ pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
     let input = input.tile(&partitioning);
     let rhs = rhs.tile(&partitioning);
     let out = out.tile_mut(&partitioning);
-    let bias = bias.map(|bias| BiasTile::new::<EO>(bias, &partitioning, bias_dimensions));
+    let bias = bias.map(|bias| bias_tile::<EO>(bias, &partitioning, bias_dimensions));
 
     for plane in &partitioning {
         plane_bounded_window_microkernel::<EO>(
@@ -66,7 +66,7 @@ pub fn plane_bounded_window_microkernel<EO: Float>(
     input: &Tile,
     rhs: &Tile,
     out: &Tile,
-    bias: &ComptimeOption<BiasTile>,
+    bias: &ComptimeOption<Tile>,
     #[comptime] block: SoftwareMatmul,
     #[comptime] bounded: Vec<Dimension>,
     extents: &Sequence<usize>,

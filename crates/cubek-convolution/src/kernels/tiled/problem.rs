@@ -68,6 +68,12 @@ pub enum ConvDimension {
     Phase(usize),
 }
 
+const BATCH_LABEL: u8 = B.0;
+const CHANNELS_OUT_LABEL: u8 = CO.0;
+const CHANNELS_IN_LABEL: u8 = CI.0;
+const GROUPS_LABEL: u8 = G.0;
+const POSITIONS_LABEL: u8 = P.0;
+
 impl ConvDimension {
     /// The label of the first spatial dimension, which follows the channel, batch, group and
     /// positions labels.
@@ -96,15 +102,19 @@ impl ConvDimension {
         }
     }
 
-    /// The measure of `dimension`, a label [`Self::dimension`] made.
+    /// The measure of `dimension`, a label [`Self::as_dimension`] made.
+    ///
+    /// # Panics
+    ///
+    /// On a label that is none of a convolution's.
     pub fn from_dimension(dimension: Dimension) -> Self {
-        match dimension {
-            B => Self::Batch,
-            CO => Self::ChannelsOut,
-            CI => Self::ChannelsIn,
-            G => Self::Groups,
-            P => Self::Positions,
-            Dimension(label) if label >= Self::FIRST_SPATIAL => Self::from_spatial_label(label),
+        match dimension.0 {
+            BATCH_LABEL => Self::Batch,
+            CHANNELS_OUT_LABEL => Self::ChannelsOut,
+            CHANNELS_IN_LABEL => Self::ChannelsIn,
+            GROUPS_LABEL => Self::Groups,
+            POSITIONS_LABEL => Self::Positions,
+            label if label >= Self::FIRST_SPATIAL => Self::from_spatial_label(label),
             _ => panic!("{dimension:?} is not a dimension of a convolution"),
         }
     }

@@ -9,6 +9,11 @@ use cubek_std::routine::RoutineCandidate;
 
 /// Prepares, keeps and launches the cube staged routine at one setting on one device. Clones share
 /// the launches it prepared, each problem prepared once.
+///
+/// # Assumptions
+///
+/// Every launch and every prepared launch of one preparer and its clones is on one client: the
+/// first launch settles the launcher the others share.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvPreparer {
     candidate: RoutineCandidate<CubeStagedConvRoutine>,

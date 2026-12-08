@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// One spatial dim of a convolution: the extents it reads and writes along it and the window
 /// between them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialDim {
     /// The extent of the gathered operand: the input, or the output gradient in the data backward.
     #[serde(rename = "gathered")]
@@ -16,6 +16,18 @@ pub struct SpatialDim {
     #[serde(rename = "out")]
     pub out_cells: usize,
     pub window: SpatialWindow,
+}
+
+/// Prints the stored names, since a tune key's text carries it into the logs.
+impl std::fmt::Debug for SpatialDim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpatialDim")
+            .field("gathered", &self.gathered_cells)
+            .field("kernel", &self.tap_count)
+            .field("out", &self.out_cells)
+            .field("window", &self.window)
+            .finish()
+    }
 }
 
 impl SpatialDim {

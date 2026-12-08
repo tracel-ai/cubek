@@ -1,4 +1,4 @@
-use crate::kernels::tiled::{BiasTile, cube_bias_add};
+use crate::kernels::tiled::{bias_tile, cube_bias_add};
 use cubecl::tile::{Dimension, Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
@@ -32,7 +32,7 @@ pub fn cube_staged_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
     let input = input.tile(&partitioning);
     let rhs = rhs.tile(&partitioning);
     let out = out.tile_mut(&partitioning);
-    let bias = bias.map(|bias| BiasTile::new::<EO>(bias, &partitioning, bias_dimensions));
+    let bias = bias.map(|bias| bias_tile::<EO>(bias, &partitioning, bias_dimensions));
 
     // No barrier between boxes: each box's first stage refill synchronizes the cube.
     for cube in &partitioning {

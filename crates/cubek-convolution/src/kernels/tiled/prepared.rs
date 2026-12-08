@@ -8,8 +8,8 @@ use cubecl::CubeDim;
 /// # Guarantees
 ///
 /// Two launches prepared for one key are equal exactly where they compile one kernel and launch it
-/// in one cube, however their boxes lie over the problem. Launches prepared for different keys
-/// may differ in what the key does not hold, such as the bias.
+/// in one cube, however their boxes lie over the problem. Launches prepared for keys that differ
+/// only in the bias compare equal, though they compile with and without the bias operand.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvPrepared {
     /// The blueprint and the cube: the cube is kept out of a blueprint, and two settings preparing
