@@ -1,11 +1,10 @@
 use crate::kernels::tiled::{
-    ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvPrepared, CubeStagedConvRoutine,
-    CubeStagedConvSettings, CubeStagedConvTuneKey,
+    ConvTensors, CubeStagedConvPrepared, CubeStagedConvPreparer, CubeStagedConvSettings,
+    CubeStagedConvTuneKey,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::RoutineCandidate;
 
 /// One setting the cube staged routine lists, for the device it was listed on: what a caller that
 /// measures the settings identifies a candidate by, and launches again once it is found fastest.
@@ -15,14 +14,14 @@ use cubek_std::routine::RoutineCandidate;
 /// Clones share the launches the candidate prepared, each problem prepared once.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvCandidate {
-    candidate: RoutineCandidate<CubeStagedConvRoutine>,
+    preparer: CubeStagedConvPreparer,
 }
 
 impl CubeStagedConvCandidate {
     /// `settings` on `hw`, having prepared nothing yet.
     pub fn new(settings: CubeStagedConvSettings, hw: &Hardware) -> Self {
         Self {
-            candidate: RoutineCandidate::new(CubeStagedConvRoutine, settings, hw),
+            preparer: CubeStagedConvPreparer::new(settings, hw),
         }
     }
 
@@ -33,41 +32,44 @@ impl CubeStagedConvCandidate {
     /// The same settings in the same order for the same `hw`, so a set raced over them checksums
     /// alike.
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        RoutineCandidate::list(CubeStagedConvRoutine, hw)
+        CubeStagedConvPreparer::list(hw)
             .into_iter()
-            .map(|candidate| Self { candidate })
+            .map(|preparer| Self { preparer })
             .collect()
     }
 
     /// The settings this candidate launches, which name it.
     pub fn settings(&self) -> &CubeStagedConvSettings {
-        self.candidate.settings()
+        self.preparer.settings()
     }
 
     /// The convolution `tensors` state, at this candidate's settings.
+    ///
+    /// # Assumptions
+    ///
+    /// The tensors live on the device `hw` named at [`new`](Self::new), and on one client for the
+    /// candidate's life: the grid a candidate keeps settles its launcher on the first client it
+    /// binds for.
     ///
     /// # Errors
     ///
     /// Why the device cannot run it at these settings, as [`serves`](Self::serves) says.
     pub fn launch(&self, tensors: ConvTensors) -> Result<(), Decline> {
-        let problem = self.problem(tensors.problem())?;
-        let prepared = self.candidate.prepare(&problem)?;
-        CubeStagedConvRoutine::launch_prepared(&problem, tensors, prepared)
+        self.preparer.launch(tensors)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`launch`](Self::launch).
     ///
     /// # Errors
     ///
     /// The refusal of the routine's preparation, or of the binding at a width its operands cannot
     /// serve.
     pub fn serves(&self, tensors: &ConvTensors) -> Result<(), Decline> {
-        let problem = self.problem(tensors.problem())?;
-        let (blueprint, grid) = self.candidate.prepare(&problem)?;
-        tensors
-            .clone()
-            .bind(&problem, &blueprint.placement, &grid)
-            .map(drop)
+        self.preparer.serves(tensors)
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
@@ -75,26 +77,25 @@ impl CubeStagedConvCandidate {
     ///
     /// # Guarantees
     ///
-    /// - The launch is the one [`launch`](Self::launch) compiles for every convolution `key`
-    ///   keys.
-    /// - Where it is `None`, [`launch`](Self::launch) declines before compiling anything.
+    /// Where it is `None`, [`launch`](Self::launch) declines before compiling anything. The launch
+    /// is the one [`launch`](Self::launch) compiles for a convolution `key` keys only where its
+    /// batch is exact (or not contracted) and its output is dense: the key rounds a contracted
+    /// batch up to a power of two, which sets the stage walk, and omits the output's layout, which
+    /// sets the masking.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
-        let problem = self.problem(ConvProblem::from(key)).ok()?;
-        let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
-        Some(CubeStagedConvPrepared::new(&problem, blueprint, cube_dim))
+        self.preparer.prepare_keyed(key)
     }
 
     /// The estimate of the launch this candidate prepares for the problem `key` describes, its
     /// demand the problem's, or `None` where the routine declines it: what a caller that measures
     /// the settings places the candidate by before timing it.
+    ///
+    /// # Guarantees
+    ///
+    /// The estimate is of the launch [`prepared`](Self::prepared) returns, so it describes the
+    /// launch of a convolution `key` keys under the same two conditions.
     pub fn estimate(&self, key: &CubeStagedConvTuneKey) -> Option<KernelEstimate> {
-        let problem = self.problem(ConvProblem::from(key)).ok()?;
-        self.candidate.estimate(&problem)
-    }
-
-    /// `problem` with its batch and output positions flattened as this candidate's settings run it.
-    fn problem(&self, problem: ConvProblem) -> Result<ConvProblem, Decline> {
-        problem.with_flatten(CubeStagedConvRoutine::flatten(self.settings()))
+        self.preparer.estimate_keyed(key)
     }
 }
 
@@ -102,6 +103,7 @@ impl CubeStagedConvCandidate {
 mod tests {
     use super::*;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
+    use crate::kernels::tiled::ConvProblem;
     use crate::kernels::tiled::routines::PlaneWindowConvRoutine;
     use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;

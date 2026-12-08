@@ -12,9 +12,11 @@ mod candidate;
 mod decline;
 mod key;
 mod launch;
+mod launcher;
 mod partitioning;
 mod placement;
 mod prepared;
+mod preparer;
 mod problem;
 mod roles;
 mod routines;
@@ -35,9 +37,11 @@ pub use tensors::ConvTensors;
 
 pub(crate) use bias::BiasTile;
 pub(crate) use binding::ConvBinding;
-pub(crate) use launch::ConvRoutine;
+pub(crate) use launch::{ConvLaunch, ConvRoutine};
+pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
 pub(crate) use placement::ConvPlacement;
+pub(crate) use preparer::CubeStagedConvPreparer;
 pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,

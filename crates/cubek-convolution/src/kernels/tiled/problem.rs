@@ -1,10 +1,12 @@
+use super::tensors::ConvOperands;
 use super::{
     ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
 };
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
-use crate::launch::SpatialWindow;
+use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
+use cubecl::prelude::TensorBinding;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
@@ -189,6 +191,80 @@ impl ConvProblem {
             bias,
             flatten: ConvFlatten::Unflattened,
         }
+    }
+
+    /// The problem the `operands` of `operation` state over `window`, each element as `dtypes`
+    /// says. Their shapes are already the roles' views, as the checks that built them read each
+    /// dim through those views.
+    ///
+    /// # Panics
+    ///
+    /// On a transposed forward, which [`ConvTensors`](super::ConvTensors) refuses before any
+    /// operands are held.
+    pub fn stated_by(
+        operands: &ConvOperands,
+        operation: ConvolutionOperation,
+        grouping: ConvGrouping,
+        window: &[SpatialWindow],
+        dtypes: &MatmulElems,
+    ) -> Self {
+        let start = |tensor: &TensorBinding| tensor.handle.offset_start.unwrap_or(0);
+        let shape = |tensor: &TensorBinding| tensor.shape.to_vec();
+        let bias = match operands.bias {
+            Some(_) => ConvBias::PerChannel,
+            None => ConvBias::Absent,
+        };
+        let roles = ConvRoles::of(operation, grouping, window)
+            .expect("tensors are checked when they are built");
+        Self::from_views(
+            &roles,
+            window,
+            MatmulOperands {
+                lhs: shape(&operands.input),
+                rhs: shape(&operands.rhs),
+                out: shape(&operands.out),
+            },
+            dtypes,
+            MatmulOperands {
+                lhs: ElemAlignment::from(&operands.input),
+                rhs: ElemAlignment::from(&operands.rhs),
+                out: ElemAlignment::from(&operands.out),
+            },
+            MatmulOperands {
+                lhs: start(&operands.input),
+                rhs: start(&operands.rhs),
+                out: start(&operands.out),
+            },
+            bias,
+        )
+        .with_out_strides(operands.out.strides.to_vec())
+    }
+
+    /// Why the window is not one a convolution steps by, or does not yield the spatial extents
+    /// this problem states.
+    pub fn window_mismatch(&self) -> Option<ConvDecline> {
+        if self
+            .spatial
+            .iter()
+            .any(|spatial_dim| spatial_dim.tap_count == 0)
+        {
+            return Some(ConvDecline::KernelEmpty);
+        }
+        let steps_zero = |spatial_dim: &SpatialDim| {
+            spatial_dim.window.stride == 0 || spatial_dim.window.dilation == 0
+        };
+        if self.spatial.iter().any(steps_zero) {
+            return Some(ConvDecline::WindowStepZero);
+        }
+        let roles = self.roles();
+        let states_output = |spatial_dim: &SpatialDim| {
+            let (input, output) = roles.gather.window_ends(spatial_dim);
+            spatial_dim
+                .window
+                .output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
+                == output
+        };
+        (!self.spatial.iter().all(states_output)).then_some(roles.extent_mismatch)
     }
 
     /// This problem writing an output whose axes, as the roles view it, step by `strides`.

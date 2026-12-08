@@ -2,8 +2,8 @@ use super::CubeStagedConvBlueprint;
 use super::CubeStagedConvCandidates;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvPlacement, ConvProblem,
-    ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
+    ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement,
+    ConvProblem, ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
@@ -151,7 +151,8 @@ impl ConvRoutine for CubeStagedConvRoutine {
     }
 
     /// Every cube staging for its planes, which read the stage.
-    fn dispatch(binding: ConvBinding, blueprint: &CubeStagedConvBlueprint) {
+    fn dispatch(launch: ConvLaunch<CubeStagedConvBlueprint>) {
+        let (binding, blueprint) = launch.into_parts();
         let walk = CubeStagedWalk {
             contracted: blueprint.contracted,
             ..blueprint.microkernel.walk()

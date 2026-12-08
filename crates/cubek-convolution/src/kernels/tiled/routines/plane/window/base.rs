@@ -4,8 +4,8 @@ use super::deal::{AcrossCounts, PlaneDeal};
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
-    ConvBinding, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine,
-    ConvStaging,
+    ConvBinding, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem,
+    ConvRoutine, ConvStaging,
 };
 use core::num::NonZeroUsize;
 use cubecl::prelude::SequenceArg;
@@ -262,7 +262,8 @@ impl ConvRoutine for PlaneWindowConvRoutine {
     }
 
     /// Every plane of the launch, its units each on a block of the output.
-    fn dispatch(binding: ConvBinding, blueprint: &PlaneWindowConvBlueprint) {
+    fn dispatch(launch: ConvLaunch<PlaneWindowConvBlueprint>) {
+        let (binding, blueprint) = launch.into_parts();
         let ConvBinding {
             launcher,
             input,
