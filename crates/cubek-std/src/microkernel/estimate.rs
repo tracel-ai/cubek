@@ -2,6 +2,10 @@ use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 
+/// The share of the time a worker's streams could hide that a walk the units fill hides while it
+/// holds one stage in flight, or at any depth while it decodes what it reads.
+const UNITS_ONE_STAGE_OVERLAP: f64 = 0.3;
+
 /// A kernel's performance, estimated: what the kernel a routine prepared asks of a device,
 /// counted from its own walk, before any device is known.
 ///
@@ -58,7 +62,9 @@ pub struct CubeStaging {
     pub drain_atomics: u64,
     /// Bytes one cube reads from shared memory over its walk: every plane's reads of what the
     /// cube staged, each byte counted once for every plane that reads it, however many of the
-    /// plane's units it reaches at once.
+    /// plane's units it reaches at once. In a walk the units fill, a packed operand the planes
+    /// decode as they load its fragments is counted at the element they decode it into, reflecting
+    /// the per-plane decode work.
     pub shared_reads: u64,
     /// Bytes one cube writes into shared memory over its walk: what it stages there, and what
     /// its units exchange through it.
@@ -71,8 +77,10 @@ pub struct CubeStaging {
     ///
     /// [`StagedOperand::stage_engine`]: crate::microkernel::StagedOperand::stage_engine
     pub engine: CopyEngine,
-    /// What the fill computes on what it reads before the stage holds it, its operands'
-    /// costliest ([`StagedOperand::stage_fill`]): as stored for every kernel that stages nothing.
+    /// What the units compute on what they read before contracting it, its operands' costliest:
+    /// what the fill computes before the stage holds it ([`StagedOperand::stage_fill`]), or a
+    /// decode the planes run as they load the fragments of an operand the stage holds as stored.
+    /// As stored for every kernel that stages nothing.
     ///
     /// [`StagedOperand::stage_fill`]: crate::microkernel::StagedOperand::stage_fill
     pub fill: MoveFill,
@@ -80,22 +88,44 @@ pub struct CubeStaging {
 
 impl CubeStaging {
     /// The share of the time a worker's streams of work could hide behind one another that this
-    /// walk's loads let them hide ([`engine`](Self::engine), [`pipelining`](Self::pipelining)):
-    /// an engine moving memory to memory runs beside the units' arithmetic; the units' own loads
-    /// overlap only as far as the scheduler and the compiler interleave them, and a stage loaded
-    /// ahead into registers is one the compiler is told to load ahead.
+    /// walk's loads let them hide ([`engine`](Self::engine), [`pipelining`](Self::pipelining),
+    /// [`fill`](Self::fill)): an engine moving memory to memory runs beside the units' arithmetic;
+    /// the units' own loads overlap only as far as the scheduler and the compiler interleave them,
+    /// and a stage loaded ahead into registers is one the compiler is told to load ahead. A walk
+    /// the units fill and decode hides as one stage does at any depth: they decode each stage
+    /// between its loads and its store, or each fragment as they load it, in the stream of
+    /// instructions the contraction issues from, so a stage loaded ahead hides its loads' latency
+    /// and none of its decode. A walk an engine fills stays at full overlap whatever its units
+    /// decode.
     ///
     /// Provisional: the two loads by units are fit on f16 matmuls of one NVIDIA (L4) and one AMD
-    /// (Radeon 8060S) device, every [`fill`](Self::fill) with the one stored as it is; the
-    /// engines are not yet measured and stand at full overlap, one stage in flight included,
-    /// whose loads are waited as soon as they are issued.
+    /// (Radeon 8060S) device, a fill stored as it is. A decode by the units is fit on NVFP4
+    /// weights: of the Radeon 8060S, whose rings of two and three stages ran no faster than their
+    /// prediction at one stage; and of the Radeon AI PRO R9700, whose rings decoding in their fill
+    /// ran, at one stage's overlap, within a tenth of the ratio to their prediction its
+    /// single-stage boxes ran at, and whose boxes the planes decode at the fragments ran 1.6 to 5
+    /// times that ratio. Every other device the units decode on (other RDNA3 parts, wgpu and Metal
+    /// devices, NVIDIA's fills by units) and every other decoded format (MXFP4's blocks of 32,
+    /// 8-bit codes) take one stage's overlap unmeasured. The engines are not yet measured and stand
+    /// at full overlap, one stage in flight included, whose loads are waited as soon as they are
+    /// issued.
     pub fn overlap(&self) -> f64 {
-        match (self.engine, self.pipelining.stage_count()) {
-            // The units issue a matrix load's reads themselves, as they issue their own copies.
-            (CopyEngine::Units | CopyEngine::LoadMatrix, 1) => 0.3,
-            (CopyEngine::Units | CopyEngine::LoadMatrix, _) => 0.9,
-            (CopyEngine::AsyncCopy | CopyEngine::Tma, _) => 1.0,
+        match (
+            self.filled_by_units(),
+            self.fill,
+            self.pipelining.stage_count(),
+        ) {
+            (false, _, _) => 1.0,
+            (true, MoveFill::Decoded { .. }, _) | (true, _, 1) => UNITS_ONE_STAGE_OVERLAP,
+            (true, _, _) => 0.9,
         }
+    }
+
+    /// Whether the units' own loads fill its stages, rather than an engine moving memory to
+    /// memory.
+    pub fn filled_by_units(&self) -> bool {
+        // The units issue a matrix load's reads themselves, as they issue their own copies.
+        matches!(self.engine, CopyEngine::Units | CopyEngine::LoadMatrix)
     }
 }
 
@@ -184,6 +214,44 @@ mod tests {
             staging(CopyEngine::Units, Pipelining::TRIPLE).overlap(),
             staging(CopyEngine::Units, Pipelining::DOUBLE).overlap()
         );
+    }
+
+    #[test]
+    fn a_fill_the_units_decode_overlaps_as_one_stage_at_any_depth() {
+        let single = staging(CopyEngine::Units, Pipelining::SINGLE).overlap();
+        for engine in [CopyEngine::Units, CopyEngine::LoadMatrix] {
+            for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
+                let decoding = CubeStaging {
+                    fill: MoveFill::Decoded { value_bits: 4 },
+                    ..staging(engine, pipelining)
+                };
+                assert!(decoding.filled_by_units());
+                assert_eq!(decoding.overlap(), single);
+            }
+        }
+    }
+
+    /// A unit-filled walk that converts (rather than decodes) keeps multi-stage overlap.
+    #[test]
+    fn a_converted_unit_fill_keeps_multi_stage_overlap() {
+        let converted = CubeStaging {
+            fill: MoveFill::Converted,
+            ..staging(CopyEngine::Units, Pipelining::DOUBLE)
+        };
+        assert_eq!(converted.overlap(), 0.9);
+    }
+
+    /// An engine moving the stages overlaps fully whatever the units decode, unmeasured.
+    #[test]
+    fn an_engine_overlaps_fully_whatever_the_units_decode() {
+        for engine in [CopyEngine::AsyncCopy, CopyEngine::Tma] {
+            let decoding = CubeStaging {
+                fill: MoveFill::Decoded { value_bits: 4 },
+                ..staging(engine, Pipelining::DOUBLE)
+            };
+            assert!(!decoding.filled_by_units());
+            assert_eq!(decoding.overlap(), 1.0);
+        }
     }
 
     #[test]

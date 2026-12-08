@@ -58,7 +58,7 @@ impl Routine for CubeStagedConvRoutine {
         estimate.staging = Some(CubeStaging {
             slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
             engine: microkernel.stage_engine(&item, &stage),
-            fill: microkernel.stage_fill(&item, &stage),
+            fill: microkernel.contraction_fill(&item, &stage),
             ..blueprint
                 .partitioning
                 .staging(&problem.elements, microkernel.pipelining)
