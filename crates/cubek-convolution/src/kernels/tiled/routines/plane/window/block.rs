@@ -17,7 +17,7 @@ pub enum BlockForm {
 
 impl BlockForm {
     /// Blocks along a dimension the search tries at most.
-    const MOST_ALONG: usize = 4;
+    const MOST_ALONG_BLOCK_COUNT: usize = 4;
 
     /// Vector registers left to addressing and the compiler's temporaries.
     const RESERVED_REGISTERS: usize = 2;
@@ -51,8 +51,11 @@ impl BlockForm {
                 .collect::<Vec<_>>()
         };
         let (rows, columns) = match self {
-            Self::Dot => (along(Self::MOST_ALONG), along(Self::MOST_ALONG)),
-            Self::Outer => (powers(Self::MOST_ALONG), powers(budget)),
+            Self::Dot => (
+                along(Self::MOST_ALONG_BLOCK_COUNT),
+                along(Self::MOST_ALONG_BLOCK_COUNT),
+            ),
+            Self::Outer => (powers(Self::MOST_ALONG_BLOCK_COUNT), powers(budget)),
         };
         let held = |count: usize| registers.registers_for(count);
         let cost = |rows: usize, columns: usize| match self {

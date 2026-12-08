@@ -152,7 +152,7 @@ impl ConvRoles {
         (self.lhs.iter().copied())
             .filter(|&dimension| {
                 matches!(
-                    ConvDimension::of(dimension),
+                    ConvDimension::from_dimension(dimension),
                     ConvDimension::Out(_) | ConvDimension::Tap(_) | ConvDimension::Positions
                 )
             })
@@ -449,8 +449,8 @@ mod tests {
             .flattened();
         let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
             [
-                ConvDimension::Out(dim).dimension(),
-                ConvDimension::Tap(dim).dimension(),
+                ConvDimension::Out(dim).as_dimension(),
+                ConvDimension::Tap(dim).as_dimension(),
             ]
         });
         assert_eq!(roles.free.in_order(), [P, CO]);
@@ -487,8 +487,8 @@ mod tests {
             .flattened();
         let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
             [
-                ConvDimension::Out(dim).dimension(),
-                ConvDimension::Tap(dim).dimension(),
+                ConvDimension::Out(dim).as_dimension(),
+                ConvDimension::Tap(dim).as_dimension(),
             ]
         });
         assert_eq!(roles.contracted.in_order(), [P]);
@@ -687,8 +687,8 @@ mod tests {
             .try_into()
             .expect("two spatial dims");
         let (ph, pw) = (
-            ConvDimension::Phase(0).dimension(),
-            ConvDimension::Phase(1).dimension(),
+            ConvDimension::Phase(0).as_dimension(),
+            ConvDimension::Phase(1).as_dimension(),
         );
         let roles = |grouping, strides: Vec<usize>| {
             ConvRoles::of(BackwardData, grouping, &windows(&strides)).expect("a served operation")

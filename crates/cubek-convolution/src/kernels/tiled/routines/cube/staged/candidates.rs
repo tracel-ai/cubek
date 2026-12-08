@@ -44,15 +44,18 @@ const FEWEST_ROW_FRAGMENTS: usize = 1;
 #[derive(Debug)]
 pub struct CubeStagedConvCandidates<'a> {
     hw: &'a Hardware,
-    plane_width: usize,
+    plane_unit_count: usize,
 }
 
 impl<'a> CubeStagedConvCandidates<'a> {
     /// The list for `hw`, or `None` where it commits to no plane width, which no matrix
     /// instruction runs without.
     pub fn on(hw: &'a Hardware) -> Option<Self> {
-        let plane_width = hw.plane_dim().ok()? as usize;
-        Some(Self { hw, plane_width })
+        let plane_unit_count = hw.plane_dim().ok()? as usize;
+        Some(Self {
+            hw,
+            plane_unit_count,
+        })
     }
 
     /// Every candidate, the base first: the settings around the base of each instruction the
@@ -62,7 +65,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let narrowest = instructions
             .iter()
             .enumerate()
-            .min_by_key(|(_, shape)| shape.rows)
+            .min_by_key(|(_, shape)| shape.row_cells)
             .map(|(position, _)| position);
         let around = instructions
             .iter()
@@ -113,16 +116,16 @@ impl<'a> CubeStagedConvCandidates<'a> {
                 fresh
             })
             .map(|config| InstructionShape {
-                rows: config.m as usize,
-                columns: config.n as usize,
-                depth: config.k as usize,
+                row_cells: config.m as usize,
+                column_cells: config.n as usize,
+                depth_cells: config.k as usize,
             })
             .collect()
     }
 
     /// The base setting of an instruction of `shape`.
     fn base(shape: &InstructionShape) -> CubeStagedConvSettings {
-        CubeStagedConvSettings::new(shape.rows, BASE_FRAGMENTS, BASE_PLANES)
+        CubeStagedConvSettings::new(shape.row_cells, BASE_FRAGMENTS, BASE_PLANES)
     }
 
     /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
@@ -205,7 +208,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
             ..fragments
         };
         let alone = with(one, MatmulPlaneLayout::new(1, 1));
-        Self::counts(planes_across)
+        Self::counts_up_to(planes_across)
             .map(|planes| alone.across(planes))
             .collect()
     }
@@ -218,7 +221,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
 
     /// Registers one fragment of `shape` takes in each unit of a plane.
     fn fragment_registers(&self, shape: &InstructionShape) -> usize {
-        (shape.rows * shape.columns / self.plane_width.max(1)).max(1)
+        (shape.row_cells * shape.column_cells / self.plane_unit_count.max(1)).max(1)
     }
 
     /// The most fragments of `shape` a plane holds along the rows with one along the columns,
@@ -233,13 +236,13 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let hardware = &self.hw.properties.hardware;
         self.hw.plane_count_per_cube(
             hardware.max_units_per_cube as usize,
-            self.plane_width as u32,
+            self.plane_unit_count as u32,
         ) as usize
     }
 
     /// The counts from two to `most` worth trying: the powers of two, and every count in the top
     /// octave, since the extents a map is cut into are rarely powers of two.
-    fn counts(most: usize) -> impl Iterator<Item = usize> {
+    fn counts_up_to(most: usize) -> impl Iterator<Item = usize> {
         (2..=most).filter(move |count| count.is_power_of_two() || *count > most / 2)
     }
 
@@ -257,13 +260,13 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let (fragments, planes) = (&settings.microkernel.plane, &settings.microkernel.planes);
         let (along_m, along_n) = (fragments.along_m.get(), fragments.along_n.get());
         let registers = along_m * along_n * self.fragment_registers(shape);
-        let rows = shape.rows * along_m * planes.along_m.get();
-        let columns = shape.columns * along_n * planes.along_n.get();
+        let rows = shape.row_cells * along_m * planes.along_m.get();
+        let columns = shape.column_cells * along_n * planes.along_n.get();
         let positions = rows * settings.across.get();
         // Every stage in flight in a slot of its own: the most a ring of them holds.
         let step = settings.microkernel.pipelining.stage_count()
             * (positions + columns)
-            * shape.depth
+            * shape.depth_cells
             * Self::widest_element_bytes();
         registers <= self.accumulator_register_budget()
             && settings.planes() <= self.hw.full_cube_planes()

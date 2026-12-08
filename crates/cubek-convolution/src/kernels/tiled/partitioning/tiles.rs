@@ -11,18 +11,18 @@ use cubek_std::microkernel::StageLayout;
 /// The rows, columns and contraction depth of one matrix instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstructionShape {
-    pub rows: usize,
-    pub columns: usize,
-    pub depth: usize,
+    pub row_cells: usize,
+    pub column_cells: usize,
+    pub depth_cells: usize,
 }
 
 impl From<&PlaneFragmentInstruction> for InstructionShape {
     fn from(instruction: &PlaneFragmentInstruction) -> Self {
         let [(_, rows), (_, columns), (_, depth)] = instruction.shape();
         Self {
-            rows,
-            columns,
-            depth,
+            row_cells: rows,
+            column_cells: columns,
+            depth_cells: depth,
         }
     }
 }
@@ -45,7 +45,10 @@ impl ConvTiles {
         plane: &PlaneFragmentMicrokernel,
         settings: &CubeStagedConvSettings,
     ) -> Self {
-        let step = ConvStep::new(problem, InstructionShape::from(&plane.instruction).depth);
+        let step = ConvStep::new(
+            problem,
+            InstructionShape::from(&plane.instruction).depth_cells,
+        );
         let mut tiles = Self {
             roles: problem.roles(),
             plane: *plane,
@@ -86,23 +89,25 @@ impl ConvTiles {
     /// The cells of `operand` one instruction tile holds along its innermost axis.
     fn run(&self, operand: MatmulOperand) -> usize {
         match self.roles.dimensions().dim(self.roles.inner.get(operand)) {
-            Some(MatmulDim::M) => self.instruction().rows,
-            Some(MatmulDim::N) => self.instruction().columns,
+            Some(MatmulDim::M) => self.instruction().row_cells,
+            Some(MatmulDim::N) => self.instruction().column_cells,
             Some(MatmulDim::K) => self.step.cells(),
             None => 1,
         }
     }
 
     /// What one cube covers of the output, with a stage `depth` cells deep.
-    pub(super) fn block(&self, depth: usize) -> ConvBlock {
+    pub fn block(&self, depth: usize) -> ConvBlock {
         let (fragments, planes) = (
             self.settings.microkernel.plane,
             self.settings.microkernel.planes,
         );
         ConvBlock {
-            rows: self.instruction().rows * fragments.along_m.get() * planes.along_m.get(),
+            rows: self.instruction().row_cells * fragments.along_m.get() * planes.along_m.get(),
             across: self.settings.across.get(),
-            columns: self.instruction().columns * fragments.along_n.get() * planes.along_n.get(),
+            columns: self.instruction().column_cells
+                * fragments.along_n.get()
+                * planes.along_n.get(),
             depth,
         }
     }
@@ -112,8 +117,8 @@ impl ConvTiles {
         let dimensions = self.roles.dimensions();
         let beside = (self.roles.contracted.beside).map(|beside| (beside, self.step.beside()));
         [
-            (dimensions.m, self.instruction().rows),
-            (dimensions.n, self.instruction().columns),
+            (dimensions.m, self.instruction().row_cells),
+            (dimensions.n, self.instruction().column_cells),
         ]
         .into_iter()
         .chain(beside)
@@ -124,7 +129,7 @@ impl ConvTiles {
     /// How the stages hold their cells: tiles of the innermost box `problem`'s launch cuts, their
     /// rows laid as the settings name and the instruction reads them. Built once, so the stage is
     /// sized with the very storage that is launched.
-    pub(super) fn storage(&self, problem: &ConvProblem) -> StageStorage {
+    pub fn storage(&self, problem: &ConvProblem) -> StageStorage {
         let (dimension, _) = self.step.walk(&self.roles, problem);
         let partitioning = Partitioning::new(problem.space(), self.levels((dimension, 1)));
         self.storage_of(&partitioning.leaf())
@@ -132,14 +137,14 @@ impl ConvTiles {
 
     /// Bytes of shared memory a single stage of `steps` instruction steps holds on `hw` laid out as
     /// `storage`.
-    pub(super) fn stage_bytes(
+    pub fn stage_bytes(
         &self,
         hw: &Hardware,
         item: &MatmulWorkItem,
         storage: &StageStorage,
         steps: usize,
     ) -> usize {
-        self.block(steps * self.instruction().depth)
+        self.block(steps * self.instruction().depth_cells)
             .stage(self.roles.dimensions())
             .bytes(
                 hw,
@@ -156,7 +161,7 @@ impl ConvTiles {
     /// The dimension a stage walks and the steps along it, and the contraction cells that holds:
     /// the most steps up to the setting's that divide the walk (a stage never overhangs) and fit
     /// `budget` of shared memory laid out as `storage`, a slot for each stage in flight.
-    pub(super) fn stage(
+    pub fn stage(
         &self,
         hw: &Hardware,
         problem: &ConvProblem,
@@ -168,7 +173,7 @@ impl ConvTiles {
         // shares its bytes with the bounce window, the larger of the two held.
         let item = problem.work_item();
         let contracted = self.contracted(problem);
-        let depth = self.instruction().depth;
+        let depth = self.instruction().depth_cells;
         let fits = |steps: usize| {
             let stages = contracted.div_ceil(steps * depth);
             let pipelining =
@@ -185,12 +190,12 @@ impl ConvTiles {
             .then_some(total)
             .filter(|&steps| fits(steps));
         let steps = whole.unwrap_or(divisor);
-        ((dimension, steps), steps * self.instruction().depth)
+        ((dimension, steps), steps * self.instruction().depth_cells)
     }
 
     /// The contraction cells one owner walks over its box of `problem`, the cut steps counted
     /// whole.
-    pub(super) fn contracted(&self, problem: &ConvProblem) -> usize {
+    pub fn contracted(&self, problem: &ConvProblem) -> usize {
         let (beside, k) = (self.roles.contracted.beside, self.roles.dimensions().k);
         self.roles
             .contracted
@@ -209,7 +214,7 @@ impl ConvTiles {
 
     /// Elements one read or write of a launch of `block` brings along each operand's innermost
     /// dimension: the stage fill's runs, and the output's, which a cube writes by its whole box.
-    pub(super) fn runs(&self, block: &ConvBlock) -> MatmulOperands<usize> {
+    pub fn runs(&self, block: &ConvBlock) -> MatmulOperands<usize> {
         let out = match self.roles.dimensions().dim(self.roles.inner.out) {
             Some(MatmulDim::M) => block.rows,
             Some(MatmulDim::N) => block.columns,
@@ -220,7 +225,7 @@ impl ConvTiles {
 
     /// The levels of a launch whose stages walk `stage`: its planes' tiles, every contracted cell
     /// walked, a cube for every box of the output and one for every batch.
-    pub(super) fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
+    pub fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
         let dimensions = self.roles.dimensions();
         let planes = self.settings.microkernel.planes;
         let across = self.roles.free.across;
@@ -254,5 +259,132 @@ impl ConvTiles {
                 (dimensions.n, fragments.along_n.get()),
             ])
             .walk(&[stage])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::ConvolutionOperation;
+    use crate::eval::benchmarks::Conv2dProblem;
+    use crate::eval::benchmarks::settings;
+    use crate::kernels::tiled::routines::test_support::{
+        cmma_only, dense, few_channels_deep_filter, mma_only,
+    };
+    use crate::kernels::tiled::{ConvProblem, CubeStagedConvSettings};
+    use cubecl::tile::StageStorage;
+    use cubecl::tile::stage::RowChunks;
+    use cubek_std::Hardware;
+    use cubek_std::microkernel::StageLayout;
+
+    const BUDGET_BYTES: usize = 48 * 1024;
+
+    /// The tiles of the 2x2 grid on the mma device on `problem`.
+    fn tiles(problem: &ConvProblem) -> ConvTiles {
+        let settings = settings::F2X2_P2X2_T16;
+        let plane = settings
+            .plane(&mma_only(), problem)
+            .expect("the device offers mma");
+        ConvTiles::new(problem, &plane, &settings)
+    }
+
+    /// The steps a stage of the Mma 2x2 grid holds on `problem`, within `budget`.
+    fn steps(problem: &ConvProblem, budget: usize) -> usize {
+        let tiles = tiles(problem);
+        let storage = tiles.storage(problem);
+        tiles.stage(&mma_only(), problem, &storage, budget).0.1
+    }
+
+    /// The forward of three channels under an 11 wide filter at stride four, six steps of eight.
+    fn alexnet_like() -> ConvProblem {
+        ConvProblem::from(&few_channels_deep_filter())
+    }
+
+    /// A weight backward whose walk is seven steps of eight, a prime count, takes it whole as one
+    /// stage.
+    #[test]
+    fn a_prime_walk_is_one_stage() {
+        let problem = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardWeight,
+            ..dense()
+        });
+        assert_eq!(steps(&problem, BUDGET_BYTES), 7);
+        assert_eq!(steps(&problem, 1024), 1);
+    }
+
+    /// A walk with a divisor in reach keeps it: six steps of the AlexNet-like forward run three
+    /// at a time.
+    #[test]
+    fn a_walk_with_a_divisor_keeps_it() {
+        let problem = alexnet_like();
+        assert_eq!(steps(&problem, BUDGET_BYTES), 3);
+    }
+
+    /// A budget that holds two steps but not three takes a walk of six down from three to two.
+    #[test]
+    fn a_stage_walks_down_to_the_budget() {
+        let problem = alexnet_like();
+        let tiles = tiles(&problem);
+        let storage = tiles.storage(&problem);
+        let two = tiles.stage_bytes(&mma_only(), &problem.work_item(), &storage, 2);
+        assert_eq!(steps(&problem, two), 2);
+    }
+
+    /// The tiles of `settings` on `problem`, on `hw`.
+    fn tiles_on(
+        hw: &Hardware,
+        problem: &ConvProblem,
+        settings: &CubeStagedConvSettings,
+    ) -> ConvTiles {
+        let plane = settings
+            .plane(hw, problem)
+            .expect("the device offers the instruction");
+        ConvTiles::new(problem, &plane, settings)
+    }
+
+    /// How a stage of the base setting lays its rows on `hw`.
+    fn row_chunks(hw: &Hardware) -> RowChunks {
+        let problem = ConvProblem::from(&dense());
+        match tiles_on(hw, &problem, &settings::F2X2_P2X2_T16).storage(&problem) {
+            StageStorage::Tiled { chunks, .. } => chunks,
+            storage => panic!("a convolution stages in tiles, not {storage:?}"),
+        }
+    }
+
+    /// A stage's rows take the arrangement its instruction reads: padded for a cmma fragment, swizzled
+    /// for a manual mma.
+    #[test]
+    fn a_stage_arranges_its_rows_as_its_instruction_reads_them() {
+        assert_eq!(row_chunks(&cmma_only()), RowChunks::Padded);
+        assert_eq!(row_chunks(&mma_only()), RowChunks::Swizzled);
+    }
+
+    /// Padding gives each 32 byte row of a stage a chunk more than its rows in order take.
+    #[test]
+    fn padded_rows_take_a_chunk_each() {
+        let problem = ConvProblem::from(&dense());
+        let hw = cmma_only();
+        let bytes = |settings: CubeStagedConvSettings| {
+            let tiles = tiles_on(&hw, &problem, &settings);
+            tiles.stage_bytes(&hw, &problem.work_item(), &tiles.storage(&problem), 1)
+        };
+        let spread = settings::F2X2_P2X2_T16;
+        let mut in_order = spread;
+        in_order.microkernel.stage_layout = StageLayout::Blocks;
+        assert_eq!(2 * bytes(spread), 3 * bytes(in_order));
+    }
+
+    /// A double ring's two stages fit the budget together.
+    #[test]
+    fn a_ring_counts_every_stage_it_holds() {
+        let problem = ConvProblem::from(&dense());
+        let hw = cmma_only();
+        let settings = settings::F2X2_P2X2_T16;
+        let single = tiles_on(&hw, &problem, &settings);
+        let double = tiles_on(&hw, &problem, &settings.double_ring());
+        let storage = single.storage(&problem);
+        let two = single.stage_bytes(&hw, &problem.work_item(), &storage, 2);
+        assert_eq!(single.stage(&hw, &problem, &storage, two).0.1, 2);
+        assert_eq!(double.stage(&hw, &problem, &storage, two).0.1, 1);
     }
 }

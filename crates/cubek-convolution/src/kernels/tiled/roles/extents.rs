@@ -31,13 +31,13 @@ impl ViewDim {
 pub struct ViewRun {
     pub operand: MatmulOperand,
     pub first: usize,
-    pub len: usize,
+    pub dim_count: usize,
 }
 
 impl ViewRun {
     /// The extents of the run in `views`, one per spatial dim.
     pub fn read(self, views: &MatmulOperands<Vec<usize>>) -> &[usize] {
-        &views.get_ref(self.operand)[self.first..self.first + self.len]
+        &views.get_ref(self.operand)[self.first..self.first + self.dim_count]
     }
 }
 

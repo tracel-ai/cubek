@@ -20,14 +20,26 @@ pub struct CubeStagedConvTuneKey {
     pub rhs: ElemType,
     pub out: ElemType,
     pub sum: ElemType,
-    pub batch: usize,
-    pub groups: usize,
-    pub channels_in: usize,
-    pub channels_out: usize,
+    #[serde(rename = "batch")]
+    #[autotune(name = "Batch")]
+    pub batch_count: usize,
+    #[serde(rename = "groups")]
+    #[autotune(name = "Groups")]
+    pub group_count: usize,
+    #[serde(rename = "channels_in")]
+    #[autotune(name = "ChannelsIn")]
+    pub in_channel_count: usize,
+    #[serde(rename = "channels_out")]
+    #[autotune(name = "ChannelsOut")]
+    pub out_channel_count: usize,
     pub spatial: Vec<SpatialDim>,
     pub bias: ConvBias,
-    pub lhs_width: usize,
-    pub rhs_width: usize,
+    #[serde(rename = "lhs_width")]
+    #[autotune(name = "LhsWidth")]
+    pub lhs_width_elems: usize,
+    #[serde(rename = "rhs_width")]
+    #[autotune(name = "RhsWidth")]
+    pub rhs_width_elems: usize,
 }
 
 impl CubeStagedConvTuneKey {
@@ -55,14 +67,14 @@ impl CubeStagedConvTuneKey {
             rhs: problem.elements.rhs,
             out: problem.elements.out,
             sum: problem.sum,
-            batch: Self::batch(problem, hw),
-            groups: problem.groups,
-            channels_in: problem.channels_in,
-            channels_out: problem.channels_out,
+            batch_count: Self::bucketed_batch_count(problem, hw),
+            group_count: problem.group_count,
+            in_channel_count: problem.in_channel_count,
+            out_channel_count: problem.out_channel_count,
             spatial: problem.spatial.clone(),
             bias: problem.bias,
-            lhs_width: width(MatmulOperand::Lhs),
-            rhs_width: width(MatmulOperand::Rhs),
+            lhs_width_elems: width(MatmulOperand::Lhs),
+            rhs_width_elems: width(MatmulOperand::Rhs),
         }
     }
 
@@ -70,9 +82,9 @@ impl CubeStagedConvTuneKey {
     /// batches would put more cubes along the grid's third dimension (the batches beside the
     /// positions across) than the device spawns, which settings may then disagree on within one
     /// bucket.
-    fn batch(problem: &ConvProblem, hw: &Hardware) -> usize {
+    fn bucketed_batch_count(problem: &ConvProblem, hw: &Hardware) -> usize {
         let free = problem.roles().free;
-        let bucket = problem.batch.next_power_of_two();
+        let bucket = problem.batch_count.next_power_of_two();
         let grid = || free.outer.iter().chain(free.across.iter());
         let rides_grid = grid().any(|&dimension| dimension == B);
         let cubes = grid()
@@ -83,7 +95,7 @@ impl CubeStagedConvTuneKey {
             .fold(1, usize::saturating_mul);
         let most_cubes = hw.properties.hardware.max_cube_count.2 as usize;
         match rides_grid && cubes > most_cubes {
-            true => problem.batch,
+            true => problem.batch_count,
             false => bucket,
         }
     }
@@ -111,16 +123,16 @@ impl CubeStagedConvTuneKey {
 impl From<&CubeStagedConvTuneKey> for ConvProblem {
     fn from(key: &CubeStagedConvTuneKey) -> Self {
         let alignments = MatmulOperands {
-            lhs: ElemAlignment::dense_rows(key.lhs_width),
-            rhs: ElemAlignment::dense_rows(key.rhs_width),
+            lhs: ElemAlignment::dense_rows(key.lhs_width_elems),
+            rhs: ElemAlignment::dense_rows(key.rhs_width_elems),
             out: ElemAlignment::dense_rows(1),
         };
         Self {
             operation: key.operation,
-            batch: key.batch,
-            groups: key.groups,
-            channels_in: key.channels_in,
-            channels_out: key.channels_out,
+            batch_count: key.batch_count,
+            group_count: key.group_count,
+            in_channel_count: key.in_channel_count,
+            out_channel_count: key.out_channel_count,
             spatial: key.spatial.clone(),
             elements: MatmulOperands {
                 lhs: key.lhs,
@@ -207,7 +219,7 @@ mod tests {
         let hw = nvidia();
         let dense = ConvProblem::from(&dense());
         let grouped = ConvProblem {
-            groups: 2,
+            group_count: 2,
             ..dense.clone()
         };
         let key = CubeStagedConvTuneKey::of_problem(&grouped, &hw);

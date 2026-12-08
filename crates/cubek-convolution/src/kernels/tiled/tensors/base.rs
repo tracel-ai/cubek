@@ -297,7 +297,7 @@ impl ConvTensors {
             rhs: &rhs.shape[..],
             out: &out.shape[..],
         };
-        let grouping = ConvGrouping::of(channels.groups(&shapes)?);
+        let grouping = ConvGrouping::from_group_count(channels.groups(&shapes)?);
         let roles = ConvRoles::of(operation, grouping, window)?;
         let input = axes::split(&roles, MatmulOperand::Lhs, input)?;
         let rhs = axes::split(&roles, MatmulOperand::Rhs, rhs)?;
@@ -348,14 +348,18 @@ impl ConvTensors {
             return Err(ConvDecline::Quantized.into());
         };
         let problem = self.problem();
-        if bias.shape.len() != 1 || bias.shape[0] != problem.groups * problem.channels_out {
+        if bias.shape.len() != 1 || bias.shape[0] != problem.group_count * problem.out_channel_count
+        {
             return Err(ConvDecline::BiasShape.into());
         }
         if element != self.dtypes.acc_global {
             return Err(ConvDecline::BiasElement.into());
         }
-        let bias =
-            axes::split_channels(ChannelAxis::First, bias, ConvGrouping::of(problem.groups))?;
+        let bias = axes::split_channels(
+            ChannelAxis::First,
+            bias,
+            ConvGrouping::from_group_count(problem.group_count),
+        )?;
         Ok(Self {
             bias: Some(bias),
             ..self
@@ -369,7 +373,7 @@ impl ConvTensors {
         if problem
             .spatial
             .iter()
-            .any(|spatial_dim| spatial_dim.kernel == 0)
+            .any(|spatial_dim| spatial_dim.tap_count == 0)
         {
             return Err(ConvDecline::KernelEmpty.into());
         }
@@ -384,7 +388,7 @@ impl ConvTensors {
             let (input, output) = roles.gather.window_ends(spatial_dim);
             spatial_dim
                 .window
-                .output(SpatialExtent(input), TapCount(spatial_dim.kernel))
+                .output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
                 == output
         };
         match problem.spatial.iter().all(states_output) {

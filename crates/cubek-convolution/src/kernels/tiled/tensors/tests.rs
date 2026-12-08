@@ -311,7 +311,7 @@ fn the_channel_axis_splits_by_shape_and_strides() {
     let dense = |shape: [usize; 4]| -> TensorBinding {
         TensorHandle::empty(&client, shape.to_vec(), F16).binding()
     };
-    let grouping = ConvGrouping::of(4);
+    let grouping = ConvGrouping::from_group_count(4);
 
     let activation = dense([1, 6, 6, 64]);
     let [n, h, w, c] = [0, 1, 2, 3].map(|dim| activation.strides[dim]);

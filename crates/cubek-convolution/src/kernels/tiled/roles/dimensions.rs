@@ -124,7 +124,7 @@ impl SpatialDimensions {
         ViewRun {
             operand,
             first,
-            len: self.spatial_dims.0,
+            dim_count: self.spatial_dims.0,
         }
     }
 }
