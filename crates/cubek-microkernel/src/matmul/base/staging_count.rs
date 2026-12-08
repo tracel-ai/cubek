@@ -31,8 +31,8 @@ pub struct MatmulStagingCount {
     /// The engine of the loads the units wait on: the units' own unless the cube's operands are
     /// moved by another.
     pub engine: CopyEngine,
-    /// What the fill computes on what it reads before the stage holds it: a copy unless the
-    /// cube's operands say otherwise.
+    /// What the units compute on what they read before contracting it, as the staging states it
+    /// ([`CubeStaging::fill`]): a copy unless the cube's operands say otherwise.
     pub fill: MoveFill,
 }
 

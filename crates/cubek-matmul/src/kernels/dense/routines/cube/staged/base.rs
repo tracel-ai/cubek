@@ -644,7 +644,7 @@ pub(crate) fn estimate_in_blocks(
         drain_atomics: 0,
         pipelining: microkernel.pipelining,
         engine: microkernel.stage_engine(item, &stage),
-        fill: microkernel.stage_fill(item, &stage),
+        fill: microkernel.contraction_fill(item, &stage),
     });
     let boxes = MatmulOperands {
         lhs: (rows * k) as u64,
