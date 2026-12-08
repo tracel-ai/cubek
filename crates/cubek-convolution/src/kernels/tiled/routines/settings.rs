@@ -114,7 +114,9 @@ impl CubeStagedConvSettings {
     pub fn planes(&self) -> usize {
         self.microkernel.planes.count() * self.across.get()
     }
+}
 
+impl CubeStagedConvSettings {
     /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
     /// plane holds.
     ///
@@ -122,7 +124,7 @@ impl CubeStagedConvSettings {
     ///
     /// [`ConvDecline::WgmmaUnserved`], [`ConvDecline::InstructionUnoffered`] and
     /// [`ConvDecline::RowsNotPicked`].
-    pub fn plane(
+    pub(crate) fn plane(
         &self,
         hw: &Hardware,
         problem: &ConvProblem,

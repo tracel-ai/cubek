@@ -37,15 +37,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
     }
 
     /// `problem` with its batch and output positions flattened as `settings` say.
-    ///
-    /// # Errors
-    ///
-    /// [`ConvDecline::Unflattenable`](super::ConvDecline::Unflattenable), where they flatten a
-    /// problem that does not.
-    fn flatten_problem(
-        problem: ConvProblem,
-        settings: &Self::Settings,
-    ) -> Result<ConvProblem, Decline> {
+    fn flatten_problem(problem: ConvProblem, settings: &Self::Settings) -> ConvProblem {
         problem.with_flatten(Self::flatten(settings))
     }
 
@@ -65,7 +57,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let problem = Self::flatten_problem(tensors.problem(), settings)?;
+        let problem = Self::flatten_problem(tensors.problem(), settings);
         let (blueprint, grid) = Self::prepare(hw, &problem, settings)?;
         Self::bind_prepared(&problem, tensors, (blueprint, &grid))
     }

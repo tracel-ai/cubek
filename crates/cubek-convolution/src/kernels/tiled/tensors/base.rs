@@ -152,7 +152,7 @@ impl ConvTensors {
 
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
     /// that built them read each dim through those views.
-    pub fn problem(&self) -> ConvProblem {
+    pub(crate) fn problem(&self) -> ConvProblem {
         ConvProblem::stated_by(
             &self.operands,
             self.operation,

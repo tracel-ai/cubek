@@ -7,7 +7,6 @@ use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
-use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
@@ -275,30 +274,35 @@ impl ConvProblem {
 
     /// This problem with its batch and output positions flattened or not, as `flatten` says.
     ///
-    /// # Errors
-    ///
-    /// [`ConvDecline::Unflattenable`] for flattened positions in a transposed forward or a phased
-    /// data backward, or over one spatial dim.
-    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
+    /// Flattening a problem that is not [`flattenable`](Self::flattenable) states a problem whose
+    /// roles do not exist: the routine that prepares it declines it before it reads them.
+    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Self {
+        self.flatten = flatten;
+        self
+    }
+
+    /// Whether the batch and the output positions can run flattened into one dimension: not in a
+    /// transposed forward or a phased data backward, nor over one spatial dim.
+    pub fn flattenable(&self) -> bool {
         let flattens = match self.operation {
             ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight => true,
             ConvolutionOperation::BackwardData => self.phasing() == ConvPhasing::Whole,
             ConvolutionOperation::ForwardTransposed => false,
         };
-        let flattenable = flattens && self.spatial.len() > 1;
-        if flatten == ConvFlatten::Flattened && !flattenable {
-            return Err(ConvDecline::Unflattenable.into());
-        }
-        self.flatten = flatten;
-        Ok(self)
+        flattens && self.spatial.len() > 1
     }
 
     /// The roles the operation gives the dimensions of the space.
     ///
+    /// # Assumptions
+    ///
+    /// The problem is flattened only where it is [`flattenable`](Self::flattenable).
+    ///
     /// # Panics
     ///
     /// On a transposed forward, which [`ConvTensors`](super::ConvTensors) refuses before any
-    /// problem is stated.
+    /// problem is stated, and on a flattened problem that is not flattenable, against the
+    /// assumption.
     pub fn roles(&self) -> ConvRoles {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
         let roles = ConvRoles::of(
@@ -651,11 +655,8 @@ mod tests {
                 bias: ConvBias::Absent,
             })
         };
-        assert!(problem(1).with_flatten(ConvFlatten::Flattened).is_ok());
-        assert_eq!(
-            problem(2).with_flatten(ConvFlatten::Flattened).err(),
-            Some(ConvDecline::Unflattenable.into())
-        );
+        assert!(problem(1).flattenable());
+        assert!(!problem(2).flattenable());
     }
 
     #[test]

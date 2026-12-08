@@ -44,7 +44,7 @@ impl CubeStagedConvPreparer {
         &self,
         tensors: ConvTensors,
     ) -> Result<ConvLaunch<CubeStagedConvBlueprint>, Decline> {
-        let problem = CubeStagedConvRoutine::flatten_problem(tensors.problem(), self.settings())?;
+        let problem = CubeStagedConvRoutine::flatten_problem(tensors.problem(), self.settings());
         let (blueprint, grid) = self.candidate.prepare(&problem)?;
         CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
     }
@@ -71,7 +71,7 @@ impl CubeStagedConvPreparer {
     /// The launch prepared for the problem `key` describes, or `None` where the routine declines
     /// it.
     pub fn prepare_keyed(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
-        let problem = self.keyed_problem(key)?;
+        let problem = self.keyed_problem(key);
         let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
         Some(CubeStagedConvPrepared::new(&problem, blueprint, cube_dim))
     }
@@ -79,12 +79,12 @@ impl CubeStagedConvPreparer {
     /// The estimate of the launch prepared for the problem `key` describes, or `None` where the
     /// routine declines it.
     pub fn estimate_keyed(&self, key: &CubeStagedConvTuneKey) -> Option<KernelEstimate> {
-        let problem = self.keyed_problem(key)?;
+        let problem = self.keyed_problem(key);
         self.candidate.estimate(&problem)
     }
 
     /// The problem `key` describes, flattened as these settings run it.
-    fn keyed_problem(&self, key: &CubeStagedConvTuneKey) -> Option<ConvProblem> {
-        CubeStagedConvRoutine::flatten_problem(ConvProblem::from(key), self.settings()).ok()
+    fn keyed_problem(&self, key: &CubeStagedConvTuneKey) -> ConvProblem {
+        CubeStagedConvRoutine::flatten_problem(ConvProblem::from(key), self.settings())
     }
 }

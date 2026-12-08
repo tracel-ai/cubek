@@ -109,7 +109,7 @@ impl ConvRoles {
     /// # Panics
     ///
     /// For a phased data backward's roles, which
-    /// [`ConvProblem::with_flatten`](super::super::ConvProblem::with_flatten) declines first.
+    /// [`ConvProblem::flattenable`](super::super::ConvProblem::flattenable) refuses.
     pub fn flattened(mut self) -> Self {
         assert!(
             self.phasing == ConvPhasing::Whole,

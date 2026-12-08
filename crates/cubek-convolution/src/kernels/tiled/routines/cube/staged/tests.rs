@@ -95,7 +95,7 @@ fn a_cmma_output_bound_at_other_strides_than_rows_is_masked() {
     let problem = ConvProblem::from(&dense());
     let masks_out = |settings: CubeStagedConvSettings, strides: [usize; 4]| {
         let problem = problem.clone().with_out_strides(strides.to_vec());
-        let problem = flattened(&problem, &settings).expect("a forward flattens");
+        let problem = flattened(&problem, &settings);
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares")
             .0
@@ -192,13 +192,8 @@ fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
 }
 
 /// `problem` with its output positions flattened as `settings` run it, as a launch flattens it.
-fn flattened(
-    problem: &ConvProblem,
-    settings: &CubeStagedConvSettings,
-) -> Result<ConvProblem, Decline> {
-    problem
-        .clone()
-        .with_flatten(CubeStagedConvRoutine::flatten(settings))
+fn flattened(problem: &ConvProblem, settings: &CubeStagedConvSettings) -> ConvProblem {
+    CubeStagedConvRoutine::flatten_problem(problem.clone(), settings)
 }
 
 /// The catalog problems as the launch states them.
@@ -240,9 +235,8 @@ fn every_setting_prepares_or_declines_by_name() {
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for (name, problem) in staged_problems() {
             for settings in CubeStagedConvRoutine::settings(&hw) {
-                let Err(refusal) = flattened(&problem, &settings)
-                    .and_then(|problem| CubeStagedConvRoutine::prepare(&hw, &problem, &settings))
-                else {
+                let problem = flattened(&problem, &settings);
+                let Err(refusal) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings) else {
                     continue;
                 };
                 assert!(named(&refusal), "{settings} on {name}: {refusal:?}");
@@ -263,9 +257,7 @@ fn every_setting_estimates_whole() {
     let mut prepared = 0;
     for settings in CubeStagedConvRoutine::settings(&hw) {
         for (name, problem) in staged_problems() {
-            let Ok(problem) = flattened(&problem, &settings) else {
-                continue;
-            };
+            let problem = flattened(&problem, &settings);
             let Ok((blueprint, grid)) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             else {
                 continue;
@@ -290,7 +282,7 @@ fn every_setting_estimates_whole() {
 fn planes_across_a_flattened_forward_are_declined() {
     let settings = settings::F1X2_P1X2_T16.across(2).flattened();
     let problem = ConvProblem::from(&dense());
-    let problem = flattened(&problem, &settings).expect("a 2D forward flattens");
+    let problem = flattened(&problem, &settings);
     assert_eq!(
         CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
         Some(ConvDecline::NothingAcross.into())
@@ -307,7 +299,7 @@ fn flattened_rows_of_a_large_batch_ride_the_grid_x() {
         input_shape: [BATCH, 64, 58, 58],
         ..dense()
     };
-    let problem = flattened(&ConvProblem::from(&large), &settings).expect("a 2D forward flattens");
+    let problem = flattened(&ConvProblem::from(&large), &settings);
     let (_, grid) = CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
         .expect("the boxes fit the grid's X");
     let CubeCount::Static(x, ..) = grid.launch.cube_count else {

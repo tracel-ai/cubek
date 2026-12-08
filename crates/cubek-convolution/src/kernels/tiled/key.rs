@@ -181,18 +181,12 @@ mod tests {
         for (problem, key) in [(&aligned, &aligned_key), (&shifted, &shifted_key)] {
             for candidate in CubeStagedConvCandidate::list(&hw) {
                 let settings = candidate.settings();
-                let flattened = problem
-                    .clone()
-                    .with_flatten(CubeStagedConvRoutine::flatten(settings));
-                let real = flattened.ok().and_then(|problem| {
-                    let (blueprint, grid) =
-                        CubeStagedConvRoutine::prepare(&hw, &problem, settings).ok()?;
-                    Some(CubeStagedConvPrepared::new(
-                        &problem,
-                        blueprint,
-                        grid.launch.cube_dim,
-                    ))
-                });
+                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
+                let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
+                    .ok()
+                    .map(|(blueprint, grid)| {
+                        CubeStagedConvPrepared::new(&problem, blueprint, grid.launch.cube_dim)
+                    });
                 assert_eq!(real, candidate.prepared(key), "{}", candidate.settings());
             }
         }
