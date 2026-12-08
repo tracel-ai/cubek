@@ -223,8 +223,9 @@ mod tests {
         BiasAdd(Scope::Plane).check([()]);
     }
 
-    /// The cube's planes add the bias to the output the cube wrote, whether every plane drained its
-    /// own tile or the cube merged them.
+    /// The cube's planes add the bias to an output already written, and the cube's extra wait that
+    /// a merged drain asks for leaves the sum right. The output holds no partials, so what a merge
+    /// does is not checked here.
     #[test]
     fn cube_bias_add_adds_each_channel_to_the_cells_of_a_cube() {
         let merged = CubeStagedDrain::Merged {

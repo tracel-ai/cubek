@@ -434,7 +434,7 @@ mod tests {
     }
 
     /// The catalog problem named `name`, and the layer it states.
-    fn catalog_entry(name: &str) -> (ConvProblem, Conv2dProblem) {
+    fn catalog_entry_named(name: &str) -> (ConvProblem, Conv2dProblem) {
         problems()
             .into_iter()
             .find_map(|entry| {
@@ -446,7 +446,7 @@ mod tests {
     /// Units sweeping every cube take a core each, and the tiles go to them in turns.
     #[test]
     fn units_sweeping_every_cube_take_a_core_each() {
-        let (problem, _) = catalog_entry("cpu_3x3_c64_56");
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
         for cores in [32, 16] {
             let hw = cpu(cores, cores);
             let units = units_of(&first_served(&hw, &problem), &problem);
@@ -457,7 +457,7 @@ mod tests {
     /// A core's second hardware thread adds no unit.
     #[test]
     fn units_number_the_physical_cores_not_the_threads() {
-        let (problem, _) = catalog_entry("cpu_3x3_c64_56");
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
         let hw = cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT);
         assert_eq!(units_of(&first_served(&hw, &problem), &problem), 16);
     }
@@ -465,7 +465,7 @@ mod tests {
     /// No unit is launched idle: fewer tiles than cores take a unit each.
     #[test]
     fn fewer_tiles_than_cores_take_a_unit_each() {
-        let (problem, _) = catalog_entry("cpu_narrow_c64_7");
+        let (problem, _) = catalog_entry_named("cpu_narrow_c64_7");
         assert_eq!(
             units_of(
                 &first_served(&cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT), &problem),
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn a_gpu_keeps_the_fewest_cubes() {
         let hw = nvidia();
-        let (problem, _) = catalog_entry("cpu_3x3_c64_56");
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
         assert_eq!(
             planes_of(&first_served(&hw, &problem), &problem),
             AcrossCounts {

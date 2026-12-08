@@ -283,10 +283,10 @@ mod tests {
         names
     }
 
-    /// The stored names and the logged text of a key are the ones the key had before its fields
-    /// were renamed, so persisted keys still load and the logs still read alike.
+    /// The stored names of a key and of its spatial dims are the ones they had before their fields
+    /// were renamed, so persisted keys still load.
     #[test]
-    fn a_key_keeps_the_names_it_was_stored_and_logged_under() {
+    fn a_key_keeps_the_names_it_was_stored_under() {
         assert_eq!(
             stored_names::<CubeStagedConvTuneKey>(),
             [
@@ -309,6 +309,11 @@ mod tests {
             stored_names::<SpatialDim>(),
             ["gathered", "kernel", "out", "window"]
         );
+    }
+
+    /// The text a key logs under is the one it had before its fields were renamed.
+    #[test]
+    fn a_key_keeps_the_text_it_was_logged_under() {
         let element = ElemType::Float(FloatKind::F16);
         let key = CubeStagedConvTuneKey {
             operation: ConvolutionOperation::Forward,

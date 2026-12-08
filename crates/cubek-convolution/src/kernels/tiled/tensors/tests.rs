@@ -34,35 +34,60 @@ struct Refused {
     pub quantized: bool,
     pub shapes: Vec<Vec<usize>>,
     pub window: [SpatialWindow; 2],
+    pub element: ElemType,
+    pub tiled_lhs: bool,
 }
 
 impl Refused {
     fn new(
         operation: ConvolutionOperation,
         quantized: bool,
-        shapes: [[usize; 4]; 3],
+        shapes: [impl AsRef<[usize]>; 3],
         window: [SpatialWindow; 2],
     ) -> Self {
         Self {
             operation,
             quantized,
-            shapes: shapes.map(|shape| shape.to_vec()).to_vec(),
+            shapes: shapes.map(|shape| shape.as_ref().to_vec()).to_vec(),
             window,
+            element: F16,
+            tiled_lhs: false,
+        }
+    }
+
+    /// The same launch with every operand of `element`.
+    fn of_element(self, element: ElemType) -> Self {
+        Self { element, ..self }
+    }
+
+    /// The same launch with its lhs stored in tiles.
+    fn with_tiled_lhs(self) -> Self {
+        Self {
+            tiled_lhs: true,
+            ..self
         }
     }
 
     /// The decline the tensors are refused with.
     fn declined(&self) -> Decline {
         let client = cubecl::test_device().client();
+        let element = self.element;
         let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-            lhs: F16,
-            rhs: F16,
-            out: F16,
+            lhs: element,
+            rhs: element,
+            out: element,
         });
-        let dense = |shape: &[usize]| TensorHandle::empty(&client, shape.to_vec(), F16).binding();
+        let dense =
+            |shape: &[usize]| TensorHandle::empty(&client, shape.to_vec(), element).binding();
         let [lhs, rhs, out] = [0, 1, 2].map(|at| dense(&self.shapes[at]));
+        let lhs = match self.tiled_lhs {
+            true => lhs
+                .with_tiling(Tiling::new(&[2]).expect("a tiling of one dim"))
+                .expect("a tiling that fits the rank"),
+            false => lhs,
+        };
         let lhs = match self.quantized {
-            false => InputBinding::new(lhs, F16),
+            false => InputBinding::new(lhs, element),
             true => InputBinding::Quantized {
                 scale: lhs.clone(),
                 shape: Shape::from(self.shapes[0].clone()),
@@ -72,7 +97,7 @@ impl Refused {
                 scheme: Default::default(),
             },
         };
-        let rhs = InputBinding::new(rhs, F16);
+        let rhs = InputBinding::new(rhs, element);
         let window = &self.window;
         let tensors = match self.operation {
             ConvolutionOperation::Forward => {
@@ -142,6 +167,44 @@ refusals! {
     data_grad_dilation_of_zero: BackwardData, false, [[1, 6, 6, 32], [32, 3, 3, 64], [1, 6, 6, 64]], [window(1, 1, 0), window(1, 1, 1)] => ConvDecline::WindowStepZero;
 }
 
+/// Tensors of one more dim than the window gives are refused by name.
+#[test]
+fn tensors_of_another_rank_than_the_window_are_refused() {
+    let launch = Refused::new(
+        ConvolutionOperation::Forward,
+        false,
+        [[1, 6, 6, 6, 64], [32, 3, 3, 3, 64], [1, 6, 6, 6, 32]],
+        SAME,
+    );
+    assert_eq!(launch.declined(), ConvDecline::RankMismatch.into());
+}
+
+/// An output of integers is refused, since the bias and the sum are added in a float.
+#[test]
+fn an_output_of_integers_is_refused() {
+    let launch = Refused::new(
+        ConvolutionOperation::Forward,
+        false,
+        [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]],
+        SAME,
+    )
+    .of_element(ElemType::Int(IntKind::I32));
+    assert_eq!(launch.declined(), ConvDecline::OutputElement.into());
+}
+
+/// A tiled tensor cannot have its channels split by group, which the tiling labels the dims of.
+#[test]
+fn a_tiled_tensor_of_a_grouped_convolution_is_refused() {
+    let launch = Refused::new(
+        ConvolutionOperation::Forward,
+        false,
+        [[1, 6, 6, 64], [32, 3, 3, 16], [1, 6, 6, 32]],
+        SAME,
+    )
+    .with_tiled_lhs();
+    assert_eq!(launch.declined(), ConvDecline::PermutedTiled.into());
+}
+
 /// A strided data backward without a dilation states one convolution, in the output gradient's own
 /// extents.
 #[test]
@@ -171,86 +234,6 @@ fn a_strided_data_backward_is_served() {
     };
     assert_eq!(extents(0), (4, 2));
     assert_eq!(extents(1), (4, 2));
-}
-
-/// Tensors of one more dim than the window gives are refused by name; `Refused` states rank 4
-/// shapes, so this launch is its own.
-#[test]
-fn tensors_of_another_rank_than_the_window_are_refused() {
-    let client = cubecl::test_device().client();
-    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: F16,
-        rhs: F16,
-        out: F16,
-    });
-    let dense = |shape: [usize; 5]| -> TensorBinding {
-        TensorHandle::empty(&client, shape.to_vec(), F16).binding()
-    };
-    let declined = ConvTensors::forward(
-        &client,
-        InputBinding::new(dense([1, 6, 6, 6, 64]), F16),
-        InputBinding::new(dense([32, 3, 3, 3, 64]), F16),
-        None,
-        dense([1, 6, 6, 6, 32]),
-        &SAME,
-        dtypes,
-    )
-    .expect_err("the tensors were accepted");
-    assert_eq!(declined, ConvDecline::RankMismatch.into());
-}
-
-/// An output of integers is refused, since the bias and the sum are added in a float.
-#[test]
-fn an_output_of_integers_is_refused() {
-    let client = cubecl::test_device().client();
-    let i32 = ElemType::Int(IntKind::I32);
-    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: i32,
-        rhs: i32,
-        out: i32,
-    });
-    let dense = |shape: [usize; 4]| -> TensorBinding {
-        TensorHandle::empty(&client, shape.to_vec(), i32).binding()
-    };
-    let declined = ConvTensors::forward(
-        &client,
-        InputBinding::new(dense([1, 6, 6, 64]), i32),
-        InputBinding::new(dense([32, 3, 3, 64]), i32),
-        None,
-        dense([1, 6, 6, 32]),
-        &SAME,
-        dtypes,
-    )
-    .expect_err("the tensors were accepted");
-    assert_eq!(declined, ConvDecline::OutputElement.into());
-}
-
-/// A tiled tensor cannot have its channels split by group, which the tiling labels the dims of.
-#[test]
-fn a_tiled_tensor_of_a_grouped_convolution_is_refused() {
-    let client = cubecl::test_device().client();
-    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: F16,
-        rhs: F16,
-        out: F16,
-    });
-    let dense = |shape: [usize; 4]| -> TensorBinding {
-        TensorHandle::empty(&client, shape.to_vec(), F16).binding()
-    };
-    let tiled = dense([1, 6, 6, 64])
-        .with_tiling(Tiling::new(&[2]).expect("a tiling of one dim"))
-        .expect("a tiling that fits the rank");
-    let declined = ConvTensors::forward(
-        &client,
-        InputBinding::new(tiled, F16),
-        InputBinding::new(dense([32, 3, 3, 16]), F16),
-        None,
-        dense([1, 6, 6, 32]),
-        &SAME,
-        dtypes,
-    )
-    .expect_err("the tensors were accepted");
-    assert_eq!(declined, ConvDecline::PermutedTiled.into());
 }
 
 /// A forward of 32 filters whose bias has `shape` and `element`, the output's by default.
@@ -286,17 +269,8 @@ fn a_bias_of_fewer_values_than_the_output_channels_is_refused() {
 /// A bias is of the output's element.
 #[test]
 fn a_bias_of_another_element_than_the_output_is_refused() {
-    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: F16,
-        rhs: F16,
-        out: F16,
-    });
-    let other = match dtypes.acc_global == F32 {
-        true => F16,
-        false => F32,
-    };
     assert_eq!(
-        forward_with_bias([32], Some(other)),
+        forward_with_bias([32], Some(F32)),
         ConvDecline::BiasElement.into()
     );
 }

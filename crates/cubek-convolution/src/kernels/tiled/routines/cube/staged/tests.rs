@@ -20,7 +20,7 @@ use cubek_std::microkernel::{KernelEstimate, StageLayout};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::routine::Routine;
 
-fn conv2d(name: &str) -> Conv2dProblem {
+fn conv2d_named(name: &str) -> Conv2dProblem {
     problems()
         .into_iter()
         .find(|(known, _)| *known == name)
@@ -28,14 +28,14 @@ fn conv2d(name: &str) -> Conv2dProblem {
         .1
 }
 
-fn problem(name: &str) -> ConvProblem {
-    ConvProblem::from(&conv2d(name))
+fn problem_named(name: &str) -> ConvProblem {
+    ConvProblem::from(&conv2d_named(name))
 }
 
 /// A few channels make a step of taps beside the channels, which both instructions serve.
 #[test]
 fn a_step_of_taps_is_served_by_either_instruction() {
-    let problem = problem("few_channels_deep_filter");
+    let problem = problem_named("few_channels_deep_filter");
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for settings in [settings::F2X2_P2X2_T16, settings::F1X2_P1X2_T16] {
             assert!(
@@ -50,7 +50,7 @@ fn a_step_of_taps_is_served_by_either_instruction() {
 /// writes its own cells and masks only where the extent needs it.
 #[test]
 fn only_a_cmma_output_is_masked_to_bounce() {
-    let problem = problem("channels_64");
+    let problem = problem_named("channels_64");
     let masks_out = |hw| {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
             .expect("the setting prepares")
@@ -139,7 +139,7 @@ fn a_device_with_no_matrix_instruction_or_planes_declines_every_problem() {
 /// launch, at either plane width, on a device whose tile picks the eight-row instruction.
 #[test]
 fn planes_across_past_the_cube_are_refused_by_name() {
-    let narrow = problem("map_7_wide");
+    let narrow = problem_named("map_7_wide");
     let settings = settings::F1X1_P1X2_T8.across(7);
     for (plane_width, most_units) in [(32, 256), (64, 512)] {
         let mut hw = cmma_8x32_only();
@@ -157,8 +157,8 @@ fn planes_across_past_the_cube_are_refused_by_name() {
 
 /// The catalog's 64 channel shape read as a data backward of `channels_out` output channels,
 /// which it contracts.
-fn data_backward(channels_out: usize) -> ConvProblem {
-    let forward = conv2d("channels_64");
+fn data_backward_of_out_channels(channels_out: usize) -> ConvProblem {
+    let forward = conv2d_named("channels_64");
     let [_, channels_in, kh, kw] = forward.weight_shape;
     ConvProblem::from(&Conv2dProblem {
         operation: ConvolutionOperation::BackwardData,
@@ -173,11 +173,15 @@ fn data_backward(channels_out: usize) -> ConvProblem {
 fn a_data_backward_over_overhanging_channels_reads_one_element_wide() {
     let widths = |channels_out| {
         let settings = settings::F2X2_P2X2_T16;
-        CubeStagedConvRoutine::prepare(&nvidia(), &data_backward(channels_out), &settings)
-            .expect("cmma serves whole steps of channels")
-            .0
-            .placement
-            .widths
+        CubeStagedConvRoutine::prepare(
+            &nvidia(),
+            &data_backward_of_out_channels(channels_out),
+            &settings,
+        )
+        .expect("cmma serves whole steps of channels")
+        .0
+        .placement
+        .widths
     };
     assert!(widths(32).lhs > 1);
     assert_eq!(widths(24).lhs, 1);
@@ -187,7 +191,7 @@ fn a_data_backward_over_overhanging_channels_reads_one_element_wide() {
 /// instructions serve.
 #[test]
 fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
-    let problem = data_backward(3);
+    let problem = data_backward_of_out_channels(3);
     let settings = settings::F2X2_P2X2_T16;
     for hw in [nvidia(), cmma_only(), mma_only()] {
         assert!(CubeStagedConvRoutine::prepare(&hw, &problem, &settings).is_ok());

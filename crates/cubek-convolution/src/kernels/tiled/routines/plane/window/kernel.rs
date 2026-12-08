@@ -111,8 +111,11 @@ mod tests {
     use cubek_test_utils::{HostData, HostDataVec, ScopeChecker, Written};
 
     const DEPTH_CELLS: usize = 7;
-    /// Output rows the space holds past the tensors', so a plane starts beyond them.
+    /// Output rows past the product's, in the space and the output, so a plane starts beyond the
+    /// bounded rows and must leave them as they were.
     const OVERHANG_ROW_COUNT: usize = 2;
+    /// What the output held before the launch.
+    const UNTOUCHED: f32 = -1e4;
     const BLOCK_COUNT: usize = 3;
     const BLOCK_ROW_COUNT: usize = 2;
     const BLOCK_COLUMN_COUNT: usize = 2;
@@ -158,8 +161,12 @@ mod tests {
     struct BoundedWindow;
 
     impl BoundedWindow {
+        /// Whole planes of rows, so the bounded rows end where a plane's box does.
         fn shape(plane_width: usize) -> OutputShape {
-            OutputShape::overhanging(plane_width)
+            OutputShape {
+                row_count: 3 * BLOCK_ROW_COUNT,
+                ..OutputShape::overhanging(plane_width)
+            }
         }
 
         fn lhs(shape: OutputShape) -> Vec<f32> {
@@ -221,7 +228,11 @@ mod tests {
             let (rows, channels) = (shape.row_count, shape.channel_count);
             let input = tensor(client, &[rows, DEPTH_CELLS], Self::lhs(shape));
             let rhs = tensor(client, &[DEPTH_CELLS, channels], Self::rhs(shape));
-            let out = tensor(client, &[rows, channels], vec![-1e4; rows * channels]);
+            let out = tensor(
+                client,
+                &[rows + OVERHANG_ROW_COUNT, channels],
+                vec![UNTOUCHED; (rows + OVERHANG_ROW_COUNT) * channels],
+            );
             let bias = tensor(client, &[channels], bias_values(channels));
             let mut extents = SequenceArg::new();
             extents.push(rows);
@@ -255,9 +266,12 @@ mod tests {
             let shape = Self::shape(plane_width);
             let (lhs, rhs) = (Self::lhs(shape), Self::rhs(shape));
             let bias = bias_values(shape.channel_count);
-            let out = (0..shape.row_count * shape.channel_count)
+            let out = (0..(shape.row_count + OVERHANG_ROW_COUNT) * shape.channel_count)
                 .map(|cell| {
                     let (row, channel) = (cell / shape.channel_count, cell % shape.channel_count);
+                    if row >= shape.row_count {
+                        return UNTOUCHED;
+                    }
                     let sum: f32 = (0..DEPTH_CELLS)
                         .map(|depth| {
                             lhs[row * DEPTH_CELLS + depth]
@@ -269,7 +283,7 @@ mod tests {
                 .collect();
             vec![HostData::row_major(
                 HostDataVec::F32(out),
-                shape![shape.row_count, shape.channel_count],
+                shape![shape.row_count + OVERHANG_ROW_COUNT, shape.channel_count],
             )]
         }
 
@@ -278,8 +292,8 @@ mod tests {
         }
     }
 
-    /// Every unit writes its block of the product, a plane starting past the rows does nothing, and
-    /// the bias joins the cells the planes wrote.
+    /// Every unit writes its block of the product and the bias joins it, while the rows past the
+    /// bounded ones, whose plane starts beyond them, keep what they held.
     #[test]
     fn plane_bounded_window_microkernel_writes_the_product_and_adds_the_bias() {
         BoundedWindow.check([()]);

@@ -435,7 +435,7 @@ mod tests {
     }
 
     /// `count` spatial dims at stride 1.
-    fn unit(count: usize) -> Vec<SpatialWindow> {
+    fn unit_windows(count: usize) -> Vec<SpatialWindow> {
         windows(&vec![1; count])
     }
 
@@ -447,7 +447,7 @@ mod tests {
             ConvRoles::of(
                 ConvolutionOperation::ForwardTransposed,
                 ConvGrouping::Whole,
-                &unit(2)
+                &unit_windows(2)
             ),
             Err(ConvDecline::Transposed.into())
         );
@@ -458,7 +458,7 @@ mod tests {
     /// `P`.
     #[test]
     fn a_flattened_forward_runs_its_rows_along_the_positions() {
-        let roles = ConvRoles::of(Forward, ConvGrouping::Whole, &unit(2))
+        let roles = ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(2))
             .expect("a served operation")
             .flattened();
         let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
@@ -480,8 +480,8 @@ mod tests {
     /// the input gradient, whose window over the output gradient they gather.
     #[test]
     fn a_flattened_data_backward_runs_its_rows_along_the_positions() {
-        let roles =
-            ConvRoles::of(BackwardData, ConvGrouping::Whole, &unit(2)).expect("a served operation");
+        let roles = ConvRoles::of(BackwardData, ConvGrouping::Whole, &unit_windows(2))
+            .expect("a served operation");
         let flattened = roles.clone().flattened();
         assert_eq!(flattened.dimensions().m, P);
         assert_eq!(flattened.unflattened(&flattened.lhs), roles.lhs);
@@ -496,7 +496,7 @@ mod tests {
     /// with nothing beside it, which both operands it reads hold as pieces or digits of `P`.
     #[test]
     fn a_flattened_weight_backward_contracts_the_positions_as_one() {
-        let roles = ConvRoles::of(BackwardWeight, ConvGrouping::Whole, &unit(2))
+        let roles = ConvRoles::of(BackwardWeight, ConvGrouping::Whole, &unit_windows(2))
             .expect("a served operation")
             .flattened();
         let [[oh, rh], [ow, rw]] = [0, 1].map(|dim| {
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn no_spatial_dim_is_refused_by_name() {
         assert_eq!(
-            ConvRoles::of(Forward, ConvGrouping::Whole, &unit(0)),
+            ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(0)),
             Err(ConvDecline::NoSpatialDim.into())
         );
     }
@@ -524,9 +524,9 @@ mod tests {
     #[test]
     fn spatial_dims_past_the_label_range_are_refused_by_name() {
         let max = ConvDimension::MAX_SPATIAL_DIMS;
-        assert!(ConvRoles::of(Forward, ConvGrouping::Whole, &unit(max)).is_ok());
+        assert!(ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(max)).is_ok());
         assert_eq!(
-            ConvRoles::of(Forward, ConvGrouping::Whole, &unit(max + 1)),
+            ConvRoles::of(Forward, ConvGrouping::Whole, &unit_windows(max + 1)),
             Err(ConvDecline::TooManySpatialDims.into())
         );
     }
@@ -539,7 +539,8 @@ mod tests {
             .try_into()
             .expect("two spatial dims");
         let roles = |operation| {
-            ConvRoles::of(operation, ConvGrouping::Whole, &unit(2)).expect("a served operation")
+            ConvRoles::of(operation, ConvGrouping::Whole, &unit_windows(2))
+                .expect("a served operation")
         };
         let whole = ConvGrouping::Whole;
 
@@ -634,8 +635,9 @@ mod tests {
             .collect::<Vec<_>>()
             .try_into()
             .expect("two spatial dims");
-        let roles =
-            |operation| ConvRoles::of(operation, grouped, &unit(2)).expect("a served operation");
+        let roles = |operation| {
+            ConvRoles::of(operation, grouped, &unit_windows(2)).expect("a served operation")
+        };
         let dims = SpatialDimCount(2);
 
         let forward = roles(Forward);
@@ -684,7 +686,7 @@ mod tests {
             for count in [1, 3] {
                 for grouping in [ConvGrouping::Whole, ConvGrouping::Grouped(2)] {
                     let spatial_dims = SpatialDimCount(count);
-                    let roles = ConvRoles::of(operation, grouping, &unit(count))
+                    let roles = ConvRoles::of(operation, grouping, &unit_windows(count))
                         .expect("a served operation");
                     let groups = grouping.dimensions().len();
                     let space: HashSet<Dimension> = roles.space.iter().copied().collect();
