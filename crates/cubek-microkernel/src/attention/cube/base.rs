@@ -221,7 +221,8 @@ impl CubeAttentionMicrokernel {
     /// Bytes of shared memory one cube holds on `hw` to walk, as
     /// [`walk_shared_memory`](Self::walk_shared_memory), and then `after` bytes it declares once
     /// the walk has freed its stages, which take their bytes: where the cube walks its run once.
-    /// A cube that walks a box at a time, in a loop, frees nothing what follows could take.
+    /// A cube that walks a box at a time, in a loop, frees nothing what follows could take. Its
+    /// stages are counted at the elements its planes read them in, as it lays them out.
     pub fn walk_then_shared_memory(
         &self,
         hw: &Hardware,
@@ -230,16 +231,17 @@ impl CubeAttentionMicrokernel {
         after: usize,
     ) -> usize {
         let planes = self.layout().planes() * self.plane.window_bytes(item);
+        let served = self.served(item);
         let (query, ring) = match self.plane.reads() {
             CubePlaneReads::Stage => {
                 let query = match self.plane.stages_query() {
                     true => {
-                        let query = self.staged_query(item);
+                        let query = self.staged_query(&served);
                         query.bytes(hw, OperandSource::Direct, &self.query_storage(&query.space))
                     }
                     false => 0,
                 };
-                (query, self.ring(hw, item, storage).bytes())
+                (query, self.ring(hw, &served, storage).bytes())
             }
             CubePlaneReads::Global => (0, 0),
         };
