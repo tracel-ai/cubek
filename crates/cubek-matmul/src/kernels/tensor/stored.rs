@@ -295,6 +295,15 @@ impl StoredTensor {
         scaled::reads(scheme, dimensions)
     }
 
+    /// The 8-bit float a matrix over `dimensions` stored as `scheme` says is read as, where it is
+    /// read under scales constant along the contraction ([`reads_scales_along`](Self::reads_scales_along)).
+    pub fn scales_along_element(
+        scheme: &QuantScheme,
+        dimensions: [Dimension; 2],
+    ) -> Option<ElemType> {
+        scaled::element(scheme).filter(|_| scaled::reads(scheme, dimensions))
+    }
+
     /// A float operand: `values` as they are, under no scale. Its scheme states no level, and its
     /// values' element is the format they are read in.
     pub fn plain(values: PlainTensor) -> Self {
