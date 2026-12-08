@@ -9,6 +9,8 @@
 mod bias;
 mod binding;
 mod candidate;
+#[cfg(test)]
+mod component_support;
 mod decline;
 mod key;
 mod launch;
