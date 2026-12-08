@@ -802,7 +802,7 @@ pub struct Packing {
 
 impl Packing {
     /// This packing read a scale block at a time: a unit loads one block of values and its one
-    /// scale, which it loads alone ([`scales_read_alone`](Self::scales_read_alone)), in rows or in
+    /// scale, which it loads alone (`scales_read_alone`), in rows or in
     /// tile order. `None` where the scheme or the operand reads no block whole.
     pub fn by_block(&self) -> Option<Packing> {
         Some(Packing {
@@ -840,7 +840,7 @@ impl Packing {
     /// Values are read as they were bound, the widest load the device takes, narrowed a load at a
     /// time where the matrix is stored in tile order; in rows a read is one word already. Scales are
     /// read a word at a time where the window holds whole words of them, and one at a time
-    /// otherwise ([`scales_read_alone`](Self::scales_read_alone)). `None` where no read fits: a run
+    /// otherwise (`scales_read_alone`). `None` where no read fits: a run
     /// shorter than one word, or a window holding part of one scale.
     pub fn read_within(&self, across: Dimension, run: usize, window: usize) -> Option<Packing> {
         let mut operand = self.operand;

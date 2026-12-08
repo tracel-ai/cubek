@@ -31,9 +31,10 @@ pub struct VisibleKeys {
 #[cube]
 impl VisibleKeys {
     /// What the queries of `owner`'s sequence and key head see: its sequence's attended length
-    /// ([`attended_length`](Self::attended_length)); `queries` of them, or, where every sequence's
-    /// queries lie end to end, the count of its run of `query_ends`, their cumulative counts, over
-    /// `queries` in all; and the cells of `mask`, over `[B, KV, G, Q, S]`, where there is one.
+    /// ([`attended_length`](VisibleKeys::attended_length)); `queries` of them, or, where every
+    /// sequence's queries lie end to end, the count of its run of `query_ends`, their cumulative
+    /// counts, over `queries` in all; and the cells of `mask`, over `[B, KV, G, Q, S]`, where there
+    /// is one.
     ///
     /// # Assumptions
     ///
