@@ -175,9 +175,8 @@ impl MatmulStage {
     /// `operand`: its extent along [`S`] where `operand` has columns, the rhs's and the output's,
     /// and one where it has none or the stage holds no roles.
     pub fn roles_of(&self, operand: MatmulOperand) -> usize {
-        let has_columns = operand.dims().contains(&MatmulDim::N);
-        match has_columns && self.space.contains(S) {
-            true => self.space.extent(S),
+        match operand.dims().contains(&MatmulDim::N) {
+            true => held_roles(&self.space),
             false => 1,
         }
     }
@@ -199,11 +198,7 @@ impl MatmulStage {
     /// Cells of the output the box holds: its extent along every dimension of the output, the
     /// roles of a weight whose columns hold two matrices ([`S`]) among them.
     pub fn output_cells(&self) -> usize {
-        [self.dimensions.m, S, self.dimensions.n]
-            .into_iter()
-            .filter(|&dimension| self.space.contains(dimension))
-            .map(|dimension| self.space.extent(dimension))
-            .product()
+        self.extent(self.dimensions.m) * held_roles(&self.space) * self.extent(self.dimensions.n)
     }
 
     /// The box `operand`'s stage lands over `dimensions`, bound in the order `orders` says: its
@@ -229,6 +224,15 @@ impl MatmulStage {
             })
             .collect();
         Space::new(&extents)
+    }
+}
+
+/// The roles of a weight whose columns hold several matrices that `space` holds whole: its extent
+/// along [`S`], or one where it holds no roles.
+pub fn held_roles(space: &Space) -> usize {
+    match space.contains(S) {
+        true => space.extent(S),
+        false => 1,
     }
 }
 
