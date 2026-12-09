@@ -228,6 +228,14 @@ fn evenly_spread(
             let layout = GroupedRows::uploaded(client, &spread, rows, align);
             MGroupedRowSource::Gated(PaddedRows::new(both.rows().clone(), layout))
         }
+        MGroupedRowSource::ClampedGated { both, limit } => {
+            let align = both.layout().align();
+            let layout = GroupedRows::uploaded(client, &spread, rows, align);
+            MGroupedRowSource::ClampedGated {
+                both: PaddedRows::new(both.rows().clone(), layout),
+                limit: *limit,
+            }
+        }
     };
     tensors.with_rows(source, ends)
 }
@@ -313,7 +321,7 @@ mod tests {
                             .all(|&route| (route as usize) < rows)
                     );
                 }
-                MGroupedRowSource::Gated(both) => {
+                MGroupedRowSource::Gated(both) | MGroupedRowSource::ClampedGated { both, .. } => {
                     let layout = both.layout();
                     let launched = GroupedRows::new(&client, spread.ends().clone(), rows, align);
                     let read_handle =

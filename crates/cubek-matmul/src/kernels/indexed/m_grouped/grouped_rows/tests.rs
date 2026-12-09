@@ -264,6 +264,49 @@ fn gate_moves_the_gated_rows_between_layouts() {
     }
 }
 
+/// Clamped SiLU (`gate <= limit`, `up in [-limit, limit]`) matches the host reference across tile alignments.
+#[test]
+fn gate_clamped_clamps_gate_and_up() {
+    let client = client();
+    let routing = Routing::new(SPREAD);
+    let rows = routing.routes.len();
+    let ends = u32s(&client, &routing.ends);
+    let limit = 0.15f32;
+    for half in [3usize, 8] {
+        let both: Vec<f32> = values(rows * 2 * half, half)
+            .into_iter()
+            .map(|v| v * 4.0)
+            .collect();
+        let from = GroupedRows::new(&client, ends.clone(), rows, ALIGN);
+        let padded = PaddedRows::new(
+            from.pad(PlainTensor::of_handle(f32s(
+                &client,
+                [rows, 2 * half],
+                &both,
+            ))),
+            from,
+        );
+        let want: Vec<f32> = (0..rows)
+            .flat_map(|row| {
+                let both = &both[row * 2 * half..(row + 1) * 2 * half];
+                (0..half)
+                    .map(|at| {
+                        let gate = both[at].min(limit);
+                        let up = both[half + at].clamp(-limit, limit);
+                        gate / (1.0 + (-gate).exp()) * up
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for align in [2usize, 8] {
+            let to = GroupedRows::new(&client, ends.clone(), rows, align);
+            let gated = to.gate_clamped(&padded, Some(limit));
+            let got = read_f32(&client, to.unpad(PlainTensor::of_handle(gated)));
+            assert_close(&got, &want, "gate_clamped");
+        }
+    }
+}
+
 /// Every token's routes summed back under their weights out of a padded output, in the
 /// order the routes name them.
 #[test]
