@@ -7,6 +7,8 @@ use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Space, StageStorage};
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
+
+use cubek_std::matmul_dimensions::S;
 use cubek_std::microkernel::StagedOperand;
 use cubek_std::{Hardware, value_element};
 
@@ -154,16 +156,30 @@ impl MatmulStage {
                     .contracted_along(self.dimensions.k)
                     .filled_by(engine)
                     .bytes(hw, item.sources.get(operand), storage)
+                    * self.roles_of(operand)
             })
             .sum();
         block * self.blocks()
     }
 
-    /// Blocks the stage holds: its extent along every dimension it lies [`beside`](Self::beside).
+    /// Blocks the stage holds: its extent along every dimension it lies [`beside`](Self::beside)
+    /// but the roles, which only the operands with columns hold ([`roles_of`](Self::roles_of)).
     pub fn blocks(&self) -> usize {
         self.beside()
+            .filter(|&dimension| dimension != S)
             .map(|dimension| self.space.extent(dimension))
             .product()
+    }
+
+    /// The roles of a weight whose columns hold several matrices that the stage holds of
+    /// `operand`: its extent along [`S`] where `operand` has columns, the rhs's and the output's,
+    /// and one where it has none or the stage holds no roles.
+    pub fn roles_of(&self, operand: MatmulOperand) -> usize {
+        let has_columns = operand.dims().contains(&MatmulDim::N);
+        match has_columns && self.space.contains(S) {
+            true => self.space.extent(S),
+            false => 1,
+        }
     }
 
     /// The dimensions of the box the stage does not lie along: a batch's, or a block-split space's
@@ -178,6 +194,16 @@ impl MatmulStage {
     /// The dimensions the stage lies along.
     pub fn dimensions(&self) -> MatmulDimensions {
         self.dimensions
+    }
+
+    /// Cells of the output the box holds: its extent along every dimension of the output, the
+    /// roles of a weight whose columns hold two matrices ([`S`]) among them.
+    pub fn output_cells(&self) -> usize {
+        [self.dimensions.m, S, self.dimensions.n]
+            .into_iter()
+            .filter(|&dimension| self.space.contains(dimension))
+            .map(|dimension| self.space.extent(dimension))
+            .product()
     }
 
     /// The box `operand`'s stage lands over `dimensions`, bound in the order `orders` says: its

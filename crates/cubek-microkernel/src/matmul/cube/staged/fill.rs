@@ -12,7 +12,7 @@ use cubecl::tile::launch::{
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
 use cubek_std::launch::tma::swizzle_span_bytes;
-use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N, S};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
 /// How the cube microkernel's stages are filled: the engine the tile's Lowering moves an operand
@@ -69,6 +69,10 @@ pub enum CubeStagedTmaDecline {
     /// of them: the engine lands values as they lie beside the words of scales a stage keeps,
     /// and keeps no scale alone (the tile DSL's tensor map rides words of scales only).
     ScalesReadAlone(MatmulOperand),
+    /// The weight's columns hold several roles, and a stage of the cube's columns is not whole
+    /// strips of the tile the weight is stored in, or the weight is in no tiles at all: its roles
+    /// then lie apart, which one box does not land.
+    RolesApart,
 }
 
 /// Why a cube microkernel cannot set planes aside to only fill its stages.
@@ -140,8 +144,16 @@ impl CubeStagedTmaDecline {
                 .tma_swizzle(&space, cell, element.size_bits())
                 .is_ok()
         };
+        // Under several roles, a stage of whole strips of the weight's stored tile lands each role
+        // of those strips in one box of the strips as they lie, role after role inside each.
+        let roles_together = buffers
+            .stored_tiles
+            .rhs
+            .is_some_and(|tile| stage.extent(stage.dimensions().n).is_multiple_of(tile.rows));
         if cube_space.batched {
             Some(Self::Batched)
+        } else if cube_space.roles() > 1 && !roles_together {
+            Some(Self::RolesApart)
         } else if let Some(blocks) = &item.blocks {
             Self::of_blocks(item, blocks, buffers, stage, storage, microkernel)
         } else if item.layouts.rhs == MatmulLayout::Strided {
@@ -198,8 +210,15 @@ impl CubeStagedTmaDecline {
                 _ => dimensions.n,
             }
         };
+        // The rhs's roles, where the stage holds several, land before its rows: one box of whole
+        // strips holds every role of them.
         let landed = |operand: MatmulOperand| {
-            stage.landed_space(operand, microkernel.orders, &[rows_of(operand), KB, KI])
+            let roles = (stage.roles_of(operand) > 1).then_some(S);
+            let dimensions: Vec<_> = roles
+                .into_iter()
+                .chain([rows_of(operand), KB, KI])
+                .collect();
+            stage.landed_space(operand, microkernel.orders, &dimensions)
         };
         let (lhs, rhs) = (landed(MatmulOperand::Lhs), landed(MatmulOperand::Rhs));
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits();
@@ -445,6 +464,9 @@ impl From<CubeStagedTmaDecline> for Decline {
             }
             CubeStagedTmaDecline::ScalesDeeperThanATile(_) => {
                 "a stage is deeper than one of an input's tiles, and its block scales lie in tiles a box lands one tile deep"
+            }
+            CubeStagedTmaDecline::RolesApart => {
+                "the weight's roles lie apart, which one box does not land"
             }
         };
         Decline::Unserved { why }

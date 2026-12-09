@@ -13,9 +13,9 @@ use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
     MatmulOperand, MatmulOperands, MatmulStoredTile,
 };
-use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
+use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{EXPERT, K, batch_dimension};
 use cubek_std::routine::EstimatedProblem;
 
@@ -61,6 +61,9 @@ pub struct MatmulRoutineProblem {
     /// The table an input reads one entry of per batch, where the product has one: which slab of
     /// a stacked rhs a batch contracts against, or the run of `K` it sums.
     pub index: Option<MatmulIndex>,
+    /// The matrices the weight's columns hold: one, or two read in pairs, whose roles the space
+    /// states along [`S`](cubek_std::matmul_dimensions::S), `n` then being one role's columns.
+    pub roles: ColumnRoles,
 }
 
 /// What each batch's entry of a product's table says, the table's dims being the batches: one
@@ -321,6 +324,22 @@ impl MatmulRoutineProblem {
         )
     }
 
+    /// This problem over a weight whose columns hold `roles`: `n` one role's columns.
+    ///
+    /// # Assumptions
+    ///
+    /// The roles divide `n` ([`ColumnRoles::role_width`]); a caller stating roles checks it first.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn in_roles(self, roles: ColumnRoles) -> Self {
+        let n = roles
+            .role_width(self.n)
+            .expect("the weight's roles should divide its columns");
+        Self { n, roles, ..self }
+    }
+
     /// The product of `lhs` and `rhs` handed to a sink whose lines are counted over `layout`, each
     /// of the output's extents with its stride, in the operands' element.
     pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry) -> Self {
@@ -386,6 +405,7 @@ impl MatmulRoutineProblem {
                 out: StoredInput::plain(out.element),
             },
             index: None,
+            roles: ColumnRoles::Single,
         }
     }
 
@@ -414,6 +434,7 @@ impl MatmulRoutineProblem {
             destination: MatmulDestination::Buffer,
             inputs: MatmulOperands::all(StoredInput::plain(element)),
             index: None,
+            roles: ColumnRoles::Single,
         }
     }
 
@@ -525,6 +546,7 @@ impl MatmulRoutineProblem {
                 None => StoredInput::plain(element),
             }),
             index: None,
+            roles: ColumnRoles::Single,
         }
     }
 

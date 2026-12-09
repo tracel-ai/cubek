@@ -3,8 +3,10 @@ use crate::kernels::MatmulTensors;
 use crate::kernels::tensor::{PlainTensor, StoredTensor};
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::Geometry;
+use cubecl::tile::launch::Unbound;
+use cubecl::tile::{Geometry, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulDestination;
+use cubek_std::layout::ColumnRoles;
 
 /// An output buffer, in the operands' element: the tensor the launch hands back where it
 /// allocated it, and the view of it the launch binds, its rows merged where the launch reads every
@@ -30,6 +32,9 @@ pub trait MatmulOutput {
 
     /// The element the product of `lhs` and `rhs` is written in.
     fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType;
+
+    /// The roles the weight's columns hold, as the product landing here reads them.
+    fn roles(&self) -> ColumnRoles;
 }
 
 impl MatmulOutput for MatmulOutputBuffer {
@@ -45,6 +50,10 @@ impl MatmulOutput for MatmulOutputBuffer {
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
         self.bound.elem
+    }
+
+    fn roles(&self) -> ColumnRoles {
+        ColumnRoles::Single
     }
 }
 
@@ -62,4 +71,52 @@ impl MatmulOutput for Geometry {
     fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
         MatmulTensors::packed_output(lhs, rhs)
     }
+
+    fn roles(&self) -> ColumnRoles {
+        ColumnRoles::Single
+    }
+}
+
+/// The output of a product whose cubes hand each Region of it, drained whole into shared memory,
+/// to a destination: the product over its rows, the roles of the weight's columns and one role's
+/// columns, held by no buffer, and the half the destination writes, one role's columns wide.
+/// Only a routine taking whole Regions reads it
+/// ([`dispatch_into_region`](crate::kernels::CubeStagedTmaStoredMatmulRoutine::dispatch_into_region)).
+#[derive(Debug, Clone)]
+pub struct MatmulRegionOutput {
+    /// What the destination writes: the product's rows by one role's columns.
+    pub half: PlainTensor,
+    /// The roles the weight's columns hold.
+    pub roles: ColumnRoles,
+}
+
+impl MatmulOutput for MatmulRegionOutput {
+    /// A cube drains its box as it does into a buffer, whole, and the destination takes it from
+    /// there: no line of it is handed out alone.
+    const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
+
+    fn addressed(&self) -> Option<&PlainTensor> {
+        None
+    }
+
+    fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
+        MatmulRoutineProblem::new(lhs, rhs, &self.half)
+    }
+
+    fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
+        self.half.elem
+    }
+
+    fn roles(&self) -> ColumnRoles {
+        self.roles
+    }
+}
+
+/// What a destination of whole Regions is built from, bound under the product's launcher: the
+/// product's spec and layout, which no store writes, and the half the destination writes.
+pub struct MatmulRegionBinding {
+    /// The product over its rows, its roles and one role's columns, one cell a line.
+    pub product: Unbound,
+    /// The half, at the launch's output width.
+    pub half: TileTensorLaunch,
 }

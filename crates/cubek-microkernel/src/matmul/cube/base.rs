@@ -1,6 +1,7 @@
 use crate::matmul::{MatmulDimensions, MatmulDimensionsKind, MatmulWorkItem};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
+use cubek_std::matmul_dimensions::S;
 
 /// The space a cube microkernel is handed: the part of the problem one cube covers, and what of
 /// its routine's placement its declines read. The placement itself is the routine's; how the cube
@@ -25,6 +26,16 @@ impl MatmulCubeSpace {
     /// Its extent along `dimension`.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.space.extent(dimension)
+    }
+
+    /// The roles of a weight whose columns hold several matrices that the box holds whole: its
+    /// extent along [`S`], or one where its space holds no roles. The planes cut the roles first
+    /// ([`MatmulPlaneLayout::counts_in`](crate::matmul::cube::MatmulPlaneLayout::counts_in)).
+    pub fn roles(&self) -> usize {
+        match self.space.contains(S) {
+            true => self.space.extent(S),
+            false => 1,
+        }
     }
 
     /// What a cube microkernel declines an item on other dimensions with: it places and stages in

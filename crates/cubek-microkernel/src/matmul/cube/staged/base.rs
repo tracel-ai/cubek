@@ -460,12 +460,12 @@ impl CubeStagedMicrokernel {
     }
 
     /// The box one step of its walk through `K` stages, in the space `cube_space` its cube covers:
-    /// the first level of its [`tiling`](Self::tiling) that walks `K` (its blocks, in a
-    /// block-split space), cut from that space.
+    /// the first level of its [`tiling_in`](Self::tiling_in) the box's roles that walks `K` (its
+    /// blocks, in a block-split space), cut from that space.
     pub fn stage(&self, cube_space: &MatmulCubeSpace) -> MatmulStage {
         let walked = cube_space.dimensions_kind.walked();
         let mut enclosing = cube_space.space.clone();
-        for level in self.tiling().build() {
+        for level in self.tiling_in(cube_space.roles()).build() {
             let tile = level.child(&enclosing);
             if level.coverage() == Coverage::Walk && level.tile(walked).is_some() {
                 let dimensions = cube_space.dimensions_kind.stage_dimensions();
@@ -481,7 +481,38 @@ impl CubeStagedMicrokernel {
     /// the tiling's placement gave; launched over its tiling instead, a cube would hold too few
     /// planes for its fill.
     pub fn launch_tiling(&self) -> Levels {
-        self.tiling().filled_by(self.fill.filling_planes)
+        self.launch_tiling_in(1)
+    }
+
+    /// [`launch_tiling`](Self::launch_tiling) over a box holding `roles` roles of a weight whose
+    /// columns hold several matrices: its [`tiling_in`](Self::tiling_in) them.
+    pub fn launch_tiling_in(&self, roles: usize) -> Levels {
+        self.tiling_in(roles).filled_by(self.fill.filling_planes)
+    }
+
+    /// The levels inside one cube's box holding `roles` roles of a weight whose columns hold
+    /// several matrices ([`MatmulCubeSpace::roles`]): its
+    /// [`tiling`](MatmulMicrokernel::tiling), its planes cutting the roles first, so each holds
+    /// one ([`MatmulPlaneLayout::counts_in`]).
+    ///
+    /// # Assumptions
+    ///
+    /// As [`MatmulPlaneLayout::counts_in`].
+    pub fn tiling_in(&self, roles: usize) -> Levels {
+        let walked = self.walked();
+        let tiling = match self.depth {
+            CubeStagedDepth::Steps => self.plane.tiling(),
+            CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
+        };
+        let mut planes = self.planes.counts_in(roles, self.plane.dimensions);
+        if self.planes_along_k.get() > 1 {
+            planes.push((walked, self.planes_along_k.get()));
+        }
+        let tiling = match self.plane.instruction.planes() {
+            1 => tiling.planes(&planes),
+            group => tiling.plane_groups(group, &planes),
+        };
+        tiling.walk_every(&[walked])
     }
 
     /// Whether a masked output makes the planes bounce their fragments through scratch: the
@@ -1178,24 +1209,7 @@ impl MatmulMicrokernel for CubeStagedMicrokernel {
     /// An instruction several planes issue together, a plane group MMA's, distributes the box over
     /// groups of them instead: the layout counts groups.
     fn tiling(&self) -> Levels {
-        let MatmulDimensions { m, n, .. } = self.plane.dimensions;
-        let walked = self.walked();
-        let tiling = match self.depth {
-            CubeStagedDepth::Steps => self.plane.tiling(),
-            CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
-        };
-        let mut planes = vec![
-            (m, self.planes.along_m.get()),
-            (n, self.planes.along_n.get()),
-        ];
-        if self.planes_along_k.get() > 1 {
-            planes.push((walked, self.planes_along_k.get()));
-        }
-        let tiling = match self.plane.instruction.planes() {
-            1 => tiling.planes(&planes),
-            group => tiling.plane_groups(group, &planes),
-        };
-        tiling.walk_every(&[walked])
+        self.tiling_in(1)
     }
 
     /// Its planes' order: they read the rhs's tiles out of its stages.
@@ -1351,6 +1365,7 @@ impl CubeStagedMicrokernel {
                     .filter(|&dim| dim != MatmulDim::K)
                     .map(|dim| stage.extent(dimensions.of(dim)))
                     .sum();
+                let rows = rows * stage.roles_of(operand);
                 Some(rows * stage.extent(KB) * packing.block_scale_bytes())
             })
             .sum();

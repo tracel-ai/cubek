@@ -26,9 +26,10 @@ use cubek_std::Hardware;
 use cubek_std::launch::tma::{
     swizzle_span_bytes, tma_meta_tiled, tma_operand_tiled_typed, tma_scale_words_in_tiles,
 };
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, blocked};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, S, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
@@ -37,6 +38,10 @@ const WORD: ElemType = ElemType::UInt(UIntKind::U32);
 /// What should hold of the words the TMA engine fills from.
 const TMA_FILLS_FROM_ROWS: &str =
     "the TMA engine fills from words in rows, or in tiles laid row by row";
+
+/// What should hold of the roles a box lands.
+const TMA_LANDS_THE_ROLES_LAID: &str =
+    "a box lands a weight's columns in the roles they are laid in, every role of its rows together";
 
 /// What should hold of a stage the TMA engine fills from words in tiles.
 const TMA_STAGE_OF_WHOLE_TILES: &str = "a stage the TMA engine fills from words in tiles is whole \
@@ -997,15 +1002,17 @@ impl StoredTensor {
     /// ([`TileOrder::scale_words_in_tiles`]); those in rows are handed to the copy engine, a
     /// stage's row of them a few bytes, short of the 16 a descriptor's row lands, so the units that
     /// fill issue them beside the descriptors. As [`BlockScales::Fields`], each scale is read and
-    /// narrowed on its own, by the copy engine.
+    /// narrowed on its own, by the copy engine. Read in `roles`, a weight laid in pairs is bound
+    /// over [`S`] too, each box landing every role of its rows.
     ///
     /// # Assumptions
     ///
-    /// As [`bind`](Self::bind).
+    /// As [`bind`](Self::bind); a matrix read in [`Pairs`](ColumnRoles::Pairs) is laid in them.
     ///
     /// # Errors
     ///
-    /// As [`bind`](Self::bind), and [`Decline::Broken`] on words in tiles laid block by block,
+    /// As [`bind`](Self::bind), and [`Decline::Broken`] on `roles` other than those the words are
+    /// laid in; on words in tiles laid block by block,
     /// whose tile rows are no row's run; on a stage not whole tiles along its rows, nor whole
     /// tiles or a part dividing one along `k`; on a stack; on words in rows not one dense run a row;
     /// on scales in tiles and a stage not whole strips of a tile's rows.
@@ -1022,7 +1029,7 @@ impl StoredTensor {
         launcher: &Launcher,
         operand: Operand,
         width: usize,
-        stage_rows: usize,
+        (stage_rows, roles): (usize, ColumnRoles),
         stage_k: usize,
         swizzle: TensorMapSwizzle,
         scales: BlockScales,
@@ -1031,19 +1038,31 @@ impl StoredTensor {
         let outer = OuterScale::Factored;
         let across = self.other_dimension(K);
         let values_dimensions = tile_order::values_dimensions(across);
-        let words = match self.tiles.map(|tiles| tiles.order) {
-            None => self.words_by_tma_in_rows(stage_rows, stage_k, swizzle, &values_dimensions)?,
-            Some(order) if order.words() == TileWords::RowByRow => {
+        let order = self.tiles.map(|tiles| tiles.order);
+        let laid = order.map_or(ColumnRoles::Single, TileOrder::roles);
+        if laid != roles {
+            return Breakable::broken(TMA_LANDS_THE_ROLES_LAID);
+        }
+        let words = match (order, roles) {
+            (None, _) => {
+                self.words_by_tma_in_rows(stage_rows, stage_k, swizzle, &values_dimensions)?
+            }
+            (Some(order), ColumnRoles::Single) if order.words() == TileWords::RowByRow => {
                 self.words_by_tma_in_tiles(order, stage_rows, stage_k, swizzle, &values_dimensions)?
             }
-            Some(_) => return Breakable::broken(TMA_FILLS_FROM_ROWS),
+            (Some(order), ColumnRoles::Pairs) if order.words() == TileWords::RowByRow => {
+                self.words_by_tma_in_role_tiles(order, stage_rows, stage_k, swizzle)?
+            }
+            (Some(_), _) => return Breakable::broken(TMA_FILLS_FROM_ROWS),
         }
         .served_wide(width / self.scheme.num_quants())
         .packed(self.scheme.value);
         let lined = self.lined();
         let rows_along = self.other_dimension(lined);
         let rows = self.matrix_extent(rows_along);
-        let words_dimensions = values_dimensions.to_vec();
+        let words_dimensions = order.map_or(values_dimensions.to_vec(), |order| {
+            order.in_roles(roles).values_dimensions(across)
+        });
         let tiled_along = operand
             .scaled_along()
             .expect("a block-scaled matrix groups one of its dimensions");
@@ -1094,13 +1113,23 @@ impl StoredTensor {
                 let order = operand
                     .tile_order()
                     .expect("scales in tiles are a tile order's");
-                let block_scales = self.scale_words_by_tma_in_tiles(
-                    &operand,
-                    order,
-                    stage_rows,
-                    [blocked(rows_along).1, blocks_dimension],
-                    blocks,
-                )?;
+                let scale_dimensions = [blocked(rows_along).1, blocks_dimension];
+                let block_scales = match roles {
+                    ColumnRoles::Single => self.scale_words_by_tma_in_tiles(
+                        &operand,
+                        order,
+                        stage_rows,
+                        scale_dimensions,
+                        blocks,
+                    )?,
+                    ColumnRoles::Pairs => self.scale_words_by_tma_in_role_tiles(
+                        &operand,
+                        order,
+                        stage_rows,
+                        scale_dimensions,
+                        blocks,
+                    )?,
+                };
                 Ok(Self::under_scales(words, block_scales, outer_scales, outer))
             }
             // In rows, handed to the copy engine as the words they are stored in: a stage's row of
@@ -1356,6 +1385,158 @@ impl StoredTensor {
             map,
             projection,
             &[rows_across as u32, blocks as u32],
+            coordinates,
+        )
+        .words(self.block_scale_field()))
+    }
+
+    /// [`words_by_tma_in_tiles`](Self::words_by_tma_in_tiles) for a matrix whose columns hold
+    /// two roles laid in pairs, each strip of tiles of every role side by side
+    /// ([`TileOrder::in_roles`]): over `[S, NI, KB, KI]`, the descriptor stating the stored strips
+    /// role apart from strip, roles outermost, so a box of `stage_rows` rows of each role lands
+    /// every role of those strips, role after role, as a stage over `S` then the rows lays them.
+    ///
+    /// # Errors
+    ///
+    /// As [`words_by_tma_in_tiles`](Self::words_by_tma_in_tiles).
+    fn words_by_tma_in_role_tiles(
+        &self,
+        order: TileOrder,
+        stage_rows: usize,
+        stage_k: usize,
+        swizzle: TensorMapSwizzle,
+    ) -> Result<TileTensorLaunch, Decline> {
+        if self.stack.is_some() {
+            return Breakable::broken(TMA_FILLS_FROM_ONE_SLAB);
+        }
+        let (tile_k, tile_rows) = order.tile();
+        let across = self.other_dimension(K);
+        let (k, rows_across) = (self.matrix_extent(K), self.matrix_extent(across));
+        let roles = order.roles().count();
+        let run = stage_k / order.values_per_word();
+        let tile_words = tile_k / order.values_per_word();
+        if !(stage_k.is_multiple_of(tile_k) || tile_k.is_multiple_of(stage_k))
+            || !stage_rows.is_multiple_of(tile_rows)
+        {
+            return Breakable::broken(TMA_STAGE_OF_WHOLE_TILES);
+        }
+        let stored = order.words_in_tiles(k, rows_across);
+        let (shape, strides) = (stored.shape(), stored.strides());
+        // The stored `[strips, k_tiles, tile_rows, tile_words]`, its strips split into the strip
+        // of each role and the role inside it, laid as a box lands rows: the roles, the strips of
+        // one, a row in the strip, the tiles along `k`, a word in the tile.
+        let metadata = Metadata::new(
+            [roles, shape[0] / roles, shape[2], shape[1], shape[3]],
+            [
+                strides[0],
+                strides[0] * roles,
+                strides[2],
+                strides[1],
+                strides[3],
+            ],
+        );
+        let (tiles_across, run) = match run.is_multiple_of(tile_words) {
+            true => (run / tile_words, tile_words),
+            false => (1, run),
+        };
+        let box_dims = Shape::from([roles, stage_rows / tile_rows, tile_rows, tiles_across, run]);
+        let map = TensorMapArg {
+            tensor: self.values.bound_as(stored).into_tensor_arg(),
+            metadata: tma_meta_tiled(metadata, box_dims, WORD, swizzle),
+            _kind: PhantomData,
+        };
+        let coordinates = TmaCoordinates {
+            axes: vec![
+                vec![TmaTerm::dimension(0)],
+                vec![TmaTerm::dimension(1).over(tile_rows as u32)],
+                vec![],
+                vec![
+                    TmaTerm::dimension(2)
+                        .times(order.block() as u32)
+                        .over(tile_k as u32),
+                ],
+                vec![
+                    TmaTerm::dimension(2)
+                        .times(order.block() as u32)
+                        .modulo(tile_k as u32)
+                        .over(order.values_per_word() as u32),
+                ],
+            ],
+        };
+        Ok(TileTensorLaunch::tensor_map_folded(
+            map,
+            &order.values_dimensions(across),
+            &[
+                roles as u32,
+                (rows_across / roles) as u32,
+                (k / order.block()) as u32,
+                order.block() as u32,
+            ],
+            coordinates,
+        ))
+    }
+
+    /// [`scale_words_by_tma_in_tiles`](Self::scale_words_by_tma_in_tiles) for a matrix whose
+    /// columns hold two roles laid in pairs: over `[S, rows, blocks]`, the descriptor stating the
+    /// stored strips role apart from strip, roles outermost, so a box of `stage_rows` rows of each
+    /// role lands every role of those strips, role after role, the window the projection reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`scale_words_by_tma_in_tiles`](Self::scale_words_by_tma_in_tiles).
+    fn scale_words_by_tma_in_role_tiles(
+        &self,
+        operand: &Operand,
+        order: TileOrder,
+        stage_rows: usize,
+        [rows, blocks_dimension]: [Dimension; 2],
+        blocks: usize,
+    ) -> Result<TileTensorLaunch, Decline> {
+        if self.stack.is_some() {
+            return Breakable::broken(TMA_FILLS_FROM_ONE_SLAB);
+        }
+        let (tile_k, tile_rows) = order.tile();
+        if !stage_rows.is_multiple_of(tile_rows) {
+            return Breakable::broken(TMA_STAGE_OF_WHOLE_STRIPS);
+        }
+        let across = self.other_dimension(K);
+        let (k, rows_across) = (self.matrix_extent(K), self.matrix_extent(across));
+        let roles = order.roles().count();
+        let stored = order.scale_words_in_tiles(k, rows_across);
+        let (shape, strides) = (stored.shape(), stored.strides());
+        // The stored `[strips, k_tiles, tile_words]`, its strips split into the strip of each
+        // role and the role inside it, the roles outermost.
+        let metadata = Metadata::new(
+            [roles, shape[0] / roles, shape[1], shape[2]],
+            [strides[0], strides[0] * roles, strides[1], strides[2]],
+        );
+        let box_dims = Shape::from([roles, stage_rows / tile_rows, 1, shape[2]]);
+        let map = TensorMapArg {
+            tensor: self.block_scale_tensor().bound_as(stored).into_tensor_arg(),
+            metadata: tma_meta_tiled(metadata, box_dims, WORD, TensorMapSwizzle::None),
+            _kind: PhantomData,
+        };
+        let coordinates = TmaCoordinates {
+            axes: vec![
+                vec![TmaTerm::dimension(0)],
+                vec![TmaTerm::dimension(1).over(tile_rows as u32)],
+                vec![TmaTerm::dimension(2).over((tile_k / order.block()) as u32)],
+                vec![],
+            ],
+        };
+        let per_word = operand.scales_per_word();
+        let projection = Projection::new(
+            &[S, rows, blocks_dimension],
+            &[
+                PhysicalAxisMap::of(S),
+                PhysicalAxisMap::of(rows),
+                PhysicalAxisMap::of(blocks_dimension).over(per_word),
+            ],
+        );
+        Ok(TileTensorLaunch::tensor_map_with_coordinates_through(
+            map,
+            projection,
+            &[roles as u32, (rows_across / roles) as u32, blocks as u32],
             coordinates,
         )
         .words(self.block_scale_field()))
