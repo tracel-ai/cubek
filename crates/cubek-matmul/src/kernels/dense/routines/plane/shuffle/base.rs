@@ -895,6 +895,24 @@ mod tests {
         }
     }
 
+    /// A transposed q8/q4 rhs (`PackedU32(1)`) whose `k` is one block (`k = 32`) is either served
+    /// or declined by state, never panicking while sizing candidates.
+    #[test]
+    fn a_transposed_single_block_rhs_is_served_or_declined_without_panicking() {
+        let hw = devices::strix_halo();
+        for value in [QuantValue::Q8S, QuantValue::Q4S] {
+            for m in [1, 3] {
+                let problem = packed(m, 32, 32, K, value);
+                for settings in PlaneShuffleMatmulRoutine::packed_settings() {
+                    match PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings) {
+                        Ok(_) | Err(Decline::Unserved { .. }) => {}
+                        prepared => panic!("{value:?}, m={m}, {settings}: {prepared:?}"),
+                    }
+                }
+            }
+        }
+    }
+
     /// A cube's box, the planes its order groups, holds `n` over the cubes in columns: what the
     /// estimate charges a cube, counted from the planes and not from the grid. The vocabulary-wide
     /// head spills past one grid dimension; a spare cube there would run past the last column,

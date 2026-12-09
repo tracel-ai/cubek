@@ -243,14 +243,26 @@ impl PlaneShuffleMicrokernel {
                 .filter(|&reads| run != Run::StoredTile || reads > 1)
                 .map(|reads| reads.clamp(1, shared)),
         };
-        let units_along_k = operand.units_distributing(K, space.k, wanted.unwrap_or(1));
-        let groups_along_n = shared / units_along_k;
-        let one_step_a_turn = wanted.is_some()
+        let target_units = operand.units_distributing(K, space.k, wanted.unwrap_or(1));
+        let max_units_by_depth = space.k / depth.max(1);
+        let units_along_k = (1..=target_units.min(max_units_by_depth))
+            .rev()
+            .find(|&units| {
+                shared.is_multiple_of(units)
+                    && match operand.spread_across(K, space.k, units) {
+                        Ok(Spread {
+                            walk: Walked::Below(_, steps),
+                            ..
+                        }) => steps > 0,
+                        Ok(Spread { .. }) => true,
+                        Err(_) => false,
+                    }
+            })
+            .unwrap_or(0);
+        let groups_along_n = shared.checked_div(units_along_k).unwrap_or(1);
+        let one_step_a_turn = units_along_k > 0
+            && wanted.is_some()
             && settings.depth == NonZeroUsize::MIN
-            // A whole plane walks `K` with every unit it can spread; the splits that put the rest
-            // of the plane along `N` need groups that fill it.
-            && (settings.k_split == PlaneShuffleKSplit::WholePlane
-                || shared.is_multiple_of(units_along_k))
             && operand
                 .grouping(K, space.k)
                 .is_none_or(|block| depth == block * operand.scales_per_word())
@@ -600,8 +612,9 @@ impl MatmulMicrokernel for PlaneShuffleMicrokernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading};
+    use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading, MatmulRows};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
@@ -727,6 +740,45 @@ mod tests {
             .expect("the lead plane is sized")
     }
 
+    /// `rows` rows against a transposed `[k, n]` q4/q8 rhs whose `k` is one block: `PackedU32(1)`
+    /// with 32-wide blocks, as a tied embedding reaches matmul.
+    fn transposed_single_block(rows: usize, value: QuantValue) -> MatmulWorkItem {
+        let scheme = QuantScheme::default()
+            .with_value(value)
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::F32)])
+            .with_store(QuantStore::PackedU32(1));
+        let rhs = Operand::of_scheme(&scheme, K, [K, N]).expect("a transposed packed rhs");
+        MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs: F16,
+                rhs: F32,
+                out: F16,
+            },
+            sum: F32,
+            layouts: MatmulOperands {
+                rhs: MatmulLayout::Col,
+                ..MatmulOperands::all(MatmulLayout::Row)
+            },
+            blocks: Some(MatmulBlocks {
+                packings: MatmulOperands {
+                    rhs: Some(Packing {
+                        operand: rhs,
+                        scheme,
+                    }),
+                    ..MatmulOperands::all(None)
+                },
+                m: rows,
+                n: 32,
+                k: 32,
+            }),
+            rows: MatmulRows::Whole(rows),
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        }
+    }
+
     /// Eight rows at two a unit against a packed rhs: four units along `M`, which leave eight
     /// of the plane's units to share `K`; the step is one column by a word of scales, sixty-four
     /// of `k`.
@@ -816,5 +868,25 @@ mod tests {
             PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item(1), &settings).count(),
             0
         );
+    }
+
+    /// A transposed q4/q8 rhs whose `k` is one block sizes planes whose `K` walk is non-empty:
+    /// every candidate tiles, and none reads deeper than `k`.
+    #[test]
+    fn a_transposed_single_block_rhs_sizes_only_nonempty_k_walks() {
+        let settings = PlaneShuffleMicrokernelSettings::stepping(1, None);
+        for value in [QuantValue::Q8S, QuantValue::Q4S] {
+            for rows in [1, 3] {
+                let item = transposed_single_block(rows, value);
+                let planes: Vec<_> =
+                    PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item, &settings)
+                        .collect();
+                assert!(!planes.is_empty(), "{value:?} rows={rows}");
+                for plane in planes {
+                    let _ = plane.tiling();
+                    assert!(plane.depth() <= 32, "{plane}");
+                }
+            }
+        }
     }
 }

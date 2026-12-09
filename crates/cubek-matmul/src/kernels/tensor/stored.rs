@@ -429,16 +429,25 @@ impl StoredTensor {
         if !words.is_contiguous() {
             return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
         }
+        let [first, second] = [(dimensions[0], shape[0]), (dimensions[1], shape[1])];
+        let rows = if first.0 == lined { second.1 } else { first.1 };
+        let lined_extent = if first.0 == lined { first.1 } else { second.1 };
+        let [(_, blocks), _] = operand.dimensions(lined, lined_extent);
         let in_rows_of_words =
             |scale: PlainTensor| Self::bound_to_whole_words(scale.into_contiguous(client));
         Ok(Self::new(
             words,
-            in_rows_of_words(block_scales.in_buffer_order()),
+            Self::bound_to_whole_words(Self::block_scales_in_rows(
+                client,
+                block_scales.in_buffer_order(),
+                rows,
+                blocks,
+            )),
             outer_scales.map(in_rows_of_words),
             scheme,
             lined,
             None,
-            [(dimensions[0], shape[0]), (dimensions[1], shape[1])],
+            [first, second],
         ))
     }
 
@@ -1913,6 +1922,23 @@ impl StoredTensor {
         )
     }
 
+    /// `scales` as `rows × blocks` in row-major order where it holds that many scales, otherwise
+    /// unchanged: a transposed single-block view can be ambiguous (`[1, n]` and `[n, 1]` both
+    /// contiguous), and packed readers bind scales as rows by blocks.
+    fn block_scales_in_rows(
+        client: &Client,
+        scales: PlainTensor,
+        rows: usize,
+        blocks: usize,
+    ) -> PlainTensor {
+        let scales = scales.into_contiguous(client);
+        let expected = rows.checked_mul(blocks);
+        match expected == Some(scales.binding.shape.num_elements()) {
+            true => scales.viewed(Metadata::new([rows, blocks], [blocks, 1])),
+            false => scales,
+        }
+    }
+
     /// The values of a quantized matrix bound under its logical shape, `values`, as the elements
     /// `scheme` stores them in: one per value, or, packed, whole words of them, the packed dim's
     /// extent counting words.
@@ -2042,6 +2068,7 @@ fn union_bytes<Allocation: Ord + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::layout::tile_order::nvfp4_scheme;
     use cubek_std::matmul_dimensions::N;
     use cubek_test_utils::client;
@@ -2092,6 +2119,36 @@ mod tests {
             tiles,
             [(K, DEPTH), (N, ROWS)],
         )
+    }
+
+    /// A transposed single-block view can bind its block scales as `[1, n]` with equal strides;
+    /// the packed readers read scales as rows by blocks, so this view is restated as `[n, 1]`.
+    #[test]
+    fn transposed_single_block_scales_are_read_rows_by_blocks() {
+        let client = client();
+        let (k, n) = (32, 32);
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::Q8S)
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::F32)])
+            .with_store(QuantStore::PackedU32(1));
+        let values = PlainTensor::zeros(
+            &client,
+            &[k, n],
+            vec![1, k / scheme.num_quants()],
+            ElemType::Int(IntKind::I8),
+        );
+        let scales = PlainTensor::zeros(
+            &client,
+            &[1, n],
+            vec![1, 1],
+            ElemType::Float(FloatKind::F32),
+        );
+        let stored =
+            StoredTensor::of_quantized(&client, values.binding, scheme, scales, None, [K, N])
+                .expect("a transposed packed view is read as the matrix it views");
+        let scales = stored.block_scale_tensor();
+        assert_eq!((scales.binding.shape[0], scales.binding.shape[1]), (n, 1));
+        assert_eq!(scales.row_step(), Some(1));
     }
 
     #[test]
