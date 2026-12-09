@@ -95,7 +95,14 @@ pub(crate) fn prepared_from_key<R: ReduceLauncher<M>, M>(
 ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
     let (blueprint, keyed_grid) = prepare_keyed(&problem.keyed())?;
     let [input_lines, _] = problem.elem_alignments;
-    if !input_lines.admits(blueprint.width) {
+    // `ElemAlignment::admits(1)` returns true even for `Widths::Exactly(w)`, because a buffer in
+    // memory can always be read scalar-by-scalar; an unbound fused trace computes `w`-wide lines
+    // whole and its `ErasedTensor` panics if read at a narrower width, including 1.
+    let admits = match input_lines.is_stored_piece() {
+        true => input_lines == cubecl::tile::layout::ElemAlignment::stored_piece(blueprint.width),
+        false => input_lines.admits(blueprint.width),
+    };
+    if !admits {
         return Err(UNBOUND_LINES_NARROWER);
     }
     let partitioning = Partitioning::new(
@@ -329,6 +336,22 @@ mod tests {
         };
         let declined = UnitDirectReduceRoutine::prepare(&hw, &problem, &unit_settings(&hw))
             .expect_err("no device reads lines of 64");
+        assert_eq!(declined.to_string(), UNBOUND_LINES_NARROWER.to_string());
+    }
+
+    /// An unbound input stated in multi-element pieces must decline a blueprint that reads 1-wide
+    /// lines (e.g. an odd reduced extent), never slipping through `ElemAlignment::admits(1)`.
+    #[test]
+    fn an_unbound_input_declines_width_one_lines() {
+        use crate::kernels::UnitDirectReduceRoutine;
+        let hw = devices::m2_pro();
+        let dense = ReduceRoutineProblem::dense(&[64, 17], 1, ReduceOperation::Sum);
+        let problem = ReduceRoutineProblem {
+            elem_alignments: [ElemAlignment::stored_piece(8), dense.elem_alignments[1]],
+            ..dense
+        };
+        let declined = UnitDirectReduceRoutine::prepare(&hw, &problem, &unit_settings(&hw))
+            .expect_err("odd reduced extent picks width 1, narrower than stored piece 8");
         assert_eq!(declined.to_string(), UNBOUND_LINES_NARROWER.to_string());
     }
 }
