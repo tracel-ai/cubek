@@ -18,7 +18,7 @@ use cubek_microkernel::attention::hypercube::{
 use cubek_microkernel::attention::plane::TileStepReads;
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S,
-    VisibleKeys,
+    ScoreTables, VisibleKeys,
 };
 use cubek_microkernel::split_keys_merge::hypercube::{
     HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
@@ -349,7 +349,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &first_step,
         queries,
         keys,
-        &ComptimeOption::new_None(),
+        &ScoreTables::none(),
         visibility,
     );
     let steps = visible.steps(

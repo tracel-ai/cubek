@@ -217,6 +217,7 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 slot_max,
                 slot_sum,
                 binding.mask.into(),
+                binding.distance_bias.into(),
                 binding.lengths,
                 problem.seq_q as u32,
                 problem.seq_kv as u32,

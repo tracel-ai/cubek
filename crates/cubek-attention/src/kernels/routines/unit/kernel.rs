@@ -2,7 +2,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::unit::{UnitAttentionMicrokernel, unit_attention_microkernel};
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, ScoreTables, VisibleKeys};
 
 /// Every unit of the launch running its rows, and writing each row's logsumexp where the launch
 /// binds one.
@@ -12,6 +12,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// - `out`: the output, `[b, kv, g, q, dv]`.
 /// - `logsumexp`: each query's logsumexp, `[b, kv, g, q]`, where the launch binds one.
 /// - `mask`: which keys each query does not see, `[b, kv, g, q, s]`, where the launch binds one.
+/// - `distance_bias`: what each seen score takes by its key's distance before its query,
+///   `[b, kv, g, q, extent]`, where the launch binds one.
 /// - `len`: each sequence's attended length, `[b]`, read by stride.
 /// - `queries`, `keys`: queries and keys a sequence; a length past `keys` attends as `keys`.
 /// - `scale`: what each dot product is scaled by before the softmax.
@@ -23,6 +25,7 @@ pub fn unit_attention_kernel<EA: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -32,7 +35,10 @@ pub fn unit_attention_kernel<EA: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA)] _sum: ElemType,
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = ScoreTables {
+        mask: mask.map(|mask| mask.tile(&partitioning)),
+        distance: distance_bias.map(|table| table.tile(&partitioning)),
+    };
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -48,7 +54,7 @@ pub fn unit_attention_kernel<EA: Float>(
             &unit,
             queries,
             keys,
-            &mask,
+            &tables,
             visibility,
         );
         let k = key.within(S, 0, visible.attended as usize);

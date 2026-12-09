@@ -10,7 +10,7 @@ use cubek_microkernel::attention::unit::{
     UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings, unit_attention_microkernel,
 };
 use cubek_microkernel::attention::{
-    AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S, VisibleKeys,
+    AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S, ScoreTables, VisibleKeys,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -186,7 +186,10 @@ fn unit_attention_kernel<EA: Float>(
             &unit,
             queries,
             keys,
-            &mask,
+            &ScoreTables {
+                mask: mask.clone(),
+                distance: ComptimeOption::new_None(),
+            },
             visibility,
         );
         let k = key.within(S, 0, visible.attended as usize);

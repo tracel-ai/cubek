@@ -12,8 +12,9 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_WIDE, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT, PROMPT_BLIND_ROW_DISTANCE, PROMPT_HEAD_DIM_256, PROMPT_WIDE, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube staged routine's lead on every prompt case.
@@ -168,4 +169,26 @@ fn every_cube_staged_setting_reads_every_fp8_cache() {
 fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The cube staged routine's lead under a distance bias, causal, placed first and windowed: no
+/// step takes the unbiased walk.
+#[test]
+fn the_cube_staged_routine_adds_a_distance_bias() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+}
+
+/// The cube staged routine's lead under a distance bias over a paged cache, `f16` and `e4m3`.
+#[test]
+fn the_cube_staged_routine_reads_a_distance_bias_over_a_paged_cache() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_DISTANCE));
+}
+
+/// A row that sees no key takes no bias: it writes zeros and the minimum logsumexp.
+#[test]
+fn the_cube_staged_routine_biases_no_key_a_row_does_not_see() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    forward.check(forward.at_its_lead(&[PROMPT_BLIND_ROW_DISTANCE]));
 }

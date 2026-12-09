@@ -33,6 +33,9 @@ pub struct AttentionTuneInputs {
     /// The `[b, h, q, s]` mask hiding keys from the call's queries
     /// ([`with_mask`](Self::with_mask)).
     mask: Option<PlainTensor>,
+    /// The `[b, h, q, extent]` table biasing each score by its key's distance before its query
+    /// ([`with_distance_bias`](Self::with_distance_bias)).
+    distance_bias: Option<PlainTensor>,
     /// How deep the call attends, as its caller buckets it: the keys its key holds.
     depth: usize,
     pub(crate) tensors: AttentionTensors,
@@ -91,10 +94,6 @@ impl AttentionTuneInputs {
         arrivals: Option<PlainTensor>,
         scoring: AttentionScoring,
     ) -> Result<Self, Decline> {
-        let kv = kv.read_as_block_pages(client, scoring.visibility)?;
-        let AttentionCache::Float { key, value } = kv.cache.clone() else {
-            return Err(ATTENTION_PACKED_UNREAD);
-        };
         let (query, query_runs) = match &queries {
             AttentionQueries::Dense { query, .. } => (query.clone(), None),
             AttentionQueries::Packed {
@@ -104,9 +103,14 @@ impl AttentionTuneInputs {
                 ..
             } => (query.clone(), Some((ends.clone(), *longest))),
         };
-        let pages = kv.pages.clone();
         let tensors =
             AttentionTensors::attention(client, queries, kv, scoring)?.with_arrivals(arrivals);
+        // The source as the routines read it: listed blocks of keys as pages of one block each.
+        let read = tensors.kv();
+        let AttentionCache::Float { key, value } = read.cache.clone() else {
+            return Err(ATTENTION_PACKED_UNREAD);
+        };
+        let pages = read.pages.clone();
         Ok(Self {
             client: client.clone(),
             query,
@@ -116,6 +120,7 @@ impl AttentionTuneInputs {
             pages,
             scoring,
             mask: None,
+            distance_bias: None,
             depth,
             tensors,
         })
@@ -140,6 +145,18 @@ impl AttentionTuneInputs {
     pub fn with_mask(mut self, mask: PlainTensor) -> Result<Self, Decline> {
         self.tensors = self.tensors.with_mask(mask.clone())?;
         self.mask = Some(mask);
+        Ok(self)
+    }
+
+    /// The same attention, each seen score biased by its key's distance before its query
+    /// ([`AttentionTensors::with_distance_bias`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AttentionTensors::with_distance_bias`].
+    pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
+        self.tensors = self.tensors.with_distance_bias(table.clone())?;
+        self.distance_bias = Some(table);
         Ok(self)
     }
 

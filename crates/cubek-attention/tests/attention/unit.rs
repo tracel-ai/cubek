@@ -3,7 +3,10 @@
 use cubek_attention::kernels::UnitAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{AttentionCase, DECODE, DECODES, Forward, PER_TENSOR, PROMPT, PROMPTS};
+use crate::attention::{
+    AttentionCase, DECODE, DECODE_BLIND_ROW_DISTANCE, DECODES, DECODES_DISTANCE, Forward,
+    PER_TENSOR, PROMPT, PROMPT_BLIND_ROW_DISTANCE, PROMPTS, PROMPTS_DISTANCE,
+};
 
 /// The unit routine's lead on every prompt and decode case.
 #[test]
@@ -23,4 +26,20 @@ fn the_unit_routine_reads_a_cache_quantized_per_tensor() {
         ..case
     });
     forward.check(forward.at_its_lead(&scaled));
+}
+
+/// The unit routine's lead under a distance bias, at every prompt and decode placement: the
+/// bias enters each seen score before the softmax, so the logsumexp holds it too.
+#[test]
+fn the_unit_routine_adds_a_distance_bias() {
+    let forward = Forward::new(UnitAttentionRoutine);
+    let cases = [PROMPTS_DISTANCE.as_slice(), DECODES_DISTANCE.as_slice()].concat();
+    forward.check(forward.at_its_lead(&cases));
+}
+
+/// A row that sees no key takes no bias: it writes zeros and the minimum logsumexp.
+#[test]
+fn the_unit_routine_biases_no_key_a_row_does_not_see() {
+    let forward = Forward::new(UnitAttentionRoutine);
+    forward.check(forward.at_its_lead(&[PROMPT_BLIND_ROW_DISTANCE, DECODE_BLIND_ROW_DISTANCE]));
 }

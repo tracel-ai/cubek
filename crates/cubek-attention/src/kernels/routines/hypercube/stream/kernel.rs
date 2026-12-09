@@ -2,7 +2,7 @@ use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_staged_attention_shared_microkernel;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, ScoreTables, VisibleKeys};
 
 /// Every cube walking its run of the line every box's steps lie on, end to end: for each box the
 /// run touches, its part of the box's keys, with plane fragments that read its stage. A box the
@@ -17,8 +17,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
 /// touches no box and leaves at once.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
-///   `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`,
+///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_attention_arrival_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -37,6 +37,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -48,7 +49,10 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     #[comptime] storage: StageStorage,
     #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = ScoreTables {
+        mask: mask.map(|mask| mask.tile(&partitioning)),
+        distance: distance_bias.map(|table| table.tile(&partitioning)),
+    };
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -81,7 +85,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             &cube,
             queries,
             keys,
-            &mask,
+            &tables,
             visibility,
         );
         let k = key.within(S, 0, visible.attended as usize);
