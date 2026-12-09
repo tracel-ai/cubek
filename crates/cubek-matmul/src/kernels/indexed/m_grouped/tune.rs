@@ -207,8 +207,24 @@ fn evenly_spread(
     let client = tensors.client();
     let source = tensors.source();
     let rows = source.rows();
-    let spread: Vec<u32> = (1..=key.groups)
-        .map(|group| (group * rows / key.groups) as u32)
+    // Deterministic multinomial spread across groups so autotune sees realistic Poisson
+    // per-group counts (e.g. 0/1/2/3/4 rows/group when rows ~= groups) instead of flat 1 row
+    // per group, which otherwise misleads chunk_rows selection.
+    let mut counts = vec![0u32; key.groups];
+    for r in 0..rows {
+        let mut x = (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        counts[(x as usize) % key.groups] += 1;
+    }
+    let mut acc = 0u32;
+    let spread: Vec<u32> = counts
+        .into_iter()
+        .map(|c| {
+            acc += c;
+            acc
+        })
         .collect();
     let ends = PlainTensor::of_handle(upload(client, &spread));
     let source = match source {
@@ -303,7 +319,10 @@ mod tests {
             )
             .expect("float operands the routines read");
             let spread = evenly_spread(&tensors.key(), &tensors);
-            assert_eq!(read(&client, spread.ends()), vec![3, 7, 11, 15]);
+            let ends = read(&client, spread.ends());
+            assert_eq!(ends.len(), experts);
+            assert!(ends.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(ends.last().copied(), Some(rows as u32));
             match spread.source() {
                 MGroupedRowSource::Sorted(_) => {}
                 MGroupedRowSource::Routed { sort, .. } => {
