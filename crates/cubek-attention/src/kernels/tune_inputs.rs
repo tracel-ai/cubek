@@ -33,9 +33,6 @@ pub struct AttentionTuneInputs {
     /// The `[b, h, q, s]` mask hiding keys from the call's queries
     /// ([`with_mask`](Self::with_mask)).
     mask: Option<PlainTensor>,
-    /// The `[b, h, q, extent]` table biasing each score by its key's distance before its query
-    /// ([`with_distance_bias`](Self::with_distance_bias)).
-    distance_bias: Option<PlainTensor>,
     /// How deep the call attends, as its caller buckets it: the keys its key holds.
     depth: usize,
     pub(crate) tensors: AttentionTensors,
@@ -120,7 +117,6 @@ impl AttentionTuneInputs {
             pages,
             scoring,
             mask: None,
-            distance_bias: None,
             depth,
             tensors,
         })
@@ -155,8 +151,7 @@ impl AttentionTuneInputs {
     ///
     /// As [`AttentionTensors::with_distance_bias`].
     pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
-        self.tensors = self.tensors.with_distance_bias(table.clone())?;
-        self.distance_bias = Some(table);
+        self.tensors = self.tensors.with_distance_bias(table)?;
         Ok(self)
     }
 
@@ -260,7 +255,8 @@ impl AttentionTuneInputs {
     }
 
     /// The key of this call's heads, elements and scoring, `queries` positions over `keys`, each at
-    /// its bucket.
+    /// its bucket. The key leaves a distance bias out because every routine serves it, so a winner
+    /// tuned without one still runs.
     fn key_of(&self, queries: usize, keys: usize) -> AttentionKey {
         let (heads, head_dim) = self.heads_and_dim();
         AttentionKey::new(

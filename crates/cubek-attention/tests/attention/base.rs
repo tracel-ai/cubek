@@ -47,6 +47,9 @@ pub(crate) struct AttentionCase {
     pub page_size: Option<NonZeroUsize>,
     /// A distance bias, where the case has one.
     pub distance_bias: Option<DistanceTable>,
+    /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
+    /// sequences. `None` where every sequence attends all `seq_kv`.
+    pub lengths: Option<&'static [usize]>,
 }
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
@@ -96,6 +99,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     scales: None,
     page_size: None,
     distance_bias: None,
+    lengths: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -246,6 +250,24 @@ pub(crate) const PROMPT_PLACED_FIRST_DISTANCE: AttentionCase = AttentionCase {
     ..PROMPT_PLACED_FIRST
 };
 
+/// Two prompt sequences attending fewer keys than the cache holds, each its own number, under a
+/// distance bias: the bias is counted from each sequence's own end.
+pub(crate) const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+    batch: 2,
+    seq_kv: 48,
+    lengths: Some(&[37, 29]),
+    ..PROMPT_DISTANCE
+};
+
+/// Two single positions attending fewer keys than the cache holds, each its own number, under a
+/// distance bias.
+pub(crate) const DECODE_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+    batch: 2,
+    seq_kv: 48,
+    lengths: Some(&[37, 29]),
+    ..DECODE_DISTANCE
+};
+
 /// The prompt seeing the six keys up to each query, under a distance bias of four of them: the
 /// window and the table end at different keys.
 pub(crate) const PROMPT_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
@@ -352,12 +374,17 @@ impl AttentionCase {
         head == 1 && query == 0
     }
 
+    /// The keys sequence `b` attends.
+    fn attended(&self, b: usize) -> usize {
+        self.lengths.map_or(self.seq_kv, |lengths| lengths[b])
+    }
+
     /// What the score of query `i` of head `h` in sequence `b` over key `j` is summed with, where
     /// the query sees the key: its distance bias's cell at the key's distance before it, the query
     /// placed by its causal diagonal or, under any other visibility, at the last key; zero past the
     /// table's extent or where the case has no bias.
     fn score_bias(&self, b: usize, h: usize, i: usize, j: usize) -> f64 {
-        let (queries, keys) = (self.seq_q, self.seq_kv);
+        let (queries, keys) = (self.seq_q, self.attended(b));
         let queries_end = match self.visibility.queries() {
             Some(QueryPlacement::First) => queries,
             Some(QueryPlacement::Last) | None => keys,
@@ -377,12 +404,12 @@ impl AttentionCase {
     /// as the visibility places them, the last positions or the first, and the mask hides what it
     /// hides.
     fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
-        let (queries, keys) = (self.seq_q, self.seq_kv);
+        let (queries, keys) = (self.seq_q, self.attended(b));
         let queries_end = match self.visibility.queries() {
             Some(QueryPlacement::First) => queries,
             Some(QueryPlacement::Last) | None => keys,
         };
-        let mut seen = true;
+        let mut seen = j < keys;
         if self.visibility.is_causal() {
             seen &= j + queries <= i + queries_end;
         }
@@ -588,7 +615,14 @@ impl AttentionCase {
         };
         let key = side(k, k_shape, keys);
         let value = side(v, v_shape, values);
-        let lengths = upload(vec![self.seq_kv as f32], shape![1], u32::elem_type_native());
+        let lengths = match self.lengths {
+            Some(lengths) => upload(
+                lengths.iter().map(|&length| length as f32).collect(),
+                shape![self.batch],
+                u32::elem_type_native(),
+            ),
+            None => upload(vec![self.seq_kv as f32], shape![1], u32::elem_type_native()),
+        };
         let scale = |scale: f32| upload(vec![scale], shape![1], f32::elem_type_native());
         let scales = match self.scales {
             Some(KvScales { key, value }) => CacheScales {

@@ -4,9 +4,10 @@ use cubek_attention::kernels::CubeShuffleAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_BLIND_ROW_DISTANCE, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
-    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, Forward, PROMPT_BLIND_ROW_DISTANCE,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODES, DECODES_DISTANCE,
+    DECODES_WIDE_FP8, DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, Forward,
+    PROMPT_BLIND_ROW_DISTANCE, PROMPT_LENGTHS_DISTANCE, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -58,4 +59,12 @@ fn the_cube_shuffle_routine_reads_a_distance_bias_over_a_paged_cache() {
 fn the_cube_shuffle_routine_biases_no_key_a_row_does_not_see() {
     let forward = Forward::new(CubeShuffleAttentionRoutine);
     forward.check(forward.at_its_lead(&[PROMPT_BLIND_ROW_DISTANCE, DECODE_BLIND_ROW_DISTANCE]));
+}
+
+/// The cube shuffle routine's lead under a distance bias over sequences attending fewer keys than
+/// the cache holds, each its own number.
+#[test]
+fn the_cube_shuffle_routine_adds_a_distance_bias_per_sequence_length() {
+    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    forward.check(forward.at_its_lead(&[PROMPT_LENGTHS_DISTANCE, DECODE_LENGTHS_DISTANCE]));
 }

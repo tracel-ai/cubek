@@ -4,8 +4,9 @@ use cubek_attention::kernels::UnitAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE, DECODE_BLIND_ROW_DISTANCE, DECODES, DECODES_DISTANCE, Forward,
-    PER_TENSOR, PROMPT, PROMPT_BLIND_ROW_DISTANCE, PROMPTS, PROMPTS_DISTANCE,
+    AttentionCase, DECODE, DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODES,
+    DECODES_DISTANCE, Forward, PER_TENSOR, PROMPT, PROMPT_BLIND_ROW_DISTANCE,
+    PROMPT_LENGTHS_DISTANCE, PROMPTS, PROMPTS_DISTANCE,
 };
 
 /// The unit routine's lead on every prompt and decode case.
@@ -42,4 +43,12 @@ fn the_unit_routine_adds_a_distance_bias() {
 fn the_unit_routine_biases_no_key_a_row_does_not_see() {
     let forward = Forward::new(UnitAttentionRoutine);
     forward.check(forward.at_its_lead(&[PROMPT_BLIND_ROW_DISTANCE, DECODE_BLIND_ROW_DISTANCE]));
+}
+
+/// The unit routine's lead under a distance bias over sequences attending fewer keys than the
+/// cache holds, each its own number: the bias is counted from each sequence's own end.
+#[test]
+fn the_unit_routine_adds_a_distance_bias_per_sequence_length() {
+    let forward = Forward::new(UnitAttentionRoutine);
+    forward.check(forward.at_its_lead(&[PROMPT_LENGTHS_DISTANCE, DECODE_LENGTHS_DISTANCE]));
 }
