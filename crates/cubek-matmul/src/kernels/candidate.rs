@@ -123,6 +123,7 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::BindingOrder;
     use cubek_std::matmul_dimensions::{K, N};
+    use cubek_std::tune_key::LineAlignment;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -152,6 +153,7 @@ mod tests {
             batch,
             OperandKey::float(Some(K), MatmulBatching::new(&[batch])),
             OperandKey::float(Some(N), MatmulBatching::new(&[batch])),
+            LineAlignment::MAX,
         )
     }
 
@@ -166,6 +168,7 @@ mod tests {
             batch,
             OperandKey::float(Some(K), MatmulBatching::new(&[batch])),
             OperandKey::float(Some(rhs), MatmulBatching::Shared),
+            LineAlignment::MAX,
         )
     }
 
@@ -197,6 +200,7 @@ mod tests {
             1,
             OperandKey::float(Some(K), MatmulBatching::Shared),
             OperandKey::float(Some(K), MatmulBatching::Shared),
+            LineAlignment::MAX,
         );
         let hw = offering(devices::strix_halo());
         let cube = MatmulRoutineCandidate::list(CubeStagedMatmulRoutine, &hw).swap_remove(0);
@@ -287,6 +291,7 @@ mod tests {
                 kind: OperandKind::Quantized(scheme),
                 ..OperandKey::float(Some(K), MatmulBatching::Shared)
             },
+            LineAlignment::MAX,
         );
         let cases = [
             (devices::strix_halo(), packed),
@@ -299,6 +304,213 @@ mod tests {
             }
             for cube in MatmulRoutineCandidate::list(CubeShuffleMatmulRoutine, &hw) {
                 assert!(cube.prepared(&key).is_none(), "{}", cube.settings());
+            }
+        }
+    }
+
+    /// Calls sharing a float key bind at the same vector widths and admit the same float routines
+    /// across target devices, including odd/prime/aligned extents, unit widths, col-major lhs,
+    /// pitched strides, and unaligned start offsets.
+    #[test]
+    fn key_preserves_vector_widths_and_admission_across_float_routines() {
+        use crate::kernels::select::problem::OperandKind;
+        use crate::kernels::{
+            CubeStagedFillerMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+            HypercubeLastArrivalMatmulRoutine, create_key,
+        };
+        use cubecl::tile::layout::ElemAlignment;
+        use cubecl::zspace::metadata::Metadata;
+        use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulOperands};
+
+        fn check_routine<R, M, SM>(
+            hw: &Hardware,
+            key: &MatmulTuneKey,
+            actual: &MatmulRoutineProblem,
+            label: &str,
+        ) where
+            R: Routine<
+                    Problem = MatmulRoutineProblem,
+                    Microkernel = M,
+                    Blueprint = MatmulBlueprint<M, SM>,
+                > + Copy
+                + Default,
+            R::Settings: core::fmt::Display,
+            M: MatmulMicrokernel,
+        {
+            for candidate in MatmulRoutineCandidate::list(R::default(), hw) {
+                let keyed = candidate.prepared(key);
+                let real = R::prepare(hw, actual, candidate.settings()).ok();
+                assert_eq!(
+                    keyed.is_some(),
+                    real.is_some(),
+                    "{label} / {} admission mismatch: key={key:?}",
+                    candidate.settings()
+                );
+                if let (Some(keyed), Some((real_bp, _))) = (keyed, real) {
+                    assert_eq!(
+                        keyed.blueprint().widths,
+                        real_bp.widths,
+                        "{label} / {} width mismatch: key={key:?}",
+                        candidate.settings()
+                    );
+                }
+            }
+        }
+
+        let devices_to_check = [
+            ("strix_halo", offering(devices::strix_halo())),
+            ("h100", devices::h100()),
+            ("m2_pro", devices::m2_pro()),
+            ("rdna_range", offering(devices::rdna_range())),
+            ("cdna_wave64", offering(devices::cdna_wave64())),
+            ("wgpu_no_subgroups", devices::wgpu_no_subgroups()),
+            ("cpu_12", devices::cpu_12()),
+        ];
+        // Cases of (m, n, k, lhs_col, rhs_col, lhs_pitch_pad, start_bytes, out_start_bytes).
+        let cases = [
+            (4, 513, 129, false, true, 0, 0u64, 0u64, "odd n & k"),
+            (4, 514, 130, false, true, 0, 0u64, 0u64, "2-aligned n & k"),
+            (4, 516, 132, false, true, 0, 0u64, 0u64, "4-aligned n & k"),
+            (4, 520, 136, false, true, 0, 0u64, 0u64, "8-aligned n & k"),
+            (4, 640, 256, false, true, 0, 0u64, 0u64, "64-aligned n & k"),
+            (4, 1, 128, false, false, 0, 0u64, 0u64, "unit n=1"),
+            (4, 2, 128, false, false, 0, 0u64, 0u64, "n=2"),
+            (
+                3,
+                256,
+                256,
+                true,
+                false,
+                0,
+                0u64,
+                0u64,
+                "col-major lhs odd m=3",
+            ),
+            (
+                64,
+                64,
+                64,
+                false,
+                false,
+                4,
+                0u64,
+                0u64,
+                "pitched lhs row stride",
+            ),
+            (
+                64,
+                256,
+                256,
+                false,
+                true,
+                0,
+                2u64,
+                0u64,
+                "unaligned start_bytes=2",
+            ),
+            (
+                64,
+                256,
+                256,
+                false,
+                true,
+                0,
+                16u64,
+                0u64,
+                "16B-aligned start_bytes=16",
+            ),
+            (
+                64,
+                64,
+                256,
+                false,
+                false,
+                0,
+                0u64,
+                2u64,
+                "unaligned destination start_bytes=2",
+            ),
+            (
+                256,
+                64,
+                1,
+                true,
+                false,
+                0,
+                2u64,
+                0u64,
+                "extent-1 col lhs start_bytes=2",
+            ),
+            (
+                64,
+                1,
+                256,
+                false,
+                true,
+                0,
+                2u64,
+                0u64,
+                "extent-1 col rhs start_bytes=2",
+            ),
+        ];
+        for (m, n, k, lhs_col, rhs_col, lhs_pitch_pad, start_bytes, out_start, case_label) in cases
+        {
+            let lhs_meta = match lhs_col {
+                true => Metadata::new([m, k], vec![1, m + lhs_pitch_pad]),
+                false => Metadata::new([m, k], vec![k + lhs_pitch_pad, 1]),
+            };
+            let rhs_meta = match rhs_col {
+                true => Metadata::new([k, n], vec![1, k]),
+                false => Metadata::new([k, n], vec![n, 1]),
+            };
+            let out_alignment = (out_start != 0).then(|| {
+                LineAlignment::of(
+                    ElemAlignment::dense_rows(n),
+                    ElemAlignment::at_start(out_start, F16.size()),
+                )
+            });
+            let key = match (start_bytes, out_alignment) {
+                (0, None) => create_key(
+                    F16,
+                    (&lhs_meta, OperandKind::Float),
+                    (&rhs_meta, OperandKind::Float),
+                ),
+                _ => MatmulTuneKey::of(
+                    F16,
+                    (&lhs_meta, OperandKind::Float, F16, start_bytes),
+                    (&rhs_meta, OperandKind::Float, F16, start_bytes),
+                    out_alignment,
+                ),
+            };
+            let lhs_layout = MatmulLayout::new(&lhs_meta, MatmulOperand::Lhs);
+            let rhs_layout = MatmulLayout::new(&rhs_meta, MatmulOperand::Rhs);
+            let mut actual = MatmulRoutineProblem::dense(m, n, k, F16)
+                .laid(MatmulOperand::Lhs, lhs_layout)
+                .laid(MatmulOperand::Rhs, rhs_layout);
+            actual.elem_alignments = MatmulOperands {
+                lhs: ElemAlignment::new(lhs_meta.shape(), lhs_meta.strides()),
+                rhs: ElemAlignment::new(rhs_meta.shape(), rhs_meta.strides()),
+                out: actual.elem_alignments.out,
+            };
+            actual.buffer_alignments = MatmulOperands {
+                lhs: lhs_layout.buffer_alignment(lhs_meta.shape(), lhs_meta.strides()),
+                rhs: rhs_layout.buffer_alignment(rhs_meta.shape(), rhs_meta.strides()),
+                out: actual.buffer_alignments.out,
+            };
+            actual.start_bytes = MatmulOperands {
+                lhs: start_bytes,
+                rhs: start_bytes,
+                out: out_start,
+            };
+            for (dev_name, hw) in &devices_to_check {
+                let label = format!("{dev_name} / {case_label}");
+                check_routine::<UnitRegistersMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<PlaneShuffleMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<CubeShuffleMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<CubeStagedMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<CubeStagedFillerMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<CubeStagedTmaStoredMatmulRoutine, _, _>(hw, &key, &actual, &label);
+                check_routine::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, &key, &actual, &label);
             }
         }
     }
