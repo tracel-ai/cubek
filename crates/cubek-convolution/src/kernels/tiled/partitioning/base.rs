@@ -180,10 +180,10 @@ impl ConvPartitioning {
         let boxes = self.boxes();
         let stream = |operand: MatmulOperand| {
             let size = elements.get(operand).size();
-            GlobalStream {
-                bytes: boxes.get(operand) * size as u64,
-                run_bytes: self.runs.get(operand) * size,
-            }
+            GlobalStream::unshared(
+                boxes.get(operand) * size as u64,
+                self.runs.get(operand) * size,
+            )
         };
         CubeStaging {
             shared_reads: 0,

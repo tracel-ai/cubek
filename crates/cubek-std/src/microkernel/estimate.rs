@@ -129,13 +129,67 @@ impl CubeStaging {
     }
 }
 
-/// Bytes one cube moves through one operand, and the stretch of them a plane touches contiguously.
+/// How cubes of a launch share the bytes of a [`GlobalStream`].
+///
+/// A stream whose cubes read disjoint memory has one cube in every group ([`UNSHARED`]). Where
+/// several cubes read the same bytes — as boxes splitting one key head's group of heads read the
+/// same keys and values — `cubes_count` is how many cubes share each byte and `span_cubes_count`
+/// is the launch-order distance spanning those sharing cubes.
+///
+/// [`UNSHARED`]: Self::UNSHARED
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSharing {
+    /// Cubes of the launch that read the same bytes of this stream, at least one.
+    pub cubes_count: u64,
+    /// Cubes in launch order from the first cube of a sharing group to the last, inclusive,
+    /// at least `cubes_count`.
+    pub span_cubes_count: u64,
+}
+
+impl StreamSharing {
+    /// No sharing across cubes: each cube reads its own bytes.
+    pub const UNSHARED: Self = Self {
+        cubes_count: 1,
+        span_cubes_count: 1,
+    };
+
+    /// `cubes_count` cubes sharing one set of bytes, spanning `span_cubes_count` cubes in launch
+    /// order, each clamped to at least one and `span_cubes_count` to at least `cubes_count`.
+    pub fn new(cubes_count: u64, span_cubes_count: u64) -> Self {
+        let cubes_count = cubes_count.max(1);
+        Self {
+            cubes_count,
+            span_cubes_count: span_cubes_count.max(cubes_count),
+        }
+    }
+
+    /// Whether more than one cube reads the same bytes of this stream.
+    pub const fn is_shared(self) -> bool {
+        self.cubes_count > 1
+    }
+}
+
+/// Bytes one cube moves through one operand, the stretch of them a plane touches contiguously,
+/// and how cubes of the launch share them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalStream {
     pub bytes: u64,
     /// Consecutive bytes a plane touches over the cube's walk: what a memory transaction is filled
     /// from, a line a later stage finishes reading counted as filled.
     pub run_bytes: usize,
+    /// How cubes of the launch share the bytes of this stream.
+    pub sharing: StreamSharing,
+}
+
+impl GlobalStream {
+    /// A stream whose bytes no other cube shares.
+    pub const fn unshared(bytes: u64, run_bytes: usize) -> Self {
+        Self {
+            bytes,
+            run_bytes,
+            sharing: StreamSharing::UNSHARED,
+        }
+    }
 }
 
 /// What one unit holds of the work and how it computes it.
@@ -261,5 +315,15 @@ mod tests {
             staging(CopyEngine::AsyncCopy, Pipelining::DOUBLE).overlap(),
             1.0
         );
+    }
+
+    #[test]
+    fn stream_sharing_clamps_to_at_least_one_and_span_at_least_cubes() {
+        assert_eq!(StreamSharing::new(0, 0), StreamSharing::UNSHARED);
+        assert!(!StreamSharing::UNSHARED.is_shared());
+        let shared = StreamSharing::new(4, 2);
+        assert_eq!(shared.cubes_count, 4);
+        assert_eq!(shared.span_cubes_count, 4);
+        assert!(shared.is_shared());
     }
 }

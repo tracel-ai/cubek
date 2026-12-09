@@ -609,10 +609,10 @@ mod hypercube_last_arrival {
                             .work_item();
                     let sum = item.sum.size();
                     let plane = &blueprint.microkernel.cube.plane;
-                    let carry = GlobalStream {
-                        bytes: (blueprint.partitioning.cells() * sum) as u64,
-                        run_bytes: plane.tile_extent(item.dimensions.n) * sum,
-                    };
+                    let carry = GlobalStream::unshared(
+                        (blueprint.partitioning.cells() * sum) as u64,
+                        plane.tile_extent(item.dimensions.n) * sum,
+                    );
                     assert_eq!(
                         staging.reads.last(),
                         Some(&carry),

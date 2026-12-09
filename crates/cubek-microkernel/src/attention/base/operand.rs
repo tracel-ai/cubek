@@ -85,6 +85,16 @@ pub struct AttentionOperands<T> {
 }
 
 impl<T: Copy> AttentionOperands<T> {
+    /// Every operand holding `value`.
+    pub const fn all(value: T) -> Self {
+        Self {
+            query: value,
+            key: value,
+            value,
+            out: value,
+        }
+    }
+
     /// The value `operand` holds.
     pub fn get(&self, operand: AttentionOperand) -> T {
         match operand {

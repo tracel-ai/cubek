@@ -84,7 +84,7 @@ impl Routine for UnitAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(&partitioning.vectorize_space(), vectorization);
     }
 
     /// Its units' steps: each unit reads its rows of the query once a step, and every key and
@@ -97,7 +97,7 @@ impl Routine for UnitAttentionRoutine {
         estimate: &mut KernelEstimate,
     ) {
         let (item, partitioning) = (problem.work_item(), &blueprint.partitioning);
-        let (cube, leaf) = (partitioning.cube_space(), partitioning.leaf());
+        let (cube, leaf) = (partitioning.estimate_space(problem), partitioning.leaf());
         let steps = cube.extent(S).div_ceil(leaf.extent(S)) as u64;
         let row_readers = (cube.extent(Q) / leaf.extent(Q)) as u64;
         AttentionStagingCount {

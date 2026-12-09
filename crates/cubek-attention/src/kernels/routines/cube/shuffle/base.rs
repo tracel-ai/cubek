@@ -81,7 +81,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(&partitioning.vectorize_space(), vectorization);
     }
 
     /// Nothing of its own: the cube microkernel places the staging and its planes the work.
@@ -93,7 +93,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     ) {
         blueprint.microkernel.estimate(
             &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
+            &blueprint.partitioning.estimate_space(problem),
             grid.planes(),
             estimate,
         );
@@ -269,5 +269,50 @@ mod tests {
         );
         assert_eq!(blueprint.partitioning.stage().extent(S), keys);
         assert_eq!(blueprint.partitioning.cube_space().extent(S), 2048);
+    }
+
+    /// Boxes splitting a single position's group of heads record their key and value sharing on
+    /// `CubeShuffleAttentionRoutine` too: over a group of eight heads, four-row boxes share each
+    /// key head in pairs while eight-row boxes read it alone.
+    #[test]
+    fn boxes_splitting_a_decode_group_share_keys_and_values() {
+        use crate::kernels::QueryDimension;
+        use cubek_microkernel::attention::Q;
+        use cubek_std::microkernel::StreamSharing;
+
+        let hw = devices::rtx_pro_6000();
+        let positions = AttentionRoutineProblem::dense((1, 32, 4), (1, 131_072), (128, 128), F16);
+        let decode = AttentionRoutineProblem {
+            group: 1,
+            seq_q: 8,
+            query_dimension: QueryDimension::GroupHeads,
+            ..positions
+        };
+
+        let mut saw_split = false;
+        let mut saw_whole = false;
+        for settings in CubeShuffleAttentionRoutine::settings(&hw) {
+            let Ok((blueprint, grid)) =
+                CubeShuffleAttentionRoutine::prepare(&hw, &decode, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            CubeShuffleAttentionRoutine::estimate(&decode, &blueprint, &grid, &mut estimate);
+            let rows = blueprint.partitioning.cube_space().extent(Q);
+            let boxes = 8usize.div_ceil(rows) as u64;
+            let expected = StreamSharing::new(boxes, boxes);
+            let staging = estimate.staging.expect("staging should be set");
+            assert_eq!(
+                staging.reads[0].sharing,
+                StreamSharing::UNSHARED,
+                "{settings}"
+            );
+            assert_eq!(staging.reads[1].sharing, expected, "{settings}");
+            assert_eq!(staging.reads[2].sharing, expected, "{settings}");
+            saw_split |= boxes > 1;
+            saw_whole |= boxes == 1;
+        }
+        assert!(saw_split && saw_whole);
     }
 }

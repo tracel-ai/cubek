@@ -176,14 +176,14 @@ impl Routine for PlaneDequantizeMatmulRoutine {
             shared_reads: 0,
             shared_writes: 0,
             operations: (columns * k) as f64,
-            reads: vec![GlobalStream {
-                bytes: read,
-                run_bytes: (read / columns.max(1)) as usize,
-            }],
-            writes: vec![GlobalStream {
-                bytes: columns * k * element,
-                run_bytes: (k * element) as usize,
-            }],
+            reads: vec![GlobalStream::unshared(
+                read,
+                (read / columns.max(1)) as usize,
+            )],
+            writes: vec![GlobalStream::unshared(
+                columns * k * element,
+                (k * element) as usize,
+            )],
             stages: 1,
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,

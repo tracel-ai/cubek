@@ -2,8 +2,8 @@ use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
 };
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead, AttentionWorkItem, B,
-    CacheLines, CacheOrder, D, DV, G, KV, Q, S,
+    AttentionCubeSpace, AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead,
+    AttentionWorkItem, B, CacheLines, CacheOrder, D, DV, G, KV, Q, S,
 };
 use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
@@ -250,7 +250,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     type WorkItem = AttentionWorkItem;
     type Settings = PlaneFragmentAttentionMicrokernelSettings;
     type Operand = AttentionOperand;
-    type CubeSpace = Space;
+    type CubeSpace = AttentionCubeSpace;
 
     const DECLINE: &'static str = "the plane microkernel runs on a cmma instruction, or a 16-bit or \
          e4m3 manual mma whose accumulator the device lays out as its A operand, beside one a whole \
@@ -298,7 +298,11 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     /// and the keys, the value's the values. Its windows of scores and probabilities are its own,
     /// and its drain writes a fragment's row of the output at a time, or a manual fragment's cells
     /// one at a time.
-    fn vectorize(&self, _cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
+    fn vectorize(
+        &self,
+        _cube_space: &AttentionCubeSpace,
+        vectorization: &mut Vectorization<AttentionOperand>,
+    ) {
         let mut score = Vectorization::new();
         self.score.vectorize(&(), &mut score);
         vectorization.restate(score, |operand| match operand {
@@ -334,7 +338,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     fn estimate(
         &self,
         item: &AttentionWorkItem,
-        _cube_space: &Space,
+        _cube_space: &AttentionCubeSpace,
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {

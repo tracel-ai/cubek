@@ -2,8 +2,8 @@ use crate::attention::cube::{
     CubeAttentionMicrokernelSettings, CubeAttentionPlane, CubePlaneLayout, CubePlaneReads,
 };
 use crate::attention::{
-    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
-    AttentionStagingCount, AttentionWorkItem, CacheOrder, G, Q, S,
+    AttentionCacheKind, AttentionCubeSpace, AttentionMicrokernel, AttentionOperand,
+    AttentionOperands, AttentionStagingCount, AttentionWorkItem, CacheOrder, G, Q, S,
 };
 use crate::attention::{B, D, DV, KV};
 use crate::split_keys_merge::SlotShape;
@@ -294,7 +294,7 @@ impl Microkernel for CubeAttentionMicrokernel {
     type WorkItem = AttentionWorkItem;
     type Settings = CubeAttentionMicrokernelSettings;
     type Operand = AttentionOperand;
-    type CubeSpace = Space;
+    type CubeSpace = AttentionCubeSpace;
 
     const DECLINE: &'static str = "the cube attention needs a plane microkernel the device runs";
 
@@ -342,7 +342,11 @@ impl Microkernel for CubeAttentionMicrokernel {
     }
 
     /// Its planes', whose reads its ring copies where it stages them.
-    fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
+    fn vectorize(
+        &self,
+        cube_space: &AttentionCubeSpace,
+        vectorization: &mut Vectorization<AttentionOperand>,
+    ) {
         self.plane.vectorize(cube_space, vectorization);
     }
 
@@ -352,7 +356,7 @@ impl Microkernel for CubeAttentionMicrokernel {
     fn estimate(
         &self,
         item: &AttentionWorkItem,
-        cube_space: &Space,
+        cube_space: &AttentionCubeSpace,
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {

@@ -235,7 +235,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(&partitioning.vectorize_space(), vectorization);
     }
 
     /// Its cubes' microkernel walks each cube's run of the keys and counts each cube's partial
@@ -248,7 +248,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         estimate: &mut KernelEstimate,
     ) {
         let item = problem.work_item();
-        let cube_space = blueprint.partitioning.cube_space();
+        let cube_space = blueprint.partitioning.estimate_space(problem);
         blueprint
             .microkernel
             .estimate(&item, &cube_space, grid.planes(), estimate);
@@ -497,5 +497,97 @@ mod tests {
         assert_eq!(partitioning.cubes_along_keys().get(), 32);
         assert_eq!(partitioning.stage().extent(S), 4);
         assert_eq!(partitioning.cube_space().extent(S), 128);
+    }
+
+    /// Boxes splitting a single position's group of heads record their key and value sharing on
+    /// both hypercube shuffle routines while leaving query, output, and partial streams unshared.
+    #[test]
+    fn boxes_splitting_a_decode_group_share_keys_and_values() {
+        use crate::kernels::QueryDimension;
+        use cubek_microkernel::attention::{AttentionOperands, Q};
+        use cubek_std::microkernel::StreamSharing;
+
+        const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+        let hw = devices::rtx_pro_6000();
+        let positions = AttentionRoutineProblem::dense((1, 32, 8), (1, 131_072), (128, 128), F16);
+        let decode = AttentionRoutineProblem {
+            group: 1,
+            seq_q: 4,
+            query_dimension: QueryDimension::GroupHeads,
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..positions.elements
+            },
+            ..positions
+        };
+
+        let mut saw_rows_2 = false;
+        let mut saw_rows_4 = false;
+        for settings in HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw) {
+            let Ok((blueprint, grid)) =
+                HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            HypercubeLastArrivalShuffleAttentionRoutine::estimate(
+                &decode,
+                &blueprint,
+                &grid,
+                &mut estimate,
+            );
+            let rows = blueprint.partitioning.cube_space().extent(Q);
+            let expected =
+                StreamSharing::new(4usize.div_ceil(rows) as u64, 4usize.div_ceil(rows) as u64);
+            let staging = estimate.staging.expect("staging should be set");
+            assert_eq!(
+                staging.reads[0].sharing,
+                StreamSharing::UNSHARED,
+                "{settings}"
+            );
+            assert_eq!(staging.reads[1].sharing, expected, "{settings}");
+            assert_eq!(staging.reads[2].sharing, expected, "{settings}");
+            assert_eq!(
+                staging.reads[3].sharing,
+                StreamSharing::UNSHARED,
+                "{settings}"
+            );
+            assert_eq!(
+                staging.writes[0].sharing,
+                StreamSharing::UNSHARED,
+                "{settings}"
+            );
+            saw_rows_2 |= rows == 2;
+            saw_rows_4 |= rows == 4;
+        }
+        assert!(saw_rows_2 && saw_rows_4);
+    }
+
+    /// Query positions do not share keys and values under the decode group-head rule.
+    #[test]
+    fn query_positions_leave_key_and_value_streams_unshared() {
+        use cubek_std::microkernel::StreamSharing;
+
+        let hw = devices::rtx_pro_6000();
+        let positions = AttentionRoutineProblem::dense((1, 32, 8), (4, 131_072), (128, 128), F16);
+        for settings in HypercubeShufflePartialAttentionRoutine::settings(&hw) {
+            let Ok((blueprint, grid)) =
+                HypercubeShufflePartialAttentionRoutine::prepare(&hw, &positions, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            HypercubeShufflePartialAttentionRoutine::estimate(
+                &positions,
+                &blueprint,
+                &grid,
+                &mut estimate,
+            );
+            let staging = estimate.staging.expect("staging should be set");
+            for stream in &staging.reads {
+                assert_eq!(stream.sharing, StreamSharing::UNSHARED, "{settings}");
+            }
+        }
     }
 }

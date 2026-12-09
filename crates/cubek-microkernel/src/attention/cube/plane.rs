@@ -2,7 +2,9 @@ use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings,
     PlaneShuffleAttentionMicrokernel, PlaneShuffleAttentionMicrokernelSettings, QueryHolder,
 };
-use crate::attention::{AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder};
+use crate::attention::{
+    AttentionCubeSpace, AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder,
+};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, Vectorization};
 use cubecl::tile::{Levels, Space, StageStorage};
@@ -268,7 +270,7 @@ impl CubeAttentionPlane {
     /// Its accesses' requirements of the operands' widths, its cube covering `cube_space`.
     pub fn vectorize(
         &self,
-        cube_space: &Space,
+        cube_space: &AttentionCubeSpace,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
         match self {
@@ -281,7 +283,7 @@ impl CubeAttentionPlane {
     pub fn estimate(
         &self,
         item: &AttentionWorkItem,
-        cube_space: &Space,
+        cube_space: &AttentionCubeSpace,
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {

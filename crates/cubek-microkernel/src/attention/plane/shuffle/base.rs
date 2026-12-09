@@ -1,10 +1,10 @@
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, CacheOrder, G, Q, S,
+    AttentionCubeSpace, AttentionMicrokernel, AttentionOperand, AttentionOperands,
+    AttentionStagingCount, AttentionWorkItem, CacheOrder, G, Q, S,
 };
 use core::num::NonZeroUsize;
+use cubecl::tile::Levels;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
-use cubecl::tile::{Levels, Space};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -93,7 +93,7 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     type WorkItem = AttentionWorkItem;
     type Settings = PlaneShuffleAttentionMicrokernelSettings;
     type Operand = AttentionOperand;
-    type CubeSpace = Space;
+    type CubeSpace = AttentionCubeSpace;
 
     const DECLINE: &'static str = "the plane shuffle sums a key's partial dots across its team, \
          which needs a plane width the device commits to and its settings' units per key divide, \
@@ -146,7 +146,11 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
 
     /// The query, keys and values lined alike: a unit's line of a row's query meets the same
     /// line of each key, and its line of the row's output sums the same line of each value.
-    fn vectorize(&self, _cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
+    fn vectorize(
+        &self,
+        _cube_space: &AttentionCubeSpace,
+        vectorization: &mut Vectorization<AttentionOperand>,
+    ) {
         for operand in [
             AttentionOperand::Key,
             AttentionOperand::Value,
@@ -164,7 +168,7 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     fn estimate(
         &self,
         item: &AttentionWorkItem,
-        cube_space: &Space,
+        cube_space: &AttentionCubeSpace,
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {

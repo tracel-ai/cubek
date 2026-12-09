@@ -8,8 +8,8 @@ use cubecl::prelude::*;
 use cubecl::tile::Space;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::{
-    AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionVisibility,
-    AttentionWorkItem,
+    AttentionCacheKind, AttentionCubeSpace, AttentionOperand, AttentionOperands, AttentionReading,
+    AttentionVisibility, AttentionWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -69,13 +69,16 @@ impl AttentionLines {
 
     /// The width each operand binds at, `microkernel` stating its accesses over a cube's box
     /// `cube_space`, as a routine resolves them.
-    pub fn widths<M: Microkernel<Operand = AttentionOperand, CubeSpace = Space>>(
+    pub fn widths<M: Microkernel<Operand = AttentionOperand, CubeSpace = AttentionCubeSpace>>(
         &self,
         microkernel: &M,
         cube_space: &Space,
     ) -> AttentionOperands<usize> {
         let mut vectorization = Vectorization::new();
-        microkernel.vectorize(cube_space, &mut vectorization);
+        microkernel.vectorize(
+            &AttentionCubeSpace::unshared(cube_space.clone()),
+            &mut vectorization,
+        );
         self.ceilings.map(|operand, _| {
             self.lines
                 .width(operand, &vectorization, |member| self.ceilings.get(member))

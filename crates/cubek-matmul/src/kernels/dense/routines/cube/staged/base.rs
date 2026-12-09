@@ -707,14 +707,14 @@ pub(crate) fn estimate_in_blocks(
     };
     let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
     {
-        Some(packing) => GlobalStream {
-            bytes: packing.bytes(extent * k) as u64,
-            run_bytes: packing.bytes(run(operand)),
-        },
-        None => GlobalStream {
-            bytes: (extent * k * size(operand)) as u64,
-            run_bytes: run(operand) * size(operand),
-        },
+        Some(packing) => GlobalStream::unshared(
+            packing.bytes(extent * k) as u64,
+            packing.bytes(run(operand)),
+        ),
+        None => GlobalStream::unshared(
+            (extent * k * size(operand)) as u64,
+            run(operand) * size(operand),
+        ),
     };
     estimate.staging = Some(CubeStaging {
         shared_reads: 0,
@@ -724,10 +724,10 @@ pub(crate) fn estimate_in_blocks(
             input(MatmulOperand::Lhs, rows),
             input(MatmulOperand::Rhs, columns),
         ],
-        writes: vec![GlobalStream {
-            bytes: (rows * columns * size(MatmulOperand::Out)) as u64,
-            run_bytes: columns * size(MatmulOperand::Out),
-        }],
+        writes: vec![GlobalStream::unshared(
+            (rows * columns * size(MatmulOperand::Out)) as u64,
+            columns * size(MatmulOperand::Out),
+        )],
         // The stage spans every plane along `K`'s blocks already.
         stages: k.div_ceil(stage_depth) as u64,
         slot_count: ring.slot_count as u32,

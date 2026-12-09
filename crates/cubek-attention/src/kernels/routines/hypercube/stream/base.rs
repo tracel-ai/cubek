@@ -143,7 +143,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         vectorization.require(VectorRequirement::Elementwise {
             operand: AttentionOperand::Out,
         });
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(&partitioning.vectorize_space(), vectorization);
     }
 
     /// Its cubes' microkernel's, over one cube's run as if it were one box's keys: a run reads as
@@ -161,12 +161,17 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         let boxes = problem.batch * problem.num_kv_heads * partitioning.boxes();
         let line = boxes * problem.seq_kv.div_ceil(step);
         let run = line.div_ceil(partitioning.cubes()) * step;
-        let run_space = Space::new(
-            &cube
-                .extents()
-                .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
-                .collect::<Vec<_>>(),
-        );
+        let run_space = cubek_microkernel::attention::AttentionCubeSpace {
+            space: Space::new(
+                &cube
+                    .extents()
+                    .map(|(dimension, extent)| {
+                        (dimension, if dimension == S { run } else { extent })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            sharing: partitioning.operand_sharing(problem),
+        };
         blueprint
             .microkernel
             .estimate(&problem.work_item(), &run_space, grid.planes(), estimate);

@@ -1,9 +1,11 @@
+use crate::kernels::{AttentionRoutineProblem, QueryDimension};
 use core::num::NonZeroUsize;
 use cubecl::tile::{
     Dimension, Levels, Partitioning, Space,
     space::{ComputeScope, Coverage, PlaneOrder, UnitCube},
 };
-use cubek_microkernel::attention::{B, G, KV, Q, S};
+use cubek_microkernel::attention::{AttentionCubeSpace, AttentionOperands, B, G, KV, Q, S};
+use cubek_std::microkernel::StreamSharing;
 
 /// How a routine of this kind places its microkernel's work items over a problem: cubes for
 /// every box of queries and heads of the group, one batch and key head each, and inside the
@@ -284,6 +286,46 @@ impl AttentionPartitioning {
                 .with_dynamic(&[B, KV, Q, S]),
             self.partitioning.levels().to_vec(),
         )
+    }
+
+    /// How the launch's cubes share each operand of `problem`: when `Q` walks a single position's
+    /// group of heads, the boxes splitting that group read the same key head's keys and values,
+    /// adjacent along the grid's `X` axis.
+    pub fn operand_sharing(
+        &self,
+        problem: &AttentionRoutineProblem,
+    ) -> AttentionOperands<StreamSharing> {
+        let shared = match problem.query_dimension {
+            QueryDimension::GroupHeads => {
+                let boxes = problem.seq_q.div_ceil(self.cube_space.extent(Q)).max(1) as u64;
+                let span = match self.key_cubes {
+                    KeyCubes::EveryBox(_) => boxes,
+                    KeyCubes::Line(cubes) => cubes.get() as u64,
+                };
+                StreamSharing::new(boxes, span)
+            }
+            QueryDimension::Positions => StreamSharing::UNSHARED,
+        };
+        AttentionOperands {
+            query: StreamSharing::UNSHARED,
+            key: shared,
+            value: shared,
+            out: StreamSharing::UNSHARED,
+        }
+    }
+
+    /// One cube's box of `problem` together with how the launch's other cubes share each operand
+    /// with it, as an attention microkernel's `estimate` takes it.
+    pub fn estimate_space(&self, problem: &AttentionRoutineProblem) -> AttentionCubeSpace {
+        AttentionCubeSpace {
+            space: self.cube_space.clone(),
+            sharing: self.operand_sharing(problem),
+        }
+    }
+
+    /// One cube's box without operand sharing, as vectorization takes it.
+    pub fn vectorize_space(&self) -> AttentionCubeSpace {
+        AttentionCubeSpace::unshared(self.cube_space.clone())
     }
 
     /// The tile DSL's partitioning, for what it reads of it: the launch and the binding.

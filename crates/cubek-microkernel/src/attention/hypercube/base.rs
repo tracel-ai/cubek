@@ -1,13 +1,13 @@
 use crate::attention::cube::{CubeAttentionMicrokernel, CubePlaneReads};
 use crate::attention::hypercube::HypercubeAttentionMicrokernelSettings;
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, G, Q,
+    AttentionCubeSpace, AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, G, Q,
 };
 use crate::split_keys_merge::SlotShape;
 use crate::split_keys_merge::hypercube::HypercubeMergeShape;
 use core::num::NonZeroUsize;
+use cubecl::tile::StageStorage;
 use cubecl::tile::launch::Vectorization;
-use cubecl::tile::{Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel};
 
@@ -32,7 +32,7 @@ impl Microkernel for HypercubeAttentionMicrokernel {
     type WorkItem = AttentionWorkItem;
     type Settings = HypercubeAttentionMicrokernelSettings;
     type Operand = AttentionOperand;
-    type CubeSpace = Space;
+    type CubeSpace = AttentionCubeSpace;
 
     const DECLINE: &'static str = "the hypercube attention needs a cube microkernel the device \
          runs and a plane width the device commits to; cubes that stage hold one plane along the \
@@ -66,7 +66,11 @@ impl Microkernel for HypercubeAttentionMicrokernel {
     }
 
     /// Its cube's: the slots and the output are written whole lines at a time.
-    fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
+    fn vectorize(
+        &self,
+        cube_space: &AttentionCubeSpace,
+        vectorization: &mut Vectorization<AttentionOperand>,
+    ) {
         self.cube.vectorize(cube_space, vectorization);
     }
 
@@ -76,7 +80,7 @@ impl Microkernel for HypercubeAttentionMicrokernel {
     fn estimate(
         &self,
         item: &AttentionWorkItem,
-        cube_space: &Space,
+        cube_space: &AttentionCubeSpace,
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
@@ -90,13 +94,16 @@ impl Microkernel for HypercubeAttentionMicrokernel {
 impl HypercubeAttentionMicrokernel {
     /// Global stream of one cube's partial for its box: `rows` of `val_dim` elements plus max and
     /// sum, in the accumulator format.
-    pub fn partial_stream(item: &AttentionWorkItem, cube_space: &Space) -> GlobalStream {
+    pub fn partial_stream(
+        item: &AttentionWorkItem,
+        cube_space: &AttentionCubeSpace,
+    ) -> GlobalStream {
         let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
         let size = item.sum.size();
-        GlobalStream {
-            bytes: rows * (item.val_dim as u64 + 2) * size as u64,
-            run_bytes: item.val_dim * size,
-        }
+        GlobalStream::unshared(
+            rows * (item.val_dim as u64 + 2) * size as u64,
+            item.val_dim * size,
+        )
     }
     /// Bytes of shared memory one cube holds on `hw`, its stages held as `storage`: what its cube
     /// walks with, then what its planes leave their slots through, in the bytes the walk's stages

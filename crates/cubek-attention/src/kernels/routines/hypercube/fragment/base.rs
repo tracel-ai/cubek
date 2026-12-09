@@ -95,7 +95,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(&partitioning.vectorize_space(), vectorization);
     }
 
     /// Nothing of its own: its cubes' microkernel walks each cube's run of the keys and counts
@@ -108,7 +108,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     ) {
         blueprint.microkernel.estimate(
             &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
+            &blueprint.partitioning.estimate_space(problem),
             grid.planes(),
             estimate,
         );

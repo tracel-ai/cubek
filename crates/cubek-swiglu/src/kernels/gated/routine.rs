@@ -204,10 +204,10 @@ impl Routine for CubeStagedGatedProductRoutine {
         if let [_, rhs] = staging.reads.as_mut_slice() {
             rhs.bytes *= roles as u64;
         }
-        staging.writes = vec![GlobalStream {
-            bytes: rows * (columns * size) as u64,
-            run_bytes: columns * size,
-        }];
+        staging.writes = vec![GlobalStream::unshared(
+            rows * (columns * size) as u64,
+            columns * size,
+        )];
     }
 }
 

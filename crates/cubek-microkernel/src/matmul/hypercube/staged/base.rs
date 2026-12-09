@@ -224,10 +224,10 @@ impl HypercubeStagedMicrokernel {
             return;
         };
         let size = item.sum.size();
-        let carry = GlobalStream {
-            bytes: cells * size as u64,
-            run_bytes: self.cube.plane.tile_extent(self.cube.plane.dimensions.n) * size,
-        };
+        let carry = GlobalStream::unshared(
+            cells * size as u64,
+            self.cube.plane.tile_extent(self.cube.plane.dimensions.n) * size,
+        );
         staging.reads.push(carry);
         staging.writes.push(carry);
     }

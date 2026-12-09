@@ -82,10 +82,10 @@ impl MatmulStagingCount {
         let boxes = self.boxes(cube_space);
         let stream = |operand: MatmulOperand| {
             let size = item.elements.get(operand).size();
-            GlobalStream {
-                bytes: self.readers.get(operand) * boxes.get(operand) * size as u64,
-                run_bytes: self.runs.get(operand) * size,
-            }
+            GlobalStream::unshared(
+                self.readers.get(operand) * boxes.get(operand) * size as u64,
+                self.runs.get(operand) * size,
+            )
         };
         let reads = vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)];
         let writes = vec![stream(MatmulOperand::Out)];

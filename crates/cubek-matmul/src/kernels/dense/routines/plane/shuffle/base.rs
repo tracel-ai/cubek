@@ -233,10 +233,7 @@ impl PlaneShuffleMatmulRoutine {
         let k_per_stage = leaf.extent(K) * microkernel.units_along_k;
         let stream = |operand: MatmulOperand, elements: u64, run: u64| {
             let size = item.elements.get(operand).size() as u64;
-            GlobalStream {
-                bytes: elements * size,
-                run_bytes: (run * size) as usize,
-            }
+            GlobalStream::unshared(elements * size, (run * size) as usize)
         };
         // A col rhs's run is a column down all of `K`; a row rhs's, one plane's columns.
         let rhs_run = match microkernel.orders.rhs {
@@ -293,19 +290,16 @@ impl PlaneShuffleMatmulRoutine {
             shared_writes: 0,
             operations: 2.0 * (rows * columns * k) as f64,
             reads: vec![
-                GlobalStream {
-                    bytes: groups * rows * k * size(MatmulOperand::Lhs),
-                    run_bytes: (k * size(MatmulOperand::Lhs)) as usize,
-                },
-                GlobalStream {
-                    bytes: rhs,
-                    run_bytes: (rhs / columns.max(1)) as usize,
-                },
+                GlobalStream::unshared(
+                    groups * rows * k * size(MatmulOperand::Lhs),
+                    (k * size(MatmulOperand::Lhs)) as usize,
+                ),
+                GlobalStream::unshared(rhs, (rhs / columns.max(1)) as usize),
             ],
-            writes: vec![GlobalStream {
-                bytes: rows * columns * size(MatmulOperand::Out),
-                run_bytes: (box_columns * size(MatmulOperand::Out)) as usize,
-            }],
+            writes: vec![GlobalStream::unshared(
+                rows * columns * size(MatmulOperand::Out),
+                (box_columns * size(MatmulOperand::Out)) as usize,
+            )],
             stages: k.div_ceil(step_k) * walks,
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,

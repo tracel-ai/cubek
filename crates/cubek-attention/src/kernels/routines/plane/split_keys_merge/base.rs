@@ -88,14 +88,11 @@ impl PlaneSplitKeysMergeRoutine {
                 shared_reads: 0,
                 shared_writes: 0,
                 operations: ops,
-                reads: vec![GlobalStream {
-                    bytes: read_bytes,
-                    run_bytes: (val_dim * sum_size) as usize,
-                }],
-                writes: vec![GlobalStream {
-                    bytes: write_bytes,
-                    run_bytes: write_bytes as usize,
-                }],
+                reads: vec![GlobalStream::unshared(
+                    read_bytes,
+                    (val_dim * sum_size) as usize,
+                )],
+                writes: vec![GlobalStream::unshared(write_bytes, write_bytes as usize)],
                 stages: splits.max(1),
                 slot_count: 1,
                 pipelining: Pipelining::SINGLE,

@@ -325,12 +325,10 @@ impl WalkCount {
                 Some(&(_, step)) => step,
                 None => self.owner.extent(innermost),
             };
-            GlobalStream {
-                bytes: share(
-                    stream.movers * box_elements(&self.owner, stream.operand) * size as u64,
-                ),
-                run_bytes: run * size,
-            }
+            GlobalStream::unshared(
+                share(stream.movers * box_elements(&self.owner, stream.operand) * size as u64),
+                run * size,
+            )
         };
         let reads: Vec<GlobalStream> = self.reads.iter().map(stream).collect();
         let stages = self.stages();
