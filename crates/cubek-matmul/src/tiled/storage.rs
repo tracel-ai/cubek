@@ -512,7 +512,9 @@ pub fn untile_into(
 }
 
 /// The relayout both directions share: a space over the named dimensions (and one cell of each
-/// batch) cut by one level, the outermost stored tile, a cube of one plane per tile.
+/// batch) cut by one level, the outermost stored tile, a cube of one plane per tile. A launch grid
+/// cuts three dimensions, so past three named ones every cube holds the leading ones whole, as a
+/// weight's roles are ([`TileOrder::values_dimensions`]).
 struct Relayout {
     /// The batch dims ahead of the named dimensions, plain and coarsest.
     batches: Vec<usize>,
@@ -584,8 +586,18 @@ impl Relayout {
             .filter(|&(_, b)| b > 1)
             .collect();
         let space = Space::new(&batch.iter().chain(extents).copied().collect::<Vec<_>>());
-        let level = Levels::leaf(tiles)
-            .cubes(&named)
+        let held_whole = named.len().saturating_sub(3);
+        let leaf: Vec<(Dimension, usize)> = extents
+            .iter()
+            .zip(tiles)
+            .enumerate()
+            .map(|(at, (&(dimension, extent), &(_, tile)))| match at < held_whole {
+                true => (dimension, extent),
+                false => (dimension, tile),
+            })
+            .collect();
+        let level = Levels::leaf(&leaf)
+            .cubes(&named[held_whole..])
             .batches(&batch.iter().map(|&(a, _)| a).collect::<Vec<_>>())
             .build()
             .remove(0);
