@@ -547,6 +547,7 @@ mod tests {
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
+    use cubecl::features::TypeUsage;
     use cubecl::ir::FloatKind;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
@@ -558,10 +559,16 @@ mod tests {
     /// A named reading reads each side as stored or at the query's element, the values widened
     /// wherever the keys are: an `f16` query over an `e4m3` cache in pages may read it as
     /// stored, its values widened, or both sides widened, never its keys widened alone, and a
-    /// packed cache at no named reading.
+    /// packed cache at no named reading. A device that cannot store `e4m3` declines the cache
+    /// before any reading, so there the test has nothing to check.
     #[test]
     fn a_named_reading_widens_the_values_wherever_the_keys_are() {
         let client: Client = cubecl::test_device().client();
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let features = &client.properties().features;
+        if !features.type_usage(e4m3).contains(TypeUsage::Buffer) {
+            return;
+        }
         let tensor = |shape: &[usize], element: ElemType| {
             PlainTensor::of_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
@@ -575,7 +582,6 @@ mod tests {
             f32::elem_type_native(),
             u32::elem_type_native(),
         );
-        let e4m3 = ElemType::Float(FloatKind::E4M3);
         let dense = || AttentionQueries::Dense {
             query: tensor(&[1, 4, 3, 8], f16),
             lengths: tensor(&[1], u32),
