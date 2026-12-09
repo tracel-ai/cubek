@@ -127,17 +127,14 @@ impl PlaneFragmentAttentionMicrokernel {
         }
     }
 
-    /// Octaves the softmax raises the probabilities by before they are cast to the values'
-    /// element ([`OnlineSoftmax::with_raised_probabilities`](cubecl::tile::ops::softmax::OnlineSoftmax::with_raised_probabilities)).
+    /// Whether the softmax raises the probabilities by its whole headroom before they are cast to
+    /// the values' element ([`OnlineSoftmax::with_raised_probabilities`](cubecl::tile::ops::softmax::OnlineSoftmax::with_raised_probabilities)).
     /// Many of a long row's probabilities fall under `e4m3`'s smallest value, `2^-9`: cast to zero
     /// while the softmax's sum still counts them, they would take their share of the output with
-    /// them. At `e4m3` the whole headroom goes to raising them, so the max follows every rise. A
-    /// 16-bit element reaches far further under 1, and its headroom is left for the max to lag.
-    pub fn raised_probability_octaves(&self) -> u32 {
-        match self.read.value {
-            ElemType::Float(FloatKind::E4M3) => E4M3_HEADROOM_OCTAVES,
-            _ => 0,
-        }
+    /// them. A 16-bit element reaches far further under 1, and its headroom is left for the max to
+    /// lag.
+    pub fn raises_probabilities(&self) -> bool {
+        matches!(self.read.value, ElemType::Float(FloatKind::E4M3))
     }
 
     /// 32-bit registers one unit keeps the softmax's running max and sum in, beside its share of

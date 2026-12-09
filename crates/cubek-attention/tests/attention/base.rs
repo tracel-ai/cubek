@@ -284,8 +284,8 @@ impl AttentionCase {
     /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, in `[-1, 1)` and
     /// not periodic in any extent a case uses, each rounded to the element it is stored in. Under
     /// a sink, every query's first dim is 1 and only the first key's is not 0, which sets that
-    /// key's score [`sink_octaves`](Self::sink_octaves) above the others', and every value is
-    /// raised by 1.
+    /// key's score about [`sink_octaves`](Self::sink_octaves) above the others', as the key's
+    /// element rounds it and the other dims vary, and every value is raised by 1.
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
         let sink = self
             .sink_octaves

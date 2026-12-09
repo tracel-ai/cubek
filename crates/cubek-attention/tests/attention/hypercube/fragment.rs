@@ -4,7 +4,9 @@
 use cubek_attention::kernels::HypercubeFragmentPartialAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR};
+use crate::attention::{
+    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+};
 
 /// The routine's lead, merged, on every prompt case.
 #[test]
@@ -34,6 +36,20 @@ fn every_hypercube_fragment_microkernel_reads_every_fp8_cache() {
         .into_iter()
         .filter(|settings| settings.cubes_along_keys.get() == 8);
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_FP8));
+}
+
+/// Every microkernel setting the routine lists, on eight cubes a box, over an `e4m3` cache whose
+/// first key draws every query's score far above the others', as a model's attention sink does:
+/// the cube holding it raises the others' probabilities before it casts them to `e4m3`, and the
+/// merge reads its partial under the max it placed.
+#[test]
+fn every_hypercube_fragment_microkernel_keeps_the_weight_beside_an_fp8_sink() {
+    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    let eight_cubes = forward
+        .settings()
+        .into_iter()
+        .filter(|settings| settings.cubes_along_keys.get() == 8);
+    forward.check(forward.at(eight_cubes, &[PROMPT_SUNK_FP8]));
 }
 
 /// Every microkernel setting the routine lists, on eight cubes a box, over a cache quantized per
