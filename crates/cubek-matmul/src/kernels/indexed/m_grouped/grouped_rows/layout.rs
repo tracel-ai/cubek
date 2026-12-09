@@ -213,6 +213,12 @@ impl GroupedRows {
     /// On `both` grouping other rows than this layout, or a width that is not
     /// two halves.
     pub fn gate(&self, both: &PaddedRows) -> TensorHandle {
+        self.gate_clamped(both, None)
+    }
+
+    /// [`gate`](Self::gate), optionally clamping `gate <= limit` and `up in [-limit, limit]`
+    /// before computing `silu(gate) * up`.
+    pub fn gate_clamped(&self, both: &PaddedRows, limit: Option<f32>) -> TensorHandle {
         let from = both.layout();
         assert_eq!(from.rows, self.rows, "both layouts group the same rows");
         let rows = PlainTensor::of_handle(both.rows().clone()).into_contiguous(&self.client);
@@ -224,6 +230,10 @@ impl GroupedRows {
         let half = width / 2;
         let gated = self.output([self.padded_rows(), half], rows.elem);
         let flat = FlatLaunch::new(&self.client, rows.elem, [self.padded_rows(), half]);
+        let (clamped, limit_val) = match limit {
+            Some(l) if l.is_finite() => (true, l),
+            _ => (false, 0.0f32),
+        };
         gate_rows::launch(
             &self.client,
             flat.count,
@@ -236,6 +246,8 @@ impl GroupedRows {
             self.sources.clone().binding().into_tensor_arg(),
             from.starts.clone().binding().into_tensor_arg(),
             self.rows as u32,
+            limit_val,
+            clamped,
             self.align,
             from.align,
             rows.elem,

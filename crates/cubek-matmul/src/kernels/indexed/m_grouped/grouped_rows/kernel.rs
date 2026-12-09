@@ -189,6 +189,8 @@ pub fn gate_rows<F: Float, N: Size>(
     sources: &Tensor<u32>,
     from_starts: &Tensor<u32>,
     rows: u32,
+    limit: f32,
+    #[comptime] clamped: bool,
     #[comptime] align: usize,
     #[comptime] from_align: usize,
     #[define(F)] _dtype: ElemType,
@@ -216,8 +218,12 @@ pub fn gate_rows<F: Float, N: Size>(
 
         #[unroll]
         for lane in 0..gated.vector_size() {
-            let g = f32::cast_from(gate.extract(lane));
-            let u = f32::cast_from(up.extract(lane));
+            let mut g = f32::cast_from(gate.extract(lane));
+            let mut u = f32::cast_from(up.extract(lane));
+            if comptime!(clamped) {
+                g = min(g, limit);
+                u = min(max(u, -limit), limit);
+            }
             out.insert(lane, F::cast_from(g / (1.0 + (-g).exp()) * u));
         }
     }

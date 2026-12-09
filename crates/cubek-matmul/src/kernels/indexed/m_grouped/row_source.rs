@@ -22,6 +22,9 @@ pub enum MGroupedRowSource {
     /// `silu(gate) · up` of another grouped product's `[gate | up]` output, `2 · k` wide and padded
     /// to its own tiles, over the same groups.
     Gated(PaddedRows),
+    /// `silu(min(gate, limit)) · clamp(up, -limit, limit)` of another grouped product's
+    /// `[gate | up]` output.
+    ClampedGated { both: PaddedRows, limit: f32 },
 }
 
 /// Which [`MGroupedRowSource`] a product pads: a launch that gathers or gates its rows as it pads
@@ -48,7 +51,7 @@ impl MGroupedRowSource {
         match self {
             Self::Sorted(rows) => rows.shape()[0],
             Self::Routed { sort, .. } => sort.route_at_place.shape().num_elements(),
-            Self::Gated(both) => both.layout().rows(),
+            Self::Gated(both) | Self::ClampedGated { both, .. } => both.layout().rows(),
         }
     }
 
@@ -57,7 +60,7 @@ impl MGroupedRowSource {
         match self {
             Self::Sorted(rows) => rows.shape()[1],
             Self::Routed { tokens, .. } => tokens.shape()[1],
-            Self::Gated(both) => both.rows().shape()[1] / 2,
+            Self::Gated(both) | Self::ClampedGated { both, .. } => both.rows().shape()[1] / 2,
         }
     }
 
@@ -66,7 +69,7 @@ impl MGroupedRowSource {
         match self {
             Self::Sorted(_) => MGroupedRowSourceKind::Sorted,
             Self::Routed { .. } => MGroupedRowSourceKind::Routed,
-            Self::Gated(_) => MGroupedRowSourceKind::Gated,
+            Self::Gated(_) | Self::ClampedGated { .. } => MGroupedRowSourceKind::Gated,
         }
     }
 
@@ -75,7 +78,9 @@ impl MGroupedRowSource {
         match self {
             Self::Sorted(rows) => rows.clone(),
             Self::Routed { tokens, .. } => tokens.clone(),
-            Self::Gated(both) => PlainTensor::of_handle(both.rows().clone()),
+            Self::Gated(both) | Self::ClampedGated { both, .. } => {
+                PlainTensor::of_handle(both.rows().clone())
+            }
         }
     }
 
@@ -87,6 +92,7 @@ impl MGroupedRowSource {
             Self::Sorted(rows) => layout.pad(rows),
             Self::Routed { tokens, sort } => layout.pad_routes(tokens, sort),
             Self::Gated(both) => layout.gate(&both),
+            Self::ClampedGated { both, limit } => layout.gate_clamped(&both, Some(limit)),
         };
         PaddedRows::new(rows, layout)
     }
