@@ -62,8 +62,12 @@ mod tests {
             padding: 1,
             dilation: 1,
         };
-        ConvRoles::of(operation, ConvGrouping::from_group_count(groups), &[window, window])
-            .expect("a served operation")
+        ConvRoles::of(
+            operation,
+            ConvGrouping::from_group_count(groups),
+            &[window, window],
+        )
+        .expect("a served operation")
     }
 
     /// A flattened grouped convolution goes across its groups, which the weight lies along too:
