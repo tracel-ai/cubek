@@ -52,8 +52,8 @@ pub(crate) struct AttentionCase {
     /// `Some(e)` draws the first key as a model's attention sink: every query's score at it lies
     /// about `e · ln 2` above its others', whose probabilities fall about `2^-e` under its own and,
     /// where the keys are many, still hold a large share of the row's weight together. The sink's
-    /// value is zero, as a model's sink's is near it, and the others' lie in `[0, 2)`, so the
-    /// output is what that share carries. `None` where the scores lie close.
+    /// value is near zero, as a model's sink's is, and the others' lie in `[0, 2)`, so the output
+    /// is what that share carries. `None` where the scores lie close.
     pub sink_exponent: Option<u32>,
 }
 
@@ -289,8 +289,8 @@ impl AttentionCase {
     /// element it is stored in: no two positions, heads, pages or batches of an input hold the
     /// same numbers, so a routine that reads the wrong one is caught. Under a sink, every query's
     /// first dim is 1 and the first key's is `e · ln 2` over the score's scale, as the key's
-    /// element rounds it, and the first key's value is 0 while every other value is its draw plus 1
-    /// ([`sink_exponent`](Self::sink_exponent)).
+    /// element rounds it, and the first key's value is its draw over 64 while every other value is
+    /// its draw plus 1 ([`sink_exponent`](Self::sink_exponent)).
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
         let sink = self
             .sink_exponent
@@ -336,7 +336,7 @@ impl AttentionCase {
                 3,
                 self.values,
                 &|position, _, value| match (sink, position) {
-                    (Some(_), 0) => 0.,
+                    (Some(_), 0) => value / 64.,
                     (Some(_), _) => value + 1.,
                     (None, _) => value,
                 },

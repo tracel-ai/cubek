@@ -345,7 +345,11 @@ mod tests {
 
     #[test]
     fn an_element_with_no_range_keeps_the_probabilities_unscaled() {
-        let words = AttentionRead::all(ElemType::UInt(cubecl::ir::UIntKind::U32));
-        assert_eq!(words.probability_scale_exponent(F32), 0);
+        let word = ElemType::UInt(cubecl::ir::UIntKind::U32);
+        assert_eq!(AttentionRead::all(word).probability_scale_exponent(F32), 0);
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(word),
+            0
+        );
     }
 }
