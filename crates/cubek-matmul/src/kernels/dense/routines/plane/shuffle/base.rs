@@ -124,16 +124,37 @@ impl PlaneShuffleMatmulRoutine {
     /// ([`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED)), then the settings measured best, or
     /// within five percent of it, on the Qwen3-4B projections at one, four and eight rows on an
     /// RTX PRO 6000, the rhs in rows and in tile order: each a count of steps and of rows a unit
-    /// ([`PlaneShuffleMicrokernelSettings::stepping`]) on a count of planes a cube. What the
-    /// packed few-rows table races, and what a caller naming the routine and no setting runs
-    /// against a packed rhs, in this order.
-    pub fn packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
+    /// ([`PlaneShuffleMicrokernelSettings::stepping`]) on a count of planes a cube. On a
+    /// single-unit-plane device (CPU), also races full-cube-planes variants — including `by_block`
+    /// steps that shrink the per-step working set to avoid register spilling on narrow-SIMD CPUs —
+    /// so every core in a cube participates. What the packed few-rows table races, and what a
+    /// caller naming the routine and no setting runs against a packed rhs, in this order.
+    pub fn packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
         use PlaneShuffleMicrokernelSettings as Block;
         let on = |microkernel, planes| PlaneShuffleMatmulRoutineSettings {
             microkernel,
             planes: NonZeroUsize::new(planes).unwrap(),
             planes_per_worker: None,
         };
+        if hw.plane_size() == Ok(1) {
+            let full = hw.full_cube_planes();
+            let mut settings = vec![PlaneShuffleMatmulRoutineSettings::PACKED];
+            for microkernel in [
+                Block::stepping(1, None),
+                Block::stepping(2, None),
+                Block::stepping(4, None),
+                Block::stepping(4, Some(2)),
+                Block::stepping(1, None).by_block(),
+                Block::stepping(2, None).by_block(),
+                Block::stepping(4, None).by_block(),
+            ] {
+                let candidate = on(microkernel, full);
+                if !settings.contains(&candidate) {
+                    settings.push(candidate);
+                }
+            }
+            return settings;
+        }
         vec![
             PlaneShuffleMatmulRoutineSettings::PACKED,
             PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT,
@@ -150,12 +171,17 @@ impl PlaneShuffleMatmulRoutine {
     /// time ([`by_block`](PlaneShuffleMicrokernelSettings::by_block)), which close a `K` that is
     /// no whole number of words of scales, a tensor-parallel slice of an expert. What the routed
     /// and m-grouped products race, so the dense packed tables never pay the by-block tuning.
-    pub fn indexed_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
-        let by_block = [
+    pub fn indexed_packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        let mut settings = Self::packed_settings(hw);
+        for candidate in [
             PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
             PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
-        ];
-        [Self::packed_settings(), by_block.to_vec()].concat()
+        ] {
+            if !settings.contains(&candidate) {
+                settings.push(candidate);
+            }
+        }
+        settings
     }
 
     /// Whether `settings` sizes a plane against `problem`'s packed rhs on a device committing to
@@ -509,7 +535,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let settings = match problem.inputs.rhs.packing() {
-            Some(_) => Self::packed_settings(),
+            Some(_) => Self::packed_settings(hw),
             None => Self::settings(hw),
         };
         let mut declined = ROUTINE_LISTS_NO_SETTING;
@@ -860,14 +886,24 @@ mod tests {
         packed(m, 4096, 4096, K, QuantValue::Q4S)
     }
 
-    /// The packed lead leads the packed settings and no setting is listed twice.
+    /// The packed lead leads the packed settings and no setting is listed twice on any device.
     #[test]
     fn the_packed_lead_leads_and_no_packed_setting_repeats() {
-        let settings = PlaneShuffleMatmulRoutine::packed_settings();
-        assert_eq!(settings[0], PlaneShuffleMatmulRoutineSettings::PACKED);
-        let names: std::collections::HashSet<_> =
-            settings.iter().map(ToString::to_string).collect();
-        assert_eq!(names.len(), settings.len());
+        for hw in committed() {
+            let settings = PlaneShuffleMatmulRoutine::packed_settings(&hw);
+            assert_eq!(settings[0], PlaneShuffleMatmulRoutineSettings::PACKED);
+            let names: std::collections::HashSet<_> =
+                settings.iter().map(ToString::to_string).collect();
+            assert_eq!(names.len(), settings.len(), "{hw:?}");
+        }
+        let cpu = devices::cpu_12();
+        let cpu_settings = PlaneShuffleMatmulRoutine::packed_settings(&cpu);
+        assert!(
+            cpu_settings
+                .iter()
+                .any(|s| s.planes.get() == cpu.full_cube_planes() && s.microkernel.by_block),
+            "single-unit-plane hardware should race full-cube by_block packed settings"
+        );
     }
 
     /// Every setting prepares wherever the device commits to a plane width, one tile only where
@@ -879,7 +915,7 @@ mod tests {
             .into_iter()
             .chain([devices::wgpu_no_subgroups(), devices::rdna_range()])
         {
-            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings() {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
                 match (
                     PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings),
                     hw.plane_size().is_ok()
@@ -910,7 +946,7 @@ mod tests {
         ];
         for hw in committed() {
             for problem in &problems {
-                for settings in PlaneShuffleMatmulRoutine::packed_settings()
+                for settings in PlaneShuffleMatmulRoutine::packed_settings(&hw)
                     .into_iter()
                     .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, problem))
                 {

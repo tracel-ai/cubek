@@ -248,7 +248,7 @@ mod tests {
         let hw = devices::strix_halo();
         let candidate = MatmulPackedCandidate::of(
             PlaneShuffleMatmulRoutine,
-            PlaneShuffleMatmulRoutine::packed_settings(),
+            PlaneShuffleMatmulRoutine::packed_settings(&hw),
             &hw,
         )
         .swap_remove(0);
@@ -269,7 +269,7 @@ mod tests {
         let hw = devices::strix_halo();
         let candidate = MatmulPackedCandidate::of(
             PlaneShuffleMatmulRoutine,
-            PlaneShuffleMatmulRoutine::packed_settings(),
+            PlaneShuffleMatmulRoutine::packed_settings(&hw),
             &hw,
         )
         .swap_remove(0);
@@ -281,7 +281,7 @@ mod tests {
         let hw = devices::wgpu_no_subgroups();
         let candidate = MatmulPackedCandidate::of(
             PlaneShuffleMatmulRoutine,
-            PlaneShuffleMatmulRoutine::packed_settings(),
+            PlaneShuffleMatmulRoutine::packed_settings(&hw),
             &hw,
         )
         .swap_remove(0);

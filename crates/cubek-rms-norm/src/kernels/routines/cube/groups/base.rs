@@ -77,20 +77,23 @@ impl Routine for CubeGroupsRmsNormRoutine {
     /// The default, then each of its microkernel's smaller groups
     /// ([`CubeGroupsRmsNormMicrokernel::settings`]), more of them a cube, and last one unit owning
     /// one row in a cube of its own: the fewest units a launch spawns, for a row too short to
-    /// repay waking more, as a CPU's threads are woken a launch.
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+    /// repay waking more, as a CPU's threads are woken a launch. Settings whose target group size
+    /// exceeds the hardware's cube unit limit (beyond the default) are omitted so autotune does
+    /// not measure identical clamped launches twice.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         use CubeGroupsRmsNormMicrokernelSettings as Group;
+        let max_units = hw.properties.hardware.max_units_per_cube as usize;
         let on = |microkernel, groups| Self::Settings {
             microkernel,
             groups: NonZeroUsize::new(groups).unwrap(),
         };
-        vec![
-            Self::Settings::DEFAULT,
-            on(Group::new(64), 4),
-            on(Group::new(16), 16),
-            on(Group::new(1), 64),
-            on(Group::new(1), 1),
-        ]
+        let mut settings = vec![Self::Settings::DEFAULT];
+        for (units, groups) in [(64, 4), (16, 16), (1, 64), (1, 1)] {
+            if units == 1 || units < max_units {
+                settings.push(on(Group::new(units), groups));
+            }
+        }
+        settings
     }
 
     /// Nothing of its own: it walks cubes and groups, and its microkernel makes every access.
@@ -305,14 +308,26 @@ mod tests {
         assert_eq!(blueprint.width, 1);
     }
 
-    /// The default leads the list and no setting is listed twice.
+    /// The default leads the list and no setting is listed twice; on hardware with a smaller cube
+    /// unit ceiling, settings whose target exceeds that ceiling are omitted rather than duplicated
+    /// after clamping.
     #[test]
     fn the_default_leads_and_no_setting_repeats() {
-        let settings = CubeGroupsRmsNormRoutine::settings(&devices::strix_halo());
-        assert_eq!(settings[0], CubeGroupsRmsNormRoutineSettings::DEFAULT);
-        let names: std::collections::HashSet<_> =
-            settings.iter().map(ToString::to_string).collect();
-        assert_eq!(names.len(), settings.len());
+        for hw in [devices::strix_halo(), devices::cpu_12()] {
+            let settings = CubeGroupsRmsNormRoutine::settings(&hw);
+            assert_eq!(settings[0], CubeGroupsRmsNormRoutineSettings::DEFAULT);
+            let names: std::collections::HashSet<_> =
+                settings.iter().map(ToString::to_string).collect();
+            assert_eq!(names.len(), settings.len(), "{hw:?}");
+        }
+        let cpu = devices::cpu_12();
+        let cpu_settings = CubeGroupsRmsNormRoutine::settings(&cpu);
+        assert!(
+            cpu_settings.iter().skip(1).all(|s| {
+                s.microkernel.units.get() < cpu.properties.hardware.max_units_per_cube as usize
+            }),
+            "non-default CPU settings should stay below max_units_per_cube"
+        );
     }
 
     /// Under a packed store a cube holds no more rows than its stage and its groups' own slots

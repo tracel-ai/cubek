@@ -124,7 +124,7 @@ mod plane_shuffle {
         let hw = devices::m2_pro();
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings() {
+                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
                     let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                     if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
                         assert!(prepared.is_err(), "{name} at {settings} sized a plane");
@@ -373,7 +373,7 @@ mod packed_lhs {
             let problem = packed_lhs(m);
             for settings in PlaneShuffleMatmulRoutine::settings(&hw)
                 .into_iter()
-                .chain(PlaneShuffleMatmulRoutine::packed_settings())
+                .chain(PlaneShuffleMatmulRoutine::packed_settings(&hw))
             {
                 assert!(
                     PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings).is_err(),

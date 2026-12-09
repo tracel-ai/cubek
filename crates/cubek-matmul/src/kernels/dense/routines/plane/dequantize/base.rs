@@ -40,10 +40,25 @@ pub struct PlaneDequantizeMatmulRoutine;
 pub type PlaneDequantizeMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMicrokernel>;
 
 impl PlaneDequantizeMatmulRoutine {
-    /// The settings every decode runs at: the plane shuffle routine's lead. The decode is a copy,
-    /// so nothing about it is worth racing.
+    /// The settings every decode runs at on wide planes: the plane shuffle routine's lead. The
+    /// decode is a copy, so nothing about it is worth racing.
     pub const SETTINGS: PlaneShuffleMatmulRoutineSettings =
         PlaneShuffleMatmulRoutineSettings::PACKED;
+
+    /// The settings `hw` decodes a packed matrix at: [`SETTINGS`](Self::SETTINGS) on wide planes,
+    /// or a full cube of planes on a single-unit-plane device so every core decodes columns in
+    /// parallel.
+    pub fn for_hardware(hw: &Hardware) -> PlaneShuffleMatmulRoutineSettings {
+        if hw.plane_size() == Ok(1) {
+            PlaneShuffleMatmulRoutineSettings {
+                planes: core::num::NonZeroUsize::new(hw.full_cube_planes())
+                    .expect("full_cube_planes should be non-zero"),
+                ..Self::SETTINGS
+            }
+        } else {
+            Self::SETTINGS
+        }
+    }
 
     /// `problem`'s packed `[k, n]` input alone: the product of one row against it, which places
     /// it as any of its rows would.
@@ -141,9 +156,9 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     type Blueprint = PlaneDequantizeMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// [`SETTINGS`](Self::SETTINGS) alone.
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![Self::SETTINGS]
+    /// [`for_hardware`](Self::for_hardware) alone.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        vec![Self::for_hardware(hw)]
     }
 
     /// Nothing of its own: it walks cubes and planes, and its microkernel makes every access.
@@ -225,5 +240,26 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::devices;
+
+    #[test]
+    fn for_hardware_uses_full_cube_planes_on_single_unit_planes() {
+        let cpu = devices::cpu_12();
+        assert_eq!(
+            PlaneDequantizeMatmulRoutine::for_hardware(&cpu)
+                .planes
+                .get(),
+            cpu.full_cube_planes()
+        );
+        assert_eq!(
+            PlaneDequantizeMatmulRoutine::for_hardware(&devices::strix_halo()),
+            PlaneDequantizeMatmulRoutine::SETTINGS
+        );
     }
 }

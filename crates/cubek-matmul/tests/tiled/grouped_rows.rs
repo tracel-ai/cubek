@@ -172,7 +172,7 @@ impl RoutineProduct for GroupedRowsProduct {
 fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     let products = [128, 160].map(|k| GroupedRowsProduct { k, max_rows: 4 });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
@@ -513,7 +513,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
             })
         })
         .collect::<Vec<_>>();
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
