@@ -29,8 +29,7 @@ impl ConvBlock {
     /// its groups): then every position holds a block of both, beside the others.
     pub fn stage(&self, roles: &ConvRoles) -> MatmulStage {
         let dimensions = roles.dimensions();
-        let rhs_across = (roles.free.across).filter(|across| roles.rhs.contains(across));
-        let rows = match rhs_across {
+        let rows = match roles.rhs_across() {
             Some(across) => vec![(dimensions.m, self.rows), (across, self.across)],
             None => vec![(dimensions.m, self.positions())],
         };
@@ -44,7 +43,7 @@ impl ConvBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::ConvolutionOperation::{self, BackwardData, Forward};
+    use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
     use crate::kernels::tiled::ConvGrouping;
     use crate::launch::SpatialWindow;
 
@@ -82,17 +81,18 @@ mod tests {
         }
     }
 
-    /// Positions across a dimension the weight does not lie along share its stage, grouped or not.
+    /// Positions across a dimension the weight does not lie along share its stage, grouped or not,
+    /// whatever the operation.
     #[test]
     fn positions_across_the_input_alone_share_the_rhs_stage() {
-        for groups in [1, 2] {
-            let stage = BLOCK.stage(&roles(Forward, groups));
+        for (operation, groups) in [(Forward, 1), (Forward, 2), (BackwardWeight, 2)] {
+            let stage = BLOCK.stage(&roles(operation, groups));
 
-            assert_eq!(stage.blocks(), 1, "{groups} groups");
+            assert_eq!(stage.blocks(), 1, "{operation:?}, {groups} groups");
             assert_eq!(
                 stage.extent(stage.dimensions().m),
                 BLOCK.positions(),
-                "{groups} groups"
+                "{operation:?}, {groups} groups"
             );
         }
     }

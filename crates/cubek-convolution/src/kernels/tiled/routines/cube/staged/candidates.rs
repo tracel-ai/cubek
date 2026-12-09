@@ -252,7 +252,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
 
     /// Whether the device holds `settings` of `shape`: its plane count in a cube, its accumulators
     /// in a unit's registers, and one step of its stages, at the widest element and unpadded, in
-    /// shared memory.
+    /// shared memory. The rhs counts once: a convolution holding a block of it per position
+    /// across is refused by its grid where those do not fit.
     fn fits(&self, shape: &InstructionShape, settings: &CubeStagedConvSettings) -> bool {
         let (fragments, planes) = (&settings.microkernel.plane, &settings.microkernel.planes);
         let (along_m, along_n) = (fragments.along_m.get(), fragments.along_n.get());

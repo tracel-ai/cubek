@@ -15,7 +15,9 @@ use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayo
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// A cube owning a box of the output rows and channels, staging the box's window of the input and
-/// of the rhs once for its planes, which each own a tile of it.
+/// of the rhs once for its planes, which each own a tile of it: the rhs once per position across
+/// where it lies along the dimension across
+/// ([`ConvRoles::rhs_across`](crate::kernels::tiled::ConvRoles::rhs_across)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedConvRoutine;
 
