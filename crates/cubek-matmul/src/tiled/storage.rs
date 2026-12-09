@@ -252,12 +252,11 @@ impl StoredLayout {
                 // The words pad the buffer as the values do: the same bits, counted in words, along
                 // the same pieces.
                 let words = match storage.stagger() {
-                    Some(stagger) => staggered_as(
-                        words,
+                    Some((stagger, along)) => words.staggered(
                         stagger
                             .over(u32::BITS as usize)
-                            .expect("a word divides the transaction its values divide"),
-                        storage.stagger_along(),
+                            .expect("a word should divide the transaction its values divide"),
+                        along,
                     ),
                     None => words,
                 };
@@ -323,19 +322,6 @@ impl StoredLayout {
             word_count,
             per_word,
         })
-    }
-}
-
-/// `storage` with its pieces laid `stagger` apart: those of `along` where it names a dimension
-/// ([`StoragePartitioning::staggered_along`]), the coarsest that steps otherwise.
-fn staggered_as(
-    storage: StoragePartitioning,
-    stagger: Stagger,
-    along: Option<Dimension>,
-) -> StoragePartitioning {
-    match along {
-        Some(dimension) => storage.staggered_along(stagger, dimension),
-        None => storage.staggered(stagger),
     }
 }
 

@@ -471,7 +471,7 @@ fn transactions_of(element_bits: usize) -> Stagger {
 fn tiling_round_trips_a_staggered_tensor() {
     let storage = StorageLevels::new(&[(COLS, 16), (ROWS, 8)])
         .grid(&[COLS, ROWS])
-        .staggered(transactions_of(32));
+        .staggered(transactions_of(32), None);
     round_trip_as(&[2], 32, 64, (8, 16), storage);
 }
 
@@ -481,7 +481,7 @@ fn tiling_round_trips_a_staggered_tensor() {
 fn a_staggered_tensor_pads_every_batch_whole() {
     let storage = StorageLevels::new(&[(COLS, 16), (ROWS, 8)])
         .grid(&[COLS, ROWS])
-        .staggered(transactions_of(32));
+        .staggered(transactions_of(32), None);
     let client = client();
     let dtype: ElemType = f32::elem_type_native();
     let tiled = empty(&client, &[2, 32, 64], &[ROWS, COLS], dtype, None, storage).unwrap();
@@ -499,7 +499,7 @@ fn tiling_staggers_packed_values_and_scales_alike() {
         .tile(&[(KI, 2), (N, 2)])
         .tile(&[(KB, 4), (N, 2)])
         .grid(&[KI, KB, N])
-        .staggered(transactions_of(4));
+        .staggered(transactions_of(4), None);
     let extents = [(N, 8), (KB, 8), (KI, 16)];
     let strip = values
         .physical(&extents)
@@ -519,7 +519,7 @@ fn tiling_staggers_packed_values_and_scales_alike() {
         .tile(&[(KB, 4)])
         .tile(&[(N, 4), (KB, 2)])
         .grid(&[KB, N])
-        .staggered(transactions_of(8));
+        .staggered(transactions_of(8), None);
     packs_and_lands(Field::Quant(QuantValue::Q8S), &[(N, 8), (KB, 64)], scales);
 }
 
