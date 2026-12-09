@@ -256,12 +256,11 @@ impl TileOrder {
     /// `element_bits` wide.
     fn strips(self, storage: StoragePartitioning, element_bits: usize) -> StoragePartitioning {
         match self.stagger {
-            Some(stagger) => staggered_in(
-                storage,
-                self.roles,
+            Some(stagger) => storage.staggered(
                 stagger
                     .over(element_bits)
-                    .expect("a value, a byte scale and a word each divide a transaction"),
+                    .expect("a value, a byte scale and a word should each divide a transaction"),
+                self.roles.dimension(),
             ),
             None => storage,
         }
@@ -496,6 +495,11 @@ impl TileOrder {
     /// ([`scales_storage`](Self::scales_storage)), counted in scales: under pairs, the rows are the
     /// matrix's own columns, led by the roles. `None` where they are not stored in tiles of their
     /// own.
+    ///
+    /// # Panics
+    ///
+    /// Where the roles do not split `rows` evenly ([`ColumnRoles::role_width`]), or the extents
+    /// do not close whole tiles.
     pub fn kernel_scales_read(
         self,
         k: usize,
@@ -516,6 +520,11 @@ impl TileOrder {
     /// reader states the one it takes over a matrix stored for another. Under pairs, the rows are
     /// the matrix's own columns, led by the roles, as [`kernel_values`](Self::kernel_values) states
     /// them.
+    ///
+    /// # Panics
+    ///
+    /// Where the roles do not split `rows` evenly ([`ColumnRoles::role_width`]), or the extents
+    /// do not close whole tiles.
     pub fn kernel_values_read(
         self,
         k: usize,
@@ -593,11 +602,11 @@ enum RoleStatement {
 /// `dimensions`, the kernel's names of a matrix's values or scales, led by [`S`] under pairs: the
 /// one place the roles are named before the rows.
 fn dimensions_in(roles: ColumnRoles, dimensions: &[Dimension]) -> Vec<Dimension> {
-    let role = match roles {
-        ColumnRoles::Single => None,
-        ColumnRoles::Pairs => Some(S),
-    };
-    role.into_iter().chain(dimensions.iter().copied()).collect()
+    roles
+        .dimension()
+        .into_iter()
+        .chain(dimensions.iter().copied())
+        .collect()
 }
 
 /// `grid`, the order the rest of each dimension of a tile-order statement follows, finest first,
@@ -606,30 +615,13 @@ fn dimensions_in(roles: ColumnRoles, dimensions: &[Dimension]) -> Vec<Dimension>
 fn role_grid(roles: ColumnRoles, grid: &[Dimension]) -> Vec<Dimension> {
     let (strips, finer) = grid
         .split_last()
-        .expect("a tile order's grid ends with its strips");
-    let role = match roles {
-        ColumnRoles::Single => None,
-        ColumnRoles::Pairs => Some(S),
-    };
+        .expect("a tile order's grid should end with its strips");
     finer
         .iter()
         .copied()
-        .chain(role)
+        .chain(roles.dimension())
         .chain(core::iter::once(*strips))
         .collect()
-}
-
-/// `storage` with its strips `stagger` apart: under pairs, each role's strip, so a strip of either
-/// role lies a pitch from the stored strip before it, as the single order lays its strips.
-fn staggered_in(
-    storage: StoragePartitioning,
-    roles: ColumnRoles,
-    stagger: Stagger,
-) -> StoragePartitioning {
-    match roles {
-        ColumnRoles::Single => storage.staggered(stagger),
-        ColumnRoles::Pairs => storage.staggered_along(stagger, S),
-    }
 }
 
 /// `columns`, a matrix's fragments across `K`, coarsest first, as the roles its columns are read
@@ -638,19 +630,16 @@ fn staggered_in(
 /// are one fragment, the stored strips. `None` where a fragment of two lies inside the strips at
 /// another step, which no order lays.
 fn stored_strips(columns: &[(usize, usize)]) -> Option<(ColumnRoles, Fragments)> {
-    match columns {
-        [(2, role), (strips, pitch), finer @ ..] if role < pitch => {
-            // A role of one strip steps nowhere along its strips, whatever their stride says.
-            if *strips > 1 && *pitch != 2 * role {
-                return None;
-            }
-            let stored = core::iter::once((2 * strips, *role))
+    let roles = ColumnRoles::of_fragments(columns)?;
+    let stored = match (roles, columns) {
+        (ColumnRoles::Pairs, [(_, role), (strips, _), finer @ ..]) => {
+            core::iter::once((2 * strips, *role))
                 .chain(finer.iter().copied())
-                .collect();
-            Some((ColumnRoles::Pairs, stored))
+                .collect()
         }
-        _ => Some((ColumnRoles::Single, columns.iter().copied().collect())),
-    }
+        _ => columns.iter().copied().collect(),
+    };
+    Some((roles, stored))
 }
 
 /// The kernel's statement of `matrix`'s values over `[rows, KB, KI]`, the rows its columns, `k`'s
@@ -797,7 +786,7 @@ fn stated(
 ) -> Metadata {
     let ((rows, extent), finer) = extents
         .split_first()
-        .expect("tile order states its rows first");
+        .expect("tile order should state its rows first");
     let width = roles
         .role_width(*extent)
         .expect("tile order's roles should split its rows evenly");
@@ -811,13 +800,13 @@ fn stated(
         .collect();
     let stored = storage
         .physical(&by_role)
-        .expect("tile order's extents close whole tiles");
+        .expect("tile order's extents should close whole tiles");
     let stated = Metadata::new(
         Shape::from(stored.shape().to_vec()),
         Strides::from(stored.strides().to_vec()),
     )
     .with_tiling(stored.tiling())
-    .expect("cubek states its own tiling");
+    .expect("cubek should state its own tiling");
     match roles {
         ColumnRoles::Single => stated,
         ColumnRoles::Pairs => roles_in_rows(&stated),
@@ -830,10 +819,10 @@ fn roles_in_rows(by_role: &Metadata) -> Metadata {
     let dims = fragments(by_role);
     let (role, rest) = dims
         .split_first()
-        .expect("a statement by role leads with the roles");
+        .expect("a statement by role should lead with the roles");
     let (rows, finer) = rest
         .split_first()
-        .expect("a statement by role states its rows");
+        .expect("a statement by role should state its rows");
     let columns = [role.as_slice(), rows.as_slice()].concat();
     let stated: Vec<&[(usize, usize)]> = core::iter::once(columns.as_slice())
         .chain(finer.iter().map(|dim| dim.as_slice()))
@@ -1618,6 +1607,45 @@ mod tests {
                     assert_eq!(layout::tile(&weight), order.tile(), "{order:?}");
                 }
             }
+        }
+    }
+
+    /// A pair of columns inside strips at half their step leads them as their roles; at another
+    /// step it lays no strips an order stores.
+    #[test]
+    fn a_pair_apart_from_half_its_strips_step_stores_no_strips() {
+        let stored = |columns: &[(usize, usize)]| {
+            stored_strips(columns).map(|(roles, stored)| (roles, stored.to_vec()))
+        };
+        assert_eq!(
+            stored(&[(2, 8), (3, 16), (8, 1)]),
+            Some((ColumnRoles::Pairs, vec![(6, 8), (8, 1)]))
+        );
+        assert_eq!(stored(&[(2, 8), (3, 24), (8, 1)]), None);
+    }
+
+    /// An order reads no matrix laid in other roles than its own: a plain reader of a weight laid
+    /// in pairs, or a reader of pairs of one laid as one matrix, would read other columns than the
+    /// ones it names.
+    #[test]
+    fn an_order_reads_no_matrix_laid_in_other_roles() {
+        let k = STACK_K;
+        let (order, words_per_load) = reads().next().expect("a tile order is read");
+        let (_, tile_rows) = order.tile();
+        let n = 2 * 3 * tile_rows;
+        let alone = order.for_matrix(k, n);
+        for (laid, read) in [
+            (ColumnRoles::Pairs, ColumnRoles::Single),
+            (ColumnRoles::Single, ColumnRoles::Pairs),
+        ] {
+            let laid = alone.in_roles(laid);
+            let weight = matrix_values(&laid.kernel_values_read(k, (N, n), words_per_load));
+            assert!(laid.kernel_values(&weight).is_some(), "{laid:?}");
+            assert_eq!(
+                alone.in_roles(read).kernel_values(&weight),
+                None,
+                "{laid:?} read in {read:?}"
+            );
         }
     }
 

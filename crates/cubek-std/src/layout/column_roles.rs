@@ -1,6 +1,10 @@
 //! The roles a weight's columns play ([`ColumnRoles`]): one matrix, or two stored end to end and
 //! read in pairs, as a gated product reads its gate and its up from one weight.
 
+use cubecl::tile::Dimension;
+
+use crate::matmul_dimensions::S;
+
 /// The kinds of a weight's columns: one matrix, or two matrices end to end along its columns, the
 /// first half of them then the second, which a reader may take in pairs, a column of each role at
 /// once. The roles are the dimension [`S`](crate::matmul_dimensions::S) of the columns' reader.
@@ -20,6 +24,30 @@ pub enum ColumnRoles {
 }
 
 impl ColumnRoles {
+    /// The roles a weight's column fragments, `(extent, stride)` coarsest first, are read in:
+    /// pairs where the coarsest fragment, of two, lies inside the next, the strips of one role,
+    /// at half its step, so the two are the stored strips
+    /// ([`TileOrder::in_roles`](crate::layout::tile_order::TileOrder::in_roles)); one matrix where
+    /// no fragment of two lies inside the next. `None` where one does at another step, which no
+    /// order lays.
+    pub fn of_fragments(columns: &[(usize, usize)]) -> Option<Self> {
+        match columns {
+            // A role of one strip steps nowhere along its strips, whatever their stride says.
+            [(2, role), (strips, pitch), ..] if role < pitch => {
+                (*strips == 1 || *pitch == 2 * role).then_some(Self::Pairs)
+            }
+            _ => Some(Self::Single),
+        }
+    }
+
+    /// The dimension a reader takes the roles apart along: [`S`] under pairs, none for one matrix.
+    pub fn dimension(self) -> Option<Dimension> {
+        match self {
+            Self::Single => None,
+            Self::Pairs => Some(S),
+        }
+    }
+
     /// The extent of [`S`](crate::matmul_dimensions::S): the matrices the columns hold.
     pub fn count(self) -> usize {
         match self {
@@ -38,6 +66,20 @@ impl ColumnRoles {
 #[cfg(test)]
 mod tests {
     use super::ColumnRoles;
+
+    /// A pair inside strips at half their step leads them; at another step it is no order's.
+    #[test]
+    fn a_pair_reads_as_roles_only_at_half_its_strips_step() {
+        assert_eq!(
+            ColumnRoles::of_fragments(&[(2, 8), (3, 16), (8, 1)]),
+            Some(ColumnRoles::Pairs)
+        );
+        assert_eq!(ColumnRoles::of_fragments(&[(2, 8), (3, 24), (8, 1)]), None);
+        assert_eq!(
+            ColumnRoles::of_fragments(&[(6, 8), (8, 1)]),
+            Some(ColumnRoles::Single)
+        );
+    }
 
     /// Pairs split only an even count of columns; one matrix holds any.
     #[test]

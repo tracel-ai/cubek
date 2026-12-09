@@ -4,6 +4,8 @@
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, SmallVec, Strides, Tiling};
 
+use crate::layout::ColumnRoles;
+
 /// One logical dim's fragments, coarsest first: `(extent, stride)` in values.
 pub type Fragments = SmallVec<[(usize, usize); 4]>;
 
@@ -59,9 +61,10 @@ pub fn assemble(dims: &[&[(usize, usize)]]) -> Metadata {
 pub fn tile(meta: &Metadata) -> (usize, usize) {
     let dims = fragments(meta);
     let inside = |dim: &Fragments| -> usize {
-        let counted = match dim.as_slice() {
-            [(2, role), (_, strip), ..] if role < strip => 2,
-            _ => 1,
+        // The fragments that count tiles: the strips, and the roles that lead them under pairs.
+        let counted = match ColumnRoles::of_fragments(dim) {
+            Some(ColumnRoles::Pairs) => 2,
+            Some(ColumnRoles::Single) | None => 1,
         };
         dim.iter()
             .skip(counted)
