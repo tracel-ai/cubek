@@ -308,15 +308,28 @@ mod tests {
 
     #[test]
     fn a_narrow_reading_scales_by_the_largest_power_of_two_its_element_holds() {
-        assert_eq!(values_in(FloatKind::E4M3).probability_scale_exponent(F32), 8);
-        assert_eq!(values_in(FloatKind::E5M2).probability_scale_exponent(F32), 15);
-        assert_eq!(values_in(FloatKind::F16).probability_scale_exponent(F32), 15);
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(F32),
+            8
+        );
+        assert_eq!(
+            values_in(FloatKind::E5M2).probability_scale_exponent(F32),
+            15
+        );
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(F32),
+            15
+        );
     }
 
     #[test]
     fn a_wide_reading_keeps_its_probabilities_unscaled() {
         for kind in [FloatKind::BF16, FloatKind::TF32, FloatKind::F32] {
-            assert_eq!(values_in(kind).probability_scale_exponent(F32), 0, "{kind:?}");
+            assert_eq!(
+                values_in(kind).probability_scale_exponent(F32),
+                0,
+                "{kind:?}"
+            );
         }
     }
 
@@ -324,7 +337,10 @@ mod tests {
     #[test]
     fn a_narrow_sum_keeps_the_probabilities_unscaled() {
         let f16 = ElemType::Float(FloatKind::F16);
-        assert_eq!(values_in(FloatKind::E4M3).probability_scale_exponent(f16), 0);
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(f16),
+            0
+        );
     }
 
     #[test]
