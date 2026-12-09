@@ -175,7 +175,8 @@ impl PlaneFragmentAttentionMicrokernel {
             FragmentSource::Decoded => read.value,
             _ => read.score,
         };
-        let probability_scale_exponent = read.probability_scale_exponent(item.sum);
+        // Scratch: the sink tests without the probability scale, to see them fail.
+        let probability_scale_exponent = 0;
         let item = &item.read_as(read);
         let (score_item, value_item) = (Self::score_item(item), Self::value_item(item));
         let grid = PlaneFragmentMicrokernelSettings {
