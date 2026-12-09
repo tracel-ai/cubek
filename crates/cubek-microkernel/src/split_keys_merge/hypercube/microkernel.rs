@@ -1,6 +1,6 @@
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeMergeShape;
-use crate::split_keys_merge::plane::plane_split_keys_merge_microkernel;
+use crate::split_keys_merge::plane::plane_split_keys_merge_strided_microkernel;
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The cube that stored its partial of `slot_box`'s queries counting itself in at the box, and the
@@ -120,7 +120,8 @@ fn record_arrival(arrivals: &[Atomic<u32>], counter: usize, arrived: &mut Shared
     }
 }
 
-/// Merge `slot_box`'s `active_cubes` slots on plane 0 only.
+/// Merge `slot_box`'s `active_cubes` slots across all planes of the last-arriving cube, each
+/// plane handling its strided share of the box's queries.
 #[cube]
 fn merge_slot_box<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
@@ -132,8 +133,10 @@ fn merge_slot_box<EA: Float, E: Float, N: Size>(
     active_cubes: usize,
     #[comptime] merge: HypercubeMergeShape,
 ) {
-    if (UNIT_POS as usize) < merge.slots.units {
-        plane_split_keys_merge_microkernel::<EA, E, N>(
+    let plane_index = (UNIT_POS as usize) / merge.slots.units;
+    let plane_count = (CUBE_DIM as usize) / merge.slots.units;
+    if plane_index < merge.seq_q {
+        plane_split_keys_merge_strided_microkernel::<EA, E, N>(
             slot_out,
             slot_max,
             slot_sum,
@@ -141,6 +144,8 @@ fn merge_slot_box<EA: Float, E: Float, N: Size>(
             logsumexp,
             slot_box,
             active_cubes,
+            plane_index,
+            plane_count,
             merge.slots,
             merge.seq_q,
         );

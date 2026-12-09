@@ -44,6 +44,7 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
         step: &Region,
         walk: &StepWalk,
         #[comptime] lines: usize,
+        #[comptime] checked: bool,
     ) -> Array<Vector<E, N>> {
         let window = self.tile.at(step);
         let read = window.flat::<E, N>();
@@ -52,22 +53,40 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
         let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
         let units_per_key = comptime!(walk.units_per_key);
         let per_key = lines.div_ceil(units_per_key);
+        let whole_rows = comptime!(lines.is_multiple_of(units_per_key));
 
         let mut loaded = Array::<Vector<E, N>>::new(keys_in_flight * per_key);
-        #[unroll]
-        for c in 0..keys_in_flight {
-            let at = c * teams + walk.team;
-            let seen = ((first_key + at) as u32) < walk.attended;
+        if comptime!(!checked && whole_rows) {
             #[unroll]
-            for p in 0..per_key {
-                let line = walk.lane + p * units_per_key;
-                let value = if line_active(line, lines, units_per_key, seen) {
-                    read.read(at * lines + line)
-                } else {
-                    Vector::<E, N>::cast_from(0u32)
-                };
+            for c in 0..keys_in_flight {
+                let at = c * teams + walk.team;
+                #[unroll]
+                for p in 0..per_key {
+                    let line = walk.lane + p * units_per_key;
+                    loaded[c * per_key + p] = read.read(at * lines + line);
+                }
+            }
+        } else {
+            #[unroll]
+            for c in 0..keys_in_flight {
+                let at = c * teams + walk.team;
+                let seen = ((first_key + at) as u32) < walk.attended;
+                #[unroll]
+                for p in 0..per_key {
+                    let line = walk.lane + p * units_per_key;
+                    let active = if comptime!(checked) {
+                        line_active(line, lines, units_per_key, seen)
+                    } else {
+                        line < lines
+                    };
+                    let value = if active {
+                        read.read(at * lines + line)
+                    } else {
+                        Vector::<E, N>::cast_from(0u32)
+                    };
 
-                loaded[c * per_key + p] = value;
+                    loaded[c * per_key + p] = value;
+                }
             }
         }
 

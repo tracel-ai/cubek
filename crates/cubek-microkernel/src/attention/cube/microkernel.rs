@@ -601,31 +601,50 @@ impl CubeAttentionMicrokernel {
         #[comptime] value_dim: usize,
         #[comptime] microkernel: Self,
     ) -> PlaneShuffleAttention<EA, N> {
+        let score_scale =
+            scale * EA::cast_from(key.per_tensor_scale()) * EA::new(core::f64::consts::LOG2_E);
         let mut planes = match microkernel.plane {
-            CubeAttentionPlane::Shuffle(plane) => {
-                PlaneShuffleAttention::<EA, N>::open::<E>(walk, query, value_dim, plane)
-            }
+            CubeAttentionPlane::Shuffle(plane) => PlaneShuffleAttention::<EA, N>::open::<E>(
+                walk,
+                query,
+                score_scale,
+                value_dim,
+                plane,
+            ),
             CubeAttentionPlane::Fragment(_) => {
                 unreachable!("a cube whose planes read its stage walks it staged")
             }
         };
 
+        let first_step = walk.region(0);
+        let seen_by_all = visible.seen_by_all(&first_step);
+        let keys = microkernel.seq_kv();
+
         if microkernel.page_steps.is_some() {
             // Each page's keys and values cut once, and the steps its rows see cut from them.
             let rows = microkernel.seq_q();
-            let keys = microkernel.seq_kv();
 
             for p in 0..steps.min(walk.total()) {
                 let page = walk.region(p);
                 let (page_keys, page_values) = (key.at(&page), value.at(&page));
                 let in_page = page.walk();
-                let seen = visible
-                    .steps(&page, rows, keys, 1usize)
-                    .min(in_page.total());
+                let page_len = in_page.total() * keys;
 
-                for i in 0..seen {
-                    for plane in in_page.region(i) {
-                        planes.step::<K, L>(&plane, &page_keys, &page_values, visible, scale);
+                if page.origin(S) + page_len <= seen_by_all {
+                    for i in 0..in_page.total() {
+                        for plane in in_page.region(i) {
+                            planes.step::<K, L>(&plane, &page_keys, &page_values, visible, false);
+                        }
+                    }
+                } else {
+                    let seen = visible
+                        .steps(&page, rows, keys, 1usize)
+                        .min(in_page.total());
+
+                    for i in 0..seen {
+                        for plane in in_page.region(i) {
+                            planes.step::<K, L>(&plane, &page_keys, &page_values, visible, true);
+                        }
                     }
                 }
             }
@@ -637,7 +656,8 @@ impl CubeAttentionMicrokernel {
                 key,
                 value,
                 visible,
-                scale,
+                seen_by_all,
+                keys,
             );
         }
 
@@ -647,6 +667,7 @@ impl CubeAttentionMicrokernel {
     /// `steps` of `walk` run by `planes`, each cut with the page table entry read during the step
     /// before it, so the table load overlaps that step's compute. Keys and values read one page
     /// table, so the key's entry serves both.
+    #[allow(clippy::too_many_arguments)]
     fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         planes: &mut PlaneShuffleAttention<EA, N>,
         walk: &Walk,
@@ -654,7 +675,8 @@ impl CubeAttentionMicrokernel {
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        scale: EA,
+        seen_by_all: usize,
+        #[comptime] step_keys: usize,
     ) {
         let count = steps.min(walk.total());
         if count > 0 {
@@ -664,8 +686,15 @@ impl CubeAttentionMicrokernel {
             for i in 0..count {
                 let next = Self::plane_page_entry::<N, K>(walk, key, (i + 1).min(last));
                 let (keys, values) = (key.with_page_entry(&entry), value.with_page_entry(&entry));
-                for plane in walk.region(i) {
-                    planes.step::<K, L>(&plane, &keys, &values, visible, scale);
+                let origin_s = walk.region(i).origin(S);
+                if origin_s + step_keys <= seen_by_all {
+                    for plane in walk.region(i) {
+                        planes.step::<K, L>(&plane, &keys, &values, visible, false);
+                    }
+                } else {
+                    for plane in walk.region(i) {
+                        planes.step::<K, L>(&plane, &keys, &values, visible, true);
+                    }
                 }
 
                 entry = next;

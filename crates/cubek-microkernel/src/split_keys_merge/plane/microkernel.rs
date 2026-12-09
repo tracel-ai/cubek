@@ -28,9 +28,43 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
+    logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    slot_box: &SlotBox,
+    active_splits: usize,
+    #[comptime] slots: SlotShape,
+    #[comptime] queries: usize,
+) {
+    plane_split_keys_merge_strided_microkernel::<EA, E, N>(
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        slot_box,
+        active_splits,
+        0usize,
+        1usize,
+        slots,
+        queries,
+    );
+}
+
+/// [`plane_split_keys_merge_microkernel`], each plane of a `plane_count`-plane cube merging every
+/// `plane_count`-th query starting at `plane_index`, so a multi-plane last-arriving cube merges
+/// its box's queries in parallel across planes instead of serially on plane 0.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn plane_split_keys_merge_strided_microkernel<EA: Float, E: Float, N: Size>(
+    // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
     mut logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
+    plane_index: usize,
+    plane_count: usize,
     #[comptime] slots: SlotShape,
     #[comptime] queries: usize,
 ) {
@@ -43,7 +77,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
 
     #[unroll]
     for r in 0..queries {
-        if r < slot_box.seq_q {
+        if r % plane_count == plane_index && r < slot_box.seq_q {
             let mut row = MergedSlotRow::<EA, N>::new(
                 slot_out,
                 slot_max,
@@ -369,13 +403,14 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
             sums[e] = Vector::cast_from(0u32);
         }
 
+        let log2_e = EA::new(core::f64::consts::LOG2_E);
         let mut total = EA::from_int(0);
         #[unroll]
         for round in 0..rounds {
             let own = round * units + lane;
             let mut weight = EA::from_int(0);
             if own < holders {
-                weight = (slot_max[first_slot + own] - merged).exp();
+                weight = ((slot_max[first_slot + own] - merged) * log2_e).exp2();
                 total += weight * slot_sum[first_slot + own];
             }
 

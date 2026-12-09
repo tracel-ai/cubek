@@ -31,6 +31,7 @@ impl<N: Size> StepReads<N> for PackedStepReads {
         step: &Region,
         walk: &StepWalk,
         #[comptime] lines: usize,
+        #[comptime] checked: bool,
     ) -> Array<Vector<f32, N>> {
         let qjl = self.fixup.is_some();
         let window = self.tile.at(step);
@@ -55,30 +56,51 @@ impl<N: Size> StepReads<N> for PackedStepReads {
         let whole_rows = lines.is_multiple_of(units_per_key);
 
         let mut loaded = Array::<Vector<f32, N>>::new(keys_in_flight * per_key);
-        #[unroll]
-        for c in 0..keys_in_flight {
-            let at = c * teams + walk.team;
+        if comptime!(!checked && whole_rows) {
             #[unroll]
-            for p in 0..per_key {
-                loaded[c * per_key + p] = Vector::<f32, N>::cast_from(0u32);
-            }
-
-            if ((first_key + at) as u32) < walk.attended {
+            for c in 0..keys_in_flight {
+                let at = c * teams + walk.team;
                 #[unroll]
                 for p in 0..per_key {
                     let line = walk.lane + p * units_per_key;
-                    if whole_rows || line < lines {
-                        let value = if comptime!(qjl) {
-                            if line < half {
-                                read.read_unchecked(at, line)
-                            } else {
-                                fixup.read_unchecked(at, line - half)
-                            }
-                        } else {
+                    let value = if comptime!(qjl) {
+                        if line < half {
                             read.read_unchecked(at, line)
-                        };
+                        } else {
+                            fixup.read_unchecked(at, line - half)
+                        }
+                    } else {
+                        read.read_unchecked(at, line)
+                    };
+                    loaded[c * per_key + p] = value;
+                }
+            }
+        } else {
+            #[unroll]
+            for c in 0..keys_in_flight {
+                let at = c * teams + walk.team;
+                #[unroll]
+                for p in 0..per_key {
+                    loaded[c * per_key + p] = Vector::<f32, N>::cast_from(0u32);
+                }
 
-                        loaded[c * per_key + p] = value;
+                if !comptime!(checked) || ((first_key + at) as u32) < walk.attended {
+                    #[unroll]
+                    for p in 0..per_key {
+                        let line = walk.lane + p * units_per_key;
+                        if whole_rows || line < lines {
+                            let value = if comptime!(qjl) {
+                                if line < half {
+                                    read.read_unchecked(at, line)
+                                } else {
+                                    fixup.read_unchecked(at, line - half)
+                                }
+                            } else {
+                                read.read_unchecked(at, line)
+                            };
+
+                            loaded[c * per_key + p] = value;
+                        }
                     }
                 }
             }

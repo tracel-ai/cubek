@@ -31,8 +31,9 @@ pub struct PlaneShuffleAttention<EA: Float, N: Size> {
 
 #[cube]
 impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
-    /// The plane's rows of `query`, windowed to them, each unit loading its lines of every row.
-    fn load_query<E: Float>(&mut self, query: &Tile) {
+    /// The plane's rows of `query`, windowed to them, each unit loading its lines of every row,
+    /// pre-scaled by `score_scale` so every score dot-product lands directly in log2-space.
+    fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
         let head_lines = comptime!(self.head_lines);
         let units_per_key = microkernel.settings.units_per_key.get();
@@ -40,6 +41,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
         let lane = UNIT_POS_PLANE as usize % units_per_key;
         let read = query.flat::<E, N>();
+        let scale_vec = Vector::<EA, N>::cast_from(score_scale);
 
         #[unroll]
         for r in 0..microkernel.seq_q() {
@@ -48,7 +50,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                 let line = lane + p * units_per_key;
                 let mut held = Vector::<EA, N>::cast_from(0u32);
                 if line < head_lines {
-                    held = Vector::cast_from(read.read(r * head_lines + line));
+                    held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line)) * scale_vec;
                 }
 
                 self.query[r * per_head + p] = held;
@@ -189,10 +191,12 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
     /// Every plane's rows over `walk` before any key: every team's state, the output at zero, and
     /// each plane's rows of `query`, in `E`, in its units' registers, read off the walk's first
-    /// step. A value is `val_dim` elements.
+    /// step and pre-scaled by `score_scale` (`scale * key_scale * LOG2_E`). A value is `val_dim`
+    /// elements.
     pub fn open<E: Float>(
         walk: &Walk,
         query: &Tile,
+        score_scale: EA,
         #[comptime] val_dim: usize,
         #[comptime] microkernel: PlaneShuffleAttentionMicrokernel,
     ) -> Self {
@@ -230,27 +234,26 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         };
 
         for plane in walk.planes() {
-            shuffle.load_query::<E>(&query.at(&plane));
+            shuffle.load_query::<E>(&query.at(&plane), score_scale);
         }
 
         shuffle
     }
 
     /// Each team loads its keys of the step from `keys` and `values` ([`StepReads`]), every load
-    /// issued before any is used, a key past the attended ones reading nothing; the team sums
-    /// each key's partial dots against each row, takes the step's scores into its rows' max and
-    /// sum once, and adds the values they weigh into its lines of the output, rescaled to the new
-    /// max. A key a row does not see weighs nothing. Each side's per-tensor scale, which its lines
-    /// are read without, is applied once a sum: the keys' to every score, the values' to every
-    /// weight a value is added under, never to the rows' max and sum. `plane` is its region of one
-    /// step of the walk.
+    /// issued before any is used, a key past the attended ones reading nothing when `checked`; the
+    /// team sums each key's partial dots against each row, takes the step's scores into its rows'
+    /// max and sum once, and adds the values they weigh into its lines of the output, rescaled to
+    /// the new max. When `checked` is false, every key of the step is guaranteed visible to every
+    /// query of the plane, so per-key bounds and visibility checks fold away and all loads issue
+    /// straight-line without branching. `plane` is its region of one step of the walk.
     pub fn step<K: StepReads<N>, L: StepReads<N>>(
         &mut self,
         plane: &Region,
         keys: &K,
         values: &L,
         visible: &VisibleKeys,
-        scale: EA,
+        #[comptime] checked: bool,
     ) {
         let microkernel = comptime!(self.microkernel);
         let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
@@ -275,10 +278,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
             units_per_key,
         };
 
-        let key_reads = keys.load(plane, &walk, head_lines);
-        let value_reads = values.load(plane, &walk, value_lines);
-        let score_scale =
-            scale * EA::cast_from(keys.per_tensor_scale()) * EA::new(core::f64::consts::LOG2_E);
+        let key_reads = keys.load(plane, &walk, head_lines, checked);
+        let value_reads = values.load(plane, &walk, value_lines, checked);
         let value_scale = EA::cast_from(values.per_tensor_scale());
 
         // The scores of the step's keys against each row, taken into the row's running max and
@@ -310,15 +311,18 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
                 scores[c] = team_share
                     .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
-                    .extract(0usize)
-                    * score_scale;
+                    .extract(0usize);
             }
 
             let before = self.max[r];
             let mut after = before;
             #[unroll]
             for c in 0..in_flight {
-                if visible.sees(head, query, (first_key + c * teams + team) as u32) {
+                if comptime!(checked) {
+                    if visible.sees(head, query, (first_key + c * teams + team) as u32) {
+                        after = max(after, scores[c]);
+                    }
+                } else {
                     after = max(after, scores[c]);
                 }
             }
@@ -326,8 +330,12 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
             let mut added = EA::from_int(0);
             #[unroll]
             for c in 0..in_flight {
-                let seen = visible.sees(head, query, (first_key + c * teams + team) as u32);
-                let weight = select(seen, (scores[c] - after).exp2(), EA::from_int(0));
+                let weight = if comptime!(checked) {
+                    let seen = visible.sees(head, query, (first_key + c * teams + team) as u32);
+                    select(seen, (scores[c] - after).exp2(), EA::from_int(0))
+                } else {
+                    (scores[c] - after).exp2()
+                };
                 weights[r * in_flight + c] = weight * value_scale;
                 added += weight;
             }

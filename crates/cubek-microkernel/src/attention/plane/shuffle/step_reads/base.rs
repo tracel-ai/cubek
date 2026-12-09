@@ -31,6 +31,7 @@ pub trait StepReads<N: Size>: CubeType + Sized {
         step: &Region,
         walk: &StepWalk,
         #[comptime] lines: usize,
+        #[comptime] checked: bool,
     ) -> Array<Vector<Self::Element, N>>;
 
     /// The one scale every line [`load`](Self::load) returns is multiplied by: the per-tensor
