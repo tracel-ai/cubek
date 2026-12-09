@@ -718,7 +718,10 @@ struct OutputLayout<'a> {
 
 impl EstimatedProblem for MatmulRoutineProblem {
     /// Two operations per multiply-add of every batch, and every operand's elements in the batches
-    /// it holds, a broadcast one counted once; a packed one as its words and block scales.
+    /// it holds, a broadcast one counted once; a packed one as its words and block scales. Over a
+    /// weight whose columns hold several roles ([`roles`](Self::roles)), `n` is one role's columns,
+    /// so it counts one role's product and one role's output: a caller reading every role counts
+    /// the others.
     fn demand(&self) -> Work {
         let batches = self.batches.iter().product::<usize>();
         let values = MatmulOperands {

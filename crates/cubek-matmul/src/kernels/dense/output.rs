@@ -17,15 +17,12 @@ pub struct MatmulOutputBuffer {
     pub(super) bound: PlainTensor,
 }
 
-/// Where a product goes, as a launch that stores its boxes through the TMA engine asks of it: the
-/// tensor a buffer the launch allocates is bound as, which a descriptor addresses, and nothing
-/// for a sink a caller binds, which has no address.
-pub trait MatmulOutput {
+/// Where a product lands, as the problem it states reads it: a buffer, a sink, or a destination
+/// taking whole Regions ([`MatmulRegionOutput`]). A routine's dispatch writes only into an output
+/// ([`MatmulOutput`]).
+pub trait MatmulLanding {
     /// Where the product lands, as the problem states it.
     const DESTINATION: MatmulDestination;
-
-    /// The tensor the launch binds the product into, where it has one.
-    fn addressed(&self) -> Option<&PlainTensor>;
 
     /// The product of `lhs` and `rhs` landing here.
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem;
@@ -37,12 +34,22 @@ pub trait MatmulOutput {
     fn roles(&self) -> ColumnRoles;
 }
 
-impl MatmulOutput for MatmulOutputBuffer {
-    const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
+/// Where a routine's dispatch writes a product, as a launch that stores its boxes through the TMA
+/// engine asks of it: the tensor a buffer the launch allocates is bound as, which a descriptor
+/// addresses, and nothing for a sink a caller binds, which has no address.
+pub trait MatmulOutput: MatmulLanding {
+    /// The tensor the launch binds the product into, where it has one.
+    fn addressed(&self) -> Option<&PlainTensor>;
+}
 
+impl MatmulOutput for MatmulOutputBuffer {
     fn addressed(&self) -> Option<&PlainTensor> {
         Some(&self.bound)
     }
+}
+
+impl MatmulLanding for MatmulOutputBuffer {
+    const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
         MatmulRoutineProblem::new(lhs, rhs, &self.bound)
@@ -58,11 +65,13 @@ impl MatmulOutput for MatmulOutputBuffer {
 }
 
 impl MatmulOutput for Geometry {
-    const DESTINATION: MatmulDestination = MatmulDestination::Sink;
-
     fn addressed(&self) -> Option<&PlainTensor> {
         None
     }
+}
+
+impl MatmulLanding for Geometry {
+    const DESTINATION: MatmulDestination = MatmulDestination::Sink;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
         MatmulRoutineProblem::sink(lhs, rhs, self)
@@ -79,8 +88,8 @@ impl MatmulOutput for Geometry {
 
 /// The output of a product whose cubes hand each Region of it, drained whole into shared memory,
 /// to a destination: the product over its rows, the roles of the weight's columns and one role's
-/// columns, held by no buffer, and the half the destination writes, one role's columns wide.
-/// Only a routine taking whole Regions reads it
+/// columns, held by no buffer, and the half the destination writes, one role's columns wide. It is
+/// no [`MatmulOutput`], so no routine's dispatch takes it: only a launch taking whole Regions does
 /// ([`dispatch_into_region`](crate::kernels::CubeStagedTmaStoredMatmulRoutine::dispatch_into_region)).
 #[derive(Debug, Clone)]
 pub struct MatmulRegionOutput {
@@ -90,14 +99,10 @@ pub struct MatmulRegionOutput {
     pub roles: ColumnRoles,
 }
 
-impl MatmulOutput for MatmulRegionOutput {
+impl MatmulLanding for MatmulRegionOutput {
     /// A cube drains its box as it does into a buffer, whole, and the destination takes it from
     /// there: no line of it is handed out alone.
     const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
-
-    fn addressed(&self) -> Option<&PlainTensor> {
-        None
-    }
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
         MatmulRoutineProblem::new(lhs, rhs, &self.half)

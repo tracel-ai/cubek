@@ -3,8 +3,9 @@ use crate::kernels::tensor::{PACKED_STACK_UNREAD, PlainTensor, StoredRead, Store
 use crate::kernels::{
     GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulBinding,
-    MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulOutput, MatmulOutputBuffer,
-    MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem, MatmulView, TablePlacement,
+    MatmulBlueprint, MatmulIndex, MatmulIndexTable, MatmulInputs, MatmulLanding, MatmulOutput,
+    MatmulOutputBuffer, MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem, MatmulView,
+    TablePlacement,
 };
 use core::marker::PhantomData;
 use cubecl::client::Client;
@@ -492,8 +493,8 @@ impl MatmulTensors<MatmulRegionOutput> {
 
     /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
     /// launcher its inputs bind under: the product over its rows, its roles and one role's
-    /// columns, which no store writes, served one cell a line as a box drains; and the half
-    /// under the same partitioning, at the blueprint's output width.
+    /// columns, which no store writes; and the half under the same partitioning; both served at
+    /// the blueprint's output width.
     ///
     /// # Errors
     ///
@@ -535,7 +536,7 @@ impl MatmulTensors<MatmulRegionOutput> {
         let product = launcher
             .unbound(&Geometry::new(&geometry))
             .dimensions(&product_dimensions)
-            .vectorize(1)
+            .vectorize(blueprint.widths.out)
             .build_spec()
             .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok((launcher, MatmulRegionBinding { product, half }))
@@ -578,7 +579,7 @@ impl<Out> MatmulTensors<Out> {
     }
 }
 
-impl<Out: MatmulOutput> MatmulTensors<Out> {
+impl<Out: MatmulLanding> MatmulTensors<Out> {
     /// The problem the three tensors state.
     pub fn problem(&self) -> MatmulRoutineProblem {
         self.stated.0.get_or_init(|| self.state_problem()).clone()
@@ -1210,7 +1211,7 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
     }
 }
 
-impl<Out: MatmulOutput> MatmulTensors<Out> {
+impl<Out: MatmulLanding> MatmulTensors<Out> {
     /// The element the packed inputs are decoded in: the other input's, the output's where both are
     /// packed.
     fn decoded_element(&self) -> ElemType {
@@ -2695,5 +2696,49 @@ mod tests {
         let declined = declined_product(&[4, 8], &[6, 16], MatmulRowsKind::Whole);
 
         assert_eq!(declined, Some(MATMUL_CONTRACTIONS_DISAGREE));
+    }
+
+    /// A destination of whole Regions writes the product's rows by one role's columns: a half of
+    /// every role's columns is Broken before anything binds, and one of a role's is not refused
+    /// for its shape.
+    #[test]
+    fn a_half_of_another_shape_is_broken() {
+        use crate::kernels::tensor::StoredTiles;
+        use cubek_std::layout::tile_order::TileWords;
+
+        let scheme = crate::kernels::select::packed::nvfp4_scheme();
+        let (rows, n, k) = (4, 32, 128);
+        let words = cubek_std::Hardware::from_client(&client()).load_values(U32);
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile")
+            .for_matrix(k, n)
+            .in_roles(ColumnRoles::Pairs);
+        let rhs = StoredTensor::new(
+            zeros(&[n, k / scheme.num_quants()], U32),
+            zeros(&[n, k / 16 / 4], U32),
+            Some(zeros(&[1, 1], U32)),
+            scheme,
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words,
+            }),
+            [(N, n), (K, k)],
+        );
+        let lhs = StoredTensor::plain(zeros(&[rows, k], F32));
+        let declined = |half: [usize; 2]| {
+            MatmulTensors::for_region(
+                &client(),
+                lhs.clone(),
+                rhs.clone(),
+                ColumnRoles::Pairs,
+                zeros(&half, F32),
+            )
+            .err()
+        };
+
+        assert_eq!(declined([rows, n]), Some(GATED_HALF_MISSHAPEN));
+        assert_ne!(declined([rows, n / 2]), Some(GATED_HALF_MISSHAPEN));
     }
 }

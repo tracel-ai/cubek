@@ -8,8 +8,8 @@ use super::kernel::cube_staged_matmul_kernel;
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
     MATMUL_PACKED_WALK_PAST_K, MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint,
-    MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors,
-    MatmulView,
+    MatmulLanding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
+    MatmulTensors, MatmulView,
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{
@@ -554,7 +554,7 @@ pub(crate) fn bind_extras<Out: MatmulOutput>(
 /// # Errors
 ///
 /// [`Decline::Broken`] where a descriptor finds false what `prepare` claimed of the stage.
-pub(crate) fn bind_tma_inputs<Out: MatmulOutput>(
+pub(crate) fn bind_tma_inputs<Out: MatmulLanding>(
     tensors: &MatmulTensors<Out>,
     launcher: &Launcher,
     blueprint: &CubeStagedMatmulRoutineBlueprint,
@@ -628,7 +628,7 @@ pub(crate) fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
 
 /// The cube staged kernel launched over `binding`, its box reaching the output through the
 /// destination `D`.
-pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulOutput>(
+pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     tensors: &MatmulTensors<Out>,
     binding: MatmulBinding<D::Operand, TileTensorLaunch, TileTensorLaunch>,
     blueprint: CubeStagedMatmulRoutineBlueprint,

@@ -178,7 +178,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
         }
         let (launcher, region) = tensors.bind_region(&blueprint, &grid)?;
         let Some((lhs, rhs)) = base::bind_tma_inputs(tensors, &launcher, &blueprint)? else {
-            return Err(MATMUL_REGION_PREPARED_FOR_OTHER_ROLES);
+            return Err(MATMUL_REGION_FILLED_BY_UNITS);
         };
         let binding = MatmulBinding {
             launcher,
@@ -191,10 +191,17 @@ impl CubeStagedTmaStoredMatmulRoutine {
     }
 }
 
-/// What should hold of a launch handing whole Regions to a destination, and it is
-/// [`Broken`](Decline::Broken) without.
+/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
+/// is [`Broken`](Decline::Broken) without: its cubes hold the tensors' roles.
 const MATMUL_REGION_PREPARED_FOR_OTHER_ROLES: Decline = Decline::Broken {
-    condition: "a launch of whole Regions was prepared for the tensors' roles, its stages filled by the TMA engine",
+    condition: "a launch of whole Regions was prepared for the tensors' roles",
+    cause: None,
+};
+
+/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
+/// is [`Broken`](Decline::Broken) without: the TMA engine fills its stages.
+const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
+    condition: "a launch of whole Regions fills its stages by the TMA engine",
     cause: None,
 };
 
