@@ -134,7 +134,7 @@ impl PlaneFragmentAttentionMicrokernel {
     /// them. A 16-bit element reaches far further under 1, and its headroom is left for the max to
     /// lag.
     pub fn raises_probabilities(&self) -> bool {
-        matches!(self.read.value, ElemType::Float(FloatKind::E4M3))
+        true
     }
 
     /// 32-bit registers one unit keeps the softmax's running max and sum in, beside its share of
