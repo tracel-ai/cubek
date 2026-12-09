@@ -4,6 +4,7 @@ use crate::kernels::{
     GatedProductCall, GatedProductProblem, GatedSwigluDestination, GatedSwigluOperand,
 };
 use core::fmt::{Display, Formatter};
+use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_matmul::kernels::{
@@ -51,6 +52,7 @@ pub struct CubeStagedGatedProductRoutineSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeStagedGatedProductRoutineBlueprint {
     pub product: CubeStagedMatmulRoutineBlueprint,
+    pub read_width: usize,
     pub sink: CubeRegionSwigluMicrokernel,
 }
 
@@ -86,14 +88,18 @@ impl CubeStagedGatedProductRoutine {
         grid: Grid,
     ) -> Result<(), Decline> {
         let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
+        let read_width = blueprint.read_width;
         let microkernel = blueprint.sink;
         CubeStagedTmaStoredMatmulRoutine.dispatch_into_region::<GatedSwigluDestination>(
             &tensors,
             blueprint.product,
             grid,
             |region| GatedSwigluOperand {
-                half: region.half,
+                half: region
+                    .half
+                    .expect("GatedProductCall::tensors binds the half"),
                 product: region.product,
+                read_width,
                 microkernel,
             },
         )
@@ -170,9 +176,15 @@ impl Routine for CubeStagedGatedProductRoutine {
             &settings.product,
         )?;
         product.widths.out = Self::half_width(hw, problem, &product);
+        let box_n_role = product.partitioning.columns() as usize;
+        let read_width = smem_read_width(hw, problem.product.elements.out, box_n_role);
         let sink = CubeRegionSwigluMicrokernel::new(problem.product.elements.out);
         Ok((
-            CubeStagedGatedProductRoutineBlueprint { product, sink },
+            CubeStagedGatedProductRoutineBlueprint {
+                product,
+                read_width,
+                sink,
+            },
             grid,
         ))
     }
@@ -209,6 +221,18 @@ impl Routine for CubeStagedGatedProductRoutine {
             run_bytes: columns * size,
         }];
     }
+}
+
+/// Widest power-of-two vector width (up to 8 and within `hw.register_values(element)`) dividing
+/// `box_n_role`, used to revectorize dense shared-memory box reads (e.g., 8 for 16-bit floats on
+/// 128-bit load hardware).
+pub(super) fn smem_read_width(hw: &Hardware, element: ElemType, box_n_role: usize) -> usize {
+    let target = hw.register_values(element).min(8);
+    let mut width = 1usize;
+    while width * 2 <= target && box_n_role.is_multiple_of(width * 2) {
+        width *= 2;
+    }
+    width
 }
 
 #[cfg(test)]

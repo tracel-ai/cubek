@@ -19,4 +19,8 @@ pub struct GatedProductKey {
 pub enum GatedSink {
     /// `silu(gate) ⊙ up`.
     Swiglu,
+    /// `silu(gate) ⊙ up`, quantized to NVFP4 in row-major order.
+    SwigluNvfp4Rows,
+    /// `silu(gate) ⊙ up`, quantized to NVFP4 in row-by-row tile order `(tile_k, tile_rows)`.
+    SwigluNvfp4TileOrder { tile_k: usize, tile_rows: usize },
 }

@@ -46,6 +46,9 @@ pub struct GatedSwigluArg {
     /// The product's spec, which the launch derived for its own output.
     #[cube(comptime)]
     pub spec: TileSpec,
+    /// Vector width used to read `gate` and `up` from the shared-memory box.
+    #[cube(comptime)]
+    pub read_width: usize,
     /// The cube's gating.
     #[cube(comptime)]
     pub microkernel: CubeRegionSwigluMicrokernel,
@@ -58,6 +61,8 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
     product: Tile,
     half: Tile,
     #[cube(comptime)]
+    read_width: usize,
+    #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
     _box: PhantomData<E>,
@@ -67,6 +72,8 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
 #[derive(CubeType)]
 pub struct GatedSwigluOpenedDestination<E: Numeric> {
     half: Tile,
+    #[cube(comptime)]
+    read_width: usize,
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
@@ -101,6 +108,7 @@ impl Destination for GatedSwigluDestination {
         GatedSwigluServedDestination::<E> {
             product,
             half: arg.half.tile_mut(partitioning),
+            read_width: comptime!(arg.read_width),
             microkernel: comptime!(arg.microkernel),
             _box: PhantomData,
         }
@@ -118,6 +126,7 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
     fn open(&self, _owner: &Region, _sum: &Tile) -> GatedSwigluOpenedDestination<E> {
         GatedSwigluOpenedDestination::<E> {
             half: self.half.clone(),
+            read_width: comptime!(self.read_width),
             microkernel: comptime!(self.microkernel),
             _box: PhantomData,
         }
@@ -135,9 +144,16 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
     fn consume(&mut self, at: &Region, sum: &Tile) {
         sync_cube();
         let microkernel = comptime!(self.microkernel);
+        let read_width = comptime!(self.read_width);
+        let cols = comptime!(sum.space().extent_at(sum.space().rank() - 1));
+        let wide = if comptime!(read_width > 1 && cols.is_multiple_of(read_width)) {
+            sum.revectored(read_width)
+        } else {
+            sum.clone()
+        };
         microkernel.runtime().swiglu(
-            &sum.restricted(S, 0usize),
-            &sum.restricted(S, 1usize),
+            &wide.restricted(S, 0usize),
+            &wide.restricted(S, 1usize),
             &self.half.at(at),
         );
     }
@@ -153,6 +169,7 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
 pub struct GatedSwigluOperand {
     pub half: TileTensorLaunch,
     pub product: Unbound,
+    pub read_width: usize,
     pub microkernel: CubeRegionSwigluMicrokernel,
 }
 
@@ -174,6 +191,7 @@ impl DestinationLaunch for GatedSwigluDestination {
             vector_value_count,
             geometry.rank(),
             spec,
+            operand.read_width,
             operand.microkernel,
         )
     }
@@ -185,13 +203,13 @@ impl DestinationLaunch for GatedSwigluDestination {
     clippy::extra_unused_type_parameters,
     reason = "the line width is read by the expansion, which builds the backing; this body never runs"
 )]
-fn unwritten_sink<E: Numeric, N: Size>(_elements: usize) -> ErasedTensor<E, WriteOnly> {
+pub(super) fn unwritten_sink<E: Numeric, N: Size>(_elements: usize) -> ErasedTensor<E, WriteOnly> {
     unexpanded!()
 }
 
 /// The expansion of [`unwritten_sink`], written by hand: an erased tensor's backing is built only
 /// at expansion, which a `#[cube]` body cannot reach.
-mod unwritten_sink {
+pub(super) mod unwritten_sink {
     use super::*;
 
     pub fn expand<E: Numeric, N: Size>(

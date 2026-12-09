@@ -24,8 +24,8 @@ use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedProductCall, SwigluCall,
-    SwigluRoutineCandidate,
+    CubeStagedGatedNvfp4Routine, CubeStagedGatedProductRoutine, CubeSwigluRoutine,
+    GatedProductCall, GatedProductNvfp4Call, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -82,6 +82,7 @@ fn the_gated_product_matches_the_product_then_swiglu() {
                 &activation,
                 &alone,
                 rows,
+                ROLE,
                 &settings.product,
             ) {
                 Ok(expected) => expected,
@@ -167,9 +168,10 @@ fn product_then_swiglu(
     activation: &StoredTensor,
     weight: &StoredTensor,
     rows: usize,
+    role: usize,
     settings: &<CubeStagedTmaStoredMatmulRoutine as Routine>::Settings,
 ) -> Result<TensorHandle, Decline> {
-    let both = TestInput::builder(client.clone(), shape![rows, 2 * ROLE])
+    let both = TestInput::builder(client.clone(), shape![rows, 2 * role])
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
@@ -189,6 +191,289 @@ fn product_then_swiglu(
         client: client.clone(),
         both: PlainTensor::of_handle(both),
     })
+}
+
+/// Fused gated product + SwiGLU + NVFP4 quantization matches unfused product -> SwiGLU -> NVFP4
+/// quantization on both `Rows` (including ragged decode/prefill row counts) and staggered
+/// `TileOrder (128, 16)`.
+#[test]
+fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let n_half = 256usize;
+    let weight = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Pairs);
+    let alone = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Single);
+    let mut matched = 0usize;
+
+    // 1. Rows layout across ragged decode/prefill and aligned row counts.
+    for rows in [1usize, 37, 64] {
+        let activation = nvfp4_matrix(&client, rows, K_EXTENT, 11 + rows, M, |row| row);
+        let layout = Nvfp4LayoutSpec::dense_rows(rows, n_half);
+        let words_len = rows * (n_half / 8);
+        let scales_len = rows * (n_half / 64);
+        matched += check_gated_nvfp4_case(
+            &hw,
+            &client,
+            &activation,
+            &weight,
+            &alone,
+            rows,
+            n_half,
+            layout,
+            words_len,
+            scales_len,
+        );
+    }
+
+    // 2. Staggered TileOrder (128, 16) layout.
+    let rows = 64usize;
+    let activation = nvfp4_matrix(&client, rows, K_EXTENT, 99, M, |row| row);
+    let scheme = tile_order::nvfp4_scheme();
+    let byte_bits = u8::BITS as usize;
+    let transaction =
+        Stagger::new(hw.transaction_bytes() * byte_bits, byte_bits).expect("bytes divide it");
+    let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 16))
+        .expect("NVFP4 tile order")
+        .staggered(transaction)
+        .for_matrix(n_half, rows);
+    let words_meta = order.words_in_tiles(n_half, rows);
+    let scales_meta = order.scale_words_in_tiles(n_half, rows);
+    let strip_words = words_meta.strides()[0];
+    let strip_scale_words = scales_meta.strides()[0];
+    let strips = rows / 16;
+    let layout = Nvfp4LayoutSpec::TileOrder {
+        rows,
+        n_half,
+        tile_k: 128,
+        tile_rows: 16,
+        strip_words,
+        strip_scale_words,
+    };
+    matched += check_gated_nvfp4_case(
+        &hw,
+        &client,
+        &activation,
+        &weight,
+        &alone,
+        rows,
+        n_half,
+        layout,
+        strips * strip_words,
+        strips * strip_scale_words,
+    );
+
+    if matched == 0 {
+        println!("skipped: the device declined every fused gated NVFP4 setting as Unsupported");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_gated_nvfp4_case(
+    hw: &Hardware,
+    client: &Client,
+    activation: &StoredTensor,
+    weight: &StoredTensor,
+    alone: &StoredTensor,
+    rows: usize,
+    n_half: usize,
+    layout: Nvfp4LayoutSpec,
+    words_len: usize,
+    scales_len: usize,
+) -> usize {
+    let mut matched = 0usize;
+    for settings in CubeStagedGatedNvfp4Routine::settings(hw) {
+        let expected = match product_then_swiglu(
+            hw,
+            client,
+            activation,
+            alone,
+            rows,
+            n_half,
+            &settings.product,
+        ) {
+            Ok(expected) => expected,
+            Err(decline) if !decline.is_broken() => continue,
+            Err(decline) => panic!("plain product at {settings} is broken: {decline:?}"),
+        };
+        let expected_host = HostData::from_tensor_handle(client, expected, HostDataType::F32);
+        let mut bound_val = 0.0f32;
+        for r in 0..rows {
+            for c in 0..n_half {
+                bound_val = bound_val.max(expected_host.get_f32(&[r, c]).abs());
+            }
+        }
+        let bound_val = bound_val.max(1e-3);
+        let bound_handle = client.create_from_slice(&bound_val.to_le_bytes());
+        let out_words = client.empty(words_len * size_of::<u32>());
+        let out_scales = client.empty(scales_len * size_of::<u32>());
+        let out_global = client.empty(size_of::<f32>());
+
+        let input = |tensor: &StoredTensor, meta: Metadata| MatmulCallInput {
+            tensor: tensor.clone(),
+            meta,
+            framework_dequantize: None,
+        };
+        let product = MatmulCall {
+            hw: hw.clone(),
+            client: client.clone(),
+            tune_id: CubeTuneId::new(client, &cubecl::test_device()),
+            lhs: input(
+                activation,
+                Metadata::new(shape![rows, K_EXTENT], Strides::from(vec![K_EXTENT, 1])),
+            ),
+            rhs: input(weight, weight.values().meta()),
+            out: F16,
+            destination: None,
+        };
+        let call = GatedProductNvfp4Call {
+            product,
+            out_words: out_words.clone(),
+            out_words_len: words_len,
+            out_scales: out_scales.clone(),
+            out_scales_len: scales_len,
+            out_global_scale: out_global.clone(),
+            bound: bound_handle,
+            bound_elem: ElemType::Float(FloatKind::F32),
+            layout,
+        };
+        let prepared = call
+            .problem()
+            .and_then(|problem| CubeStagedGatedNvfp4Routine::prepare(hw, &problem, &settings));
+        let (blueprint, grid) = match prepared {
+            Ok(prepared) => prepared,
+            Err(decline) if !decline.is_broken() => continue,
+            Err(decline) => panic!("{settings} at {rows}x{n_half} is broken: {decline:?}"),
+        };
+        CubeStagedGatedNvfp4Routine
+            .launch(&call, blueprint, grid)
+            .unwrap_or_else(|decline| panic!("{settings} at {rows}x{n_half}: {decline:?}"));
+
+        let global_bytes = client.read_one_unchecked(out_global);
+        let actual_global = f32::from_le_bytes(global_bytes[..4].try_into().unwrap());
+        let expected_global = ((bound_val * 2.0 / 12.0) / 448.0).max(f32::MIN_POSITIVE);
+        assert!(
+            (actual_global - expected_global).abs() <= expected_global * 2.0 * f32::EPSILON,
+            "{settings}: global scale {actual_global} vs {expected_global}"
+        );
+
+        let word_bytes = client.read_one_unchecked(out_words);
+        let scale_bytes = client.read_one_unchecked(out_scales);
+        let words: Vec<u32> = word_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let scales: Vec<u32> = scale_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        verify_nvfp4_output(
+            &expected_host,
+            &words,
+            &scales,
+            actual_global,
+            layout,
+            &format!("{settings} ({layout:?})"),
+        );
+        matched += 1;
+    }
+    matched
+}
+
+fn verify_nvfp4_output(
+    expected: &HostData,
+    words: &[u32],
+    scales: &[u32],
+    global_scale: f32,
+    layout: Nvfp4LayoutSpec,
+    case: &str,
+) {
+    const E2M1_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let (rows, n_half) = (layout.rows(), layout.n_half());
+    for r in 0..rows {
+        for k_group in 0..(n_half / 64) {
+            let k_start = k_group * 64;
+            let scale_idx = match layout {
+                Nvfp4LayoutSpec::Rows {
+                    row_scale_words, ..
+                } => r * row_scale_words + k_group,
+                Nvfp4LayoutSpec::TileOrder {
+                    tile_k,
+                    tile_rows,
+                    strip_scale_words,
+                    ..
+                } => {
+                    let strip = r / tile_rows;
+                    let r_in = r % tile_rows;
+                    let k_tile = k_start / tile_k;
+                    let group_in_tile = (k_start % tile_k) / 64;
+                    strip * strip_scale_words
+                        + k_tile * tile_rows * (tile_k / 64)
+                        + r_in * (tile_k / 64)
+                        + group_in_tile
+                }
+            };
+            let packed_scales = scales[scale_idx];
+            for blk in 0..4usize {
+                let actual_byte = ((packed_scales >> (blk * 8)) & 0xFF) as u8;
+                let actual_inner = e4m3::from_bits(actual_byte).to_f32();
+                let effective = actual_inner * global_scale;
+
+                let mut blk_max = 0.0f32;
+                for i in 0..16usize {
+                    blk_max = blk_max.max(expected.get_f32(&[r, k_start + blk * 16 + i]).abs());
+                }
+                let wanted_rel = (blk_max * 2.0 / 12.0) / global_scale;
+                let ref_inner = ScaleDtype::UE4M3.round_up(wanted_rel);
+                let scale_tol = (ref_inner * 0.15).max(e4m3::from_bits(1).to_f32() * 2.0);
+                assert!(
+                    (actual_inner - ref_inner).abs() <= scale_tol,
+                    "{case}: [{r}, blk {}] scale {actual_inner} vs {ref_inner}",
+                    k_group * 4 + blk
+                );
+
+                for half_blk in 0..2usize {
+                    let lane = blk * 2 + half_blk;
+                    let word_idx = match layout {
+                        Nvfp4LayoutSpec::Rows { row_words, .. } => {
+                            r * row_words + k_start / 8 + lane
+                        }
+                        Nvfp4LayoutSpec::TileOrder {
+                            tile_k,
+                            tile_rows,
+                            strip_words,
+                            ..
+                        } => {
+                            let strip = r / tile_rows;
+                            let r_in = r % tile_rows;
+                            let k_tile = k_start / tile_k;
+                            let group_in_tile = (k_start % tile_k) / 64;
+                            strip * strip_words
+                                + k_tile * tile_rows * (tile_k / 8)
+                                + r_in * (tile_k / 8)
+                                + group_in_tile * 8
+                                + lane
+                        }
+                    };
+                    let word = words[word_idx];
+                    for elem in 0..8usize {
+                        let col = k_start + lane * 8 + elem;
+                        let nibble = ((word >> (elem * 4)) & 0xF) as usize;
+                        let mag = E2M1_MAG[nibble & 0x7];
+                        let deq = if (nibble & 0x8) != 0 { -mag } else { mag } * effective;
+                        let ref_val = expected.get_f32(&[r, col]);
+                        // E2M1 step is at most 2.0 * effective (between 4.0 and 6.0); allow 1 step
+                        // plus a tiny tolerance for f32 vs f16 intermediate silu rounding.
+                        let tol = effective.max(1e-6) * 2.0 + ref_val.abs() * 1e-2 + 1e-4;
+                        assert!(
+                            (deq - ref_val).abs() <= tol,
+                            "{case}: [{r}, {col}] dequantized {deq} vs ref {ref_val} (eff={effective})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// An NVFP4 `[k, n]` weight, the first half of its columns a gate and the second an up, laid in

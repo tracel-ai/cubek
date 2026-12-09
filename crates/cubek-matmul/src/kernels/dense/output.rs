@@ -93,8 +93,13 @@ impl MatmulLanding for Geometry {
 /// ([`dispatch_into_region`](crate::kernels::CubeStagedTmaStoredMatmulRoutine::dispatch_into_region)).
 #[derive(Debug, Clone)]
 pub struct MatmulRegionOutput {
-    /// What the destination writes: the product's rows by one role's columns.
-    pub half: PlainTensor,
+    /// What the destination writes: the product's rows by one role's columns, when bound as a
+    /// float tile tensor. `None` when the destination writes directly to its own packed buffers.
+    pub half: Option<PlainTensor>,
+    /// Shape `[rows, columns_per_role]` of the destination's logical output.
+    pub shape: [usize; 2],
+    /// Element in which each cube drains its Region into shared memory.
+    pub elem: ElemType,
     /// The roles the weight's columns hold.
     pub roles: ColumnRoles,
 }
@@ -105,11 +110,14 @@ impl MatmulLanding for MatmulRegionOutput {
     const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        MatmulRoutineProblem::new(lhs, rhs, &self.half)
+        match &self.half {
+            Some(half) => MatmulRoutineProblem::new(lhs, rhs, half),
+            None => MatmulRoutineProblem::region_unbound(lhs, rhs, self.shape, self.elem),
+        }
     }
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
-        self.half.elem
+        self.elem
     }
 
     fn roles(&self) -> ColumnRoles {
@@ -118,10 +126,11 @@ impl MatmulLanding for MatmulRegionOutput {
 }
 
 /// What a destination of whole Regions is built from, bound under the product's launcher: the
-/// product's spec and layout, which no store writes, and the half the destination writes.
+/// product's spec and layout, which no store writes, and the half the destination writes (when
+/// bound as a float tile tensor).
 pub struct MatmulRegionBinding {
     /// The product over its rows, its roles and one role's columns, one cell a line.
     pub product: Unbound,
-    /// The half, at the launch's output width.
-    pub half: TileTensorLaunch,
+    /// The half, at the launch's output width, or `None` when unbound.
+    pub half: Option<TileTensorLaunch>,
 }
