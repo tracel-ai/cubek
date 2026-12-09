@@ -1652,7 +1652,11 @@ mod tests {
                 let stored = (2 * jt + s) * tile_rows + row;
                 for (kb, ki) in [(0, 0), (1, 5), (k / BLOCK - 1, BLOCK - 1)] {
                     let at = offset(&values, &[stored, kb, ki]);
-                    assert_eq!(offset(&paired, &[column, kb, ki]), at, "{pairs:?}, ({s}, {jt})");
+                    assert_eq!(
+                        offset(&paired, &[column, kb, ki]),
+                        at,
+                        "{pairs:?}, ({s}, {jt})"
+                    );
                     let in_role = [s, jt * tile_rows + row, kb, ki];
                     assert_eq!(offset(&by_role, &in_role), at, "{pairs:?}, ({s}, {jt})");
                     if let (Some(scales), Some(paired_scales)) = (&scales, &paired_scales) {

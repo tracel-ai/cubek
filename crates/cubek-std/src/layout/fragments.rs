@@ -63,7 +63,10 @@ pub fn tile(meta: &Metadata) -> (usize, usize) {
             [(2, role), (_, strip), ..] if role < strip => 2,
             _ => 1,
         };
-        dim.iter().skip(counted).map(|&(extent, _)| extent).product()
+        dim.iter()
+            .skip(counted)
+            .map(|&(extent, _)| extent)
+            .product()
     };
     let [first, second] = [&dims[dims.len() - 2], &dims[dims.len() - 1]];
     (inside(first), inside(second))
