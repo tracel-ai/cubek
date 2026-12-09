@@ -36,6 +36,9 @@ pub struct PlaneFragmentAttentionMicrokernel {
     /// The element a stage of its keys and values decodes into where one of them is converted:
     /// the values' read element where they are, else the score's.
     pub cache_stage: ElemType,
+    /// The power of two its softmax stores the probabilities times before it casts them to the
+    /// values' read element ([`AttentionRead::probability_scale_exponent`]).
+    pub probability_scale_exponent: u32,
     /// The score's fragments: its rows by a stage's keys, walking the whole head dim.
     pub score: PlaneFragmentMicrokernel,
     /// The value's fragments: its rows by the whole value dim, walking a stage's keys.
@@ -51,13 +54,6 @@ pub const ROW_STATE_HELD_BY_UNIT: Decline = Decline::Unserved {
 
 /// The bytes a row of a stage block spans at least, where the dim holds them: a cache line.
 pub const BLOCK_ROW_BYTES: usize = 128;
-
-/// The octaves of headroom a plane's softmax keeps at a 16-bit element or wider: `f16` reaches
-/// `2^15`, one octave past a probability's largest.
-const HALF_HEADROOM_OCTAVES: u32 = 14;
-
-/// The octaves of headroom a plane's softmax keeps at `e4m3`, whose largest value is 448, `2^8.8`.
-const E4M3_HEADROOM_OCTAVES: u32 = 8;
 
 impl PlaneFragmentAttentionMicrokernel {
     /// Where the plane keeps the score: its settings', which the tile picked its instructions for.
@@ -111,20 +107,6 @@ impl PlaneFragmentAttentionMicrokernel {
         ])
         .planes(planes)
         .build()
-    }
-
-    /// Octaves a row's scores may rise above its softmax's max before the max follows them
-    /// ([`OnlineSoftmax::with_headroom`](cubecl::tile::ops::softmax::OnlineSoftmax::with_headroom)):
-    /// the whole octaves below the largest value of the values' element, which the probabilities
-    /// are cast to, are its to spend. An element not named here has none.
-    pub fn softmax_headroom(&self) -> u32 {
-        match self.read.value {
-            ElemType::Float(
-                FloatKind::F16 | FloatKind::BF16 | FloatKind::TF32 | FloatKind::F32,
-            ) => HALF_HEADROOM_OCTAVES,
-            ElemType::Float(FloatKind::E4M3) => E4M3_HEADROOM_OCTAVES,
-            _ => 0,
-        }
     }
 
     /// 32-bit registers one unit keeps the softmax's running max and sum in, beside its share of
@@ -193,6 +175,7 @@ impl PlaneFragmentAttentionMicrokernel {
             FragmentSource::Decoded => read.value,
             _ => read.score,
         };
+        let probability_scale_exponent = read.probability_scale_exponent(item.sum);
         let item = &item.read_as(read);
         let (score_item, value_item) = (Self::score_item(item), Self::value_item(item));
         let grid = PlaneFragmentMicrokernelSettings {
@@ -231,6 +214,7 @@ impl PlaneFragmentAttentionMicrokernel {
                     settings: settings.held_in(holder),
                     read,
                     cache_stage,
+                    probability_scale_exponent,
                     score,
                     value,
                 })
