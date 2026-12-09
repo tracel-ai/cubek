@@ -70,15 +70,23 @@ impl VisibleKeys {
     ) -> VisibleKeys {
         let sequence = owner.origin(B);
         let attended = VisibleKeys::attended_length(len, sequence, keys);
-        let first_query = query_ends
-            .clone()
-            .map::<u32, _>(|ends| VisibleKeys::run_start(ends, sequence, queries))
-            .unwrap_or(0u32);
+        let distance = tables.distance.clone().map(|table| {
+            let first_query = query_ends
+                .clone()
+                .map::<u32, _>(|ends| VisibleKeys::run_start(ends, sequence, queries))
+                .unwrap_or(0u32);
+            DistanceBias::new(&table, owner, first_query)
+        });
         let queries = query_ends
             .clone()
             .map::<u32, _>(|ends| {
-                VisibleKeys::run_end(ends, sequence, queries)
-                    - VisibleKeys::run_start(ends, sequence, queries)
+                let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
+                let end = ends[run].min(queries);
+                let mut start = 0u32;
+                if run > 0 {
+                    start = ends[run - 1].min(end);
+                }
+                end - start
             })
             .unwrap_or(queries);
         // A box that starts past its sequence's run holds no query, so it attends no key.
@@ -96,10 +104,7 @@ impl VisibleKeys {
             seq_q: queries,
             queries_end,
             mask: tables.mask.clone().map(|mask| mask.at(owner).values()),
-            distance: tables
-                .distance
-                .clone()
-                .map(|table| DistanceBias::new(&table, owner, first_query)),
+            distance,
             visibility,
         }
     }
@@ -250,10 +255,9 @@ impl VisibleKeys {
         reason = "the cube macro expands no dereference of a comptime option, only its clone"
     )]
     pub fn seen_bias<E: Numeric>(&self, head: u32, query: u32, key: u32) -> E {
-        let distance = self.distance_back(query, key);
         self.distance
             .clone()
-            .map::<E, _>(|bias| bias.at::<E>(head, query, distance))
+            .map::<E, _>(|bias| bias.at::<E>(head, query, self.distance_back(query, key)))
             .unwrap_or(E::from_int(0))
     }
 }
