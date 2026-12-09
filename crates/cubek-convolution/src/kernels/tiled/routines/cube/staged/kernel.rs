@@ -47,6 +47,6 @@ pub fn cube_staged_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
         );
         // Merged partials reach the output through the whole cube, so a plane reads back cells it
         // may not have written.
-        cube_bias_add::<EO>(&bias, &out, &cube, comptime!(walk.drain));
+        cube_bias_add::<EO>(&bias, &out, &cube, walk.drain);
     }
 }

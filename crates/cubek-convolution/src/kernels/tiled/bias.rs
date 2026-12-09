@@ -21,7 +21,7 @@ pub fn bias_tile<EO: Float>(
 /// back an output the cube wrote together.
 #[cube]
 fn wait_for_cube(#[comptime] has_bias: bool) {
-    if comptime!(has_bias) {
+    if has_bias {
         sync_storage();
     }
 }
@@ -30,7 +30,7 @@ fn wait_for_cube(#[comptime] has_bias: bool) {
 /// output cells its units wrote. Every plane reaches it, inside the output or not.
 #[cube]
 pub fn wait_for_plane(#[comptime] has_bias: bool) {
-    if comptime!(has_bias) {
+    if has_bias {
         sync_plane_storage();
     }
 }
