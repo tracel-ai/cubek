@@ -354,7 +354,7 @@ fn read_eight<E: Float, W: Size>(
         let vec = values.read(base + l);
         #[unroll]
         for j in 0..width {
-            out.insert(l * width + j, f32::cast_from(vec.extract(j)));
+            out.insert(comptime!(l * width + j), f32::cast_from(vec.extract(j)));
         }
     }
     out
