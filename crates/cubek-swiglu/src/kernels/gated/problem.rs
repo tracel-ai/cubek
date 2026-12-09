@@ -22,19 +22,6 @@ impl GatedProductProblem {
     /// The operations gating one element of the half costs: the negation, the exponential, the
     /// sum, the division and the product.
     const GATING_OPERATIONS: usize = 5;
-
-    /// The widest line of the half the device loads at once that its alignment and its start
-    /// admit, `widest` values at most: what the half is written at.
-    pub fn half_width(&self, widest: usize) -> usize {
-        let start =
-            ElemAlignment::at_start(self.half_start_bytes, self.product.elements.out.size());
-        let admitted = |width: &usize| self.half_alignment.admits(*width) && start.admits(*width);
-        core::iter::successors(Some(widest.max(1)), |&width| {
-            (width > 1).then_some(width / 2)
-        })
-        .find(admitted)
-        .unwrap_or(1)
-    }
 }
 
 impl EstimatedProblem for GatedProductProblem {
