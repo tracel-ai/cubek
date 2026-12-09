@@ -61,8 +61,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     /// rescaled to the merged max. Run once, after the last step.
     fn close(&mut self) {
         let microkernel = comptime!(self.microkernel);
+        let rows = microkernel.seq_q();
         if microkernel.teams > 1 {
-            let rows = microkernel.seq_q();
             let units_per_key = microkernel.settings.units_per_key.get();
             let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
             let teams = comptime!(UnitShare::Group {
@@ -76,7 +76,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                 let merged = teams
                     .reduce::<Vector<EA, W1>>(Vector::cast_from(own), Monoid::Max)
                     .extract(0usize);
-                let weight = (own - merged).exp();
+                let weight = (own - merged).exp2();
 
                 self.total[r] = teams
                     .reduce::<Vector<EA, W1>>(
@@ -94,6 +94,15 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                     );
                 }
             }
+        }
+
+        // The walk kept scores and running maxima scaled by `LOG2_E` so every softmax step uses
+        // hardware `exp2`; restore natural-log maxima once before storing logsumexp or partials.
+        let ln_2 = EA::new(core::f64::consts::LN_2);
+        #[unroll]
+        for r in 0..rows {
+            let live = self.total[r] > EA::from_int(0);
+            self.max[r] = select(live, self.max[r] * ln_2, EA::min_value());
         }
     }
 
@@ -268,7 +277,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
         let key_reads = keys.load(plane, &walk, head_lines);
         let value_reads = values.load(plane, &walk, value_lines);
-        let score_scale = scale * EA::cast_from(keys.per_tensor_scale());
+        let score_scale =
+            scale * EA::cast_from(keys.per_tensor_scale()) * EA::new(core::f64::consts::LOG2_E);
         let value_scale = EA::cast_from(values.per_tensor_scale());
 
         // The scores of the step's keys against each row, taken into the row's running max and
@@ -317,12 +327,12 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
             #[unroll]
             for c in 0..in_flight {
                 let seen = visible.sees(head, query, (first_key + c * teams + team) as u32);
-                let weight = select(seen, (scores[c] - after).exp(), EA::from_int(0));
+                let weight = select(seen, (scores[c] - after).exp2(), EA::from_int(0));
                 weights[r * in_flight + c] = weight * value_scale;
                 added += weight;
             }
 
-            let correction = (before - after).exp();
+            let correction = (before - after).exp2();
             self.max[r] = after;
             self.total[r] = self.total[r] * correction + added;
             corrections[r] = correction;

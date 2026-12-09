@@ -8,6 +8,7 @@ use crate::kernels::{
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
+use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{PreparedLaunches, Routine};
 use std::sync::Arc;
 
@@ -74,6 +75,17 @@ where
         + Routine<Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
         + Copy,
 {
+    /// Both launches' estimates for the problem `key` describes: the partial routine's, then the
+    /// split-keys merge's ([`PlaneSplitKeysMergeRoutine::estimate`]). `None` where either launch
+    /// declines the problem on the device the candidate was listed for.
+    pub fn estimates_split_keys(&self, key: &AttentionKey) -> Option<[KernelEstimate; 2]> {
+        let problem = AttentionRoutineProblem::try_from(key).ok()?;
+        let split = SplitKeysAttention {
+            partial: self.routine,
+        };
+        split.estimates(&self.hw, &problem, &self.settings).ok()
+    }
+
     /// The attention `inputs` state, written into their output by this candidate's partial
     /// routine at its setting, then the split-keys merge ([`SplitKeysAttention`]), on the device
     /// the candidate was listed for, the partial routine's launch prepared once a problem
@@ -234,5 +246,71 @@ mod tests {
         let lead =
             AttentionRoutineCandidate::list(CubeStagedAttentionRoutine, &h100).swap_remove(0);
         assert!(lead.prepared(&key).is_some());
+    }
+
+    #[test]
+    fn estimates_split_keys_returns_partial_and_merge_without_double_counting_reads() {
+        use crate::kernels::{
+            HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
+        };
+        let hw = offering(devices::h100());
+        let partial =
+            AttentionRoutineCandidate::list(HypercubeShufflePartialAttentionRoutine::new(), &hw)
+                .swap_remove(0);
+        let arrival = AttentionRoutineCandidate::list(
+            HypercubeLastArrivalShuffleAttentionRoutine::new(),
+            &hw,
+        )
+        .swap_remove(0);
+        let decode = key(32, 8, 512);
+        let problem = AttentionRoutineProblem::try_from(&decode).expect("even group");
+
+        let [partial_est, merge_est] = partial
+            .estimates_split_keys(&decode)
+            .expect("h100 supports hypercube shuffle partial");
+        let (arrival_bp, arrival_grid) =
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &problem, arrival.settings())
+                .expect("h100 supports hypercube last arrival");
+        let mut arrival_est = KernelEstimate::from(&arrival_grid);
+        HypercubeLastArrivalShuffleAttentionRoutine::estimate(
+            &problem,
+            &arrival_bp,
+            &arrival_grid,
+            &mut arrival_est,
+        );
+
+        let partial_reads = partial_est
+            .staging
+            .expect("partial has staging")
+            .reads
+            .len();
+        let arrival_reads = arrival_est
+            .staging
+            .expect("last-arrival has staging")
+            .reads
+            .len();
+        assert_eq!(arrival_reads, partial_reads + 1);
+        assert_eq!(merge_est.staging.expect("merge has staging").reads.len(), 1);
+    }
+
+    #[test]
+    fn estimates_split_keys_returns_none_for_uneven_group() {
+        let hw = offering(devices::h100());
+        let candidate = AttentionRoutineCandidate::list(
+            crate::kernels::HypercubeShufflePartialAttentionRoutine::new(),
+            &hw,
+        )
+        .swap_remove(0);
+        assert!(candidate.estimates_split_keys(&key(6, 4, 512)).is_none());
+    }
+
+    #[test]
+    fn estimates_split_keys_returns_none_when_routine_declines() {
+        let candidate = AttentionRoutineCandidate::list(
+            crate::kernels::HypercubeShufflePartialAttentionRoutine::new(),
+            &devices::wgpu_no_subgroups(),
+        )
+        .swap_remove(0);
+        assert!(candidate.estimates_split_keys(&key(32, 8, 512)).is_none());
     }
 }
