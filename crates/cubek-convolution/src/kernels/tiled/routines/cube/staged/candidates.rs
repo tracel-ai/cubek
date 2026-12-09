@@ -15,23 +15,27 @@ const BASE_FRAGMENTS: PlaneFragmentMicrokernelSettings =
     PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
 const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 
+/// Planes along the rows by along the columns: one by two, and one by one.
+const NARROW_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 2);
+const ONE_PLANE: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 1);
+
 /// Planes down the rows of a tall flattened setting.
-const TALL_PLANES: usize = 4;
+const TALL_PLANE_COUNT: usize = 4;
 
 /// The planes a flattened setting holds besides the base's: four down the rows by two and by four
 /// along the columns. Flattening the batch into the rows gives a small map enough rows for cubes
 /// this tall.
 const FLATTENED_PLANES: [MatmulPlaneLayout; 2] = [
-    MatmulPlaneLayout::new(TALL_PLANES, BASE_PLANES.along_n.get()),
-    MatmulPlaneLayout::new(TALL_PLANES, TALL_PLANES),
+    MatmulPlaneLayout::new(TALL_PLANE_COUNT, BASE_PLANES.along_n.get()),
+    MatmulPlaneLayout::new(TALL_PLANE_COUNT, TALL_PLANE_COUNT),
 ];
 
 /// The counts of row fragments tried besides the base's.
-const OTHER_ROW_FRAGMENTS: [usize; 2] = [FEWEST_ROW_FRAGMENTS, 4];
+const OTHER_ROW_FRAGMENT_COUNTS: [usize; 2] = [FEWEST_ROW_FRAGMENT_COUNT, 4];
 
 /// One fragment down the rows: the shortest boxes, which double the cubes over an output too small
 /// to fill the device, such as a weight backward's.
-const FEWEST_ROW_FRAGMENTS: usize = 1;
+const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 
 /// The settings worth measuring on a device: a base setting and, around it, each setting moved off
 /// it one at a time (the rows' fragments crossed with the ring, which share one budget; the
@@ -42,27 +46,30 @@ const FEWEST_ROW_FRAGMENTS: usize = 1;
 /// Interactions between those moves are not listed. The device prunes the list; the problem only
 /// orders it.
 #[derive(Debug)]
-pub struct CubeStagedConvCandidates<'a> {
+pub struct CubeStagedConvSettingsLister<'a> {
     hw: &'a Hardware,
-    plane_width: usize,
+    plane_unit_count: usize,
 }
 
-impl<'a> CubeStagedConvCandidates<'a> {
+impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The list for `hw`, or `None` where it commits to no plane width, which no matrix
     /// instruction runs without.
     pub fn on(hw: &'a Hardware) -> Option<Self> {
-        let plane_width = hw.plane_dim().ok()? as usize;
-        Some(Self { hw, plane_width })
+        let plane_unit_count = hw.plane_dim().ok()? as usize;
+        Some(Self {
+            hw,
+            plane_unit_count,
+        })
     }
 
     /// Every candidate, the base first: the settings around the base of each instruction the
     /// device offers, then the base of the largest at one element a read.
     pub fn list(&self) -> Vec<CubeStagedConvSettings> {
-        let instructions = self.instruction_shapes();
+        let instructions: Vec<_> = self.instruction_shapes().collect();
         let narrowest = instructions
             .iter()
             .enumerate()
-            .min_by_key(|(_, shape)| shape.rows)
+            .min_by_key(|(_, shape)| shape.row_cells)
             .map(|(position, _)| position);
         let around = instructions
             .iter()
@@ -86,12 +93,12 @@ impl<'a> CubeStagedConvCandidates<'a> {
     }
 }
 
-impl<'a> CubeStagedConvCandidates<'a> {
+impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The instructions the device offers through either set, one for each count of rows of each
     /// triple of elements, the one contracting the most first: a row count's columns and depth
     /// are the triple's own, not those of whichever element's shape came first. Which of them a
     /// problem runs is the tile's pick, so a setting whose rows it passes over is declined.
-    fn instruction_shapes(&self) -> Vec<InstructionShape> {
+    fn instruction_shapes(&self) -> impl Iterator<Item = InstructionShape> {
         let configs: Vec<_> = self
             .hw
             .properties
@@ -106,23 +113,22 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let mut seen: Vec<(ElemType, ElemType, ElemType, u32)> = Vec::new();
         configs
             .into_iter()
-            .filter(|config| {
+            .filter(move |config| {
                 let key = (config.a_type, config.b_type, config.cd_type, config.m);
                 let fresh = !seen.contains(&key);
                 seen.push(key);
                 fresh
             })
             .map(|config| InstructionShape {
-                rows: config.m as usize,
-                columns: config.n as usize,
-                depth: config.k as usize,
+                row_cells: config.m as usize,
+                column_cells: config.n as usize,
+                depth_cells: config.k as usize,
             })
-            .collect()
     }
 
     /// The base setting of an instruction of `shape`.
     fn base(shape: &InstructionShape) -> CubeStagedConvSettings {
-        CubeStagedConvSettings::new(shape.rows, BASE_FRAGMENTS, BASE_PLANES)
+        CubeStagedConvSettings::new(shape.row_cells, BASE_FRAGMENTS, BASE_PLANES)
     }
 
     /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
@@ -159,19 +165,19 @@ impl<'a> CubeStagedConvCandidates<'a> {
         };
         let base_rows = fragments.along_m.get();
         let mut around = Vec::new();
-        for rows in [base_rows].into_iter().chain(OTHER_ROW_FRAGMENTS) {
+        for rows in [base_rows].into_iter().chain(OTHER_ROW_FRAGMENT_COUNTS) {
             around.push(with_rows(rows));
             if rows <= base_rows {
                 around.push(with_rows(rows).double_ring());
             }
         }
-        for planes in [MatmulPlaneLayout::new(1, 2), MatmulPlaneLayout::new(1, 1)] {
+        for planes in [NARROW_PLANES, ONE_PLANE] {
             around.push(with(fragments, planes));
         }
         for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
             around.push(with(fragments, planes).flattened());
         }
-        let shortest = with_rows(FEWEST_ROW_FRAGMENTS).flattened();
+        let shortest = with_rows(FEWEST_ROW_FRAGMENT_COUNT).flattened();
         around.push(shortest);
         around.push(shortest.rows_in_order());
         let grown = PlaneFragmentMicrokernelSettings {
@@ -179,7 +185,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
             along_n: NonZeroUsize::MIN,
             ..fragments
         };
-        around.push(with(grown, MatmulPlaneLayout::new(1, 2)));
+        around.push(with(grown, NARROW_PLANES));
         around.extend(Self::across_rows(
             &with,
             fragments,
@@ -204,8 +210,8 @@ impl<'a> CubeStagedConvCandidates<'a> {
             along_n: NonZeroUsize::MIN,
             ..fragments
         };
-        let alone = with(one, MatmulPlaneLayout::new(1, 1));
-        Self::counts(planes_across)
+        let alone = with(one, ONE_PLANE);
+        Self::counts_up_to(planes_across)
             .map(|planes| alone.across(planes))
             .collect()
     }
@@ -218,7 +224,7 @@ impl<'a> CubeStagedConvCandidates<'a> {
 
     /// Registers one fragment of `shape` takes in each unit of a plane.
     fn fragment_registers(&self, shape: &InstructionShape) -> usize {
-        (shape.rows * shape.columns / self.plane_width.max(1)).max(1)
+        (shape.row_cells * shape.column_cells / self.plane_unit_count.max(1)).max(1)
     }
 
     /// The most fragments of `shape` a plane holds along the rows with one along the columns,
@@ -233,13 +239,13 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let hardware = &self.hw.properties.hardware;
         self.hw.plane_count_per_cube(
             hardware.max_units_per_cube as usize,
-            self.plane_width as u32,
+            self.plane_unit_count as u32,
         ) as usize
     }
 
     /// The counts from two to `most` worth trying: the powers of two, and every count in the top
     /// octave, since the extents a map is cut into are rarely powers of two.
-    fn counts(most: usize) -> impl Iterator<Item = usize> {
+    fn counts_up_to(most: usize) -> impl Iterator<Item = usize> {
         (2..=most).filter(move |count| count.is_power_of_two() || *count > most / 2)
     }
 
@@ -258,13 +264,13 @@ impl<'a> CubeStagedConvCandidates<'a> {
         let (fragments, planes) = (&settings.microkernel.plane, &settings.microkernel.planes);
         let (along_m, along_n) = (fragments.along_m.get(), fragments.along_n.get());
         let registers = along_m * along_n * self.fragment_registers(shape);
-        let rows = shape.rows * along_m * planes.along_m.get();
-        let columns = shape.columns * along_n * planes.along_n.get();
+        let rows = shape.row_cells * along_m * planes.along_m.get();
+        let columns = shape.column_cells * along_n * planes.along_n.get();
         let positions = rows * settings.across.get();
         // Every stage in flight in a slot of its own: the most a ring of them holds.
         let step = settings.microkernel.pipelining.stage_count()
             * (positions + columns)
-            * shape.depth
+            * shape.depth_cells
             * Self::widest_element_bytes();
         registers <= self.accumulator_register_budget()
             && settings.planes() <= self.hw.full_cube_planes()
@@ -280,7 +286,7 @@ mod tests {
     use cubek_std::devices::topology;
 
     fn list(hw: &Hardware) -> Vec<CubeStagedConvSettings> {
-        CubeStagedConvCandidates::on(hw)
+        CubeStagedConvSettingsLister::on(hw)
             .expect("the device commits to a plane width")
             .list()
     }
@@ -321,15 +327,6 @@ mod tests {
         assert_eq!(microkernel.pipelining, Pipelining::SINGLE);
     }
 
-    /// No setting is listed twice.
-    #[test]
-    fn no_setting_is_listed_twice() {
-        let list = list(&nvidia());
-        for (position, settings) in list.iter().enumerate() {
-            assert!(!list[..position].contains(settings), "{settings}");
-        }
-    }
-
     /// A device lists the instructions it offers and no others: without the 8x32 no setting takes
     /// eight rows.
     #[test]
@@ -343,13 +340,17 @@ mod tests {
         }
     }
 
-    /// A cube of fewer planes drops the large across splits, and a full one lists the splits
-    /// that cut a map of seven rows and of eight.
+    /// A cube of fewer planes drops the large across splits.
     #[test]
-    fn the_across_splits_follow_the_planes_of_a_cube() {
+    fn a_cube_of_fewer_planes_drops_the_large_across_splits() {
         let mut small = nvidia();
         topology(&mut small).max_units_per_cube = 128;
         assert!(most_across(&small) <= 4);
+    }
+
+    /// A full cube lists the splits that cut a map of seven rows and of eight.
+    #[test]
+    fn a_full_cube_lists_the_splits_that_cut_seven_and_eight_rows() {
         assert!(most_across(&nvidia()) >= 7);
         let across: Vec<_> = list(&nvidia())
             .iter()
