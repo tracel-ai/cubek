@@ -9,6 +9,13 @@ use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_matmul::kernels::{MatmulRegionOutput, MatmulTensors};
 use cubek_std::layout::ColumnRoles;
 
+/// What should hold of a gated call, and every launch of it is [`Broken`](Decline::Broken)
+/// without.
+pub const GATED_CALL_MISSTATED: Decline = Decline::Broken {
+    condition: "a gated call's product names no destination of its own, and its output element is its half's",
+    cause: None,
+};
+
 /// One gated product as a launch reads it: the plain product's call, whose `destination` is
 /// `None`, over a weight whose columns hold a gate and an up in pairs, and the half it writes,
 /// `[rows, n / 2]` in the call's output element.
@@ -32,14 +39,19 @@ impl GatedProductCall {
     ///
     /// # Errors
     ///
-    /// As [`MatmulTensors::for_region`].
+    /// [`GATED_CALL_MISSTATED`] where the product names a destination or another output element
+    /// than the half's; as [`MatmulTensors::for_region`].
     pub fn tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
+        let half = self.half();
+        if self.product.destination.is_some() || self.product.out != half.elem {
+            return Err(GATED_CALL_MISSTATED);
+        }
         MatmulTensors::for_region(
             &self.product.client,
             self.product.lhs.tensor.clone(),
             self.product.rhs.tensor.clone(),
             ColumnRoles::Pairs,
-            self.half(),
+            half,
         )
     }
 
