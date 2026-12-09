@@ -72,7 +72,6 @@ impl<const N: usize> ConvRoutine<N> for Forced {
         let matmul = BatchMatmulBlueprint::builder(
             self.tile_kind,
             self.tiling,
-            client.properties().hardware.plane_size_max,
             &problem.as_matmul_problem(AccumulatorOperand::Absent),
         )
         .shared_swizzle(SwizzleModes::default())

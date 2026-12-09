@@ -71,12 +71,13 @@ impl TileVariant for PlaneVecMatInnerProduct {
     fn expand(
         _device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Self {
         Self::new(
             blueprint.tiling_scheme.tile_size,
-            blueprint.plane_dim,
+            plane_dim,
             blueprint.swizzle_modes,
             vector_sizes.lhs as u32,
         )
@@ -85,6 +86,7 @@ impl TileVariant for PlaneVecMatInnerProduct {
     fn validate(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -122,10 +124,10 @@ impl TileVariant for PlaneVecMatInnerProduct {
             ))));
         }
 
-        if k != blueprint.plane_dim * lhs_vector {
+        if k != plane_dim * lhs_vector {
             return Err(MatmulSetupError::InvalidConfig(Box::new(format!(
                 "k must be equal to plane_dim times vector size (of both lhs and rhs), got k={:?}, plane_dim={:?} vector_size={:?}",
-                k, blueprint.plane_dim, lhs_vector
+                k, plane_dim, lhs_vector
             ))));
         }
 

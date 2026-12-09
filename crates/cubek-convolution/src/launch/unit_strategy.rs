@@ -106,9 +106,8 @@ impl UnitStrategy {
             plane_dim,
         }
         .fit((4, 4, 4), partition, stage);
-        let mut builder =
-            BatchMatmulBlueprint::builder(TileMatmulKind::Register, tiling, plane_dim, problem)
-                .partition_buffering(PartitionBuffering::Single);
+        let mut builder = BatchMatmulBlueprint::builder(TileMatmulKind::Register, tiling, problem)
+            .partition_buffering(PartitionBuffering::Single);
         if client.properties().features.alignment && tiling.elements_per_stage_along_k() >= 32 {
             builder = builder.shared_swizzle(SwizzleModes {
                 lhs: SwizzleMode::B128,

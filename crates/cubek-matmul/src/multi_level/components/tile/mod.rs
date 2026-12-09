@@ -160,6 +160,7 @@ impl TileMatmulKind {
         &self,
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<TileMatmul, MatmulSetupError> {
@@ -167,24 +168,28 @@ impl TileMatmulKind {
             TileMatmulKind::Cmma => TileMatmul::Cmma(CmmaMatmul::expand(
                 device_props,
                 blueprint,
+                plane_dim,
                 dtypes,
                 vector_sizes,
             )),
             TileMatmulKind::Mma => TileMatmul::Mma(MmaMatmul::expand(
                 device_props,
                 blueprint,
+                plane_dim,
                 dtypes,
                 vector_sizes,
             )),
             TileMatmulKind::Register => TileMatmul::Register(RegisterMatmul::expand(
                 device_props,
                 blueprint,
+                plane_dim,
                 dtypes,
                 vector_sizes,
             )),
             TileMatmulKind::PlaneVec => TileMatmul::PlaneVec(PlaneVecMatInnerProduct::expand(
                 device_props,
                 blueprint,
+                plane_dim,
                 dtypes,
                 vector_sizes,
             )),
@@ -195,18 +200,27 @@ impl TileMatmulKind {
         &self,
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
         match self {
-            TileMatmulKind::Cmma => CmmaMatmul::validate(client, blueprint, dtypes, vector_sizes),
-            TileMatmulKind::Mma => MmaMatmul::validate(client, blueprint, dtypes, vector_sizes),
+            TileMatmulKind::Cmma => {
+                CmmaMatmul::validate(client, blueprint, plane_dim, dtypes, vector_sizes)
+            }
+            TileMatmulKind::Mma => {
+                MmaMatmul::validate(client, blueprint, plane_dim, dtypes, vector_sizes)
+            }
             TileMatmulKind::Register => {
-                RegisterMatmul::validate(client, blueprint, dtypes, vector_sizes)
+                RegisterMatmul::validate(client, blueprint, plane_dim, dtypes, vector_sizes)
             }
-            TileMatmulKind::PlaneVec => {
-                PlaneVecMatInnerProduct::validate(client, blueprint, dtypes, vector_sizes)
-            }
+            TileMatmulKind::PlaneVec => PlaneVecMatInnerProduct::validate(
+                client,
+                blueprint,
+                plane_dim,
+                dtypes,
+                vector_sizes,
+            ),
         }
     }
 }

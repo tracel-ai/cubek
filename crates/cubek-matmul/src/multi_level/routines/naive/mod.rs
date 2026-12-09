@@ -61,6 +61,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -76,6 +77,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -88,6 +90,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -95,6 +98,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
         batch_validate_blueprint::<NaiveBatchMatmulFamily, ()>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -128,6 +132,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
         Self::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -135,6 +140,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
 
         let cube_dim = NaiveBatchMatmulFamily::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?
@@ -143,6 +149,7 @@ impl BatchMatmulRoutine<()> for NaiveRoutine {
         Ok(LaunchInfo {
             blueprint,
             dtypes,
+            plane_dim: device_settings.plane_dim,
             cube_dim,
             cube_count_plan: simple_cube_count(
                 &problem.lhs_shape,

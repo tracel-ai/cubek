@@ -26,11 +26,13 @@ impl StageVariant for PlanePartitioned {
         }
     }
 
-    fn validate_blueprint(blueprint: &BatchMatmulBlueprint) -> Result<(), MatmulSetupError> {
+    fn validate_blueprint(
+        blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
+    ) -> Result<(), MatmulSetupError> {
         let num_planes_needed = blueprint.tiling_scheme.partitions_per_stage_along_m()
             * blueprint.tiling_scheme.partitions_per_stage_along_n();
-        let num_compute_planes =
-            Self::cubedim_resource(blueprint)?.num_planes(blueprint.plane_dim)?;
+        let num_compute_planes = Self::cubedim_resource(blueprint)?.num_planes(plane_dim)?;
 
         if num_compute_planes != num_planes_needed {
             return Err(MatmulSetupError::InvalidConfig(Box::new(format!(

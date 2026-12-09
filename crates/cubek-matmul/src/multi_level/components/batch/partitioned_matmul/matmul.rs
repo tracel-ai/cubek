@@ -45,6 +45,7 @@ pub(crate) fn matmul_entry<
     config: <Args as MatmulArgs>::Config,
     cube_mapping: CubeMapping,
     #[comptime] blueprint: BatchMatmulBlueprint,
+    #[comptime] plane_dim: u32,
     #[comptime] dtypes: MatmulElems,
     #[define(Lhs, Rhs, Acc)] _global: [ElemType; 3],
     #[define(LhsSize, RhsSize, AccSize)] _sizes: [usize; 3],
@@ -72,6 +73,7 @@ pub(crate) fn matmul_entry<
         PartitionedBatchMatmulFamily::<Args::Config, GMMF, GPM>::expand_config(
             &device_props,
             &blueprint,
+            plane_dim,
             &dtypes,
             &vector_sizes
         )

@@ -71,12 +71,13 @@ impl TileVariant for CmmaMatmul {
     fn expand(
         _device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Self {
         Self::new(
             blueprint.tiling_scheme.tile_size,
-            blueprint.plane_dim,
+            plane_dim,
             blueprint.swizzle_modes,
         )
     }
@@ -84,6 +85,7 @@ impl TileVariant for CmmaMatmul {
     fn validate(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        _plane_dim: u32,
         dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {

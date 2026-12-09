@@ -52,16 +52,17 @@ where
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
-        let plane_dim = blueprint.plane_dim;
-        let plane_flow_config =
-            Self::cubedim_resource(blueprint, dtypes, vector_sizes)?.as_specialized(plane_dim)?;
+        let plane_flow_config = Self::cubedim_resource(blueprint, plane_dim, dtypes, vector_sizes)?
+            .as_specialized(plane_dim)?;
 
         let stage_config = SP::KIND.expand_stage_matmul(
             device_props,
             blueprint,
+            plane_dim,
             plane_flow_config,
             Self::num_stages(),
             dtypes,
@@ -69,7 +70,6 @@ where
         )?;
 
         let precompute_job = blueprint.loading_precompute_strategy.into();
-        let plane_dim = blueprint.plane_dim;
         let event_loading_mode = EventLoadingMode::Relaxed;
         let reader_mode = blueprint.reader_mode;
 
@@ -140,7 +140,7 @@ where
             gmem_config: out_gmem_config,
             smem_config: stage_config.out_smem_config(),
             plane_flow_partition_rule: plane_flow_config.partition_rule,
-            plane_dim: blueprint.plane_dim,
+            plane_dim,
         };
 
         // Checked here, where a violation is a recoverable setup error,
@@ -169,6 +169,7 @@ where
 
     fn cubedim_resource(
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
@@ -176,7 +177,7 @@ where
             MaxGlobalReaderPlanes::new::<LL, RL>(
                 &blueprint.tiling_scheme,
                 vector_sizes,
-                blueprint.plane_dim,
+                plane_dim,
                 dtypes,
             )
         });
@@ -186,7 +187,7 @@ where
             max_global_readers,
             SP::KIND
                 .cubedim_resource(blueprint)?
-                .num_planes(blueprint.plane_dim)?,
+                .num_planes(plane_dim)?,
         )?;
 
         Ok(CubeDimResource::Specialized(plane_flow_config))
@@ -195,6 +196,7 @@ where
     fn validate_blueprint(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -202,6 +204,6 @@ where
         LL::validate_with_problem(problem, dtypes, StageIdent::Lhs)?;
         RL::validate_with_problem(problem, dtypes, StageIdent::Rhs)?;
 
-        SP::KIND.validate_blueprint(client, blueprint, dtypes, vector_sizes)
+        SP::KIND.validate_blueprint(client, blueprint, plane_dim, dtypes, vector_sizes)
     }
 }

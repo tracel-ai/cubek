@@ -88,6 +88,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
@@ -114,6 +115,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: GemmBlueprint,
+        _plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -138,6 +140,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
 
     fn cubedim_resource(
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
@@ -147,6 +150,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         problem: &MatmulProblem,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,

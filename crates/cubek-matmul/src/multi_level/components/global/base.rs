@@ -34,6 +34,7 @@ pub trait GlobalMatmulFamily<RC: RuntimeConfig>: Send + Sync + 'static {
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError>;
@@ -43,6 +44,7 @@ pub trait GlobalMatmulFamily<RC: RuntimeConfig>: Send + Sync + 'static {
     /// Returns the compute resources required to run this matmul.
     fn cubedim_resource(
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError>;
@@ -50,6 +52,7 @@ pub trait GlobalMatmulFamily<RC: RuntimeConfig>: Send + Sync + 'static {
     fn validate_blueprint(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,

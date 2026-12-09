@@ -47,10 +47,12 @@ impl<RC: RuntimeConfig, GMM: GlobalMatmulFamily<RC>, S: GlobalPartitionMatmul> B
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
-        let global_config = GMM::expand_config(device_props, blueprint, dtypes, vector_sizes)?;
+        let global_config =
+            GMM::expand_config(device_props, blueprint, plane_dim, dtypes, vector_sizes)?;
 
         Ok(PartitionedBatchConfig::new(
             global_config,
@@ -72,6 +74,7 @@ impl<RC: RuntimeConfig, GMM: GlobalMatmulFamily<RC>, S: GlobalPartitionMatmul> B
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -86,6 +89,7 @@ impl<RC: RuntimeConfig, GMM: GlobalMatmulFamily<RC>, S: GlobalPartitionMatmul> B
                 config,
                 cube_count_input,
                 blueprint,
+                plane_dim,
                 dtypes.clone(),
                 [dtypes.lhs_global, dtypes.rhs_global, dtypes.acc_global],
                 [vector_sizes.lhs, vector_sizes.rhs, vector_sizes.out],
@@ -97,15 +101,17 @@ impl<RC: RuntimeConfig, GMM: GlobalMatmulFamily<RC>, S: GlobalPartitionMatmul> B
 
     fn cubedim_resource(
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
-        GMM::cubedim_resource(blueprint, dtypes, vector_sizes)
+        GMM::cubedim_resource(blueprint, plane_dim, dtypes, vector_sizes)
     }
 
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -121,10 +127,15 @@ impl<RC: RuntimeConfig, GMM: GlobalMatmulFamily<RC>, S: GlobalPartitionMatmul> B
             ))));
         }
 
-        GMM::validate_blueprint(client, blueprint, problem, dtypes, vector_sizes)?;
+        GMM::validate_blueprint(client, blueprint, plane_dim, problem, dtypes, vector_sizes)?;
 
-        let global_config =
-            GMM::expand_config(client.properties(), blueprint, dtypes, vector_sizes)?;
+        let global_config = GMM::expand_config(
+            client.properties(),
+            blueprint,
+            plane_dim,
+            dtypes,
+            vector_sizes,
+        )?;
         let stage_config = global_config.stage_config();
 
         // Validate that the kernel's shared-memory footprint fits in the

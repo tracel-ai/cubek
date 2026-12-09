@@ -70,6 +70,7 @@ impl BatchMatmulRoutine<()> for GemmRoutine {
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -85,6 +86,7 @@ impl BatchMatmulRoutine<()> for GemmRoutine {
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -97,11 +99,19 @@ impl BatchMatmulRoutine<()> for GemmRoutine {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
-        batch_validate_blueprint::<GemmFamily, ()>(client, blueprint, problem, dtypes, vector_sizes)
+        batch_validate_blueprint::<GemmFamily, ()>(
+            client,
+            blueprint,
+            plane_dim,
+            problem,
+            dtypes,
+            vector_sizes,
+        )
     }
 
     fn num_stages() -> NumStages {
@@ -171,14 +181,19 @@ impl BatchMatmulRoutine<()> for GemmRoutine {
         Self::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
         )?;
 
-        let cube_dim =
-            GemmFamily::cubedim_resource(&blueprint, &dtypes, &device_settings.vector_sizes)?
-                .to_cube_dim(device_settings.plane_dim)?;
+        let cube_dim = GemmFamily::cubedim_resource(
+            &blueprint,
+            device_settings.plane_dim,
+            &dtypes,
+            &device_settings.vector_sizes,
+        )?
+        .to_cube_dim(device_settings.plane_dim)?;
 
         let variant = blueprint.variant;
         let vector_size = device_settings.vector_sizes.lhs;
@@ -203,6 +218,7 @@ impl BatchMatmulRoutine<()> for GemmRoutine {
         Ok(LaunchInfo {
             blueprint,
             dtypes,
+            plane_dim: device_settings.plane_dim,
             cube_dim,
             cube_count_plan,
             address_type: problem.address_type,

@@ -65,12 +65,13 @@ impl TileVariant for MmaMatmul {
     fn expand(
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Self {
         Self {
             tile_size: blueprint.tiling_scheme.tile_size,
-            plane_dim: blueprint.plane_dim,
+            plane_dim,
             swizzle_modes: blueprint.swizzle_modes,
             mma_io_config: MmaIo::new(
                 device_props,
@@ -84,6 +85,7 @@ impl TileVariant for MmaMatmul {
     fn validate(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        _plane_dim: u32,
         dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {

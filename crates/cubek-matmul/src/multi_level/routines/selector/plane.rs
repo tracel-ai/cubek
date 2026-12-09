@@ -101,7 +101,7 @@ pub fn infer_blueprint_plane(
 
     if options.tiny_selection_enabled && is_tiny(problem, &tile_size) {
         return Ok((
-            selection_tiny(client, problem, tile_size, plane_dim, tile_matmul),
+            selection_tiny(client, problem, tile_size, tile_matmul),
             dtypes,
         ));
     }
@@ -215,7 +215,7 @@ pub fn infer_blueprint_plane(
         .cube_count_strategy(cube_count_strategy)
         .build();
 
-    let mut builder = BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, plane_dim, problem)
+    let mut builder = BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, problem)
         .partition_buffering(partition_buffering)
         .stage_buffering(options.stage_buffering)
         .hypercube_blueprint(hypercube);
@@ -347,7 +347,6 @@ fn selection_tiny(
     client: &Client,
     problem: &MatmulProblem,
     tile_size: TileSize,
-    plane_dim: u32,
     tile_matmul: TileMatmulKind,
 ) -> BatchMatmulBlueprint {
     // If the K axis is big, we can leverage that.
@@ -374,7 +373,7 @@ fn selection_tiny(
         .cube_count_strategy(cube_count_strategy)
         .build();
 
-    BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, plane_dim, problem)
+    BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, problem)
         .partition_buffering(PartitionBuffering::Single)
         .hypercube_blueprint(hypercube)
         .build()

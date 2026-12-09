@@ -62,17 +62,18 @@ where
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
         let blueprint = &with_load_flows(blueprint);
-        let plane_dim = blueprint.plane_dim;
-        let plane_flow_config =
-            Self::cubedim_resource(blueprint, dtypes, vector_sizes)?.as_specialized(plane_dim)?;
+        let plane_flow_config = Self::cubedim_resource(blueprint, plane_dim, dtypes, vector_sizes)?
+            .as_specialized(plane_dim)?;
 
         let stage_config = SP::KIND.expand_stage_matmul(
             device_props,
             blueprint,
+            plane_dim,
             plane_flow_config,
             Self::num_stages(),
             dtypes,
@@ -150,7 +151,7 @@ where
             gmem_config: out_gmem_config,
             smem_config: stage_config.out_smem_config(),
             plane_flow_partition_rule: plane_flow_config.partition_rule,
-            plane_dim: blueprint.plane_dim,
+            plane_dim,
         };
 
         // Checked here, where a violation is a recoverable setup error,
@@ -179,6 +180,7 @@ where
 
     fn cubedim_resource(
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
@@ -187,11 +189,10 @@ where
         let max_global_readers = MaxGlobalReaderPlanes::new::<L, L>(
             &blueprint.tiling_scheme,
             vector_sizes,
-            blueprint.plane_dim,
+            plane_dim,
             dtypes,
         );
 
-        let plane_dim = blueprint.plane_dim;
         let plane_flow_config = make_plane_flow_config(
             blueprint.load_flows,
             Some(max_global_readers),
@@ -206,12 +207,13 @@ where
     fn validate_blueprint(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
         L::validate_with_problem(problem, dtypes, StageIdent::Lhs)?;
         L::validate_with_problem(problem, dtypes, StageIdent::Rhs)?;
-        SP::KIND.validate_blueprint(client, blueprint, dtypes, vector_sizes)
+        SP::KIND.validate_blueprint(client, blueprint, plane_dim, dtypes, vector_sizes)
     }
 }

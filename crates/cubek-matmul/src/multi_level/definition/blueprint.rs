@@ -34,8 +34,6 @@ pub trait Blueprint: Debug + Clone + Eq + PartialEq + Hash {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BatchMatmulBlueprint {
-    // TODO remove
-    pub plane_dim: u32,
     pub tile_matmul: TileMatmulKind,
     pub tiling_scheme: TilingScheme,
     pub swizzle_modes: SwizzleModes,
@@ -144,13 +142,11 @@ impl BatchMatmulBlueprint {
     pub fn builder(
         tile_matmul: TileMatmulKind,
         tiling_scheme: TilingScheme,
-        plane_dim: u32,
         problem: &MatmulProblem,
     ) -> BatchMatmulBlueprintBuilder {
         let hypercube_blueprint = HypercubeBlueprint::builder().build();
 
         BatchMatmulBlueprintBuilder {
-            plane_dim,
             tile_matmul,
             tiling_scheme,
             hypercube_blueprint,
@@ -208,7 +204,6 @@ impl BatchMatmulBlueprint {
 }
 
 pub struct BatchMatmulBlueprintBuilder {
-    plane_dim: u32,
     tile_matmul: TileMatmulKind,
     tiling_scheme: TilingScheme,
 
@@ -281,7 +276,6 @@ impl BatchMatmulBlueprintBuilder {
             .is_multiple_of(self.tiling_scheme.elements_per_stage_along_k() * k_group);
 
         BatchMatmulBlueprint {
-            plane_dim: self.plane_dim,
             tile_matmul: self.tile_matmul,
             tiling_scheme: self.tiling_scheme,
             swizzle_modes: self.shared_swizzle,
@@ -363,14 +357,12 @@ mod tests {
         );
 
         let single =
-            BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, tiling_scheme, 32, &problem)
-                .build();
+            BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, tiling_scheme, &problem).build();
         assert!(!single.check_k_bounds);
 
-        let double =
-            BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, tiling_scheme, 32, &problem)
-                .stage_buffering(2)
-                .build();
+        let double = BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, tiling_scheme, &problem)
+            .stage_buffering(2)
+            .build();
         assert!(double.check_k_bounds);
     }
 }

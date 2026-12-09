@@ -99,6 +99,7 @@ where
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -114,6 +115,7 @@ where
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -126,6 +128,7 @@ where
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -133,6 +136,7 @@ where
         batch_validate_blueprint::<CyclicDoubleBufferingBatch<RC>, RC>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -193,6 +197,7 @@ where
         <Self as BatchMatmulRoutine<RC>>::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -200,6 +205,7 @@ where
 
         let cubedim_resource = CyclicDoubleBufferingBatch::<RC>::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?;

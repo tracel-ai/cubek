@@ -61,6 +61,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -76,6 +77,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -88,6 +90,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -95,6 +98,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
         batch_validate_blueprint::<VecMatUnitPerpendicularFamily, ()>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -171,6 +175,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
         Self::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -178,6 +183,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
 
         let cube_dim = VecMatUnitPerpendicularFamily::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?
@@ -195,6 +201,7 @@ impl BatchMatmulRoutine<()> for GemvUnitPerpendicularRoutine {
         Ok(LaunchInfo {
             blueprint,
             dtypes,
+            plane_dim: device_settings.plane_dim,
             cube_dim,
             cube_count_plan,
             address_type: problem.address_type,

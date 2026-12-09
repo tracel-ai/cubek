@@ -84,7 +84,6 @@ pub fn convolution_matmul_selection(
     tile_matmul: TileMatmulKind,
     client: &Client,
     problem: &ConvolutionProblem,
-    plane_dim: u32,
     swizzle: bool,
     vector_sizes: &MatmulVectorSizes,
     dtypes: &mut MatmulElems,
@@ -139,7 +138,6 @@ pub fn convolution_matmul_selection(
     let mut builder = BatchMatmulBlueprint::builder(
         tile_matmul,
         tiling_scheme,
-        plane_dim,
         // Shapes and layouts only: the shared-memory budget is checked against the
         // problem the launcher builds, which is where the bias is known.
         &problem.as_matmul_problem(AccumulatorOperand::Absent),

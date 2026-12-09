@@ -17,7 +17,10 @@ pub trait StageVariant: Sized {
     ) -> Result<CubeDimResource, InvalidConfigError>;
 
     /// Per-variant blueprint validation.
-    fn validate_blueprint(blueprint: &BatchMatmulBlueprint) -> Result<(), MatmulSetupError>;
+    fn validate_blueprint(
+        blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
+    ) -> Result<(), MatmulSetupError>;
 
     /// Wrap shared [`PartitionedStageMatmul`] data into the variant of
     /// [`StageMatmul`] that matches this kind.

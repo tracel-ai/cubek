@@ -77,6 +77,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -92,6 +93,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -104,6 +106,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -111,6 +114,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
         batch_validate_blueprint::<DoubleUnitBatch<RC>, RC>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -160,6 +164,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
         <Self as BatchMatmulRoutine<RC>>::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -167,6 +172,7 @@ impl<RC: RuntimeConfig> BatchMatmulRoutine<RC> for DoubleUnitAlgorithm {
 
         let cubedim_resource = DoubleUnitBatch::<RC>::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?;

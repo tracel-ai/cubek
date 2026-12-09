@@ -152,6 +152,7 @@ impl StageMatmulKind {
         &self,
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         plane_flow_config: PlaneFlowConfig,
         num_stages: NumStages,
         dtypes: &MatmulElems,
@@ -208,13 +209,14 @@ impl StageMatmulKind {
             tile_matmul: blueprint.tile_matmul.expand_tile_matmul(
                 device_props,
                 blueprint,
+                plane_dim,
                 dtypes,
                 vector_sizes,
             )?,
             partition_size: blueprint.tiling_scheme.partition_size,
             partition_buffering: blueprint.partition_buffering,
             plane_flow_config,
-            plane_dim: blueprint.plane_dim,
+            plane_dim,
             stage_size: blueprint.tiling_scheme.stage_size,
             partition_schedule_scheme: PartitionSchedulerScheme::Naive,
             lhs_smem_config,
@@ -244,12 +246,17 @@ impl StageMatmulKind {
         &self,
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
         match self {
-            StageMatmulKind::PlanePartitioned => PlanePartitioned::validate_blueprint(blueprint)?,
-            StageMatmulKind::UnitPartitioned => UnitPartitioned::validate_blueprint(blueprint)?,
+            StageMatmulKind::PlanePartitioned => {
+                PlanePartitioned::validate_blueprint(blueprint, plane_dim)?
+            }
+            StageMatmulKind::UnitPartitioned => {
+                UnitPartitioned::validate_blueprint(blueprint, plane_dim)?
+            }
         }
 
         if blueprint.partition_buffering == PartitionBuffering::Double
@@ -262,6 +269,6 @@ impl StageMatmulKind {
 
         blueprint
             .tile_matmul
-            .validate_blueprint(client, blueprint, dtypes, vector_sizes)
+            .validate_blueprint(client, blueprint, plane_dim, dtypes, vector_sizes)
     }
 }

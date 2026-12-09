@@ -243,6 +243,7 @@ fn launch_with_bias<A: BatchMatmulRoutine<()>>(
         (),
         cube_mapping_launch(&launch_info.cube_count_plan),
         blueprint,
+        launch_info.plane_dim,
         &dtypes,
         &vector_sizes,
     )

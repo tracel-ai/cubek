@@ -65,6 +65,7 @@ pub fn matmul_entry<
     let config = comptime!(GemmFamily::expand_config(
         &device_props,
         &blueprint,
+        device_props.hardware.plane_size_max,
         &blueprint.dtypes,
         &vector_sizes
     ));

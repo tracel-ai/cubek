@@ -28,6 +28,7 @@ pub trait BatchMatmulRoutine<RC: RuntimeConfig>: Routine<RC, Blueprint: Blueprin
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError>;
@@ -69,6 +70,7 @@ pub trait BatchMatmulRoutine<RC: RuntimeConfig>: Routine<RC, Blueprint: Blueprin
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -81,6 +83,7 @@ pub trait BatchMatmulRoutine<RC: RuntimeConfig>: Routine<RC, Blueprint: Blueprin
 pub fn batch_validate_blueprint<F, RC>(
     client: &Client,
     blueprint: &F::Blueprint,
+    plane_dim: u32,
     problem: &MatmulProblem,
     dtypes: &MatmulElems,
     vector_sizes: &MatmulVectorSizes,
@@ -89,7 +92,7 @@ where
     RC: RuntimeConfig,
     F: BatchMatmulFamily<RC>,
 {
-    F::validate_blueprint(client, blueprint, problem, dtypes, vector_sizes)
+    F::validate_blueprint(client, blueprint, plane_dim, problem, dtypes, vector_sizes)
 }
 
 #[derive(Debug)]
@@ -102,6 +105,7 @@ pub struct ExpandInfo<B: Blueprint> {
 pub struct LaunchInfo<B: Blueprint> {
     pub blueprint: B,
     pub dtypes: MatmulElems,
+    pub plane_dim: u32,
     pub vector_sizes: MatmulVectorSizes,
     pub cube_dim: CubeDim,
     pub cube_count_plan: CubeCountPlan,
@@ -123,6 +127,7 @@ impl LaunchInfo<BatchMatmulBlueprint> {
         Ok(LaunchInfo {
             blueprint,
             dtypes,
+            plane_dim: device_settings.plane_dim,
             cube_dim,
             cube_count_plan,
             address_type: problem.address_type,

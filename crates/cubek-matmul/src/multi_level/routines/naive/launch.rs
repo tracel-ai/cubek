@@ -151,6 +151,7 @@ pub fn launch_ref(
         (),
         cube_mapping_launch(&launch_info.cube_count_plan),
         launch_info.blueprint,
+        launch_info.plane_dim,
         dtypes,
         &launch_info.vector_sizes,
     )

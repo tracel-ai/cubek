@@ -45,6 +45,7 @@ pub trait TileVariant: Sized {
     fn expand(
         device_props: &DeviceProperties,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Self;
@@ -53,6 +54,7 @@ pub trait TileVariant: Sized {
     fn validate(
         client: &Client,
         blueprint: &BatchMatmulBlueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError>;

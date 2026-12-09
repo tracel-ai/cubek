@@ -584,7 +584,7 @@ fn selection(
         .build();
 
     let mut builder =
-        BatchMatmulBlueprint::builder(TileMatmulKind::Register, tiling_scheme, plane_dim, problem)
+        BatchMatmulBlueprint::builder(TileMatmulKind::Register, tiling_scheme, problem)
             .partition_buffering(buffering)
             .stage_buffering(stage_buffering)
             .hypercube_blueprint(hypercube);

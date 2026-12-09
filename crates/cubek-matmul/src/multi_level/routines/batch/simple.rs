@@ -121,6 +121,7 @@ where
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -136,6 +137,7 @@ where
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -148,6 +150,7 @@ where
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -155,6 +158,7 @@ where
         batch_validate_blueprint::<SimpleBatch<RC, LL, RL, AL>, RC>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -227,6 +231,7 @@ where
         Self::validate_blueprint(
             client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -234,6 +239,7 @@ where
 
         let cubedim_resource = SimpleBatch::<RC, LL, RL, AL>::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?;
@@ -301,7 +307,7 @@ fn infer_blueprint_multi_rows(
             .build();
 
         Ok((
-            BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, plane_dim, problem)
+            BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, problem)
                 .partition_buffering(PartitionBuffering::Single)
                 .hypercube_blueprint(hypercube)
                 .build(),
@@ -320,7 +326,7 @@ fn infer_blueprint_multi_rows(
             .build();
 
         Ok((
-            BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, plane_dim, problem)
+            BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, problem)
                 .partition_buffering(PartitionBuffering::Single)
                 .hypercube_blueprint(hypercube)
                 .build(),

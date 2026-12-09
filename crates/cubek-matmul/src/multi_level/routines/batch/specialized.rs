@@ -113,6 +113,7 @@ where
         config: ConfigRuntimeArg<MA>,
         cube_count_input: CubeMappingLaunch,
         blueprint: Self::Blueprint,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
@@ -128,6 +129,7 @@ where
                     config,
                     cube_count_input,
                     blueprint,
+                    plane_dim,
                     dtypes,
                     vector_sizes,
                 )?
@@ -140,6 +142,7 @@ where
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        plane_dim: u32,
         problem: &MatmulProblem,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -147,6 +150,7 @@ where
         batch_validate_blueprint::<SpecializedBatch<RC, L, AL>, RC>(
             client,
             blueprint,
+            plane_dim,
             problem,
             dtypes,
             vector_sizes,
@@ -206,6 +210,7 @@ where
         Self::validate_blueprint(
             &device_settings.client,
             &blueprint,
+            device_settings.plane_dim,
             problem,
             &dtypes,
             &device_settings.vector_sizes,
@@ -213,6 +218,7 @@ where
 
         let cubedim_resource = SpecializedBatch::<RC, L, AL>::cubedim_resource(
             &blueprint,
+            device_settings.plane_dim,
             &dtypes,
             &device_settings.vector_sizes,
         )?;
@@ -303,7 +309,7 @@ fn infer_blueprint_specialized(
         .cube_count_strategy(cube_count_strategy)
         .build();
 
-    let mut builder = BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, plane_dim, problem)
+    let mut builder = BatchMatmulBlueprint::builder(tile_matmul, tiling_scheme, problem)
         .partition_buffering(PartitionBuffering::Single)
         .stage_buffering(2)
         .hypercube_blueprint(hypercube)

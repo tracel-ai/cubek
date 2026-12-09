@@ -119,14 +119,10 @@ fn specialized_cyclic_cmma_runs_a_forced_blueprint_with_default_load_flows() {
         .with_stage_size(StageSize { m: 2, n: 1, k: 1 })
         .build()
         .unwrap();
-    let blueprint = BatchMatmulBlueprint::builder(
-        TileMatmulKind::Cmma,
-        tiling_scheme,
-        client.properties().hardware.plane_size_max,
-        &product.problem(),
-    )
-    .partition_buffering(PartitionBuffering::Single)
-    .build();
+    let blueprint =
+        BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, tiling_scheme, &product.problem())
+            .partition_buffering(PartitionBuffering::Single)
+            .build();
     let forced = ByStrategy::new(
         MultiLevel::SpecializedCyclicCmma(BlueprintStrategy::Forced(blueprint)),
         Declines::AsItStates,

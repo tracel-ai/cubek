@@ -74,6 +74,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
     fn expand_config(
         _device_props: &DeviceProperties,
         _blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
@@ -94,6 +95,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: NaiveBlueprint,
+        _plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -118,6 +120,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
 
     fn cubedim_resource(
         _blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
@@ -128,6 +131,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
     fn validate_blueprint(
         _client: &Client,
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         problem: &MatmulProblem,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,

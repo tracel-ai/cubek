@@ -84,6 +84,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
     fn expand_config(
         device_props: &DeviceProperties,
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
@@ -108,6 +109,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: VecMatUnitPerpendicularBlueprint,
+        _plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -132,6 +134,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
 
     fn cubedim_resource(
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<CubeDimResource, MatmulSetupError> {
@@ -141,6 +144,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
+        _plane_dim: u32,
         problem: &MatmulProblem,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
