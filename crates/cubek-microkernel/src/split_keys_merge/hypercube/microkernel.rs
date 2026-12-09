@@ -1,11 +1,11 @@
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeMergeShape;
-use crate::split_keys_merge::plane::plane_split_keys_merge_strided_microkernel;
+use crate::split_keys_merge::plane::plane_strided_split_keys_merge_microkernel;
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The cube that stored its partial of `slot_box`'s queries counting itself in at the box, and the
 /// last of the box's cubes to count merging the box into `out`, and into `logsumexp` where the
-/// caller asks for it, by one plane ([`plane_split_keys_merge_microkernel()`]).
+/// caller asks for it, across its planes.
 ///
 /// # Assumptions
 ///
@@ -14,14 +14,17 @@ use cubecl::{self as cubecl, cube, prelude::*};
 ///   `0..active_cubes`, with the same `active_cubes` value across every cube of the box.
 /// - `arrivals` holds one counter per box, indexed by `slot_box.head_index * boxes_along_q +
 ///   slot_box.first_query / merge.seq_q`, initialized to zero before the launch.
-/// - Plane `0` (`UNIT_POS < merge.slots.units`) executes the merge.
+/// - `CUBE_DIM >= merge.slots.units`, where `merge.slots.units` equals the hardware plane width
+///   (`PLANE_DIM`); the `CUBE_DIM / merge.slots.units` full planes participate uniformly in the
+///   merge and any trailing partial-plane units remain idle.
 ///
 /// # Guarantees
 ///
 /// - When `active_cubes == 1`, `arrivals` is untouched and the calling cube merges slot `0` into
-///   `out` (and `logsumexp` if present).
-/// - When `active_cubes > 1`, the last cube to arrive merges slots `0..active_cubes` on plane `0`
-///   and resets its `arrivals` counter to zero.
+///   `out` (and `logsumexp` if present) across its planes.
+/// - When `active_cubes > 1`, the last cube to arrive merges slots `0..active_cubes` across its
+///   planes (each plane handling its strided share of queries) and resets its `arrivals` counter
+///   to zero.
 #[cube]
 pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_box: &SlotBox,
@@ -69,7 +72,8 @@ fn is_last_arrival(arrivals: &[Atomic<u32>], counter: usize, active_cubes: usize
     }
 }
 
-/// Merge the box on plane 0 and reset the arrival counter when more than one cube participated.
+/// Merge the box across the cube's planes and reset the arrival counter when more than one cube
+/// participated.
 #[cube]
 fn merge_and_reset<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
@@ -135,8 +139,8 @@ fn merge_slot_box<EA: Float, E: Float, N: Size>(
 ) {
     let plane_index = (UNIT_POS as usize) / merge.slots.units;
     let plane_count = (CUBE_DIM as usize) / merge.slots.units;
-    if plane_index < merge.seq_q {
-        plane_split_keys_merge_strided_microkernel::<EA, E, N>(
+    if plane_index < plane_count && plane_index < merge.seq_q {
+        plane_strided_split_keys_merge_microkernel::<EA, E, N>(
             slot_out,
             slot_max,
             slot_sum,

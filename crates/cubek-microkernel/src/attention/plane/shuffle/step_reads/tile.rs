@@ -47,50 +47,16 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
         #[comptime] checked: bool,
     ) -> Array<Vector<E, N>> {
         let window = self.tile.at(step);
-        let read = window.flat::<E, N>();
-
-        let first_key = step.origin(S);
-        let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
         let units_per_key = comptime!(walk.units_per_key);
-        let per_key = lines.div_ceil(units_per_key);
-        let whole_rows = comptime!(lines.is_multiple_of(units_per_key));
+        let whole_rows = lines.is_multiple_of(units_per_key);
 
-        let mut loaded = Array::<Vector<E, N>>::new(keys_in_flight * per_key);
-        if comptime!(!checked && whole_rows) {
-            #[unroll]
-            for c in 0..keys_in_flight {
-                let at = c * teams + walk.team;
-                #[unroll]
-                for p in 0..per_key {
-                    let line = walk.lane + p * units_per_key;
-                    loaded[c * per_key + p] = read.read(at * lines + line);
-                }
-            }
+        if !checked && whole_rows {
+            // Hot path: caller's `!checked` assumption guarantees every key is `< walk.attended`
+            // and `whole_rows` guarantees every lane's `line < lines`, so bounds checks are skipped.
+            load_tile_unchecked::<E, N>(&window, walk, lines)
         } else {
-            #[unroll]
-            for c in 0..keys_in_flight {
-                let at = c * teams + walk.team;
-                let seen = ((first_key + at) as u32) < walk.attended;
-                #[unroll]
-                for p in 0..per_key {
-                    let line = walk.lane + p * units_per_key;
-                    let active = if comptime!(checked) {
-                        line_active(line, lines, units_per_key, seen)
-                    } else {
-                        line < lines
-                    };
-                    let value = if active {
-                        read.read(at * lines + line)
-                    } else {
-                        Vector::<E, N>::cast_from(0u32)
-                    };
-
-                    loaded[c * per_key + p] = value;
-                }
-            }
+            load_tile_checked::<E, N>(&window, step.origin(S), walk, lines, checked)
         }
-
-        loaded
     }
 
     fn per_tensor_scale(&self) -> f32 {
@@ -118,18 +84,79 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
     }
 }
 
-/// Whether `line` is within `lines` and its key is `seen`, folding away the line bound at
-/// compile time when `units_per_key` divides `lines`.
+/// Unchecked straight-line load of all team lines in `window` when `!checked && whole_rows`.
+#[cube]
+fn load_tile_unchecked<E: Float, N: Size>(
+    window: &Tile,
+    walk: &StepWalk,
+    #[comptime] lines: usize,
+) -> Array<Vector<E, N>> {
+    let read = window.flat::<E, N>();
+    let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
+    let units_per_key = comptime!(walk.units_per_key);
+    let per_key = lines.div_ceil(units_per_key);
+
+    let mut loaded = Array::<Vector<E, N>>::new(keys_in_flight * per_key);
+    #[unroll]
+    for c in 0..keys_in_flight {
+        let at = c * teams + walk.team;
+        #[unroll]
+        for p in 0..per_key {
+            let line = walk.lane + p * units_per_key;
+            loaded[c * per_key + p] = read.read(at * lines + line);
+        }
+    }
+    loaded
+}
+
+/// Checked load of team lines in `window`, zeroing lines past `lines` (and keys past
+/// `walk.attended` when `checked`).
+#[cube]
+fn load_tile_checked<E: Float, N: Size>(
+    window: &Tile,
+    first_key: usize,
+    walk: &StepWalk,
+    #[comptime] lines: usize,
+    #[comptime] checked: bool,
+) -> Array<Vector<E, N>> {
+    let read = window.flat::<E, N>();
+    let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
+    let units_per_key = comptime!(walk.units_per_key);
+    let per_key = lines.div_ceil(units_per_key);
+
+    let mut loaded = Array::<Vector<E, N>>::new(keys_in_flight * per_key);
+    #[unroll]
+    for c in 0..keys_in_flight {
+        let at = c * teams + walk.team;
+        let seen = ((first_key + at) as u32) < walk.attended;
+        #[unroll]
+        for p in 0..per_key {
+            let line = walk.lane + p * units_per_key;
+            let active = line_active(line, lines, units_per_key, seen, checked);
+            loaded[c * per_key + p] = if active {
+                read.read(at * lines + line)
+            } else {
+                Vector::<E, N>::cast_from(0u32)
+            };
+        }
+    }
+    loaded
+}
+
+/// Whether `line` is within `lines` and (when `checked`) its key is `seen`, folding away each
+/// bound at compile time when guaranteed.
 #[cube]
 fn line_active(
     line: usize,
     #[comptime] lines: usize,
     #[comptime] units_per_key: usize,
     seen: bool,
+    #[comptime] checked: bool,
 ) -> bool {
-    if lines.is_multiple_of(units_per_key) {
-        seen
-    } else {
-        line < lines && seen
+    match (checked, lines.is_multiple_of(units_per_key)) {
+        (true, true) => seen,
+        (true, false) => line < lines && seen,
+        (false, true) => true,
+        (false, false) => line < lines,
     }
 }
