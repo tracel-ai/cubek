@@ -10,6 +10,7 @@ use crate::kernels::{
 use cubecl::std::tensor::TensorHandle;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
+use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{Routine, RoutineCandidate};
 
 /// A float routine at one of its settings, prepared for the device it was listed for: what a
@@ -107,6 +108,16 @@ where
         let problem = MatmulRoutineProblem::from(&key.shape());
         let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
         Some(MatmulRoutinePrepared::new(blueprint, cube_dim))
+    }
+
+    /// The estimate of the launch this candidate prepares for the problem `key` describes, its
+    /// demand the problem's, or `None` for a packed key or a problem the routine declines.
+    pub fn estimate(&self, key: &MatmulTuneKey) -> Option<KernelEstimate> {
+        if key.is_packed() {
+            return None;
+        }
+        let problem = MatmulRoutineProblem::from(&key.shape());
+        self.candidate.estimate(&problem)
     }
 }
 

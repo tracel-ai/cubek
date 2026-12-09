@@ -172,10 +172,9 @@ where
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for. Not held: a key's problem places the
-    /// candidate in a round, and may never be launched.
+    /// routine declines it on the device it was listed for.
     pub fn prepared(&self, key: &RmsNormKey) -> Option<RmsNormRoutinePrepared<M>> {
-        R::prepare(&self.hw, &RmsNormRoutineProblem::from(key), &self.settings)
+        self.prepare(&RmsNormRoutineProblem::from(key))
             .ok()
             .map(|(blueprint, grid)| RmsNormRoutinePrepared::new(blueprint, grid))
     }

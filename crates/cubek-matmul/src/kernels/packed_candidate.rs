@@ -14,7 +14,7 @@ use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::CubeShufflePlaneSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{EstimatedProblem, Routine};
+use cubek_std::routine::{Routine, RoutineCandidate};
 
 /// What a packed setting contracts on: the one thing of it a caller ordering packed candidates
 /// for a key reads.
@@ -58,21 +58,20 @@ impl PackedContraction for HypercubeLastArrivalMatmulRoutineSettings {
 }
 
 /// One routine at one of the settings it lists for a packed input, reading the packed inputs as
-/// stored, on the device it was listed for. A packed routine's launch reads how a packed input is
-/// stored and how its device loads it: a key states the first, its scheme, layout, tile words and
-/// strips, and the device the second, so a packed key's launch is prepared from the key on the
-/// device the candidate was listed for ([`estimate`](Self::estimate)).
+/// stored, on the device it was listed for: each problem prepared once by every clone. A packed
+/// routine's launch reads how a packed input is stored and how its device loads it: a key states
+/// the first, its scheme, layout, tile words and strips, and the device the second, so a packed
+/// key's launch is prepared from the key on the device the candidate was listed for
+/// ([`estimate`](Self::estimate)).
 #[derive(Debug, Clone)]
 pub struct MatmulPackedCandidate<R: Routine> {
-    routine: R,
-    settings: R::Settings,
-    hw: Hardware,
+    candidate: RoutineCandidate<R>,
 }
 
 impl<R: Routine> MatmulPackedCandidate<R> {
     /// The setting this candidate launches the routine at, which names it.
     pub fn settings(&self) -> &R::Settings {
-        &self.settings
+        self.candidate.settings()
     }
 }
 
@@ -82,12 +81,8 @@ impl<R: Routine<Problem = MatmulRoutineProblem>> MatmulPackedCandidate<R> {
     /// the routines places the candidate by before timing it. `None` for a float key, a packed
     /// input no read takes as the key states it, or a problem the routine declines.
     pub fn estimate(&self, key: &MatmulTuneKey) -> Option<KernelEstimate> {
-        let problem = key.packed_problem(&self.hw)?;
-        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
-        let mut estimate = KernelEstimate::from(&grid);
-        R::estimate(&problem, &blueprint, &grid, &mut estimate);
-        estimate.demand = Some(problem.demand());
-        Some(estimate)
+        let problem = key.packed_problem(self.candidate.hardware())?;
+        self.candidate.estimate(&problem)
     }
 
     /// The launch this candidate prepares for the packed problem `key` describes
@@ -104,9 +99,9 @@ impl<R: Routine<Problem = MatmulRoutineProblem>> MatmulPackedCandidate<R> {
                 Blueprint = MatmulBlueprint<M, SM>,
             >,
     {
-        let problem = key.packed_problem(&self.hw)?;
-        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
-        Some(MatmulRoutinePrepared::new(blueprint, grid.launch.cube_dim))
+        let problem = key.packed_problem(self.candidate.hardware())?;
+        let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
+        Some(MatmulRoutinePrepared::new(blueprint, cube_dim))
     }
 }
 
@@ -120,16 +115,14 @@ impl<R: Routine + Copy> MatmulPackedCandidate<R> {
         settings
             .into_iter()
             .map(|settings| Self {
-                routine,
-                settings,
-                hw: hw.clone(),
+                candidate: RoutineCandidate::new(routine, settings, hw),
             })
             .collect()
     }
 
     /// The routine this candidate launches.
     pub fn routine(&self) -> R {
-        self.routine
+        self.candidate.routine()
     }
 
     /// `call`'s product by this candidate's routine at its setting, reading the packed inputs as
@@ -149,31 +142,30 @@ impl<R: Routine + Copy> MatmulPackedCandidate<R> {
         ListedFor::Packed
             .admits(call.product())
             .map_err(|decline| format!("{decline:?}"))?;
-        let settings = &self.settings;
+        let settings = self.settings();
+        let destination = call.destination;
         let (lhs, rhs) = (call.lhs.tensor, call.rhs.tensor);
-        let launched = match call.destination {
-            Some(destination) => self
-                .routine
-                .launch_into(
-                    &self.hw,
-                    &call.client,
-                    lhs,
-                    rhs,
-                    PlainTensor::of_handle(destination.clone()),
-                    settings,
-                )
-                .map(|()| destination),
-            None => {
-                MatmulTensors::written_in(&call.client, lhs, rhs, call.out).and_then(|tensors| {
-                    let (blueprint, grid) = R::prepare(&self.hw, &tensors.problem(), settings)?;
-                    self.routine
-                        .dispatch_into_buffer(&tensors, blueprint, grid)?;
-                    Ok(tensors
-                        .into_out()
-                        .expect("a launch allocating its output hands it back"))
-                })
-            }
+        let tensors = match &destination {
+            Some(destination) => MatmulTensors::writing_into(
+                &call.client,
+                lhs,
+                rhs,
+                PlainTensor::of_handle(destination.clone()),
+                R::ROWS_KIND,
+            ),
+            None => MatmulTensors::written_in(&call.client, lhs, rhs, call.out),
         };
+        let launched = tensors.and_then(|tensors| {
+            let (blueprint, grid) = self.candidate.prepare(&tensors.problem())?;
+            self.routine()
+                .dispatch_into_buffer(&tensors, blueprint, grid)?;
+            Ok(match destination {
+                Some(destination) => destination,
+                None => tensors
+                    .into_out()
+                    .expect("a launch allocating its output hands it back"),
+            })
+        });
         launched.map_err(|why| format!("{settings} does not serve this problem: {why:?}"))
     }
 
