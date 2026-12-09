@@ -4,7 +4,7 @@
 //! Each cube drains its Region of the product, every role of its columns, whole into shared
 //! memory, and gates it there into the half-width output: the gate|up product never reaches
 //! global memory. The routine is the TMA-stored staged matmul's with the box taken by a
-//! destination ([`GatedSwigluDestination`]) rather than stored by the TMA engine.
+//! destination (`GatedSwigluDestination`) rather than stored by the TMA engine.
 //!
 //! cubek measures nothing: a caller races the routine's settings
 //! ([`CubeStagedGatedProductRoutine`]) on a call, keyed by [`GatedProductKey`].
@@ -16,7 +16,7 @@ mod problem;
 mod routine;
 
 pub use call::*;
-pub use destination::*;
+pub(crate) use destination::*;
 pub use key::*;
 pub use problem::*;
 pub use routine::*;

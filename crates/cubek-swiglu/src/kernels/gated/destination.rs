@@ -29,16 +29,26 @@ pub struct GatedSwigluDestination;
 /// spec, which the tile no store writes is stated in.
 #[derive(CubeType, CubeLaunch)]
 pub struct GatedSwigluArg {
-    half: TileTensor<'static>,
-    shape: Sequence<u32>,
-    strides: Sequence<u32>,
-    elements: u32,
+    /// The half the cubes gate their Regions into.
+    pub half: TileTensor<'static>,
+    /// The product's extents, one per dimension of its space.
+    pub shape: Sequence<u32>,
+    /// The product's dense strides, one per dimension of its space.
+    pub strides: Sequence<u32>,
+    /// The product's cells, over every dimension.
+    pub elements: u32,
+    /// The width the launch serves the product's tile at.
     #[cube(comptime)]
-    rank: usize,
+    pub width: usize,
+    /// The dimensions of the product's space.
     #[cube(comptime)]
-    spec: TileSpec,
+    pub rank: usize,
+    /// The product's spec, which the launch derived for its own output.
     #[cube(comptime)]
-    microkernel: CubeRegionSwigluMicrokernel,
+    pub spec: TileSpec,
+    /// The cube's gating.
+    #[cube(comptime)]
+    pub microkernel: CubeRegionSwigluMicrokernel,
 }
 
 /// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes, the half
@@ -77,12 +87,12 @@ impl Destination for GatedSwigluDestination {
         for dimension in 0..comptime!(arg.rank) {
             geometry.push(*arg.shape.index(dimension), *arg.strides.index(dimension));
         }
-        // The box drains one cell a line, as a box a destination reads out of shared memory.
-        let unwritten = unwritten_sink::<E, Const<1>>(arg.elements as usize);
+        let size!(W) = comptime!(arg.width);
+        let unwritten = unwritten_sink::<E, W>(arg.elements as usize);
         let product = GlobalOperand::sink::<E>(
             unwritten,
             geometry,
-            1usize,
+            comptime!(arg.width),
             comptime!(partitioning.space().clone()),
             comptime!(arg.spec.clone()),
             Write::Replace,
@@ -150,13 +160,18 @@ impl DestinationLaunch for GatedSwigluDestination {
     type Operand = GatedSwigluOperand;
 
     fn arg<E: Numeric>(operand: GatedSwigluOperand) -> GatedSwigluArgLaunch {
-        let Unbound { spec, geometry, .. } = operand.product;
+        let Unbound {
+            spec,
+            vector_value_count,
+            geometry,
+        } = operand.product;
         let elements = geometry.shape().iter().product::<usize>();
         GatedSwigluArgLaunch::new(
             operand.half,
             geometry.shape().iter().map(|&e| e as u32).collect(),
             geometry.strides().iter().map(|&s| s as u32).collect(),
             elements as u32,
+            vector_value_count,
             geometry.rank(),
             spec,
             operand.microkernel,
@@ -166,11 +181,16 @@ impl DestinationLaunch for GatedSwigluDestination {
 
 /// The write-only erased tensor behind the product's tile, `elements` long in lines of `N`, which
 /// nothing writes: the box reaches the half through [`GatedSwigluOpenedDestination`] alone.
-#[allow(clippy::extra_unused_type_parameters)]
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "the line width is read by the expansion, which builds the backing; this body never runs"
+)]
 fn unwritten_sink<E: Numeric, N: Size>(_elements: usize) -> ErasedTensor<E, WriteOnly> {
     unexpanded!()
 }
 
+/// The expansion of [`unwritten_sink`], written by hand: an erased tensor's backing is built only
+/// at expansion, which a `#[cube]` body cannot reach.
 mod unwritten_sink {
     use super::*;
 
