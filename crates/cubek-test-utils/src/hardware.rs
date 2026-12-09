@@ -24,6 +24,7 @@ pub const AVX2: HardwareProperties = HardwareProperties {
     min_tensor_cores_dim: None,
     max_vector_size: VectorSize::MAX,
     cube_mma_reserved_shared_memory: 0,
+    max_unit_register_count: None,
 };
 
 /// The same host with AVX-512: thirty-two 512-bit vector registers.
@@ -66,4 +67,5 @@ pub const GPU: HardwareProperties = HardwareProperties {
     min_tensor_cores_dim: Some(16),
     max_vector_size: VectorSize::MAX,
     cube_mma_reserved_shared_memory: 0,
+    max_unit_register_count: None,
 };

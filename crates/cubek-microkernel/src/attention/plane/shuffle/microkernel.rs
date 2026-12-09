@@ -31,8 +31,250 @@ pub struct PlaneShuffleAttention<EA: Float, N: Size> {
 
 #[cube]
 impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
-    /// The plane's rows of `query`, windowed to them, each unit loading its lines of every row.
-    fn load_query<E: Float>(&mut self, query: &Tile) {
+    /// Every plane's rows over `walk` before any key: every team's state, the output at zero, and
+    /// each plane's rows of `query`, in `E`, in its units' registers, read off the walk's first
+    /// step and pre-scaled by `scale * key_scale * LOG2_E` so every score dot-product lands
+    /// directly in log2-space. A value is `val_dim` elements.
+    ///
+    /// # Assumptions
+    ///
+    /// - `key_scale` is the per-tensor scale of the keys passed to subsequent
+    ///   [`PlaneShuffleAttention::step`] calls (invariant across steps).
+    /// - `EA` has sufficient dynamic range (such as `f32`) that `query * scale * key_scale * LOG2_E`
+    ///   neither overflows nor underflows to subnormals before the dot product.
+    ///
+    /// # Guarantees
+    ///
+    /// - Starts every row with empty softmax state and zero output, with each plane's `query` rows
+    ///   loaded and pre-scaled in registers (lanes past the head dimension zeroed).
+    pub fn open<E: Float>(
+        walk: &Walk,
+        query: &Tile,
+        scale: EA,
+        key_scale: f32,
+        #[comptime] val_dim: usize,
+        #[comptime] microkernel: PlaneShuffleAttentionMicrokernel,
+    ) -> Self {
+        let score_scale = scale * EA::cast_from(key_scale) * EA::new(core::f64::consts::LOG2_E);
+        let width = query.vector_size();
+        let head_lines = comptime!(query.space().extent(D) / width);
+        let value_lines = comptime!(val_dim / width);
+        let rows = microkernel.seq_q();
+        let units_per_key = microkernel.settings.units_per_key.get();
+        let per_head = head_lines.div_ceil(units_per_key);
+        let per_value = value_lines.div_ceil(units_per_key);
+
+        let mut sum = Array::<Vector<EA, N>>::new(rows * per_value);
+        let mut max = Array::<EA>::new(rows);
+        let mut total = Array::<EA>::new(rows);
+        #[unroll]
+        for r in 0..rows {
+            #[unroll]
+            for p in 0..per_value {
+                sum[r * per_value + p] = Vector::cast_from(0u32);
+            }
+
+            max[r] = EA::min_value();
+            total[r] = EA::from_int(0);
+        }
+
+        let mut shuffle = PlaneShuffleAttention::<EA, N> {
+            query: Array::<Vector<EA, N>>::new(rows * per_head),
+            sum,
+            max,
+            total,
+            microkernel,
+            width,
+            head_lines,
+            value_lines,
+        };
+
+        for plane in walk.planes() {
+            shuffle.load_query::<E>(&query.at(&plane), score_scale);
+        }
+
+        shuffle
+    }
+
+    /// Each team loads its keys of the step from `keys` and `values` ([`StepReads`]), every load
+    /// issued before any is used; sums each key's partial dots against each pre-scaled query row;
+    /// updates each row's log2-space max and sum once; and adds the values weighted by their
+    /// softmax weights times `values.per_tensor_scale()` into the running output. `plane` is its
+    /// region of one step of the walk.
+    ///
+    /// # Assumptions
+    ///
+    /// - `keys.per_tensor_scale()` was already passed as `key_scale` to
+    ///   [`PlaneShuffleAttention::open`].
+    /// - When `!checked`, every key in `plane` is `< visible.attended`, in bounds of `keys` and
+    ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `checked`, keys not seen by a query row contribute zero weight and do not affect
+    ///   that row's running max or sum.
+    /// - Applies `values.per_tensor_scale()` to every weighted value accumulation without scaling
+    ///   each row's running maximum or softmax denominator.
+    pub fn step<K: StepReads<N>, L: StepReads<N>>(
+        &mut self,
+        plane: &Region,
+        keys: &K,
+        values: &L,
+        visible: &VisibleKeys,
+        #[comptime] checked: bool,
+    ) {
+        let microkernel = comptime!(self.microkernel);
+        let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
+        let rows = microkernel.seq_q();
+        let teams = microkernel.teams;
+        let in_flight = microkernel.settings.keys_in_flight.get();
+        let units_per_key = microkernel.settings.units_per_key.get();
+        let per_head = head_lines.div_ceil(units_per_key);
+        let per_value = value_lines.div_ceil(units_per_key);
+
+        let unit = UNIT_POS_PLANE as usize;
+        let (team, lane) = (unit / units_per_key, unit % units_per_key);
+        let (first_query, first_key) = (plane.origin(Q), plane.origin(S));
+        let head = plane.origin(G) as u32;
+
+        let walk = StepWalk {
+            team,
+            lane,
+            attended: visible.attended,
+            teams,
+            keys_in_flight: in_flight,
+            units_per_key,
+        };
+
+        let key_reads = keys.load(plane, &walk, head_lines, checked);
+        let value_reads = values.load(plane, &walk, value_lines, checked);
+        let value_scale = EA::cast_from(values.per_tensor_scale());
+
+        // The scores of the step's keys against each row, taken into the row's running max and
+        // sum: a key's dot is each unit's lines summed in its team.
+        let team_share = comptime!(UnitShare::Group {
+            unit_bits: units_per_key - 1
+        });
+        let width = comptime!(self.width);
+        let size!(W1) = 1usize;
+
+        let mut weights = Array::<EA>::new(rows * in_flight);
+        let mut corrections = Array::<EA>::new(rows);
+        #[unroll]
+        for r in 0..rows {
+            let query = (first_query + r) as u32;
+            let mut scores = Array::<EA>::new(in_flight);
+            #[unroll]
+            for c in 0..in_flight {
+                let mut partial = EA::from_int(0);
+                #[unroll]
+                for p in 0..per_head {
+                    partial += Monoid::reduce::<EA, N>(
+                        self.query[r * per_head + p]
+                            * Vector::cast_from(key_reads[c * per_head + p]),
+                        width,
+                        Monoid::Sum,
+                    );
+                }
+
+                scores[c] = team_share
+                    .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
+                    .extract(0usize);
+            }
+
+            let before = self.max[r];
+            let mut after = before;
+            #[unroll]
+            for c in 0..in_flight {
+                let key = (first_key + c * teams + team) as u32;
+                after = step_max::<EA>(after, scores[c], visible, head, query, key, checked);
+            }
+
+            let mut added = EA::from_int(0);
+            #[unroll]
+            for c in 0..in_flight {
+                let key = (first_key + c * teams + team) as u32;
+                let weight =
+                    step_weight::<EA>(scores[c], after, visible, head, query, key, checked);
+                weights[r * in_flight + c] = weight * value_scale;
+                added += weight;
+            }
+
+            let correction = (before - after).exp2();
+            self.max[r] = after;
+            self.total[r] = self.total[r] * correction + added;
+            corrections[r] = correction;
+        }
+
+        // The values the step's keys weigh, added into each row's lines of the output.
+        #[unroll]
+        for r in 0..rows {
+            #[unroll]
+            for p in 0..per_value {
+                let mut line = self.sum[r * per_value + p] * Vector::cast_from(corrections[r]);
+                #[unroll]
+                for c in 0..in_flight {
+                    line += Vector::<EA, N>::cast_from(value_reads[c * per_value + p])
+                        * Vector::cast_from(weights[r * in_flight + c]);
+                }
+
+                self.sum[r * per_value + p] = line;
+            }
+        }
+    }
+
+    /// The teams merged (`close`), then each plane's rows of `region` divided and written into
+    /// `out`, `region`'s window of the output, in `E`. Planes that split the same rows' keys are
+    /// never stored this way: their walker merges them from what each leaves in slots
+    /// (`store_partial`).
+    pub fn store_normalized<E: Float>(&mut self, region: &Region, out: &Tile) {
+        self.close();
+        for plane in region.planes() {
+            self.store_rows::<E>(&mut out.at(&plane));
+        }
+    }
+
+    /// Each row's logsumexp, from its max and total, which `store_normalized` merged across the
+    /// plane's teams, written into `logsumexp`, `region`'s window of it, by the plane's first unit.
+    pub fn store_logsumexp(&self, region: &Region, logsumexp: &Tile) {
+        let rows = comptime!(self.microkernel.seq_q());
+        let mut values = Array::<EA>::new(rows);
+        #[unroll]
+        for r in 0..rows {
+            let live = self.total[r] > EA::from_int(0);
+            values[r] = select(live, self.max[r] + self.total[r].ln(), EA::min_value());
+        }
+
+        for plane in region.planes() {
+            logsumexp.at(&plane).set_cells(&values, rows);
+        }
+    }
+
+    /// The plane's own rows left undivided in slots, the first `rows` of them: row `r`'s output,
+    /// running max and running sum at slot `first_slot + r · row_stride` of `slot_out`,
+    /// `slot_max` and `slot_sum`, once the teams are merged (`close`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_partial(
+        &mut self,
+        _walk: &Walk,
+        _plane: &Region,
+        slot_out: &mut [Vector<EA, N>],
+        slot_max: &mut [EA],
+        slot_sum: &mut [EA],
+        first_slot: usize,
+        row_stride: usize,
+        rows: usize,
+    ) {
+        self.close();
+        self.write_partial(slot_out, slot_max, slot_sum, first_slot, row_stride, rows);
+    }
+}
+
+#[cube]
+impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
+    /// The plane's rows of `query`, windowed to them, each unit loading its lines of every row,
+    /// pre-scaled by `score_scale` so every score dot-product lands directly in log2-space.
+    fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
         let head_lines = comptime!(self.head_lines);
         let units_per_key = microkernel.settings.units_per_key.get();
@@ -40,6 +282,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
         let lane = UNIT_POS_PLANE as usize % units_per_key;
         let read = query.flat::<E, N>();
+        let scale_vec = Vector::<EA, N>::cast_from(score_scale);
 
         #[unroll]
         for r in 0..microkernel.seq_q() {
@@ -48,7 +291,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                 let line = lane + p * units_per_key;
                 let mut held = Vector::<EA, N>::cast_from(0u32);
                 if line < head_lines {
-                    held = Vector::cast_from(read.read(r * head_lines + line));
+                    held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line)) * scale_vec;
                 }
 
                 self.query[r * per_head + p] = held;
@@ -186,218 +429,48 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
             }
         }
     }
+}
 
-    /// Every plane's rows over `walk` before any key: every team's state, the output at zero, and
-    /// each plane's rows of `query`, in `E`, in its units' registers, read off the walk's first
-    /// step. A value is `val_dim` elements.
-    pub fn open<E: Float>(
-        walk: &Walk,
-        query: &Tile,
-        #[comptime] val_dim: usize,
-        #[comptime] microkernel: PlaneShuffleAttentionMicrokernel,
-    ) -> Self {
-        let width = query.vector_size();
-        let head_lines = comptime!(query.space().extent(D) / width);
-        let value_lines = comptime!(val_dim / width);
-        let rows = microkernel.seq_q();
-        let units_per_key = microkernel.settings.units_per_key.get();
-        let per_head = head_lines.div_ceil(units_per_key);
-        let per_value = value_lines.div_ceil(units_per_key);
-
-        let mut sum = Array::<Vector<EA, N>>::new(rows * per_value);
-        let mut max = Array::<EA>::new(rows);
-        let mut total = Array::<EA>::new(rows);
-        #[unroll]
-        for r in 0..rows {
-            #[unroll]
-            for p in 0..per_value {
-                sum[r * per_value + p] = Vector::cast_from(0u32);
-            }
-
-            max[r] = EA::min_value();
-            total[r] = EA::from_int(0);
-        }
-
-        let mut shuffle = PlaneShuffleAttention::<EA, N> {
-            query: Array::<Vector<EA, N>>::new(rows * per_head),
-            sum,
-            max,
-            total,
-            microkernel,
-            width,
-            head_lines,
-            value_lines,
-        };
-
-        for plane in walk.planes() {
-            shuffle.load_query::<E>(&query.at(&plane));
-        }
-
-        shuffle
+/// Update `after` with `score` if `key` is visible to `(head, query)` (or unconditionally on the
+/// unchecked hot path).
+#[cube]
+fn step_max<EA: Float>(
+    after: EA,
+    score: EA,
+    visible: &VisibleKeys,
+    head: u32,
+    query: u32,
+    key: u32,
+    #[comptime] checked: bool,
+) -> EA {
+    if checked {
+        select(visible.sees(head, query, key), max(after, score), after)
+    } else {
+        // Hot path: caller's `!checked` assumption guarantees `visible.sees(head, query, key)`.
+        max(after, score)
     }
+}
 
-    /// Each team loads its keys of the step from `keys` and `values` ([`StepReads`]), every load
-    /// issued before any is used, a key past the attended ones reading nothing; the team sums
-    /// each key's partial dots against each row, takes the step's scores into its rows' max and
-    /// sum once, and adds the values they weigh into its lines of the output, rescaled to the new
-    /// max. A key a row does not see weighs nothing. Each side's per-tensor scale, which its lines
-    /// are read without, is applied once a sum: the keys' to every score, the values' to every
-    /// weight a value is added under, never to the rows' max and sum. `plane` is its region of one
-    /// step of the walk.
-    pub fn step<K: StepReads<N>, L: StepReads<N>>(
-        &mut self,
-        plane: &Region,
-        keys: &K,
-        values: &L,
-        visible: &VisibleKeys,
-        scale: EA,
-    ) {
-        let microkernel = comptime!(self.microkernel);
-        let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
-        let rows = microkernel.seq_q();
-        let teams = microkernel.teams;
-        let in_flight = microkernel.settings.keys_in_flight.get();
-        let units_per_key = microkernel.settings.units_per_key.get();
-        let per_head = head_lines.div_ceil(units_per_key);
-        let per_value = value_lines.div_ceil(units_per_key);
-
-        let unit = UNIT_POS_PLANE as usize;
-        let (team, lane) = (unit / units_per_key, unit % units_per_key);
-        let (first_query, first_key) = (plane.origin(Q), plane.origin(S));
-        let head = plane.origin(G) as u32;
-
-        let walk = StepWalk {
-            team,
-            lane,
-            attended: visible.attended,
-            teams,
-            keys_in_flight: in_flight,
-            units_per_key,
-        };
-
-        let key_reads = keys.load(plane, &walk, head_lines);
-        let value_reads = values.load(plane, &walk, value_lines);
-        let score_scale =
-            scale * EA::cast_from(keys.per_tensor_scale()) * EA::new(core::f64::consts::LOG2_E);
-        let value_scale = EA::cast_from(values.per_tensor_scale());
-
-        // The scores of the step's keys against each row, taken into the row's running max and
-        // sum: a key's dot is each unit's lines summed in its team.
-        let team_share = comptime!(UnitShare::Group {
-            unit_bits: units_per_key - 1
-        });
-        let width = comptime!(self.width);
-        let size!(W1) = 1usize;
-
-        let mut weights = Array::<EA>::new(rows * in_flight);
-        let mut corrections = Array::<EA>::new(rows);
-        #[unroll]
-        for r in 0..rows {
-            let query = (first_query + r) as u32;
-            let mut scores = Array::<EA>::new(in_flight);
-            #[unroll]
-            for c in 0..in_flight {
-                let mut partial = EA::from_int(0);
-                #[unroll]
-                for p in 0..per_head {
-                    partial += Monoid::reduce::<EA, N>(
-                        self.query[r * per_head + p]
-                            * Vector::cast_from(key_reads[c * per_head + p]),
-                        width,
-                        Monoid::Sum,
-                    );
-                }
-
-                scores[c] = team_share
-                    .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
-                    .extract(0usize)
-                    * score_scale;
-            }
-
-            let before = self.max[r];
-            let mut after = before;
-            #[unroll]
-            for c in 0..in_flight {
-                if visible.sees(head, query, (first_key + c * teams + team) as u32) {
-                    after = max(after, scores[c]);
-                }
-            }
-
-            let mut added = EA::from_int(0);
-            #[unroll]
-            for c in 0..in_flight {
-                let seen = visible.sees(head, query, (first_key + c * teams + team) as u32);
-                let weight = select(seen, (scores[c] - after).exp2(), EA::from_int(0));
-                weights[r * in_flight + c] = weight * value_scale;
-                added += weight;
-            }
-
-            let correction = (before - after).exp2();
-            self.max[r] = after;
-            self.total[r] = self.total[r] * correction + added;
-            corrections[r] = correction;
-        }
-
-        // The values the step's keys weigh, added into each row's lines of the output.
-        #[unroll]
-        for r in 0..rows {
-            #[unroll]
-            for p in 0..per_value {
-                let mut line = self.sum[r * per_value + p] * Vector::cast_from(corrections[r]);
-                #[unroll]
-                for c in 0..in_flight {
-                    line += Vector::<EA, N>::cast_from(value_reads[c * per_value + p])
-                        * Vector::cast_from(weights[r * in_flight + c]);
-                }
-
-                self.sum[r * per_value + p] = line;
-            }
-        }
-    }
-
-    /// The teams merged (`close`), then each plane's rows of `region` divided and written into
-    /// `out`, `region`'s window of the output, in `E`. Planes that split the same rows' keys are
-    /// never stored this way: their walker merges them from what each leaves in slots
-    /// (`store_partial`).
-    pub fn store_normalized<E: Float>(&mut self, region: &Region, out: &Tile) {
-        self.close();
-        for plane in region.planes() {
-            self.store_rows::<E>(&mut out.at(&plane));
-        }
-    }
-
-    /// Each row's logsumexp, from its max and total, which `store_normalized` merged across the
-    /// plane's teams, written into `logsumexp`, `region`'s window of it, by the plane's first unit.
-    pub fn store_logsumexp(&self, region: &Region, logsumexp: &Tile) {
-        let rows = comptime!(self.microkernel.seq_q());
-        let mut values = Array::<EA>::new(rows);
-        #[unroll]
-        for r in 0..rows {
-            let live = self.total[r] > EA::from_int(0);
-            values[r] = select(live, self.max[r] + self.total[r].ln(), EA::min_value());
-        }
-
-        for plane in region.planes() {
-            logsumexp.at(&plane).set_cells(&values, rows);
-        }
-    }
-
-    /// The plane's own rows left undivided in slots, the first `rows` of them: row `r`'s output,
-    /// running max and running sum at slot `first_slot + r · row_stride` of `slot_out`,
-    /// `slot_max` and `slot_sum`, once the teams are merged (`close`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn store_partial(
-        &mut self,
-        _walk: &Walk,
-        _plane: &Region,
-        slot_out: &mut [Vector<EA, N>],
-        slot_max: &mut [EA],
-        slot_sum: &mut [EA],
-        first_slot: usize,
-        row_stride: usize,
-        rows: usize,
-    ) {
-        self.close();
-        self.write_partial(slot_out, slot_max, slot_sum, first_slot, row_stride, rows);
+/// Softmax weight `2^(score - after)` if `key` is visible to `(head, query)` (or unconditionally
+/// on the unchecked hot path).
+#[cube]
+fn step_weight<EA: Float>(
+    score: EA,
+    after: EA,
+    visible: &VisibleKeys,
+    head: u32,
+    query: u32,
+    key: u32,
+    #[comptime] checked: bool,
+) -> EA {
+    if checked {
+        select(
+            visible.sees(head, query, key),
+            (score - after).exp2(),
+            EA::from_int(0),
+        )
+    } else {
+        // Hot path: caller's `!checked` assumption guarantees `visible.sees(head, query, key)`.
+        (score - after).exp2()
     }
 }

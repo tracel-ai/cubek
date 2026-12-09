@@ -28,65 +28,248 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
-    mut logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     #[comptime] slots: SlotShape,
     #[comptime] queries: usize,
 ) {
-    let SlotShape { units, val_dim, .. } = slots;
-    let width = slot_out.vector_size();
-    let lines = comptime!(val_dim / width);
-    let elements = lines.div_ceil(units);
+    let plane_index = 0usize;
+    let plane_count = 1usize;
+    plane_strided_split_keys_merge_microkernel::<EA, E, N>(
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        slot_box,
+        active_splits,
+        plane_index,
+        plane_count,
+        slots,
+        queries,
+    );
+}
 
+/// [`plane_split_keys_merge_microkernel`], each plane of a `plane_count`-plane cube merging every
+/// `plane_count`-th query starting at `plane_index` in parallel across planes.
+///
+/// # Assumptions
+///
+/// - `active_splits <= slots.splits` and every slot in `0..active_splits` of `slot_box` has been
+///   written before this microkernel runs.
+/// - `plane_count >= 1`, `plane_index < plane_count`, and both are uniform across every unit of
+///   the plane.
+/// - Called by full hardware planes of `slots.units` units (`UNIT_POS_PLANE < slots.units`), with
+///   every plane in `0..plane_count.min(queries)` participating.
+///
+/// # Guarantees
+///
+/// - Merges each row `r` in `0..slot_box.seq_q.min(queries)` with `r % plane_count == plane_index`
+///   and writes its normalized output (and `logsumexp` when present).
+#[cube]
+pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
+    // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
+    logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    slot_box: &SlotBox,
+    active_splits: usize,
+    plane_index: usize,
+    plane_count: usize,
+    #[comptime] slots: SlotShape,
+    #[comptime] queries: usize,
+) {
+    let limit = slot_box.seq_q.min(queries);
+    #[comptime]
+    match logsumexp {
+        ComptimeOption::Some(logsumexp) => merge_strided_rows_with_logsumexp::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            slot_box,
+            active_splits,
+            plane_index,
+            plane_count,
+            limit,
+            slots,
+        ),
+        ComptimeOption::None => merge_strided_rows::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            slot_box,
+            active_splits,
+            plane_index,
+            plane_count,
+            limit,
+            slots,
+        ),
+    }
+}
+
+/// Merge this plane's strided rows in `0..limit` into `out` and `logsumexp`.
+#[cube]
+fn merge_strided_rows_with_logsumexp<EA: Float, E: Float, N: Size>(
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
+    logsumexp: &mut Tensor<EA>,
+    slot_box: &SlotBox,
+    active_splits: usize,
+    plane_index: usize,
+    plane_count: usize,
+    limit: usize,
+    #[comptime] slots: SlotShape,
+) {
+    let mut r = plane_index;
+    while r < limit {
+        let lse = merge_query_row::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            slot_box,
+            active_splits,
+            r,
+            slots,
+        );
+        store_lane0_logsumexp::<EA>(logsumexp, slot_box, r, lse);
+        r += plane_count;
+    }
+}
+
+/// Merge this plane's strided rows in `0..limit` into `out` without writing `logsumexp`.
+#[cube]
+fn merge_strided_rows<EA: Float, E: Float, N: Size>(
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
+    slot_box: &SlotBox,
+    active_splits: usize,
+    plane_index: usize,
+    plane_count: usize,
+    limit: usize,
+    #[comptime] slots: SlotShape,
+) {
+    let mut r = plane_index;
+    while r < limit {
+        let _ = merge_query_row::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            slot_box,
+            active_splits,
+            r,
+            slots,
+        );
+        r += plane_count;
+    }
+}
+
+/// Merge a single query row `r` of `slot_box` across `0..active_splits`, write its normalized
+/// output into `out`, and return its logsumexp.
+#[cube]
+fn merge_query_row<EA: Float, E: Float, N: Size>(
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    out: &mut Tensor<E>,
+    slot_box: &SlotBox,
+    active_splits: usize,
+    r: usize,
+    #[comptime] slots: SlotShape,
+) -> EA {
+    let mut row = MergedSlotRow::<EA, N>::new(
+        slot_out,
+        slot_max,
+        slot_sum,
+        slot_box.first_row + r,
+        active_splits,
+        slots,
+    );
+    let lse = row.logsumexp();
+    let merged = row.normalized();
+    write_merged_row::<EA, E, N>(out, slot_box, r, &merged, slot_out.vector_size(), slots);
+    lse
+}
+
+/// Element offset of `(slot_box.batch, slot_box.kv, slot_box.head, slot_box.first_query + r)` in
+/// a 4D+ tensor laid out with those leading axes.
+#[cube]
+fn slot_row_offset<T: CubePrimitive>(
+    tensor: &mut Tensor<T>,
+    slot_box: &SlotBox,
+    r: usize,
+) -> usize {
+    slot_box.batch * tensor.stride(0)
+        + slot_box.kv * tensor.stride(1)
+        + slot_box.head * tensor.stride(2)
+        + (slot_box.first_query + r) * tensor.stride(3)
+}
+
+/// Store `value` at row `r` of `logsumexp` from lane 0.
+#[cube]
+fn store_lane0_logsumexp<EA: Float>(
+    logsumexp: &mut Tensor<EA>,
+    slot_box: &SlotBox,
+    r: usize,
+    value: EA,
+) {
+    let at = slot_row_offset(logsumexp, slot_box, r);
+    if UNIT_POS_PLANE == 0 {
+        logsumexp[at] = value;
+    }
+}
+
+/// Write a plane's normalized output lines for row `r` of `slot_box` into `out`.
+#[cube]
+fn write_merged_row<EA: Float, E: Float, N: Size>(
+    out: &mut Tensor<E>,
+    slot_box: &SlotBox,
+    r: usize,
+    merged: &Array<Vector<EA, N>>,
+    #[comptime] width: usize,
+    #[comptime] slots: SlotShape,
+) {
+    let SlotShape { units, val_dim, .. } = slots;
+    let lines = val_dim / width;
+    let elements = lines.div_ceil(units);
     let lane = UNIT_POS_PLANE as usize;
 
+    let row_start = slot_row_offset(out, slot_box, r);
+    let element_stride = out.stride(4);
+
     #[unroll]
-    for r in 0..queries {
-        if r < slot_box.seq_q {
-            let mut row = MergedSlotRow::<EA, N>::new(
-                slot_out,
-                slot_max,
-                slot_sum,
-                slot_box.first_row + r,
-                active_splits,
-                slots,
-            );
-
-            #[comptime]
-            match logsumexp {
-                ComptimeOption::Some(ref mut logsumexp) => {
-                    if lane == 0 {
-                        let at = slot_box.batch * logsumexp.stride(0)
-                            + slot_box.kv * logsumexp.stride(1)
-                            + slot_box.head * logsumexp.stride(2)
-                            + (slot_box.first_query + r) * logsumexp.stride(3);
-                        logsumexp[at] = row.logsumexp();
-                    }
-                }
-                ComptimeOption::None => {}
-            }
-
-            let merged = row.normalized();
-
-            let row_start = slot_box.batch * out.stride(0)
-                + slot_box.kv * out.stride(1)
-                + slot_box.head * out.stride(2)
-                + (slot_box.first_query + r) * out.stride(3);
-            let element_stride = out.stride(4);
-
-            #[unroll]
-            for e in 0..elements {
-                let line = lane + e * units;
-                if line < lines {
-                    #[unroll]
-                    for j in 0..width {
-                        out[row_start + (line * width + j) * element_stride] =
-                            E::cast_from(merged[e].extract(j));
-                    }
-                }
-            }
+    for e in 0..elements {
+        let line = lane + e * units;
+        if line < lines {
+            store_merged_line::<EA, E, N>(out, row_start, element_stride, line, merged[e], width);
         }
+    }
+}
+
+/// Store one vector `values` at `line` of `out` starting at `row_start`.
+#[cube]
+fn store_merged_line<EA: Float, E: Float, N: Size>(
+    out: &mut Tensor<E>,
+    row_start: usize,
+    element_stride: usize,
+    line: usize,
+    values: Vector<EA, N>,
+    #[comptime] width: usize,
+) {
+    #[unroll]
+    for j in 0..width {
+        out[row_start + (line * width + j) * element_stride] = E::cast_from(values.extract(j));
     }
 }
 
@@ -369,13 +552,14 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
             sums[e] = Vector::cast_from(0u32);
         }
 
+        let log2_e = EA::new(core::f64::consts::LOG2_E);
         let mut total = EA::from_int(0);
         #[unroll]
         for round in 0..rounds {
             let own = round * units + lane;
             let mut weight = EA::from_int(0);
             if own < holders {
-                weight = (slot_max[first_slot + own] - merged).exp();
+                weight = ((slot_max[first_slot + own] - merged) * log2_e).exp2();
                 total += weight * slot_sum[first_slot + own];
             }
 
