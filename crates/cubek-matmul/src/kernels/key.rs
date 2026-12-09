@@ -28,6 +28,7 @@ use cubecl::ir::UIntKind;
 use cubecl::tile::layout::Stagger;
 use cubek_std::Hardware;
 use cubek_std::layout;
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order::{TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -44,11 +45,32 @@ use cubek_std::matmul_dimensions::{K, M, N};
 /// backward's products arrive with the left-hand side transposed, which the engine serves by its
 /// strides, and a strided or broadcast view is a third thing again: one the kernels stage through
 /// a copy or decline.
-#[derive(Hash, Eq, PartialEq, Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Hash, Eq, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct OperandKey {
     pub kind: OperandKind,
     pub layout: OperandLayout,
     pub batching: MatmulBatching,
+    /// The roles a packed weight's columns are read in ([`TileOrder::roles`]): a weight laid in
+    /// pairs lies apart from one laid as one matrix, and a kernel that reads one may decline the
+    /// other. Stored only where the columns are read in pairs, so a key stored before the roles
+    /// were reads as one matrix.
+    #[serde(default, skip_serializing_if = "OperandKey::is_single")]
+    pub roles: ColumnRoles,
+}
+
+/// An autotune record is named by the key's [`Debug`]: one matrix prints as every key named before
+/// the roles did.
+impl core::fmt::Debug for OperandKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut key = f.debug_struct("OperandKey");
+        key.field("kind", &self.kind)
+            .field("layout", &self.layout)
+            .field("batching", &self.batching);
+        if !Self::is_single(&self.roles) {
+            key.field("roles", &self.roles);
+        }
+        key.finish()
+    }
 }
 
 /// What makes two products want the same kernel.
@@ -157,10 +179,11 @@ impl OperandLayout {
     /// in and how its strips are laid, so a winner elected on one layout is never served to
     /// another, which its kernel may decline.
     pub fn of(meta: &Metadata, kind: OperandKind, dimensions: [Dimension; 2]) -> Self {
-        let order = match kind {
-            OperandKind::Quantized(scheme) => TileOrder::of_matrix(&scheme, meta),
-            _ => None,
-        };
+        Self::in_order(meta, tile_order_of(meta, kind), dimensions)
+    }
+
+    /// As [`of`](Self::of), the order the operand's tiles lie in, where they do, read off already.
+    fn in_order(meta: &Metadata, order: Option<TileOrder>, dimensions: [Dimension; 2]) -> Self {
         let words = order.map_or(TileWords::RowByRow, TileOrder::words);
         let strips = order.map_or(TileStrips::BackToBack, TileStrips::of);
         match (contiguous(meta, dimensions), layout::tile(meta)) {
@@ -318,7 +341,37 @@ pub struct MatmulShape {
     pub rhs: OperandKey,
 }
 
+/// The tile order a packed operand of `kind`, stated by `meta`, is stored in, where it is.
+fn tile_order_of(meta: &Metadata, kind: OperandKind) -> Option<TileOrder> {
+    match kind {
+        OperandKind::Quantized(scheme) => TileOrder::of_matrix(&scheme, meta),
+        _ => None,
+    }
+}
+
 impl OperandKey {
+    /// The key of an operand of `kind` stated by `meta` over `dimensions`, batched as `batching`
+    /// says: its layout, and the roles its columns are read in where it lies in tile order.
+    pub fn of(
+        meta: &Metadata,
+        kind: OperandKind,
+        dimensions: [Dimension; 2],
+        batching: MatmulBatching,
+    ) -> Self {
+        let order = tile_order_of(meta, kind);
+        Self {
+            kind,
+            layout: OperandLayout::in_order(meta, order, dimensions),
+            batching,
+            roles: order.map_or(ColumnRoles::Single, TileOrder::roles),
+        }
+    }
+
+    /// Whether `roles` are one matrix's, which a key does not store.
+    fn is_single(roles: &ColumnRoles) -> bool {
+        *roles == ColumnRoles::Single
+    }
+
     /// How this input is stored, over `dimensions` as the product names them (`[M, K]` for the
     /// lhs, `[K, N]` for the rhs), read `hw`'s loads at a time: `Some(None)` for a float input,
     /// `None` for a packed one no read takes as the key states it.
@@ -336,7 +389,9 @@ impl OperandKey {
                     [K, across] => (tile, across),
                     [across, _] => ((tile.1, tile.0), across),
                 };
-                let order = strips.laid(TileOrder::laid(&scheme, words, tile)?)?;
+                let order = strips
+                    .laid(TileOrder::laid(&scheme, words, tile)?)?
+                    .in_roles(self.roles);
                 let word = ElemType::UInt(UIntKind::U32);
                 operand.in_tile_order(order, across, hw.load_values(word))?
             }
@@ -365,6 +420,7 @@ impl OperandKey {
             kind: OperandKind::Float,
             layout: OperandLayout::along(dimension),
             batching,
+            roles: ColumnRoles::Single,
         }
     }
 }
@@ -516,11 +572,12 @@ pub fn create_key(
     } = MatmulProblem::new((&lhs_shape, lhs_kind), (&rhs_shape, rhs_kind));
     let operand = |meta: &Metadata, kind: OperandKind, operand: MatmulOperand| {
         let shape = logical(meta);
-        OperandKey {
+        OperandKey::of(
+            meta,
             kind,
-            layout: OperandLayout::of(meta, kind, operand.dimensions()),
-            batching: MatmulBatching::new(&shape.as_slice()[..shape.rank() - 2]),
-        }
+            operand.dimensions(),
+            MatmulBatching::new(&shape.as_slice()[..shape.rank() - 2]),
+        )
     };
 
     MatmulTuneKey::new(
@@ -563,9 +620,8 @@ mod tests {
     fn a_float_input_is_laid_as_its_key_says() {
         let laid = |layout, input| {
             OperandKey {
-                kind: OperandKind::Float,
                 layout,
-                batching: MatmulBatching::Shared,
+                ..OperandKey::float(None, MatmulBatching::Shared)
             }
             .float_layout(input)
         };
@@ -619,6 +675,43 @@ mod tests {
         assert_eq!(
             key(&packed, OperandKind::Quantized(q4)),
             "MatmulTuneKey { elem: Float(F16), k: 256, n: 64, m: 4, batches: 1, lhs: OperandKey { kind: Float, layout: K, batching: Shared }, rhs: OperandKey { kind: Quantized(QuantScheme { value: Q4S, store: PackedU32(1), levels: [Some(BlockScale { size: BlockSize { extents: [Values(1), Values(32), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: F16 }), None, None, None] }), layout: K, batching: Shared } }"
+        );
+    }
+
+    /// An NVFP4 weight laid in pairs keys apart from one laid as one matrix, so a winner elected on
+    /// one is never served the other, and its problem reads it in pairs.
+    #[test]
+    fn a_weight_laid_in_pairs_keys_by_its_roles() {
+        let scheme = tile_order::nvfp4_scheme();
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (64, 8))
+            .expect("NVFP4 is tile order")
+            .for_matrix(256, 48);
+        let key = |roles: ColumnRoles| {
+            let laid = order.in_roles(roles);
+            let matrix = tile_order::matrix_values(&laid.kernel_values_read(256, (N, 48), 4));
+            OperandKey::of(
+                &matrix,
+                OperandKind::Quantized(scheme),
+                [K, N],
+                MatmulBatching::Shared,
+            )
+        };
+        let (single, pairs) = (key(ColumnRoles::Single), key(ColumnRoles::Pairs));
+        assert_eq!(single.layout, pairs.layout);
+        assert_eq!(pairs.roles, ColumnRoles::Pairs);
+        assert_ne!(single, pairs);
+        assert!(!format!("{single:?}").contains("roles"));
+        assert!(format!("{pairs:?}").contains("roles: Pairs"));
+        let read = |key: OperandKey| {
+            let packing = key.packing([K, N], &cubek_std::devices::rtx_pro_6000());
+            packing
+                .flatten()
+                .and_then(|packing| packing.operand.tile_order())
+        };
+        assert_eq!(read(pairs).map(TileOrder::roles), Some(ColumnRoles::Pairs));
+        assert_eq!(
+            read(single).map(TileOrder::roles),
+            Some(ColumnRoles::Single)
         );
     }
 
