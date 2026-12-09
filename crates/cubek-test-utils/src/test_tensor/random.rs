@@ -4,11 +4,9 @@ use cubecl::{
     std::tensor::TensorHandle,
     zspace::{Shape, Strides},
 };
-use rand::{SeedableRng, rngs::StdRng};
 
 use crate::{
     BaseInputSpec, Distribution,
-    stubs::random::random_data,
     test_tensor::{custom::cast_f32_to_dtype, strides::physical_extent},
 };
 
@@ -27,8 +25,7 @@ fn random_tensor_handle(
     // steps over padding) need more room; broadcast strides (0) need less.
     let physical_len = physical_extent(&Shape::from(tensor_shape.to_vec()), &Strides::new(strides));
 
-    let mut rng = StdRng::seed_from_u64(seed);
-    let data = random_data(&mut rng, distribution, physical_len);
+    let data = distribution.sample(seed, physical_len);
 
     let bytes = cast_f32_to_dtype(&data, dtype);
     let handle = client.create_from_slice(&bytes);
