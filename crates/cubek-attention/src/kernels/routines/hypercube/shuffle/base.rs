@@ -1,7 +1,7 @@
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors,
-    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
+    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryDimension, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -17,7 +17,7 @@ use cubek_microkernel::attention::hypercube::{
     HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
-use cubek_microkernel::attention::{AttentionOperand, AttentionVisibility};
+use cubek_microkernel::attention::{AttentionOperand, AttentionVisibility, Q};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -238,20 +238,34 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         microkernel.vectorize(&partitioning.cube_space(), vectorization);
     }
 
-    /// Nothing of its own: its cubes' microkernel walks each cube's run of the keys and counts
-    /// each cube's partial.
+    /// Its cubes' microkernel walks each cube's run of the keys and counts each cube's partial;
+    /// the cubes whose boxes split a single position's group of heads then share its key head's
+    /// keys and values.
+    ///
+    /// Those cubes read the same run of keys and values side by side, so past the first the cache
+    /// serves every read of it: each is charged its share of them, the others' reads counted as
+    /// cache hits rather than memory traffic. Positions are not shared: their boxes are many, and
+    /// a cube reads another's keys long after.
     fn estimate(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        blueprint.microkernel.estimate(
-            &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
-            grid.planes(),
-            estimate,
-        );
+        let cube_space = blueprint.partitioning.cube_space();
+        blueprint
+            .microkernel
+            .estimate(&problem.work_item(), &cube_space, grid.planes(), estimate);
+        let sharing = match problem.query_dimension {
+            QueryDimension::GroupHeads => problem.seq_q.div_ceil(cube_space.extent(Q)).max(1),
+            QueryDimension::Positions => 1,
+        } as u64;
+        if let Some(staging) = estimate.staging.as_mut() {
+            // The reads are the query's, the keys', the values', then the partials'.
+            for stream in &mut staging.reads[1..3] {
+                stream.bytes = stream.bytes.div_ceil(sharing);
+            }
+        }
     }
 
     /// A cube holds its planes along the keys, and the shared memory its microkernel and its merge
@@ -367,6 +381,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A decode step's cubes over 131,072 `e4m3` keys are charged the cache's keys and values
+    /// once, however their boxes split the group of heads: a setting of two rows a box, whose two
+    /// boxes read each key head side by side, is charged what a setting of four is.
+    #[test]
+    fn the_boxes_of_a_group_are_charged_its_keys_and_values_once() {
+        use cubek_microkernel::attention::AttentionOperands;
+        const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+        let hw = devices::rtx_pro_6000();
+        let positions = AttentionRoutineProblem::dense((1, 32, 8), (1, 131_072), (128, 128), F16);
+        let problem = AttentionRoutineProblem {
+            group: 1,
+            seq_q: 4,
+            query_dimension: QueryDimension::GroupHeads,
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..positions.elements
+            },
+            ..positions
+        };
+        let cache = 8 * 131_072 * 128;
+        let mut rows = Vec::new();
+        for settings in HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw) {
+            let Ok((blueprint, grid)) =
+                HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &problem, &settings)
+            else {
+                continue;
+            };
+            let mut estimate = KernelEstimate::from(&grid);
+            HypercubeLastArrivalShuffleAttentionRoutine::estimate(
+                &problem,
+                &blueprint,
+                &grid,
+                &mut estimate,
+            );
+            let cubes = estimate.cubes.expect("a grid of a known count");
+            let staging = estimate.staging.expect("a staged walk");
+            for stream in &staging.reads[1..3] {
+                assert_eq!(cubes * stream.bytes, cache, "{settings}");
+            }
+            rows.push(blueprint.partitioning.cube_space().extent(Q));
+        }
+        assert!(rows.contains(&2) && rows.contains(&4), "{rows:?}");
     }
 
     /// Every setting of either routine prepares, the partial one on a device whose cubes cannot

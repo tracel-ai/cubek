@@ -457,6 +457,7 @@ impl AttentionTensors {
             cache: self.kv.layout(),
             read: self.kv.read,
             packed_queries: self.query_runs.is_some(),
+            query_dimension: self.dimension,
         }
     }
 

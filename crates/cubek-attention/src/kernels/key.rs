@@ -192,11 +192,9 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
         let group = key.group().ok_or(ATTENTION_GROUP_UNEVEN)?;
         let (elements, head) = (key.elements(), key.head_dim());
         let rows = |innermost: usize| ElemAlignment::new(&[1, innermost], &[innermost, 1]);
-        let (group, queries, visibility) = QueryDimension::new(key.seq_q(), key.visibility()).read(
-            group,
-            key.seq_q(),
-            key.visibility(),
-        );
+        let query_dimension = QueryDimension::new(key.seq_q(), key.visibility());
+        let (group, queries, visibility) =
+            query_dimension.read(group, key.seq_q(), key.visibility());
         Ok(Self {
             batch: key.batch(),
             num_kv_heads: key.num_kv_heads(),
@@ -231,6 +229,7 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
             },
             read: elements.read,
             packed_queries: key.packed_queries(),
+            query_dimension,
         })
     }
 }
