@@ -38,7 +38,7 @@ pub struct ConvPartitioning {
     contracted: usize,
     /// Blocks of the rhs a cube holds side by side: one per position across where the rhs lies
     /// along the dimension across, one otherwise.
-    rhs_blocks: usize,
+    rhs_block_count: usize,
 }
 
 impl ConvPartitioning {
@@ -59,7 +59,7 @@ impl ConvPartitioning {
             block,
             storage,
             contracted: tiles.contracted(problem),
-            rhs_blocks: problem.roles().rhs_across().map_or(1, |_| block.across),
+            rhs_block_count: tiles.rhs_block_count(),
         }
     }
 
@@ -108,7 +108,7 @@ impl ConvPartitioning {
             },
             storage: StageStorage::STRIDED,
             contracted,
-            rhs_blocks: 1,
+            rhs_block_count: 1,
         }
     }
 
@@ -213,7 +213,7 @@ impl ConvPartitioning {
         let contracted = self.contracted as u64;
         MatmulOperands {
             lhs: rows * contracted,
-            rhs: columns * contracted * self.rhs_blocks as u64,
+            rhs: columns * contracted * self.rhs_block_count as u64,
             out: rows * columns,
         }
     }

@@ -33,7 +33,8 @@ impl ConvBlock {
             Some(across) => vec![(dimensions.m, self.rows), (across, self.across)],
             None => vec![(dimensions.m, self.positions())],
         };
-        let extents: Vec<_> = (rows.into_iter())
+        let extents: Vec<_> = rows
+            .into_iter()
             .chain([(dimensions.n, self.columns), (dimensions.k, self.depth)])
             .collect();
         MatmulStage::new(Space::new(&extents), dimensions)
