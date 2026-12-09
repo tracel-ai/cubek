@@ -18,8 +18,11 @@ use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{
+    Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
+};
 use half::f16;
+use std::collections::HashMap;
 
 /// The shape of one attention, and how its queries see its keys.
 #[derive(Debug, Clone, Copy)]
@@ -263,17 +266,18 @@ impl AttentionCase {
         seen
     }
 
-    /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, in `[-1, 1)` and
-    /// not periodic in any extent a case uses, each rounded to the element it is stored in.
+    /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, each drawn
+    /// uniformly from `[-1, 1)` by a generator seeded with its own salt, then rounded to the
+    /// element it is stored in: no two positions, heads, pages or batches of an input hold the
+    /// same numbers, so a routine that reads the wrong one is caught.
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
-        let input = |shape: [usize; 4], salt: usize, element: FloatKind| {
-            let values = (0..shape.iter().product::<usize>())
-                .map(|i| {
-                    let value = ((i * 2654435761 + salt * 40503) % 2048) as f32 / 1024. - 1.;
-                    match element {
-                        FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
-                        _ => f16::from_f32(value).to_f32(),
-                    }
+        let input = |shape: [usize; 4], salt: u64, element: FloatKind| {
+            let values = Distribution::Uniform(-1.0, 1.0)
+                .sample(salt, shape.iter().product())
+                .into_iter()
+                .map(|value| match element {
+                    FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
+                    _ => f16::from_f32(value).to_f32(),
                 })
                 .collect();
             (values, shape)
@@ -614,6 +618,54 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
                 2e-2 * scale
             }
             _ => 1e-2,
+        }
+    }
+}
+
+/// No input of a case holds the same `d` cells at two of its rows, one per batch, head and
+/// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
+#[test]
+fn no_case_repeats_a_row_of_its_inputs() {
+    let every_case: [(&str, &[AttentionCase]); 18] = [
+        ("PROMPT", &[PROMPT]),
+        ("PROMPT_WIDE", &[PROMPT_WIDE]),
+        ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
+        ("DECODE_WIDE", &[DECODE_WIDE]),
+        ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
+        ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
+        ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
+        ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
+        ("PROMPTS_WIDE_PAGED", &PROMPTS_WIDE_PAGED),
+        ("PROMPTS_HEAD_DIM_256_PAGED", &PROMPTS_HEAD_DIM_256_PAGED),
+        ("DECODE", &[DECODE]),
+        ("DECODE_WINDOWED", &[DECODE_WINDOWED]),
+        ("PROMPT_PLACED_FIRST", &[PROMPT_PLACED_FIRST]),
+        ("PROMPT_MASKED", &[PROMPT_MASKED]),
+        ("PROMPT_MASKED_PLACED_FIRST", &[PROMPT_MASKED_PLACED_FIRST]),
+        ("DECODE_MASKED", &[DECODE_MASKED]),
+        ("PROMPTS", &PROMPTS),
+        ("DECODES", &DECODES),
+    ];
+    for (name, cases) in every_case {
+        for (index, case) in cases.iter().enumerate() {
+            let inputs = case.inputs().into_iter().zip(["query", "key", "value"]);
+            for ((values, [_, heads, positions, dim]), tensor) in inputs {
+                let mut rows = HashMap::new();
+                for (row, cells) in values.chunks_exact(dim).enumerate() {
+                    let bits: Vec<u32> = cells.iter().map(|cell| cell.to_bits()).collect();
+                    let at = [
+                        row / (heads * positions),
+                        row / positions % heads,
+                        row % positions,
+                    ];
+                    if let Some(first) = rows.insert(bits, at) {
+                        panic!(
+                            "case {index} of {name}: the {tensor}'s row at [b, h, s] = {at:?} \
+                             repeats the one at {first:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
