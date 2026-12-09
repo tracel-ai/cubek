@@ -57,17 +57,20 @@ impl CubeStagedBoxDecline {
         let block_split = [MB, NB]
             .into_iter()
             .any(|blocks| cube_space.space.contains(blocks) && cube_space.space.extent(blocks) > 1);
-        if write.shares_box() {
-            Some(Self::Shared(write))
-        } else if planes_along_k.get() > 1 {
-            Some(Self::SplitAlongK)
-        } else if block_split {
-            Some(Self::BlockSplit)
-        } else if !planes.along_n.get().is_multiple_of(cube_space.roles()) {
-            Some(Self::RolesInOnePlane)
-        } else {
-            None
-        }
+        write
+            .shares_box()
+            .then_some(Self::Shared(write))
+            .or_else(|| (planes_along_k.get() > 1).then_some(Self::SplitAlongK))
+            .or_else(|| block_split.then_some(Self::BlockSplit))
+            .or_else(|| Self::of_planes(planes, cube_space.roles()))
+    }
+
+    /// Why planes laid as `planes` cannot each hold one role of a box holding `roles` roles:
+    /// [`RolesInOnePlane`](Self::RolesInOnePlane) where `planes.along_n` is not a multiple of
+    /// them, which [`MatmulPlaneLayout::counts_in`] cuts the roles by; `None` where it is. A
+    /// routine asks it before it places its cubes, which counts the planes in the roles.
+    pub fn of_planes(planes: MatmulPlaneLayout, roles: usize) -> Option<Self> {
+        (!planes.along_n.get().is_multiple_of(roles)).then_some(Self::RolesInOnePlane)
     }
 }
 

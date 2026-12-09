@@ -169,6 +169,12 @@ impl<'a> CubeStagedPlacement<'a> {
             )?;
         }
         let contracted = microkernel.contracted(&item);
+        // The planes cut the roles before the cubes are placed in them.
+        if let Some(decline) =
+            CubeStagedBoxDecline::of_planes(microkernel.planes, problem.roles.count())
+        {
+            return Err(decline.into());
+        }
         let cube_space = view
             .partitioning(
                 microkernel.tiling_in(problem.roles.count()),
@@ -257,24 +263,14 @@ impl<'a> CubeStagedPlacement<'a> {
     }
 
     /// Whether the TMA engine can fill its stages: the device has it ([`CopyEngine::runs_on`]),
-    /// a box lands each stage as its instruction reads it ([`CubeStagedTmaDecline`]), a stage
-    /// reads the weight in the roles it is laid in, the operands are read through no index, no input's rows are one element wide, and the tile
-    /// would move every input it binds as a plain buffer by the TMA engine too
-    /// ([`tile_engine`](Self::tile_engine)).
+    /// a box lands each stage as its instruction reads it, in the roles the weight is laid in
+    /// ([`CubeStagedTmaDecline`]), the operands are read through no index, no input's rows are
+    /// one element wide, and the tile would move every input it binds as a plain buffer by the
+    /// TMA engine too ([`tile_engine`](Self::tile_engine)).
     pub(crate) fn check_tma_fill(&self, hw: &Hardware) -> Result<(), Decline> {
         let microkernel = self.microkernel();
         CopyEngine::Tma.runs_on(&hw.properties)?;
         let orders = microkernel.plane.orders;
-        if let Some(decline) = CubeStagedTmaDecline::new(
-            &self.contracted,
-            &self.problem.buffers(orders),
-            &self.cube_space,
-            microkernel,
-        ) {
-            return Err(decline.into());
-        }
-        // A stage of one role's columns over a weight laid in pairs holds every other strip of
-        // the stored ones, which no box lands.
         let laid = self
             .problem
             .inputs
@@ -282,8 +278,15 @@ impl<'a> CubeStagedPlacement<'a> {
             .operand
             .tile_order()
             .map_or(ColumnRoles::Single, TileOrder::roles);
-        if laid != self.problem.roles {
-            return Err(CubeStagedTmaDecline::RolesApart.into());
+        let columns = self.problem.n * self.problem.roles.count();
+        if let Some(decline) = CubeStagedTmaDecline::new(
+            &self.contracted,
+            &self.problem.buffers(orders),
+            &self.cube_space,
+            microkernel,
+            (laid, columns),
+        ) {
+            return Err(decline.into());
         }
         if self.problem.index.is_some() {
             return Err(MATMUL_INDEX_UNREAD_BY_TMA);

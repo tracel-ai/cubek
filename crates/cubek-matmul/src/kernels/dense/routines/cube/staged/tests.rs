@@ -1005,28 +1005,77 @@ mod base {
         }
     }
 
-    /// The plain product over a weight laid in pairs reads one role's columns a stage, every
-    /// other stored strip, which no box lands: every setting refuses it rather than misread it.
+    /// Planes along the columns that are not a whole number of the roles would put both roles in
+    /// one plane: a region of a weight in pairs over planes laid `(2, 1)` or `(1, 1)` is
+    /// Unsupported, naming it, before any plane is counted in the roles.
     #[test]
-    fn a_plain_product_over_a_weight_in_pairs_is_unsupported() {
-        use cubek_std::layout::ColumnRoles;
+    fn a_region_over_planes_holding_both_roles_is_unsupported() {
+        use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
-        let columns = 2 * 4 * 8 * 3;
-        let problem = MatmulRoutineProblem {
-            n: columns,
+        let problem = paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true);
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let settings = settings.first().expect("a block-scaled setting");
+        for (along_m, along_n) in [(2, 1), (1, 1)] {
+            let mut settings = *settings;
+            settings.microkernel.planes = MatmulPlaneLayout::new(along_m, along_n);
+            let decline =
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &problem, &settings)
+                    .expect_err("one plane would hold both roles");
+            assert_eq!(
+                decline,
+                CubeStagedBoxDecline::RolesInOnePlane.into(),
+                "({along_m}, {along_n})"
+            );
+        }
+    }
+
+    /// The plain product over a weight laid in pairs reads one role's columns a stage, a box
+    /// landing them from inside the role they lie in: some setting lands a role of 512 columns,
+    /// each cube's columns dividing it, and a role of 24, whose columns most cubes' straddle, is
+    /// landed only by a cube whose columns divide it and refused by every other rather than
+    /// misread.
+    #[test]
+    fn a_plain_product_over_a_weight_in_pairs_lands_inside_one_role() {
+        use cubek_std::layout::ColumnRoles;
+        use cubek_std::matmul_dimensions::N;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let plain = |role: usize| MatmulRoutineProblem {
+            n: 2 * role,
             roles: ColumnRoles::Single,
-            ..paired_w4a4(&hw, 512, columns, 5120, true)
+            ..paired_w4a4(&hw, 512, 2 * role, 5120, true)
         };
         let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
         assert!(!settings.is_empty());
-        for settings in &settings {
-            assert_eq!(
-                CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, settings).err(),
-                Some(CubeStagedTmaDecline::RolesApart.into()),
-                "{settings}"
-            );
+        let prepared = |role: usize| -> Vec<_> {
+            settings
+                .iter()
+                .map(|settings| {
+                    CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &plain(role), settings)
+                })
+                .collect()
+        };
+        let whole = prepared(512);
+        assert!(
+            whole.iter().any(Result::is_ok),
+            "no setting lands a role of 512 columns: {whole:?}"
+        );
+        let straddled = prepared(24);
+        for (settings, prepared) in settings.iter().zip(&straddled) {
+            match prepared {
+                Ok((blueprint, _)) => assert!(
+                    24usize.is_multiple_of(blueprint.partitioning.cube_space().extent(N)),
+                    "{settings} lands a stage straddling two roles"
+                ),
+                Err(decline) => assert!(!decline.is_broken(), "{settings}: {decline:?}"),
+            }
         }
+        assert!(
+            straddled.iter().any(|prepared| prepared.as_ref().err()
+                == Some(&CubeStagedTmaDecline::RolesApart.into())),
+            "no setting refuses a stage straddling two roles: {straddled:?}"
+        );
     }
 
     /// A W4A4 product of `rows` against an NVFP4 weight of `columns` in pairs over `k`, both

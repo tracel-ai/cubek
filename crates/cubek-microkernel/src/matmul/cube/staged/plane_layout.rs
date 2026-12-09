@@ -37,18 +37,23 @@ impl MatmulPlaneLayout {
     ///
     /// # Assumptions
     ///
-    /// `along_n` is a multiple of `roles`, which the box's decline checks first
-    /// ([`CubeStagedBoxDecline::RolesInOnePlane`](super::CubeStagedBoxDecline::RolesInOnePlane)).
+    /// `along_n` is a multiple of `roles`, which a routine checks before it places its cubes
+    /// ([`CubeStagedBoxDecline::of_planes`](super::CubeStagedBoxDecline::of_planes)).
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
     pub fn counts_in(&self, roles: usize, dimensions: MatmulDimensions) -> Vec<(Dimension, usize)> {
         assert!(
             self.along_n.get().is_multiple_of(roles),
             "the planes along n should be a whole number of the box's {roles} roles"
         );
-        let along_n = (dimensions.n, self.along_n.get() / roles);
-        match roles {
-            1 => vec![(dimensions.m, self.along_m.get()), along_n],
-            _ => vec![(dimensions.m, self.along_m.get()), (S, roles), along_n],
-        }
+        let held = (roles > 1).then_some((S, roles));
+        [(dimensions.m, self.along_m.get())]
+            .into_iter()
+            .chain(held)
+            .chain([(dimensions.n, self.along_n.get() / roles)])
+            .collect()
     }
 }
 

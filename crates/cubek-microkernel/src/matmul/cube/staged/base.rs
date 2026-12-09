@@ -486,6 +486,10 @@ impl CubeStagedMicrokernel {
 
     /// [`launch_tiling`](Self::launch_tiling) over a box holding `roles` roles of a weight whose
     /// columns hold several matrices: its [`tiling_in`](Self::tiling_in) them.
+    ///
+    /// # Panics
+    ///
+    /// As [`tiling_in`](Self::tiling_in).
     pub fn launch_tiling_in(&self, roles: usize) -> Levels {
         self.tiling_in(roles).filled_by(self.fill.filling_planes)
     }
@@ -498,6 +502,10 @@ impl CubeStagedMicrokernel {
     /// # Assumptions
     ///
     /// As [`MatmulPlaneLayout::counts_in`].
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
     pub fn tiling_in(&self, roles: usize) -> Levels {
         let walked = self.walked();
         let tiling = match self.depth {
