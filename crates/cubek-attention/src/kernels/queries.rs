@@ -114,31 +114,67 @@ pub(crate) mod tests {
     ];
 
     /// How a check launches one attention: its output, or `None` where it declines.
-    type Launch<'a> =
-        &'a dyn Fn(&Client, AttentionQueries, KvSource, AttentionScoring) -> Option<TensorHandle>;
+    type Launch<'a> = &'a dyn Fn(
+        &Client,
+        AttentionQueries,
+        KvSource,
+        AttentionScoring,
+        Compared,
+    ) -> Option<TensorHandle>;
+
+    /// What a check compares: the attention's output, or the logsumexp it writes beside it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Compared {
+        Output,
+        Logsumexp,
+    }
+
+    impl Compared {
+        /// The buffer this check compares, of a launch's output and the logsumexp it was asked
+        /// to write.
+        fn pick(self, out: TensorHandle, logsumexp: Option<TensorHandle>) -> TensorHandle {
+            match self {
+                Compared::Output => out,
+                Compared::Logsumexp => logsumexp.expect("the launch was asked for its logsumexp"),
+            }
+        }
+    }
 
     /// The cube routines, the only ones that read packed queries, write each sequence's queries
     /// as one launch of that sequence alone does, under the causal mask placed at the sequence's
     /// own length, in every case.
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
+        assert_packed_queries_match(Compared::Output);
+    }
+
+    /// The same routines write each query's logsumexp, `[Σ q_b, h]`, as one launch of its sequence
+    /// alone does.
+    #[test]
+    fn packed_queries_logsumexp_match_a_launch_per_sequence() {
+        assert_packed_queries_match(Compared::Logsumexp);
+    }
+
+    fn assert_packed_queries_match(compared: Compared) {
         let launches: [(&str, Launch); 2] = [
-            ("cube staged", &|client, queries, kv, scoring| {
+            ("cube staged", &|client, queries, kv, scoring, compared| {
                 lead(
                     DirectAttention(CubeStagedAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
+                    compared,
                 )
             }),
-            ("cube shuffle", &|client, queries, kv, scoring| {
+            ("cube shuffle", &|client, queries, kv, scoring, compared| {
                 lead(
                     DirectAttention(CubeShuffleAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
+                    compared,
                 )
             }),
         ];
@@ -147,25 +183,32 @@ pub(crate) mod tests {
             .flat_map(|case| {
                 launches
                     .iter()
-                    .filter_map(move |(name, launch)| check(case, name, *launch))
+                    .filter_map(move |(name, launch)| check(case, name, *launch, compared))
             })
             .collect();
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// `launch` at its lead, or `None` where it declines on this device, which reports a skip. A
-    /// broken launch fails.
+    /// `launch` at its lead, giving the `compared` it wrote, or `None` where it declines on this
+    /// device, which reports a skip. A broken launch fails.
     fn lead(
         launch: impl AttentionLaunch,
         client: &Client,
         queries: AttentionQueries,
         kv: KvSource,
         scoring: AttentionScoring,
+        compared: Compared,
     ) -> Option<TensorHandle> {
-        let tensors = AttentionTensors::attention(client, queries, kv, scoring)
+        let mut tensors = AttentionTensors::attention(client, queries, kv, scoring)
             .expect("the case's tensors are verified");
+        if compared == Compared::Logsumexp {
+            tensors = tensors
+                .with_logsumexp()
+                .expect("a float cache's attention writes its logsumexp");
+        }
+        let logsumexp = tensors.logsumexp();
         match launch.launch_lead_on(&Hardware::from_client(client), tensors) {
-            Ok(out) => Some(out),
+            Ok(out) => Some(compared.pick(out, logsumexp)),
             Err(broken) if broken.is_broken() => panic!("{broken}"),
             Err(decline) => {
                 let why = format!("declined on this device: {decline}");
@@ -177,7 +220,7 @@ pub(crate) mod tests {
 
     /// Where `launch` writes another value for `case`'s packed queries than for a launch per
     /// sequence, the first such value.
-    fn check(case: &Case, name: &str, launch: Launch) -> Option<String> {
+    fn check(case: &Case, name: &str, launch: Launch, compared: Compared) -> Option<String> {
         let client: Client = cubecl::test_device().client();
         let (f16, u32) = (half::f16::elem_type_native(), u32::elem_type_native());
         let tensor = |shape: &[usize], element, data: Vec<f32>| {
@@ -277,6 +320,7 @@ pub(crate) mod tests {
             packed,
             cache(&keys, &cached_values, sequences),
             scoring,
+            compared,
         )?;
         let packed = HostData::from_tensor_handle(&client, out, HostDataType::F32);
 
@@ -300,14 +344,28 @@ pub(crate) mod tests {
                 lengths: lengths(&case.lengths[sequence..=sequence]),
             };
             let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-            let out = launch(&client, dense, kv, scoring)
+            let out = launch(&client, dense, kv, scoring, compared)
                 .expect("what reads packed queries reads dense ones");
             let dense = HostData::from_tensor_handle(&client, out, HostDataType::F32);
             for query in 0..count {
                 for head in 0..HEAD_COUNT {
-                    for c in 0..HEAD_DIM {
-                        let want = dense.get_f32(&[0, query, head, c]);
-                        let got = packed.get_f32(&[start + query, head, c]);
+                    // The output is `[b, q, h, dv]` and `[Σ q_b, h, dv]`, the logsumexp `[b, h, q]`
+                    // and `[Σ q_b, h]`.
+                    let cells = match compared {
+                        Compared::Output => HEAD_DIM,
+                        Compared::Logsumexp => 1,
+                    };
+                    for c in 0..cells {
+                        let (want, got) = match compared {
+                            Compared::Output => (
+                                dense.get_f32(&[0, query, head, c]),
+                                packed.get_f32(&[start + query, head, c]),
+                            ),
+                            Compared::Logsumexp => (
+                                dense.get_f32(&[0, head, query]),
+                                packed.get_f32(&[start + query, head]),
+                            ),
+                        };
                         if (got - want).abs() > 5e-3 * (1. + want.abs()) {
                             return Some(format!(
                                 "{}, {name}: sequence {sequence} query {query} head {head} \
@@ -411,6 +469,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
+                    Compared::Output,
                 )
             }),
             ("cube shuffle", &|queries| {
@@ -420,6 +479,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
+                    Compared::Output,
                 )
             }),
         ];

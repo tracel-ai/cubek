@@ -72,10 +72,9 @@ pub const ATTENTION_MASK_UNREAD: Decline = Decline::Unserved {
     why: "a mask is [b, h, q, s], one cell a score, over queries [b, h, q, d]",
 };
 
-/// What an attention declines of a logsumexp: one over a packed cache, or of queries that lie end
-/// to end.
+/// What an attention declines of a logsumexp: one over a packed cache.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
-    why: "an attention writes its logsumexp over a float cache, for queries [b, h, q, d]",
+    why: "an attention writes its logsumexp over a float cache",
 };
 
 /// The tensors of one attention on one client: the query, the cache it reads, each sequence's
@@ -107,8 +106,9 @@ pub struct AttentionTensors {
     /// The `u32` counters the cubes of a box count themselves in at, kept by the caller across
     /// launches ([`with_arrivals`](Self::with_arrivals)); `None` where each launch makes its own.
     arrivals: Option<PlainTensor>,
-    /// Each query's logsumexp, `[b, h, q]`, and the same buffer as the kernel writes it,
-    /// `[b, kv, g, q]`, where the caller asks for it ([`with_logsumexp`](Self::with_logsumexp)).
+    /// Each query's logsumexp, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end), and
+    /// the same buffer as the kernel writes it, `[b, kv, g, q]`, where the caller asks for it
+    /// ([`with_logsumexp`](Self::with_logsumexp)).
     logsumexp: Option<(TensorHandle, PlainTensor)>,
     /// Which keys each query of each head does not see, `[b, kv, g, q, s]` over the caller's
     /// buffer as the query is ([`with_mask`](Self::with_mask)); `None` where it sees every key
@@ -345,28 +345,22 @@ impl AttentionTensors {
 
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores,
     /// `[b, h, q]` in the sum's element ([`logsumexp`](Self::logsumexp)): what a backward pass
-    /// reads its probabilities back from. A query that sees no key holds the minimum value.
+    /// reads its probabilities back from. A query that sees no key holds the minimum value. Where
+    /// the queries lie end to end it is `[Σ q_b, h]`, a row a query, as the output is.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_LOGSUMEXP_UNWRITTEN`]. A packed cache is read for inference: no backward pass
     /// reads its logsumexp.
     pub fn with_logsumexp(mut self) -> Result<Self, Decline> {
-        if self.query_runs.is_some() || matches!(self.kv.cache, AttentionCache::Packed(_)) {
+        if matches!(self.kv.cache, AttentionCache::Packed(_)) {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
-        let [batch, queries, heads, _] = self.out.shape().dims::<4>();
-        let (handle, rows) = PlainTensor::empty_contiguous(
-            &self.client,
-            [batch, heads, queries].into(),
-            AttentionRoutineProblem::SUM,
-        );
         // Viewed along the query dimension as the output is: a last dim one wide, then left out.
-        let strides = &rows.binding.strides;
-        let widened = rows.viewed(Metadata::new(
-            [batch, heads, queries, 1],
-            [strides[0], strides[1], strides[2], 1],
-        ));
+        let (handle, widened, heads) = match &self.query_runs {
+            None => self.dense_logsumexp(),
+            Some((ends, _)) => self.run_logsumexp(ends.shape()[0]),
+        };
         let group = heads / self.kv.num_kv_heads();
         let view = self.dimension.view(&widened, group, [0, 1, 2, 3]);
         let (shape, strides) = (&view.binding.shape, &view.binding.strides);
@@ -375,14 +369,16 @@ impl AttentionTensors {
         Ok(self)
     }
 
-    /// Each query's logsumexp, `[b, h, q]`, where the attention writes it
-    /// ([`with_logsumexp`](Self::with_logsumexp)).
+    /// Each query's logsumexp, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end), where
+    /// the attention writes it ([`with_logsumexp`](Self::with_logsumexp)).
     pub fn logsumexp(&self) -> Option<TensorHandle> {
         self.logsumexp.as_ref().map(|(handle, _)| handle.clone())
     }
 
     /// Each query's logsumexp, `[b, kv, g, q]` at its own strides, bound as a plain tensor where
-    /// the attention writes it: what a kernel that writes it by hand addresses.
+    /// the attention writes it: what a kernel that writes it by hand addresses. It carries no
+    /// sequence ends, so it addresses dense queries only: a routine that reads queries laid end
+    /// to end binds the logsumexp through its run indexing instead.
     pub fn logsumexp_arg(&self) -> Option<TensorArg> {
         self.logsumexp
             .as_ref()
@@ -613,10 +609,10 @@ impl AttentionTensors {
             .logsumexp
             .as_ref()
             .map(|(_, view)| {
-                arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
+                let bound = arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
                     .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
+                    .or_broken(ADMITTED_PLAN_RUNS)?;
+                runs(bound.arg())
             })
             .transpose()?;
         // A cell a read: a mask broadcast over a dim lies there at stride zero.
@@ -711,6 +707,41 @@ impl AttentionTensors {
 }
 
 impl AttentionTensors {
+    /// A logsumexp buffer for dense queries, `[b, h, q]`, viewed `[b, h, q, 1]`, and the head
+    /// count.
+    fn dense_logsumexp(&self) -> (TensorHandle, PlainTensor, usize) {
+        let [batch, queries, heads, _] = self.out.shape().dims::<4>();
+        let (handle, rows) = PlainTensor::empty_contiguous(
+            &self.client,
+            [batch, heads, queries].into(),
+            AttentionRoutineProblem::SUM,
+        );
+        let strides = &rows.binding.strides;
+        let widened = rows.viewed(Metadata::new(
+            [batch, heads, queries, 1],
+            [strides[0], strides[1], strides[2], 1],
+        ));
+        (handle, widened, heads)
+    }
+
+    /// A logsumexp buffer for queries laid end to end, `[Σ q_b, h]`, viewed `[b, h, Σ q_b, 1]`
+    /// with no batch stride, as the output is, and the head count: the run indexing places each
+    /// sequence's rows.
+    fn run_logsumexp(&self, batch: usize) -> (TensorHandle, PlainTensor, usize) {
+        let [queries, heads, _] = self.out.shape().dims::<3>();
+        let (handle, rows) = PlainTensor::empty_contiguous(
+            &self.client,
+            [queries, heads].into(),
+            AttentionRoutineProblem::SUM,
+        );
+        let strides = &rows.binding.strides;
+        let widened = rows.viewed(Metadata::new(
+            [batch, heads, queries, 1],
+            [0, strides[1], strides[0], 1],
+        ));
+        (handle, widened, heads)
+    }
+
     /// The elements of float operands, where the routines take them and `client`'s device runs
     /// them: the query in an element the device computes in, and the keys and the values each in
     /// one of those or in `e4m3` ([`VERIFIED_CACHE`](Self::VERIFIED_CACHE)), whatever the other
@@ -1268,13 +1299,16 @@ mod tests {
     }
 
     #[test]
-    fn packed_queries_write_no_logsumexp() {
+    fn packed_queries_write_a_logsumexp_a_query() {
         let ends = zeros(&[2], u32::elem_type_native());
         let tensors = attend_packed_queries(ends).expect("an attention");
 
-        let declined = tensors.with_logsumexp().err();
+        let tensors = tensors
+            .with_logsumexp()
+            .expect("queries end to end serve it");
 
-        assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
+        let logsumexp = tensors.logsumexp().expect("asked for");
+        assert_eq!(logsumexp.shape().as_slice(), [2, 4]);
     }
 
     /// Kept counters fewer than the launch's twelve boxes, or not counters, are left for counters

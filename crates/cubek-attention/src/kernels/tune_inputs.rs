@@ -155,7 +155,8 @@ impl AttentionTuneInputs {
         Ok(self)
     }
 
-    /// Each query's logsumexp, `[b, h, q]`, where the attention writes it.
+    /// Each query's logsumexp, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end), where
+    /// the attention writes it.
     pub fn logsumexp(&self) -> Option<TensorHandle> {
         self.tensors.logsumexp()
     }
