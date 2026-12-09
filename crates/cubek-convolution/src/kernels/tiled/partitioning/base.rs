@@ -36,6 +36,9 @@ pub struct ConvPartitioning {
     storage: StageStorage,
     /// Contraction cells one owner walks over its box, the cut steps counted whole.
     contracted: usize,
+    /// Blocks of the rhs a cube holds side by side: one per position across where the rhs lies
+    /// along the dimension across, one otherwise.
+    rhs_block_count: usize,
 }
 
 impl ConvPartitioning {
@@ -56,6 +59,7 @@ impl ConvPartitioning {
             block,
             storage,
             contracted: tiles.contracted(problem),
+            rhs_block_count: tiles.rhs_block_count(),
         }
     }
 
@@ -104,6 +108,7 @@ impl ConvPartitioning {
             },
             storage: StageStorage::STRIDED,
             contracted,
+            rhs_block_count: 1,
         }
     }
 
@@ -201,13 +206,14 @@ impl ConvPartitioning {
     }
 
     /// Values of each operand one cube walks, each read once: its box's positions of the input and
-    /// columns of the rhs over the whole contraction, and its box of the output.
+    /// columns of every block of the rhs it holds over the whole contraction, and its box of the
+    /// output.
     pub fn boxes(&self) -> MatmulOperands<u64> {
         let (rows, columns) = (self.block.positions() as u64, self.block.columns as u64);
         let contracted = self.contracted as u64;
         MatmulOperands {
             lhs: rows * contracted,
-            rhs: columns * contracted,
+            rhs: columns * contracted * self.rhs_block_count as u64,
             out: rows * columns,
         }
     }

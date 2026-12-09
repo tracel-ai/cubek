@@ -39,6 +39,14 @@ pub struct ConvTiles {
 }
 
 impl ConvTiles {
+    /// Blocks of the rhs a cube holds side by side: one per position across where the rhs lies
+    /// along the dimension across, one otherwise.
+    pub fn rhs_block_count(&self) -> usize {
+        (self.roles.rhs_across()).map_or(1, |_| self.settings.across.get())
+    }
+}
+
+impl ConvTiles {
     /// The tiles `settings` ask of `problem`, over the instruction `plane` contracts through.
     pub fn new(
         problem: &ConvProblem,
@@ -140,7 +148,7 @@ impl ConvTiles {
         steps: usize,
     ) -> usize {
         self.block(steps * self.instruction().depth)
-            .stage(self.roles.dimensions())
+            .stage(&self.roles)
             .bytes(
                 hw,
                 StagedOperands::Both,
