@@ -63,6 +63,14 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
 ) {
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, CUBE_POS_X as usize, 1usize);
     plane_split_keys_merge_microkernel::<EA, E, N>(
-        slot_out, slot_max, slot_sum, out, logsumexp, &slot_box, slots, 1usize,
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        &slot_box,
+        slots.splits,
+        slots,
+        1usize,
     );
 }

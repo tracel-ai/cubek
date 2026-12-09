@@ -12,14 +12,15 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Dimension;
 use cubecl::tile::kind::Field;
 use cubecl::tile::layout::Stagger;
-use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::{Shape, Strides};
 use cubecl_common::{e4m3, ue8m0};
 use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::tiled::storage;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
@@ -188,6 +189,24 @@ impl PackedSlabs {
         words: TileWords,
         tile: (usize, usize),
     ) -> StoredTensor {
+        self.in_tile_order_as(client, words, tile, ColumnRoles::Single)
+    }
+
+    /// [`in_tile_order`](Self::in_tile_order), its columns laid as `roles` says: in pairs, the
+    /// first half of its rows and the second stored strip by strip, as a gated product's gate and
+    /// up are.
+    ///
+    /// # Panics
+    ///
+    /// On a format other than NVFP4, an operand other than the rhs, or rows the roles do not split
+    /// into whole strips.
+    pub(crate) fn in_tile_order_as(
+        &self,
+        client: &Client,
+        words: TileWords,
+        tile: (usize, usize),
+        roles: ColumnRoles,
+    ) -> StoredTensor {
         assert!(
             matches!(self.spec.format, PackedFormat::Nvfp4)
                 && self.spec.operand == MatmulOperand::Rhs,
@@ -202,7 +221,8 @@ impl PackedSlabs {
         let order = TileOrder::laid(&scheme, words, tile)
             .expect("NVFP4 is tile order")
             .staggered(transaction)
-            .for_matrix(k, n);
+            .for_matrix(k, n)
+            .in_roles(roles);
         let word = ElemType::UInt(UIntKind::U32);
         let words_per_load = hw.load_values(word);
         let blocks = k / order.block();
@@ -210,16 +230,29 @@ impl PackedSlabs {
             storage::tile(client, source, dimensions, word, Some(field), storage)
                 .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
+        // `[n, ...]` of `strides`, its rows split by role where the columns are read in pairs:
+        // the first half of the rows role `0`, the second role `1`.
+        let by_role = |shape: &[usize], strides: &[usize]| {
+            let (rows, finer) = shape.split_first().expect("a matrix has rows");
+            let (shape, strides) = match roles {
+                ColumnRoles::Single => (shape.to_vec(), strides.to_vec()),
+                ColumnRoles::Pairs => (
+                    [&[2, rows / 2][..], finer].concat(),
+                    [&[rows / 2 * strides[0]][..], strides].concat(),
+                ),
+            };
+            Metadata::new(Shape::from(shape), Strides::from(strides))
+        };
         // The values as the kernel names them, `[n, k/block, block]`, counted in values.
         let packed = self.tensor.values();
         let row_words = packed.binding.strides[0];
-        let values = packed.bound_as(Metadata::new(
-            [n, blocks, order.block()],
-            [row_words * scheme.num_quants(), order.block(), 1],
+        let values = packed.bound_as(by_role(
+            &[n, blocks, order.block()],
+            &[row_words * scheme.num_quants(), order.block(), 1],
         ));
         let values = relayout(
             values,
-            &tile_order::values_dimensions(N),
+            &order.values_dimensions(N),
             Field::from(scheme.value),
             order.values_storage(N, words_per_load),
         );
@@ -234,8 +267,8 @@ impl PackedSlabs {
         let scales = match order.scales_storage(N, order.rows_a_load(N, words_per_load)) {
             None => scales,
             Some(storage) => PlainTensor::of_handle(relayout(
-                scales.bound_as(Metadata::new([n, blocks], [blocks, 1])),
-                &tile_order::scales_dimensions(N),
+                scales.bound_as(by_role(&[n, blocks], &[blocks, 1])),
+                &order.scales_dimensions(N),
                 Field::of_scale(block_scales(&scheme).dtype),
                 storage,
             )),
@@ -263,7 +296,8 @@ impl PackedSlabs {
     }
 
     /// Slabs, rows and the words of a block all hold different values, so a read of the wrong one
-    /// cannot match.
+    /// cannot match. A matrix of one row, a decode step's activation, has no other row to differ
+    /// from.
     fn assert_distinct(&self, scheme: &QuantScheme) {
         let PackedSlabsSpec { rows, k, .. } = self.spec;
         let slabs: Vec<&[f32]> = self.host.values.chunks(rows * k).collect();
@@ -273,7 +307,8 @@ impl PackedSlabs {
             }
         }
         assert!(
-            mostly_differ(&self.host.values[..k], &self.host.values[k..2 * k]),
+            self.host.values.len() < 2 * k
+                || mostly_differ(&self.host.values[..k], &self.host.values[k..2 * k]),
             "two rows hold the same values"
         );
         let words: Vec<&[f32]> = self.host.values[..block_of(scheme)]

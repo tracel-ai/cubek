@@ -1,0 +1,128 @@
+//! The region SwiGLU microkernel on cubes' Regions: a product's box `[rows, 2, columns]` each, its
+//! gate and its up along the roles, read where the input lies or copied into shared memory as a
+//! product's planes drain it, and gated into a plain output.
+
+use cubecl::prelude::*;
+use cubecl::tile::launch::{Decline, Grid};
+use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
+use cubecl::{self as cubecl, cube};
+use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
+use cubek_std::matmul_dimensions::{M, N, S};
+
+/// Where the cube reads its box's roles from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionSwigluInput {
+    /// Restrictions of the input as it lies in global memory, bound `width` elements a line.
+    Global { width: usize },
+    /// Restrictions of a shared-memory box the cube copies its Region of the input into, as a
+    /// product's planes drain theirs, one element a line.
+    Shared,
+}
+
+/// Cubes of `units` units, `cubes` of them along the rows by along the columns, each gating a box
+/// of `rows` by `columns` of each of its two roles, of `element`, read as `input` says, the output
+/// written `width` elements a line.
+#[derive(Debug, Clone, Copy)]
+pub struct RegionSwigluLaunch {
+    pub element: ElemType,
+    pub rows: usize,
+    pub columns: usize,
+    pub cubes: (usize, usize),
+    pub input: RegionSwigluInput,
+    pub width: usize,
+    pub units: usize,
+}
+
+impl RegionSwigluLaunch {
+    /// The input's extents, `[rows, 2, columns]` over every cube.
+    pub fn input_shape(&self) -> [usize; 3] {
+        [self.rows * self.cubes.0, 2, self.columns * self.cubes.1]
+    }
+
+    /// `out[m, j] = silu(input[m, 0, j]) · input[m, 1, j]`, `input` `[rows, 2, columns]` and `out`
+    /// `[rows, columns]` over every cube, both row-major.
+    ///
+    /// # Errors
+    ///
+    /// Why the tile DSL cannot bind the launch.
+    pub fn launch(&self, client: &Client, input: TensorArg, out: TensorArg) -> Result<(), Decline> {
+        let [rows, roles, columns] = self.input_shape();
+        let space = Space::new(&[(M, rows), (S, roles), (N, columns)]);
+        let region = [(M, self.rows), (S, roles), (N, self.columns)];
+        let partitioning =
+            Partitioning::new(space.clone(), Levels::leaf(&region).cubes(&[M, N]).build());
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: partitioning.cube_dim(self.units as u32),
+        };
+        let launcher = Launcher::new(client, partitioning, &space, grid)?;
+        let microkernel = CubeRegionSwigluMicrokernel::new(self.element);
+        let (input_width, shared) = match self.input {
+            RegionSwigluInput::Global { width } => (width, false),
+            RegionSwigluInput::Shared => (1, true),
+        };
+        // SAFETY: both operands are bound through the launcher at the problem's own extents, and
+        // the kernel indexes no buffer but through its tiles and the shared box it copies into.
+        unsafe {
+            cube_region_swiglu_kernel::launch_unchecked(
+                client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                TileTensorLaunch::new(
+                    input,
+                    self.element,
+                    input_width,
+                    TileSpec::direct(&[M, S, N]),
+                ),
+                TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
+                launcher.partitioning_arg(),
+                microkernel,
+                shared,
+                self.element,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Each cube's Region of the input gated into the output, its roles read through their
+/// Restrictions: of the input where it lies, or of a shared-memory box the cube copies the Region
+/// into first, as a product's planes drain theirs, where `shared`.
+///
+/// `input` is the box `[rows, 2, columns]`, `out` the output `[rows, columns]`, `partitioning`
+/// the cubes over both, and `_element` the element the kernel is compiled for.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "the element is defined from its operand at launch, which the kernel is compiled for"
+)]
+#[cube(launch_unchecked)]
+fn cube_region_swiglu_kernel<E: Float>(
+    input: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+    #[comptime] microkernel: CubeRegionSwigluMicrokernel,
+    #[comptime] shared: bool,
+    #[define(E)] _element: ElemType,
+) {
+    let x = input.tile(&partitioning);
+    let o = out.tile_mut(&partitioning);
+    for cube in &partitioning {
+        let read = x.at(&cube);
+        if shared {
+            let mut boxed = read.smem_box();
+            boxed.copy_from(&read);
+            sync_cube();
+            microkernel.runtime().swiglu(
+                &boxed.restricted(S, 0usize),
+                &boxed.restricted(S, 1usize),
+                &o.at(&cube),
+            );
+        } else {
+            microkernel.runtime().swiglu(
+                &read.restricted(S, 0usize),
+                &read.restricted(S, 1usize),
+                &o.at(&cube),
+            );
+        }
+    }
+}

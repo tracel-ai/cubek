@@ -15,7 +15,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::Hardware;
 use cubek_std::config::MatmulConfig;
 use cubek_std::layout::stored::Operand;
-use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, M, N, S, blocked};
 use cubek_std::microkernel::OperandSource;
 
 /// What a launch holding every row whole declines whatever the device: an lhs or an output
@@ -295,15 +295,23 @@ impl<'a> MatmulView<'a> {
     /// `k`. Against a packed operand, each of the three is the tiles its scales are constant
     /// inside and the position within one, so a microkernel's tiles land on whole scale tiles.
     /// Last, the dimension a table's entry picks along, which no level cuts: a stacked rhs's slabs.
+    /// A weight whose columns hold several roles states them along [`S`], between the rows and
+    /// `n`: no cube cuts it, so a cube's box holds every role of its columns.
     pub fn space(&self) -> Space {
-        let product = [(M, self.rows()), (N, self.problem.n), (K, self.problem.k)];
-        let product = match self.blocks() {
-            None => product.to_vec(),
-            Some(blocks) => [M, N, K]
-                .into_iter()
-                .flat_map(|dimension| blocks.dimensions(dimension))
-                .collect(),
-        };
+        let extents = [(M, self.rows()), (N, self.problem.n), (K, self.problem.k)];
+        let roles = self.problem.roles.count();
+        let product = [M, N, K]
+            .into_iter()
+            .zip(extents)
+            .flat_map(|(dimension, extent)| {
+                let stated = match self.blocks() {
+                    None => vec![extent],
+                    Some(blocks) => blocks.dimensions(dimension).to_vec(),
+                };
+                let roles = (dimension == N && roles > 1).then_some((S, roles));
+                roles.into_iter().chain(stated)
+            })
+            .collect();
         let indexed = self.problem.index.and_then(|index| index.dimension());
         Space::new(
             &[

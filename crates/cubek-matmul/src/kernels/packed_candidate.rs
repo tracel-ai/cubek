@@ -6,8 +6,8 @@ use crate::kernels::tensor::{PlainTensor, StoredRead};
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
     CubeStagedMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings, ListedFor,
-    MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulTuneKey,
-    PlaneShuffleMatmulRoutineSettings,
+    MatmulBlueprint, MatmulRoutine, MatmulRoutinePrepared, MatmulRoutineProblem, MatmulTensors,
+    MatmulTuneKey, PlaneShuffleMatmulRoutineSettings,
 };
 use cubecl::std::tensor::TensorHandle;
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -88,6 +88,25 @@ impl<R: Routine<Problem = MatmulRoutineProblem>> MatmulPackedCandidate<R> {
         R::estimate(&problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
         Some(estimate)
+    }
+
+    /// The launch this candidate prepares for the packed problem `key` describes
+    /// ([`MatmulTuneKey::packed_problem`]), or `None` for a float key, a packed input no read
+    /// takes as the key states it, or a problem the routine declines.
+    pub fn prepared<M: MatmulMicrokernel, SM>(
+        &self,
+        key: &MatmulTuneKey,
+    ) -> Option<MatmulRoutinePrepared<M, SM>>
+    where
+        R: Routine<
+                Problem = MatmulRoutineProblem,
+                Microkernel = M,
+                Blueprint = MatmulBlueprint<M, SM>,
+            >,
+    {
+        let problem = key.packed_problem(&self.hw)?;
+        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        Some(MatmulRoutinePrepared::new(blueprint, grid.launch.cube_dim))
     }
 }
 
@@ -184,5 +203,88 @@ impl<R: Routine + Copy> MatmulPackedCandidate<R> {
             .input(&call, &call.lhs)
             .map_err(|why| why.to_string())?;
         self.launch(MatmulCall { lhs, ..call })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::select::problem::OperandKind;
+    use crate::kernels::{MatmulBatching, OperandKey, OperandLayout, PlaneShuffleMatmulRoutine};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+    use cubek_std::devices;
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::matmul_dimensions::{K, N};
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    fn packed_key() -> MatmulTuneKey {
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_store(QuantStore::PackedU32(1))
+            .with_levels([
+                BlockScale::per_block([16, 1], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ]);
+        MatmulTuneKey::new(
+            F16,
+            4096,
+            4096,
+            1,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+            OperandKey {
+                kind: OperandKind::Quantized(scheme),
+                layout: OperandLayout::Along(K),
+                batching: MatmulBatching::Shared,
+                roles: ColumnRoles::Single,
+            },
+        )
+    }
+
+    #[test]
+    fn prepared_returns_none_for_float_key() {
+        let hw = devices::strix_halo();
+        let candidate = MatmulPackedCandidate::of(
+            PlaneShuffleMatmulRoutine,
+            PlaneShuffleMatmulRoutine::packed_settings(),
+            &hw,
+        )
+        .swap_remove(0);
+        let float_key = MatmulTuneKey::new(
+            F16,
+            4096,
+            4096,
+            1,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+            OperandKey::float(Some(N), MatmulBatching::Shared),
+        );
+        assert!(candidate.prepared(&float_key).is_none());
+    }
+
+    #[test]
+    fn prepared_returns_some_for_supported_packed_key() {
+        let hw = devices::strix_halo();
+        let candidate = MatmulPackedCandidate::of(
+            PlaneShuffleMatmulRoutine,
+            PlaneShuffleMatmulRoutine::packed_settings(),
+            &hw,
+        )
+        .swap_remove(0);
+        assert!(candidate.prepared(&packed_key()).is_some());
+    }
+
+    #[test]
+    fn prepared_returns_none_when_routine_declines() {
+        let hw = devices::wgpu_no_subgroups();
+        let candidate = MatmulPackedCandidate::of(
+            PlaneShuffleMatmulRoutine,
+            PlaneShuffleMatmulRoutine::packed_settings(),
+            &hw,
+        )
+        .swap_remove(0);
+        assert!(candidate.prepared(&packed_key()).is_none());
     }
 }

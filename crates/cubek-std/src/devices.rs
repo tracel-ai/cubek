@@ -9,7 +9,7 @@ use cubecl::features::{
 };
 use cubecl::ir::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, OpaqueType, TargetProperties, Type,
+    MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type,
 };
 use cubecl::profile::TimingMethod;
 
@@ -287,6 +287,7 @@ fn gpu(plane_size: u32, shared_memory: usize) -> HardwareProperties {
         min_tensor_cores_dim: None,
         max_vector_size: 4,
         cube_mma_reserved_shared_memory: 0,
+        max_unit_register_count: None,
     }
 }
 
@@ -322,6 +323,7 @@ fn cuda_target() -> TargetProperties {
     let mut target = TargetProperties::default();
     target.mma.register_layout_a = target.mma.register_layout_acc;
     target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
+    target.mma.lanes = MmaLanes::MmaSync;
     target
 }
 

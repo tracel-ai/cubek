@@ -283,6 +283,11 @@ mod cube {
         two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
 
+    cases! {
+        planes_across_grouped_data_grad_flattened, BackwardData;
+        two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
+    }
+
     cube! {
         forward_groups, Forward;
         groups_2_of_32: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2);

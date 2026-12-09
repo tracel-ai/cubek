@@ -249,12 +249,14 @@ impl StoredLayout {
                     )));
                 }
                 let words = StorageLevels::new(&storage.tiles()[1..]).grid(storage.order());
-                // The words pad the buffer as the values do: the same bits, counted in words.
+                // The words pad the buffer as the values do: the same bits, counted in words, along
+                // the same pieces.
                 let words = match storage.stagger() {
-                    Some(stagger) => words.staggered(
+                    Some((stagger, along)) => words.staggered(
                         stagger
                             .over(u32::BITS as usize)
-                            .expect("a word divides the transaction its values divide"),
+                            .expect("a word should divide the transaction its values divide"),
+                        along,
                     ),
                     None => words,
                 };
@@ -512,7 +514,9 @@ pub fn untile_into(
 }
 
 /// The relayout both directions share: a space over the named dimensions (and one cell of each
-/// batch) cut by one level, the outermost stored tile, a cube of one plane per tile.
+/// batch) cut by one level, the outermost stored tile, a cube of one plane per tile. A launch grid
+/// cuts three dimensions, so past three named ones every cube holds the leading ones whole, as a
+/// weight's roles are ([`TileOrder::values_dimensions`]).
 struct Relayout {
     /// The batch dims ahead of the named dimensions, plain and coarsest.
     batches: Vec<usize>,
@@ -584,8 +588,20 @@ impl Relayout {
             .filter(|&(_, b)| b > 1)
             .collect();
         let space = Space::new(&batch.iter().chain(extents).copied().collect::<Vec<_>>());
-        let level = Levels::leaf(tiles)
-            .cubes(&named)
+        let held_whole = named.len().saturating_sub(3);
+        let leaf: Vec<(Dimension, usize)> = extents
+            .iter()
+            .zip(tiles)
+            .enumerate()
+            .map(
+                |(at, (&(dimension, extent), &(_, tile)))| match at < held_whole {
+                    true => (dimension, extent),
+                    false => (dimension, tile),
+                },
+            )
+            .collect();
+        let level = Levels::leaf(&leaf)
+            .cubes(&named[held_whole..])
             .batches(&batch.iter().map(|&(a, _)| a).collect::<Vec<_>>())
             .build()
             .remove(0);
@@ -640,12 +656,20 @@ impl Relayout {
 
 #[cfg(test)]
 mod tests {
-    use super::tile_words;
+    use super::{StoredLayout, tile_words};
+    use crate::definition::MatmulSetupError;
     use cubecl::features::MmaConfig;
     use cubecl::ir::EnumSet;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::prelude::*;
+    use cubecl::tile::kind::Field;
+    use cubecl::tile::layout::Stagger;
     use cubek_std::devices;
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::fragments;
     use cubek_std::layout::tile_order::TileWords;
+    use cubek_std::layout::tile_order::{TileOrder, nvfp4_scheme};
+    use cubek_std::matmul_dimensions::N;
 
     /// The `16 × 8 × 16` mma the tensor-core plane decodes through.
     fn plane_fragment_mma() -> MmaConfig {
@@ -658,6 +682,38 @@ mod tests {
             n: 8,
             k: 16,
         }
+    }
+
+    /// A weight whose columns are read in pairs is relaid out as its words with the stagger its
+    /// values state: each role's strip a pitch from the stored strip before it, so the words land
+    /// where a reader of the values finds them. Staggered as one matrix, the pitch would pad the
+    /// strip index and leave the roles back to back.
+    #[test]
+    fn a_paired_weight_is_relaid_with_its_values_stagger() {
+        let (k, n, words_per_load) = (1024, 2 * 3 * 8, 4);
+        let order = TileOrder::laid(&nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 is tile order")
+            .staggered(Stagger::new(128 * 8, 8).expect("bytes divide a transaction"))
+            .for_matrix(k, n)
+            .in_roles(ColumnRoles::Pairs);
+        let blocks = k / order.block();
+        let layout = StoredLayout::new(
+            &[2, n / 2, blocks, order.block()],
+            &order.values_dimensions(N),
+            u32::elem_type_native(),
+            Some(Field::from(nvfp4_scheme().value)),
+            &order.values_storage(N, words_per_load),
+            |why| MatmulSetupError::InvalidConfig(Box::new(why)),
+        )
+        .expect("a paired weight lays out in tile order");
+        let roles = |stated| fragments(stated)[0].clone();
+        let [(2, in_values)] = roles(&layout.values)[..] else {
+            panic!("the roles are one fragment of two: {:?}", layout.values)
+        };
+        let [(2, in_words)] = roles(&layout.words)[..] else {
+            panic!("the roles are one fragment of two: {:?}", layout.words)
+        };
+        assert_eq!(in_values, in_words * layout.per_word);
     }
 
     /// A device whose TMA engine fills stages, or whose tensor-core plane decodes, reads a row's

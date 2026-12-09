@@ -36,6 +36,9 @@ pub struct ConvPartitioning {
     storage: StageStorage,
     /// Contraction cells one owner walks over its box, the cut steps counted whole.
     contracted_cells: usize,
+    /// Blocks of the rhs a cube holds side by side: one per position across where the rhs lies
+    /// along the dimension across, one otherwise.
+    rhs_block_count: usize,
 }
 
 impl ConvPartitioning {
@@ -60,6 +63,7 @@ impl ConvPartitioning {
             block,
             storage,
             contracted_cells: tiles.contracted(problem),
+            rhs_block_count: tiles.rhs_block_count(),
         }
     }
 
@@ -164,9 +168,10 @@ impl ConvPartitioning {
     }
 
     /// Values of each operand one cube walks, each read once: its box's positions of the input and
-    /// columns of the rhs over the whole contraction, and its box of the output.
+    /// columns of every block of the rhs it holds over the whole contraction, and its box of the
+    /// output.
     pub fn boxes(&self) -> MatmulOperands<u64> {
-        values_walked(&self.block, self.contracted_cells)
+        values_walked(&self.block, self.contracted_cells, self.rhs_block_count)
     }
 
     /// How this partitioning's boxes lie over `problem`, along the rows, the positions across and
@@ -211,13 +216,18 @@ fn overhangs_any(
     (dimensions.into_iter()).any(|dimension| partitioning.overhangs(dimension))
 }
 
-/// Values of each operand one cube of `block` walks over `contracted_cells`, each read once.
-fn values_walked(block: &ConvBlock, contracted_cells: usize) -> MatmulOperands<u64> {
+/// Values of each operand one cube of `block` walks over `contracted_cells`, each read once, the rhs
+/// once for each of its `rhs_block_count` blocks.
+fn values_walked(
+    block: &ConvBlock,
+    contracted_cells: usize,
+    rhs_block_count: usize,
+) -> MatmulOperands<u64> {
     let (rows, columns) = (block.positions() as u64, block.columns as u64);
     let contracted = contracted_cells as u64;
     MatmulOperands {
         lhs: rows * contracted,
-        rhs: columns * contracted,
+        rhs: columns * contracted * rhs_block_count as u64,
         out: rows * columns,
     }
 }
@@ -286,5 +296,6 @@ fn placed_in_registers(
         },
         storage: StageStorage::STRIDED,
         contracted_cells,
+        rhs_block_count: 1,
     }
 }

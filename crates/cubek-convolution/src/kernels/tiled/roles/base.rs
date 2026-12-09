@@ -207,6 +207,12 @@ impl ConvRoles {
         }
     }
 
+    /// The dimension across where the rhs lies along it too, as a flattened grouped
+    /// convolution's groups: each position across then holds a block of the rhs of its own.
+    pub fn rhs_across(&self) -> Option<Dimension> {
+        (self.free.across).filter(|across| self.rhs.contains(across))
+    }
+
     /// The dimensions of the instruction's rows, columns and contracted cells.
     pub fn dimensions(&self) -> MatmulDimensions {
         MatmulDimensions {

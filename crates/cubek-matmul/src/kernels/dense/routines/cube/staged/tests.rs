@@ -20,8 +20,9 @@ mod base {
     use cubecl::tile::{Scratch, StageStorage};
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
-        CubeStagedFill, CubeStagedFillingDecline, CubeStagedMicrokernelSettings, CubeStagedStore,
-        CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+        CubeStagedBoxDecline, CubeStagedFill, CubeStagedFillingDecline,
+        CubeStagedMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
+        CubeStagedTmaStoreDecline,
     };
     use cubek_microkernel::matmul::plane::{
         PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
@@ -919,10 +920,221 @@ mod base {
             &aligned,
             &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
+        assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
+    }
+
+    /// A box a destination takes out of shared memory is checked as a box that drains whole and
+    /// never as one a descriptor stores: an output whose rows no descriptor addresses prepares,
+    /// where the TMA store refuses it, and planes splitting `K` still decline.
+    #[test]
+    fn prepare_for_region_skips_the_descriptor_checks() {
+        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let stored =
+            |settings: CubeStagedMatmulRoutineSettings| CubeStagedTmaStoredMatmulRoutineSettings {
+                microkernel: settings.microkernel,
+                filling_planes: 0,
+                cube_order: settings.cube_order,
+            };
+        let settings = stored(default_with(|microkernel| {
+            microkernel.pipelining = Pipelining::DOUBLE
+        }));
+        // Rows of 60 halves are 120 bytes, which no descriptor addresses.
+        let misaligned = col_rhs_of(256, 60, 64);
         assert_eq!(
-            split.err(),
-            Some(CubeStagedTmaStoreDecline::SplitAlongK.into())
+            CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &misaligned, &settings).err(),
+            Some(CubeStagedTmaStoreDecline::Misaligned.into())
         );
+        let (blueprint, _) =
+            CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &misaligned, &settings)
+                .expect("a box a destination takes is not stored by a descriptor");
+        assert_eq!(blueprint.microkernel.store, CubeStagedStore::Tma);
+
+        let split = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+            &hw,
+            &col_rhs_of(256, 512, 64),
+            &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
+        );
+        assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
+    }
+
+    /// On a device with no bulk tensor copy the region path, which the TMA engine fills, is
+    /// Unsupported, never Broken.
+    #[test]
+    fn prepare_for_region_without_bulk_tensor_copy_is_unsupported() {
+        let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let settings = CubeStagedTmaStoredMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 0,
+            cube_order: CubeOrder::default(),
+        };
+        let decline = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+            &hw,
+            &col_rhs_of(256, 512, 64),
+            &settings,
+        )
+        .expect_err("no bulk tensor copy fills the stages");
+        assert!(!decline.is_broken(), "{decline:?}");
+    }
+
+    /// A weight whose roles lie in pairs, its strips of every role side by side, lands both roles
+    /// of a box's columns in one box where the weight is stored in tiles; stored in rows, its
+    /// roles lie apart, a gate then an up, and no setting lands them.
+    #[test]
+    fn a_region_apart_from_whole_strips_is_unsupported() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let laid = |tiled: bool| paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled);
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+        let in_tiles: Vec<_> = settings
+            .iter()
+            .map(|settings| {
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(true), settings)
+            })
+            .collect();
+        assert!(
+            in_tiles.iter().any(Result::is_ok),
+            "no setting lands a weight in pairs stored in tiles: {in_tiles:?}"
+        );
+        for settings in &settings {
+            assert_eq!(
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(false), settings)
+                    .err(),
+                Some(CubeStagedTmaDecline::RolesApart.into()),
+                "{settings}"
+            );
+        }
+    }
+
+    /// Planes along the columns that are not a whole number of the roles would put both roles in
+    /// one plane: a region of a weight in pairs over planes laid `(2, 1)` or `(1, 1)` is
+    /// Unsupported, naming it, before any plane is counted in the roles.
+    #[test]
+    fn a_region_over_planes_holding_both_roles_is_unsupported() {
+        use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let problem = paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true);
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let settings = settings.first().expect("a block-scaled setting");
+        for (along_m, along_n) in [(2, 1), (1, 1)] {
+            let mut settings = *settings;
+            settings.microkernel.planes = MatmulPlaneLayout::new(along_m, along_n);
+            let decline =
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &problem, &settings)
+                    .expect_err("one plane would hold both roles");
+            assert_eq!(
+                decline,
+                CubeStagedBoxDecline::RolesInOnePlane.into(),
+                "({along_m}, {along_n})"
+            );
+        }
+    }
+
+    /// The plain product over a weight laid in pairs reads one role's columns a stage, a box
+    /// landing them from inside the role they lie in: some setting lands a role of 512 columns,
+    /// each cube's columns dividing it, and a role of 24, whose columns most cubes' straddle, is
+    /// landed only by a cube whose columns divide it and refused by every other rather than
+    /// misread.
+    #[test]
+    fn a_plain_product_over_a_weight_in_pairs_lands_inside_one_role() {
+        use cubek_std::layout::ColumnRoles;
+        use cubek_std::matmul_dimensions::N;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let plain = |role: usize| MatmulRoutineProblem {
+            n: 2 * role,
+            roles: ColumnRoles::Single,
+            ..paired_w4a4(&hw, 512, 2 * role, 5120, true)
+        };
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+        let prepared = |role: usize| -> Vec<_> {
+            settings
+                .iter()
+                .map(|settings| {
+                    CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &plain(role), settings)
+                })
+                .collect()
+        };
+        let whole = prepared(512);
+        assert!(
+            whole.iter().any(Result::is_ok),
+            "no setting lands a role of 512 columns: {whole:?}"
+        );
+        let straddled = prepared(24);
+        for (settings, prepared) in settings.iter().zip(&straddled) {
+            match prepared {
+                Ok((blueprint, _)) => assert!(
+                    24usize.is_multiple_of(blueprint.partitioning.cube_space().extent(N)),
+                    "{settings} lands a stage straddling two roles"
+                ),
+                Err(decline) => assert!(!decline.is_broken(), "{settings}: {decline:?}"),
+            }
+        }
+        assert!(
+            straddled.iter().any(|prepared| prepared.as_ref().err()
+                == Some(&CubeStagedTmaDecline::RolesApart.into())),
+            "no setting refuses a stage straddling two roles: {straddled:?}"
+        );
+    }
+
+    /// A W4A4 product of `rows` against an NVFP4 weight of `columns` in pairs over `k`, both
+    /// inputs in tile order, `128 x 8` tiles, the weight stated stored in them where `tiled`.
+    fn paired_w4a4(
+        hw: &Hardware,
+        rows: usize,
+        columns: usize,
+        k: usize,
+        tiled: bool,
+    ) -> MatmulRoutineProblem {
+        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_std::layout::ColumnRoles;
+
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let packing = |scheme: cubecl::quant::scheme::QuantScheme,
+                       dimensions: [cubecl::tile::Dimension; 2],
+                       order: TileOrder,
+                       across| Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions)
+                .and_then(|operand| {
+                    operand.in_tile_order(
+                        order,
+                        across,
+                        hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32)),
+                    )
+                })
+                .expect("NVFP4 reads in tile order"),
+            scheme,
+        };
+        let tile = Some(MatmulStoredTile {
+            rows: 8,
+            columns: 128,
+        });
+        MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: tile,
+                rhs: tile.filter(|_| tiled),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                rows,
+                columns,
+                k,
+                ElemType::Float(FloatKind::F16),
+                MatmulOperands {
+                    lhs: Some(packing(nvfp4_scheme(), [M, K], order, M)),
+                    rhs: Some(packing(
+                        tile_order::nvfp4_scheme(),
+                        [K, N],
+                        order.in_roles(ColumnRoles::Pairs),
+                        N,
+                    )),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs)
     }
 
     /// A dense `[k, 1]` rhs, a projection to one output, steps from each one-element row to the
