@@ -38,6 +38,9 @@ pub const GROUP: Dimension = batch_dimension(0);
 pub const SLOT: Dimension = Dimension(22);
 /// Which expert of a stacked rhs: a routed walk visits the one a row's slot names.
 pub const EXPERT: Dimension = Dimension(23);
+/// Which role a weight's columns play, where they hold several matrices end to end
+/// ([`ColumnRoles`](crate::layout::ColumnRoles)): a gated product's gate at `0` and its up at `1`.
+pub const S: Dimension = Dimension(24);
 
 /// The label of the `index`th batch dim, outermost first.
 pub const fn batch_dimension(index: usize) -> Dimension {
@@ -60,7 +63,7 @@ pub fn blocked(dimension: Dimension) -> (Dimension, Dimension) {
 }
 
 /// The named dimensions: the one list [`dimension_name`] and [`labels`] read.
-const NAMED: [(Dimension, &str); 11] = [
+const NAMED: [(Dimension, &str); 12] = [
     (M, "M"),
     (N, "N"),
     (K, "K"),
@@ -72,6 +75,7 @@ const NAMED: [(Dimension, &str); 11] = [
     (NI, "NI"),
     (SLOT, "SLOT"),
     (EXPERT, "EXPERT"),
+    (S, "S"),
 ];
 
 /// The name of a matmul dimension.

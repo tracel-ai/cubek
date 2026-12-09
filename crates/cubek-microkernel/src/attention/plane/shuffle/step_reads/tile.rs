@@ -108,7 +108,7 @@ fn line_active(
     #[comptime] units_per_key: usize,
     seen: bool,
 ) -> bool {
-    if comptime!(lines.is_multiple_of(units_per_key)) {
+    if lines.is_multiple_of(units_per_key) {
         seen
     } else {
         line < lines && seen

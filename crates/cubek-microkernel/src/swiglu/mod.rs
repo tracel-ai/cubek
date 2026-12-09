@@ -9,6 +9,7 @@
 //! as it takes.
 
 pub mod cube;
+mod gated;
 mod operand;
 mod partitioning;
 mod work_item;

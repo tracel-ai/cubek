@@ -214,6 +214,7 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::devices;
+    use cubek_std::layout::ColumnRoles;
     use cubek_std::matmul_dimensions::{K, N};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -237,6 +238,7 @@ mod tests {
                 kind: OperandKind::Quantized(scheme),
                 layout: OperandLayout::Along(K),
                 batching: MatmulBatching::Shared,
+                roles: ColumnRoles::Single,
             },
         )
     }

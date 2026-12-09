@@ -1,4 +1,4 @@
-use crate::matmul::{MatmulDimensions, MatmulDimensionsKind, MatmulWorkItem};
+use crate::matmul::{MatmulDimensions, MatmulDimensionsKind, MatmulWorkItem, held_roles};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
 
@@ -25,6 +25,13 @@ impl MatmulCubeSpace {
     /// Its extent along `dimension`.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.space.extent(dimension)
+    }
+
+    /// The roles of a weight whose columns hold several matrices that the box holds whole
+    /// ([`held_roles`]). The planes cut the roles first
+    /// ([`MatmulPlaneLayout::counts_in`](crate::matmul::cube::MatmulPlaneLayout::counts_in)).
+    pub fn roles(&self) -> usize {
+        held_roles(&self.space)
     }
 
     /// What a cube microkernel declines an item on other dimensions with: it places and stages in
