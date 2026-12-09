@@ -346,7 +346,9 @@ impl StageScore {
             StageScore::Window(_, _) => OnlineSoftmax::<EA>::new(microkernel.seq_q(), S),
             StageScore::Fragments(logits) => OnlineSoftmax::<EA>::along(logits, S),
         };
-        softmax.with_headroom(microkernel.softmax_headroom())
+        softmax
+            .with_headroom(microkernel.softmax_headroom())
+            .with_raised_probabilities(microkernel.raised_probability_octaves())
     }
 
     /// One stage of one plane's rows: the scores of its keys, taken into the rows' softmax, and

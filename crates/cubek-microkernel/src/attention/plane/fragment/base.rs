@@ -127,6 +127,22 @@ impl PlaneFragmentAttentionMicrokernel {
         }
     }
 
+    /// Octaves the softmax raises the probabilities by before they are cast to the values'
+    /// element ([`OnlineSoftmax::with_raised_probabilities`](cubecl::tile::ops::softmax::OnlineSoftmax::with_raised_probabilities)):
+    /// at `e4m3`, whose smallest value is `2^-9`, the probabilities far below a row's max would
+    /// otherwise round to zero. Experiment only: read from `KV_P_RAISE`, 0 when unset, and kept
+    /// within the headroom.
+    pub fn raised_probability_octaves(&self) -> u32 {
+        match self.read.value {
+            ElemType::Float(FloatKind::E4M3) => std::env::var("KV_P_RAISE")
+                .ok()
+                .and_then(|octaves| octaves.parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(self.softmax_headroom()),
+            _ => 0,
+        }
+    }
+
     /// 32-bit registers one unit keeps the softmax's running max and sum in, beside its share of
     /// both multiplications' fragments: at most every row's, which a window's state keeps.
     fn softmax_registers(&self, item: &AttentionWorkItem) -> u32 {
