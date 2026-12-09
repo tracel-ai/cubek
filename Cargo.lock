@@ -1581,6 +1581,7 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubecl-environment",
+ "cubecl-ir",
  "cubek-test-utils",
  "log",
  "serde",

@@ -9,7 +9,7 @@ use cubecl::features::{
 };
 use cubecl::ir::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, OpaqueType, TargetProperties, Type,
+    MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type,
 };
 use cubecl::profile::TimingMethod;
 
@@ -323,6 +323,7 @@ fn cuda_target() -> TargetProperties {
     let mut target = TargetProperties::default();
     target.mma.register_layout_a = target.mma.register_layout_acc;
     target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
+    target.mma.lanes = MmaLanes::MmaSync;
     target
 }
 
