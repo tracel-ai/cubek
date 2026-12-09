@@ -108,7 +108,7 @@ fn cube_region_swiglu_kernel<E: Float>(
     let o = out.tile_mut(&partitioning);
     for cube in &partitioning {
         let read = x.at(&cube);
-        if comptime!(shared) {
+        if shared {
             let mut boxed = read.smem_box();
             boxed.copy_from(&read);
             sync_cube();
