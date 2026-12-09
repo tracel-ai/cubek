@@ -49,8 +49,9 @@ impl CubeStagedTmaStoredMatmulRoutine {
     /// The settings a block-scaled product read as stored races on `hw`
     /// (`block_scaled`): for a prompt's rows, four by four steps on two by
     /// four planes, and two by four on four by two or two by four planes, three stages in flight,
-    /// which a contraction of a few thousand finishes sooner with; and the first beside two
-    /// filling planes, four stages in flight. None without a bulk tensor copy.
+    /// which a contraction of a few thousand finishes sooner with; the first beside two filling
+    /// planes, four stages in flight; and the `256 × 128` boxes beside one or two filling planes,
+    /// three stages in flight. None without a bulk tensor copy.
     pub fn block_scaled_settings(
         &self,
         hw: &Hardware,
@@ -87,10 +88,20 @@ impl CubeStagedTmaStoredMatmulRoutine {
             pipelining: Pipelining::QUAD,
             ..shapes[0]
         };
+        // The `256 × 128` boxes over three stages beside filling planes: twice the rows per cube
+        // cuts the weight reads in half at large batch sizes while keeping the three-stage ring
+        // and TMA store box within 99 KiB of shared memory.
+        let tall_4x2 = shape((4, 8, 1), (4, 2));
+        let tall_2x4 = shape((8, 4, 1), (2, 4));
         listed.extend(block_scaled::block_scaled_settings::<Self>(
             hw,
-            &[deep],
+            &[deep, tall_4x2, tall_2x4],
             settings(2),
+        ));
+        listed.extend(block_scaled::block_scaled_settings::<Self>(
+            hw,
+            &[tall_4x2],
+            settings(1),
         ));
         listed
     }

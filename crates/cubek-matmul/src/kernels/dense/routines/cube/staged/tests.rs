@@ -2607,4 +2607,97 @@ mod base {
         assert_eq!(ring(2), (2, false, 24 * 1024));
         assert_eq!(ring(4), (1, true, 48 * 1024));
     }
+
+    /// The `256 × 128 × 128` block-scaled TMA-stored candidates (`4x8x2` on `4x2` planes beside
+    /// one or two filling planes, and `8x4x2` on `2x4` planes beside two filling planes, three
+    /// stages in flight) are listed and prepare both plain and paired W4A4 products within
+    /// `rtx_pro_6000`'s 99 KiB of shared memory, and decline cleanly on smaller-shared-memory
+    /// devices.
+    #[test]
+    fn tma_stored_block_scaled_256x128_candidates_fit_99kib_and_decline_on_smaller_smem() {
+        use cubek_std::layout::ColumnRoles;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let listed = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let expected = [
+            "cube-staged-tma-stored-matmul units=4x8x2 planes=4x2 stages_in_flight=3 \
+             filling_planes=2",
+            "cube-staged-tma-stored-matmul units=4x8x2 planes=4x2 stages_in_flight=3 \
+             filling_planes=1",
+            "cube-staged-tma-stored-matmul units=8x4x2 planes=2x4 stages_in_flight=3 \
+             filling_planes=2",
+        ];
+        let candidates: Vec<_> = expected
+            .iter()
+            .map(|name| {
+                *listed
+                    .iter()
+                    .find(|settings| settings.to_string() == *name)
+                    .unwrap_or_else(|| {
+                        let names: Vec<_> = listed.iter().map(ToString::to_string).collect();
+                        panic!("{name} not listed; listed: {names:#?}")
+                    })
+            })
+            .collect();
+
+        let paired = paired_w4a4(&hw, 512, 5120, 5120, true);
+        let plain = MatmulRoutineProblem {
+            n: 5120,
+            roles: ColumnRoles::Single,
+            ..paired.clone()
+        };
+
+        let mut small_smem = hw.clone();
+        devices::topology(&mut small_smem).max_shared_memory_size = 64 * 1024;
+        let small_listed = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&small_smem);
+
+        for settings in &candidates {
+            let (blueprint, grid) = CubeStagedTmaStoredMatmulRoutine::prepare(
+                &hw, &plain, settings,
+            )
+            .unwrap_or_else(|decline| panic!("{settings} should prepare plain: {decline:?}"));
+            assert_eq!(blueprint.partitioning.rows(), 256, "{settings}");
+            assert_eq!(blueprint.partitioning.columns(), 128, "{settings}");
+            assert!(
+                grid.shared_memory <= 99 * 1024,
+                "{settings}: {} B > 99 KiB",
+                grid.shared_memory
+            );
+
+            let (region_bp, region_grid) =
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &paired, settings)
+                    .unwrap_or_else(|decline| {
+                        panic!("{settings} should prepare_for_region paired: {decline:?}")
+                    });
+            assert_eq!(region_bp.partitioning.rows(), 256, "{settings}");
+            assert_eq!(region_bp.partitioning.columns(), 64, "{settings}");
+            assert_eq!(region_bp.partitioning.cube_space().roles(), 2, "{settings}");
+            assert!(
+                region_grid.shared_memory <= 99 * 1024,
+                "{settings} (region): {} B > 99 KiB",
+                region_grid.shared_memory
+            );
+
+            assert!(
+                !small_listed.contains(settings),
+                "{settings} should not be listed on a 64 KiB SMEM device"
+            );
+            let decline = CubeStagedTmaStoredMatmulRoutine::prepare(&small_smem, &plain, settings)
+                .expect_err("256x128 triple-buffered should decline on 64 KiB SMEM");
+            assert!(
+                !decline.is_broken(),
+                "{settings} on 64 KiB SMEM: {decline:?}"
+            );
+            let region_decline = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+                &small_smem,
+                &paired,
+                settings,
+            )
+            .expect_err("256x128 triple-buffered region should decline on 64 KiB SMEM");
+            assert!(
+                !region_decline.is_broken(),
+                "{settings} (region) on 64 KiB SMEM: {region_decline:?}"
+            );
+        }
+    }
 }
