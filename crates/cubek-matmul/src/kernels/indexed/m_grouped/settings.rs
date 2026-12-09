@@ -126,12 +126,16 @@ impl MGroupedSettings<PlaneShuffleMatmulRoutineSettings> {
     /// ([`PACKED_PERSISTENT`](PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT)): an indexed
     /// launch hands its cubes the chunks beside the columns, which a capped launch declines.
     pub fn plane_shuffle_packed() -> Vec<Self> {
-        PlaneShuffleMatmulRoutine::indexed_packed_settings()
+        let most = PlaneShuffleMicrokernel::MAX_ROWS;
+        let routines: Vec<_> = PlaneShuffleMatmulRoutine::indexed_packed_settings()
             .into_iter()
             .filter(|routine| routine.planes_per_worker.is_none())
-            .map(|routine| Self {
-                routine,
-                ..Self::PLANE_SHUFFLE
+            .collect();
+        [most, most / 2, most / 4, 1]
+            .into_iter()
+            .flat_map(|rows| {
+                let chunk = MGroupedChunk::Rows(NonZeroUsize::new(rows).expect("a chunk holds a row"));
+                routines.iter().copied().map(move |routine| Self { routine, chunk })
             })
             .collect()
     }

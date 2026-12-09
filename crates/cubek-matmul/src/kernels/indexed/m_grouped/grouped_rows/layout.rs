@@ -326,9 +326,11 @@ impl GroupedRows {
     }
 
     /// Tiles of `align` rows that `rows` rows grouped into `groups` take at most, each group
-    /// padded to start on a tile: `rows + groups · (align - 1)` rounded up to whole tiles.
+    /// padded to start on a tile: at most `min(rows, groups)` groups can be non-empty, so
+    /// `sum_g ceil(c_g / align) <= (rows + min(rows, groups) * (align - 1)) / align`.
     fn tiles(rows: usize, groups: usize, align: usize) -> usize {
-        (rows + groups * (align - 1)).div_ceil(align)
+        let active = rows.min(groups);
+        (rows + active * (align - 1)) / align
     }
 
     /// An uninitialized row-major `[rows, width]` at `elem`, on the layout's device.
