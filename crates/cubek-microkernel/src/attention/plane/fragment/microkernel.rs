@@ -337,7 +337,8 @@ impl StageScore {
     /// The softmax state of `microkernel`'s rows of one plane, kept where the score is: every row
     /// of the window by every unit, or by each unit the rows it holds fragment cells of. Its max
     /// follows a row's scores past the headroom of the element their probabilities are cast to
-    /// ([`PlaneFragmentAttentionMicrokernel::softmax_headroom`]).
+    /// ([`PlaneFragmentAttentionMicrokernel::softmax_headroom`]), and its probabilities are raised
+    /// into that element's range ([`PlaneFragmentAttentionMicrokernel::raised_probability_octaves`]).
     pub fn softmax<EA: Float>(
         &self,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
@@ -346,7 +347,9 @@ impl StageScore {
             StageScore::Window(_, _) => OnlineSoftmax::<EA>::new(microkernel.seq_q(), S),
             StageScore::Fragments(logits) => OnlineSoftmax::<EA>::along(logits, S),
         };
-        softmax.with_headroom(microkernel.softmax_headroom())
+        softmax
+            .with_headroom(microkernel.softmax_headroom())
+            .with_raised_probabilities(microkernel.raised_probability_octaves())
     }
 
     /// One stage of one plane's rows: the scores of its keys, taken into the rows' softmax, and

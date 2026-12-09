@@ -3,6 +3,7 @@
 //! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
 //! among the keys last or first, and a mask differs from head to head.
 
+use core::f64::consts::LN_2;
 use core::fmt::Debug;
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -45,6 +46,12 @@ pub(crate) struct AttentionCase {
     /// The positions a page holds where the cache lies in pools of pages, its sequences' pages in
     /// another order than their positions. `None` where each sequence lies whole.
     pub page_size: Option<NonZeroUsize>,
+    /// The octaves the first key's score lies above the others' for every query, which it draws
+    /// as a model's attention sink does: the others' probabilities fall that far under their
+    /// row's max, and where the keys are many they hold a large share of its weight together.
+    /// The values lie in `[0, 2)` there, so that share moves the output. `None` where the scores
+    /// lie close.
+    pub sink_octaves: Option<u32>,
 }
 
 /// The scale over every key, and the one over every value, a cache quantized per tensor is
@@ -78,6 +85,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     values: FloatKind::F16,
     scales: None,
     page_size: None,
+    sink_octaves: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -127,6 +135,16 @@ pub(crate) const fn fp8_caches(case: AttentionCase) -> [AttentionCase; 3] {
         },
     ]
 }
+
+/// The wide prompt over a thousand positions of an `e4m3` cache under a sink of eleven octaves:
+/// the probabilities of every key but the first fall under `e4m3`'s smallest value, `2^-9`.
+pub(crate) const PROMPT_SUNK_FP8: AttentionCase = AttentionCase {
+    seq_kv: 1000,
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    sink_octaves: Some(11),
+    ..PROMPT_WIDE
+};
 
 /// The wide prompt over every FP8 cache.
 pub(crate) const PROMPTS_WIDE_FP8: [AttentionCase; 3] = fp8_caches(PROMPT_WIDE);
@@ -264,12 +282,23 @@ impl AttentionCase {
     }
 
     /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, in `[-1, 1)` and
-    /// not periodic in any extent a case uses, each rounded to the element it is stored in.
+    /// not periodic in any extent a case uses, each rounded to the element it is stored in. Under
+    /// a sink, every query's first dim is 1 and only the first key's is not 0, which sets that
+    /// key's score [`sink_octaves`](Self::sink_octaves) above the others', and every value is
+    /// raised by 1.
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
-        let input = |shape: [usize; 4], salt: usize, element: FloatKind| {
+        let sink = self
+            .sink_octaves
+            .map(|octaves| (f64::from(octaves) * LN_2 / self.scale()) as f32);
+        let input = |shape: [usize; 4],
+                     salt: usize,
+                     element: FloatKind,
+                     sunk: &dyn Fn(usize, usize, f32) -> f32| {
+            let [_, _, positions, dims] = shape;
             let values = (0..shape.iter().product::<usize>())
                 .map(|i| {
                     let value = ((i * 2654435761 + salt * 40503) % 2048) as f32 / 1024. - 1.;
+                    let value = sunk(i / dims % positions, i % dims, value);
                     match element {
                         FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
                         _ => f16::from_f32(value).to_f32(),
@@ -283,16 +312,29 @@ impl AttentionCase {
                 [self.batch, self.heads, self.seq_q, self.head_dim],
                 1,
                 FloatKind::F16,
+                &|_, dim, value| match (sink, dim) {
+                    (Some(_), 0) => 1.,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.head_dim],
                 2,
                 self.keys,
+                &|position, dim, value| match (sink, position, dim) {
+                    (Some(sink), 0, 0) => sink,
+                    (Some(_), _, 0) => 0.,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.val_dim],
                 3,
                 self.values,
+                &|_, _, value| match sink {
+                    Some(_) => value + 1.,
+                    None => value,
+                },
             ),
         ]
     }
