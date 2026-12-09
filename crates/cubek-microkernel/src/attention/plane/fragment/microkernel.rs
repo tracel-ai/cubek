@@ -187,9 +187,10 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// enters, into two more, a cell a row, each written by a unit that holds it
     /// ([`OnlineSoftmax::store_rows`]); then each row's elements are copied from there into its
     /// slot by the plane's units in turn, beside its state. Under a probability scale that state
-    /// is the max the softmax keeps and a sum under the scale, a pair that merges as a plain one
-    /// does. The scratches hold the walk's rows once, so planes holding the same rows would share
-    /// them: its walker holds one plane along the keys where it stores this way.
+    /// is the max the softmax keeps and a sum under the scale, beside an output under the same
+    /// scale: a slot that merges as a plain one does. The scratches hold the walk's rows once, so
+    /// planes holding the same rows would share them: its walker holds one plane along the keys
+    /// where it stores this way.
     #[allow(clippy::too_many_arguments)]
     pub fn store_partial(
         &mut self,

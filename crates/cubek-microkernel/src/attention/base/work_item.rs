@@ -68,30 +68,33 @@ impl AttentionRead {
     /// The power of two an online softmax stores the probabilities times before they are cast to
     /// the values' element, summed against the values in `sum`
     /// ([`OnlineSoftmax::with_probability_scale`](cubecl::tile::ops::softmax::OnlineSoftmax::with_probability_scale)):
-    /// the largest the values' element holds, as far as the sums leave room for it. It keeps the
-    /// smallest probabilities above the element's least value, so a narrow element loses fewer of
-    /// a long row's.
+    /// the largest power of two below the values' element's largest value, as far as the sums
+    /// leave room for it. It keeps the smallest probabilities above the element's least value, so
+    /// a narrow element loses fewer of a long row's.
     ///
     /// # Assumptions
     ///
     /// - A row sums fewer than `2^32` keys: a key count is a `u32`.
     /// - The value's matrix instruction forms each product of a probability and a value in `sum`'s
     ///   range.
+    /// - `sum` is the element the softmax computes in, which holds a score and its kept max to at
+    ///   least `f32`'s precision where the exponent is above 0.
     ///
     /// # Guarantees
     ///
-    /// - `2^e` is at most the values' element's largest finite value, so the largest probability
-    ///   casts finite.
-    /// - `2^32` keys of values as large as their element holds, under `2^e`, sum finite in `sum`,
-    ///   so a row's running sum and its sum against the values stay finite.
-    /// - It is zero, the plain softmax, where either element is not a float, and where the sums
+    /// - `2^e` is below the values' element's largest finite value, so the largest probability, a
+    ///   rounding above `2^e`, casts finite.
+    /// - Where `e` is above 0, `2^32` keys of values as large as their element holds, under `2^e`,
+    ///   sum finite in `sum`, so a row's running sum and its sum against the values stay finite.
+    ///   At 0 they are the plain softmax's sums.
+    /// - It is 0, the plain softmax, where either element is not a float, and where the sums
     ///   leave no room, as beside values as wide as `f32`.
     pub fn probability_scale_exponent(&self, sum: ElemType) -> u32 {
         let (Some(value), Some(sum)) = (self.value.as_float(), sum.as_float()) else {
             return 0;
         };
         let largest = value.largest_finite();
-        let held = largest.log2().floor();
+        let held = largest.log2().ceil() - 1.0;
         let summable = (sum.largest_finite() / largest).log2().floor() - u32::BITS as f64;
         held.min(summable).max(0.0) as u32
     }
