@@ -252,18 +252,14 @@ impl Distribution {
     /// variant describes.
     pub fn sample(self, seed: u64, count: usize) -> Vec<f32> {
         let mut rng = StdRng::seed_from_u64(seed);
-        (0..count).map(|_| self.draw(&mut rng)).collect()
-    }
-}
-
-impl Distribution {
-    /// One value of the distribution, from `rng`'s next draw, or next two for a normal one.
-    fn draw(self, rng: &mut StdRng) -> f32 {
-        match self {
-            Distribution::Uniform(lo, hi) => lo + (hi - lo) * rng.random::<f32>(),
-            Distribution::Bernoulli(p) => f32::from(rng.random::<f32>() < p),
-            Distribution::Normal { mean, std } => normal(rng, mean, std),
-        }
+        // Each value takes the generator's next draw, or its next two for a normal one.
+        (0..count)
+            .map(|_| match self {
+                Distribution::Uniform(lo, hi) => lo + (hi - lo) * rng.random::<f32>(),
+                Distribution::Bernoulli(p) => f32::from(rng.random::<f32>() < p),
+                Distribution::Normal { mean, std } => normal(&mut rng, mean, std),
+            })
+            .collect()
     }
 }
 
