@@ -77,7 +77,12 @@ where
     ///
     /// Why this device cannot run the norm at this setting.
     pub fn launch(&self, call: &RmsNormCall) -> Result<TensorHandle, Decline> {
-        let tensors = RmsNormTensors::new(&call.client, call.input.clone(), call.weight.clone())?;
+        let tensors = RmsNormTensors::new(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+        )?;
         self.launch_rows(call, tensors)
     }
 
@@ -95,8 +100,13 @@ where
         call: &RmsNormCall,
         out: TensorHandle,
     ) -> Result<TensorHandle, Decline> {
-        let tensors =
-            RmsNormTensors::contiguous(&call.client, call.input.clone(), call.weight.clone(), out)?;
+        let tensors = RmsNormTensors::contiguous(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
         self.launch_rows(call, tensors)
     }
 
@@ -108,8 +118,13 @@ where
     ///
     /// Why this device cannot run the norm at this setting, or why `out` cannot hold it.
     pub fn launch_tiled(&self, call: &RmsNormCall, out: PlainTensor) -> Result<(), Decline> {
-        let tensors =
-            RmsNormTensors::tiled(&call.client, call.input.clone(), call.weight.clone(), out)?;
+        let tensors = RmsNormTensors::tiled(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
         self.launch_on::<Buffered, _>(call, &tensors, |blueprint, grid| {
             tensors
                 .bind(blueprint, grid)
@@ -132,8 +147,13 @@ where
     ///
     /// Why this device cannot encode the norm at this setting, or why `out` cannot hold it.
     pub fn launch_encoded(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
-        let tensors =
-            RmsNormTensors::encoded(&call.client, call.input.clone(), call.weight.clone(), out)?;
+        let tensors = RmsNormTensors::encoded(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
         self.launch_on::<Encoded, _>(call, &tensors, |blueprint, grid| {
             tensors.bind(blueprint, grid)
         })
@@ -163,7 +183,12 @@ where
     where
         R: Copy,
     {
-        let tensors = RmsNormTensors::sink(&call.client, call.input.clone(), call.weight.clone())?;
+        let tensors = RmsNormTensors::sink(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+        )?;
         if tensors.problem().rows == 0 {
             return Err(RMS_NORM_SINK_TAKES_NO_ROWS);
         }
