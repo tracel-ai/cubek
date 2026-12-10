@@ -1,7 +1,7 @@
 use crate::Hardware;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
-use cubecl::tile::stage::RingFill;
+use cubecl::tile::stage::{RingFill, RingShape};
 use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage};
 
 /// Bits one load of a register fetch is counted to move, where the widths an operand binds at
@@ -78,6 +78,21 @@ impl FillRegisters {
     /// Registers held at once while the stage is decoded: its lines and what they decode into.
     pub fn decoding(&self) -> usize {
         self.fetched + self.decoded
+    }
+
+    /// 32-bit registers one unit holds for this fill under `ring`: every waiting stage's fetched
+    /// lines and addresses beside what a decoding fill decodes when waiting stages sit in
+    /// registers, or one stage's fetched lines otherwise.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `ring.register_buffer_count() * (self.fetched + self.addresses) + self.decoded`
+    /// when `ring.held` is true, and `self.fetched` when `ring.held` is false.
+    pub fn in_ring(self, ring: RingShape) -> usize {
+        match ring.held {
+            true => ring.register_buffer_count() * (self.fetched + self.addresses) + self.decoded,
+            false => self.fetched,
+        }
     }
 }
 
@@ -456,5 +471,39 @@ mod tests {
         assert_eq!(fill(&[stored.clone(), unfetchable]), RingFill::Unheld);
         let gathered = stored.from_source(OperandSource::Gathered);
         assert_eq!(fill(&[gathered, decoded]), RingFill::Unheld);
+    }
+
+    /// An unheld ring holds only one stage's fetched lines in registers, ignoring waiting stages,
+    /// addresses, and decoded scratch registers.
+    #[test]
+    fn an_unheld_ring_holds_one_stages_fetched_lines() {
+        let fill = FillRegisters {
+            fetched: 8,
+            decoded: 6,
+            addresses: 4,
+        };
+        let ring = RingShape {
+            in_flight: 3,
+            slot_count: 3,
+            held: false,
+        };
+        assert_eq!(fill.in_ring(ring), 8);
+    }
+
+    /// A held ring holds fetched lines and addresses for every waiting stage beside one set of
+    /// decoded registers.
+    #[test]
+    fn a_held_ring_holds_every_waiting_stage_and_one_decoded_set() {
+        let fill = FillRegisters {
+            fetched: 8,
+            decoded: 6,
+            addresses: 4,
+        };
+        let ring = RingShape {
+            in_flight: 3,
+            slot_count: 2,
+            held: true,
+        };
+        assert_eq!(fill.in_ring(ring), 2 * (8 + 4) + 6);
     }
 }

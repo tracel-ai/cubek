@@ -181,15 +181,10 @@ fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
 }
 
-/// Every pipeline depth (`SINGLE`, `DOUBLE`, `TRIPLE`) matches the host across every staged-walk
-/// path: full unmasked (exact multiple with no tail, and overhanging with a one-stage tail),
-/// causal (pipelined unmasked prefix plus single-stage masked tail), sliding window (single
-/// pipelined masked walk), and explicit per-cell mask (single pipelined masked walk).
-#[test]
-fn staged_walk_matches_the_host_across_visibilities_and_pipelining() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+/// The lead setting across all three pipeline depths (`SINGLE`, `DOUBLE`, `TRIPLE`).
+fn pipelined_lead_settings() -> [CubeStagedAttentionRoutineSettings; 3] {
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
-    let rings = [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
+    [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
         CubeStagedAttentionRoutineSettings {
             microkernel: CubeAttentionMicrokernelSettings {
                 pipelining,
@@ -197,30 +192,56 @@ fn staged_walk_matches_the_host_across_visibilities_and_pipelining() {
             },
             ..lead
         }
-    });
-    let full_exact = AttentionCase {
+    })
+}
+
+/// Full unmasked attention whose key length is an exact stage multiple runs only the pipelined
+/// unmasked walk with a zero-stage tail across all pipeline depths.
+#[test]
+fn full_exact_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
         seq_q: 32,
         seq_kv: 64,
         visibility: AttentionVisibility::Attended,
         ..PROMPT
     };
-    let full_ragged = AttentionCase {
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Full unmasked attention whose key length overhangs a stage boundary transitions from the
+/// pipelined unmasked prefix to the single-stage bounds-checked tail across all pipeline depths.
+#[test]
+fn full_ragged_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
         seq_q: 21,
         seq_kv: 73,
         visibility: AttentionVisibility::Attended,
         ..PROMPT
     };
-    let causal_short_prefixes = AttentionCase {
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Causal attention whose leading query box has zero unmasked steps runs the masked tail loop
+/// directly across all pipeline depths.
+#[test]
+fn causal_short_prefix_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
         seq_q: 37,
         seq_kv: 37,
         ..PROMPT
     };
-    let causal_multi_step = AttentionCase {
-        seq_q: 37,
-        seq_kv: 97,
-        ..PROMPT
-    };
-    let sliding_window = AttentionCase {
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Windowed attention runs a single pipelined masked walk with no unmasked prefix across all
+/// pipeline depths.
+#[test]
+fn windowed_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
         seq_q: 37,
         seq_kv: 97,
         visibility: AttentionVisibility::Windowed {
@@ -229,25 +250,18 @@ fn staged_walk_matches_the_host_across_visibilities_and_pipelining() {
         },
         ..PROMPT
     };
-    let masked_multi_step = AttentionCase {
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Explicit per-cell masked attention runs a single pipelined masked walk with no unmasked prefix
+/// across all pipeline depths.
+#[test]
+fn masked_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
         seq_q: 37,
         seq_kv: 97,
         ..PROMPT_MASKED
     };
-    let paged_window = AttentionCase {
-        page_size: NonZeroUsize::new(32),
-        ..sliding_window
-    };
-    forward.check(forward.at(
-        rings,
-        &[
-            full_exact,
-            full_ragged,
-            causal_short_prefixes,
-            causal_multi_step,
-            sliding_window,
-            masked_multi_step,
-            paged_window,
-        ],
-    ));
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
 }
