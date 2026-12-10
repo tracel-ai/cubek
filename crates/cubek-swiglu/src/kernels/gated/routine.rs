@@ -87,12 +87,21 @@ impl CubeStagedGatedProductRoutine {
     ) -> Result<(), Decline> {
         let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
         let microkernel = blueprint.sink;
+        let half_rows = call.half.shape()[0] as u32;
+        let half_cols = call.half.shape()[1] as u32;
+        let amax = call.amax.as_ref().map(|handle| {
+            // SAFETY: caller guarantees `amax` holds at least one 32-bit word for atomic max.
+            unsafe { cubecl::prelude::BufferArg::from_raw_parts(handle.handle.clone(), 1) }
+        });
         CubeStagedTmaStoredMatmulRoutine.dispatch_into_region::<GatedSwigluDestination>(
             &tensors,
             blueprint.product,
             grid,
             |region| GatedSwigluOperand {
                 half: region.half,
+                amax,
+                half_rows,
+                half_cols,
                 product: region.product,
                 microkernel,
             },

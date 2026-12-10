@@ -15,7 +15,7 @@ use cubecl::tile::layout::RuntimeGeometry;
 use cubecl::tile::{Partitioning, Region, Tile, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube, prelude::*, unexpanded};
 use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
-use cubek_std::matmul_dimensions::S;
+use cubek_std::matmul_dimensions::{M, N, S};
 
 /// A product's destination that gates each Region its cubes hand over whole into the half:
 /// `silu` of the gate's role times the up's, at the Region's place in the half.
@@ -25,12 +25,20 @@ use cubek_std::matmul_dimensions::S;
 /// half as a tile over the product's partitioning, which omits the roles.
 pub struct GatedSwigluDestination;
 
-/// [`GatedSwigluDestination`]'s launch argument: the half, and the product's dense geometry and
-/// spec, which the tile no store writes is stated in.
+/// [`GatedSwigluDestination`]'s launch argument: the half, an optional 1-word `Atomic<u32>`
+/// holding the running `f32` bit-pattern of the largest magnitude written to the half, the half's
+/// runtime extents, and the product's dense geometry and spec, which the tile no store writes is
+/// stated in.
 #[derive(CubeType, CubeLaunch)]
 pub struct GatedSwigluArg {
     /// The half the cubes gate their Regions into.
     pub half: TileTensor<'static>,
+    /// Optional 1-word `Atomic<u32>` buffer raised to the largest magnitude written to `half`.
+    pub amax: ComptimeOption<&'static [Atomic<u32>]>,
+    /// Runtime rows of `half`.
+    pub half_rows: u32,
+    /// Runtime columns of `half`.
+    pub half_cols: u32,
     /// The product's extents, one per dimension of its space.
     pub shape: Sequence<u32>,
     /// The product's dense strides, one per dimension of its space.
@@ -51,12 +59,16 @@ pub struct GatedSwigluArg {
     pub microkernel: CubeRegionSwigluMicrokernel,
 }
 
-/// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes, the half
-/// and the gating. `E` is the product's element, the one its box is drained in.
+/// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes, the half,
+/// optional `amax` reduction word, and the gating. `E` is the product's element, the one its box
+/// is drained in.
 #[derive(CubeType)]
 pub struct GatedSwigluServedDestination<E: Numeric> {
     product: Tile,
     half: Tile,
+    amax: ComptimeOption<&'static [Atomic<u32>]>,
+    half_rows: u32,
+    half_cols: u32,
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
@@ -67,6 +79,9 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
 #[derive(CubeType)]
 pub struct GatedSwigluOpenedDestination<E: Numeric> {
     half: Tile,
+    amax: ComptimeOption<&'static [Atomic<u32>]>,
+    half_rows: u32,
+    half_cols: u32,
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
@@ -78,6 +93,10 @@ impl Destination for GatedSwigluDestination {
     type Arg<E: Numeric> = GatedSwigluArg;
     type Served<E: Numeric> = GatedSwigluServedDestination<E>;
 
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "cube macro expands ComptimeOption clone"
+    )]
     fn serve<E: Numeric, V: Size>(
         arg: &mut Self::Arg<E>,
         partitioning: &Partitioning,
@@ -101,6 +120,9 @@ impl Destination for GatedSwigluDestination {
         GatedSwigluServedDestination::<E> {
             product,
             half: arg.half.tile_mut(partitioning),
+            amax: arg.amax.clone(),
+            half_rows: arg.half_rows,
+            half_cols: arg.half_cols,
             microkernel: comptime!(arg.microkernel),
             _box: PhantomData,
         }
@@ -115,9 +137,16 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
         self.product.clone()
     }
 
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "cube macro expands ComptimeOption clone"
+    )]
     fn open(&self, _owner: &Region, _sum: &Tile) -> GatedSwigluOpenedDestination<E> {
         GatedSwigluOpenedDestination::<E> {
             half: self.half.clone(),
+            amax: self.amax.clone(),
+            half_rows: self.half_rows,
+            half_cols: self.half_cols,
             microkernel: comptime!(self.microkernel),
             _box: PhantomData,
         }
@@ -132,14 +161,34 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
     /// `sum`, the box its cube drained whole into shared memory, its gate's role and its up's
     /// gated into the half at the box's place. The cube meets first, so every plane's drain is
     /// visible to every unit that reads it.
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "cube macro expands ComptimeOption clone"
+    )]
     fn consume(&mut self, at: &Region, sum: &Tile) {
         sync_cube();
         let microkernel = comptime!(self.microkernel);
-        microkernel.runtime().swiglu(
-            &sum.restricted(S, 0usize),
-            &sum.restricted(S, 1usize),
-            &self.half.at(at),
-        );
+        let gate = sum.restricted(S, 0usize);
+        let up = sum.restricted(S, 1usize);
+        let out = self.half.at(at);
+        #[comptime]
+        match self.amax.clone() {
+            ComptimeOption::Some(amax) => {
+                microkernel.runtime().swiglu_with_amax(
+                    &gate,
+                    &up,
+                    &out,
+                    amax,
+                    at.origin(M),
+                    at.origin(N),
+                    self.half_rows as usize,
+                    self.half_cols as usize,
+                );
+            }
+            ComptimeOption::None => {
+                microkernel.runtime().swiglu(&gate, &up, &out);
+            }
+        }
     }
 
     /// The cube meets again, so nothing writes the box before every unit has read it.
@@ -149,9 +198,13 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
 }
 
 /// What [`GatedSwigluDestination`] launches from: the half bound under the product's launcher,
-/// what the product derived for its own output, and the cube's gating.
+/// optional `amax` buffer, the half's runtime extents, what the product derived for its own
+/// output, and the cube's gating.
 pub struct GatedSwigluOperand {
     pub half: TileTensorLaunch,
+    pub amax: Option<BufferArg>,
+    pub half_rows: u32,
+    pub half_cols: u32,
     pub product: Unbound,
     pub microkernel: CubeRegionSwigluMicrokernel,
 }
@@ -168,6 +221,9 @@ impl DestinationLaunch for GatedSwigluDestination {
         let elements = geometry.shape().iter().product::<usize>();
         GatedSwigluArgLaunch::new(
             operand.half,
+            operand.amax.into(),
+            operand.half_rows,
+            operand.half_cols,
             geometry.shape().iter().map(|&e| e as u32).collect(),
             geometry.strides().iter().map(|&s| s as u32).collect(),
             elements as u32,

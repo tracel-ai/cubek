@@ -19,10 +19,15 @@ pub const GATED_CALL_MISSTATED: Decline = Decline::Broken {
 /// One gated product as a launch reads it: the plain product's call, whose `destination` is
 /// `None`, over a weight whose columns hold a gate and an up in pairs, and the half it writes,
 /// `[rows, n / 2]` in the call's output element.
+///
+/// When `amax` is `Some`, it names a 1-word `u32` buffer (initialized to `0`, the bit-pattern of
+/// `0.0f32`) that each cube atomically raises to the bit-pattern of the largest magnitude written
+/// to `half`.
 #[derive(Clone)]
 pub struct GatedProductCall {
     pub product: MatmulCall,
     pub half: TensorHandle,
+    pub amax: Option<TensorHandle>,
 }
 
 impl GatedProductCall {
@@ -30,7 +35,10 @@ impl GatedProductCall {
     pub fn key(&self) -> GatedProductKey {
         GatedProductKey {
             product: self.product.key(),
-            sink: GatedSink::Swiglu,
+            sink: match self.amax.is_some() {
+                true => GatedSink::SwigluAmax,
+                false => GatedSink::Swiglu,
+            },
         }
     }
 
