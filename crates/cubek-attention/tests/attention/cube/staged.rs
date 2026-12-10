@@ -12,9 +12,11 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS,
-    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    AttentionCase, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PER_TENSOR,
 };
+use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
 /// The cube staged routine's lead on every prompt case.
 #[test]
@@ -177,4 +179,75 @@ fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
 fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// Every pipeline depth (`SINGLE`, `DOUBLE`, `TRIPLE`) matches the host across every staged-walk
+/// path: full unmasked (exact multiple with no tail, and overhanging with a one-stage tail),
+/// causal (pipelined unmasked prefix plus single-stage masked tail), sliding window (single
+/// pipelined masked walk), and explicit per-cell mask (single pipelined masked walk).
+#[test]
+fn staged_walk_matches_the_host_across_visibilities_and_pipelining() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+    let rings = [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
+        CubeStagedAttentionRoutineSettings {
+            microkernel: CubeAttentionMicrokernelSettings {
+                pipelining,
+                ..lead.microkernel
+            },
+            ..lead
+        }
+    });
+    let full_exact = AttentionCase {
+        seq_q: 32,
+        seq_kv: 64,
+        visibility: AttentionVisibility::Attended,
+        ..PROMPT
+    };
+    let full_ragged = AttentionCase {
+        seq_q: 21,
+        seq_kv: 73,
+        visibility: AttentionVisibility::Attended,
+        ..PROMPT
+    };
+    let causal_short_prefixes = AttentionCase {
+        seq_q: 37,
+        seq_kv: 37,
+        ..PROMPT
+    };
+    let causal_multi_step = AttentionCase {
+        seq_q: 37,
+        seq_kv: 97,
+        ..PROMPT
+    };
+    let sliding_window = AttentionCase {
+        seq_q: 37,
+        seq_kv: 97,
+        visibility: AttentionVisibility::Windowed {
+            queries: QueryPlacement::Last,
+            window: NonZeroUsize::new(29).unwrap(),
+        },
+        ..PROMPT
+    };
+    let masked_multi_step = AttentionCase {
+        seq_q: 37,
+        seq_kv: 97,
+        ..PROMPT_MASKED
+    };
+    let paged_window = AttentionCase {
+        page_size: NonZeroUsize::new(32),
+        ..sliding_window
+    };
+    forward.check(forward.at(
+        rings,
+        &[
+            full_exact,
+            full_ragged,
+            causal_short_prefixes,
+            causal_multi_step,
+            sliding_window,
+            masked_multi_step,
+            paged_window,
+        ],
+    ));
 }

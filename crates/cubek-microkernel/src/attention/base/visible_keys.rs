@@ -156,6 +156,7 @@ impl VisibleKeys {
             unmasked: Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
                 .tile_in::<E>(partitioning),
             seen_by_all: self.seen_by_all(region),
+            has_unmasked: self.has_unmasked(),
         }
     }
 
@@ -167,7 +168,8 @@ impl VisibleKeys {
         // sees below its reach.
         let reach = region.origin(Q) + 1 + self.queries_end as usize;
         let mut seen = self.seen_below(reach);
-        if comptime!(self.visibility.window().is_some() || self.mask.is_some()) {
+        let has_unmasked = self.has_unmasked();
+        if comptime!(!has_unmasked) {
             seen = 0;
         }
         seen
@@ -230,6 +232,11 @@ impl VisibleKeys {
 
 #[cube]
 impl VisibleKeys {
+    /// Whether any step can be unmasked: true when neither a window nor a mask hides keys.
+    fn has_unmasked(&self) -> comptime_type!(bool) {
+        comptime!(self.visibility.window().is_none() && self.mask.is_none())
+    }
+
     /// Count of `keys_per_step`-wide key steps visible to the last of the first `region_queries`
     /// queries of `region`.
     fn visible_steps(
@@ -363,6 +370,10 @@ pub struct StepBias {
     pub masked: Tile,
     pub unmasked: Tile,
     pub seen_by_all: usize,
+    /// Whether any step of the walk can be unmasked: false under a window or a mask, which hide
+    /// keys a count from the first does not say.
+    #[cube(comptime)]
+    pub has_unmasked: bool,
 }
 
 #[cube]
@@ -373,6 +384,7 @@ impl StepBias {
             masked: self.masked.at(region),
             unmasked: self.unmasked.at(region),
             seen_by_all: self.seen_by_all,
+            has_unmasked: comptime!(self.has_unmasked),
         }
     }
 

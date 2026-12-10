@@ -13,7 +13,8 @@ use cubecl::tile::stage::{RingRoom, RingShape};
 use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
-    CubePlanes, KernelEstimate, Microkernel, OperandSource, RingLayout, StagedOperand,
+    CubePlanes, FillRegisters, KernelEstimate, Microkernel, OperandSource, RingLayout,
+    StagedOperand,
 };
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
@@ -357,12 +358,40 @@ impl Microkernel for CubeAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.plane.estimate(item, cube_space, planes, estimate);
+        if let Some(work) = estimate.work.as_mut() {
+            work.registers += self.fill_registers(item, planes);
+        }
         self.staging(item).count(item, cube_space, estimate);
         self.count_shared(estimate);
     }
 }
 
 impl CubeAttentionMicrokernel {
+    /// 32-bit registers one unit of `planes` holds while filling its share of a stage of keys and
+    /// values ([`StagedOperand::fill_registers`]): none where its planes read global memory
+    /// directly or where an engine moves memory to memory. With waiting stages held in registers
+    /// (`ring.held`), every waiting stage holds its fetched lines and their addresses beside what
+    /// a decoding fill decodes; otherwise one stage's fetched lines are live while the fill runs.
+    fn fill_registers(&self, item: &AttentionWorkItem, planes: CubePlanes) -> u32 {
+        if self.plane.reads() != CubePlaneReads::Stage {
+            return 0;
+        }
+        let units = planes.count * planes.width;
+        let fill = self
+            .served(item)
+            .stage(self.seq_kv(), self.cache_order())
+            .into_iter()
+            .map(|operand| operand.filled_by(self.engine).fill_registers(units))
+            .fold(FillRegisters::default(), FillRegisters::beside);
+        let held = match self.ring.held {
+            true => {
+                self.ring.register_buffer_count() * (fill.fetched + fill.addresses) + fill.decoded
+            }
+            false => fill.fetched,
+        };
+        held as u32
+    }
+
     /// Set the shared-memory traffic of `estimate`'s staging where the cube stages its keys and
     /// values: it writes every one of them once, and each group of planes holding different rows
     /// reads all of them. Where it stages its query too, it writes its box of it once before the
@@ -401,7 +430,89 @@ impl AttentionMicrokernel for CubeAttentionMicrokernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention::AttentionReading;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::stage::Pipelining;
     use cubek_std::devices;
+    use cubek_std::microkernel::CubeFootprint;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn offering_f16(hw: Hardware, edge: u32) -> Hardware {
+        devices::offering_cmma(
+            hw,
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: edge,
+                n: edge,
+                k: edge,
+            }],
+        )
+    }
+
+    fn f16_item() -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        }
+    }
+
+    fn estimate_registers(
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        settings: &CubeAttentionMicrokernelSettings,
+    ) -> (u32, u32, CubeAttentionMicrokernel) {
+        let microkernel = CubeAttentionMicrokernel::best(hw, item, settings)
+            .expect("the device runs this attention microkernel");
+        let planes = CubePlanes {
+            count: microkernel.layout().planes(),
+            width: microkernel.units,
+        };
+        let cube_space = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (G, microkernel.heads),
+            (Q, microkernel.seq_q()),
+            (S, 512),
+            (D, item.head_dim),
+            (DV, item.val_dim),
+        ]);
+        let empty = || KernelEstimate {
+            cubes: Some(1),
+            cube: CubeFootprint {
+                units: (planes.count * planes.width) as u32,
+                shared_memory: 0,
+            },
+            demand: None,
+            staging: None,
+            work: None,
+        };
+        let mut plane_only = empty();
+        microkernel
+            .plane
+            .estimate(item, &cube_space, planes, &mut plane_only);
+        let mut total = empty();
+        microkernel.estimate(item, &cube_space, planes, &mut total);
+        (
+            plane_only.work.expect("plane sets work").registers,
+            total.work.expect("cube sets work").registers,
+            microkernel,
+        )
+    }
 
     /// The settings list each setting once on every device stub: a race never measures the same
     /// candidate twice, which merging the rings that differed only in where a waiting stage sat
@@ -424,5 +535,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// On a device whose units fill every stage, `estimate` counts one stage's fetched lines for a
+    /// single-stage ring and every waiting stage's fetched lines and addresses for a held ring.
+    #[test]
+    fn a_unit_filled_stage_counts_its_fill_registers() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = f16_item();
+        let lead = CubeAttentionMicrokernelSettings::FRAGMENT;
+        let at = |pipelining| {
+            estimate_registers(
+                &hw,
+                &item,
+                &CubeAttentionMicrokernelSettings { pipelining, ..lead },
+            )
+        };
+        let (plane_single, total_single, mk_single) = at(Pipelining::SINGLE);
+        let (plane_double, total_double, mk_double) = at(Pipelining::DOUBLE);
+        let (plane_triple, total_triple, mk_triple) = at(Pipelining::TRIPLE);
+
+        assert_eq!(mk_single.engine, CopyEngine::Units);
+        assert!(!mk_single.ring.held);
+        assert!(mk_double.ring.held);
+        assert!(mk_triple.ring.held);
+
+        let units = mk_single.layout().planes() * mk_single.units;
+        let fill = mk_single
+            .served(&item)
+            .stage(mk_single.seq_kv(), mk_single.cache_order())
+            .into_iter()
+            .map(|operand| operand.filled_by(CopyEngine::Units).fill_registers(units))
+            .fold(FillRegisters::default(), FillRegisters::beside);
+
+        assert_eq!(total_single - plane_single, fill.fetched as u32);
+        assert_eq!(
+            total_double - plane_double,
+            (fill.fetched + fill.addresses + fill.decoded) as u32
+        );
+        assert_eq!(
+            total_triple - plane_triple,
+            (2 * (fill.fetched + fill.addresses) + fill.decoded) as u32
+        );
+        assert!(total_single < total_double && total_double < total_triple);
+    }
+
+    /// On a device whose copy engine fills stages memory-to-memory, `count_fill` adds no unit
+    /// registers at any pipeline depth.
+    #[test]
+    fn an_async_copy_stage_adds_no_fill_registers() {
+        let item = f16_item();
+        let lead = CubeAttentionMicrokernelSettings::FRAGMENT;
+        for hw in [
+            offering_f16(devices::h100(), 16),
+            offering_f16(devices::rtx_pro_6000(), 16),
+        ] {
+            for pipelining in [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE] {
+                let (plane, total, microkernel) = estimate_registers(
+                    &hw,
+                    &item,
+                    &CubeAttentionMicrokernelSettings { pipelining, ..lead },
+                );
+                assert_eq!(microkernel.engine, CopyEngine::AsyncCopy);
+                assert_eq!(total, plane, "{pipelining}");
+            }
+        }
+    }
+
+    /// Planes reading global memory directly stage nothing and add no fill registers.
+    #[test]
+    fn an_unstaged_shuffle_adds_no_fill_registers() {
+        let hw = devices::strix_halo();
+        let item = f16_item();
+        let (plane, total, _) =
+            estimate_registers(&hw, &item, &CubeAttentionMicrokernelSettings::SHUFFLE);
+        assert_eq!(total, plane);
     }
 }

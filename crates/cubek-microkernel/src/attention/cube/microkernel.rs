@@ -11,8 +11,18 @@ use crate::split_keys_merge::plane::{
 };
 use crate::split_keys_merge::{SlotBox, SlotShape};
 use cubecl::tile::layout::PageEntry;
+use cubecl::tile::stage::OperandPair;
 use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
+
+/// The single slot reused by the unpipelined trailing masked walk.
+const TAIL_SLOT: usize = 0;
+
+/// Step offset for walks that start at the first step of their range.
+const FIRST_STEP_OFFSET: usize = 0;
+
+/// Single-cube turn count for walks that step every stage in order.
+const SINGLE_TURN_COUNT: usize = 1;
 
 /// A cube's planes, fragments or shuffles, as the cube leaves their rows in slots once the walk
 /// ends.
@@ -97,13 +107,15 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     #[comptime] microkernel: CubeAttentionMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
-    let unmasked = bias.unmasked_steps(0, steps, microkernel.seq_kv(), 1usize);
-
     // The keys and values are cut to the attended keys from the first: every stage but the walk's
     // last lies inside them, and fills unchecked.
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
-        ComptimeOption::new_Some(cube.walk().over_run(S).range(0, unmasked)),
-        cube.walk().over_run(S).range(unmasked, steps - unmasked),
+        || cube.walk().over_run(S),
+        FIRST_STEP_OFFSET,
+        FIRST_STEP_OFFSET,
+        steps,
+        microkernel.seq_kv(),
+        SINGLE_TURN_COUNT,
         out,
         query,
         key,
@@ -296,10 +308,13 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     // bias. A step of the walk is a region of the keys, a page of steps where the keys are paged.
     let run = partitioning.walk();
     let first = run.region(0).origin(S) / microkernel.region_keys();
-    let unmasked = bias.unmasked_steps(first, steps, microkernel.region_keys(), splits);
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
-        ComptimeOption::new_Some(partitioning.walk().range(0, unmasked)),
-        partitioning.walk().range(unmasked, steps - unmasked),
+        || partitioning.walk(),
+        FIRST_STEP_OFFSET,
+        first,
+        steps,
+        microkernel.region_keys(),
+        splits,
         out,
         query,
         key,
@@ -365,14 +380,15 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     #[comptime] storage: StageStorage,
 ) {
     let value_dim = comptime!(out.space().extent(DV));
-    let unmasked = bias.unmasked_steps(first, steps, microkernel.seq_kv(), 1usize);
 
     // Every stage but the box's last lies inside the attended keys, and fills unchecked.
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
-        ComptimeOption::new_Some(cube.walk().over_run(S).range(first, unmasked)),
-        cube.walk()
-            .over_run(S)
-            .range(first + unmasked, steps - unmasked),
+        || cube.walk().over_run(S),
+        first,
+        first,
+        steps,
+        microkernel.seq_kv(),
+        SINGLE_TURN_COUNT,
         out,
         query,
         key,
@@ -465,13 +481,18 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
 /// planes leave their rows in.
 #[cube]
 impl CubeAttentionMicrokernel {
-    /// A cube's planes over the steps of keys it takes, those every row sees whole in `unmasked`,
-    /// where the caller has them, and the rest in `walk`, which follows: its query staged once, its
-    /// keys and values a stage at a time through the ring for every plane, as they are stored,
-    /// each plane taking its part of every stage into its rows of one head with the plane fragment
-    /// microkernel. Returns the planes' rows as the walk leaves them, the keys' per-tensor scale
-    /// on the score the softmax reads ([`StagedCache`](crate::attention::plane::StagedCache)), for
-    /// the level above to end.
+    /// A cube's planes over `steps` steps of `make_walk()` starting at `walk_start` (global step
+    /// `first`, taking turns every `in_turns` over `region_keys`-wide steps): its query staged
+    /// once, its keys and values a stage at a time through the ring for every plane, as they are
+    /// stored, each plane taking its part of every stage into its rows of one head with the plane
+    /// fragment microkernel. Returns the planes' rows as the walk leaves them, the keys'
+    /// per-tensor scale on the score the softmax reads
+    /// ([`StagedCache`](crate::attention::plane::StagedCache)), for the level above to end.
+    ///
+    /// When `bias.has_unmasked` holds, the unmasked prefix runs pipelined through `stages.walk`
+    /// and the short boundary tail runs one stage at a time through [`TAIL_SLOT`], avoiding a
+    /// second pipelined schedule and its duplicate step body and register buffers. Otherwise
+    /// (under a window or per-cell mask), the whole walk carries `bias.masked` and runs pipelined.
     ///
     /// `out` and `query`, which span no key, are windowed to the cube's box; `key`, `value` and
     /// `bias` are read at the walk's regions, each stage of them held as `storage`, the unmasked
@@ -479,8 +500,12 @@ impl CubeAttentionMicrokernel {
     /// planes each on their own `sync_plane`.
     #[allow(clippy::too_many_arguments)]
     fn staged_walk<EA: Float, EV: Float>(
-        unmasked: ComptimeOption<Walk>,
-        walk: Walk,
+        make_walk: impl Fn() -> Walk,
+        walk_start: usize,
+        first: usize,
+        steps: usize,
+        #[comptime] region_keys: usize,
+        #[comptime] in_turns: usize,
         out: &Tile,
         query: &Tile,
         key: &Tile,
@@ -490,6 +515,7 @@ impl CubeAttentionMicrokernel {
         #[comptime] microkernel: Self,
         #[comptime] storage: StageStorage,
     ) -> PlaneFragmentAttention<EA, EV> {
+        let walk = make_walk();
         let mut planes = match microkernel.plane {
             CubeAttentionPlane::Fragment(plane) => {
                 // Staged once for every plane, laid out as the stages of keys and values are.
@@ -525,30 +551,29 @@ impl CubeAttentionMicrokernel {
             decoded,
         );
 
-        // The steps every row sees whole come first and take no bias, the visibility costing their
-        // scores nothing; the rest take the visibility's. Two walks of the one ring, so neither
-        // step carries the other's bias.
-        #[comptime]
-        match unmasked {
-            ComptimeOption::Some(unmasked) => {
-                stages.walk(unmasked, |slot, stage| {
-                    slot.consume(|key, value| {
-                        for plane in stage {
-                            planes.step(&plane, key, value, &bias.unmasked, scale);
-                        }
-                    });
-                });
-            }
-            ComptimeOption::None => {}
+        if comptime!(bias.has_unmasked) {
+            Self::walk_unmasked_then_tail::<EA, EV>(
+                &mut stages,
+                walk,
+                make_walk(),
+                walk_start,
+                first,
+                steps,
+                region_keys,
+                in_turns,
+                &mut planes,
+                bias,
+                scale,
+            );
+        } else {
+            Self::walk_pipelined::<EA, EV>(
+                &mut stages,
+                walk.range(walk_start, steps),
+                &mut planes,
+                &bias.masked,
+                scale,
+            );
         }
-
-        stages.walk(walk, |slot, stage| {
-            slot.consume(|key, value| {
-                for plane in stage {
-                    planes.step(&plane, key, value, &bias.masked, scale);
-                }
-            });
-        });
 
         // Nothing reads a stage once the walk is over: what the cube declares after it takes their
         // bytes, once every unit is past its last read
@@ -557,6 +582,75 @@ impl CubeAttentionMicrokernel {
         sync_cube();
 
         planes
+    }
+
+    /// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_unmasked_then_tail<EA: Float, EV: Float>(
+        stages: &mut Stages<OperandPair>,
+        unmasked_walk: Walk,
+        tail_walk: Walk,
+        walk_start: usize,
+        first: usize,
+        steps: usize,
+        #[comptime] region_keys: usize,
+        #[comptime] in_turns: usize,
+        planes: &mut PlaneFragmentAttention<EA, EV>,
+        bias: &StepBias,
+        scale: EA,
+    ) {
+        let unmasked = bias.unmasked_steps(first, steps, region_keys, in_turns);
+        Self::walk_pipelined::<EA, EV>(
+            stages,
+            unmasked_walk.range(walk_start, unmasked),
+            planes,
+            &bias.unmasked,
+            scale,
+        );
+        Self::walk_tail::<EA, EV>(
+            stages,
+            tail_walk.range(walk_start + unmasked, steps - unmasked),
+            planes,
+            &bias.masked,
+            scale,
+        );
+    }
+
+    /// Walk `walk` through the pipelined ring, summing each stage's scores with `bias`.
+    fn walk_pipelined<EA: Float, EV: Float>(
+        stages: &mut Stages<OperandPair>,
+        walk: Walk,
+        planes: &mut PlaneFragmentAttention<EA, EV>,
+        bias: &Tile,
+        scale: EA,
+    ) {
+        stages.walk(walk, |slot, stage| {
+            slot.consume(|key, value| {
+                for plane in stage {
+                    planes.step(&plane, key, value, bias, scale);
+                }
+            });
+        });
+    }
+
+    /// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
+    /// boundary tail emits a single step body and allocates no second set of prefetch buffers.
+    fn walk_tail<EA: Float, EV: Float>(
+        stages: &mut Stages<OperandPair>,
+        walk: Walk,
+        planes: &mut PlaneFragmentAttention<EA, EV>,
+        bias: &Tile,
+        scale: EA,
+    ) {
+        for stage in walk {
+            stages.fill(TAIL_SLOT, &stage);
+            stages.slot_mut(TAIL_SLOT).publish();
+            stages.consume(TAIL_SLOT, &stage, |key, value| {
+                for plane in &stage {
+                    planes.step(&plane, key, value, bias, scale);
+                }
+            });
+        }
     }
 
     /// Every plane's rows of `cube` normalized and written into `out`, `cube`'s window of the
