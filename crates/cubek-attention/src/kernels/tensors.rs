@@ -20,6 +20,7 @@ use cubecl::tile::{
     Dimension, Indexing, Launcher, Projection, TileSpec, TileTensorLaunch,
     launch::Grid as LaunchGrid,
 };
+use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use cubek_microkernel::attention::{
@@ -437,6 +438,10 @@ impl AttentionTensors {
     /// along is read at stride zero, so a logit a head shares is never copied; an element other
     /// than f32 is converted once, here.
     ///
+    /// # Assumptions
+    ///
+    /// - Every logit is finite: an infinite or NaN logit is not handled.
+    ///
     /// # Guarantees
     ///
     /// - With `m` the max, `l` the sum and `o` the unnormalized output of a query's scores, and
@@ -459,32 +464,25 @@ impl AttentionTensors {
         if !sinks.runs_on(&self.client) {
             return Err(ELEMENT_NOT_ON_DEVICE);
         }
-        if sinks.shape().as_slice() != self.query_rows().as_slice() {
+        if *sinks.shape() != self.query_rows() {
             return Err(ATTENTION_SINKS_UNREAD);
         }
         let sinks = match sinks.elem == AttentionRoutineProblem::SUM {
             true => sinks,
             false => converted(&self.client, &sinks, AttentionRoutineProblem::SUM),
         };
-        let (shape, strides) = (&sinks.binding.shape, &sinks.binding.strides);
-        // Along the batch, the heads and the queries as the output is, a last dim one wide.
-        let widened = match &self.query_runs {
-            None => Metadata::new(
-                [shape[0], shape[1], shape[2], 1],
-                [strides[0], strides[1], strides[2], 1],
-            ),
-            Some((ends, _)) => Metadata::new(
-                [ends.shape()[0], shape[1], shape[0], 1],
-                [0, strides[1], strides[0], 1],
-            ),
+        // A last dim one wide, as the logsumexp is viewed.
+        let rank = sinks.shape().rank();
+        let mut shape = sinks.binding.shape[..rank].to_vec();
+        let mut strides = sinks.binding.strides[..rank].to_vec();
+        shape.push(1);
+        strides.push(1);
+        let widened = sinks.viewed(Metadata::new(shape, strides));
+        let rows = match &self.query_runs {
+            None => widened,
+            Some((ends, _)) => Self::end_to_end(widened, ends)?,
         };
-        let heads = widened.shape[1];
-        let group = heads / self.kv.num_kv_heads();
-        let view = self
-            .dimension
-            .view(&sinks.viewed(widened), group, [0, 1, 2, 3]);
-        let (shape, strides) = (&view.binding.shape, &view.binding.strides);
-        self.sinks = Some(view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec())));
+        self.sinks = Some(self.query_row_view(rows));
         Ok(self)
     }
 
@@ -513,10 +511,7 @@ impl AttentionTensors {
             [batch, heads, queries, 1],
             [strides[0], strides[1], strides[2], 1],
         ));
-        let group = heads / self.kv.num_kv_heads();
-        let view = self.dimension.view(&widened, group, [0, 1, 2, 3]);
-        let (shape, strides) = (&view.binding.shape, &view.binding.strides);
-        let view = view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()));
+        let view = self.query_row_view(widened);
         self.logsumexp = Some((handle, view));
         Ok(self)
     }
@@ -1130,12 +1125,21 @@ impl AttentionTensors {
 
     /// The extents a tensor with a cell for each query of each head leads with: `[b, h, q]`, or
     /// `[Σ q_b, h]` where the queries lie end to end, as the output lays them.
-    fn query_rows(&self) -> Vec<usize> {
+    fn query_rows(&self) -> Shape {
         let out = self.out.shape();
         match self.query_runs {
-            None => vec![out[0], out[2], out[1]],
-            Some(_) => vec![out[0], out[1]],
+            None => [out[0], out[2], out[1]].into(),
+            Some(_) => [out[0], out[1]].into(),
         }
+    }
+
+    /// `rows`, `[b, h, q, 1]` or `[ends, h, Σ q_b, 1]` where the queries lie end to end, viewed
+    /// along the query dimension as the output is, left as four dims.
+    fn query_row_view(&self, rows: PlainTensor) -> PlainTensor {
+        let group = rows.shape()[1] / self.kv.num_kv_heads();
+        let view = self.dimension.view(&rows, group, [0, 1, 2, 3]);
+        let (shape, strides) = (&view.binding.shape, &view.binding.strides);
+        view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()))
     }
 
     /// Whether `table` holds a row of at least one cell for each query of each head: `[b, h, q, ·]`,
@@ -1556,31 +1560,29 @@ mod tests {
         assert!(attend_causal().with_sinks(sinks).is_ok());
     }
 
+    /// Other heads, other queries, another rank, and a sequence over packed queries.
     #[test]
-    fn sinks_of_other_heads_decline() {
-        let sinks = zeros(&[1, 2, 3], f32::elem_type_native());
+    fn sinks_of_another_shape_decline() {
+        let shapes: [(bool, &[usize]); 4] = [
+            (false, &[1, 2, 3]),
+            (false, &[1, 4, 2]),
+            (false, &[1, 4, 3, 1]),
+            (true, &[2, 4, 1]),
+        ];
 
-        let declined = attend_causal().with_sinks(sinks).err();
+        for (packed, shape) in shapes {
+            let tensors = match packed {
+                true => attend_packed_queries(zeros(&[2], u32::elem_type_native()))
+                    .expect("an attention"),
+                false => attend_causal(),
+            };
 
-        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
-    }
+            let declined = tensors
+                .with_sinks(zeros(shape, f32::elem_type_native()))
+                .err();
 
-    #[test]
-    fn sinks_of_other_queries_decline() {
-        let sinks = zeros(&[1, 4, 2], f32::elem_type_native());
-
-        let declined = attend_causal().with_sinks(sinks).err();
-
-        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
-    }
-
-    #[test]
-    fn sinks_of_another_rank_decline() {
-        let sinks = zeros(&[1, 4, 3, 1], f32::elem_type_native());
-
-        let declined = attend_causal().with_sinks(sinks).err();
-
-        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+            assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD), "{shape:?}");
+        }
     }
 
     #[test]
@@ -1601,18 +1603,6 @@ mod tests {
         let sinks = zeros(&[2, 4], f32::elem_type_native());
 
         assert!(tensors.with_sinks(sinks).is_ok());
-    }
-
-    #[test]
-    fn sinks_over_packed_queries_a_sequence_decline() {
-        let ends = zeros(&[2], u32::elem_type_native());
-        let tensors = attend_packed_queries(ends).expect("an attention");
-
-        let declined = tensors
-            .with_sinks(zeros(&[2, 4, 1], f32::elem_type_native()))
-            .err();
-
-        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
     }
 
     /// Two sequences' two queries end to end, over their float keys and values.
