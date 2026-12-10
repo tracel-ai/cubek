@@ -5,7 +5,8 @@ use cubek_attention::kernels::HypercubeStreamFragmentAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT_WIDE, PROMPT_WIDE_SINKS, PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_FP8_SINKS, PROMPTS_WIDE_PAGED_SINKS, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The routine's lead on every prompt case.
@@ -44,4 +45,24 @@ fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
 fn the_hypercube_stream_routine_adds_a_distance_bias() {
     let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
     forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+}
+
+/// The routine's lead taking in a logit with no value a row: a run holding a box whole takes it in
+/// as the cube routine does, and the last run of a box several share takes it in once, after the
+/// merge of their slots.
+#[test]
+fn the_hypercube_stream_routine_takes_in_sinks() {
+    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_SINKS));
+}
+
+/// Every setting the routine lists taking in a logit a row at a model's head dim, over every FP8
+/// cache and a paged cache at its lead: the settings that cut a box's keys into several runs merge
+/// them.
+#[test]
+fn every_hypercube_stream_setting_takes_in_sinks() {
+    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    forward.check(forward.at_every_setting(&[PROMPT_WIDE_SINKS]));
+    forward.check(forward.at_its_lead(&PROMPTS_WIDE_FP8_SINKS));
+    forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_SINKS));
 }

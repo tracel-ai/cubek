@@ -70,6 +70,8 @@ pub(crate) mod tests {
         paged: bool,
         /// The extent of a distance bias over the packed queries, where the case has one.
         distance_extent: Option<usize>,
+        /// Whether each packed query takes in a logit with no value.
+        sinks: bool,
     }
 
     const BASE: Case = Case {
@@ -80,6 +82,7 @@ pub(crate) mod tests {
         window: None,
         paged: false,
         distance_extent: None,
+        sinks: false,
     };
 
     /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
@@ -122,8 +125,16 @@ pub(crate) mod tests {
         AttentionQueries,
         KvSource,
         AttentionScoring,
-        Option<PlainTensor>,
+        Terms,
     ) -> Option<TensorHandle>;
+
+    /// The tensors that add to a launch's scores: a distance bias and the logits of sinks, where
+    /// the case has them.
+    #[derive(Default)]
+    struct Terms {
+        distance_bias: Option<PlainTensor>,
+        sinks: Option<PlainTensor>,
+    }
 
     /// Positions a distance bias reaches back over in the cases that have one: fewer than the
     /// longest sequence's queries, so the last rows read past the table.
@@ -135,6 +146,29 @@ pub(crate) mod tests {
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
         let failures = failures_of(&CASES);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The same taking in a logit with no value a query, laid over the packed queries as
+    /// `[Σ q, h]`: each run reads the logits of its own queries, which the launch of its sequence
+    /// alone reads as `[1, h, q]`.
+    #[test]
+    fn packed_queries_with_sinks_match_a_launch_per_sequence() {
+        let failures = failures_of(&CASES.map(|case| Case {
+            sinks: true,
+            ..case
+        }));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The same under a distance bias and a logit a query together.
+    #[test]
+    fn packed_queries_with_a_distance_bias_and_sinks_match_a_launch_per_sequence() {
+        let failures = failures_of(&CASES.map(|case| Case {
+            distance_extent: Some(DISTANCE_EXTENT),
+            sinks: true,
+            ..case
+        }));
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
@@ -153,24 +187,24 @@ pub(crate) mod tests {
     /// What each cube routine writes for `cases` that differs from a launch per sequence.
     fn failures_of(cases: &[Case]) -> Vec<String> {
         let launches: [(&str, Launch); 2] = [
-            ("cube staged", &|client, queries, kv, scoring, bias| {
+            ("cube staged", &|client, queries, kv, scoring, terms| {
                 lead(
                     DirectAttention(CubeStagedAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
-                    bias,
+                    terms,
                 )
             }),
-            ("cube shuffle", &|client, queries, kv, scoring, bias| {
+            ("cube shuffle", &|client, queries, kv, scoring, terms| {
                 lead(
                     DirectAttention(CubeShuffleAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
-                    bias,
+                    terms,
                 )
             }),
         ];
@@ -192,14 +226,20 @@ pub(crate) mod tests {
         queries: AttentionQueries,
         kv: KvSource,
         scoring: AttentionScoring,
-        distance_bias: Option<PlainTensor>,
+        terms: Terms,
     ) -> Option<TensorHandle> {
         let tensors = AttentionTensors::attention(client, queries, kv, scoring)
             .expect("the case's tensors are verified");
-        let tensors = match distance_bias {
+        let tensors = match terms.distance_bias {
             Some(table) => tensors
                 .with_distance_bias(table)
                 .expect("the table is a row of distances a query"),
+            None => tensors,
+        };
+        let tensors = match terms.sinks {
+            Some(logits) => tensors
+                .with_sinks(logits)
+                .expect("the logits are one a query"),
             None => tensors,
         };
         match launch.launch_lead_on(&Hardware::from_client(client), tensors) {
@@ -341,12 +381,34 @@ pub(crate) mod tests {
             }
             tensor(&[total, HEAD_COUNT, extent], f32::elem_type_native(), cells)
         });
+        // A logit different from its neighbours' in both dimensions, by the packed query it joins.
+        let logit = |query: usize, head: usize| ((3 * query + 5 * head) % 11) as f32 / 4. - 1.;
+        // The sequence's logits `[1, h, q]`, where its queries are the packed ones from `first`.
+        let own_logits = |first: usize, count: usize| {
+            case.sinks.then(|| {
+                let mut cells = Vec::with_capacity(HEAD_COUNT * count);
+                for head in 0..HEAD_COUNT {
+                    cells.extend((first..first + count).map(|query| logit(query, head)));
+                }
+                tensor(&[1, HEAD_COUNT, count], f32::elem_type_native(), cells)
+            })
+        };
+        let packed_logits = case.sinks.then(|| {
+            let mut cells = Vec::with_capacity(total * HEAD_COUNT);
+            for query in 0..total {
+                cells.extend((0..HEAD_COUNT).map(|head| logit(query, head)));
+            }
+            tensor(&[total, HEAD_COUNT], f32::elem_type_native(), cells)
+        });
         let out = launch(
             &client,
             packed,
             cache(&keys, &cached_values, sequences),
             scoring,
-            packed_table,
+            Terms {
+                distance_bias: packed_table,
+                sinks: packed_logits,
+            },
         )?;
         let packed = HostData::from_tensor_handle(&client, out, HostDataType::F32);
 
@@ -370,7 +432,11 @@ pub(crate) mod tests {
                 lengths: lengths(&case.lengths[sequence..=sequence]),
             };
             let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-            let out = launch(&client, dense, kv, scoring, own_table(start, count))
+            let terms = Terms {
+                distance_bias: own_table(start, count),
+                sinks: own_logits(start, count),
+            };
+            let out = launch(&client, dense, kv, scoring, terms)
                 .expect("what reads packed queries reads dense ones");
             let dense = HostData::from_tensor_handle(&client, out, HostDataType::F32);
             for query in 0..count {
@@ -481,7 +547,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
-                    None,
+                    Terms::default(),
                 )
             }),
             ("cube shuffle", &|queries| {
@@ -491,7 +557,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
-                    None,
+                    Terms::default(),
                 )
             }),
         ];

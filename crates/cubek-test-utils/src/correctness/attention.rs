@@ -41,6 +41,32 @@ impl HostAttention {
         value: impl Fn(usize, usize) -> f64,
         val_dim: usize,
     ) -> Vec<f64> {
+        self.attend_over(query, seen, key, value, val_dim, None)
+    }
+
+    /// [`attend`](Self::attend) with one more score, `sink`, which holds a value of zero: it takes
+    /// its share of the softmax and gives none of it to the output.
+    pub fn attend_with_sink(
+        &self,
+        query: &[f64],
+        seen: &[usize],
+        key: impl Fn(usize, usize) -> f64,
+        value: impl Fn(usize, usize) -> f64,
+        val_dim: usize,
+        sink: f64,
+    ) -> Vec<f64> {
+        self.attend_over(query, seen, key, value, val_dim, Some(sink))
+    }
+
+    fn attend_over(
+        &self,
+        query: &[f64],
+        seen: &[usize],
+        key: impl Fn(usize, usize) -> f64,
+        value: impl Fn(usize, usize) -> f64,
+        val_dim: usize,
+        sink: Option<f64>,
+    ) -> Vec<f64> {
         let scores: Vec<f64> = seen
             .iter()
             .map(|&j| {
@@ -48,9 +74,13 @@ impl HostAttention {
                 dot * self.scale
             })
             .collect();
-        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max = scores
+            .iter()
+            .copied()
+            .chain(sink)
+            .fold(f64::NEG_INFINITY, f64::max);
         let weights: Vec<f64> = scores.iter().map(|score| (score - max).exp()).collect();
-        let total: f64 = weights.iter().sum();
+        let total: f64 = weights.iter().sum::<f64>() + sink.map_or(0.0, |sink| (sink - max).exp());
         (0..val_dim)
             .map(|c| {
                 seen.iter()

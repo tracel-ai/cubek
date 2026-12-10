@@ -4,9 +4,10 @@ use cubek_attention::kernels::UnitAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE, DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODES,
-    DECODES_DISTANCE, Forward, PER_TENSOR, PROMPT, PROMPT_BLIND_ROW_DISTANCE,
-    PROMPT_LENGTHS_DISTANCE, PROMPTS, PROMPTS_DISTANCE,
+    AttentionCase, DECODE, DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODE_SINKS,
+    DECODES, DECODES_DISTANCE, DECODES_SINKS, Forward, PER_TENSOR, PROMPT,
+    PROMPT_BLIND_ROW_DISTANCE, PROMPT_LENGTHS_DISTANCE, PROMPT_SINKS, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_SINKS,
 };
 
 /// The unit routine's lead on every prompt and decode case.
@@ -51,4 +52,21 @@ fn the_unit_routine_biases_no_key_a_row_does_not_see() {
 fn the_unit_routine_adds_a_distance_bias_per_sequence_length() {
     let forward = Forward::new(UnitAttentionRoutine);
     forward.check(forward.at_its_lead(&[PROMPT_LENGTHS_DISTANCE, DECODE_LENGTHS_DISTANCE]));
+}
+
+/// The unit routine's lead taking in a logit with no value a row, at every prompt and decode
+/// case: one a row and one a head, a logit under and over every score, a row that sees no key,
+/// and a logit beside a mask and a distance bias. The logsumexp holds the logit too.
+#[test]
+fn the_unit_routine_takes_in_sinks() {
+    let forward = Forward::new(UnitAttentionRoutine);
+    let cases = [PROMPTS_SINKS.as_slice(), DECODES_SINKS.as_slice()].concat();
+    forward.check(forward.at_its_lead(&cases));
+}
+
+/// Every unit setting taking in a logit a row: a unit holding several rows reads each its own.
+#[test]
+fn every_unit_setting_takes_in_sinks() {
+    let forward = Forward::new(UnitAttentionRoutine);
+    forward.check(forward.at_every_setting(&[PROMPT_SINKS, DECODE_SINKS]));
 }

@@ -1,7 +1,8 @@
 //! What every attention routine computes: `out = softmax(scale · q · kᵀ) · v` over the keys each
 //! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`.
 //! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
-//! among the keys last or first, and a mask and a distance bias differ from head to head.
+//! among the keys last or first, and a mask, a distance bias and a sink's logits differ from head
+//! to head.
 
 use core::f64::consts::LN_2;
 use core::fmt::Debug;
@@ -10,6 +11,7 @@ use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
+use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, shape};
 use cubek_attention::kernels::{
     AttentionCache, AttentionLaunch, AttentionQueries, AttentionScoring, AttentionTensors,
@@ -60,7 +62,44 @@ pub(crate) struct AttentionCase {
     /// value is near zero, as a model's sink's is, and the others' lie in `[0, 2)`, so the output
     /// is what that share carries. `None` where the scores lie close.
     pub sink_exponent: Option<u32>,
+    /// The logits each query takes in once with no value, where the case has them.
+    pub sinks: Option<SinkRows>,
 }
+
+/// The logit with no value that query `i` of head `h` in sequence `b` takes in, in the natural
+/// units of its scaled scores: `logit([b, h, i])`, or, where the logits are one a head,
+/// `logit([0, h, 0])` for every query, bound as one value a head read at stride zero.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SinkRows {
+    pub per_head: bool,
+    pub logit: fn([usize; 3]) -> f32,
+}
+
+/// Logits that differ from row to row and head to head, and lie where the scores do, a few tenths
+/// either side of zero, so a routine reading another row's is caught and the output is moved by
+/// every one.
+pub(crate) const SINK_LOGITS: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::sink_ramp,
+};
+
+/// One logit a head, which differs from head to head.
+pub(crate) const SINK_LOGITS_PER_HEAD: SinkRows = SinkRows {
+    per_head: true,
+    logit: AttentionCase::sink_ramp,
+};
+
+/// A logit far under every score, which leaves every output as it is without one.
+pub(crate) const SINK_LOGITS_NEGLIGIBLE: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::negligible_sink,
+};
+
+/// A logit far over every score, which takes the whole row's weight and leaves zeros.
+pub(crate) const SINK_LOGITS_DOMINANT: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::dominant_sink,
+};
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
 /// score over the key `d` positions before it, for `d` below `extent`, and nothing past it.
@@ -111,6 +150,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     distance_bias: None,
     lengths: None,
     sink_exponent: None,
+    sinks: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -363,6 +403,143 @@ pub(crate) const DECODES_WIDE_PAGED_DISTANCE: [AttentionCase; 2] = paged_caches(
     ..DECODE_WIDE
 });
 
+/// The prompt taking in a logit a row.
+pub(crate) const PROMPT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT
+};
+
+/// The wide prompt taking in a logit a row, at a model's head dim.
+pub(crate) const PROMPT_WIDE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT_WIDE
+};
+
+/// The prompt taking in one logit a head, read at stride zero along the batch and the queries.
+pub(crate) const PROMPT_PER_HEAD_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_PER_HEAD),
+    ..PROMPT
+};
+
+/// The prompt taking in a logit under every score.
+pub(crate) const PROMPT_NEGLIGIBLE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_NEGLIGIBLE),
+    ..PROMPT
+};
+
+/// The prompt taking in a logit over every score.
+pub(crate) const PROMPT_DOMINANT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_DOMINANT),
+    ..PROMPT
+};
+
+/// The prompt taking in a logit a row, its queries placed first.
+pub(crate) const PROMPT_PLACED_FIRST_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT_PLACED_FIRST
+};
+
+/// The prompt taking in a logit a row under a mask hiding every key from one row: the row sees no
+/// key, and writes zeros and its logit as its logsumexp.
+pub(crate) const PROMPT_BLIND_ROW_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::blind_row),
+    ..PROMPT_SINKS
+};
+
+/// The prompt taking in a logit a row beside a mask and a distance bias: the logit takes the
+/// biased scores of the keys the mask leaves.
+pub(crate) const PROMPT_MASKED_DISTANCE_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::stripes),
+    distance_bias: Some(NINE_DISTANCES),
+    ..PROMPT_SINKS
+};
+
+/// A single position taking in a logit a head of its group, walked as its queries.
+pub(crate) const DECODE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..DECODE
+};
+
+/// A single position taking in one logit a head.
+pub(crate) const DECODE_PER_HEAD_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_PER_HEAD),
+    ..DECODE
+};
+
+/// A single position taking in a logit under every score.
+pub(crate) const DECODE_NEGLIGIBLE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_NEGLIGIBLE),
+    ..DECODE
+};
+
+/// A single position taking in a logit over every score.
+pub(crate) const DECODE_DOMINANT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_DOMINANT),
+    ..DECODE
+};
+
+/// A single position seeing its last five keys, taking in a logit a head: most boxes of keys see
+/// none, and the logit is taken in once where they merge.
+pub(crate) const DECODE_WINDOWED_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..DECODE_WINDOWED
+};
+
+/// A single position taking in a logit a head under a mask hiding every key from one head.
+pub(crate) const DECODE_BLIND_ROW_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::blind_row),
+    ..DECODE_SINKS
+};
+
+/// A single position taking in a logit a head beside a mask and a distance bias.
+pub(crate) const DECODE_MASKED_DISTANCE_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::stripes),
+    distance_bias: Some(NINE_DISTANCES),
+    ..DECODE_SINKS
+};
+
+/// Every prompt case taking in logits.
+pub(crate) const PROMPTS_SINKS: [AttentionCase; 8] = [
+    PROMPT_SINKS,
+    PROMPT_PER_HEAD_SINKS,
+    PROMPT_NEGLIGIBLE_SINKS,
+    PROMPT_DOMINANT_SINKS,
+    PROMPT_PLACED_FIRST_SINKS,
+    PROMPT_BLIND_ROW_SINKS,
+    PROMPT_MASKED_DISTANCE_SINKS,
+    PROMPT_WIDE_SINKS,
+];
+
+/// Every decode case taking in logits.
+pub(crate) const DECODES_SINKS: [AttentionCase; 8] = [
+    DECODE_SINKS,
+    DECODE_PER_HEAD_SINKS,
+    DECODE_NEGLIGIBLE_SINKS,
+    DECODE_DOMINANT_SINKS,
+    DECODE_WINDOWED_SINKS,
+    DECODE_BLIND_ROW_SINKS,
+    DECODE_MASKED_DISTANCE_SINKS,
+    DECODE_WIDE_SINKS,
+];
+
+/// The wide decode step taking in a logit a head.
+pub(crate) const DECODE_WIDE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..DECODE_WIDE
+};
+
+/// The wide prompt taking in a logit a row over every FP8 cache.
+pub(crate) const PROMPTS_WIDE_FP8_SINKS: [AttentionCase; 3] = fp8_caches(PROMPT_WIDE_SINKS);
+
+/// The wide decode step taking in a logit a head over every FP8 cache.
+pub(crate) const DECODES_WIDE_FP8_SINKS: [AttentionCase; 3] = fp8_caches(DECODE_WIDE_SINKS);
+
+/// The wide prompt taking in a logit a row over a paged cache.
+pub(crate) const PROMPTS_WIDE_PAGED_SINKS: [AttentionCase; 2] = paged_caches(PROMPT_WIDE_SINKS);
+
+/// The wide decode step taking in a logit a head over a paged cache.
+pub(crate) const DECODES_WIDE_PAGED_SINKS: [AttentionCase; 2] = paged_caches(DECODE_WIDE_SINKS);
+
 /// Every prompt case a routine of many positions is checked on.
 pub(crate) const PROMPTS: [AttentionCase; 4] = [
     PROMPT,
@@ -388,6 +565,21 @@ impl AttentionCase {
     /// A distance bias's cell, in `[-1.5, 1.5]`, that differs from head to head and query to query.
     fn ramp([batch, head, query, distance]: [usize; 4]) -> f32 {
         ((batch + 3 * head + 5 * query + 7 * distance) % 13) as f32 / 4. - 1.5
+    }
+
+    /// A sink's logit, in `[-1, 1.5]`, that differs from head to head and row to row.
+    fn sink_ramp([batch, head, query]: [usize; 3]) -> f32 {
+        ((2 * batch + 3 * head + 5 * query) % 11) as f32 / 4. - 1.
+    }
+
+    /// A logit no score comes within ten thousand of.
+    fn negligible_sink(_: [usize; 3]) -> f32 {
+        -1e4
+    }
+
+    /// A logit over which no score rises by ten thousand.
+    fn dominant_sink(_: [usize; 3]) -> f32 {
+        1e4
     }
 
     /// A mask hiding every key from query 0 of head 1.
@@ -553,9 +745,38 @@ impl AttentionCase {
         (pool, [pages, heads, size, dim])
     }
 
+    /// The logit query `i` of head `h` in sequence `b` takes in, where the case has them.
+    fn sink(&self, b: usize, h: usize, i: usize) -> Option<f64> {
+        self.sinks.map(|rows| {
+            let row = match rows.per_head {
+                true => [0, h, 0],
+                false => [b, h, i],
+            };
+            (rows.logit)(row) as f64
+        })
+    }
+
+    /// The logits `[b, h, q]` row-major, or `[1, h, 1]` where they are one a head.
+    fn sink_cells(&self, rows: SinkRows) -> (Vec<f32>, [usize; 3]) {
+        let (batch, queries) = match rows.per_head {
+            true => (1, 1),
+            false => (self.batch, self.seq_q),
+        };
+        let mut cells = Vec::with_capacity(batch * self.heads * queries);
+        for b in 0..batch {
+            for h in 0..self.heads {
+                for i in 0..queries {
+                    cells.push((rows.logit)([b, h, i]));
+                }
+            }
+        }
+        (cells, [batch, self.heads, queries])
+    }
+
     /// The output `[b, q, h, dv]` and the logsumexp `[b, h, q]` on the host, in `f64`, from the
-    /// inputs as the device holds them, the keys and values times their side's scale. A query
-    /// that sees no key writes zeros.
+    /// inputs as the device holds them, the keys and values times their side's scale. A query's
+    /// logit, where it has one, is one more score with a value of zero. A query that sees no key
+    /// writes zeros, and holds its logit as its logsumexp, or the minimum value without one.
     fn reference(&self) -> [HostData; 2] {
         let Self {
             batch,
@@ -600,14 +821,23 @@ impl AttentionCase {
                             })
                         })
                         .collect();
+                    let sink = self.sink(b, h, i);
                     let max = scores
                         .iter()
                         .flatten()
                         .copied()
+                        .chain(sink)
                         .reduce(f64::max)
                         .unwrap_or(f64::NEG_INFINITY);
-                    let total: f64 = scores.iter().flatten().map(|s| (s - max).exp()).sum();
-                    // A query that sees no key holds the minimum value, as the routines write it.
+                    let total: f64 = scores
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .chain(sink)
+                        .map(|s| (s - max).exp())
+                        .sum();
+                    // A query that sees no key and takes no logit holds the minimum value, as the
+                    // routines write it.
                     logsumexp[(b * heads + h) * seq_q + i] = match total > 0.0 {
                         true => (max + total.ln()) as f32,
                         false => f32::MIN,
@@ -730,7 +960,7 @@ impl AttentionCase {
             }
             None => tensors,
         };
-        match self.distance_bias {
+        let tensors = match self.distance_bias {
             Some(table) => tensors
                 .with_distance_bias(upload(
                     self.distance_cells(table),
@@ -738,6 +968,24 @@ impl AttentionCase {
                     f32::elem_type_native(),
                 ))
                 .expect("the table is a row of distances a query"),
+            None => tensors,
+        };
+        match self.sinks {
+            Some(rows) => {
+                let (cells, held) = self.sink_cells(rows);
+                let logits = upload(cells, Shape::new(held), f32::elem_type_native());
+                // One logit a head is read where it lies, at stride zero along the rest.
+                let logits = match rows.per_head {
+                    true => logits.viewed(Metadata::new(
+                        [self.batch, self.heads, self.seq_q],
+                        [0, 1, 0],
+                    )),
+                    false => logits,
+                };
+                tensors
+                    .with_sinks(logits)
+                    .expect("the logits are one a query")
+            }
             None => tensors,
         }
     }
