@@ -356,6 +356,29 @@ impl MatmulRoutineProblem {
         )
     }
 
+    /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
+    /// memory for a destination writing its own output of `shape`, with no intermediate float
+    /// buffer.
+    pub fn region_unbound(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        shape: [usize; 2],
+        element: ElemType,
+    ) -> Self {
+        let strides = [shape[1], 1];
+        Self::with_output(
+            lhs,
+            rhs,
+            OutputLayout {
+                shape: &shape,
+                strides: &strides,
+                element,
+                start_bytes: 0,
+                destination: MatmulDestination::Buffer,
+            },
+        )
+    }
+
     fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
         let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
         let rank = lhs_shape.num_dims();

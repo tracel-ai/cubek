@@ -21,4 +21,19 @@ pub enum GatedSink {
     Swiglu,
     /// `silu(gate) ⊙ up`, also recording the half's largest magnitude.
     SwigluAmax,
+    /// `silu(gate) ⊙ up`, quantized in registers to row-major NVFP4.
+    SwigluNvfp4Rows,
+    /// `silu(gate) ⊙ up`, quantized in registers to row-by-row tile-order `(tile_k, tile_rows)`
+    /// NVFP4.
+    SwigluNvfp4TileOrder { tile_k: usize, tile_rows: usize },
+}
+
+impl GatedSink {
+    /// Whether this sink writes packed NVFP4 directly without an intermediate float `half`.
+    pub fn is_nvfp4(self) -> bool {
+        matches!(
+            self,
+            Self::SwigluNvfp4Rows | Self::SwigluNvfp4TileOrder { .. }
+        )
+    }
 }
