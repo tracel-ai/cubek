@@ -16,7 +16,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::layout::stored::{BlockScales, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::matmul_dimensions::{EXPERT, K, batch_dimension};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, N, batch_dimension};
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[b] = lhs[b] · rhs[b]` for every batch `b`, as the host describes it, each input as it is
@@ -283,29 +283,30 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// Checks every packed input's block scales lie where a launch binding them as `block_scales`,
-    /// its stages filled by the TMA engine where `by_tma`, reads them: what a routine whose
-    /// microkernel may take them as words declines. Words copied by the units are bound from rows,
-    /// through a gather that cannot address scales kept in tiles of their own; the TMA engine lands
-    /// those tiles whole ([`TileOrder::scale_words_in_tiles`]).
+    /// Resolves how each packed input's block scales are bound in non-TMA launches for a
+    /// microkernel preferring `preferred` and filling stages by TMA where `by_tma`.
+    ///
+    /// When `preferred` is [`BlockScales::Fields`] (decoded-in-registers staging), every operand
+    /// binds as [`BlockScales::Fields`]. When `preferred` is [`BlockScales::Words`] (block-scaled
+    /// MMA staging): under TMA, non-TMA fallback bindings use [`BlockScales::Fields`] while TMA
+    /// descriptors land tiled scales directly; off TMA, single-row tiled scales (`RowByRow`) bind
+    /// as [`BlockScales::Fields`], row-major scales bind as [`BlockScales::Words`], and multi-row
+    /// tiled scales (`BlockByBlock`) decline with [`MATMUL_SCALE_WORDS_IN_TILES`].
     ///
     /// # Errors
     ///
-    /// [`MATMUL_SCALE_WORDS_IN_TILES`], for scales taken as words over an input keeping them in
-    /// tiles of their own, its stages filled by anything but the TMA engine.
-    pub fn check_block_scales(
+    /// [`MATMUL_SCALE_WORDS_IN_TILES`] when `preferred == BlockScales::Words`, `!by_tma`, and a
+    /// packed input keeps multi-row scales in tiles.
+    pub fn block_scales_for(
         &self,
-        block_scales: BlockScales,
+        preferred: BlockScales,
         by_tma: bool,
-    ) -> Result<(), Decline> {
-        let scales_in_tiles = [self.inputs.lhs, self.inputs.rhs]
-            .into_iter()
-            .filter_map(|input| input.operand.tile_order())
-            .any(TileOrder::scales_in_tiles);
-        match block_scales == BlockScales::Words && scales_in_tiles && !by_tma {
-            true => Err(MATMUL_SCALE_WORDS_IN_TILES),
-            false => Ok(()),
-        }
+    ) -> Result<MatmulOperands<BlockScales>, Decline> {
+        Ok(MatmulOperands {
+            lhs: self.operand_block_scales(MatmulOperand::Lhs, M, preferred, by_tma)?,
+            rhs: self.operand_block_scales(MatmulOperand::Rhs, N, preferred, by_tma)?,
+            out: BlockScales::Fields,
+        })
     }
 
     /// The product of `lhs` and `rhs` written into `out`, which share a rank of at least two
@@ -359,18 +360,49 @@ impl MatmulRoutineProblem {
     /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
     /// memory for a destination writing its own output of `shape`, with no intermediate float
     /// buffer.
-    pub fn region_unbound(
+    /// Like [`region`](Self::region), for a region destination that writes its own output buffers
+    /// directly without binding an intermediate float `half` buffer.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs` and `rhs` have the same rank `>= 2` with broadcast-compatible leading batch dims.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a problem over the broadcast batch dims and `shape`, with contiguous output
+    ///   strides and `start_bytes.out == 0`.
+    ///
+    /// # Panics
+    ///
+    /// - If `lhs` or `rhs` has rank `< 2` or differing ranks.
+    pub(crate) fn region_unbound(
         lhs: &PlainTensor,
         rhs: &PlainTensor,
         shape: [usize; 2],
         element: ElemType,
     ) -> Self {
-        let strides = [shape[1], 1];
+        let rank = lhs.shape().num_dims();
+        assert!(
+            rank >= 2 && rhs.shape().num_dims() == rank,
+            "region_unbound requires matching operand ranks >= 2"
+        );
+        let mut out_shape = Vec::with_capacity(rank);
+        for (&l, &r) in lhs.shape().as_slice()[..rank - 2]
+            .iter()
+            .zip(&rhs.shape().as_slice()[..rank - 2])
+        {
+            out_shape.push(l.max(r));
+        }
+        out_shape.extend_from_slice(&shape);
+        let mut strides = vec![1usize; rank];
+        for axis in (0..rank.saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * out_shape[axis + 1];
+        }
         Self::with_output(
             lhs,
             rhs,
             OutputLayout {
-                shape: &shape,
+                shape: &out_shape,
                 strides: &strides,
                 element,
                 start_bytes: 0,
@@ -729,6 +761,26 @@ impl MatmulRoutineProblem {
     }
 }
 
+impl MatmulRoutineProblem {
+    fn operand_block_scales(
+        &self,
+        which: MatmulOperand,
+        across: Dimension,
+        preferred: BlockScales,
+        by_tma: bool,
+    ) -> Result<BlockScales, Decline> {
+        let operand = self.inputs.get(which).operand;
+        let tiled = operand.tile_order().is_some_and(TileOrder::scales_in_tiles);
+        match (preferred, by_tma, tiled, operand.scale_read(across) > 1) {
+            (BlockScales::Fields, _, _, _) => Ok(BlockScales::Fields),
+            (BlockScales::Words, true, _, _) => Ok(BlockScales::Fields),
+            (BlockScales::Words, false, true, true) => Err(MATMUL_SCALE_WORDS_IN_TILES),
+            (BlockScales::Words, false, true, false) => Ok(BlockScales::Fields),
+            (BlockScales::Words, false, false, _) => Ok(BlockScales::Words),
+        }
+    }
+}
+
 /// What a problem reads of its output: the layout over the product's dimensions, the element, where
 /// its view starts, and where it goes.
 struct OutputLayout<'a> {
@@ -851,13 +903,6 @@ pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
 pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
     why: "a packed input is read a whole read wide along k, which no mask checks, and this \
           launch's levels reach past the end of k",
-};
-
-/// What the hypercube routines decline: a packed lhs. They read a packed rhs beside a float lhs;
-/// two packed inputs contract on the block-scaled instruction, whose operands only the cube
-/// staged routine binds, so a hypercube launch over them would fail to expand.
-pub const MATMUL_HYPERCUBE_PACKED_LHS: Decline = Decline::Unserved {
-    why: "the hypercube routines read a packed rhs beside a float lhs, and this lhs is packed",
 };
 
 #[cfg(test)]

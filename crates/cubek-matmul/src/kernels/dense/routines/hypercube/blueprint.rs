@@ -3,8 +3,9 @@ use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulWorkItem};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubek_std::Hardware;
+use cubek_std::layout::stored::BlockScales;
 use cubek_std::microkernel::Microkernel;
 
 /// The blueprint of a hypercube routine whose cubes run `microkernel` on `item`, placed as
@@ -19,6 +20,7 @@ pub(super) fn hypercube_blueprint(
     item: &MatmulWorkItem,
     microkernel: HypercubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
+    block_scales: MatmulOperands<BlockScales>,
     storage: StageStorage,
 ) -> MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage> {
     match item.blocks {
@@ -52,6 +54,7 @@ pub(super) fn hypercube_blueprint(
                 &partitioning,
                 &storage,
             ),
+            block_scales,
             microkernel,
             partitioning,
             shared_memory: storage,

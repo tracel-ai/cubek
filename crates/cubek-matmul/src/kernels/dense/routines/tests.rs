@@ -422,20 +422,39 @@ mod packed_lhs {
 mod hypercube_last_arrival {
     use super::*;
     use crate::kernels::select::packed::nvfp4_scheme;
-    use crate::kernels::{
-        HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS, MatmulRoutine, MatmulView,
-    };
+    use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulView};
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
     use cubek_std::microkernel::{GlobalStream, KernelEstimate};
     use cubek_std::routine::{Grid, Routine};
 
-    /// Two NVFP4 inputs, the block-scaled instruction's, are declined by the hypercube routine at
-    /// every setting it lists, before anything is compiled: they bind a packed rhs beside a
-    /// float lhs, and a launch over a packed lhs would fail to expand.
+    fn two_nvfp4_problem() -> MatmulRoutineProblem {
+        let lhs = Packing {
+            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K]).expect("one dimension a block"),
+            scheme: nvfp4_scheme(),
+        };
+        let rhs = Packing {
+            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
+                .expect("one dimension a block"),
+            scheme: tile_order::nvfp4_scheme(),
+        };
+        MatmulRoutineProblem::packed(
+            512,
+            2048,
+            4096,
+            F16,
+            MatmulOperands {
+                lhs: Some(lhs),
+                rhs: Some(rhs),
+                out: None,
+            },
+        )
+    }
+
+    /// Two NVFP4 inputs decline cleanly on a device without the block-scaled instruction.
     #[test]
-    fn two_packed_inputs_are_declined() {
-        let hw = devices::offering_mma(
+    fn two_packed_inputs_decline_without_block_scaled_instruction() {
+        let h100 = devices::offering_mma(
             devices::h100(),
             [MmaConfig {
                 a_type: F16,
@@ -446,38 +465,36 @@ mod hypercube_last_arrival {
                 k: 16,
             }],
         );
-        let lhs = Packing {
-            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K]).expect("one dimension a block"),
-            scheme: nvfp4_scheme(),
-        };
-        let rhs = Packing {
-            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
-                .expect("one dimension a block"),
-            scheme: tile_order::nvfp4_scheme(),
-        };
-        let problem = MatmulRoutineProblem::packed(
-            512,
-            2048,
-            4096,
-            F16,
-            MatmulOperands {
-                lhs: Some(lhs),
-                rhs: Some(rhs),
-                out: None,
-            },
-        );
-        let last_arrival = HypercubeLastArrivalMatmulRoutine::settings(&hw);
+        let problem = two_nvfp4_problem();
+        let last_arrival = HypercubeLastArrivalMatmulRoutine::settings(&h100);
         assert!(
             !last_arrival.is_empty(),
             "a device whose cubes meet lists hypercube settings"
         );
         for settings in last_arrival {
-            assert_eq!(
-                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings).err(),
-                Some(MATMUL_HYPERCUBE_PACKED_LHS),
-                "last arrival at {settings}"
-            );
+            let err = HypercubeLastArrivalMatmulRoutine::prepare(&h100, &problem, &settings)
+                .expect_err("H100 has no block-scaled instruction for two NVFP4 inputs");
+            assert!(!err.is_broken(), "last arrival at {settings}: {err:?}");
         }
+    }
+
+    /// Two NVFP4 inputs prepare via `HypercubeLastArrivalMatmulRoutine.block_scaled_settings` on a
+    /// device offering the block-scaled instruction.
+    #[test]
+    fn two_packed_inputs_prepare_with_block_scaled_instruction() {
+        let blackwell = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let problem = two_nvfp4_problem();
+        let block_scaled = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&blackwell);
+        assert!(
+            !block_scaled.is_empty(),
+            "Blackwell lists block-scaled hypercube settings"
+        );
+        assert!(
+            block_scaled.iter().any(|settings| {
+                HypercubeLastArrivalMatmulRoutine::prepare(&blackwell, &problem, settings).is_ok()
+            }),
+            "at least one block-scaled hypercube setting prepares two NVFP4 inputs on Blackwell"
+        );
     }
 
     /// A device whose cubes meet, offering the `f16` instruction the packed settings contract on.

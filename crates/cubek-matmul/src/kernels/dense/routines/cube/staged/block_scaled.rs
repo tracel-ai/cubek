@@ -34,7 +34,10 @@
 //! race none of them.
 
 use super::base::{self, CubeStagedMatmulRoutineBlueprint};
-use crate::kernels::{CubeStagedMatmulRoutine, MatmulRoutine, MatmulRoutineProblem, MatmulView};
+use crate::kernels::{
+    CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineSettings, MatmulRoutine, MatmulRoutineProblem, MatmulView,
+};
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
@@ -100,35 +103,98 @@ where
     R: Routine<Problem = MatmulRoutineProblem, Blueprint = CubeStagedMatmulRoutineBlueprint>,
     R::Settings: PartialEq,
 {
-    let mut listed: Vec<R::Settings> = Vec::new();
+    list_block_scaled_settings(
+        hw,
+        shapes,
+        |microkernel| [settings(microkernel)],
+        |microkernel, setting, problem| {
+            // The product a setting is fitted on states none of the buffers the engines read, so
+            // where its own engine refuses it, its box is fitted as the units fill it.
+            R::prepare(hw, problem, setting)
+                .or_else(|_| {
+                    base::prepare_filled(
+                        hw,
+                        problem,
+                        microkernel,
+                        CubeOrder::RowMajor,
+                        CubeStagedFill::BY_UNITS,
+                    )
+                })
+                .ok()
+                .map(|(blueprint, grid)| (blueprint.microkernel.plane, grid))
+        },
+    )
+}
+
+/// The settings of `shapes` [`HypercubeLastArrivalMatmulRoutine`] races against a block-scaled
+/// product read as stored on `hw`, each fitted directly through
+/// [`HypercubeLastArrivalMatmulRoutine::prepare`] (preserving `cubes_per_worker`, arrival-slot
+/// shared memory, and worker-count requirements).
+pub(crate) fn block_scaled_hypercube_settings(
+    hw: &Hardware,
+    shapes: &[StagedShape],
+    cubes_per_worker: &[usize],
+) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+    list_block_scaled_settings(
+        hw,
+        shapes,
+        |cube| {
+            cubes_per_worker
+                .iter()
+                .filter_map(move |&count| NonZeroUsize::new(count))
+                .map(
+                    move |cubes_per_worker| {
+                        HypercubeLastArrivalMatmulRoutineSettings {
+                    microkernel:
+                        cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings {
+                            cube,
+                        },
+                    cubes_per_worker,
+                }
+                    },
+                )
+        },
+        |_, setting, problem| {
+            HypercubeLastArrivalMatmulRoutine::prepare(hw, problem, setting)
+                .ok()
+                .map(|(blueprint, grid)| (blueprint.microkernel.cube.plane, grid))
+        },
+    )
+}
+
+/// Shared block-scaled settings enumeration and register/shared-memory fitting across cube-staged
+/// and hypercube-last-arrival routines.
+fn list_block_scaled_settings<S, I>(
+    hw: &Hardware,
+    shapes: &[StagedShape],
+    expand: impl Fn(CubeStagedMicrokernelSettings) -> I,
+    prepare: impl Fn(
+        &CubeStagedMicrokernelSettings,
+        &S,
+        &MatmulRoutineProblem,
+    ) -> Option<(PlaneFragmentMicrokernel, Grid)>,
+) -> Vec<S>
+where
+    S: PartialEq,
+    I: IntoIterator<Item = S>,
+{
+    let mut listed: Vec<S> = Vec::new();
     for inputs in block_scaled_mma(hw)
         .filter_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
     {
         let Some(region) = CubeStagedMatmulRoutine::block_scaled_step(hw, &inputs) else {
             continue;
         };
-        for shape in shapes {
-            let microkernel = in_steps(&region, *shape);
-            let setting = settings(microkernel);
-            // The product a setting is fitted on states none of the buffers the engines read, so
-            // where its own engine refuses it, its box is fitted as the units fill it.
-            if !listed.contains(&setting)
-                && fits(&region, &inputs, &microkernel, |problem| {
-                    R::prepare(hw, problem, &setting)
-                        .or_else(|_| {
-                            base::prepare_filled(
-                                hw,
-                                problem,
-                                &microkernel,
-                                CubeOrder::RowMajor,
-                                CubeStagedFill::BY_UNITS,
-                                None,
-                            )
-                        })
-                        .ok()
-                })
-            {
-                listed.push(setting);
+        for &shape in shapes {
+            let microkernel = in_steps(&region, shape);
+            for setting in expand(microkernel) {
+                if !listed.contains(&setting)
+                    && fits(&region, &inputs, &microkernel, |problem| {
+                        prepare(&microkernel, &setting, problem)
+                    })
+                {
+                    listed.push(setting);
+                }
             }
         }
     }
@@ -287,7 +353,7 @@ fn fits(
     region: &BaseRegion,
     inputs: &MatmulOperands<Option<Packing>>,
     microkernel: &CubeStagedMicrokernelSettings,
-    prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(CubeStagedMatmulRoutineBlueprint, Grid)>,
+    prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(PlaneFragmentMicrokernel, Grid)>,
 ) -> bool {
     let (plane, planes) = (&microkernel.plane, &microkernel.planes);
     let extent = |dimension, fragments: NonZeroUsize, count: NonZeroUsize| {
@@ -299,7 +365,7 @@ fn fits(
         extent(N, plane.along_n, planes.along_n),
         2 * plane.depth.get() * region.instruction().along(K),
     );
-    let Some((blueprint, grid)) = prepare(&problem) else {
+    let Some((plane_mk, grid)) = prepare(&problem) else {
         return false;
     };
     let item = MatmulView::new(&problem, CubeStagedMatmulRoutine::ROWS_KIND)
@@ -307,9 +373,6 @@ fn fits(
         .work_item()
         .as_stored()
         .expect("a block-scaled product is read as stored");
-    let registers = blueprint
-        .microkernel
-        .plane
-        .registers_per_unit(&item, grid.planes().width);
+    let registers = plane_mk.registers_per_unit(&item, grid.planes().width);
     registers + ADDRESSING_REGISTERS <= UNIT_REGISTERS
 }

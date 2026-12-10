@@ -25,6 +25,10 @@ pub const GATED_AMAX_MISSTATED: Decline = Decline::Broken {
 
 /// Where a gated product writes its output: either a float `half` buffer (optionally recording
 /// its maximum magnitude in `amax`), or packed NVFP4 buffers quantized in registers.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-local launch call argument; boxing would add a heap allocation per launch"
+)]
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum GatedOutput {
@@ -46,6 +50,8 @@ pub enum GatedOutput {
 /// - Under [`GatedOutput::Half`], when `amax` is `Some`, it names a 4-byte aligned `f32` or `u32`
 ///   buffer holding at least one usable 32-bit word, initialized to the bit-pattern of a
 ///   non-negative `f32` (typically `0` for `0.0f32`), and disjoint from `half`.
+/// - Under [`GatedOutput::Nvfp4`], `out_words`, `out_scales`, `out_global_scale`, and `bound` are
+///   pairwise disjoint device buffers.
 /// - Callers that race multiple settings on the same `GatedProductCall` reset `amax` between runs
 ///   if they read it afterwards, because each launch atomically raises `amax[0]`.
 #[derive(Clone)]
@@ -65,6 +71,18 @@ impl GatedProductCall {
     }
 
     /// Logical `[rows, cols]` shape of the gated output.
+    ///
+    /// # Assumptions
+    ///
+    /// - Under [`GatedOutput::Half`], `half` has rank `>= 2`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `[rows, cols]` of the logical gated output matrix.
+    ///
+    /// # Panics
+    ///
+    /// - If `self.output` is [`GatedOutput::Half`] and `half.shape().len() < 2`.
     pub fn output_shape(&self) -> [usize; 2] {
         match &self.output {
             GatedOutput::Half { half, .. } => [half.shape()[0], half.shape()[1]],
@@ -103,10 +121,7 @@ impl GatedProductCall {
     pub fn problem(&self) -> Result<GatedProductProblem, Decline> {
         let product = self.tensors()?.problem();
         let (half_alignment, half_start_bytes) = match &self.output {
-            GatedOutput::Half { half, .. } => {
-                let half = PlainTensor::of_handle(half.clone());
-                (ElemAlignment::from(&half.binding), half.start_bytes())
-            }
+            GatedOutput::Half { half, .. } => Self::half_alignment(half),
             GatedOutput::Nvfp4(_) => (ElemAlignment::dense_rows(1), 0),
         };
         Ok(GatedProductProblem {
@@ -145,12 +160,12 @@ impl GatedProductCall {
         nvfp4: &GatedNvfp4Output,
     ) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
         nvfp4.layout.validate()?;
-        if self.product.destination.is_some()
-            || !matches!(
-                nvfp4.bound_elem,
-                ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
-            )
-        {
+        nvfp4.validate_handles()?;
+        let valid_out = matches!(
+            self.product.out,
+            ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
+        );
+        if self.product.destination.is_some() || !valid_out {
             return Err(GATED_CALL_MISSTATED);
         }
         let tensors = MatmulTensors::for_region_unbound(
@@ -167,6 +182,11 @@ impl GatedProductCall {
         Ok(tensors)
     }
 
+    fn half_alignment(half: &TensorHandle) -> (ElemAlignment, u64) {
+        let half = PlainTensor::of_handle(half.clone());
+        (ElemAlignment::from(&half.binding), half.start_bytes())
+    }
+
     fn validate_amax_handle(amax: &TensorHandle) -> Result<(), Decline> {
         let valid_dtype = matches!(
             amax.dtype,
@@ -174,17 +194,9 @@ impl GatedProductCall {
         );
         let elements: usize = amax.shape().iter().product();
         let word_bytes = core::mem::size_of::<u32>() as u64;
-        let offset_start = amax.handle.offset_start.unwrap_or(0);
-        let offset_end = amax.handle.offset_end.unwrap_or(0);
-        let usable_bytes = amax
-            .handle
-            .size()
-            .saturating_sub(offset_start)
-            .saturating_sub(offset_end);
         if !valid_dtype
             || elements == 0
-            || usable_bytes < word_bytes
-            || !offset_start.is_multiple_of(word_bytes)
+            || !super::nvfp4::handle_fits(&amax.handle, word_bytes, word_bytes)
         {
             return Err(GATED_AMAX_MISSTATED);
         }

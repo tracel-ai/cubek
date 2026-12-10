@@ -125,6 +125,7 @@ impl MatmulLanding for MatmulRegionOutput {
             Some(half) => MatmulRoutineProblem::new(lhs, rhs, half),
             None => MatmulRoutineProblem::region_unbound(lhs, rhs, self.shape, self.elem),
         }
+        .in_roles(self.roles)
     }
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {

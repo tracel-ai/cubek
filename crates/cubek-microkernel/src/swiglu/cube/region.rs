@@ -150,31 +150,60 @@ fn gate_box<E: Float, G: Size, U: Size, V: Size>(
     let chunk = comptime!(gate_width.max(up_width).max(width));
     let lines = comptime!(chunk / width);
     let chunks = comptime!(out.space().cells() / chunk);
+    if comptime!(gate_width == width && up_width == width) {
+        gate_box_matched::<E, V>(gate, up, out, chunks, bounds, masked)
+    } else {
+        gate_box_repacked::<E, G, U, V>(gate, up, out, chunks, chunk, lines, bounds, masked)
+    }
+}
+
+#[cube]
+fn gate_box_matched<E: Float, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+    #[comptime] chunks: usize,
+    bounds: &SwigluBoxBounds,
+    #[comptime] masked: bool,
+) -> Vector<E, V> {
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
+    let gate_vals = gate.flat::<E, V>();
+    let up_vals = up.flat::<E, V>();
     let mut most = Vector::<E, V>::new(E::new(0.0));
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        let value = gated::<E, V>(gate_vals.read(at), up_vals.read(at));
+        written.write(at, value);
+        most = update_most::<E, V>(most, value, at, bounds, masked);
+    }
+    most
+}
 
-    if comptime!(gate_width == width && up_width == width) {
-        let gate_vals = gate.flat::<E, V>();
-        let up_vals = up.flat::<E, V>();
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            let value = gated::<E, V>(gate_vals.read(at), up_vals.read(at));
-            written.write(at, value);
-            most = update_most::<E, V>(most, value, at, bounds, masked);
-        }
-    } else {
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            let g = cells_of::<E, G>(gate, at, chunk);
-            let u = cells_of::<E, U>(up, at, chunk);
-            #[unroll]
-            for line in 0..lines {
-                let first = comptime!(line * width);
-                let vec_idx = at * lines + line;
-                let value =
-                    gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
-                written.write(vec_idx, value);
-                most = update_most::<E, V>(most, value, vec_idx, bounds, masked);
-            }
+#[cube]
+fn gate_box_repacked<E: Float, G: Size, U: Size, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+    #[comptime] chunks: usize,
+    #[comptime] chunk: usize,
+    #[comptime] lines: usize,
+    bounds: &SwigluBoxBounds,
+    #[comptime] masked: bool,
+) -> Vector<E, V> {
+    let mut window = out.clone();
+    let mut written = window.flat_mut::<E, V>();
+    let width = V::value();
+    let mut most = Vector::<E, V>::new(E::new(0.0));
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        let g = cells_of::<E, G>(gate, at, chunk);
+        let u = cells_of::<E, U>(up, at, chunk);
+        #[unroll]
+        for line in 0..lines {
+            let first = comptime!(line * width);
+            let vec_idx = at * lines + line;
+            let value = gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
+            written.write(vec_idx, value);
+            most = update_most::<E, V>(most, value, vec_idx, bounds, masked);
         }
     }
     most
@@ -288,27 +317,52 @@ pub(crate) fn cube_region_swiglu_microkernel<E: Float, G: Size, U: Size, V: Size
     let chunk = comptime!(gate_width.max(up_width).max(width));
     let lines = comptime!(chunk / width);
     let chunks = comptime!(out.space().cells() / chunk);
-    let mut window = out.clone();
-    let mut written = window.flat_mut::<E, V>();
 
     if comptime!(gate_width == width && up_width == width) {
-        let gate_vals = gate.flat::<E, V>();
-        let up_vals = up.flat::<E, V>();
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            written.write(at, gated::<E, V>(gate_vals.read(at), up_vals.read(at)));
-        }
+        swiglu_matched::<E, V>(gate, up, out, chunks);
     } else {
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            let g = cells_of::<E, G>(gate, at, chunk);
-            let u = cells_of::<E, U>(up, at, chunk);
-            #[unroll]
-            for line in 0..lines {
-                let first = comptime!(line * width);
-                written.write(
-                    at * lines + line,
-                    gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first)),
-                );
-            }
+        swiglu_repacked::<E, G, U, V>(gate, up, out, chunks, chunk, lines);
+    }
+}
+
+#[cube]
+fn swiglu_matched<E: Float, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+    #[comptime] chunks: usize,
+) {
+    let mut window = out.clone();
+    let mut written = window.flat_mut::<E, V>();
+    let gate_vals = gate.flat::<E, V>();
+    let up_vals = up.flat::<E, V>();
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        written.write(at, gated::<E, V>(gate_vals.read(at), up_vals.read(at)));
+    }
+}
+
+#[cube]
+fn swiglu_repacked<E: Float, G: Size, U: Size, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+    #[comptime] chunks: usize,
+    #[comptime] chunk: usize,
+    #[comptime] lines: usize,
+) {
+    let mut window = out.clone();
+    let mut written = window.flat_mut::<E, V>();
+    let width = V::value();
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        let g = cells_of::<E, G>(gate, at, chunk);
+        let u = cells_of::<E, U>(up, at, chunk);
+        #[unroll]
+        for line in 0..lines {
+            let first = comptime!(line * width);
+            written.write(
+                at * lines + line,
+                gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first)),
+            );
         }
     }
 }

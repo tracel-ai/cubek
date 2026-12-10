@@ -261,10 +261,9 @@ fn product_then_swiglu(
 }
 
 /// Fused gated product + SwiGLU + NVFP4 quantization matches unfused product -> SwiGLU -> NVFP4
-/// quantization on both `Rows` (including ragged decode/prefill row counts) and staggered
-/// `TileOrder (128, 16)`.
+/// quantization on `Rows` layouts across ragged decode/prefill and aligned row counts.
 #[test]
-fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
+fn the_gated_nvfp4_rows_product_matches_product_swiglu_then_quantize() {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let n_half = 256usize;
@@ -272,7 +271,6 @@ fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
     let alone = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Single);
     let mut matched = 0usize;
 
-    // 1. Rows layout across ragged decode/prefill and aligned row counts.
     for rows in [1usize, 37, 64] {
         let activation = nvfp4_matrix(&client, rows, K_EXTENT, 11 + rows, M, |row| row);
         let layout = Nvfp4LayoutSpec::dense_rows(rows, n_half);
@@ -292,7 +290,23 @@ fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
         );
     }
 
-    // 2. Staggered TileOrder (128, 16) layout.
+    if matched == 0 {
+        println!(
+            "skipped: the device declined every fused gated NVFP4 Rows setting as Unsupported"
+        );
+    }
+}
+
+/// Fused gated product + SwiGLU + NVFP4 quantization matches unfused product -> SwiGLU -> NVFP4
+/// quantization on staggered `TileOrder (128, 16)` layouts.
+#[test]
+fn the_gated_nvfp4_tile_order_product_matches_product_swiglu_then_quantize() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let n_half = 256usize;
+    let weight = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Pairs);
+    let alone = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Single);
+
     let rows = 64usize;
     let activation = nvfp4_matrix(&client, rows, K_EXTENT, 99, M, |row| row);
     let scheme = tile_order::nvfp4_scheme();
@@ -316,7 +330,7 @@ fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
         strip_words,
         strip_scale_words,
     };
-    matched += check_gated_nvfp4_case(
+    let matched = check_gated_nvfp4_case(
         &hw,
         &client,
         &activation,
@@ -330,7 +344,9 @@ fn the_gated_nvfp4_product_matches_product_swiglu_then_quantize() {
     );
 
     if matched == 0 {
-        println!("skipped: the device declined every fused gated NVFP4 setting as Unsupported");
+        println!(
+            "skipped: the device declined every fused gated NVFP4 TileOrder setting as Unsupported"
+        );
     }
 }
 
@@ -417,10 +433,9 @@ fn check_gated_nvfp4_case(
 
         let global_bytes = client.read_one(out_global).expect("read global scale");
         let actual_global = f32::from_le_bytes(global_bytes[..4].try_into().unwrap());
-        let expected_global =
-            ((half::f16::from_f32(bound_val).to_f32() * 2.0 / 12.0) / 448.0).max(f32::MIN_POSITIVE);
+        let expected_global = ((bound_val * 2.0 / 12.0) / 448.0).max(f32::MIN_POSITIVE);
         assert!(
-            (actual_global - expected_global).abs() <= expected_global * 1e-2 + 1e-6,
+            (actual_global - expected_global).abs() <= expected_global * 1e-5 + 1e-7,
             "{settings}: global scale {actual_global} vs {expected_global}"
         );
         let words_bytes = client.read_one(out_words).expect("read words");
@@ -429,13 +444,15 @@ fn check_gated_nvfp4_case(
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|&c| u32::from_le_bytes(c))
+            .copied()
+            .map(u32::from_le_bytes)
             .collect();
         let scales: Vec<u32> = scales_bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|&c| u32::from_le_bytes(c))
+            .copied()
+            .map(u32::from_le_bytes)
             .collect();
         verify_nvfp4_output(
             &expected_host,
