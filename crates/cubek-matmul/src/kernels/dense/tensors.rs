@@ -2503,6 +2503,7 @@ mod tests {
         let (m, k) = (4, 64);
         StoredTensor::of_quantized(
             &client(),
+            &cubek_std::Hardware::from_client(&client()),
             zeros(&[m, k], ElemType::Float(FloatKind::E4M3)).binding,
             QuantScheme::fp8_per_row().with_store(QuantStore::Native),
             zeros(&[m, 1], F32),

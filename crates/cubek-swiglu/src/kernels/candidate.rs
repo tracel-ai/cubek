@@ -72,7 +72,11 @@ where
     ///
     /// Why this device cannot run the gate at this setting.
     pub fn launch(&self, call: &SwigluCall) -> Result<TensorHandle, Decline> {
-        self.launch_rows(SwigluTensors::new(&call.client, call.both.clone())?)
+        self.launch_rows(SwigluTensors::new(
+            &call.client,
+            &self.hw,
+            call.both.clone(),
+        )?)
     }
 
     /// The gate of [`launch`](Self::launch), written into `out`, a contiguous buffer the caller
@@ -91,6 +95,7 @@ where
     ) -> Result<TensorHandle, Decline> {
         self.launch_rows(SwigluTensors::contiguous(
             &call.client,
+            &self.hw,
             call.both.clone(),
             out,
         )?)
@@ -104,7 +109,7 @@ where
     ///
     /// Why this device cannot run the gate at this setting, or why `out` cannot hold it.
     pub fn launch_tiled(&self, call: &SwigluCall, out: PlainTensor) -> Result<(), Decline> {
-        let tensors = SwigluTensors::tiled(&call.client, call.both.clone(), out)?;
+        let tensors = SwigluTensors::tiled(&call.client, &self.hw, call.both.clone(), out)?;
         self.launch_on::<Buffered, _>(&tensors, |blueprint, grid| {
             tensors
                 .bind(blueprint, grid)
@@ -127,7 +132,7 @@ where
     ///
     /// Why this device cannot encode the gate at this setting, or why `out` cannot hold it.
     pub fn launch_encoded(&self, call: &SwigluCall, out: StoredTensor) -> Result<(), Decline> {
-        let tensors = SwigluTensors::encoded(&call.client, call.both.clone(), out)?;
+        let tensors = SwigluTensors::encoded(&call.client, &self.hw, call.both.clone(), out)?;
         self.launch_on::<Encoded, _>(&tensors, |blueprint, grid| tensors.bind(blueprint, grid))
     }
 

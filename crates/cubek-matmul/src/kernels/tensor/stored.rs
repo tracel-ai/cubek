@@ -384,7 +384,7 @@ impl StoredTensor {
     /// embedding read as a head, is the matrix it views, its rows along the dimension its words do
     /// not run along. The scales are laid in rows and bound on whole words, as [`new`](Self::new)
     /// takes them. Values laid in tile order are read in tile order
-    /// (`of_tile_order`).
+    /// (`of_tile_order`), as `hw` reads tiles.
     ///
     /// # Errors
     ///
@@ -397,6 +397,7 @@ impl StoredTensor {
     /// no framework stores one.
     pub fn of_quantized(
         client: &Client,
+        hw: &Hardware,
         values: TensorBinding,
         scheme: QuantScheme,
         block_scales: PlainTensor,
@@ -411,15 +412,21 @@ impl StoredTensor {
             Operand::of_scheme(&scheme, lined, dimensions).ok_or(SCALES_NOT_ALONG_WORDS)?;
         if values.tiling.is_tiled() {
             let words = PlainTensor::new(values, WORD);
-            return Self::of_tile_order(
+            let shape = words.shape();
+            if shape.rank() != 2 {
+                return Err(STORED_TILES_UNREAD);
+            }
+            let sized = [(dimensions[0], shape[0]), (dimensions[1], shape[1])];
+            let tiles = Self::read_in_tiles(hw, sized, operand, &words.meta())?;
+            return Ok(Self::of_tile_order(
                 client,
                 words,
                 block_scales,
                 outer_scales,
                 scheme,
                 operand,
-                dimensions,
-            );
+                (tiles, sized),
+            ));
         }
         let shape = values.shape.clone();
         if shape.rank() != 2 {
@@ -1231,14 +1238,10 @@ impl StoredTensor {
 }
 
 impl StoredTensor {
-    /// A quantized matrix whose `words` are laid in tile order. Values are read in the order
-    /// stated by the bindings ([`read_in_tiles`](Self::read_in_tiles)): its words as they are
-    /// stored, and its block scales where it keeps them. The per-tensor scale is bound as
+    /// A quantized matrix whose `words` are laid in tile order, over the `tiles` that
+    /// [`read_in_tiles`](Self::read_in_tiles) already read: its words as they are stored, and its
+    /// block scales where it keeps them. The per-tensor scale is bound as
     /// [`of_quantized`](Self::of_quantized) binds it.
-    ///
-    /// # Errors
-    ///
-    /// [`STORED_TILES_UNREAD`]: anything but one matrix, or tiles no read takes whole.
     fn of_tile_order(
         client: &Client,
         words: PlainTensor,
@@ -1246,15 +1249,8 @@ impl StoredTensor {
         outer_scales: Option<PlainTensor>,
         scheme: QuantScheme,
         operand: Operand,
-        dimensions: [Dimension; 2],
-    ) -> Result<Self, Decline> {
-        let shape = words.shape();
-        if shape.rank() != 2 {
-            return Err(STORED_TILES_UNREAD);
-        }
-        let sized = [(dimensions[0], shape[0]), (dimensions[1], shape[1])];
-        let hw = Hardware::from_client(client);
-        let tiles = Self::read_in_tiles(&hw, sized, operand, &words.meta())?;
+        (tiles, sized): (StoredTiles, [(Dimension, usize); 2]),
+    ) -> Self {
         let in_rows_of_words =
             |scale: PlainTensor| Self::bound_to_whole_words(scale.into_contiguous(client));
         // Where the scales lie is the order's own answer, whichever way its words lie.
@@ -1262,7 +1258,7 @@ impl StoredTensor {
             true => Self::bound_to_whole_words(block_scales),
             false => in_rows_of_words(block_scales.in_buffer_order()),
         };
-        Ok(Self::new(
+        Self::new(
             words,
             block_scales,
             outer_scales.map(in_rows_of_words),
@@ -1270,7 +1266,7 @@ impl StoredTensor {
             operand.lined(),
             Some(tiles),
             sized,
-        ))
+        )
     }
 
     /// The words stored in `order`'s tiles laid row by row, through a descriptor over the tiles
