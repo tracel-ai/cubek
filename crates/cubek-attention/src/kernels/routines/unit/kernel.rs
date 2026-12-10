@@ -11,6 +11,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, ScoreTables, VisibleK
 /// - `key`, `value`: the keys and the values, read no further than each sequence's attended length.
 /// - `out`: the output, `[b, kv, g, q, dv]`.
 /// - `logsumexp`: each query's logsumexp, `[b, kv, g, q]`, where the launch binds one.
+/// - `sinks`: the logit each query takes in once with no value, `[b, kv, g, q]`, where the launch
+///   binds them.
 /// - `mask`: which keys each query does not see, `[b, kv, g, q, s]`, where the launch binds one.
 /// - `distance_bias`: what each seen score takes by its key's distance before its query,
 ///   `[b, kv, g, q, extent]`, where the launch binds one.
@@ -24,6 +26,7 @@ pub fn unit_attention_kernel<EA: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -46,6 +49,7 @@ pub fn unit_attention_kernel<EA: Float>(
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     for unit in &partitioning {
         let visible = VisibleKeys::new(
@@ -71,6 +75,7 @@ pub fn unit_attention_kernel<EA: Float>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
+            &sinks.clone().map(|sinks| sinks.at(&unit)),
             &q.at(&unit),
             &k.at(&unit),
             &v.at(&unit),

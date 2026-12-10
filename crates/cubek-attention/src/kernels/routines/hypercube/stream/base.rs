@@ -271,6 +271,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 value,
                 binding.out,
                 binding.logsumexp.into(),
+                binding.sinks.into(),
                 slot_out,
                 slot_max,
                 slot_sum,

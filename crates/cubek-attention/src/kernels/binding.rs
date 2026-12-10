@@ -20,6 +20,9 @@ pub struct AttentionBinding {
     pub out: TileTensorLaunch,
     /// Each query's logsumexp, `[b, kv, g, q]`, where the tensors ask for it.
     pub logsumexp: Option<TileTensorLaunch>,
+    /// The logit each query takes in once with no value, `[b, kv, g, q]` in the sum's element,
+    /// where the tensors carry sinks.
+    pub sinks: Option<TileTensorLaunch>,
     /// Which keys each query does not see, over `[B, KV, G, Q, S]`, where the tensors carry a
     /// mask.
     pub mask: Option<TileTensorLaunch>,

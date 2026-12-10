@@ -155,6 +155,17 @@ impl AttentionTuneInputs {
         Ok(self)
     }
 
+    /// The same attention, each query taking in a logit with no value
+    /// ([`AttentionTensors::with_sinks`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AttentionTensors::with_sinks`].
+    pub fn with_sinks(mut self, sinks: PlainTensor) -> Result<Self, Decline> {
+        self.tensors = self.tensors.with_sinks(sinks)?;
+        Ok(self)
+    }
+
     /// The same attention, writing beside its output each query's logsumexp
     /// ([`AttentionTensors::with_logsumexp`]): every candidate writes it, so the winner's is the
     /// call's.
@@ -255,8 +266,8 @@ impl AttentionTuneInputs {
     }
 
     /// The key of this call's heads, elements and scoring, `queries` positions over `keys`, each at
-    /// its bucket. The key leaves a distance bias out because every routine serves it, so a winner
-    /// tuned without one still runs.
+    /// its bucket. The key leaves a distance bias and sinks out because every routine serves them, so
+    /// a winner tuned without them still runs.
     fn key_of(&self, queries: usize, keys: usize) -> AttentionKey {
         let (heads, head_dim) = self.heads_and_dim();
         AttentionKey::new(

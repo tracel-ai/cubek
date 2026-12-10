@@ -11,8 +11,8 @@ use cubek_microkernel::attention::{AttentionVisibility, ScoreTables, VisibleKeys
 /// launch binds one. Each operand is read in its own element and widened into the sum, `EA`:
 /// the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `query_ends`,
-///   `queries`, `keys`, `scale`: as `cube_staged_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`,
+///   `query_ends`, `queries`, `keys`, `scale`: as `cube_staged_attention_kernel`'s.
 #[cube(launch_unchecked)]
 pub fn cube_shuffle_attention_kernel<
     EA: Float,
@@ -27,6 +27,7 @@ pub fn cube_shuffle_attention_kernel<
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -51,6 +52,7 @@ pub fn cube_shuffle_attention_kernel<
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     for sequence in &partitioning {
         for cube in sequence {
@@ -74,6 +76,7 @@ pub fn cube_shuffle_attention_kernel<
                 &cube,
                 &o.at(&cube),
                 &lse.clone().map(|lse| lse.at(&cube)),
+                &sinks.clone().map(|sinks| sinks.at(&cube)),
                 &q.at(&cube),
                 &k,
                 &v,

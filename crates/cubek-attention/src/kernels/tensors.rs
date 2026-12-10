@@ -93,6 +93,13 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
     why: "a distance bias over several query positions needs a causal visibility to place them",
 };
 
+/// What an attention declines of sinks: a tensor that is no `[b, h, q]`, or `[Σ q_b, h]` for
+/// queries that lie end to end, or of a float element the routines do not read.
+pub const ATTENTION_SINKS_UNREAD: Decline = Decline::Unserved {
+    why: "sinks are [b, h, q], or [Σ q_b, h] for queries end to end, one logit a query, of f32, \
+          f16 or bf16",
+};
+
 /// What an attention declines of a logsumexp: one over a packed cache, or of queries that lie end
 /// to end.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
@@ -138,6 +145,9 @@ pub struct AttentionTensors {
     /// What each seen score takes by its key's distance before its query, `[b, kv, g, q, extent]`
     /// over the caller's buffer as the query is ([`with_distance_bias`](Self::with_distance_bias)).
     distance_bias: Option<PlainTensor>,
+    /// The logit each query takes in once with no value, `[b, kv, g, q]` in the sum's element
+    /// over the caller's buffer ([`with_sinks`](Self::with_sinks)).
+    sinks: Option<PlainTensor>,
 }
 
 impl core::fmt::Debug for AttentionTensors {
@@ -156,6 +166,7 @@ impl core::fmt::Debug for AttentionTensors {
             .field("logsumexp", &self.logsumexp)
             .field("mask", &self.mask)
             .field("distance_bias", &self.distance_bias)
+            .field("sinks", &self.sinks)
             .finish()
     }
 }
@@ -418,9 +429,68 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// Binds a logit with no value that each query takes in once, as a score no key holds: the
+    /// softmax of the query's scores and its logit, over the keys' values and a value of zero for
+    /// the logit. `sinks` is `[b, h, q]`, or `[Σ q_b, h]` where the queries lie end to end, one
+    /// logit a query, in the natural units of the scaled scores. A dim the logits do not vary
+    /// along is read at stride zero, so a logit a head shares is never copied; an element other
+    /// than f32 is converted once, here.
+    ///
+    /// # Guarantees
+    ///
+    /// - With `m` the max, `l` the sum and `o` the unnormalized output of a query's scores, and
+    ///   `s` its logit, the query writes `o · e^(m − m') / (l · e^(m − m') + e^(s − m'))` with
+    ///   `m' = max(m, s)`. A logit of `-1e4` leaves the output as it is without one, and one of
+    ///   `+1e4` writes zero.
+    /// - A query that sees no key writes zero.
+    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) counts the logit, a query that
+    ///   sees no key holding it, and no backward pass takes the logit's own gradient.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_SINKS_UNREAD`] for logits of other heads or queries than the attention's, or of
+    /// an element the routines do not read; [`ELEMENT_NOT_ON_DEVICE`] for an element this
+    /// device's runtime does not run.
+    pub fn with_sinks(mut self, sinks: PlainTensor) -> Result<Self, Decline> {
+        if !Self::VERIFIED.contains(&sinks.elem) {
+            return Err(ATTENTION_SINKS_UNREAD);
+        }
+        if !sinks.runs_on(&self.client) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
+        }
+        if sinks.shape().as_slice() != self.query_rows().as_slice() {
+            return Err(ATTENTION_SINKS_UNREAD);
+        }
+        let sinks = match sinks.elem == AttentionRoutineProblem::SUM {
+            true => sinks,
+            false => converted(&self.client, &sinks, AttentionRoutineProblem::SUM),
+        };
+        let (shape, strides) = (&sinks.binding.shape, &sinks.binding.strides);
+        // Along the batch, the heads and the queries as the output is, a last dim one wide.
+        let widened = match &self.query_runs {
+            None => Metadata::new(
+                [shape[0], shape[1], shape[2], 1],
+                [strides[0], strides[1], strides[2], 1],
+            ),
+            Some((ends, _)) => Metadata::new(
+                [ends.shape()[0], shape[1], shape[0], 1],
+                [0, strides[1], strides[0], 1],
+            ),
+        };
+        let heads = widened.shape[1];
+        let group = heads / self.kv.num_kv_heads();
+        let view = self
+            .dimension
+            .view(&sinks.viewed(widened), group, [0, 1, 2, 3]);
+        let (shape, strides) = (&view.binding.shape, &view.binding.strides);
+        self.sinks = Some(view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec())));
+        Ok(self)
+    }
+
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores,
     /// `[b, h, q]` in the sum's element ([`logsumexp`](Self::logsumexp)): what a backward pass
-    /// reads its probabilities back from. A query that sees no key holds the minimum value.
+    /// reads its probabilities back from. A query that sees no key holds the minimum value, or
+    /// its logit where it takes sinks ([`with_sinks`](Self::with_sinks)).
     ///
     /// # Errors
     ///
@@ -462,6 +532,15 @@ impl AttentionTensors {
         self.logsumexp
             .as_ref()
             .map(|(_, view)| view.binding.clone().into_tensor_arg())
+    }
+
+    /// Each query's logit, `[b, kv, g, q]` at its own strides, bound as a plain tensor where the
+    /// attention takes sinks: what a kernel that reads it by hand addresses. Where the queries lie
+    /// end to end, only the tile binding places each sequence's run of it.
+    pub fn sinks_arg(&self) -> Option<TensorArg> {
+        self.sinks
+            .as_ref()
+            .map(|sinks| sinks.binding.clone().into_tensor_arg())
     }
 
     /// The problem the tensors state.
@@ -694,6 +773,20 @@ impl AttentionTensors {
                     .map(Bound::arg)
             })
             .transpose()?;
+        // A logit a query, read by whoever holds its row: where the queries lie end to end, placed
+        // by its sequence's run as the output is.
+        let sinks = self
+            .sinks
+            .as_ref()
+            .map(|sinks| {
+                runs(
+                    arg(sinks, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)?
+                        .arg(),
+                )
+            })
+            .transpose()?;
         // A cell a read: a mask broadcast over a dim lies there at stride zero.
         let mask = self
             .mask
@@ -742,6 +835,7 @@ impl AttentionTensors {
             cache,
             out,
             logsumexp,
+            sinks,
             mask,
             distance_bias,
             lengths: self.lengths.binding.clone().into_tensor_arg(),
@@ -923,6 +1017,7 @@ impl AttentionTensors {
             logsumexp: None,
             mask: None,
             distance_bias: None,
+            sinks: None,
         }
     }
 
@@ -1032,14 +1127,20 @@ impl AttentionTensors {
         Ok(AttentionCacheBinding::Tiles { key, value })
     }
 
+    /// The extents a tensor with a cell for each query of each head leads with: `[b, h, q]`, or
+    /// `[Σ q_b, h]` where the queries lie end to end, as the output lays them.
+    fn query_rows(&self) -> Vec<usize> {
+        let out = self.out.shape();
+        match self.query_runs {
+            None => vec![out[0], out[2], out[1]],
+            Some(_) => vec![out[0], out[1]],
+        }
+    }
+
     /// Whether `table` holds a row of at least one cell for each query of each head: `[b, h, q, ·]`,
     /// or `[Σ q_b, h, ·]` where the queries lie end to end, as the output lays them.
     fn rows_a_query(&self, table: &PlainTensor) -> bool {
-        let out = self.out.shape();
-        let rows = match self.query_runs {
-            None => vec![out[0], out[2], out[1]],
-            Some(_) => vec![out[0], out[1]],
-        };
+        let rows = self.query_rows();
         let shape = table.shape();
         shape
             .as_slice()
@@ -1436,6 +1537,81 @@ mod tests {
         let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
 
         assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
+    }
+
+    #[test]
+    fn sinks_over_the_heads_and_queries_are_taken() {
+        let sinks = zeros(&[1, 4, 3], f32::elem_type_native());
+
+        assert!(attend_causal().with_sinks(sinks).is_ok());
+    }
+
+    /// A logit a head, bound as one cell viewed over the batch and the queries at stride zero.
+    #[test]
+    fn sinks_a_head_at_stride_zero_are_taken() {
+        let sinks =
+            zeros(&[1, 4, 1], f32::elem_type_native()).viewed(Metadata::new([1, 4, 3], [0, 1, 0]));
+
+        assert!(attend_causal().with_sinks(sinks).is_ok());
+    }
+
+    #[test]
+    fn sinks_of_other_heads_decline() {
+        let sinks = zeros(&[1, 2, 3], f32::elem_type_native());
+
+        let declined = attend_causal().with_sinks(sinks).err();
+
+        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+    }
+
+    #[test]
+    fn sinks_of_other_queries_decline() {
+        let sinks = zeros(&[1, 4, 2], f32::elem_type_native());
+
+        let declined = attend_causal().with_sinks(sinks).err();
+
+        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+    }
+
+    #[test]
+    fn sinks_of_another_rank_decline() {
+        let sinks = zeros(&[1, 4, 3, 1], f32::elem_type_native());
+
+        let declined = attend_causal().with_sinks(sinks).err();
+
+        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+    }
+
+    #[test]
+    fn sinks_of_integers_decline() {
+        let sinks = zeros(&[1, 4, 3], u32::elem_type_native());
+
+        let declined = attend_causal().with_sinks(sinks).err();
+
+        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+    }
+
+    /// Queries that lie end to end hold one logit a query of every sequence, `[Σ q_b, h]`.
+    #[test]
+    fn sinks_over_packed_queries_are_taken_end_to_end() {
+        let ends = zeros(&[2], u32::elem_type_native());
+        let tensors = attend_packed_queries(ends).expect("an attention");
+
+        let sinks = zeros(&[2, 4], f32::elem_type_native());
+
+        assert!(tensors.with_sinks(sinks).is_ok());
+    }
+
+    #[test]
+    fn sinks_over_packed_queries_a_sequence_decline() {
+        let ends = zeros(&[2], u32::elem_type_native());
+        let tensors = attend_packed_queries(ends).expect("an attention");
+
+        let declined = tensors
+            .with_sinks(zeros(&[2, 4, 1], f32::elem_type_native()))
+            .err();
+
+        assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
     }
 
     /// Two sequences' two queries end to end, over their float keys and values.

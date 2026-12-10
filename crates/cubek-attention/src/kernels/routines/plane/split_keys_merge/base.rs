@@ -132,6 +132,7 @@ impl PlaneSplitKeysMergeRoutine {
                 blueprint.slot_width,
                 tensors.out_arg(),
                 tensors.logsumexp_arg().into(),
+                tensors.sinks_arg().into(),
                 slots.out.binding().into_tensor_arg(),
                 slots.max.binding().into_tensor_arg(),
                 slots.sum.binding().into_tensor_arg(),

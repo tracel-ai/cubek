@@ -9,8 +9,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, ScoreTables, VisibleK
 /// as `storage`, over the keys its rows see, and writing each row's logsumexp where the launch binds
 /// one.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `keys`, `scale`:
-///   as `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `keys`,
+///   `scale`: as `unit_attention_kernel`'s.
 /// - `query_ends`: the cumulative counts of the sequences' queries, `[b]`, where they lie end to
 ///   end.
 /// - `queries`: the queries a sequence has, or, where they lie end to end, all of them, which caps
@@ -27,6 +27,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -51,6 +52,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     for sequence in &partitioning {
         for cube in sequence {
@@ -65,6 +67,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
                 &cube,
                 &o.at(&cube),
                 &lse.clone().map(|lse| lse.at(&cube)),
+                &sinks.clone().map(|sinks| sinks.at(&cube)),
                 &q.at(&cube),
                 &k.at(&cube),
                 &v.at(&cube),
