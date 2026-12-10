@@ -1,11 +1,8 @@
 use cubecl::ir::ElemType;
-use cubecl::ir::types::Fp8Format;
-use cubecl::post_processing::minifloat::f32_to_fp8_bits;
 use cubecl::quant::scheme::ScaleDtype;
-use cubecl::std::quant::fp4::float_to_e2m1_bits;
 use cubecl::std::quant::round::round_up_to_dtype;
 use cubecl::tile::Tile;
-use cubecl::{self as cubecl, CubeLaunch, CubeType, IntoRuntime, cube, prelude::*};
+use cubecl::{self as cubecl, CubeLaunch, CubeType, IntoRuntime, cube, e2m1x2, e4m3, prelude::*};
 use half::{bf16, f16};
 
 /// The one-element calibration bound driving the per-tensor NVFP4 scale, at its own float element.
@@ -260,6 +257,7 @@ pub(crate) fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
     ));
 
     let coarse = bound.nvfp4_coarse_scale();
+    let inv_coarse = 1.0f32 / coarse;
     if CUBE_POS == 0usize && UNIT_POS == 0u32 {
         out_global_scale[0usize] = coarse;
     }
@@ -298,24 +296,19 @@ pub(crate) fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
 
         // Pair lanes (0,1), (2,3), (4,5), (6,7) to get the exact 16-element block maximum.
         let block_max = max(local_max, plane_shuffle_xor(local_max, 1u32));
-        let wanted = block_max * 2.0f32 / 12.0f32;
-        let inner = round_up_to_dtype::<f32>(wanted / coarse, ScaleDtype::UE4M3);
+        let wanted = block_max * comptime!(2.0f32 / 12.0f32);
+        let inner = round_up_to_dtype::<f32>(wanted * inv_coarse, ScaleDtype::UE4M3);
         let effective = inner * coarse;
 
-        let scaled = y / Vector::new(effective);
-        let clamped = clamp(scaled, Vector::new(-6.0f32), Vector::new(6.0f32));
-        let codes_f32 = select(effective == 0.0f32, Vector::new(0.0f32), clamped);
-        let nibbles = float_to_e2m1_bits::<f32, Const<8>>(codes_f32);
+        let inv_effective = select(effective == 0.0f32, 0.0f32, 1.0f32 / effective);
+        let codes_f32 = clamp(
+            y * Vector::new(inv_effective),
+            Vector::new(-6.0f32),
+            Vector::new(6.0f32),
+        );
+        let word = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(codes_f32));
 
-        let mut word = 0u32;
-        #[unroll]
-        for i in 0..8usize {
-            word |= (nibbles.extract(i) & 0xFu32) << comptime!((i * 4) as u32);
-        }
-
-        let scale_byte = f32_to_fp8_bits::<Const<1>>(Vector::new(inner), Fp8Format::E4M3)
-            .extract(0usize)
-            & 0xFFu32;
+        let scale_byte = u32::cast_from(u8::reinterpret(e4m3::cast_from(inner)));
         let b1 = plane_shuffle(scale_byte, group_base + 2u32);
         let b2 = plane_shuffle(scale_byte, group_base + 4u32);
         let b3 = plane_shuffle(scale_byte, group_base + 6u32);
@@ -348,14 +341,18 @@ fn read_eight<E: Float, W: Size>(
     let width = W::value();
     let lines = comptime!(8usize / width);
     let base = ((group * 8u32 + lane_in_group) as usize) * lines;
-    let mut out = Vector::<f32, Const<8>>::empty();
-    #[unroll]
-    for l in 0..lines {
-        let vec = values.read(base + l);
+    if comptime!(width == 8) {
+        Vector::<f32, Const<8>>::cast_from(values.read(base))
+    } else {
+        let mut out = Vector::<f32, Const<8>>::empty();
         #[unroll]
-        for j in 0..width {
-            out.insert(comptime!(l * width + j), f32::cast_from(vec.extract(j)));
+        for l in 0..lines {
+            let vec = values.read(base + l);
+            #[unroll]
+            for j in 0..width {
+                out.insert(comptime!(l * width + j), f32::cast_from(vec.extract(j)));
+            }
         }
+        out
     }
-    out
 }
