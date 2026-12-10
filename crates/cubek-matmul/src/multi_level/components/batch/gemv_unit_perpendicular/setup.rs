@@ -143,7 +143,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
     }
 
     fn validate_blueprint(
-        client: &Client,
+        _client: &Client,
         blueprint: &Self::Blueprint,
         plane_dim: u32,
         problem: &MatmulProblem,
