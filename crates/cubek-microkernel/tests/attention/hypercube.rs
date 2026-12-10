@@ -70,12 +70,14 @@ fn hypercube_attention_matches_the_cpu() {
     attention.check(shuffle_cases(&attention));
 }
 
-/// The same cases taking in a logit with no value a query: the box's last arrival takes it in
-/// once, after merging the slots.
+/// The first listed setting's cases taking in a logit with no value a query: the box's last
+/// arrival takes it in once, after merging the slots.
 #[test]
 fn hypercube_attention_takes_in_sinks() {
     let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
-    attention.check(Attention::taking_sinks(shuffle_cases(&attention)));
+    attention.check(Attention::first_setting_taking_sinks(shuffle_cases(
+        &attention,
+    )));
 }

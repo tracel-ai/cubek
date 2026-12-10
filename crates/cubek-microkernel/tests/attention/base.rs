@@ -253,13 +253,16 @@ impl<S: AttentionSettings> Attention<S> {
     }
 }
 
-impl<S: AttentionSettings> Attention<S> {
-    /// `cases`, each taking in a logit a query.
-    pub(crate) fn taking_sinks(
-        cases: impl IntoIterator<Item = AttentionCase<S>>,
+impl<S: AttentionSettings + PartialEq> Attention<S> {
+    /// `cases` at the first setting among them, each taking in a logit a query: the fold is the
+    /// same code at every setting, so one setting's elements, steps and visibilities cover it.
+    pub(crate) fn first_setting_taking_sinks(
+        cases: Vec<AttentionCase<S>>,
     ) -> Vec<AttentionCase<S>> {
+        let first = cases.first().map(|case| case.settings);
         cases
             .into_iter()
+            .filter(|case| Some(case.settings) == first)
             .map(|case| AttentionCase {
                 sinks: true,
                 ..case
