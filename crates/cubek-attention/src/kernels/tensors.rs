@@ -464,7 +464,7 @@ impl AttentionTensors {
         if !sinks.runs_on(&self.client) {
             return Err(ELEMENT_NOT_ON_DEVICE);
         }
-        if *sinks.shape() != self.query_rows() {
+        if *sinks.shape() != *self.query_rows() {
             return Err(ATTENTION_SINKS_UNREAD);
         }
         let sinks = match sinks.elem == AttentionRoutineProblem::SUM {
