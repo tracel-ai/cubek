@@ -416,6 +416,7 @@ mod base {
                     &settings.microkernel,
                     settings.cube_order,
                     CubeStagedFill::BY_TMA,
+                    None,
                 );
                 match filled {
                     Ok(_) => landed += 1,
@@ -1181,6 +1182,7 @@ mod base {
                 &settings.microkernel,
                 settings.cube_order,
                 CubeStagedFill::BY_TMA,
+                None,
             );
             assert!(by_tma.is_err(), "m = {m}, rhs {rhs_layout:?}");
             let engine = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
@@ -1212,6 +1214,7 @@ mod base {
                 &settings.microkernel,
                 settings.cube_order,
                 CubeStagedFill::BY_TMA,
+                None,
             )
             .err()
         };
@@ -2361,6 +2364,7 @@ mod base {
                 &settings.microkernel,
                 settings.cube_order,
                 CubeStagedFill::BY_TMA,
+                settings.cubes_per_worker,
             )
         };
         // The settings whose stage the TMA engine lands, each with the depth of `K` it lands.
@@ -2608,5 +2612,110 @@ mod base {
         };
         assert_eq!(ring(2), (2, false, 24 * 1024));
         assert_eq!(ring(4), (1, true, 48 * 1024));
+    }
+
+    /// Split-K TMA-staged block-scaled settings are listed when the device offers bulk tensor
+    /// copies, device-scope memory visibility, and a worker count; they prepare over low-M
+    /// NVFP4 products (including ragged `m`) with TMA fills and a worker-scaled shared grid,
+    /// and decline cleanly when device features are absent.
+    #[test]
+    fn split_k_block_scaled_prepares_by_tma_and_declines_without_features() {
+        use crate::kernels::select::packed::nvfp4_scheme;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let split_settings: Vec<_> = CubeStagedMatmulRoutine
+            .block_scaled_settings(&hw)
+            .into_iter()
+            .filter(|settings| settings.cubes_per_worker.is_some())
+            .collect();
+        assert!(
+            !split_settings.is_empty(),
+            "RTX PRO 6000 with NVFP4 should list split-K block-scaled settings"
+        );
+
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let words = hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32));
+        let lhs_packing = Packing {
+            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K])
+                .expect("NVFP4 is one block along k"),
+            scheme: nvfp4_scheme(),
+        };
+        let rhs_packing = Packing {
+            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
+                .and_then(|operand| operand.in_tile_order(order, N, words))
+                .expect("NVFP4 reads in tile order"),
+            scheme: tile_order::nvfp4_scheme(),
+        };
+        let problem_for = |m, n, k| MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 128,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                m,
+                n,
+                k,
+                ElemType::Float(FloatKind::BF16),
+                MatmulOperands {
+                    lhs: Some(lhs_packing),
+                    rhs: Some(rhs_packing),
+                    out: None,
+                },
+            )
+        };
+
+        let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
+        for (m, n, k) in [(2, 5120, 4096), (7, 5120, 32768), (8, 6144, 5120), (16, 5120, 32768)] {
+            let problem = problem_for(m, n, k);
+            for settings in &split_settings {
+                let (blueprint, grid) =
+                    CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
+                        .unwrap_or_else(|decline| panic!("{settings} at {m}x{n}x{k}: {decline:?}"));
+                assert_eq!(
+                    blueprint.microkernel.fill.engine,
+                    CopyEngine::Tma,
+                    "{settings} at {m}x{n}x{k}"
+                );
+                assert!(blueprint.partitioning.shares_boxes(), "{settings}");
+                let expected_cubes = workers * settings.cubes_per_worker.unwrap().get() as u64;
+                assert_eq!(grid.cubes(), Some(expected_cubes), "{settings}");
+                let mut estimate = KernelEstimate::from(&grid);
+                CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+                let staging = estimate.staging.expect("staged estimate");
+                assert_eq!(staging.reads.len(), 3, "lhs + rhs + carry read");
+                assert_eq!(staging.writes.len(), 2, "out + carry write");
+            }
+        }
+
+        // Without device_memory_scope or workers, split-K settings are neither listed nor admitted.
+        let mut no_scope = hw.clone();
+        devices::features(&mut no_scope).device_memory_scope = false;
+        assert!(
+            CubeStagedMatmulRoutine
+                .block_scaled_settings(&no_scope)
+                .iter()
+                .all(|settings| settings.cubes_per_worker.is_none())
+        );
+        let mut no_workers = hw.clone();
+        devices::topology(&mut no_workers).num_streaming_multiprocessors = None;
+        assert!(
+            CubeStagedMatmulRoutine
+                .block_scaled_settings(&no_workers)
+                .iter()
+                .all(|settings| settings.cubes_per_worker.is_none())
+        );
+        let probe = problem_for(8, 5120, 32768);
+        for disabled in [no_scope, no_workers] {
+            for settings in &split_settings {
+                let decline = CubeStagedMatmulRoutine::prepare(&disabled, &probe, settings)
+                    .expect_err("split-K must decline without hardware support");
+                assert!(!decline.is_broken(), "{settings}: {decline:?}");
+            }
+        }
     }
 }

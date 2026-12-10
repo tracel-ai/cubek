@@ -141,6 +141,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
             store,
             picked,
             CubeStagedBoxTaker::Destination,
+            None,
         )?;
         placement.check_tma_fill(hw)?;
         placement.prepare(hw)
