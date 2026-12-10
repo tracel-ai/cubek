@@ -20,10 +20,10 @@ const UNCONSTRAINED: CmmaDims = CmmaDims {
 ///
 /// # Guarantees
 ///
-/// - Selects the device's largest unconstrained symmetric matrix peak across `cmma`, `mma`, and
-///   block-scaled MMA, canonicalized via [`device_peak_key`]; asymmetric matrix instructions map
-///   commutatively to the wider operand's symmetric peak when supported, else fall back to
-///   `ComputeDirect` on `elems.acc_register`.
+/// - Selects the device's canonical symmetric matrix peak via [`device_peak_key`] when a matching
+///   matrix instruction is supported; asymmetric matrix instructions map commutatively to the
+///   wider operand's symmetric peak when supported, else fall back to the canonical
+///   `ComputeDirect` peak for `elems.acc_register`.
 pub fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
     device_peak_key(
         client,
@@ -32,7 +32,6 @@ pub fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
 }
 
 fn compute_key_for_features(features: &Features, elems: &MatmulElems) -> ThroughputKey {
-    let direct = ThroughputKey::compute(None, elems.lhs_register, elems.acc_register);
     let Some(dims) = CmmaDims::largest_supported(
         features,
         elems.lhs_register,
@@ -40,7 +39,7 @@ fn compute_key_for_features(features: &Features, elems: &MatmulElems) -> Through
         elems.acc_register,
         UNCONSTRAINED,
     ) else {
-        return direct;
+        return ThroughputKey::compute(None, elems.lhs_register, elems.acc_register);
     };
     if elems.lhs_register == elems.rhs_register {
         return ThroughputKey::compute(Some(dims), elems.lhs_register, elems.acc_register);
@@ -63,6 +62,7 @@ fn wider_operand(lhs: cubecl::ir::ElemType, rhs: cubecl::ir::ElemType) -> cubecl
         cubecl::ir::ElemType::Float(
             cubecl::ir::FloatKind::E2M1 | cubecl::ir::FloatKind::E2M1x2,
         ) => 4,
+        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E2M3 | cubecl::ir::FloatKind::E3M2) => 6,
         other => other.size_bits(),
     };
     match elem_bits(lhs).cmp(&elem_bits(rhs)) {
