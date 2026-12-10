@@ -29,23 +29,27 @@ impl ConvPhasing {
         }
     }
 
-    /// The stride of spatial dim `dim`, 1 where it has no phases.
-    pub fn stride(&self, dim: usize) -> usize {
+    /// The stride of spatial dim `spatial_dim`, 1 where it has no phases.
+    ///
+    /// # Assumptions
+    ///
+    /// `spatial_dim` is below the count of spatial dims the phasing is of, unless it is whole.
+    pub fn stride_of_spatial_dim(&self, spatial_dim: usize) -> usize {
         match self {
             Self::Whole => 1,
-            Self::Strided(strides) => strides[dim],
+            Self::Strided(strides) => strides[spatial_dim],
         }
     }
 
-    /// Whether spatial dim `dim` is split into phases.
-    pub fn is_phased(&self, dim: usize) -> bool {
-        self.stride(dim) > 1
+    /// Whether spatial dim `spatial_dim` is split into phases.
+    pub fn is_phased_spatial_dim(&self, spatial_dim: usize) -> bool {
+        self.stride_of_spatial_dim(spatial_dim) > 1
     }
 
-    /// The phase dimension of spatial dim `dim`, where it is phased.
-    pub fn phase(&self, dim: usize) -> Option<Dimension> {
-        self.is_phased(dim)
-            .then(|| ConvDimension::Phase(dim).dimension())
+    /// The phase dimension of spatial dim `spatial_dim`, where it is phased.
+    pub fn phase_of_spatial_dim(&self, spatial_dim: usize) -> Option<Dimension> {
+        self.is_phased_spatial_dim(spatial_dim)
+            .then(|| ConvDimension::Phase(spatial_dim).as_dimension())
     }
 
     /// The phase dimensions, in the order of the spatial dims.
@@ -53,7 +57,7 @@ impl ConvPhasing {
         match self {
             Self::Whole => Vec::new(),
             Self::Strided(strides) => (0..strides.len())
-                .filter_map(|dim| self.phase(dim))
+                .filter_map(|spatial_dim| self.phase_of_spatial_dim(spatial_dim))
                 .collect(),
         }
     }
@@ -96,13 +100,13 @@ mod tests {
         assert_eq!(
             phasing.dimensions(),
             [
-                ConvDimension::Phase(0).dimension(),
-                ConvDimension::Phase(2).dimension()
+                ConvDimension::Phase(0).as_dimension(),
+                ConvDimension::Phase(2).as_dimension()
             ]
         );
-        assert_eq!(phasing.phase(1), None);
-        assert_eq!(phasing.stride(2), 3);
-        assert_eq!(ConvPhasing::Whole.stride(5), 1);
+        assert_eq!(phasing.phase_of_spatial_dim(1), None);
+        assert_eq!(phasing.stride_of_spatial_dim(2), 3);
+        assert_eq!(ConvPhasing::Whole.stride_of_spatial_dim(5), 1);
         assert!(ConvPhasing::Whole.dimensions().is_empty());
     }
 }

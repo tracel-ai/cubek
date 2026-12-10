@@ -146,10 +146,9 @@ where
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for. Not held: a key's problem places the
-    /// candidate in a round, and may never be launched.
+    /// routine declines it on the device it was listed for.
     pub fn prepared(&self, key: &SwigluKey) -> Option<SwigluRoutinePrepared<M>> {
-        R::prepare(&self.hw, &SwigluRoutineProblem::from(key), &self.settings)
+        self.prepare(&SwigluRoutineProblem::from(key))
             .ok()
             .map(|(blueprint, grid)| SwigluRoutinePrepared::new(blueprint, grid))
     }

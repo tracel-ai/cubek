@@ -1,5 +1,4 @@
-use super::{CubeStagedConvRoutine, PlaneWindowConvRoutine};
-use crate::kernels::tiled::{ConvRoutine, ConvTensors, CubeStagedConvSettings};
+use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 
@@ -8,8 +7,9 @@ use cubek_std::Hardware;
 /// [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate) the device lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConvRoutineKind {
-    /// `CubeStagedConvRoutine` at the setting named, or at the first of its settings that serves
-    /// the convolution where none is.
+    /// `CubeStagedConvRoutine` at the setting named, or at the first of its unflattened settings
+    /// that serves the convolution where none is: a flattened setting declines
+    /// `FlattenElsewhere` there, so it is never chosen.
     CubeStaged(Option<CubeStagedConvSettings>),
     /// `PlaneWindowConvRoutine` at the first of its settings that serves the convolution.
     PlaneWindow,
@@ -29,17 +29,14 @@ impl ConvRoutineKind {
     /// `tensors` launched on `hw` by this routine, at the setting it names or finds. Nothing is
     /// launched where the output is empty.
     ///
+    /// # Assumptions
+    ///
+    /// `hw` describes the device of the tensors' client.
+    ///
     /// # Errors
     ///
     /// Why the routine declines the convolution on `hw`.
     pub fn launch_on(&self, hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
-        if tensors.is_empty() {
-            return Ok(());
-        }
-        match self {
-            Self::CubeStaged(Some(pinned)) => CubeStagedConvRoutine.launch_on(hw, tensors, pinned),
-            Self::CubeStaged(None) => CubeStagedConvRoutine.launch_first_served(hw, tensors),
-            Self::PlaneWindow => PlaneWindowConvRoutine.launch_first_served(hw, tensors),
-        }
+        ConvLauncher::new(*self).launch(hw, tensors)
     }
 }

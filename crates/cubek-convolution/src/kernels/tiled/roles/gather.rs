@@ -27,11 +27,11 @@ impl ConvGather {
         }
     }
 
-    /// The window's input and output extents along `dim`.
+    /// The window's input and output extents along `spatial_dim`.
     pub fn window_ends(self, spatial_dim: &SpatialDim) -> (usize, usize) {
         match self {
-            Self::Window => (spatial_dim.gathered, spatial_dim.out),
-            Self::Gradient => (spatial_dim.out, spatial_dim.gathered),
+            Self::Window => (spatial_dim.gathered_cells, spatial_dim.out_cells),
+            Self::Gradient => (spatial_dim.out_cells, spatial_dim.gathered_cells),
         }
     }
 }
