@@ -233,6 +233,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let ranked = |problem: &MatmulRoutineProblem,
                       settings: &CubeStagedMatmulRoutineSettings| {
@@ -547,6 +548,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         })
     }
 

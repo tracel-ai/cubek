@@ -1274,10 +1274,19 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                     rhs: alignment(rhs, packed.elem_alignments.rhs),
                     out: packed.elem_alignments.out,
                 };
+                let start = |operand: &StoredTensor| match operand.packing().is_none() {
+                    true => operand.values().start_bytes(),
+                    false => 0,
+                };
                 let problem = MatmulRoutineProblem {
                     destination: Out::DESTINATION,
                     elem_alignments: alignments,
                     buffer_alignments: alignments,
+                    start_bytes: MatmulOperands {
+                        lhs: start(lhs),
+                        rhs: start(rhs),
+                        out: self.out.start_bytes(),
+                    },
                     stored_tiles: MatmulOperands {
                         lhs: lhs.stored_tile(),
                         rhs: rhs.stored_tile(),

@@ -231,7 +231,9 @@ mod tests {
                 layout: OperandLayout::Along(K),
                 batching: MatmulBatching::Shared,
                 roles: ColumnRoles::Single,
+                line_alignment: cubek_std::tune_key::LineAlignment::MAX,
             },
+            cubek_std::tune_key::LineAlignment::MAX,
         )
     }
 
@@ -252,6 +254,7 @@ mod tests {
             1,
             OperandKey::float(Some(K), MatmulBatching::Shared),
             OperandKey::float(Some(N), MatmulBatching::Shared),
+            cubek_std::tune_key::LineAlignment::MAX,
         );
         assert!(candidate.prepared(&float_key).is_none());
     }
@@ -278,5 +281,94 @@ mod tests {
         )
         .swap_remove(0);
         assert!(candidate.prepared(&packed_key()).is_none());
+    }
+
+    /// Packed products keyed through `create_key` preserve routine admission across non-power-of-two
+    /// `k` and `n` shapes on every target device.
+    #[test]
+    fn key_preserves_packed_admission_across_extents() {
+        use crate::kernels::{
+            CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+            create_key,
+        };
+        use cubecl::zspace::metadata::Metadata;
+        use cubek_microkernel::matmul::MatmulOperands;
+
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_store(QuantStore::PackedU32(1))
+            .with_levels([
+                BlockScale::per_block([16, 1], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ]);
+        let devices_to_check = [
+            ("strix_halo", devices::strix_halo()),
+            ("h100", devices::h100()),
+            ("rtx_pro_6000", devices::rtx_pro_6000()),
+            ("cdna_wave64", devices::cdna_wave64()),
+            ("m2_pro", devices::m2_pro()),
+        ];
+        for (m, k, n) in [
+            (1, 160, 48),
+            (1, 1536, 320),
+            (4, 3072, 5120),
+            (64, 5120, 5120),
+            (64, 5184, 2560),
+            (64, 6144, 6144),
+        ] {
+            let lhs = Metadata::new([m, k], vec![k, 1]);
+            let rhs = Metadata::new([k, n], vec![1, k / 8]);
+            let key = create_key(
+                F16,
+                (&lhs, OperandKind::Float),
+                (&rhs, OperandKind::Quantized(scheme)),
+            );
+            for (dev_name, hw) in &devices_to_check {
+                let Some(key_problem) = key.packed_problem(hw) else {
+                    continue;
+                };
+                let rhs_packing = key.shape().rhs.packing([K, N], hw).flatten();
+                let actual = MatmulRoutineProblem::packed(
+                    m,
+                    n,
+                    k,
+                    F16,
+                    MatmulOperands {
+                        lhs: None,
+                        rhs: rhs_packing,
+                        out: None,
+                    },
+                );
+                for settings in PlaneShuffleMatmulRoutine::packed_settings() {
+                    assert_eq!(
+                        PlaneShuffleMatmulRoutine::prepare(hw, &key_problem, &settings).is_ok(),
+                        PlaneShuffleMatmulRoutine::prepare(hw, &actual, &settings).is_ok(),
+                        "{dev_name} ({m},{k},{n}) plane-shuffle {settings}"
+                    );
+                }
+                for settings in CubeShuffleMatmulRoutine::packed_settings(hw) {
+                    assert_eq!(
+                        CubeShuffleMatmulRoutine::prepare(hw, &key_problem, &settings).is_ok(),
+                        CubeShuffleMatmulRoutine::prepare(hw, &actual, &settings).is_ok(),
+                        "{dev_name} ({m},{k},{n}) cube-shuffle {settings}"
+                    );
+                }
+                for settings in CubeStagedMatmulRoutine.packed_settings(hw) {
+                    assert_eq!(
+                        CubeStagedMatmulRoutine::prepare(hw, &key_problem, &settings).is_ok(),
+                        CubeStagedMatmulRoutine::prepare(hw, &actual, &settings).is_ok(),
+                        "{dev_name} ({m},{k},{n}) cube-staged {settings}"
+                    );
+                }
+                for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(hw) {
+                    assert_eq!(
+                        HypercubeLastArrivalMatmulRoutine::prepare(hw, &key_problem, &settings)
+                            .is_ok(),
+                        HypercubeLastArrivalMatmulRoutine::prepare(hw, &actual, &settings).is_ok(),
+                        "{dev_name} ({m},{k},{n}) hypercube {settings}"
+                    );
+                }
+            }
+        }
     }
 }
