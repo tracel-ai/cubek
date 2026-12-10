@@ -342,6 +342,7 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
 struct SpreadShape<'a> {
     pub name: &'a str,
     pub text: &'a str,
+    /// Input extent along each axis, walked in order (Arrival Usage).
     pub shape: Vec<usize>,
     pub axis: usize,
     pub operation: ReduceOperation,

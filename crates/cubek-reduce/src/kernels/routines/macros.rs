@@ -91,7 +91,7 @@ macro_rules! best_microkernel {
             &microkernel,
             $crate::kernels::LaneCountLimits {
                 widest_line: microkernel.widest_line(),
-                extra_elements: [None, None],
+                ..Default::default()
             },
         )?;
         (microkernel, lane_count)

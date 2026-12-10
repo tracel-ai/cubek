@@ -80,7 +80,10 @@ impl Reduce {
     ///
     /// # Errors
     ///
-    /// Every [`ReduceError`].
+    /// [`ReduceError::IndicesUnsupported`], [`ReduceError::InvalidAxis`],
+    /// [`ReduceError::EmptyTopK`], [`ReduceError::ReduceAxisTooSmall`],
+    /// [`ReduceError::MismatchOutputShape`], [`ReduceError::MismatchIndicesShape`], or
+    /// [`ReduceError::Declined`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the operands and what the reduction computes, as a caller states them"
@@ -110,10 +113,6 @@ impl Reduce {
     }
 
     /// Reduces validated `tensors` with the configured strategy and optional workspace.
-    ///
-    /// # Guarantees
-    ///
-    /// - Nothing is launched when the output is empty.
     ///
     /// # Errors
     ///

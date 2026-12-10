@@ -102,7 +102,7 @@ impl ReduceOperandLayout {
         }
     }
 
-    pub fn dense_rows(row_value_count: usize) -> Self {
+    pub fn dense_rows_of_value_count(row_value_count: usize) -> Self {
         Self {
             elem_alignment: ElemAlignment::dense_rows(row_value_count),
             start_bytes: 0,
@@ -110,7 +110,7 @@ impl ReduceOperandLayout {
         }
     }
 
-    pub fn stored_piece(lane_count: usize) -> Self {
+    pub fn stored_piece_at_lane_count(lane_count: usize) -> Self {
         Self {
             elem_alignment: ElemAlignment::stored_piece(lane_count),
             start_bytes: 0,
@@ -195,6 +195,10 @@ pub struct ReduceWorkspaceCapacity {
     pub index_count: usize,
     /// Counters available for arrived parts per row box, in `u32`.
     pub arrival_count: usize,
+    /// Byte offset past the backing buffer's start for `partials`.
+    pub partials_start_bytes: u64,
+    /// Byte offset past the backing buffer's start for `partial_indices`.
+    pub partial_indices_start_bytes: u64,
 }
 
 impl ReduceWorkspaceCapacity {
@@ -203,6 +207,8 @@ impl ReduceWorkspaceCapacity {
         value_count: usize::MAX,
         index_count: usize::MAX,
         arrival_count: usize::MAX,
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
     };
 
     /// Whether every buffer holds at least the cells `needs` asks of it.
@@ -218,6 +224,8 @@ impl ReduceWorkspaceCapacity {
             value_count: self.value_count.max(other.value_count),
             index_count: self.index_count.max(other.index_count),
             arrival_count: self.arrival_count.max(other.arrival_count),
+            partials_start_bytes: 0,
+            partial_indices_start_bytes: 0,
         }
     }
 }
@@ -323,7 +331,7 @@ impl ReduceRoutineProblem {
     ) -> Self {
         let stated = Self::stated(input, &Geometry::from(out), axis, operation, elements);
         Self {
-            input_layout: ReduceOperandLayout::stored_piece(lane_count),
+            input_layout: ReduceOperandLayout::stored_piece_at_lane_count(lane_count),
             out_layout: ReduceOperandLayout::from_binding(out),
             ..stated
         }
@@ -390,50 +398,6 @@ impl ReduceRoutineProblem {
     ) -> (Geometry, Vec<Dimension>) {
         let (axes, dimensions) = self.labelled_axes(geometry.shape(), geometry.strides(), along);
         (Geometry::new(&axes), dimensions)
-    }
-
-    /// The `(extent, stride)` of each axis of an operand of `shape` at `strides`, in its order,
-    /// and the dimension each carries: `along` for the reduced axis, [`BATCH`] for every other, so
-    /// [`BATCH`] spans the row axes, the first coarsest, on either side of the reduced one.
-    /// A row axis one long holds no step and is left out. Neighbouring row axes that step as one
-    /// (the outer's stride the inner's whole span) merge into one, so a contiguous operand's rows
-    /// before and after the reduced axis are one axis each. An operand with no row axis left is
-    /// given a row axis of one.
-    fn labelled_axes(
-        &self,
-        shape: &[usize],
-        strides: &[usize],
-        along: Dimension,
-    ) -> (Vec<(usize, usize)>, Vec<Dimension>) {
-        let stepping = (0..shape.len()).filter(|&d| d == self.axis || shape[d] != 1);
-        let mut labelled: Vec<(Dimension, (usize, usize))> = Vec::new();
-        for d in stepping {
-            let dimension = match d == self.axis {
-                true => along,
-                false => BATCH,
-            };
-            let axis = (shape[d], strides[d]);
-            let merged = match (labelled.last(), dimension) {
-                (Some(&(BATCH, outer)), BATCH) => merged_rows(outer, axis),
-                _ => None,
-            };
-            match merged {
-                Some(merged) => {
-                    labelled
-                        .last_mut()
-                        .expect("a merged axis has an outer one")
-                        .1 = merged
-                }
-                None => labelled.push((dimension, axis)),
-            }
-        }
-        if !labelled.iter().any(|&(dimension, _)| dimension == BATCH) {
-            labelled.insert(0, (BATCH, ONE_ROW));
-        }
-        labelled
-            .into_iter()
-            .map(|(dimension, axis)| (axis, dimension))
-            .unzip()
     }
 
     /// The input's shape with the reduced axis `reduced_count` long.
@@ -605,6 +569,52 @@ impl ReduceRoutineProblem {
     }
 }
 
+impl ReduceRoutineProblem {
+    /// The `(extent, stride)` of each axis of an operand of `shape` at `strides`, in its order,
+    /// and the dimension each carries: `along` for the reduced axis, [`BATCH`] for every other, so
+    /// [`BATCH`] spans the row axes, the first coarsest, on either side of the reduced one.
+    /// A row axis one long holds no step and is left out. Neighbouring row axes that step as one
+    /// (the outer's stride the inner's whole span) merge into one, so a contiguous operand's rows
+    /// before and after the reduced axis are one axis each. An operand with no row axis left is
+    /// given a row axis of one.
+    fn labelled_axes(
+        &self,
+        shape: &[usize],
+        strides: &[usize],
+        along: Dimension,
+    ) -> (Vec<(usize, usize)>, Vec<Dimension>) {
+        let stepping = (0..shape.len()).filter(|&d| d == self.axis || shape[d] != 1);
+        let mut labelled: Vec<(Dimension, (usize, usize))> = Vec::new();
+        for d in stepping {
+            let dimension = match d == self.axis {
+                true => along,
+                false => BATCH,
+            };
+            let axis = (shape[d], strides[d]);
+            let merged = match (labelled.last(), dimension) {
+                (Some(&(BATCH, outer)), BATCH) => merged_rows(outer, axis),
+                _ => None,
+            };
+            match merged {
+                Some(merged) => {
+                    labelled
+                        .last_mut()
+                        .expect("a merged axis has an outer one")
+                        .1 = merged
+                }
+                None => labelled.push((dimension, axis)),
+            }
+        }
+        if !labelled.iter().any(|&(dimension, _)| dimension == BATCH) {
+            labelled.insert(0, (BATCH, ONE_ROW));
+        }
+        labelled
+            .into_iter()
+            .map(|(dimension, axis)| (axis, dimension))
+            .unzip()
+    }
+}
+
 /// The `(extent, stride)` of a row axis that holds one row.
 const ONE_ROW: (usize, usize) = (1, 1);
 
@@ -656,7 +666,7 @@ impl ReduceRoutineProblem {
         let f32 = ElemType::Float(FloatKind::F32);
         let i32 = ElemType::Int(IntKind::I32);
         let innermost = shape.len() - 1;
-        let layout = ReduceOperandLayout::dense_rows(shape[innermost]);
+        let layout = ReduceOperandLayout::dense_rows_of_value_count(shape[innermost]);
         Self {
             shape: shape.to_vec(),
             axis,
@@ -813,7 +823,7 @@ mod tests {
         let problem = ReduceRoutineProblem {
             indices: Some(ReduceIndices {
                 element: U32,
-                layout: ReduceOperandLayout::dense_rows(1),
+                layout: ReduceOperandLayout::dense_rows_of_value_count(1),
             }),
             ..ReduceRoutineProblem::dense(&[ROW_COUNT, ROW_VALUE_COUNT], 1, ReduceOperation::ArgMax)
         };

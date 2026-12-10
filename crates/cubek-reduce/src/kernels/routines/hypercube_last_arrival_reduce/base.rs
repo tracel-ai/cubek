@@ -14,12 +14,13 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Launcher;
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
@@ -130,6 +131,8 @@ fn capacity_at(
             false => 0,
         },
         arrival_count: problem.row_box_count_at_lane_count(lane_count),
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
     }
 }
 
@@ -183,6 +186,9 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         ReducePlanner::plan_admission(hw, problem)?;
+        if u32::try_from(problem.reduced_extent()).is_err() {
+            return Err(ROW_PAST_32_BITS);
+        }
         let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
         if !hw
             .properties
@@ -196,14 +202,12 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             &problem.work_item(),
             &settings.microkernel,
         )?;
+        let carries_indices = problem.operation.carrier().carries_indices();
         let extra_elements = [
             Some(problem.elements.accumulator),
-            problem
-                .operation
-                .carrier()
-                .carries_indices()
-                .then_some(ElemType::UInt(UIntKind::U32)),
+            carries_indices.then_some(ElemType::UInt(UIntKind::U32)),
         ];
+        let extra_alignments = workspace_start_alignments(problem, carries_indices);
         let lane_count = Self::lane_count(
             hw,
             problem,
@@ -211,6 +215,7 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             LaneCountLimits {
                 widest_line: microkernel.widest_line(),
                 extra_elements,
+                extra_alignments,
             },
         )?;
         let cube = CubeResources {
@@ -235,9 +240,6 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             partitioning,
             lane_count,
         };
-        if u32::try_from(problem.reduced_extent()).is_err() {
-            return Err(ROW_PAST_32_BITS);
-        }
         let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
         if !capacity.holds(&capacity_of(problem, &blueprint)) {
             return Err(PARTIALS_TOO_SHORT);
@@ -269,7 +271,6 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             * problem.operation.written_per_row()
             * problem.row_value_count_at_lane_count(blueprint.lane_count);
         let acc_size = problem.elements.accumulator.size();
-        let u32_size = size_of::<u32>();
 
         // Amortize the last cube's partial reads and output writes across all `part_count` cubes.
         let mut reads = vec![
@@ -286,38 +287,90 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             bytes: (partial_elems * acc_size) as u64,
             run_bytes: blueprint.lane_count.max(1) * acc_size,
         }];
-        if problem.operation.carrier().carries_indices() {
-            let idx_stream = GlobalStream {
-                bytes: (partial_elems * u32_size) as u64,
-                run_bytes: blueprint.lane_count.max(1) * u32_size,
-            };
-            reads.push(idx_stream);
-            writes.push(idx_stream);
-        }
+        push_partial_index_streams(
+            problem.operation.carrier().carries_indices(),
+            &mut reads,
+            &mut writes,
+            partial_elems,
+            blueprint.lane_count,
+        );
         let out_cells = box_rows * problem.operation.written_per_row();
         writes.push(GlobalStream {
             bytes: ((out_cells * problem.elements.out.size()) / part_count).max(1) as u64,
             run_bytes: blueprint.lane_count.max(1) * problem.elements.out.size(),
         });
-        if let Some(indices) = problem.indices {
-            writes.push(GlobalStream {
-                bytes: ((out_cells * indices.element.size()) / part_count).max(1) as u64,
-                run_bytes: blueprint.lane_count.max(1) * indices.element.size(),
-            });
-        }
+        push_output_index_stream(
+            problem.indices,
+            &mut writes,
+            out_cells,
+            part_count,
+            blueprint.lane_count,
+        );
         let shared_bytes = blueprint
             .microkernel
             .shared_memory_bytes_at_lane_count(blueprint.lane_count)
             as u64;
-        estimate.staging = Some(ReducePlanner::plan_cube_staging(ReduceStagingShape {
-            operations: (input_elems + partial_elems) as f64,
+        estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
+            operation_count: (input_elems + partial_elems) as f64,
             reads,
             writes,
-            shared_reads: shared_bytes,
-            shared_writes: shared_bytes,
-            drain_atomics: 1,
+            shared_read_bytes: shared_bytes,
+            shared_write_bytes: shared_bytes,
+            drain_atomic_count: 1,
         }));
     }
+}
+
+fn workspace_start_alignments(
+    problem: &ReduceRoutineProblem,
+    carries_indices: bool,
+) -> [Option<ElemAlignment>; 2] {
+    let Some(capacity) = problem.workspace_capacity else {
+        return [None, None];
+    };
+    [
+        Some(ElemAlignment::at_start(
+            capacity.partials_start_bytes,
+            problem.elements.accumulator.size(),
+        )),
+        carries_indices.then(|| {
+            ElemAlignment::at_start(capacity.partial_indices_start_bytes, size_of::<u32>())
+        }),
+    ]
+}
+
+fn push_partial_index_streams(
+    carries_indices: bool,
+    reads: &mut Vec<GlobalStream>,
+    writes: &mut Vec<GlobalStream>,
+    partial_elems: usize,
+    lane_count: usize,
+) {
+    if !carries_indices {
+        return;
+    }
+    let idx_stream = GlobalStream {
+        bytes: (partial_elems * size_of::<u32>()) as u64,
+        run_bytes: lane_count.max(1) * size_of::<u32>(),
+    };
+    reads.push(idx_stream);
+    writes.push(idx_stream);
+}
+
+fn push_output_index_stream(
+    indices: Option<crate::kernels::ReduceIndices>,
+    writes: &mut Vec<GlobalStream>,
+    out_cells: usize,
+    part_count: usize,
+    lane_count: usize,
+) {
+    let Some(indices) = indices else {
+        return;
+    };
+    writes.push(GlobalStream {
+        bytes: ((out_cells * indices.element.size()) / part_count).max(1) as u64,
+        run_bytes: lane_count.max(1) * indices.element.size(),
+    });
 }
 
 impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
@@ -533,6 +586,22 @@ mod tests {
         let declined = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
             .expect_err("32 bits count no such row");
         assert_eq!(declined, ROW_PAST_32_BITS);
+    }
+
+    #[test]
+    fn workspace_partials_start_offset_narrows_lane_count() {
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem {
+            workspace_capacity: Some(ReduceWorkspaceCapacity {
+                partials_start_bytes: 4,
+                ..ReduceWorkspaceCapacity::UNBOUNDED
+            }),
+            ..ReduceRoutineProblem::dense(&[4, 4096], 1, ReduceOperation::Sum)
+        };
+        let settings = HypercubeLastArrivalReduceRoutine::settings(&hw)[0];
+        let (blueprint, _) = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
+            .expect("offset partials narrow lane count");
+        assert_eq!(blueprint.lane_count, 1);
     }
 
     fn launch_shortest_parts(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {

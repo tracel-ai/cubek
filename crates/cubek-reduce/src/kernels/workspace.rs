@@ -93,12 +93,15 @@ impl ReduceWorkspace {
 }
 
 impl ReduceWorkspace {
-    /// The cell capacities its buffers hold, its partials measured in `accumulator`.
+    /// The cell capacities and start byte offsets its buffers hold, its partials measured in
+    /// `accumulator`.
     pub(crate) fn capacity_in(&self, accumulator: ElemType) -> ReduceWorkspaceCapacity {
         ReduceWorkspaceCapacity {
             value_count: (self.partials.size_in_used() / accumulator.size() as u64) as usize,
             index_count: (self.partial_indices.size_in_used() / size_of::<u32>() as u64) as usize,
             arrival_count: (self.arrivals.size_in_used() / size_of::<u32>() as u64) as usize,
+            partials_start_bytes: self.partials.offset_start.unwrap_or(0),
+            partial_indices_start_bytes: self.partial_indices.offset_start.unwrap_or(0),
         }
     }
 }
@@ -185,7 +188,22 @@ mod tests {
                 value_count: 8,
                 index_count: 8,
                 arrival_count: 2,
+                partials_start_bytes: 0,
+                partial_indices_start_bytes: 0,
             }
         );
+    }
+
+    #[test]
+    fn a_workspace_records_scratch_start_byte_offsets() {
+        let client = cubecl::test_device().client();
+        let workspace = ReduceWorkspace {
+            partials: client.empty(64).offset_start(4),
+            partial_indices: client.empty(32).offset_start(8),
+            arrivals: client.empty(8),
+        };
+        let capacity = workspace.capacity_in(ElemType::Float(FloatKind::F32));
+        assert_eq!(capacity.partials_start_bytes, 4);
+        assert_eq!(capacity.partial_indices_start_bytes, 8);
     }
 }

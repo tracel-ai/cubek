@@ -310,6 +310,20 @@ mod tests {
     }
 
     #[test]
+    fn prepared_returns_none_for_declined_key() {
+        let hw = lacking_every_feature();
+        let key = ReduceKey::from(&ReduceRoutineProblem::dense(
+            &[8, 64],
+            1,
+            ReduceOperation::Sum,
+        ));
+        let candidate = ReduceCandidate::from(
+            ReduceSettingLauncher::<CubeStagedReduceRoutine>::list(&hw).remove(0),
+        );
+        assert!(candidate.prepared(&key).is_none());
+    }
+
+    #[test]
     fn empty_tensors_launch_is_a_no_op() {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         let candidate = ReduceCandidate::from(
@@ -317,6 +331,19 @@ mod tests {
         );
         let tensors = ReduceTensors::zeros(&[0, 8], 1, ReduceOperation::Sum);
         assert_eq!(candidate.launch(&tensors), Ok(()));
+    }
+
+    #[test]
+    fn empty_tensors_launch_unbound_is_a_no_op() {
+        let hw = lacking_every_feature();
+        let candidate = ReduceCandidate::from(
+            ReduceSettingLauncher::<CubeStagedReduceRoutine>::list(&hw).remove(0),
+        );
+        let tensors = ReduceTensors::unbound_zeros(&[0, 8], 1, ReduceOperation::Sum);
+        let result = candidate.launch_unbound::<StoredTileOperand>(&tensors, |_| {
+            unreachable!("empty tensors skip binding")
+        });
+        assert_eq!(result, Ok(()));
     }
 
     fn declines_unbound(candidate: impl Into<ReduceCandidate>) {

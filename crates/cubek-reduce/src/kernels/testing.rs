@@ -31,14 +31,14 @@ pub type BufferLaunch = fn(&Hardware, &ReduceTensors) -> Result<(), Decline>;
 pub type UnboundLaunch =
     fn(&Client, TensorBinding, TensorBinding, &Reduction) -> Result<(), Decline>;
 
-fn product_values(value_count: usize) -> Vec<f32> {
+fn product_values_of_count(value_count: usize) -> Vec<f32> {
     const FACTORS: [f32; 7] = [1.0, -1.0, 2.0, 0.5, 1.0, 2.0, 0.5];
     (0..value_count)
         .map(|i| FACTORS[i % FACTORS.len()])
         .collect()
 }
 
-fn whole_values(value_count: usize) -> Vec<f32> {
+fn whole_values_of_count(value_count: usize) -> Vec<f32> {
     (0..value_count).map(whole_value_at_index).collect()
 }
 
@@ -75,7 +75,9 @@ impl Reduction {
         out_shape[self.axis] = self.operation.written_per_row();
         out_shape
     }
+}
 
+impl Reduction {
     fn out_element(&self) -> ElemType {
         match self.operation.writes() {
             ReduceWrites::Values | ReduceWrites::Both => F32,
@@ -86,8 +88,8 @@ impl Reduction {
     fn input(&self) -> Vec<f32> {
         let count = self.shape.iter().product();
         match self.operation {
-            ReduceOperation::Prod => product_values(count),
-            _ => whole_values(count),
+            ReduceOperation::Prod => product_values_of_count(count),
+            _ => whole_values_of_count(count),
         }
     }
 }
@@ -288,23 +290,25 @@ impl ScopeChecker for ReduceScopeChecker {
             ReduceCheckMode::Buffers(_) | ReduceCheckMode::Unbound(_) => {
                 vec![reference_by_operation(reduction, reduction.operation)]
             }
-            ReduceCheckMode::WithIndices(_) => {
-                let values = match reduction.operation {
-                    ReduceOperation::ArgMax => ReduceOperation::Max,
-                    ReduceOperation::ArgMin => ReduceOperation::Min,
-                    ReduceOperation::ArgTopK { k } => ReduceOperation::TopK { k },
-                    operation => unreachable!("{operation:?} writes no indices beside its values"),
-                };
-                [values, reduction.operation]
-                    .map(|operation| reference_by_operation(reduction, operation))
-                    .into()
-            }
+            ReduceCheckMode::WithIndices(_) => with_indices_reference(reduction),
         }
     }
 
     fn tolerance(&self, _reduction: &Reduction) -> f32 {
         TOLERANCE
     }
+}
+
+fn with_indices_reference(reduction: &Reduction) -> Vec<HostData> {
+    let values = match reduction.operation {
+        ReduceOperation::ArgMax => ReduceOperation::Max,
+        ReduceOperation::ArgMin => ReduceOperation::Min,
+        ReduceOperation::ArgTopK { k } => ReduceOperation::TopK { k },
+        operation => unreachable!("{operation:?} writes no indices beside its values"),
+    };
+    [values, reduction.operation]
+        .map(|operation| reference_by_operation(reduction, operation))
+        .into()
 }
 
 fn launch_buffers(

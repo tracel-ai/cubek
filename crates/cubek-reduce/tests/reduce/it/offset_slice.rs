@@ -19,7 +19,7 @@ use crate::reduce::it::test_case::{
 #[test]
 fn reduces_an_offset_slice_accurately() {
     const ROW_COUNT: usize = 4;
-    const ROW_LEN: usize = 16;
+    const ROW_VALUE_COUNT: usize = 16;
     let client = cubecl::test_device().client();
     let f32_dtype = f32::elem_type_native();
     let elem_bytes = size_of::<f32>();
@@ -28,12 +28,13 @@ fn reduces_an_offset_slice_accurately() {
         .next_multiple_of(elem_bytes);
     let offset_elems = offset_bytes / elem_bytes;
 
-    let total_backing = offset_elems + ROW_COUNT * ROW_LEN;
+    let total_backing = offset_elems + ROW_COUNT * ROW_VALUE_COUNT;
     let backing_values: Vec<f32> = (0..total_backing).map(|i| (i as f32) * 0.5 - 3.0).collect();
     let backing_handle = client.create_from_slice(f32::as_bytes(&backing_values));
     let sliced_handle = backing_handle.offset_start(offset_bytes as u64);
 
-    let input = TensorHandle::new_contiguous([ROW_COUNT, ROW_LEN], sliced_handle, f32_dtype);
+    let input =
+        TensorHandle::new_contiguous([ROW_COUNT, ROW_VALUE_COUNT], sliced_handle, f32_dtype);
     let out = TensorHandle::empty(&client, [ROW_COUNT, 1], f32_dtype);
 
     let launched = Reduce::new(RULE).execute(
@@ -50,7 +51,7 @@ fn reduces_an_offset_slice_accurately() {
 
     let expected_input = HostData::row_major(
         HostDataVec::F32(backing_values[offset_elems..].to_vec()),
-        Shape::new([ROW_COUNT, ROW_LEN]),
+        Shape::new([ROW_COUNT, ROW_VALUE_COUNT]),
     );
     is_the_references(
         &client,

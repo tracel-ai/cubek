@@ -1,13 +1,13 @@
 use super::kernel::unit_direct_zero_reduce_kernel;
 use crate::kernels::{
     ReduceBinder, ReduceBlueprint, ReducePlanner, ReduceRoutineProblem, ReduceStagingShape,
-    ReduceTensors,
+    ReduceTensors, TILED_OPERAND_UNSUPPORTED,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_microkernel::zero::unit::{UnitDirectZeroMicrokernel, UnitDirectZeroMicrokernelSettings};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
 
 /// A reduction's output zeroed, a unit per box of rows' cells: what a reduction that adds its
@@ -69,7 +69,7 @@ impl Routine for UnitDirectZeroReduceRoutine {
         problem: &ReduceRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        ReducePlanner::plan_zero_admission(hw, problem)?;
+        check_zero_admission(hw, problem)?;
         let microkernel = UnitDirectZeroMicrokernel::best(hw, &(), &settings.microkernel)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &(), &mut vectorization);
@@ -103,18 +103,25 @@ impl Routine for UnitDirectZeroReduceRoutine {
             .max(1);
         let out_cells = cube_rows * problem.operation.written_per_row();
         let elem_size = problem.elements.out.size();
-        estimate.staging = Some(ReducePlanner::plan_cube_staging(ReduceStagingShape {
-            operations: 0.0,
+        estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
+            operation_count: 0.0,
             reads: Vec::new(),
             writes: vec![GlobalStream {
                 bytes: (out_cells * elem_size) as u64,
                 run_bytes: blueprint.lane_count.max(1) * elem_size,
             }],
-            shared_reads: 0,
-            shared_writes: 0,
-            drain_atomics: 0,
+            shared_read_bytes: 0,
+            shared_write_bytes: 0,
+            drain_atomic_count: 0,
         }));
     }
+}
+
+fn check_zero_admission(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
+    if problem.out_layout.is_tiled {
+        return Err(TILED_OPERAND_UNSUPPORTED);
+    }
+    ReducePlanner::check_numeric_buffer(hw, problem.elements.out)
 }
 
 impl UnitDirectZeroReduceRoutine {
@@ -177,6 +184,29 @@ mod tests {
         let (blueprint, _) = UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem)
             .expect("zero routine prepares offset output");
         assert_eq!(blueprint.lane_count, 1);
+    }
+
+    #[test]
+    fn declines_tiled_output() {
+        let hw = devices::m2_pro();
+        let mut problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        problem.out_layout.is_tiled = true;
+        let declined = UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem)
+            .expect_err("tiled output is declined");
+        assert_eq!(declined, TILED_OPERAND_UNSUPPORTED);
+    }
+
+    #[test]
+    fn declines_unsupported_output_element() {
+        let mut hw = devices::m2_pro();
+        let f16 = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
+        devices::features(&mut hw).types.elem.remove(&f16);
+        let mut problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        problem.elements.out = f16;
+        assert!(matches!(
+            UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem),
+            Err(Decline::Unserved { .. })
+        ));
     }
 
     struct ZeroScopeChecker;

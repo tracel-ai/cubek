@@ -23,6 +23,18 @@ use cubek_std::routine::{Grid, Routine};
 ///
 /// A reduce routine's own code reads nothing: every access is its microkernel's, so its
 /// `vectorize` hands the whole pass to the microkernel, whatever its placement.
+///
+/// # Assumptions
+///
+/// - Every `blueprint` and `grid` passed to [`dispatch`](Self::dispatch),
+///   [`launch`](Self::launch), or [`launch_unbound`](Self::launch_unbound) came from
+///   `Self::prepare` for the same `problem` on the target client's device.
+/// - `launcher` and `binding` passed to [`dispatch`](Self::dispatch) were built for that
+///   `blueprint` and `grid`.
+///
+/// # Guarantees
+///
+/// - Returning [`Err(Decline::Broken { .. })`](Decline::Broken) launches nothing on the device.
 pub trait ReduceRoutine: Routine<Problem = ReduceRoutineProblem, Partitioning = ()>
 where
     Self: Routine<Blueprint = ReduceBlueprint<<Self as Routine>::Microkernel>>,

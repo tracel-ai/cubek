@@ -63,11 +63,11 @@ impl ReduceExecutor {
             ReduceKernel::HypercubeLastArrival => {
                 Self::execute_first_served::<HypercubeLastArrivalReduceRoutine>(hw, tensors)
             }
-            ReduceKernel::HypercubeAtomic => {
-                let prepared =
-                    HypercubeAtomicReduceRoutine::prepare_first_served(hw, tensors.problem())?;
-                Self::execute_zeroed_atomic(hw, tensors, prepared)
-            }
+            ReduceKernel::HypercubeAtomic => Self::execute_zeroed_atomic(
+                hw,
+                tensors,
+                HypercubeAtomicReduceRoutine::prepare_first_served(hw, tensors.problem())?,
+            ),
         }
     }
 
@@ -173,7 +173,7 @@ fn finish_zeroed_atomic<In, I: TileOperand>(
 mod tests {
     use super::*;
     use crate::kernels::testing::{
-        BufferLaunch, ReduceScopeChecker, Reduction, bound_back, sum_of_long_rows, unbound_tensors,
+        ReduceScopeChecker, Reduction, bound_back, sum_of_long_rows, unbound_tensors,
     };
     use cubecl::client::Client;
     use cubecl::prelude::TensorBinding;
@@ -200,18 +200,59 @@ mod tests {
     }
 
     #[test]
-    fn each_non_atomic_pinned_kernel_executes_a_sum() {
-        let launches: [BufferLaunch; 4] = [
-            |hw, tensors| ReduceExecutor::execute_kernel(ReduceKernel::Unit, hw, tensors),
-            |hw, tensors| ReduceExecutor::execute_kernel(ReduceKernel::PlaneShuffle, hw, tensors),
-            |hw, tensors| ReduceExecutor::execute_kernel(ReduceKernel::CubeStaged, hw, tensors),
-            |hw, tensors| {
-                ReduceExecutor::execute_kernel(ReduceKernel::HypercubeLastArrival, hw, tensors)
-            },
-        ];
-        for launch in launches {
-            ReduceScopeChecker::buffers(launch).check([sum_of_long_rows()]);
-        }
+    fn empty_tensors_execute_as_a_no_op() {
+        let tensors = ReduceTensors::zeros(&[0, 16], 1, ReduceOperation::Max);
+        let result = ReduceExecutor::execute(
+            ReduceStrategy::Specific(ReduceKernel::HypercubeAtomic),
+            &None,
+            tensors,
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn execute_attaches_workspace_when_provided() {
+        let client = cubecl::test_device().client();
+        let workspace = ReduceWorkspace {
+            partials: client.empty(4096),
+            partial_indices: client.empty(4096),
+            arrivals: client.empty(64),
+        };
+        let tensors = ReduceTensors::zeros(&[4, 300], 1, ReduceOperation::Sum);
+        let result = ReduceExecutor::execute(ReduceStrategy::Heuristic, &Some(workspace), tensors);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn pinned_unit_executes_a_sum() {
+        ReduceScopeChecker::buffers(|hw, tensors| {
+            ReduceExecutor::execute_kernel(ReduceKernel::Unit, hw, tensors)
+        })
+        .check([sum_of_long_rows()]);
+    }
+
+    #[test]
+    fn pinned_plane_shuffle_executes_a_sum() {
+        ReduceScopeChecker::buffers(|hw, tensors| {
+            ReduceExecutor::execute_kernel(ReduceKernel::PlaneShuffle, hw, tensors)
+        })
+        .check([sum_of_long_rows()]);
+    }
+
+    #[test]
+    fn pinned_cube_staged_executes_a_sum() {
+        ReduceScopeChecker::buffers(|hw, tensors| {
+            ReduceExecutor::execute_kernel(ReduceKernel::CubeStaged, hw, tensors)
+        })
+        .check([sum_of_long_rows()]);
+    }
+
+    #[test]
+    fn pinned_hypercube_last_arrival_executes_a_sum() {
+        ReduceScopeChecker::buffers(|hw, tensors| {
+            ReduceExecutor::execute_kernel(ReduceKernel::HypercubeLastArrival, hw, tensors)
+        })
+        .check([sum_of_long_rows()]);
     }
 
     fn launch_zeroed(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {

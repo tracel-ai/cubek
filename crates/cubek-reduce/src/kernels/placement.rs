@@ -27,23 +27,44 @@ pub struct LaneCountLimits {
     pub widest_line: Option<usize>,
     /// Extra element types bound at the input's lane count (such as hypercube partials).
     pub extra_elements: [Option<ElemType>; 2],
+    /// Extra start-offset alignments applied to the input's lane count (such as workspace buffers).
+    pub extra_alignments: [Option<ElemAlignment>; 2],
 }
 
 /// Per-cube traffic and synchronization counts used to populate [`CubeStaging`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReduceStagingShape {
     /// Arithmetic operations performed by one cube.
-    pub operations: f64,
-    /// Global read streams one cube issues.
+    pub operation_count: f64,
+    /// Global read streams one cube issues, walked in order (Arrival Usage).
     pub reads: Vec<GlobalStream>,
-    /// Global write streams one cube issues.
+    /// Global write streams one cube issues, walked in order (Arrival Usage).
     pub writes: Vec<GlobalStream>,
     /// Bytes one cube reads from shared memory.
-    pub shared_reads: u64,
+    pub shared_read_bytes: u64,
     /// Bytes one cube writes into shared memory.
-    pub shared_writes: u64,
+    pub shared_write_bytes: u64,
     /// Atomic operations one cube issues while draining or coordinating.
-    pub drain_atomics: u64,
+    pub drain_atomic_count: u64,
+}
+
+impl From<ReduceStagingShape> for CubeStaging {
+    /// Builds a single-stage unit-filled [`CubeStaging`] from per-cube traffic counts.
+    fn from(shape: ReduceStagingShape) -> Self {
+        Self {
+            operations: shape.operation_count,
+            reads: shape.reads,
+            writes: shape.writes,
+            stages: 1,
+            slot_count: 1,
+            drain_atomics: shape.drain_atomic_count,
+            shared_reads: shape.shared_read_bytes,
+            shared_writes: shape.shared_write_bytes,
+            pipelining: Pipelining::SINGLE,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
+        }
+    }
 }
 
 /// Plans hardware admission, vectorization widths, partitioning grids, and staging estimates for
@@ -62,34 +83,52 @@ impl ReducePlanner {
         if problem.has_tiled_operand() {
             return Err(TILED_OPERAND_UNSUPPORTED);
         }
-        check_numeric_buffer(hw, problem.elements.input, "input")?;
-        check_numeric_arithmetic(hw, problem.elements.accumulator, "accumulator")?;
-        check_numeric_buffer(hw, problem.elements.out, "output")?;
-        if let Some(indices) = problem.indices {
-            check_numeric_buffer(hw, indices.element, "indices")?;
-        }
-        if problem.operation.divides_by_count() {
-            check_mean_division(hw, problem)?;
-        }
-        if problem.operation.carrier().carries_indices() {
-            check_indexed_range(hw, problem)?;
+        Self::check_numeric_buffer(hw, problem.elements.input)?;
+        check_numeric_arithmetic(hw, problem.elements.accumulator)?;
+        Self::check_numeric_buffer(hw, problem.elements.out)?;
+        check_indices_buffer(hw, problem.indices)?;
+        check_mean_division(hw, problem)?;
+        check_indexed_range(hw, problem)
+    }
+
+    /// Checks that `elem` is a numeric element supported in buffers on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Unserved`] when `elem` is non-numeric or unsupported in buffers on `hw`.
+    pub fn check_numeric_buffer(hw: &Hardware, elem: ElemType) -> Result<(), Decline> {
+        check_numeric(elem)?;
+        if !hw
+            .properties
+            .features
+            .type_usage(elem)
+            .contains(TypeUsage::Buffer)
+        {
+            return Err(Decline::Unserved {
+                why: "the device does not support this operand element in buffers",
+            });
         }
         Ok(())
     }
 
-    /// Checks that `hw` can zero `problem`'s output buffer.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Unserved`] when the output is tiled, non-numeric, or unsupported in buffers.
-    pub fn plan_zero_admission(
-        hw: &Hardware,
-        problem: &ReduceRoutineProblem,
-    ) -> Result<(), Decline> {
-        if problem.out_layout.is_tiled {
-            return Err(TILED_OPERAND_UNSUPPORTED);
+    /// Largest `reduced_extent()` admitted by [`plan_admission`](Self::plan_admission) for
+    /// `problem`'s operation and elements, or `None` when unbounded on `usize`.
+    pub fn max_admitted_row_value_count(problem: &ReduceRoutineProblem) -> Option<usize> {
+        let mut bound: Option<u128> = None;
+        if problem.operation.carrier().carries_indices() {
+            let mut indexed_bound = u32::MAX as u128;
+            if let Some(max_index) = index_output_element(problem).and_then(integer_max_value) {
+                indexed_bound = indexed_bound.min(max_index.saturating_add(1));
+            }
+            bound = Some(indexed_bound);
         }
-        check_numeric_buffer(hw, problem.elements.out, "output")
+        if problem.operation.divides_by_count()
+            && problem.elements.accumulator.size() >= size_of::<f32>()
+            && let Some(max_count) = integer_max_value(problem.elements.accumulator)
+        {
+            bound = Some(bound.map_or(max_count, |current| current.min(max_count)));
+        }
+        bound.and_then(|limit| usize::try_from(limit).ok())
     }
 
     /// Settles the vectorization lane count for `problem` on `hw` by intersecting microkernel
@@ -118,31 +157,29 @@ impl ReducePlanner {
             problem.out_layout,
             problem.elements.out,
         );
-        if let Some(indices) = problem.indices {
-            require_operand_alignment(
-                &mut vectorization,
-                ReduceOperand::Out,
-                indices.layout,
-                indices.element,
-            );
-        }
+        require_indices_alignment(&mut vectorization, problem.indices);
+        require_extra_alignments(&mut vectorization, limits.extra_alignments);
         vectorization.require(VectorRequirement::Access {
             operand: ReduceOperand::Input,
             elements: problem.line_stays_in(),
         });
 
-        let mut input_ceiling = hw.vector_ceiling(problem.elements.input);
-        if let Some(widest) = limits.widest_line {
-            input_ceiling = input_ceiling.min(widest);
-        }
-        for elem in limits.extra_elements.into_iter().flatten() {
-            input_ceiling = input_ceiling.min(hw.vector_ceiling(elem));
-        }
+        let input_ceiling = limits.extra_elements.into_iter().flatten().fold(
+            limits
+                .widest_line
+                .map_or(hw.vector_ceiling(problem.elements.input), |widest| {
+                    hw.vector_ceiling(problem.elements.input).min(widest)
+                }),
+            |ceiling, elem| ceiling.min(hw.vector_ceiling(elem)),
+        );
 
-        let mut out_ceiling = hw.vector_ceiling(problem.elements.out);
-        if let Some(indices) = problem.indices {
-            out_ceiling = out_ceiling.min(hw.vector_ceiling(indices.element));
-        }
+        let out_ceiling =
+            problem
+                .indices
+                .map_or(hw.vector_ceiling(problem.elements.out), |indices| {
+                    hw.vector_ceiling(problem.elements.out)
+                        .min(hw.vector_ceiling(indices.element))
+                });
 
         let lane_count = vectorization.width(ReduceOperand::Input, |operand| match operand {
             ReduceOperand::Input => input_ceiling,
@@ -310,23 +347,6 @@ impl ReducePlanner {
         (problem.work_item(), grid.planes())
     }
 
-    /// Builds a single-stage unit-filled [`CubeStaging`] from per-cube traffic counts.
-    pub fn plan_cube_staging(shape: ReduceStagingShape) -> CubeStaging {
-        CubeStaging {
-            operations: shape.operations,
-            reads: shape.reads,
-            writes: shape.writes,
-            stages: 1,
-            slot_count: 1,
-            drain_atomics: shape.drain_atomics,
-            shared_reads: shape.shared_reads,
-            shared_writes: shape.shared_writes,
-            pipelining: Pipelining::SINGLE,
-            engine: CopyEngine::Units,
-            fill: MoveFill::AsStored,
-        }
-    }
-
     /// Builds [`CubeStaging`] for a whole-row reduction cube (unit, plane, or cube scope) that
     /// reduces `cube_rows` full rows of `problem` in one pass and writes their outputs directly.
     pub fn plan_whole_row_staging(
@@ -349,16 +369,16 @@ impl ReducePlanner {
                 run_bytes: out_run * indices.element.size(),
             });
         }
-        Self::plan_cube_staging(ReduceStagingShape {
-            operations: input_elems as f64,
+        CubeStaging::from(ReduceStagingShape {
+            operation_count: input_elems as f64,
             reads: vec![GlobalStream {
                 bytes: input_bytes,
                 run_bytes: run_elements.max(1) * problem.elements.input.size(),
             }],
             writes,
-            shared_reads: shared_bytes,
-            shared_writes: shared_bytes,
-            drain_atomics: 0,
+            shared_read_bytes: shared_bytes,
+            shared_write_bytes: shared_bytes,
+            drain_atomic_count: 0,
         })
     }
 }
@@ -379,34 +399,53 @@ fn require_operand_alignment(
     });
 }
 
-fn check_numeric(elem: ElemType, role: &'static str) -> Result<(), Decline> {
+fn require_indices_alignment(
+    vectorization: &mut Vectorization<ReduceOperand>,
+    indices: Option<crate::kernels::ReduceIndices>,
+) {
+    if let Some(indices) = indices {
+        require_operand_alignment(
+            vectorization,
+            ReduceOperand::Out,
+            indices.layout,
+            indices.element,
+        );
+    }
+}
+
+fn require_extra_alignments(
+    vectorization: &mut Vectorization<ReduceOperand>,
+    extra_alignments: [Option<ElemAlignment>; 2],
+) {
+    for alignment in extra_alignments.into_iter().flatten() {
+        vectorization.require(VectorRequirement::Aligned {
+            operand: ReduceOperand::Input,
+            alignment,
+        });
+    }
+}
+
+fn check_numeric(elem: ElemType) -> Result<(), Decline> {
     match elem {
-        ElemType::Bool | ElemType::Complex(_) => Err(Decline::Unserved { why: role }),
+        ElemType::Bool | ElemType::Complex(_) => Err(Decline::Unserved {
+            why: "reduce operands must be numeric elements (not bool or complex)",
+        }),
         _ => Ok(()),
     }
 }
 
-fn check_numeric_buffer(hw: &Hardware, elem: ElemType, role: &'static str) -> Result<(), Decline> {
-    check_numeric(elem, role)?;
-    if !hw
-        .properties
-        .features
-        .type_usage(elem)
-        .contains(TypeUsage::Buffer)
-    {
-        return Err(Decline::Unserved {
-            why: "the device does not support this operand element in buffers",
-        });
+fn check_indices_buffer(
+    hw: &Hardware,
+    indices: Option<crate::kernels::ReduceIndices>,
+) -> Result<(), Decline> {
+    match indices {
+        Some(indices) => ReducePlanner::check_numeric_buffer(hw, indices.element),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn check_numeric_arithmetic(
-    hw: &Hardware,
-    elem: ElemType,
-    role: &'static str,
-) -> Result<(), Decline> {
-    check_numeric(elem, role)?;
+fn check_numeric_arithmetic(hw: &Hardware, elem: ElemType) -> Result<(), Decline> {
+    check_numeric(elem)?;
     if !hw
         .properties
         .features
@@ -421,12 +460,17 @@ fn check_numeric_arithmetic(
 }
 
 fn check_mean_division(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
-    let acc = problem.elements.accumulator;
-    if acc.size() < size_of::<f32>() {
-        check_numeric_arithmetic(hw, ElemType::Float(FloatKind::F32), "mean divisor")?;
+    if !problem.operation.divides_by_count() {
         return Ok(());
     }
-    let extent = problem.reduced_extent() as u128;
+    let acc = problem.elements.accumulator;
+    if acc.size() < size_of::<f32>() {
+        return check_numeric_arithmetic(hw, ElemType::Float(FloatKind::F32));
+    }
+    check_integer_mean_divisor(acc, problem.reduced_extent() as u128)
+}
+
+fn check_integer_mean_divisor(acc: ElemType, extent: u128) -> Result<(), Decline> {
     if let Some(max_count) = integer_max_value(acc)
         && extent > max_count
     {
@@ -437,21 +481,33 @@ fn check_mean_division(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<
     Ok(())
 }
 
+fn index_output_element(problem: &ReduceRoutineProblem) -> Option<ElemType> {
+    match (problem.indices, problem.operation.writes()) {
+        (Some(indices), _) => Some(indices.element),
+        (None, ReduceWrites::Indices) => Some(problem.elements.out),
+        (None, ReduceWrites::Values | ReduceWrites::Both) => None,
+    }
+}
+
 fn check_indexed_range(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
-    check_numeric_arithmetic(hw, ElemType::UInt(UIntKind::U32), "carrier index")?;
+    if !problem.operation.carrier().carries_indices() {
+        return Ok(());
+    }
+    check_numeric_arithmetic(hw, ElemType::UInt(UIntKind::U32))?;
     let extent = problem.reduced_extent();
     if u32::try_from(extent).is_err() {
         return Err(Decline::Unserved {
             why: "an indexed reduction cannot address more than u32::MAX elements along one row",
         });
     }
-    let last_index = extent.saturating_sub(1) as u128;
-    let index_elem = match (problem.indices, problem.operation.writes()) {
-        (Some(indices), _) => Some(indices.element),
-        (None, ReduceWrites::Indices) => Some(problem.elements.out),
-        (None, ReduceWrites::Values | ReduceWrites::Both) => None,
-    };
-    if let Some(elem) = index_elem
+    check_index_output_capacity(problem, extent.saturating_sub(1) as u128)
+}
+
+fn check_index_output_capacity(
+    problem: &ReduceRoutineProblem,
+    last_index: u128,
+) -> Result<(), Decline> {
+    if let Some(elem) = index_output_element(problem)
         && let Some(max_index) = integer_max_value(elem)
         && last_index > max_index
     {
@@ -580,7 +636,7 @@ mod tests {
         let problem = ReduceRoutineProblem {
             indices: Some(ReduceIndices {
                 element: U32,
-                layout: ReduceOperandLayout::dense_rows(1),
+                layout: ReduceOperandLayout::dense_rows_of_value_count(1),
             }),
             ..dense
         };
@@ -612,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn out_and_indices_start_offsets_narrow_the_lane_count() {
+    fn out_start_offset_narrows_the_lane_count() {
         let hw = devices::m2_pro();
         let mut out_offset = ReduceRoutineProblem::dense(&[4096, 16], 0, ReduceOperation::Sum);
         out_offset.out_layout.start_bytes = 4;
@@ -622,13 +678,17 @@ mod tests {
             ReducePlanner::plan_lane_count(&hw, &out_offset, vec_out, LaneCountLimits::default()),
             Ok(1)
         );
+    }
 
+    #[test]
+    fn indices_start_offset_narrows_the_lane_count() {
+        let hw = devices::m2_pro();
         let mut idx_offset = ReduceRoutineProblem::dense(&[4096, 16], 0, ReduceOperation::ArgMax);
         idx_offset.indices = Some(ReduceIndices {
             element: U32,
             layout: ReduceOperandLayout {
                 start_bytes: 4,
-                ..ReduceOperandLayout::dense_rows(16)
+                ..ReduceOperandLayout::dense_rows_of_value_count(16)
             },
         });
         let mut vec_idx = Vectorization::new();
@@ -672,6 +732,7 @@ mod tests {
             LaneCountLimits {
                 widest_line: None,
                 extra_elements: [Some(F32), None],
+                extra_alignments: [None, None],
             },
         )
         .expect("valid lane count");
@@ -750,7 +811,7 @@ mod tests {
     #[test]
     fn an_input_wider_than_the_device_can_read_declines() {
         let mut problem = ReduceRoutineProblem::dense(&[64, 4096], 1, ReduceOperation::Sum);
-        problem.input_layout = ReduceOperandLayout::stored_piece(64);
+        problem.input_layout = ReduceOperandLayout::stored_piece_at_lane_count(64);
         let declined = ReducePlanner::plan_lane_count(
             &devices::m2_pro(),
             &problem,
@@ -764,7 +825,7 @@ mod tests {
     #[test]
     fn a_two_wide_input_declines_when_the_row_requires_scalar_reads() {
         let mut problem = ReduceRoutineProblem::dense(&[64, 7], 1, ReduceOperation::Sum);
-        problem.input_layout = ReduceOperandLayout::stored_piece(2);
+        problem.input_layout = ReduceOperandLayout::stored_piece_at_lane_count(2);
         let declined = ReducePlanner::plan_lane_count(
             &devices::m2_pro(),
             &problem,

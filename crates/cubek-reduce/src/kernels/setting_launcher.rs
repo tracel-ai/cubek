@@ -10,7 +10,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, TileOperand, Unbound};
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
+use cubek_std::microkernel::{CubeStaging, KernelEstimate};
 use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 
 /// The launch and analytical estimate prepared by one setting for a [`ReduceKey`].
@@ -117,11 +117,12 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
             &zero_grid,
             &mut zero_estimate,
         );
-        if let (Some(staging), Some(zero_staging)) =
-            (&mut plan.estimate.staging, zero_estimate.staging)
-        {
-            staging.writes.extend(zero_staging.writes);
-        }
+        amortize_zero_writes(
+            &mut plan.estimate.staging,
+            zero_estimate.staging,
+            zero_grid.cubes().unwrap_or(1),
+            plan.grid.cubes().unwrap_or(1),
+        );
         Some(plan)
     }
 
@@ -151,6 +152,25 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
         let prepared =
             HypercubeAtomicReduceRoutine::prepare(&self.hw, tensors.problem(), &self.settings)?;
         ReduceExecutor::execute_zeroed_atomic_unbound::<I>(&self.hw, tensors, prepared, input)
+    }
+}
+
+/// Scales the prerequisite zeroing launch's per-cube writes into the atomic hypercube's per-cube
+/// staging frame so total estimated write bytes equal `zero_cubes * zero_cube_bytes`.
+fn amortize_zero_writes(
+    plan_staging: &mut Option<CubeStaging>,
+    zero_staging: Option<CubeStaging>,
+    zero_cube_count: u64,
+    atomic_cube_count: u64,
+) {
+    let (Some(staging), Some(zero_staging)) = (plan_staging, zero_staging) else {
+        return;
+    };
+    let atomic_cubes = u128::from(atomic_cube_count.max(1));
+    let zero_cubes = u128::from(zero_cube_count);
+    for mut stream in zero_staging.writes {
+        stream.bytes = ((u128::from(stream.bytes) * zero_cubes) / atomic_cubes).max(1) as u64;
+        staging.writes.push(stream);
     }
 }
 
@@ -254,12 +274,27 @@ mod tests {
     }
 
     #[test]
-    fn an_atomic_plan_includes_zeroing_writes() {
+    fn an_atomic_plan_amortizes_zeroing_writes_across_atomic_cubes() {
+        let key = ReduceKey::from(&ReduceRoutineProblem::dense(
+            &[512, 16384],
+            1,
+            ReduceOperation::Sum,
+        ));
         let plan = atomic()
-            .plan_zeroed(&key_of_eight_rows())
+            .plan_zeroed(&key)
             .expect("atomic serves f32 sum on m2 pro");
         let staging = plan.estimate.staging.expect("staging populated");
         assert!(staging.writes.len() >= 2);
+        let zero_write = staging.writes.last().expect("zeroing write stream present");
+        let total_output_bytes = (key.row_count * size_of::<f32>()) as u64;
+        let atomic_cubes = plan.grid.cubes().unwrap_or(1).max(1);
+        assert!(
+            zero_write.bytes <= total_output_bytes / atomic_cubes + 1,
+            "zero_write={} total_output_bytes={} atomic_cubes={}",
+            zero_write.bytes,
+            total_output_bytes,
+            atomic_cubes
+        );
     }
 
     #[test]

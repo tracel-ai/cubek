@@ -23,6 +23,27 @@ pub struct ReduceOutputPair {
     pub indices: Option<HostData>,
 }
 
+impl ReduceOutputPair {
+    /// Packs this pair into a single [`HostData`] for single-output correctness interfaces:
+    /// returns `self.values` directly when `self.indices` is `None`, or stacks `[values, indices]`
+    /// along a leading dimension of extent 2 when both are present.
+    pub fn into_stacked_host_data(self) -> HostData {
+        let Some(indices) = self.indices else {
+            return self.values;
+        };
+        let (HostDataVec::F32(mut values_vec), HostDataVec::F32(indices_vec)) =
+            (self.values.data, indices.data)
+        else {
+            unreachable!("benchmark outputs are read back as f32 host data");
+        };
+        values_vec.extend(indices_vec);
+        let mut shape = Vec::with_capacity(self.values.shape.len() + 1);
+        shape.push(2);
+        shape.extend(self.values.shape.iter().copied());
+        HostData::row_major(HostDataVec::F32(values_vec), Shape::from(shape))
+    }
+}
+
 /// The bits a comparison runs on: the kernel launch and the CPU reference each build their input
 /// from this alone, so the two see the same values.
 #[derive(Clone, Copy)]
@@ -58,7 +79,9 @@ impl ReduceInput {
             values: ReduceValues::Uniform(seed),
         }
     }
+}
 
+impl ReduceInput {
     fn tensor(&self, client: Client, shape: Vec<usize>) -> TestInput {
         let builder = TestInput::builder(client, shape.clone()).dtype(self.dtype);
         match self.values {
@@ -164,25 +187,17 @@ impl ReduceRunner {
                 operation,
                 elements,
             )?,
-            ReduceBenchKind::TwoLaunch => {
-                let (values_op, indices_op) = two_launch_operations(operation);
-                reduce.execute(
-                    &client,
-                    input_handle.clone().binding(),
-                    values.clone().binding(),
-                    axis,
-                    values_op,
-                    compared_elements(input.dtype, input.dtype),
-                )?;
-                reduce.execute(
-                    &client,
-                    input_handle.binding(),
-                    indices.clone().binding(),
-                    axis,
-                    indices_op,
-                    compared_elements(input.dtype, index_dtype),
-                )?;
-            }
+            ReduceBenchKind::TwoLaunch => run_two_launch(
+                &reduce,
+                &client,
+                input_handle,
+                &values,
+                &indices,
+                axis,
+                operation,
+                input.dtype,
+                index_dtype,
+            )?,
             ReduceBenchKind::Fused => reduce.execute_with_indices(
                 &client,
                 input_handle.binding(),
@@ -245,36 +260,55 @@ impl ReduceRunner {
                 indices: None,
             }),
             ReduceBenchKind::TwoLaunch | ReduceBenchKind::Fused => {
-                let (values_op, indices_op) = two_launch_operations(operation);
-                let values =
-                    ReduceReferenceEvaluator::evaluate(&input_host, axis, values_op, progress);
-                let indices =
-                    ReduceReferenceEvaluator::evaluate(&input_host, axis, indices_op, progress);
-                Ok(ReduceOutputPair {
-                    values,
-                    indices: Some(indices),
-                })
+                Ok(evaluate_output_pair(&input_host, axis, operation, progress))
             }
         }
     }
+}
 
-    /// Packs `pair` into a single [`HostData`] for single-output correctness interfaces: returns
-    /// `pair.values` directly when `pair.indices` is `None`, or stacks `[values, indices]` along a
-    /// leading dimension of extent 2 when both are present.
-    pub fn stack_outputs(pair: ReduceOutputPair) -> HostData {
-        let Some(indices) = pair.indices else {
-            return pair.values;
-        };
-        let (HostDataVec::F32(mut values_vec), HostDataVec::F32(indices_vec)) =
-            (pair.values.data, indices.data)
-        else {
-            unreachable!("benchmark outputs are read back as f32 host data");
-        };
-        values_vec.extend(indices_vec);
-        let mut shape = Vec::with_capacity(pair.values.shape.len() + 1);
-        shape.push(2);
-        shape.extend(pair.values.shape.iter().copied());
-        HostData::row_major(HostDataVec::F32(values_vec), Shape::from(shape))
+#[allow(clippy::too_many_arguments)]
+fn run_two_launch(
+    reduce: &crate::Reduce,
+    client: &Client,
+    input_handle: TensorHandle,
+    values: &TensorHandle,
+    indices: &TensorHandle,
+    axis: usize,
+    operation: ReduceOperation,
+    input_dtype: ElemType,
+    index_dtype: ElemType,
+) -> Result<(), ReduceError> {
+    let (values_op, indices_op) = two_launch_operations(operation);
+    reduce.execute(
+        client,
+        input_handle.clone().binding(),
+        values.clone().binding(),
+        axis,
+        values_op,
+        compared_elements(input_dtype, input_dtype),
+    )?;
+    reduce.execute(
+        client,
+        input_handle.binding(),
+        indices.clone().binding(),
+        axis,
+        indices_op,
+        compared_elements(input_dtype, index_dtype),
+    )
+}
+
+fn evaluate_output_pair(
+    input_host: &HostData,
+    axis: usize,
+    operation: ReduceOperation,
+    progress: Option<&Progress>,
+) -> ReduceOutputPair {
+    let (values_op, indices_op) = two_launch_operations(operation);
+    let values = ReduceReferenceEvaluator::evaluate(input_host, axis, values_op, progress);
+    let indices = ReduceReferenceEvaluator::evaluate(input_host, axis, indices_op, progress);
+    ReduceOutputPair {
+        values,
+        indices: Some(indices),
     }
 }
 

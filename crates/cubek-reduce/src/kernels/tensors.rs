@@ -119,7 +119,9 @@ impl ReduceTensors<TensorBinding> {
     ///
     /// # Errors
     ///
-    /// Every Domain variant of [`ReduceError`].
+    /// [`ReduceError::IndicesUnsupported`], [`ReduceError::InvalidAxis`],
+    /// [`ReduceError::EmptyTopK`], [`ReduceError::ReduceAxisTooSmall`],
+    /// [`ReduceError::MismatchOutputShape`], or [`ReduceError::MismatchIndicesShape`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the operands and what the reduction computes, as a caller states them"

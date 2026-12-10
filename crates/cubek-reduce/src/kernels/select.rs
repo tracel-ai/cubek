@@ -136,9 +136,7 @@ fn hypercube_filling_the_device(
             None | Some(SplitFit::AlreadyFilled) => return Ok(None),
             Some(SplitFit::FillsDevice) => return Ok(Some(settings)),
             Some(SplitFit::Partial { cubes }) => {
-                if most_cubes.as_ref().is_none_or(|(most, _)| cubes > *most) {
-                    most_cubes = Some((cubes, settings));
-                }
+                update_most_cubes(&mut most_cubes, cubes, settings)
             }
             Some(SplitFit::SinglePart) => {}
         }
@@ -146,11 +144,21 @@ fn hypercube_filling_the_device(
     Ok(most_cubes.map(|(_, settings)| settings))
 }
 
+fn update_most_cubes(
+    most_cubes: &mut Option<(usize, HypercubeLastArrivalReduceSettings)>,
+    cubes: usize,
+    settings: HypercubeLastArrivalReduceSettings,
+) {
+    if most_cubes.as_ref().is_none_or(|(most, _)| cubes > *most) {
+        *most_cubes = Some((cubes, settings));
+    }
+}
+
 /// A routine setting that prepared `problem`, along with its blueprint and launch grid.
 struct ServedSetting<R: ReduceRoutine> {
-    settings: R::Settings,
-    blueprint: ReduceBlueprint<R::Microkernel>,
-    grid: Grid,
+    pub settings: R::Settings,
+    pub blueprint: ReduceBlueprint<R::Microkernel>,
+    pub grid: Grid,
 }
 
 /// First setting of `R` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
@@ -360,81 +368,85 @@ mod tests {
         assert!(filling.is_none());
     }
 
+    struct BrokenRoutine;
+
+    impl Routine for BrokenRoutine {
+        type Problem = ReduceRoutineProblem;
+        type Microkernel = cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
+        type Settings = usize;
+        type Blueprint = ReduceBlueprint<Self::Microkernel>;
+        type Partitioning = ();
+
+        fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+            vec![0, 1]
+        }
+
+        fn vectorize(
+            _microkernel: &Self::Microkernel,
+            _partitioning: &(),
+            _vectorization: &mut cubecl::tile::launch::Vectorization<
+                cubek_microkernel::reduce::ReduceOperand,
+            >,
+        ) {
+        }
+
+        fn prepare(
+            _hw: &Hardware,
+            _problem: &ReduceRoutineProblem,
+            _settings: &Self::Settings,
+        ) -> Result<(Self::Blueprint, Grid), Decline> {
+            Err(Decline::Broken {
+                condition: "synthetic broken invariant",
+                cause: None,
+            })
+        }
+
+        fn estimate(
+            _problem: &ReduceRoutineProblem,
+            _blueprint: &Self::Blueprint,
+            _grid: &Grid,
+            _estimate: &mut cubek_std::microkernel::KernelEstimate,
+        ) {
+        }
+    }
+
+    impl ReduceRoutine for BrokenRoutine {
+        const NAME: &'static str = "broken-test";
+        type Out = cubecl::tile::launch::Bound;
+
+        fn out_arg(out: cubecl::tile::launch::Bound) -> Self::Out {
+            out
+        }
+
+        fn dispatch<
+            F: cubek_microkernel::reduce::ReduceCarrierFamily,
+            I: cubecl::tile::launch::TileOperand,
+        >(
+            _problem: &ReduceRoutineProblem,
+            _client: &cubecl::client::Client,
+            _launcher: &cubecl::tile::Launcher,
+            _binding: crate::kernels::ReduceBinding<
+                <I::Arg as cubecl::prelude::LaunchArg>::RuntimeArg,
+                Self::Out,
+            >,
+            _blueprint: ReduceBlueprint<Self::Microkernel>,
+            _grid: Grid,
+        ) -> Result<(), Decline> {
+            unreachable!()
+        }
+    }
+
     #[test]
-    fn first_served_and_try_launch_propagate_broken_without_falling_back() {
-        use crate::kernels::ReduceBinding;
-        use cubecl::client::Client;
-        use cubecl::prelude::LaunchArg;
-        use cubecl::tile::Launcher;
-        use cubecl::tile::launch::{Bound, TileOperand, Vectorization};
-        use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
-        use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
-        use cubek_std::microkernel::KernelEstimate;
-
-        struct BrokenRoutine;
-
-        impl Routine for BrokenRoutine {
-            type Problem = ReduceRoutineProblem;
-            type Microkernel = UnitDirectReduceMicrokernel;
-            type Settings = usize;
-            type Blueprint = ReduceBlueprint<UnitDirectReduceMicrokernel>;
-            type Partitioning = ();
-
-            fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-                vec![0, 1]
-            }
-
-            fn vectorize(
-                _microkernel: &Self::Microkernel,
-                _partitioning: &(),
-                _vectorization: &mut Vectorization<ReduceOperand>,
-            ) {
-            }
-
-            fn prepare(
-                _hw: &Hardware,
-                _problem: &ReduceRoutineProblem,
-                _settings: &Self::Settings,
-            ) -> Result<(Self::Blueprint, Grid), Decline> {
-                Err(Decline::Broken {
-                    condition: "synthetic broken invariant",
-                    cause: None,
-                })
-            }
-
-            fn estimate(
-                _problem: &ReduceRoutineProblem,
-                _blueprint: &Self::Blueprint,
-                _grid: &Grid,
-                _estimate: &mut KernelEstimate,
-            ) {
-            }
-        }
-
-        impl ReduceRoutine for BrokenRoutine {
-            const NAME: &'static str = "broken-test";
-            type Out = Bound;
-
-            fn out_arg(out: Bound) -> Self::Out {
-                out
-            }
-
-            fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
-                _problem: &ReduceRoutineProblem,
-                _client: &Client,
-                _launcher: &Launcher,
-                _binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Self::Out>,
-                _blueprint: ReduceBlueprint<Self::Microkernel>,
-                _grid: Grid,
-            ) -> Result<(), Decline> {
-                unreachable!()
-            }
-        }
-
+    fn first_served_propagates_broken_without_falling_back() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[4, 16], 1, ReduceOperation::Sum);
         let result = first_served::<BrokenRoutine>(&hw, &problem);
         assert!(matches!(result, Err(decline) if decline.is_broken()));
+    }
+
+    #[test]
+    fn try_launch_propagates_broken_without_falling_back() {
+        let hw = devices::m2_pro();
         let tensors = ReduceTensors::zeros(&[4, 16], 1, ReduceOperation::Sum);
         let launch_result = try_launch::<BrokenRoutine>(&hw, &tensors, &0);
         assert!(matches!(launch_result, Err(decline) if decline.is_broken()));

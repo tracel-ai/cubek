@@ -14,7 +14,7 @@ use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
@@ -118,7 +118,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
             &microkernel,
             LaneCountLimits {
                 widest_line: part.widest_line(),
-                extra_elements: [None, None],
+                ..Default::default()
             },
         )?;
         let cube = CubeResources {
@@ -166,8 +166,8 @@ impl Routine for HypercubeAtomicReduceRoutine {
             .part()
             .shared_memory_bytes_at_lane_count(blueprint.lane_count)
             as u64;
-        estimate.staging = Some(ReducePlanner::plan_cube_staging(ReduceStagingShape {
-            operations: input_elems as f64,
+        estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
+            operation_count: input_elems as f64,
             reads: vec![GlobalStream {
                 bytes: (input_elems * problem.elements.input.size()) as u64,
                 run_bytes: run_elements.max(1) * problem.elements.input.size(),
@@ -176,9 +176,9 @@ impl Routine for HypercubeAtomicReduceRoutine {
                 bytes: (out_cells * problem.elements.out.size()) as u64,
                 run_bytes: blueprint.lane_count.max(1) * problem.elements.out.size(),
             }],
-            shared_reads: shared_bytes,
-            shared_writes: shared_bytes,
-            drain_atomics: out_cells as u64,
+            shared_read_bytes: shared_bytes,
+            shared_write_bytes: shared_bytes,
+            drain_atomic_count: out_cells as u64,
         }));
     }
 }

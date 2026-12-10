@@ -14,7 +14,7 @@
 //! - Under the `benchmarks` feature, `eval::benchmarks::ReduceCategory` exposes the benchmark
 //!   catalogue and reference verifier.
 //!
-//! # Example
+//! # Examples
 //!
 //! ```no_run
 //! use cubecl::prelude::*;

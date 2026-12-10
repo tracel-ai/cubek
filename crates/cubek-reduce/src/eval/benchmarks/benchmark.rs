@@ -67,6 +67,7 @@ const UNIFORM_HIGH: f32 = 1.0;
 /// Times a catalogue reduction on the test device after verifying its result against the host
 /// reference.
 pub struct ReduceBenchmarker {
+    /// Input extent along each axis, indexed by axis (Position Usage) and walked in order (Arrival Usage).
     shape: Vec<usize>,
     axis: usize,
     operation: ReduceOperation,
@@ -137,7 +138,9 @@ impl ReduceBenchmarker {
 
         Ok(RunSamples::new(durations))
     }
+}
 
+impl ReduceBenchmarker {
     fn reduce(
         &self,
         input: TensorHandle,

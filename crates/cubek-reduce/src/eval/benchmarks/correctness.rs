@@ -43,7 +43,9 @@ impl ReduceVerifier {
 
         check_pair(&actual, &expected, proof.tolerance(), strategy, &proof)
     }
+}
 
+impl ReduceVerifier {
     fn kernel_outputs(
         client: Client,
         strategy: &ReduceStrategy,
@@ -63,6 +65,10 @@ impl ReduceVerifier {
     }
 }
 
+const VALUES_LABEL: &str = "values";
+const INDICES_LABEL: &str = "indices";
+const EXACT_TOLERANCE: f32 = 0.0;
+
 fn check_pair(
     actual: &ReduceOutputPair,
     expected: &ReduceOutputPair,
@@ -74,7 +80,7 @@ fn check_pair(
         &actual.values,
         &expected.values,
         tolerance,
-        "values",
+        VALUES_LABEL,
         strategy,
         proof,
     )?;
@@ -82,8 +88,8 @@ fn check_pair(
         check_one(
             actual_indices,
             expected_indices,
-            0.0,
-            "indices",
+            EXACT_TOLERANCE,
+            INDICES_LABEL,
             strategy,
             proof,
         )?;
@@ -138,7 +144,7 @@ impl cubek_test_utils::Correctness for ReduceVerifier {
     ) -> Result<HostData, KernelResultError> {
         let client = cubecl::test_device().client();
         Self::kernel_outputs(client, strategy, problem, seeded_input(problem, seeds))
-            .map(ReduceRunner::stack_outputs)
+            .map(ReduceOutputPair::into_stacked_host_data)
             .map_err(|why| match why {
                 ReduceRunError::Declined(decline) => KernelResultError::Refused(decline),
                 other => KernelResultError::NotRun(other.to_string()),
@@ -153,7 +159,7 @@ impl cubek_test_utils::Correctness for ReduceVerifier {
     ) -> Result<HostData, String> {
         let client = cubecl::test_device().client();
         Self::reference_outputs(client, problem, seeded_input(problem, seeds), progress)
-            .map(ReduceRunner::stack_outputs)
+            .map(ReduceOutputPair::into_stacked_host_data)
     }
 }
 
@@ -245,15 +251,27 @@ mod tests {
     }
 
     #[test]
-    fn a_right_kernel_is_proved_for_single_fused_and_two_launch() {
-        for kind in [
-            ReduceBenchKind::Single,
-            ReduceBenchKind::TwoLaunch,
-            ReduceBenchKind::Fused,
-        ] {
-            let proved = ReduceVerifier::verify(&UNIT, &small_problem(kind));
-            assert_eq!(proved, Ok(()));
-        }
+    fn a_right_kernel_is_proved_for_single() {
+        assert_eq!(
+            ReduceVerifier::verify(&UNIT, &small_problem(ReduceBenchKind::Single)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_right_kernel_is_proved_for_two_launch() {
+        assert_eq!(
+            ReduceVerifier::verify(&UNIT, &small_problem(ReduceBenchKind::TwoLaunch)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_right_kernel_is_proved_for_fused() {
+        assert_eq!(
+            ReduceVerifier::verify(&UNIT, &small_problem(ReduceBenchKind::Fused)),
+            Ok(())
+        );
     }
 
     #[test]
