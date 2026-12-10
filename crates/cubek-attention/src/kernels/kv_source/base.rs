@@ -92,7 +92,6 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
 #[derive(Debug, Clone)]
 pub struct KvSource {
     pub cache: AttentionCache,
-    /// Where the positions lie, and which of them a sequence reads.
     pub pages: KvPages,
     /// The scale each side of a float cache is stored under.
     pub scales: CacheScales,
@@ -100,6 +99,10 @@ pub struct KvSource {
 
 /// Where a source's positions lie and which of them its sequences read.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a source is built once a launch: its size costs nothing"
+)]
 pub enum KvPages {
     /// Keys lie at their positions, and a key's index is its position.
     ByPosition {
@@ -114,7 +117,8 @@ pub enum KvPages {
     },
     /// Keys are the listed blocks read as pages of one block each
     /// ([`read_as_block_pages`](KvSource::read_as_block_pages)): a key's index is its slot in the
-    /// list, not its position.
+    /// list, not its position. Only that conversion builds it, over the cache it views as blocks.
+    #[non_exhaustive]
     Listed {
         /// The `u32` table `[b, blocks]` naming each sequence's blocks as pages of the buffers
         /// viewed as blocks, composed with the cache's own pages where it had them.
@@ -184,27 +188,38 @@ impl KvSource {
     }
 
     /// The same source, its buffers pools of pages named by `pages` ([`pages`](Self::pages)).
+    ///
+    /// # Panics
+    ///
+    /// If the source is already read as block pages ([`KvPages::Listed`]): its pages are the
+    /// blocks', and a table of the cache's own would read other blocks.
     pub fn paged(self, pages: PlainTensor) -> Self {
         let pages = match self.pages {
             KvPages::ByPosition { blocks, .. } => KvPages::ByPosition {
                 pages: Some(pages),
                 blocks,
             },
-            KvPages::Listed { .. } => KvPages::Listed { pages },
+            KvPages::Listed { .. } => panic!("KvSource::paged: the source is read as block pages"),
         };
         Self { pages, ..self }
     }
 
     /// The same source, each sequence reading the blocks of `size` positions `table` lists
-    /// ([`KvPages::ByPosition`]'s `blocks`). A source already read as block pages lists no
-    /// more.
+    /// ([`KvPages::ByPosition`]'s `blocks`).
+    ///
+    /// # Panics
+    ///
+    /// If the source is already read as block pages ([`KvPages::Listed`]): its keys are listed
+    /// once.
     pub fn indexed(self, table: PlainTensor, size: NonZeroUsize) -> Self {
         let pages = match self.pages {
             KvPages::ByPosition { pages, .. } => KvPages::ByPosition {
                 pages,
                 blocks: Some(KeyBlocks { table, size }),
             },
-            listed @ KvPages::Listed { .. } => listed,
+            KvPages::Listed { .. } => {
+                panic!("KvSource::indexed: the source is read as block pages")
+            }
         };
         Self { pages, ..self }
     }
@@ -637,49 +652,78 @@ mod tests {
         assert_eq!(attention(dense(), listed_packed), Some(INDEXED_KEYS_UNREAD));
     }
 
-    /// A source by position reads the page table it was given and lists no keys; read as block
-    /// pages, it reads the table of its listed blocks, in pages of one block each, and lists keys.
+    /// A source's buffers in pools of pages read through the table it was given, its keys at their
+    /// positions.
     #[test]
-    fn each_kind_of_pages_reads_its_own_table() {
+    fn a_source_by_position_reads_its_page_table() {
         let client: Client = cubecl::test_device().client();
-        let tensor = |shape: &[usize]| {
-            PlainTensor::of_handle(
-                TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
-                    .dtype(u32::elem_type_native())
-                    .zeros()
-                    .generate_without_host_data(),
-            )
-        };
-        let float = || {
-            let f32 = f32::elem_type_native();
-            let zeros = |shape: &[usize]| {
-                PlainTensor::of_handle(
-                    TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
-                        .dtype(f32)
-                        .zeros()
-                        .generate_without_host_data(),
-                )
-            };
-            KvSource::new(AttentionCache::Float {
-                key: zeros(&[1, 2, 16, 8]),
-                value: zeros(&[1, 2, 16, 8]),
-            })
-        };
-        let block = NonZeroUsize::new(4).unwrap();
+        let by_position = float_source(&client).paged(table(&client, &[1, 3]));
 
-        let by_position = float().paged(tensor(&[1, 3]));
         assert!(matches!(
             by_position.pages,
             KvPages::ByPosition { blocks: None, .. }
         ));
         assert_eq!(by_position.page_table().map(|t| t.shape()[1]), Some(3));
+    }
 
-        let listing = float().indexed(tensor(&[1, 2]), block);
-        let listed = listing
-            .read_as_block_pages(&client, AttentionVisibility::Attended)
-            .expect("blocks of a page");
+    /// A source read as block pages reads the table of its listed blocks, a page a block.
+    #[test]
+    fn a_listed_source_reads_its_blocks_table() {
+        let client: Client = cubecl::test_device().client();
+        let listed = listed_source(&client);
+
         assert!(matches!(listed.pages, KvPages::Listed { .. }));
         assert_eq!(listed.page_table().map(|t| t.shape()[1]), Some(2));
+    }
+
+    /// A source read as block pages takes no page table of the cache's own.
+    #[test]
+    #[should_panic(expected = "read as block pages")]
+    fn a_listed_source_takes_no_page_table() {
+        let client: Client = cubecl::test_device().client();
+        let _ = listed_source(&client).paged(table(&client, &[1, 3]));
+    }
+
+    /// A source read as block pages lists its keys once.
+    #[test]
+    #[should_panic(expected = "read as block pages")]
+    fn a_listed_source_lists_no_more_keys() {
+        let client: Client = cubecl::test_device().client();
+        let _ = listed_source(&client).indexed(table(&client, &[1, 2]), NonZeroUsize::MIN);
+    }
+
+    /// A `u32` table of `shape`, zeroed.
+    fn table(client: &Client, shape: &[usize]) -> PlainTensor {
+        PlainTensor::of_handle(
+            TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                .dtype(u32::elem_type_native())
+                .zeros()
+                .generate_without_host_data(),
+        )
+    }
+
+    /// A float source of one sequence, two key heads and 16 positions, zeroed.
+    fn float_source(client: &Client) -> KvSource {
+        let zeros = |shape: &[usize]| {
+            PlainTensor::of_handle(
+                TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                    .dtype(f32::elem_type_native())
+                    .zeros()
+                    .generate_without_host_data(),
+            )
+        };
+        KvSource::new(AttentionCache::Float {
+            key: zeros(&[1, 2, 16, 8]),
+            value: zeros(&[1, 2, 16, 8]),
+        })
+    }
+
+    /// [`float_source`] listing two blocks of four, read as block pages.
+    fn listed_source(client: &Client) -> KvSource {
+        float_source(client)
+            .indexed(table(client, &[1, 2]), NonZeroUsize::new(4).unwrap())
+            .read_as_block_pages(client, AttentionVisibility::Attended)
+            .expect("blocks of a page")
     }
 
     /// Attention over listed blocks of keys reads what attention over the same keys gathered into a

@@ -1032,8 +1032,9 @@ impl AttentionTensors {
         Ok(AttentionCacheBinding::Tiles { key, value })
     }
 
-    /// Whether `table` holds a row of at least one cell for each query of each head: `[b, h, q, ·]`,
-    /// or `[Σ q_b, h, ·]` where the queries lie end to end, as the output lays them.
+    /// Whether `table` holds a row of at least one cell for each query of each head:
+    /// `[b, h, q, ·]`, or `[Σ q_b, h, ·]` where the queries lie end to end, as the output lays
+    /// them.
     fn rows_a_query(&self, table: &PlainTensor) -> bool {
         let out = self.out.shape();
         let rows = match self.query_runs {
@@ -1386,7 +1387,8 @@ mod tests {
         assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
     }
 
-    /// Queries end to end are a row of the table each: a table of a batch's queries is another shape.
+    /// Queries end to end are a row of the table each: a table of a batch's queries is another
+    /// shape.
     #[test]
     fn a_distance_bias_of_a_batch_over_packed_queries_declines() {
         let client: Client = cubecl::test_device().client();
@@ -1450,28 +1452,6 @@ mod tests {
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
         let tensors =
             AttentionTensors::attention(&client, queries, kv, scoring).expect("listed keys");
-
-        let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
-
-        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
-    }
-
-    /// A source converted before the attention is built still carries that its keys are listed.
-    #[test]
-    fn a_distance_bias_over_keys_converted_first_declines() {
-        let f32 = f32::elem_type_native();
-        let client: Client = cubecl::test_device().client();
-        let queries = AttentionQueries::Dense {
-            query: zeros(&[1, 4, 1, 8], f32),
-            lengths: one_length(),
-        };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
-        let kv = float_kv()
-            .indexed(zeros(&[1, 1], u32::elem_type_native()), NonZeroUsize::MIN)
-            .read_as_block_pages(&client, scoring.visibility)
-            .expect("listed keys");
-        let tensors =
-            AttentionTensors::attention(&client, queries, kv, scoring).expect("converted keys");
 
         let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
 

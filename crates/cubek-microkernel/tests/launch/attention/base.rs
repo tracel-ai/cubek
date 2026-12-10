@@ -97,8 +97,9 @@ pub trait AttentionLaunch: Debug {
     /// `lengths` holds the one sequence's attended keys, as `u32`, of which each query sees those
     /// `visibility` says. Where `distance_bias` is given, `[1, 1, 1, queries, extent]` in the sum's
     /// element, each seen score takes `distance_bias[.., query, d]` for the key `d` positions
-    /// before its query, and nothing at `extent` or past it. Where `logsumexp` is given, `[1, 1, 1, queries]` in the sum's element,
-    /// each query's `ln Σ exp(score)` over the keys it sees lands there.
+    /// before its query, and nothing at `extent` or past it. Where `logsumexp` is given,
+    /// `[1, 1, 1, queries]` in the sum's element, each query's `ln Σ exp(score)` over the keys it
+    /// sees lands there.
     ///
     /// # Errors
     ///

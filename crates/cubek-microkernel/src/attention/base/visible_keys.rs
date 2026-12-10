@@ -435,10 +435,11 @@ impl Reads for VisibleKeysExpand {
 
 /// The biases of a walk's steps ([`VisibleKeys::step_bias`]): a step that lies within the first
 /// `seen_by_all` keys, which every query of the walk's region sees, sums its scores with
-/// `seen_by_all_bias`, zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]): the max
-/// over the raw scores, scaled once a row, and each cell's exponential one multiply-add; under a
-/// distance bias, `masked` itself. Any other with `masked`, the visibility's, read at each cell.
-/// The unmasked steps of a walk in key order come first ([`unmasked_steps`](Self::unmasked_steps)).
+/// `seen_by_all_bias`: zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]),
+/// the max over the raw scores, scaled once a row, and each cell's exponential one multiply-add;
+/// under a distance bias, `masked` itself. Any other step sums them with `masked`, the
+/// visibility's, read at each cell. The steps every query sees whole come first in key order
+/// ([`unmasked_steps`](Self::unmasked_steps)).
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,
