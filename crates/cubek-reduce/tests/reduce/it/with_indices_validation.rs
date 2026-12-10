@@ -3,8 +3,7 @@
 //! indices it writes at matching strides are checked in `reduce_dim.rs`.
 
 use cubecl::{prelude::*, zspace::Shape};
-use cubek_reduce::ReduceOperation;
-use cubek_reduce::kernels::{Reduce, ReduceElements};
+use cubek_reduce::{Reduce, ReduceElements, ReduceOperation};
 use cubek_test_utils::{HostDataType, StridedLayout, TestInput};
 
 use crate::reduce::it::test_case::{UNIT, is_the_references, ran};

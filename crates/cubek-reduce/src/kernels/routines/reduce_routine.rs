@@ -1,8 +1,8 @@
 //! The trait every reduce routine implements: how it launches what it prepared.
 
 use crate::kernels::{
-    ReduceBinding, ReduceBlueprint, ReduceRoutineProblem, ReduceTensors, bound_as,
-    reduce_lane_count,
+    LaneCountLimits, ReduceBinder, ReduceBinding, ReduceBlueprint, ReducePlanner,
+    ReduceRoutineProblem, ReduceTensors,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
@@ -18,13 +18,14 @@ use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::{Grid, Routine};
 
-/// A reduce routine around microkernel `M`: it prepares a [`ReduceBlueprint`] and launches it on
+/// A reduce routine: it prepares a [`ReduceBlueprint`] for its microkernel and launches it on
 /// tensors.
 ///
 /// A reduce routine's own code reads nothing: every access is its microkernel's, so its
 /// `vectorize` hands the whole pass to the microkernel, whatever its placement.
-pub(crate) trait ReduceRoutine<M>:
-    Routine<Problem = ReduceRoutineProblem, Partitioning = (), Blueprint = ReduceBlueprint<M>>
+pub trait ReduceRoutine: Routine<Problem = ReduceRoutineProblem, Partitioning = ()>
+where
+    Self: Routine<Blueprint = ReduceBlueprint<<Self as Routine>::Microkernel>>,
 {
     /// The routine's prefix in kebab case, which names its tunables (`"cube-staged-reduce"`).
     const NAME: &'static str;
@@ -47,28 +48,28 @@ pub(crate) trait ReduceRoutine<M>:
         client: &Client,
         launcher: &Launcher,
         binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Self::Out>,
-        blueprint: ReduceBlueprint<M>,
+        blueprint: ReduceBlueprint<Self::Microkernel>,
         grid: Grid,
     ) -> Result<(), Decline>;
 
-    /// The lanes `problem`'s input binds at on `hw` by what `microkernel`, whose lines are at most
-    /// `widest_line` wide, asks of them ([`reduce_lane_count`]).
+    /// The lanes `problem`'s input binds at on `hw` under `limits` and `microkernel`'s
+    /// requirements ([`ReducePlanner::plan_lane_count`]).
     ///
     /// # Errors
     ///
-    /// As [`reduce_lane_count`].
+    /// As [`ReducePlanner::plan_lane_count`].
     fn lane_count(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,
         microkernel: &Self::Microkernel,
-        widest_line: Option<usize>,
+        limits: LaneCountLimits,
     ) -> Result<usize, Decline>
     where
-        Self: Routine<Microkernel: Microkernel<Operand = ReduceOperand>>,
+        Self::Microkernel: Microkernel<Operand = ReduceOperand>,
     {
         let mut vectorization = Vectorization::new();
         Self::vectorize(microkernel, &(), &mut vectorization);
-        reduce_lane_count(hw, problem, vectorization, widest_line)
+        ReducePlanner::plan_lane_count(hw, problem, vectorization, limits)
     }
 
     /// [`dispatch`](Self::dispatch) into the carrier `problem`'s operation accumulates into.
@@ -81,7 +82,7 @@ pub(crate) trait ReduceRoutine<M>:
         client: &Client,
         launcher: &Launcher,
         binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Self::Out>,
-        blueprint: ReduceBlueprint<M>,
+        blueprint: ReduceBlueprint<Self::Microkernel>,
         grid: Grid,
     ) -> Result<(), Decline> {
         match problem.operation.carrier() {
@@ -107,15 +108,15 @@ pub(crate) trait ReduceRoutine<M>:
     /// As [`dispatch`](Self::dispatch).
     fn launch(
         tensors: &ReduceTensors,
-        blueprint: ReduceBlueprint<M>,
+        blueprint: ReduceBlueprint<Self::Microkernel>,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+        let (launcher, binding) = ReduceBinder::bind(tensors, &blueprint, &grid)?;
         Self::dispatch_carrier::<StoredTileOperand>(
             tensors.problem(),
             tensors.client(),
             &launcher,
-            bound_as(binding, Bound::arg, Self::out_arg),
+            binding.map_operands(Bound::arg, Self::out_arg),
             blueprint,
             grid,
         )
@@ -130,16 +131,16 @@ pub(crate) trait ReduceRoutine<M>:
     /// As [`dispatch`](Self::dispatch).
     fn launch_unbound<I: TileOperand>(
         tensors: &ReduceTensors<Geometry>,
-        blueprint: ReduceBlueprint<M>,
+        blueprint: ReduceBlueprint<Self::Microkernel>,
         grid: Grid,
         input: impl FnOnce(Unbound) -> <I::Arg as LaunchArg>::RuntimeArg,
     ) -> Result<(), Decline> {
-        let (launcher, binding) = tensors.bind(&blueprint, &grid)?;
+        let (launcher, binding) = ReduceBinder::bind_unbound(tensors, &blueprint, &grid)?;
         Self::dispatch_carrier::<I>(
             tensors.problem(),
             tensors.client(),
             &launcher,
-            bound_as(binding, input, Self::out_arg),
+            binding.map_operands(input, Self::out_arg),
             blueprint,
             grid,
         )
@@ -150,11 +151,10 @@ pub(crate) trait ReduceRoutine<M>:
 mod tests {
     use super::*;
     use crate::kernels::testing::{BufferLaunch, UnboundLaunch, launch_unbound};
-    use crate::kernels::{UnitDirectReduceRoutine, launch_first_served};
+    use crate::kernels::{ReduceExecutor, UnitDirectReduceRoutine};
     use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
     use cubek_std::devices;
 
-    /// A microkernel whose lines are at most one wide binds the input at one lane.
     #[test]
     fn the_widest_line_bounds_the_lanes() {
         let hw = devices::m2_pro();
@@ -166,17 +166,24 @@ mod tests {
         let settings = UnitDirectReduceMicrokernel::settings(&hw)[0];
         let microkernel = UnitDirectReduceMicrokernel::best(&hw, &problem.work_item(), &settings)
             .expect("the unit microkernel runs everywhere");
-        let lane_count = UnitDirectReduceRoutine::lane_count(&hw, &problem, &microkernel, Some(1));
+        let lane_count = UnitDirectReduceRoutine::lane_count(
+            &hw,
+            &problem,
+            &microkernel,
+            LaneCountLimits {
+                widest_line: Some(1),
+                ..Default::default()
+            },
+        );
         assert_eq!(lane_count, Ok(1));
     }
 
-    const LAUNCH: BufferLaunch = launch_first_served::<UnitDirectReduceRoutine, _>;
-    const UNBOUND: UnboundLaunch = launch_unbound::<UnitDirectReduceRoutine, _>;
+    const LAUNCH: BufferLaunch = ReduceExecutor::execute_first_served::<UnitDirectReduceRoutine>;
+    const UNBOUND: UnboundLaunch = launch_unbound::<UnitDirectReduceRoutine>;
 
-    /// Each carrier a launch accumulates into, on rows of seven values.
     mod launch {
         use super::*;
-        reduction_tests!(BufferScopeChecker, LAUNCH, [9, 7], 1, [
+        reduction_tests!(buffers, LAUNCH, [9, 7], 1, [
             values: ReduceOperation::Sum,
             indexed: ReduceOperation::ArgMax,
             top_k: ReduceOperation::ArgTopK { k: 2 },
@@ -184,10 +191,9 @@ mod tests {
         ]);
     }
 
-    /// [`launch`], of an input the caller binds.
     mod launch_unbound_input {
         use super::*;
-        reduction_tests!(UnboundScopeChecker, UNBOUND, [9, 7], 1, [
+        reduction_tests!(unbound, UNBOUND, [9, 7], 1, [
             values: ReduceOperation::Sum,
         ]);
     }

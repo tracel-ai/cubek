@@ -16,7 +16,7 @@ macro_rules! testgen_reduce {
         strategy: $strategy:expr,
     ) => {
         use cubecl::zspace::{Shape, Strides, shape, strides};
-        use cubek_reduce::kernels::ReduceOpStrategy;
+        use cubek_reduce::ReduceStrategy;
 
         type TestDType = $dtype;
 
@@ -26,11 +26,11 @@ macro_rules! testgen_reduce {
         fn test_strides() -> Strides {
             $strides
         }
-        fn test_axis() -> Option<usize> {
+        fn test_axis() -> usize {
             $axis
         }
 
-        fn test_strategy() -> ReduceOpStrategy {
+        fn test_strategy() -> ReduceStrategy {
             $strategy
         }
 
@@ -120,7 +120,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![22],
             strides: strides![1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -129,7 +129,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![1024],
             strides: strides![1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -137,7 +137,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 8],
             strides: strides![8, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -145,7 +145,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 8],
             strides: strides![8, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -154,7 +154,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![128, 32, 1],
             strides: strides![32, 1, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -166,7 +166,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![8, 256],
             strides: strides![256, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -175,7 +175,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![8, 256],
             strides: strides![256, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -184,7 +184,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![64, 1024],
             strides: strides![1024, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -193,7 +193,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![64, 1024],
             strides: strides![1024, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -202,7 +202,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![64*4, 1024*4],
             strides: strides![1024*4, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -211,7 +211,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![64*4, 1024*4],
             strides: strides![1024*4, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -219,7 +219,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![33, 1024],
             strides: strides![1024, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -227,7 +227,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![33, 1024],
             strides: strides![1024, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -237,7 +237,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![16, 16, 16],
             strides: strides![1, 256, 16],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -245,7 +245,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![16, 16, 16],
             strides: strides![1, 256, 16],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -253,7 +253,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![11, 12, 13],
             strides: strides![156, 13, 1],
-            axis: Some(2),
+            axis: 2,
         );
     }
 
@@ -264,7 +264,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 4, 4, 4],
             strides: strides![1, 16, 64, 4],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -273,7 +273,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 4, 4, 4],
             strides: strides![1, 16, 64, 4],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -281,7 +281,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 4, 4, 4],
             strides: strides![64, 16, 4, 1],
-            axis: Some(3),
+            axis: 3,
         );
     }
 
@@ -292,7 +292,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![256, 256],
             strides: strides![512, 1],
-            axis: Some(1),
+            axis: 1,
         );
     }
 
@@ -300,7 +300,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![256, 256],
             strides: strides![512, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -308,7 +308,7 @@ mod reduce_dim {
         testgen_reduce!(
             shape: shape![4, 32],
             strides: strides![0, 1],
-            axis: Some(0),
+            axis: 0,
         );
     }
 
@@ -321,7 +321,7 @@ mod reduce_dim {
                 dtype: half::f16,
                 shape: shape![4, 8],
                 strides: strides![8, 1],
-                axis: Some(1),
+                axis: 1,
             );
         }
     }

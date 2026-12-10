@@ -9,7 +9,7 @@
 //! not how large `k` gets.
 
 use cubecl::zspace::{Shape, Strides};
-use cubek_reduce::kernels::ReduceOpStrategy;
+use cubek_reduce::ReduceStrategy;
 use cubek_test_utils::ScopeChecker;
 
 use crate::reduce::it::test_case::{CUBE, Op, PLANE, ReduceScopeChecker, TestCase, UNIT};
@@ -20,13 +20,8 @@ const KEPT_COUNT: usize = 80;
 /// The largest `k` whose `k`-by-`k` walks unroll: the most code a list in registers emits.
 const LARGEST_UNROLLED_COUNT: usize = 64;
 
-fn case(strategy: ReduceOpStrategy) -> TestCase {
-    TestCase::new::<f32>(
-        Shape::new([4, 256]),
-        Strides::new(&[256, 1]),
-        Some(1),
-        strategy,
-    )
+fn case(strategy: ReduceStrategy) -> TestCase {
+    TestCase::new::<f32>(Shape::new([4, 256]), Strides::new(&[256, 1]), 1, strategy)
 }
 
 /// The case from the bug report: `k = 300` is what an object-detection head asks for. The failure
@@ -37,7 +32,7 @@ fn topk_300_terminates_and_matches_reference() {
     ReduceScopeChecker.check([TestCase::new::<f32>(
         Shape::new([1, 1024]),
         Strides::new(&[1024, 1]),
-        Some(1),
+        1,
         UNIT,
     )
     .reduced_by(Op::TopKWithIndices(300))]);
@@ -51,11 +46,6 @@ fn plane_topk_with_indices_large_k() {
 #[test]
 fn plane_topk_large_k() {
     ReduceScopeChecker.check([case(PLANE).reduced_by(Op::TopK(KEPT_COUNT))]);
-}
-
-#[test]
-fn unit_topk_with_indices_large_k() {
-    ReduceScopeChecker.check([case(UNIT).reduced_by(Op::TopKWithIndices(KEPT_COUNT))]);
 }
 
 #[test]

@@ -1,65 +1,76 @@
-//! The reduce family's rule: which routine runs a problem when nothing is measured.
+//! Heuristic routine selection when no autotune measurement is available ([`ReduceSelector`]).
 
 use crate::kernels::{
     BATCH, CubeStagedReduceRoutine, HypercubeLastArrivalReduceRoutine,
-    HypercubeLastArrivalReduceSettings, PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceKernel,
-    ReduceRoutine, ReduceRoutineProblem, ReduceSplitExtents, ReduceTensors,
-    UnitDirectReduceRoutine, launch_kernel,
+    HypercubeLastArrivalReduceSettings, PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceExecutor,
+    ReduceKernel, ReduceRoutine, ReduceRoutineProblem, ReduceSplitExtents, ReduceTensors,
+    UnitDirectReduceRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::reduce::ReduceCarrier;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
 
-/// `tensors` reduced by the first routine, in the order the rule gives the problem the call's Tune Key
-/// stands for ([`ReduceRoutineProblem::keyed`]) on `hw`, that does not decline the call, read top to
-/// bottom:
-///
-/// 1. Rows enough that a unit each fills the device, each row short enough that a unit walks it
-///    alone as fast as a plane would: the unit routine.
-/// 2. Rows enough that a plane each fills the device: the plane routine, whose lanes share a row
-///    without meeting in shared memory.
-/// 3. Rows a cube each would leave the device idle, and a split that fills it: the hypercube, at
-///    its first setting whose cubes fill the device, or at the one with the most cubes.
-/// 4. Otherwise the cube routine.
-/// 5. Where every one of these declines the call, the unit routine, which serves every problem.
-///
-/// # Errors
-///
-/// A [`Decline::Broken`] of the routine that ran, and otherwise why the unit routine cannot run
-/// the problem here, which no device refuses.
-pub(crate) fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
-    let keyed = tensors.problem().keyed();
-    if let Some((settings, blueprint)) =
-        filling_the_device::<UnitDirectReduceRoutine, _>(hw, &keyed)
-        && unit_keeps_up(hw, &keyed, blueprint.lane_count)
-        && launched::<UnitDirectReduceRoutine, _>(hw, tensors, &settings)?
-    {
-        return Ok(());
-    }
-    if let Some((settings, _)) = filling_the_device::<PlaneShuffleReduceRoutine, _>(hw, &keyed)
-        && launched::<PlaneShuffleReduceRoutine, _>(hw, tensors, &settings)?
-    {
-        return Ok(());
-    }
-    if let Some(settings) = hypercube_filling_the_device(hw, &keyed)
-        && launched::<HypercubeLastArrivalReduceRoutine, _>(hw, tensors, &settings)?
-    {
-        return Ok(());
-    }
-    if let Some((settings, _, _)) = first_served::<CubeStagedReduceRoutine, _>(hw, &keyed)
-        && launched::<CubeStagedReduceRoutine, _>(hw, tensors, &settings)?
-    {
-        return Ok(());
-    }
-    launch_kernel(ReduceKernel::Unit, hw, tensors)
+/// Picks and launches a reduce routine by heuristic over the keyed problem and device.
+pub struct ReduceSelector;
+
+/// Outcome of inspecting one split-cube hypercube setting against the device's fill target.
+enum SplitFit {
+    /// Existing row boxes already fill the device, so splitting rows buys nothing.
+    AlreadyFilled,
+    /// Splitting yields a launch of `cubes` cubes that meets or exceeds the device fill target.
+    FillsDevice,
+    /// Splitting yields `cubes` cubes (`parts >= 2`), short of the fill target.
+    Partial { cubes: usize },
+    /// The row fits in one part, so a split routine does not apply.
+    SinglePart,
 }
 
-/// Whether a unit reading a row alone, `lane_count` values a line, keeps up with a plane reading it
-/// together. Across the reduced dim it does: neighbouring units read neighbouring rows, so their
-/// reads meet. Along it, a unit walks its row line after line where a plane takes a line a lane,
-/// so it keeps up only while the row holds no more lines than a plane has lanes, or where the
-/// device runs no plane routine.
+impl ReduceSelector {
+    /// Reduces `tensors` by the first routine in heuristic priority order on `hw` that accepts
+    /// the call:
+    ///
+    /// 1. Unit routine when units fill the device and each row is short enough that a unit keeps
+    ///    up with a plane.
+    /// 2. Plane shuffle routine when planes fill the device.
+    /// 3. Last-arrival hypercube when row boxes alone leave the device idle and splitting fills
+    ///    more of it.
+    /// 4. Cube staged routine.
+    /// 5. Unit routine fallback.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Decline::Broken`] from a routine that ran or prepared (never masked by fallback),
+    /// or the decline from the final unit fallback when the problem is unserved on `hw`.
+    pub fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
+        let keyed = tensors.problem().keyed();
+        if let Some(served) = filling_the_device::<UnitDirectReduceRoutine>(hw, &keyed)?
+            && unit_keeps_up(hw, &keyed, served.blueprint.lane_count)
+            && try_launch::<UnitDirectReduceRoutine>(hw, tensors, &served.settings)?
+        {
+            return Ok(());
+        }
+        if let Some(served) = filling_the_device::<PlaneShuffleReduceRoutine>(hw, &keyed)?
+            && try_launch::<PlaneShuffleReduceRoutine>(hw, tensors, &served.settings)?
+        {
+            return Ok(());
+        }
+        if let Some(settings) = hypercube_filling_the_device(hw, &keyed)?
+            && try_launch::<HypercubeLastArrivalReduceRoutine>(hw, tensors, &settings)?
+        {
+            return Ok(());
+        }
+        if let Some(served) = first_served::<CubeStagedReduceRoutine>(hw, &keyed)?
+            && try_launch::<CubeStagedReduceRoutine>(hw, tensors, &served.settings)?
+        {
+            return Ok(());
+        }
+        ReduceExecutor::execute_kernel(ReduceKernel::Unit, hw, tensors)
+    }
+}
+
+/// Whether a unit reading a row alone, `lane_count` values a line, keeps up with a plane reading
+/// it together.
 fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usize) -> bool {
     if problem.lines_along() == BATCH {
         return true;
@@ -69,17 +80,40 @@ fn unit_keeps_up(hw: &Hardware, problem: &ReduceRoutineProblem, lane_count: usiz
         .is_none_or(|lanes| problem.reduced_extent().div_ceil(lane_count) <= lanes as usize)
 }
 
-/// The setting of the hypercube's launch where a box of rows a cube leaves the device idle and
-/// splitting the rows along the reduced dim gives more cubes: the first of its settings whose cubes
-/// fill the device, or the one with the most cubes where none does. A top-k takes the settings
-/// whose units read the most lines only: the last cube merges a row's top-k lists one after
-/// another, `k` inserts a part, so shorter parts cost more in the merge than their extra cubes
-/// save. `None` where the device does not say how wide it is, the boxes already fill it, or every
-/// row is one part.
+/// Evaluates whether splitting `problem` with `blueprint` on `hw` fills the device.
+fn classify_split_fit(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+    blueprint: &ReduceBlueprint<<HypercubeLastArrivalReduceRoutine as Routine>::Microkernel>,
+) -> Option<SplitFit> {
+    let units = blueprint.microkernel.part().units() as u32;
+    let fill = hw.cubes_to_fill(units)? as usize;
+    let boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
+    let parts = ReduceSplitExtents::new(problem, &blueprint.partitioning).part_count as usize;
+    if boxes >= fill {
+        return Some(SplitFit::AlreadyFilled);
+    }
+    if parts < 2 {
+        return Some(SplitFit::SinglePart);
+    }
+    let cubes = boxes * parts;
+    match cubes >= fill {
+        true => Some(SplitFit::FillsDevice),
+        false => Some(SplitFit::Partial { cubes }),
+    }
+}
+
+/// Picks the first last-arrival hypercube setting whose cubes fill `hw`, or the one yielding the
+/// most cubes when none fills `hw`. Top-k considers only the longest parts to bound the serial
+/// merge cost on the last cube.
+///
+/// # Errors
+///
+/// Propagates any [`Decline::Broken`] from `prepare`.
 fn hypercube_filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Option<HypercubeLastArrivalReduceSettings> {
+) -> Result<Option<HypercubeLastArrivalReduceSettings>, Decline> {
     let mut most_cubes = None;
     let most_lines_only = matches!(
         problem.operation.carrier(),
@@ -93,60 +127,65 @@ fn hypercube_filling_the_device(
                     == HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[0]
         });
     for settings in settings {
-        let Ok((blueprint, _)) = HypercubeLastArrivalReduceRoutine::prepare(hw, problem, &settings)
-        else {
-            continue;
+        let blueprint = match HypercubeLastArrivalReduceRoutine::prepare(hw, problem, &settings) {
+            Ok((blueprint, _)) => blueprint,
+            Err(broken @ Decline::Broken { .. }) => return Err(broken),
+            Err(_) => continue,
         };
-        let units = blueprint.microkernel.part().units() as u32;
-        let fill = hw.cubes_to_fill(units)? as usize;
-        let boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
-        let parts = ReduceSplitExtents::new(problem, &blueprint.partitioning).part_count as usize;
-        if boxes >= fill {
-            return None;
-        }
-        // A row in one part is the cube routine's, not a split.
-        let Some(cubes) = (parts >= 2).then_some(boxes * parts) else {
-            continue;
-        };
-        if cubes >= fill {
-            return Some(settings);
-        }
-        if most_cubes.as_ref().is_none_or(|(most, _)| cubes > *most) {
-            most_cubes = Some((cubes, settings));
+        match classify_split_fit(hw, problem, &blueprint) {
+            None | Some(SplitFit::AlreadyFilled) => return Ok(None),
+            Some(SplitFit::FillsDevice) => return Ok(Some(settings)),
+            Some(SplitFit::Partial { cubes }) => {
+                if most_cubes.as_ref().is_none_or(|(most, _)| cubes > *most) {
+                    most_cubes = Some((cubes, settings));
+                }
+            }
+            Some(SplitFit::SinglePart) => {}
         }
     }
-    most_cubes.map(|(_, settings)| settings)
+    Ok(most_cubes.map(|(_, settings)| settings))
 }
 
-/// The first of `R`'s settings that prepares `problem` on `hw`, with the launch it prepares.
-fn first_served<R: ReduceRoutine<M>, M>(
+/// A routine setting that prepared `problem`, along with its blueprint and launch grid.
+struct ServedSetting<R: ReduceRoutine> {
+    settings: R::Settings,
+    blueprint: ReduceBlueprint<R::Microkernel>,
+    grid: Grid,
+}
+
+/// First setting of `R` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
+fn first_served<R: ReduceRoutine>(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Option<(R::Settings, ReduceBlueprint<M>, Grid)> {
-    R::settings(hw).into_iter().find_map(|settings| {
-        R::prepare(hw, problem, &settings)
-            .ok()
-            .map(|(blueprint, grid)| (settings, blueprint, grid))
-    })
+) -> Result<Option<ServedSetting<R>>, Decline> {
+    for settings in R::settings(hw) {
+        match R::prepare(hw, problem, &settings) {
+            Ok((blueprint, grid)) => {
+                return Ok(Some(ServedSetting {
+                    settings,
+                    blueprint,
+                    grid,
+                }));
+            }
+            Err(broken @ Decline::Broken { .. }) => return Err(broken),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
-/// [`first_served`]'s setting and Blueprint, where its launch fills the device.
-fn filling_the_device<R: ReduceRoutine<M>, M>(
+/// [`first_served`]'s entry when its launch grid fills `hw`.
+fn filling_the_device<R: ReduceRoutine>(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
-) -> Option<(R::Settings, ReduceBlueprint<M>)> {
-    first_served::<R, M>(hw, problem)
-        .filter(|(_, _, grid)| hw.halvings_short_of_filling(&grid.launch) == 0)
-        .map(|(settings, blueprint, _)| (settings, blueprint))
+) -> Result<Option<ServedSetting<R>>, Decline> {
+    Ok(first_served::<R>(hw, problem)?
+        .filter(|served| hw.halvings_short_of_filling(&served.grid.launch) == 0))
 }
 
-/// Whether `R` at `settings` launched on `tensors`: `false` where it does not serve them, so the
-/// next routine may.
-///
-/// # Errors
-///
-/// A [`Decline::Broken`] of `R`'s, a bug no other routine stands in for.
-fn launched<R: ReduceRoutine<M>, M>(
+/// Attempts to prepare and launch `R` at `settings` on `tensors`. Returns `Ok(false)` on
+/// non-broken declines so the caller may fall back, and `Err(broken)` on [`Decline::Broken`].
+fn try_launch<R: ReduceRoutine>(
     hw: &Hardware,
     tensors: &ReduceTensors,
     settings: &R::Settings,
@@ -155,7 +194,7 @@ fn launched<R: ReduceRoutine<M>, M>(
         .and_then(|(blueprint, grid)| R::launch(tensors, blueprint, grid));
     match launch {
         Ok(()) => Ok(true),
-        Err(broken) if broken.is_broken() => Err(broken),
+        Err(broken @ Decline::Broken { .. }) => Err(broken),
         Err(_) => Ok(false),
     }
 }
@@ -163,26 +202,23 @@ fn launched<R: ReduceRoutine<M>, M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::ReducePartials;
+    use crate::kernels::ReduceWorkspaceCapacity;
     use crate::kernels::testing::{
-        BufferLaunch, BufferScopeChecker, given_too_little_scratch, sum_of_one_long_row,
+        ReduceScopeChecker, given_too_little_scratch, sum_of_one_long_row,
     };
     use cubek_microkernel::reduce::ReduceOperation;
     use cubek_std::devices;
     use cubek_test_utils::ScopeChecker;
     use std::sync::Arc;
 
-    /// Across the reduced axis a unit always keeps up: each lane its own row.
     #[test]
     fn a_unit_keeps_up_across_the_reduced_axis() {
         let problem = ReduceRoutineProblem::dense(&[100_000, 8], 0, ReduceOperation::Sum);
         assert!(unit_keeps_up(&devices::m2_pro(), &problem, 1));
     }
 
-    /// Values a line holds.
     const LANE_COUNT: usize = 4;
 
-    /// Along it, a unit keeps up while the row holds no more lines than a plane has lanes.
     #[test]
     fn a_unit_keeps_up_along_a_row_no_longer_than_a_plane() {
         let hw = devices::m2_pro();
@@ -191,7 +227,6 @@ mod tests {
         assert!(unit_keeps_up(&hw, &short, LANE_COUNT));
     }
 
-    /// Along it, a unit falls behind on a row longer than a plane's lanes' lines.
     #[test]
     fn a_unit_falls_behind_along_a_row_longer_than_a_plane() {
         let hw = devices::m2_pro();
@@ -201,7 +236,6 @@ mod tests {
         assert!(!unit_keeps_up(&hw, &long, LANE_COUNT));
     }
 
-    /// On a device with no committed plane width, nothing outruns the unit.
     #[test]
     fn a_unit_keeps_up_where_no_plane_routine_runs() {
         let hw = devices::lacking_every_feature(devices::m2_pro());
@@ -209,23 +243,22 @@ mod tests {
         assert!(unit_keeps_up(&hw, &long, 1));
     }
 
-    /// A sum of `shape` along its last axis, given the scratch the hypercube takes.
     fn sum_given_scratch(shape: &[usize]) -> ReduceRoutineProblem {
         ReduceRoutineProblem {
-            partials: Some(ReducePartials::UNBOUNDED),
+            workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
             ..ReduceRoutineProblem::dense(shape, shape.len() - 1, ReduceOperation::Sum)
         }
     }
 
-    /// A row of few enough values that only the hypercube's shorter parts fill an M2 Pro, and of
-    /// enough that its longest parts split it.
     const SPLIT_VALUE_COUNT: usize = 400_000;
 
     #[test]
     fn the_hypercube_takes_its_first_parts_that_fill_the_device() {
         let hw = devices::m2_pro();
         let problem = sum_given_scratch(&[1, SPLIT_VALUE_COUNT]);
-        let settings = hypercube_filling_the_device(&hw, &problem).expect("the row splits");
+        let settings = hypercube_filling_the_device(&hw, &problem)
+            .expect("no broken decline")
+            .expect("the row splits");
         assert_eq!(
             settings.unit_line_count,
             HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[1]
@@ -236,8 +269,9 @@ mod tests {
     fn the_hypercube_takes_its_most_cubes_where_none_fills_the_device() {
         let [_, _, shortest] = HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS;
         let problem = sum_given_scratch(&[1, 8192]);
-        let settings =
-            hypercube_filling_the_device(&devices::m2_pro(), &problem).expect("the row splits");
+        let settings = hypercube_filling_the_device(&devices::m2_pro(), &problem)
+            .expect("no broken decline")
+            .expect("the row splits");
         assert_eq!(settings.unit_line_count, shortest);
     }
 
@@ -247,8 +281,9 @@ mod tests {
             operation: ReduceOperation::TopK { k: 2 },
             ..sum_given_scratch(&[1, SPLIT_VALUE_COUNT])
         };
-        let settings =
-            hypercube_filling_the_device(&devices::m2_pro(), &problem).expect("the row splits");
+        let settings = hypercube_filling_the_device(&devices::m2_pro(), &problem)
+            .expect("no broken decline")
+            .expect("the row splits");
         assert_eq!(
             settings.unit_line_count,
             HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[0]
@@ -260,7 +295,7 @@ mod tests {
         let problem = sum_given_scratch(&[10_000, SPLIT_VALUE_COUNT]);
         assert_eq!(
             hypercube_filling_the_device(&devices::m2_pro(), &problem),
-            None
+            Ok(None)
         );
     }
 
@@ -269,7 +304,7 @@ mod tests {
         let problem = sum_given_scratch(&[1, 16]);
         assert_eq!(
             hypercube_filling_the_device(&devices::m2_pro(), &problem),
-            None
+            Ok(None)
         );
     }
 
@@ -280,16 +315,16 @@ mod tests {
             .hardware
             .num_streaming_multiprocessors = None;
         let problem = sum_given_scratch(&[1, SPLIT_VALUE_COUNT]);
-        assert_eq!(hypercube_filling_the_device(&hw, &problem), None);
+        assert_eq!(hypercube_filling_the_device(&hw, &problem), Ok(None));
     }
 
     #[test]
     fn the_first_setting_that_prepares_is_served() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
-        let served = first_served::<UnitDirectReduceRoutine, _>(&hw, &problem);
+        let served = first_served::<UnitDirectReduceRoutine>(&hw, &problem).expect("not broken");
         assert_eq!(
-            served.map(|(settings, _, _)| settings),
+            served.map(|served| served.settings),
             Some(UnitDirectReduceRoutine::settings(&hw)[0])
         );
     }
@@ -298,16 +333,21 @@ mod tests {
     fn a_routine_that_declines_every_setting_serves_none() {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
-        assert!(first_served::<CubeStagedReduceRoutine, _>(&hw, &problem).is_none());
+        assert!(
+            first_served::<CubeStagedReduceRoutine>(&hw, &problem)
+                .expect("not broken")
+                .is_none()
+        );
     }
 
     #[test]
     fn a_unit_a_row_fills_the_device_with_many_rows() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[100_000, 8], 1, ReduceOperation::Sum);
-        let filling = filling_the_device::<UnitDirectReduceRoutine, _>(&hw, &problem);
+        let filling =
+            filling_the_device::<UnitDirectReduceRoutine>(&hw, &problem).expect("not broken");
         assert_eq!(
-            filling.map(|(settings, _)| settings),
+            filling.map(|served| served.settings),
             Some(UnitDirectReduceRoutine::settings(&hw)[0])
         );
     }
@@ -315,21 +355,101 @@ mod tests {
     #[test]
     fn a_unit_a_row_leaves_the_device_idle_with_few_rows() {
         let problem = ReduceRoutineProblem::dense(&[8, 300], 1, ReduceOperation::Sum);
-        let filling =
-            filling_the_device::<UnitDirectReduceRoutine, _>(&devices::m2_pro(), &problem);
+        let filling = filling_the_device::<UnitDirectReduceRoutine>(&devices::m2_pro(), &problem)
+            .expect("not broken");
         assert!(filling.is_none());
     }
 
-    /// The key gives the hypercube, which declines a call given too little scratch.
     #[test]
-    fn a_call_given_too_little_scratch_runs_another_routine() {
-        const LAUNCH: BufferLaunch = |hw, tensors| select(hw, &given_too_little_scratch(tensors));
-        BufferScopeChecker::new(LAUNCH).check([sum_of_one_long_row()]);
+    fn first_served_and_try_launch_propagate_broken_without_falling_back() {
+        use crate::kernels::ReduceBinding;
+        use cubecl::client::Client;
+        use cubecl::prelude::LaunchArg;
+        use cubecl::tile::Launcher;
+        use cubecl::tile::launch::{Bound, TileOperand, Vectorization};
+        use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
+        use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
+        use cubek_std::microkernel::KernelEstimate;
+
+        struct BrokenRoutine;
+
+        impl Routine for BrokenRoutine {
+            type Problem = ReduceRoutineProblem;
+            type Microkernel = UnitDirectReduceMicrokernel;
+            type Settings = usize;
+            type Blueprint = ReduceBlueprint<UnitDirectReduceMicrokernel>;
+            type Partitioning = ();
+
+            fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+                vec![0, 1]
+            }
+
+            fn vectorize(
+                _microkernel: &Self::Microkernel,
+                _partitioning: &(),
+                _vectorization: &mut Vectorization<ReduceOperand>,
+            ) {
+            }
+
+            fn prepare(
+                _hw: &Hardware,
+                _problem: &ReduceRoutineProblem,
+                _settings: &Self::Settings,
+            ) -> Result<(Self::Blueprint, Grid), Decline> {
+                Err(Decline::Broken {
+                    condition: "synthetic broken invariant",
+                    cause: None,
+                })
+            }
+
+            fn estimate(
+                _problem: &ReduceRoutineProblem,
+                _blueprint: &Self::Blueprint,
+                _grid: &Grid,
+                _estimate: &mut KernelEstimate,
+            ) {
+            }
+        }
+
+        impl ReduceRoutine for BrokenRoutine {
+            const NAME: &'static str = "broken-test";
+            type Out = Bound;
+
+            fn out_arg(out: Bound) -> Self::Out {
+                out
+            }
+
+            fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
+                _problem: &ReduceRoutineProblem,
+                _client: &Client,
+                _launcher: &Launcher,
+                _binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Self::Out>,
+                _blueprint: ReduceBlueprint<Self::Microkernel>,
+                _grid: Grid,
+            ) -> Result<(), Decline> {
+                unreachable!()
+            }
+        }
+
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem::dense(&[4, 16], 1, ReduceOperation::Sum);
+        let result = first_served::<BrokenRoutine>(&hw, &problem);
+        assert!(matches!(result, Err(decline) if decline.is_broken()));
+        let tensors = ReduceTensors::zeros(&[4, 16], 1, ReduceOperation::Sum);
+        let launch_result = try_launch::<BrokenRoutine>(&hw, &tensors, &0);
+        assert!(matches!(launch_result, Err(decline) if decline.is_broken()));
     }
 
-    /// The rule's routine, launched.
+    #[test]
+    fn a_call_given_too_little_scratch_runs_another_routine() {
+        ReduceScopeChecker::buffers(|hw, tensors| {
+            ReduceSelector::select(hw, &given_too_little_scratch(tensors))
+        })
+        .check([sum_of_one_long_row()]);
+    }
+
     mod launched {
         use super::*;
-        strategy_reduces_each_problem!(select);
+        strategy_reduces_each_problem!(ReduceSelector::select);
     }
 }

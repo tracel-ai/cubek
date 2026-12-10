@@ -8,9 +8,8 @@ use crate::ReduceOperation;
 
 /// Which launch pattern a problem measures.
 ///
-/// Callers wanting a reduction's values *and* their indices have to run the
-/// reduce twice today, so comparing [`Self::TwoLaunch`] against [`Self::Fused`]
-/// on the same problem is what says whether fusing the two is actually worth it.
+/// Comparing [`Self::TwoLaunch`] against [`Self::Fused`] on the same problem measures whether
+/// writing values and indices in a single kernel beats running two separate reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceBenchKind {
     /// One `Reduce::execute` launch writing a single output.
@@ -23,8 +22,8 @@ pub enum ReduceBenchKind {
 
 /// The element type a problem's input and output tensors carry.
 ///
-/// Real consumers reduce in f16, and the two are not the same measurement: the
-/// kernel moves half the bytes and folds them in an f32 accumulator either way.
+/// Real consumers reduce in f16, and the two are not the same measurement: the kernel moves half
+/// the bytes and folds them in an f32 accumulator either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceBenchPrecision {
     F32,
@@ -38,26 +37,26 @@ impl ReduceBenchPrecision {
             ReduceBenchPrecision::F16 => half::f16::elem_type_native(),
         }
     }
+}
 
+impl ReduceBenchPrecision {
     /// Whether `client`'s device reduces in it.
-    pub fn is_offered_on(self, client: &Client) -> bool {
+    pub(crate) fn is_offered_on(self, client: &Client) -> bool {
         match self {
             ReduceBenchPrecision::F32 => true,
             ReduceBenchPrecision::F16 => cubek_test_utils::supports_f16_arithmetic(client),
         }
     }
 
-    /// The suffix its rows' ids carry. An f32 row carries none: the catalogue
-    /// tests and `CUBEK_BENCH_PROBLEMS` name those ids verbatim.
-    pub fn suffix(self) -> &'static str {
+    /// The suffix its rows' ids carry. An f32 row carries none: the catalogue tests and
+    /// `CUBEK_BENCH_PROBLEMS` name those ids verbatim.
+    pub(crate) fn suffix(self) -> &'static str {
         match self {
             ReduceBenchPrecision::F32 => "",
             ReduceBenchPrecision::F16 => "_f16",
         }
     }
-}
 
-impl ReduceBenchPrecision {
     fn label(self) -> &'static str {
         match self {
             ReduceBenchPrecision::F32 => "",
@@ -66,9 +65,6 @@ impl ReduceBenchPrecision {
     }
 }
 
-/// The precisions this device can reduce in, so a runtime without f16 yields
-/// no f16 rows. Computed once: a device's f16 support can't change, and every
-/// catalogue listing would otherwise re-query it.
 static PRECISIONS: LazyLock<Vec<ReduceBenchPrecision>> = LazyLock::new(|| {
     let client = cubecl::test_device().client();
     [ReduceBenchPrecision::F32, ReduceBenchPrecision::F16]
@@ -85,10 +81,10 @@ fn precisions() -> &'static [ReduceBenchPrecision] {
 ///
 /// # Assumptions
 ///
-/// - `axis` is an axis of `shape`, which holds a value.
-/// - A problem that launches a values and an indices half ([`ReduceBenchKind::TwoLaunch`],
-///   [`ReduceBenchKind::Fused`]) reduces by an operation that has such a pair: a max, a min, a
-///   top-k or their indices.
+/// - `axis < shape.len()`, and `shape[axis] >= operation.written_per_row()`.
+/// - A problem whose `kind` is [`ReduceBenchKind::TwoLaunch`] or [`ReduceBenchKind::Fused`] uses
+///   an operation with a values/indices pair (`Max`, `Min`, `TopK`, `ArgMax`, `ArgMin`, or
+///   `ArgTopK`).
 pub struct ReduceProblem {
     /// The catalogued input's extent along each axis, read by axis (Position Usage) and walked in
     /// their order (Arrival Usage).
@@ -101,12 +97,6 @@ pub struct ReduceProblem {
 
 impl ReduceProblem {
     /// How far a kernel's output may sit from the reference before it is wrong.
-    ///
-    /// A selection instruction returns a value taken out of the input, or its
-    /// coordinate, so any slack at all leaves the comparison unable to fail. Only
-    /// the accumulating ones round, and over tens of millions of f32 elements some
-    /// kernels accumulate noticeable noise; tightening those belongs in the
-    /// per-routine integration tests.
     pub fn tolerance(&self) -> f32 {
         match self.operation {
             ReduceOperation::Sum | ReduceOperation::Mean | ReduceOperation::Prod => 1.0,
@@ -123,19 +113,16 @@ impl ReduceProblem {
     }
 }
 
-/// Whether `CUBEK_BENCH_TIER` asks for more than the default sweep, as it does
-/// for interpolate.
 fn extended_tier() -> bool {
     is_extended_tier(&std::env::var("CUBEK_BENCH_TIER").unwrap_or_default())
 }
 
-/// Whether `tier` is more than the default sweep: unset or `light` keeps the cheap catalogue.
 fn is_extended_tier(tier: &str) -> bool {
     !matches!(tier.to_lowercase().as_str(), "" | "light")
 }
 
 /// Every problem, at each precision this device reduces in.
-pub(crate) fn problems() -> Vec<CatalogEntry<ReduceProblem>> {
+pub fn problems() -> Vec<CatalogEntry<ReduceProblem>> {
     precisions().iter().copied().flat_map(problems_at).collect()
 }
 
@@ -174,11 +161,6 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         ),
     ];
 
-    // The comparison that decides whether fusing pays off: the same top-k run
-    // once as the two launches callers do today, once fused. The plain
-    // single-output TopK(k) is kept per k so a regression in the values-only
-    // path (which the fused work refactored) shows up on its own rather than
-    // hiding inside the two-launch total.
     for k in [1, 2, 3, 5] {
         entries.push(CatalogEntry::new(
             id(format!("topk{k}_single_axis2_32x512x4095")),
@@ -203,16 +185,10 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         ));
     }
 
-    // Large `k`, where the selection network's `O(reduce_len * k)` shape shows.
-    // `k = 64` is the largest that still fits the unroll budget. Fused only: this measures the accumulator, not the launch pattern.
     let mut large_k = vec![16, 32, 64];
-
-    // A `k = 128` launch costs about a second, and reduce top-k stops being the
-    // right algorithm near `k = 10`, so the tail is only swept when asked for.
     if extended_tier() {
         large_k.extend([128, 256]);
     }
-
     for k in large_k {
         entries.push(CatalogEntry::new(
             id(format!("topk{k}_fused_axis2_32x512x4095")),
@@ -223,8 +199,6 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         ));
     }
 
-    // The same comparison for min and max, which reach `Reduce::execute_with_indices`
-    // through their own collapsed instructions rather than the top-k one.
     for (name, text, operation) in [
         ("max", "Max", ReduceOperation::Max),
         ("min", "Min", ReduceOperation::Min),
@@ -252,8 +226,6 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         ));
     }
 
-    // The shapes the default sweep spreads over, beside the one above: many short rows, few long
-    // rows, rows across the contiguous dim (strided), and a whole tensor summed into one value.
     let spread = |SpreadShape {
                       name,
                       text,
@@ -316,8 +288,6 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         }),
     ]);
 
-    // Every other operation, along the contiguous dim and across it: what each one's accumulator
-    // costs beside the sum's and the arg top-1's above.
     for (name, text, operation) in [
         ("mean", "Mean", ReduceOperation::Mean),
         ("prod", "Prod", ReduceOperation::Prod),
@@ -345,8 +315,6 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
         }));
     }
 
-    // A decode sampler's row: one row of logits over a vocabulary, which one cube walks alone
-    // unless the row is split across cubes. Its argmax, and a top-20 to sample among.
     let vocabulary = 151_936;
     let sampled = |operation, kind| ReduceProblem {
         shape: vec![1, vocabulary],
@@ -371,13 +339,9 @@ fn problems_at(precision: ReduceBenchPrecision) -> Vec<CatalogEntry<ReduceProble
     entries
 }
 
-/// One shape of the default sweep: its catalogue id `name`, its label `text`, and the reduction
-/// along `axis` by `operation`.
 struct SpreadShape<'a> {
     pub name: &'a str,
     pub text: &'a str,
-    /// The swept input's extent along each axis, read by axis (Position Usage) and walked in their
-    /// order (Arrival Usage).
     pub shape: Vec<usize>,
     pub axis: usize,
     pub operation: ReduceOperation,
@@ -440,7 +404,6 @@ mod tests {
         assert_eq!(ids.len(), problems.len());
     }
 
-    /// A problem of `operation`.
     fn problem_of(operation: ReduceOperation) -> ReduceProblem {
         ReduceProblem {
             shape: vec![4, 8],

@@ -1553,7 +1553,6 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubek-microkernel",
- "cubek-reduce",
  "cubek-std",
  "cubek-test-utils",
  "half",

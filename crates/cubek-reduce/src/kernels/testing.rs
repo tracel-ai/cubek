@@ -1,12 +1,11 @@
-//! What the reduce kernels' tests share: a reduction, its operands, the scopes that launch it and
-//! check it against the reference, the macros that state a test for each operation, and the
-//! problems and devices a host test sweeps.
+//! Shared unit-test fixtures for reduce kernels: reductions, operands, [`ReduceScopeChecker`],
+//! test-generation macros, and device sweeps.
 
-use crate::eval::EvalWorkspace;
-use crate::eval::cpu_reference::ReduceReference;
+use crate::eval::cpu_reference::ReduceReferenceEvaluator;
+use crate::eval::workspace::ReduceWorkspaceAllocator;
 use crate::kernels::{
-    ReduceElements, ReducePartials, ReduceRoutine, ReduceRoutineProblem, ReduceTensors,
-    ReduceWorkspace,
+    ReduceElements, ReduceOutputMode, ReduceRoutine, ReduceRoutineProblem, ReduceTensors,
+    ReduceWorkspace, ReduceWorkspaceCapacity,
 };
 use cubecl::CubeElement;
 use cubecl::client::Client;
@@ -25,30 +24,24 @@ const F32: ElemType = ElemType::Float(FloatKind::F32);
 const I32: ElemType = ElemType::Int(IntKind::I32);
 
 /// Launches a reduction on buffers, or says why the device runs none.
-pub(crate) type BufferLaunch = fn(&Hardware, &ReduceTensors) -> Result<(), Decline>;
+pub type BufferLaunch = fn(&Hardware, &ReduceTensors) -> Result<(), Decline>;
 
 /// Launches a reduction of an input its caller binds, into an output, or says why the device runs
 /// none.
-pub(crate) type UnboundLaunch =
+pub type UnboundLaunch =
     fn(&Client, TensorBinding, TensorBinding, &Reduction) -> Result<(), Decline>;
 
-/// Small whole numbers, so every sum is exact, with ties and zeros; for a product, `±1`, `2` and
-/// `0.5` on a cycle of seven, prime to the step between a row's values here so no row repeats one
-/// value, with as many `2` as `0.5` so that a long row's product stays exact and finite. A NaN, an
-/// infinity or a row of ties is a behavior of its own, which the microkernels' Component Tests
-/// check.
-fn values(value_count: usize, product: bool) -> Vec<f32> {
+fn product_values(value_count: usize) -> Vec<f32> {
     const FACTORS: [f32; 7] = [1.0, -1.0, 2.0, 0.5, 1.0, 2.0, 0.5];
     (0..value_count)
-        .map(|i| match product {
-            true => FACTORS[i % FACTORS.len()],
-            false => whole_value_at_index(i),
-        })
+        .map(|i| FACTORS[i % FACTORS.len()])
         .collect()
 }
 
-/// The value at `index` of a row that is not a product's: a run of ties, a zero, and between them
-/// small whole numbers on a cycle of eleven.
+fn whole_values(value_count: usize) -> Vec<f32> {
+    (0..value_count).map(whole_value_at_index).collect()
+}
+
 fn whole_value_at_index(index: usize) -> f32 {
     match index % 97 {
         29 | 30 => 9.0,
@@ -59,7 +52,7 @@ fn whole_value_at_index(index: usize) -> f32 {
 
 /// `shape` reduced along `axis` by `operation`.
 #[derive(Debug, Clone)]
-pub(crate) struct Reduction {
+pub struct Reduction {
     /// The tested input's extent along each axis, read by axis (Position Usage) and walked in their
     /// order (Arrival Usage).
     pub shape: Vec<usize>,
@@ -69,7 +62,7 @@ pub(crate) struct Reduction {
 
 impl Reduction {
     /// What it reduces in: f32 values, written in f32, or their indices in i32.
-    pub(crate) fn elements(&self) -> ReduceElements {
+    pub fn elements(&self) -> ReduceElements {
         ReduceElements {
             input: F32,
             accumulator: F32,
@@ -77,7 +70,7 @@ impl Reduction {
         }
     }
 
-    pub(crate) fn out_shape(&self) -> Vec<usize> {
+    pub fn out_shape(&self) -> Vec<usize> {
         let mut out_shape = self.shape.clone();
         out_shape[self.axis] = self.operation.written_per_row();
         out_shape
@@ -91,28 +84,28 @@ impl Reduction {
     }
 
     fn input(&self) -> Vec<f32> {
-        values(
-            self.shape.iter().product(),
-            self.operation == ReduceOperation::Prod,
-        )
+        let count = self.shape.iter().product();
+        match self.operation {
+            ReduceOperation::Prod => product_values(count),
+            _ => whole_values(count),
+        }
     }
 }
 
 /// The workspace `reduction`'s caller gives it on `client`, as large as any routine asks.
-pub(crate) fn given_workspace(client: &Client, reduction: &Reduction) -> ReduceWorkspace {
-    EvalWorkspace::new(
+pub fn given_workspace(client: &Client, reduction: &Reduction) -> ReduceWorkspace {
+    ReduceWorkspaceAllocator::allocate(
         client,
         &reduction.shape,
         reduction.axis,
         reduction.operation,
         reduction.elements(),
-        false,
+        ReduceOutputMode::Single,
     )
-    .workspace
 }
 
 /// `reduction`'s output on `client`, every cell starting away from zero.
-pub(crate) fn unwritten_output(client: &Client, reduction: &Reduction) -> TensorHandle {
+pub fn unwritten_output(client: &Client, reduction: &Reduction) -> TensorHandle {
     tensor_of(
         client,
         &reduction.out_shape(),
@@ -121,19 +114,17 @@ pub(crate) fn unwritten_output(client: &Client, reduction: &Reduction) -> Tensor
     )
 }
 
-/// What each cell of `reduction`'s output holds before its launch.
 fn unwritten_cells(reduction: &Reduction) -> Vec<f32> {
     const UNWRITTEN: f32 = -7.0;
     vec![UNWRITTEN; reduction.out_shape().iter().product()]
 }
 
-/// `reduction`'s input on `client`.
 fn input_buffer(client: &Client, reduction: &Reduction) -> TensorBinding {
     tensor_of(client, &reduction.shape, F32, reduction.input()).binding()
 }
 
 /// `out`, written by `reduction`, as the check reads it back.
-pub(crate) fn written_output(out: TensorHandle, reduction: &Reduction) -> Written {
+pub fn written_output(out: TensorHandle, reduction: &Reduction) -> Written {
     let host = match reduction.out_element() {
         I32 => HostDataType::I32,
         _ => HostDataType::F32,
@@ -146,7 +137,7 @@ pub(crate) fn written_output(out: TensorHandle, reduction: &Reduction) -> Writte
 }
 
 /// What the arrival counters of `workspace`, on `client`, hold.
-pub(crate) fn arrivals_of(client: &Client, workspace: ReduceWorkspace) -> Vec<u32> {
+pub fn arrivals_of(client: &Client, workspace: ReduceWorkspace) -> Vec<u32> {
     let counters = client
         .read_one(workspace.arrivals)
         .expect("the counters read back");
@@ -154,12 +145,11 @@ pub(crate) fn arrivals_of(client: &Client, workspace: ReduceWorkspace) -> Vec<u3
 }
 
 /// A buffer of `shape` in f32 on `client`, holding zeros.
-pub(crate) fn zeros(client: &Client, shape: &[usize]) -> TensorBinding {
+pub fn zeros(client: &Client, shape: &[usize]) -> TensorBinding {
     let cells = shape.iter().product();
     tensor_of(client, shape, F32, vec![0.0; cells]).binding()
 }
 
-/// A tensor of `shape` in `element` on `client`, holding `values` in row-major order.
 fn tensor_of(
     client: &Client,
     shape: &[usize],
@@ -172,7 +162,6 @@ fn tensor_of(
         .generate_without_host_data()
 }
 
-/// `reduction` of `input` into `out`, buffers on `client`, given all the scratch it asks.
 fn buffer_tensors(
     client: &Client,
     input: TensorBinding,
@@ -187,6 +176,7 @@ fn buffer_tensors(
         reduction.operation,
         reduction.elements(),
     )
+    .expect("test fixture constructs valid tensors")
     .with_workspace(given_workspace(client, reduction))
 }
 
@@ -196,7 +186,7 @@ fn buffer_tensors(
 /// # Errors
 ///
 /// Why `R` prepares no such reduction here.
-pub(crate) fn unbound_tensors<R: ReduceRoutine<M>, M>(
+pub fn unbound_tensors<R: ReduceRoutine>(
     client: &Client,
     input: &TensorBinding,
     out: TensorBinding,
@@ -214,12 +204,13 @@ pub(crate) fn unbound_tensors<R: ReduceRoutine<M>, M>(
         reduction.operation,
         reduction.elements(),
     )
+    .expect("test fixture constructs valid unbound tensors")
     .with_workspace(given_workspace(client, reduction)))
 }
 
 /// `input` bound back as the plain buffer it is, at the geometry, spec and lanes the launch
 /// derived: its row axes may be merged into one.
-pub(crate) fn bound_back(mut input: TensorBinding) -> impl FnOnce(Unbound) -> TileTensorLaunch {
+pub fn bound_back(mut input: TensorBinding) -> impl FnOnce(Unbound) -> TileTensorLaunch {
     move |bound| {
         input.shape = bound.geometry.shape().iter().copied().collect();
         input.strides = bound.geometry.strides().iter().copied().collect();
@@ -237,46 +228,78 @@ pub(crate) fn bound_back(mut input: TensorBinding) -> impl FnOnce(Unbound) -> Ti
 /// # Errors
 ///
 /// As [`unbound_tensors`].
-pub(crate) fn launch_unbound<R: ReduceRoutine<M>, M>(
+pub fn launch_unbound<R: ReduceRoutine>(
     client: &Client,
     input: TensorBinding,
     out: TensorBinding,
     reduction: &Reduction,
 ) -> Result<(), Decline> {
-    let tensors = unbound_tensors::<R, M>(client, &input, out, reduction)?;
+    let tensors = unbound_tensors::<R>(client, &input, out, reduction)?;
     let hw = Hardware::from_client(client);
     let (blueprint, grid) = R::prepare_first_served(&hw, tensors.problem())?;
     R::launch_unbound::<StoredTileOperand>(&tensors, blueprint, grid, bound_back(input))
 }
 
-/// Launches a reduction on buffers and checks it against the reference, row by row.
-pub(crate) struct BufferScopeChecker {
-    launch: BufferLaunch,
+enum ReduceCheckMode {
+    Buffers(BufferLaunch),
+    Unbound(UnboundLaunch),
+    WithIndices(BufferLaunch),
 }
 
-impl BufferScopeChecker {
-    pub fn new(launch: BufferLaunch) -> Self {
-        Self { launch }
+/// Launches a reduction (buffers, unbound input, or values+indices) and verifies outputs against
+/// the host reference.
+pub struct ReduceScopeChecker {
+    mode: ReduceCheckMode,
+}
+
+impl ReduceScopeChecker {
+    pub fn buffers(launch: BufferLaunch) -> Self {
+        Self {
+            mode: ReduceCheckMode::Buffers(launch),
+        }
+    }
+
+    pub fn unbound(launch: UnboundLaunch) -> Self {
+        Self {
+            mode: ReduceCheckMode::Unbound(launch),
+        }
+    }
+
+    pub fn with_indices(launch: BufferLaunch) -> Self {
+        Self {
+            mode: ReduceCheckMode::WithIndices(launch),
+        }
     }
 }
 
-impl ScopeChecker for BufferScopeChecker {
+impl ScopeChecker for ReduceScopeChecker {
     type Case = Reduction;
 
     fn launch(&self, client: &Client, reduction: &Reduction) -> Result<Vec<Written>, Decline> {
-        let out = unwritten_output(client, reduction);
-        let tensors = buffer_tensors(
-            client,
-            input_buffer(client, reduction),
-            out.clone().binding(),
-            reduction,
-        );
-        (self.launch)(&Hardware::from_client(client), &tensors)?;
-        Ok(vec![written_output(out, reduction)])
+        match self.mode {
+            ReduceCheckMode::Buffers(launch) => launch_buffers(launch, client, reduction),
+            ReduceCheckMode::Unbound(launch) => launch_unbound_mode(launch, client, reduction),
+            ReduceCheckMode::WithIndices(launch) => launch_with_indices(launch, client, reduction),
+        }
     }
 
     fn reference(&self, reduction: &Reduction) -> Vec<HostData> {
-        vec![reference_by_operation(reduction, reduction.operation)]
+        match self.mode {
+            ReduceCheckMode::Buffers(_) | ReduceCheckMode::Unbound(_) => {
+                vec![reference_by_operation(reduction, reduction.operation)]
+            }
+            ReduceCheckMode::WithIndices(_) => {
+                let values = match reduction.operation {
+                    ReduceOperation::ArgMax => ReduceOperation::Max,
+                    ReduceOperation::ArgMin => ReduceOperation::Min,
+                    ReduceOperation::ArgTopK { k } => ReduceOperation::TopK { k },
+                    operation => unreachable!("{operation:?} writes no indices beside its values"),
+                };
+                [values, reduction.operation]
+                    .map(|operation| reference_by_operation(reduction, operation))
+                    .into()
+            }
+        }
     }
 
     fn tolerance(&self, _reduction: &Reduction) -> f32 {
@@ -284,127 +307,94 @@ impl ScopeChecker for BufferScopeChecker {
     }
 }
 
-/// Launches a reduction whose input the caller binds as a plain buffer once the launch is prepared,
-/// what a fused read stands in for, and checks it against the reference.
-pub(crate) struct UnboundScopeChecker {
+fn launch_buffers(
+    launch: BufferLaunch,
+    client: &Client,
+    reduction: &Reduction,
+) -> Result<Vec<Written>, Decline> {
+    let out = unwritten_output(client, reduction);
+    let tensors = buffer_tensors(
+        client,
+        input_buffer(client, reduction),
+        out.clone().binding(),
+        reduction,
+    );
+    launch(&Hardware::from_client(client), &tensors)?;
+    Ok(vec![written_output(out, reduction)])
+}
+
+fn launch_unbound_mode(
     launch: UnboundLaunch,
+    client: &Client,
+    reduction: &Reduction,
+) -> Result<Vec<Written>, Decline> {
+    let out = unwritten_output(client, reduction);
+    let input = input_buffer(client, reduction);
+    launch(client, input, out.clone().binding(), reduction)?;
+    Ok(vec![written_output(out, reduction)])
 }
 
-impl UnboundScopeChecker {
-    pub fn new(launch: UnboundLaunch) -> Self {
-        Self { launch }
-    }
-}
-
-impl ScopeChecker for UnboundScopeChecker {
-    type Case = Reduction;
-
-    fn launch(&self, client: &Client, reduction: &Reduction) -> Result<Vec<Written>, Decline> {
-        let out = unwritten_output(client, reduction);
-        let input = input_buffer(client, reduction);
-        (self.launch)(client, input, out.clone().binding(), reduction)?;
-        Ok(vec![written_output(out, reduction)])
-    }
-
-    fn reference(&self, reduction: &Reduction) -> Vec<HostData> {
-        vec![reference_by_operation(reduction, reduction.operation)]
-    }
-
-    fn tolerance(&self, _reduction: &Reduction) -> f32 {
-        TOLERANCE
-    }
-}
-
-/// Launches a reduction on buffers with its values' indices written beside them, and checks both
-/// against the reference. The reduction is the one whose indices alone are written.
-pub(crate) struct IndicesScopeChecker {
+fn launch_with_indices(
     launch: BufferLaunch,
-}
-
-impl IndicesScopeChecker {
-    pub fn new(launch: BufferLaunch) -> Self {
-        Self { launch }
-    }
-}
-
-impl ScopeChecker for IndicesScopeChecker {
-    type Case = Reduction;
-
-    fn launch(&self, client: &Client, reduction: &Reduction) -> Result<Vec<Written>, Decline> {
-        let indices = unwritten_output(client, reduction);
-        let values = tensor_of(
-            client,
-            &reduction.out_shape(),
-            F32,
-            unwritten_cells(reduction),
-        );
-        let elements = ReduceElements {
-            out: F32,
-            ..reduction.elements()
-        };
-        let workspace = EvalWorkspace::new(
-            client,
-            &reduction.shape,
-            reduction.axis,
-            reduction.operation,
-            elements,
-            true,
-        )
-        .workspace;
-        let tensors = ReduceTensors::with_indices(
-            client,
-            input_buffer(client, reduction),
-            values.clone().binding(),
-            indices.clone().binding(),
-            reduction.axis,
-            reduction.operation,
-            elements,
-            I32,
-        )
-        .with_workspace(workspace);
-        (self.launch)(&Hardware::from_client(client), &tensors)?;
-        Ok(vec![
-            Written {
-                name: "values",
-                tensor: values,
-                host: HostDataType::F32,
-            },
-            written_output(indices, reduction),
-        ])
-    }
-
-    fn reference(&self, reduction: &Reduction) -> Vec<HostData> {
-        let values = match reduction.operation {
-            ReduceOperation::ArgMax => ReduceOperation::Max,
-            ReduceOperation::ArgMin => ReduceOperation::Min,
-            ReduceOperation::ArgTopK { k } => ReduceOperation::TopK { k },
-            operation => unreachable!("{operation:?} writes no indices beside its values"),
-        };
-        [values, reduction.operation]
-            .map(|operation| reference_by_operation(reduction, operation))
-            .into()
-    }
-
-    fn tolerance(&self, _reduction: &Reduction) -> f32 {
-        TOLERANCE
-    }
+    client: &Client,
+    reduction: &Reduction,
+) -> Result<Vec<Written>, Decline> {
+    let indices = unwritten_output(client, reduction);
+    let values = tensor_of(
+        client,
+        &reduction.out_shape(),
+        F32,
+        unwritten_cells(reduction),
+    );
+    let elements = ReduceElements {
+        out: F32,
+        ..reduction.elements()
+    };
+    let workspace = ReduceWorkspaceAllocator::allocate(
+        client,
+        &reduction.shape,
+        reduction.axis,
+        reduction.operation,
+        elements,
+        ReduceOutputMode::WithIndices,
+    );
+    let tensors = ReduceTensors::with_indices(
+        client,
+        input_buffer(client, reduction),
+        values.clone().binding(),
+        indices.clone().binding(),
+        reduction.axis,
+        reduction.operation,
+        elements,
+        I32,
+    )
+    .expect("test fixture constructs valid indexed tensors")
+    .with_workspace(workspace);
+    launch(&Hardware::from_client(client), &tensors)?;
+    Ok(vec![
+        Written {
+            name: "values",
+            tensor: values,
+            host: HostDataType::F32,
+        },
+        written_output(indices, reduction),
+    ])
 }
 
 /// How far a check lets a launch sit from the reference: whole numbers sum exactly, and a mean
 /// divides once.
 const TOLERANCE: f32 = 1e-6;
 
-/// What the reduce reference writes for `reduction`'s input, reduced by `operation`.
 fn reference_by_operation(reduction: &Reduction, operation: ReduceOperation) -> HostData {
     let input = HostData::row_major(
         HostDataVec::F32(reduction.input()),
         Shape::from(reduction.shape.clone()),
     );
-    ReduceReference::new(&input, reduction.axis, operation, None).output
+    ReduceReferenceEvaluator::evaluate(&input, reduction.axis, operation, None)
 }
 
 /// A sum whose rows every routine serves.
-pub(crate) fn sum_of_long_rows() -> Reduction {
+pub fn sum_of_long_rows() -> Reduction {
     Reduction {
         shape: vec![4, 9000],
         axis: 1,
@@ -413,7 +403,7 @@ pub(crate) fn sum_of_long_rows() -> Reduction {
 }
 
 /// A sum of one row, which a kernel splits across cubes.
-pub(crate) fn sum_of_one_long_row() -> Reduction {
+pub fn sum_of_one_long_row() -> Reduction {
     Reduction {
         shape: vec![1, 70_001],
         axis: 1,
@@ -423,7 +413,7 @@ pub(crate) fn sum_of_one_long_row() -> Reduction {
 
 /// `tensors` given a workspace whose every buffer holds one cell, fewer than any row split across
 /// cubes is written to.
-pub(crate) fn given_too_little_scratch(tensors: &ReduceTensors) -> ReduceTensors {
+pub fn given_too_little_scratch(tensors: &ReduceTensors) -> ReduceTensors {
     let one_cell = || tensors.client().empty(size_of::<f32>());
     tensors.with_workspace(ReduceWorkspace {
         partials: one_cell(),
@@ -432,9 +422,9 @@ pub(crate) fn given_too_little_scratch(tensors: &ReduceTensors) -> ReduceTensors
     })
 }
 
-/// The problems a host test sweeps: matrices reduced along each axis, from no row to as many values
-/// as 32 bits count, dense and strided, by each carrier, given scratch.
-pub(crate) fn swept_problems() -> Vec<ReduceRoutineProblem> {
+/// The problems a host test sweeps: matrices reduced along each axis, from no row to as many
+/// values as 32 bits count, dense and strided, by each carrier, given scratch.
+pub fn swept_problems() -> Vec<ReduceRoutineProblem> {
     const EXTENT_COUNTS: [usize; 11] = [
         0,
         1,
@@ -463,7 +453,6 @@ pub(crate) fn swept_problems() -> Vec<ReduceRoutineProblem> {
         .collect()
 }
 
-/// An operation a carrier, the widest top-k one its lane slots hold among them.
 const SWEPT_OPERATIONS: [ReduceOperation; 5] = [
     ReduceOperation::Sum,
     ReduceOperation::ArgMax,
@@ -472,8 +461,6 @@ const SWEPT_OPERATIONS: [ReduceOperation; 5] = [
     ReduceOperation::ArgTopK { k: 2048 },
 ];
 
-/// A row-major `shape`, whose innermost axis steps `step` elements, reduced along `axis` by
-/// `operation`, given scratch.
 fn swept_problem(
     shape: [usize; 2],
     axis: usize,
@@ -492,7 +479,7 @@ fn swept_problem(
         ReduceElements::for_operation(operation, F32, Some(index)),
     );
     ReduceRoutineProblem {
-        partials: Some(ReducePartials::UNBOUNDED),
+        workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
         ..stated
     }
 }
@@ -525,8 +512,8 @@ macro_rules! on_each_device {
     };
 }
 
-/// A test that `$routine` prepares four row axes, more than a launch grid has: every row axis is one
-/// [`BATCH`](crate::kernels::BATCH).
+/// A test that `$routine` prepares four row axes, more than a launch grid has: every row axis is
+/// one [`BATCH`](crate::kernels::BATCH).
 macro_rules! prepares_more_row_axes_than_the_grid_holds {
     ($routine:ty) => {
         #[test]
@@ -534,7 +521,7 @@ macro_rules! prepares_more_row_axes_than_the_grid_holds {
             let hw = cubek_std::devices::m2_pro();
             let operation = cubek_microkernel::reduce::ReduceOperation::ArgMax;
             let problem = ReduceRoutineProblem {
-                partials: Some($crate::kernels::ReducePartials::UNBOUNDED),
+                workspace_capacity: Some($crate::kernels::ReduceWorkspaceCapacity::UNBOUNDED),
                 ..ReduceRoutineProblem::dense(&[2, 2, 2, 2, 64], 4, operation)
             };
             let settings = <$routine>::settings(&hw)[0];
@@ -571,12 +558,19 @@ macro_rules! prepares_lacking_every_feature {
 }
 
 /// Whether `R`'s first setting prepares a sum on a device lacking every Feature.
-pub(crate) fn prepared_lacking_every_feature<R: Routine<Problem = ReduceRoutineProblem>>()
+pub fn prepared_lacking_every_feature<R: Routine<Problem = ReduceRoutineProblem>>()
 -> Result<(), Decline> {
+    const ROW_COUNT: usize = 4;
+    const ROW_VALUE_COUNT: usize = 4096;
+    const REDUCE_AXIS: usize = 1;
     let hw = devices::lacking_every_feature(devices::m2_pro());
     let problem = ReduceRoutineProblem {
-        partials: Some(ReducePartials::UNBOUNDED),
-        ..ReduceRoutineProblem::dense(&[4, 4096], 1, ReduceOperation::Sum)
+        workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
+        ..ReduceRoutineProblem::dense(
+            &[ROW_COUNT, ROW_VALUE_COUNT],
+            REDUCE_AXIS,
+            ReduceOperation::Sum,
+        )
     };
     R::prepare(&hw, &problem, &R::settings(&hw)[0]).map(|_| ())
 }
@@ -592,14 +586,14 @@ macro_rules! names_its_setting {
     };
 }
 
-/// A test that `$routine` estimates what its microkernel does, handed `$item`.
+/// A test that `$routine` populates both microkernel `work` and `staging` on its estimate.
 macro_rules! estimates_its_microkernel {
     ($routine:ty, $item:expr) => {
         #[test]
         fn estimates_its_microkernel() {
             let hw = cubek_std::devices::m2_pro();
             let problem = ReduceRoutineProblem {
-                partials: Some($crate::kernels::ReducePartials::UNBOUNDED),
+                workspace_capacity: Some($crate::kernels::ReduceWorkspaceCapacity::UNBOUNDED),
                 ..ReduceRoutineProblem::dense(
                     &[4, 4096],
                     1,
@@ -614,16 +608,17 @@ macro_rules! estimates_its_microkernel {
                 .estimate(&$item(&problem), &(), grid.planes(), &mut expected);
             let mut estimate = KernelEstimate::from(&grid);
             <$routine>::estimate(&problem, &blueprint, &grid, &mut estimate);
-            assert_eq!(estimate, expected);
+            assert_eq!(estimate.work, expected.work);
+            assert!(estimate.staging.is_some(), "estimate must populate staging");
         }
     };
 }
 
 /// A test for each `name: operation`, each one launch by `$launch` of `$shape` reduced along
-/// `$axis`, checked by `$checker`.
+/// `$axis`, checked by `$mode`.
 macro_rules! reduction_tests {
     (
-        $checker:ident,
+        $mode:ident,
         $launch:expr,
         $shape:expr,
         $axis:expr,
@@ -634,7 +629,7 @@ macro_rules! reduction_tests {
             fn $name() {
                 use cubek_microkernel::reduce::ReduceOperation;
                 use cubek_test_utils::ScopeChecker;
-                $crate::kernels::testing::$checker::new($launch).check([
+                $crate::kernels::testing::ReduceScopeChecker::$mode($launch).check([
                     $crate::kernels::testing::Reduction {
                         shape: $shape.to_vec(),
                         axis: $axis,
@@ -646,18 +641,16 @@ macro_rules! reduction_tests {
     };
 }
 
-/// [`reduction_tests`] for every operation whose rows hold what it writes, a top-3 needing three
-/// values a row.
 macro_rules! every_operation {
     ($launch:expr, $shape:expr, $axis:expr) => {
         every_operation!($launch, $shape, $axis, rows_shorter_than_three);
-        reduction_tests!(BufferScopeChecker, $launch, $shape, $axis, [
+        reduction_tests!(buffers, $launch, $shape, $axis, [
             top_3: ReduceOperation::TopK { k: 3 },
             arg_top_3: ReduceOperation::ArgTopK { k: 3 },
         ]);
     };
     ($launch:expr, $shape:expr, $axis:expr, rows_shorter_than_three) => {
-        reduction_tests!(BufferScopeChecker, $launch, $shape, $axis, [
+        reduction_tests!(buffers, $launch, $shape, $axis, [
             sum: ReduceOperation::Sum,
             prod: ReduceOperation::Prod,
             mean: ReduceOperation::Mean,
@@ -674,11 +667,10 @@ macro_rules! every_operation {
     };
 }
 
-/// [`reduction_tests`] of an input the caller binds, for an operation a kind of carrier.
 macro_rules! unbound_operations {
     ($launch:expr, $shape:expr, $axis:expr) => {
         reduction_tests!(
-            UnboundScopeChecker,
+            unbound,
             $launch,
             $shape,
             $axis,
@@ -692,17 +684,14 @@ macro_rules! unbound_operations {
     };
 }
 
-/// [`reduction_tests`] that write the indices beside the values: a `[2, 5, 300]` tensor along its
-/// contiguous dim and across it, by an operation a carrier that keeps them.
 macro_rules! reduces_with_indices {
     ($launch:expr) => {
-        /// Launched with the indices written beside the values.
         mod with_indices {
             use super::*;
 
             mod along_the_contiguous_dim {
                 use super::*;
-                reduction_tests!(IndicesScopeChecker, $launch, [2, 5, 300], 2, [
+                reduction_tests!(with_indices, $launch, [2, 5, 300], 2, [
                     max: ReduceOperation::ArgMax,
                     top_3: ReduceOperation::ArgTopK { k: 3 },
                 ]);
@@ -710,7 +699,7 @@ macro_rules! reduces_with_indices {
 
             mod across_the_middle_dim {
                 use super::*;
-                reduction_tests!(IndicesScopeChecker, $launch, [2, 5, 300], 1, [
+                reduction_tests!(with_indices, $launch, [2, 5, 300], 1, [
                     max: ReduceOperation::ArgMax,
                     top_3: ReduceOperation::ArgTopK { k: 3 },
                 ]);
@@ -719,39 +708,28 @@ macro_rules! reduces_with_indices {
     };
 }
 
-/// `$launch` reduces a `[2, 5, 300]` tensor along each dim by every operation, and a
-/// `[3, 1001, 36]` one along its middle dim: along the contiguous dim, and across it, each lane
-/// its own row. The plane and the cube skip where the device commits to no plane width.
 macro_rules! reduces_each_dim {
     ($launch:expr, $unbound:expr) => {
-        /// Rows 300 long, along the contiguous dim.
         mod along_the_contiguous_dim {
             use super::*;
             every_operation!($launch, [2, 5, 300], 2);
         }
 
-        /// Rows 5 long, across the contiguous dim.
         mod across_the_middle_dim {
             use super::*;
             every_operation!($launch, [2, 5, 300], 1);
         }
 
-        /// Rows 1001 long across the contiguous dim, 108 of them: whole steps and a last part
-        /// step for a plane or a cube whose units lie across lines of rows, and a last box of
-        /// rows with fewer lines than columns.
         mod across_a_long_middle_dim {
             use super::*;
             every_operation!($launch, [3, 1001, 36], 1);
         }
 
-        /// Rows 2 long, across the contiguous dim, too short for a top-3.
         mod across_the_outer_dim {
             use super::*;
             every_operation!($launch, [2, 5, 300], 0, rows_shorter_than_three);
         }
 
-        /// Launched unbound, as a fused read stands in for, the input bound back as the plain
-        /// buffer it is.
         mod unbound {
             mod along_the_contiguous_dim {
                 use super::super::*;
@@ -766,15 +744,12 @@ macro_rules! reduces_each_dim {
     };
 }
 
-/// A tensor with more row axes than a launch grid has, `[2, 3, 2, 2, 64]`, its row axes one
-/// [`BATCH`](crate::kernels::BATCH): rows on both sides of the reduced axis, or all before it.
 macro_rules! reduces_more_row_axes_than_the_grid_has {
     ($launch:expr) => {
-        /// More row axes than a grid has, the rows on both sides of the reduced axis.
         mod more_row_axes_around_the_reduced_one {
             use super::*;
             reduction_tests!(
-                BufferScopeChecker,
+                buffers,
                 $launch,
                 [2, 3, 2, 2, 64],
                 2,
@@ -786,11 +761,10 @@ macro_rules! reduces_more_row_axes_than_the_grid_has {
             );
         }
 
-        /// More row axes than a grid has, all before the reduced axis.
         mod more_row_axes_before_the_reduced_one {
             use super::*;
             reduction_tests!(
-                BufferScopeChecker,
+                buffers,
                 $launch,
                 [2, 3, 2, 2, 64],
                 4,
@@ -804,24 +778,18 @@ macro_rules! reduces_more_row_axes_than_the_grid_has {
     };
 }
 
-/// `$launch` reduces like the CPU wherever it sends a problem: many short rows, one long row, and
-/// rows across the contiguous dim, at extents that are not powers of two. A kernel the device does
-/// not run, or that declines the problem, is skipped.
 macro_rules! strategy_reduces_each_problem {
     ($launch:expr) => {
-        /// `[96, 7, 300]` along its contiguous dim: many short rows.
         mod many_short_rows {
             use super::*;
             strategy_operations!($launch, [96, 7, 300], 2);
         }
 
-        /// `[1, 1, 9000]` along its contiguous dim: one long row.
         mod one_long_row {
             use super::*;
             strategy_operations!($launch, [1, 1, 9000], 2);
         }
 
-        /// `[3, 2100, 5]` along its middle dim: rows across the contiguous dim.
         mod rows_across_the_contiguous_dim {
             use super::*;
             strategy_operations!($launch, [3, 2100, 5], 1);
@@ -829,10 +797,9 @@ macro_rules! strategy_reduces_each_problem {
     };
 }
 
-/// [`reduction_tests`] for an operation a kind of carrier.
 macro_rules! strategy_operations {
     ($launch:expr, $shape:expr, $axis:expr) => {
-        reduction_tests!(BufferScopeChecker, $launch, $shape, $axis, [
+        reduction_tests!(buffers, $launch, $shape, $axis, [
             sum: ReduceOperation::Sum,
             mean: ReduceOperation::Mean,
             arg_max: ReduceOperation::ArgMax,

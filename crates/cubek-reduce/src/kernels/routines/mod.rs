@@ -1,6 +1,6 @@
 //! The reduce routines, one folder each, named for the routine: its scope, how it moves its data,
-//! and its operation; the trait they implement, and the macros that write what they share, each in a
-//! module of its own.
+//! and its operation; the trait they implement, and the macros that write what they share, each in
+//! a module of its own.
 
 #[macro_use]
 mod macros;
@@ -17,6 +17,6 @@ pub use cube_staged_reduce::*;
 pub use hypercube_atomic_reduce::*;
 pub use hypercube_last_arrival_reduce::*;
 pub use plane_shuffle_reduce::*;
-pub(crate) use reduce_routine::*;
+pub use reduce_routine::*;
 pub use unit_direct_reduce::*;
 pub use unit_direct_zero_reduce::*;

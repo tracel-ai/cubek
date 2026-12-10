@@ -26,9 +26,8 @@ extended = ["heavy"]
 full = ["extended", "benchmarks"]
 
 cpu-reference = ["dep:cubek-test-utils", "cubek-microkernel/cpu-reference"]
-# Enables `pub mod benchmarks` — catalogue of reduce benchmark problems /
-# strategies and the bench harness. The seeded `ReduceCorrectness` impl
-# inside that module is additionally gated on `cpu-reference`.
+# Enables `pub mod eval::benchmarks` — catalogue of reduce benchmark problems,
+# strategies, and the bench harness with CPU reference verification.
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
@@ -43,8 +42,7 @@ half = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# Enable reference helpers for tests without publishing a versioned self-dependency.
-cubek-reduce = { path = ".", default-features = false, features = ["cpu-reference"] }
+cubek-microkernel = { workspace = true, features = ["reduce", "zero", "cpu-reference"] }
 cubek-test-utils = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }

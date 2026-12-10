@@ -10,95 +10,16 @@ use cubecl::{
 use cubek_test_utils::{RunSamples, TestInput};
 
 use crate::ReduceOperation;
-use crate::eval::EvalWorkspace;
 use crate::eval::benchmarks::correctness::ReduceVerifier;
 use crate::eval::benchmarks::problem::{ReduceBenchKind, ReduceProblem};
-use crate::eval::benchmarks::results::{compared_elements, output_dtype_for, reduce_given};
+use crate::eval::benchmarks::results::{
+    compared_elements, output_dtype_for, reduce_given, two_launch_operations,
+};
 use crate::eval::cpu_reference::output_shape_for;
-use crate::kernels::{ReduceElements, ReduceOpStrategy, ReduceWorkspace};
+use crate::eval::workspace::ReduceWorkspaceAllocator;
+use crate::kernels::{ReduceElements, ReduceOutputMode, ReduceStrategy, ReduceWorkspace};
 
-/// `problem` reduced by `strategy` `num_samples` times on the test device, once its result is
-/// checked against the reference.
-///
-/// # Errors
-///
-/// Where the result differs from the reference, or the strategy's kernel cannot run the problem.
-pub(crate) fn bench(
-    strategy: &ReduceOpStrategy,
-    problem: &ReduceProblem,
-    num_samples: usize,
-) -> Result<RunSamples, String> {
-    ReduceVerifier::verify(strategy, problem)?;
-
-    let device = cubecl::test_device();
-    let client = device.client();
-    let value_dtype = problem.precision.to_dtype();
-    // The two launches of a values and indices pair, and the fused one, keep indices beside their
-    // values: a workspace for the indexed carrier serves both.
-    let workspace = EvalWorkspace::new(
-        &client,
-        &problem.shape,
-        problem.axis,
-        problem.operation,
-        compared_elements(
-            value_dtype,
-            output_dtype_for(problem.operation, value_dtype),
-        ),
-        problem.kind != ReduceBenchKind::Single,
-    )
-    .workspace;
-
-    let bench = ReduceBenchmark {
-        shape: problem.shape.clone(),
-        axis: problem.axis,
-        operation: problem.operation,
-        kind: problem.kind,
-        value_dtype,
-        strategy: *strategy,
-        workspace,
-        device,
-        client,
-        sample_count: num_samples,
-    };
-
-    // Device timing (hardware timestamps) rather than system timing: the reduce
-    // problems are ~270 MB, and wall-clock timing of launch+sync picked up enough
-    // host-side noise that identical kernels varied by over 10x between runs,
-    // which made fused-vs-two-launch comparisons meaningless.
-    let durations = bench
-        .run(cubek_test_utils::timing_method(TimingMethod::Device))
-        .map_err(|e| format!("benchmark failed: {e}"))?
-        .durations;
-
-    Ok(RunSamples::new(durations))
-}
-
-/// The pair of single-output configs a caller runs today to get both halves of
-/// `operation`.
-pub(super) fn two_launch_operations(
-    operation: ReduceOperation,
-) -> (ReduceOperation, ReduceOperation) {
-    match operation {
-        ReduceOperation::TopK { k } | ReduceOperation::ArgTopK { k } => {
-            (ReduceOperation::TopK { k }, ReduceOperation::ArgTopK { k })
-        }
-        ReduceOperation::Max | ReduceOperation::ArgMax => {
-            (ReduceOperation::Max, ReduceOperation::ArgMax)
-        }
-        ReduceOperation::Min | ReduceOperation::ArgMin => {
-            (ReduceOperation::Min, ReduceOperation::ArgMin)
-        }
-        other => panic!("{other:?} has no values/indices pair to compare"),
-    }
-}
-
-/// How the benchmark orders its input along the reduce axis, from
-/// `CUBEK_BENCH_INPUT`.
-///
-/// Top-k rejects a candidate that cannot reach its weakest slot, so its cost
-/// depends on the order it meets values in, and the two sorted orders are the
-/// bounds either side of the random one. Neither is a workload: code that knows
-/// its input is sorted takes the last `k` and never calls a reduction.
+/// How the benchmark orders its input along the reduce axis, from `CUBEK_BENCH_INPUT`.
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum InputOrder {
     Uniform,
@@ -107,11 +28,6 @@ enum InputOrder {
 }
 
 impl InputOrder {
-    /// The order `name` names, uniform where there is none.
-    ///
-    /// # Panics
-    ///
-    /// Where `name` names no order.
     fn named(name: Option<&str>) -> Self {
         match name {
             Some("ascending") => InputOrder::Ascending,
@@ -123,13 +39,6 @@ impl InputOrder {
         }
     }
 
-    /// The coordinate along `axis`, or its mirror, as the value at every
-    /// position.
-    ///
-    /// Built from the coordinate rather than from the linear index so that the
-    /// values stay whole numbers a f32 holds exactly: a 67 M element `arange`
-    /// runs past 2^24, where consecutive integers collide and a row meant to be
-    /// sorted is mostly ties.
     fn data(self, shape: &[usize], axis: usize) -> Vec<f32> {
         let axis_len = shape[axis];
         let inner: usize = shape[axis + 1..].iter().product();
@@ -148,38 +57,87 @@ impl InputOrder {
     }
 }
 
-/// The order `CUBEK_BENCH_INPUT` names.
-///
-/// # Panics
-///
-/// As [`InputOrder::named`].
 fn input_order() -> InputOrder {
     InputOrder::named(std::env::var("CUBEK_BENCH_INPUT").ok().as_deref())
 }
 
-/// The range a timed input is drawn from.
 const UNIFORM_LOW: f32 = 0.0;
 const UNIFORM_HIGH: f32 = 1.0;
 
-/// Times a reduction the catalogue names, on the test device.
-struct ReduceBenchmark {
-    /// The timed input's extent along each axis, read by axis (Position Usage) and walked in their
-    /// order (Arrival Usage).
+/// Times a catalogue reduction on the test device after verifying its result against the host
+/// reference.
+pub struct ReduceBenchmarker {
     shape: Vec<usize>,
     axis: usize,
     operation: ReduceOperation,
     kind: ReduceBenchKind,
     value_dtype: ElemType,
-    strategy: ReduceOpStrategy,
-    /// The scratch every launch is given, allocated before any is timed.
+    strategy: ReduceStrategy,
+    /// Scratch allocated before any timed launch.
     workspace: ReduceWorkspace,
     device: cubecl::Device,
     client: Client,
     sample_count: usize,
 }
 
-impl ReduceBenchmark {
-    /// `input` reduced into `out` by `operation`, in `elements`, at this bench's strategy.
+impl ReduceBenchmarker {
+    /// Verifies `strategy` on a small proof shape of `problem` and then times `num_samples`
+    /// launches on the test device.
+    ///
+    /// # Assumptions
+    ///
+    /// - Those of [`ReduceProblem`].
+    ///
+    /// # Errors
+    ///
+    /// Where verification fails or the strategy's kernel declines the problem.
+    pub fn benchmark(
+        strategy: &ReduceStrategy,
+        problem: &ReduceProblem,
+        num_samples: usize,
+    ) -> Result<RunSamples, String> {
+        ReduceVerifier::verify(strategy, problem)?;
+
+        let device = cubecl::test_device();
+        let client = device.client();
+        let value_dtype = problem.precision.to_dtype();
+        let output_mode = match problem.kind {
+            ReduceBenchKind::Single => ReduceOutputMode::Single,
+            ReduceBenchKind::TwoLaunch | ReduceBenchKind::Fused => ReduceOutputMode::WithIndices,
+        };
+        let workspace = ReduceWorkspaceAllocator::allocate(
+            &client,
+            &problem.shape,
+            problem.axis,
+            problem.operation,
+            compared_elements(
+                value_dtype,
+                output_dtype_for(problem.operation, value_dtype),
+            ),
+            output_mode,
+        );
+
+        let bench = Self {
+            shape: problem.shape.clone(),
+            axis: problem.axis,
+            operation: problem.operation,
+            kind: problem.kind,
+            value_dtype,
+            strategy: *strategy,
+            workspace,
+            device,
+            client,
+            sample_count: num_samples,
+        };
+
+        let durations = bench
+            .run(cubek_test_utils::timing_method(TimingMethod::Device))
+            .map_err(|e| format!("benchmark failed: {e}"))?
+            .durations;
+
+        Ok(RunSamples::new(durations))
+    }
+
     fn reduce(
         &self,
         input: TensorHandle,
@@ -199,9 +157,6 @@ impl ReduceBenchmark {
             .map_err(|err| err.to_string())
     }
 
-    /// What a caller needing both halves does without the fused launch: `input` reduced twice,
-    /// once for the values into `values` in `elements[0]`, once for the indices into `indices` in
-    /// `elements[1]`, each discarding the other half.
     fn reduce_twice(
         &self,
         input: TensorHandle,
@@ -214,10 +169,7 @@ impl ReduceBenchmark {
     }
 }
 
-impl Benchmark for ReduceBenchmark {
-    /// `(input, values, indices)`. The index tensor is allocated for every kind so
-    /// that allocation never lands inside the timed section, but only the
-    /// two-launch and fused kinds write to it.
+impl Benchmark for ReduceBenchmarker {
     type Input = (TensorHandle, TensorHandle, TensorHandle);
     type Output = ();
 
@@ -277,8 +229,6 @@ impl Benchmark for ReduceBenchmark {
         Ok(())
     }
 
-    /// Measure with device timestamps around the launch, so the reported duration
-    /// is the kernel's, not the host's view of launch+sync.
     fn profile(&self, args: Self::Input) -> Result<ProfileDuration, String> {
         cubek_test_utils::profile_launch(&self.client, "reduce-bench", || self.execute(args))
     }
@@ -335,7 +285,6 @@ mod tests {
         InputOrder::named(Some("shuffled"));
     }
 
-    /// An arg max runs as a max, then its indices.
     #[test]
     fn an_arg_max_runs_as_its_values_then_its_indices() {
         assert_eq!(
@@ -344,7 +293,6 @@ mod tests {
         );
     }
 
-    /// A top-k runs as its values, then its indices.
     #[test]
     fn a_top_k_runs_as_its_values_then_its_indices() {
         const KEPT_COUNT: usize = 3;
@@ -363,8 +311,6 @@ mod tests {
         two_launch_operations(ReduceOperation::Sum);
     }
 
-    /// Rows along the reduce axis, for a shape whose reduce axis is not the
-    /// innermost, so a generator that walked the linear index would fail here.
     fn rows(order: InputOrder, shape: &[usize], axis: usize) -> Vec<Vec<f32>> {
         let data = order.data(shape, axis);
         let inner: usize = shape[axis + 1..].iter().product();
@@ -405,7 +351,6 @@ mod tests {
         assert_eq!(row[shape[2] - 1], (shape[2] - 1) as f32);
     }
 
-    /// Checks that the unit kernel is timed on a small `kind` of reduction.
     fn times(kind: ReduceBenchKind) {
         let problem = ReduceProblem {
             shape: vec![4, 300],
@@ -414,8 +359,8 @@ mod tests {
             kind,
             precision: ReduceBenchPrecision::F32,
         };
-        let unit = ReduceOpStrategy::Specific(ReduceKernel::Unit);
-        assert!(bench(&unit, &problem, 2).is_ok());
+        let unit = ReduceStrategy::Specific(ReduceKernel::Unit);
+        assert!(ReduceBenchmarker::benchmark(&unit, &problem, 2).is_ok());
     }
 
     #[test]

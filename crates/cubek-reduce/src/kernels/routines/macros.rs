@@ -1,8 +1,8 @@
 //! What the reduce routines' launch functions, launches and choices of microkernel share.
 
-/// The launch function `$kernel`, whose owners reduce their rows by `$reduce`, what it needs of every
-/// owner computed by `$before`; `$operands` are the operands it takes beside the input and the
-/// outputs.
+/// The launch function `$kernel`, whose owners reduce their rows by `$reduce`, what it needs of
+/// every owner computed by `$before`; `$operands` are the operands it takes beside the input and
+/// the outputs.
 macro_rules! reduce_kernel {
     (
         $(#[$doc:meta])*
@@ -18,7 +18,7 @@ macro_rules! reduce_kernel {
         /// - `indices`: one tensor of `out`'s shape at its own strides, where the launch writes the
         ///   indices.
         #[cube(launch_unchecked)]
-        pub(crate) fn $kernel<
+        pub fn $kernel<
             In: Numeric,
             Acc: Numeric,
             Out: Numeric,
@@ -48,8 +48,8 @@ macro_rules! reduce_kernel {
     };
 }
 
-/// `$kernel`, a [`reduce_kernel`], launched on `$grid` as `$blueprint` states it for `$problem`, over
-/// the operands `$binding` holds and the `$operand`s it takes beside them.
+/// `$kernel`, a [`reduce_kernel`], launched on `$grid` as `$blueprint` states it for `$problem`,
+/// over the operands `$binding` holds and the `$operand`s it takes beside them.
 macro_rules! launch_reduce_kernel {
     (
         $kernel:ident::<$family:ident, $input:ident>,
@@ -80,12 +80,20 @@ macro_rules! launch_reduce_kernel {
     };
 }
 
-/// The best `$microkernel` for `$problem` on `$hw` at `$settings`, and the lanes it binds the input
-/// at.
+/// The best `$microkernel` for `$problem` on `$hw` at `$settings`, and the lanes it binds the
+/// input at.
 macro_rules! best_microkernel {
     ($microkernel:ty, $hw:expr, $problem:expr, $settings:expr) => {{
         let microkernel = <$microkernel>::best($hw, &$problem.work_item(), &$settings.microkernel)?;
-        let lane_count = Self::lane_count($hw, $problem, &microkernel, microkernel.widest_line())?;
+        let lane_count = Self::lane_count(
+            $hw,
+            $problem,
+            &microkernel,
+            $crate::kernels::LaneCountLimits {
+                widest_line: microkernel.widest_line(),
+                extra_elements: [None, None],
+            },
+        )?;
         (microkernel, lane_count)
     }};
 }
