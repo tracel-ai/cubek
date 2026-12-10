@@ -492,10 +492,6 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
-        problem.check_block_scales(
-            microkernel.block_scales(),
-            microkernel.fill.engine == CopyEngine::Tma,
-        )?;
         let inside = microkernel.launch_tiling_in(cube_space.roles());
         let partitioning = match shared_cubes {
             Some(cubes) => view.shared_partitioning(

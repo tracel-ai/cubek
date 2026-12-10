@@ -1491,12 +1491,16 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
             // A launch the TMA engine fills binds its packed inputs again through descriptors
             // (`tma_packed_operands`), scales and all, so the launcher states their scales as a
             // reader of fields takes them, which reads them where they lie, in tiles or in
-            // rows.
+            // rows. A non-TMA launch over an operand whose block scales lie in tiles of their own
+            // also binds them as fields so copy-engine / unit stages (including `planes_along_k > 1`)
+            // can stage the compact packed words directly from tile order.
             StoredRead::Blocks(planned) => operand.bind(
                 &launcher,
                 planned,
                 width,
-                match blueprint.microkernel.fills_by_tma() {
+                match blueprint.microkernel.fills_by_tma()
+                    || planned.tile_order().is_some_and(TileOrder::scales_in_tiles)
+                {
                     true => BlockScales::Fields,
                     false => blueprint.microkernel.block_scales(),
                 },

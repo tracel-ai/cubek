@@ -1887,10 +1887,10 @@ mod base {
         }
     }
 
-    /// NVFP4 laid block by block keeps its scales in tiles across its rows, which the units copying
-    /// the block-scaled instruction's scale words do not bind them from: every setting that would
-    /// have them copy words declines it, rather than read another row's scales. Only the TMA engine
-    /// lands words in tiles, and it lands no tile laid block by block.
+    /// `MatmulRoutineProblem::check_block_scales` declines `BlockScales::Words` without TMA on
+    /// scales in tiles, while `CubeStagedMatmulRoutine` binds tiled-scale operands as
+    /// `BlockScales::Fields` when falling back off TMA — so both block-by-block weights and
+    /// `planes_along_k > 1` settings on row-by-row tiled NVFP4 weights prepare cleanly.
     #[test]
     fn scale_words_are_declined_over_scales_in_tiles() {
         use crate::kernels::MATMUL_SCALE_WORDS_IN_TILES;
@@ -1925,16 +1925,40 @@ mod base {
             problem.check_block_scales(BlockScales::Fields, false),
             Ok(())
         );
-        let declines: Vec<_> = block_scaled_prepared(&hw, &problem)
-            .into_iter()
-            .map(|(_, prepared)| prepared)
-            .collect();
-        assert!(declines.iter().all(Result::is_err));
         assert!(
-            declines
-                .iter()
-                .any(|decline| decline.as_ref().err() == Some(&MATMUL_SCALE_WORDS_IN_TILES)),
-            "a setting taking scale words declines them in tiles"
+            block_scaled_prepared(&hw, &problem)
+                .into_iter()
+                .all(|(_, prepared)| prepared.as_ref().err() != Some(&MATMUL_SCALE_WORDS_IN_TILES)),
+            "tiled scales bind as fields off TMA and never decline with MATMUL_SCALE_WORDS_IN_TILES"
+        );
+        // Non-TMA stages bind tiled scales as `BlockScales::Fields`, so `planes_along_k > 1`
+        // settings now prepare over tiled NVFP4 weights instead of declining with
+        // `MATMUL_SCALE_WORDS_IN_TILES`.
+        let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        let row_order =
+            TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+                .expect("NVFP4 row-by-row tile order");
+        let mut row_rhs = row_inputs.rhs.expect("the weight is packed");
+        row_rhs.operand = row_rhs
+            .operand
+            .in_tile_order(row_order, N, 4)
+            .expect("row-by-row tile order is read");
+        row_inputs.rhs = Some(row_rhs);
+        let row_problem =
+            MatmulRoutineProblem::packed(8, 5120, 4096, ElemType::Float(FloatKind::BF16), row_inputs);
+        let planes_k_prepared: Vec<_> = block_scaled_prepared(&rtx, &row_problem)
+            .into_iter()
+            .filter(|(_, prepared)| {
+                prepared
+                    .as_ref()
+                    .is_ok_and(|(bp, _)| bp.microkernel.planes_along_k.get() > 1)
+            })
+            .collect();
+        assert!(
+            !planes_k_prepared.is_empty(),
+            "tiled-scale NVFP4 should prepare planes_along_k > 1 settings via copy-engine fields"
         );
     }
 
