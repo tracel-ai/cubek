@@ -19,4 +19,6 @@ pub struct GatedProductKey {
 pub enum GatedSink {
     /// `silu(gate) ⊙ up`.
     Swiglu,
+    /// `silu(gate) ⊙ up`, also recording the half's largest magnitude.
+    SwigluAmax,
 }

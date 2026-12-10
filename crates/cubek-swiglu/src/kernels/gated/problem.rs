@@ -1,13 +1,14 @@
 //! The problem a gated product solves ([`GatedProductProblem`]).
 
+use crate::kernels::GatedSink;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
 use cubek_matmul::kernels::MatmulRoutineProblem;
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
-/// hold a gate and an up in pairs: the product's problem, stated in its roles, and how the half
-/// it writes lies.
+/// hold a gate and an up in pairs: the product's problem, stated in its roles, how the half
+/// it writes lies, and whether the sink records `amax`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedProductProblem {
     /// The product of the activation and the weight, its `n` one role's columns.
@@ -16,6 +17,8 @@ pub struct GatedProductProblem {
     pub half_alignment: ElemAlignment,
     /// Bytes the half's view starts past its buffer's own start.
     pub half_start_bytes: u64,
+    /// What the destination computes while writing `half`.
+    pub sink: GatedSink,
 }
 
 impl GatedProductProblem {

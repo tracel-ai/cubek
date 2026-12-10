@@ -110,6 +110,59 @@ fn the_gated_product_matches_the_product_then_swiglu() {
     }
 }
 
+/// When `amax` is bound, the gated product records the exact maximum magnitude written into
+/// `half` across all in-bound cells, including multi-cube overhanging row and column shapes.
+#[test]
+fn the_gated_product_records_exact_amax_while_gating() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let weight = weight_in(&client, K_EXTENT, 2 * ROLE, ColumnRoles::Pairs);
+    let mut matched = 0;
+    for rows in [1usize, 37, 65, 512] {
+        let activation = nvfp4_matrix(&client, rows, K_EXTENT, 3 + rows, M, |row| row);
+        for settings in CubeStagedGatedProductRoutine::settings(&hw) {
+            let amax = TestInput::builder(client.clone(), shape![1])
+                .dtype(ElemType::Float(FloatKind::F32))
+                .zeros()
+                .generate_without_host_data();
+            let mut call = gated_call(&client, &activation, &weight, rows, ROLE);
+            call.amax = Some(amax.clone());
+            let prepared = call.problem().and_then(|problem| {
+                CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
+            });
+            let (blueprint, grid) = match prepared {
+                Ok(prepared) => prepared,
+                Err(decline) if !decline.is_broken() => continue,
+                Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
+            };
+            CubeStagedGatedProductRoutine
+                .launch(&call, blueprint, grid)
+                .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
+            let gated = HostData::from_tensor_handle(&client, call.half, HostDataType::F32);
+            let mut expected_max = 0.0f32;
+            for row in 0..rows {
+                for col in 0..ROLE {
+                    expected_max = expected_max.max(gated.get_f32(&[row, col]).abs());
+                }
+            }
+            assert!(
+                expected_max > 0.0,
+                "{settings} at {rows} rows: expected non-trivial gated output"
+            );
+            let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
+            assert_eq!(
+                got.to_bits(),
+                expected_max.to_bits(),
+                "{settings} at {rows} rows: amax {got} != expected {expected_max}"
+            );
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        println!("skipped: the device declined every setting as Unsupported");
+    }
+}
+
 /// Each cell of `actual` within one `f16` ULP of `expected`'s.
 fn assert_within_an_ulp(actual: &HostData, expected: &HostData, rows: usize, case: &str) {
     for row in 0..rows {
@@ -156,7 +209,11 @@ fn gated_call(
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
-    GatedProductCall { product, half }
+    GatedProductCall {
+        product,
+        half,
+        amax: None,
+    }
 }
 
 /// The plain product at `settings` into a buffer, then the SwiGLU over it: the half the gated
