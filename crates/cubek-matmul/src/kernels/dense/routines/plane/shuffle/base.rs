@@ -13,7 +13,7 @@ use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::plane::{PlaneShuffleMicrokernel, PlaneShuffleMicrokernelSettings};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::{OuterScale, Packing};
+use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
@@ -110,14 +110,6 @@ impl PlaneShuffleMatmulRoutine {
     /// launch with.
     pub const PERSISTENT_BATCHED: Decline = Decline::Unserved {
         why: "a plane shuffle's capped launch walks one dimension of columns, not batches beside them",
-    };
-
-    /// What a packed rhs with one outer scale a row, multiplied into its values as they are read,
-    /// declines where a unit decodes several of its rows a step: the unit's decode reads that
-    /// scale at the first of them alone.
-    pub const ROW_SCALES_ACROSS_COLUMNS: Decline = Decline::Unserved {
-        why: "a plane shuffle decodes a packed rhs whose outer scales, one a row, go into its \
-              values one row a step",
     };
 
     /// What a device that does not say how many compute units it has declines a capped launch
@@ -400,12 +392,6 @@ impl PlaneShuffleMatmulRoutine {
             shared_memory: 0,
         };
         let blueprint = MatmulBlueprint::packed(problem, packing, microkernel, partitioning)?;
-        if blueprint.outer_scales.rhs == OuterScale::Kept
-            && problem.inputs.rhs.outer_spread.by_row()
-            && blueprint.microkernel.columns() > 1
-        {
-            return Err(Self::ROW_SCALES_ACROSS_COLUMNS);
-        }
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -623,7 +609,7 @@ mod tests {
     use cubek_microkernel::matmul::plane::PlaneShuffleKSplit;
     use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, OuterScaleSpread, StoredInput};
+    use cubek_std::layout::stored::{Operand, OuterScale, OuterScaleSpread, StoredInput};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -688,10 +674,10 @@ mod tests {
         }
     }
 
-    /// Scales of each slab's rows, multiplied into the values, decline a unit decoding two rows
-    /// a step and are served by one decoding one.
+    /// Scales of each slab's rows go into the values as they are read, by a unit decoding one
+    /// row a step and by one decoding two.
     #[test]
-    fn row_scales_of_slabs_are_decoded_a_row_a_step() {
+    fn row_scales_of_slabs_are_kept_at_every_step() {
         let hw = devices::strix_halo();
         let problem = routed_over_row_scaled_slabs();
         let two_columns = PlaneShuffleMatmulRoutineSettings {
@@ -702,10 +688,7 @@ mod tests {
             PlaneShuffleMatmulRoutine::prepare(&hw, &problem, settings)
                 .map(|(blueprint, _)| (blueprint.outer_scales.rhs, blueprint.microkernel.columns()))
         };
-        assert_eq!(
-            prepared(&two_columns),
-            Err(PlaneShuffleMatmulRoutine::ROW_SCALES_ACROSS_COLUMNS)
-        );
+        assert_eq!(prepared(&two_columns), Ok((OuterScale::Kept, 2)));
         assert_eq!(
             prepared(&PlaneShuffleMatmulRoutineSettings::PACKED),
             Ok((OuterScale::Kept, 1))

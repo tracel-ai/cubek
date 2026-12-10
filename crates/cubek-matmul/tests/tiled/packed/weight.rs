@@ -273,8 +273,9 @@ fn holds_in_registers(
         .held
 }
 
-/// A weight under one outer scale a row, decoded into floats as a float product's first launch
-/// decodes it: each row under its own scale, which the decode multiplies into its values.
+/// One weight under one outer scale a row, no stack, decoded into floats as a float product's first
+/// launch decodes it: each row comes out under its own scale, which the decode multiplies in after
+/// the block scales, as it does a scale over the whole weight.
 #[test]
 fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
     let client = cubecl::test_device().client();

@@ -739,13 +739,6 @@ pub enum OuterScaleSpread {
     PerSlabRow,
 }
 
-impl OuterScaleSpread {
-    /// Whether they vary from row to row.
-    pub fn by_row(self) -> bool {
-        matches!(self, Self::PerRow | Self::PerSlabRow)
-    }
-}
-
 /// A matmul input's values as they lie: elements of one type, or codes packed under a
 /// quantization scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

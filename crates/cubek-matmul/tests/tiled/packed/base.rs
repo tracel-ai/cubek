@@ -39,6 +39,10 @@ const ROW_SCALES: [f32; 5] = [2., 0.25, 1., 4., 0.5];
 /// stays a normal `f16`.
 const WIDE_ROW_SCALES: [f32; 5] = [64., 0.015_625, 1., 8., 0.125];
 
+/// Scales a row that no power of two is among, so the product of a block scale and its row's
+/// scale, kept in the values, rounds in the element they are decoded in.
+const ODD_ROW_SCALES: [f32; 5] = [1.7, 0.3, 2.9, 0.65, 1.1];
+
 /// Block scales with one or two mantissa bits, which the quantizer and a `ue4m3` byte hold exactly;
 /// a `ue8m0` byte holds only the first.
 const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
@@ -56,6 +60,8 @@ pub(crate) enum PackedFormat {
     Nvfp4RowFactored,
     /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`WIDE_ROW_SCALES`].
     Nvfp4RowFactoredWide,
+    /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
+    Nvfp4RowFactoredOdd,
     Mxfp8,
 }
 
@@ -76,10 +82,12 @@ impl PackedFormat {
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
-            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide => nvfp4_scheme().with_levels([
-                block_scales(&nvfp4_scheme()),
-                BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-            ]),
+            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide | Self::Nvfp4RowFactoredOdd => {
+                nvfp4_scheme().with_levels([
+                    block_scales(&nvfp4_scheme()),
+                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+                ])
+            }
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -442,6 +450,7 @@ fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
     let outer = format.scheme().levels().nth(1)?;
     let row_scales = match format {
         PackedFormat::Nvfp4RowFactoredWide => WIDE_ROW_SCALES,
+        PackedFormat::Nvfp4RowFactoredOdd => ODD_ROW_SCALES,
         _ => ROW_SCALES,
     };
     Some(match outer.size {
