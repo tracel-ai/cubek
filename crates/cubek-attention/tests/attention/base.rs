@@ -3,6 +3,7 @@
 //! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
 //! among the keys last or first, and a mask differs from head to head.
 
+use core::f64::consts::LN_2;
 use core::fmt::Debug;
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -48,6 +49,12 @@ pub(crate) struct AttentionCase {
     /// The positions a page holds where the cache lies in pools of pages, its sequences' pages in
     /// another order than their positions. `None` where each sequence lies whole.
     pub page_size: Option<NonZeroUsize>,
+    /// `Some(e)` draws the first key as a model's attention sink: every query's score at it lies
+    /// about `e · ln 2` above its others', whose probabilities fall about `2^-e` under its own and,
+    /// where the keys are many, still hold a large share of the row's weight together. The sink's
+    /// value is near zero, as a model's sink's is, and the others' lie in `[0, 2)`, so the output
+    /// is what that share carries. `None` where the scores lie close.
+    pub sink_exponent: Option<u32>,
 }
 
 /// The scale over every key, and the one over every value, a cache quantized per tensor is
@@ -81,6 +88,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     values: FloatKind::F16,
     scales: None,
     page_size: None,
+    sink_exponent: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -133,6 +141,16 @@ pub(crate) const fn fp8_caches(case: AttentionCase) -> [AttentionCase; 3] {
 
 /// The wide prompt over every FP8 cache.
 pub(crate) const PROMPTS_WIDE_FP8: [AttentionCase; 3] = fp8_caches(PROMPT_WIDE);
+
+/// The wide prompt over two thousand positions of an `e4m3` cache under a sink `2^11` above the
+/// other keys: many of their probabilities fall under `e4m3`'s least value, `2^-9`.
+pub(crate) const PROMPT_SUNK_FP8: AttentionCase = AttentionCase {
+    seq_kv: 2000,
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    sink_exponent: Some(11),
+    ..PROMPT_WIDE
+};
 
 /// The wide decode step over every FP8 cache.
 pub(crate) const DECODES_WIDE_FP8: [AttentionCase; 3] = fp8_caches(DECODE_WIDE);
@@ -269,12 +287,24 @@ impl AttentionCase {
     /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, each drawn
     /// uniformly from `[-1, 1)` by a generator seeded with its own salt, then rounded to the
     /// element it is stored in: no two positions, heads, pages or batches of an input hold the
-    /// same numbers, so a routine that reads the wrong one is caught.
+    /// same numbers, so a routine that reads the wrong one is caught. Under a sink, every query's
+    /// first dim is 1 and the first key's is `e · ln 2` over the score's scale, as the key's
+    /// element rounds it, and the first key's value is its draw over 64 while every other value is
+    /// its draw plus 1 ([`sink_exponent`](Self::sink_exponent)).
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
-        let input = |shape: [usize; 4], salt: u64, element: FloatKind| {
+        let sink = self
+            .sink_exponent
+            .map(|exponent| (f64::from(exponent) * LN_2 / self.scale()) as f32);
+        let input = |shape: [usize; 4],
+                     salt: u64,
+                     element: FloatKind,
+                     sunk: &dyn Fn(usize, usize, f32) -> f32| {
+            let [_, _, positions, dims] = shape;
             let values = Distribution::Uniform(-1.0, 1.0)
                 .sample(salt, shape.iter().product())
                 .into_iter()
+                .enumerate()
+                .map(|(i, value)| sunk(i / dims % positions, i % dims, value))
                 .map(|value| match element {
                     FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
                     _ => f16::from_f32(value).to_f32(),
@@ -287,16 +317,29 @@ impl AttentionCase {
                 [self.batch, self.heads, self.seq_q, self.head_dim],
                 1,
                 FloatKind::F16,
+                &|_, dim, value| match (sink, dim) {
+                    (Some(_), 0) => 1.,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.head_dim],
                 2,
                 self.keys,
+                &|position, dim, value| match (sink, position, dim) {
+                    (Some(sink), 0, 0) => sink,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.val_dim],
                 3,
                 self.values,
+                &|position, _, value| match (sink, position) {
+                    (Some(_), 0) => value / 64.,
+                    (Some(_), _) => value + 1.,
+                    (None, _) => value,
+                },
             ),
         ]
     }
@@ -626,12 +669,13 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 18] = [
+    let every_case: [(&str, &[AttentionCase]); 19] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
         ("DECODE_WIDE", &[DECODE_WIDE]),
         ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
+        ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
         ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
         ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
         ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
