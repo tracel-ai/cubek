@@ -6,7 +6,7 @@ use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
+use cubek_microkernel::swiglu::cube::{CubeRegionSwigluMicrokernel, SwigluBoxBounds};
 use cubek_std::matmul_dimensions::{M, N, S};
 
 /// Where the cube reads its box's roles from.
@@ -83,6 +83,60 @@ impl RegionSwigluLaunch {
         }
         Ok(())
     }
+
+    /// As [`launch`](Self::launch), additionally recording the largest magnitude written inside
+    /// `[0..valid_rows, 0..valid_cols)` into `amax[0]`.
+    pub fn launch_with_amax(
+        &self,
+        client: &Client,
+        input: TensorArg,
+        out: TensorArg,
+        amax: BufferArg,
+        valid_rows: usize,
+        valid_cols: usize,
+    ) -> Result<(), Decline> {
+        let [rows, roles, columns] = self.input_shape();
+        let space = Space::new(&[(M, rows), (S, roles), (N, columns)]);
+        let region = [(M, self.rows), (S, roles), (N, self.columns)];
+        let partitioning =
+            Partitioning::new(space.clone(), Levels::leaf(&region).cubes(&[M, N]).build());
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: partitioning.cube_dim(self.units as u32),
+        };
+        let launcher = Launcher::new(client, partitioning, &space, grid)?;
+        let microkernel = CubeRegionSwigluMicrokernel::new(self.element);
+        let (input_width, shared) = match self.input {
+            RegionSwigluInput::Global { width } => (width, false),
+            RegionSwigluInput::Shared => (1, true),
+        };
+        // SAFETY: `input` and `out` are bound through `launcher`, and `amax` holds one 32-bit
+        // atomic word.
+        unsafe {
+            cube_region_swiglu_with_amax_kernel::launch_unchecked(
+                client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                TileTensorLaunch::new(
+                    input,
+                    self.element,
+                    input_width,
+                    TileSpec::direct(&[M, S, N]),
+                ),
+                TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
+                amax,
+                valid_rows as u32,
+                valid_cols as u32,
+                launcher.partitioning_arg(),
+                microkernel,
+                self.rows,
+                self.columns,
+                shared,
+                self.element,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Each cube's Region of the input gated into the output, its roles read through their
@@ -122,6 +176,60 @@ fn cube_region_swiglu_kernel<E: Float>(
                 &read.restricted(S, 0usize),
                 &read.restricted(S, 1usize),
                 &o.at(&cube),
+            );
+        }
+    }
+}
+
+#[allow(
+    clippy::extra_unused_type_parameters,
+    clippy::too_many_arguments,
+    reason = "test harness for CubeRegionSwigluMicrokernel::swiglu_with_amax"
+)]
+#[cube(launch_unchecked)]
+fn cube_region_swiglu_with_amax_kernel<E: Float>(
+    input: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    amax: &[Atomic<u32>],
+    valid_rows: u32,
+    valid_cols: u32,
+    partitioning: Partitioning,
+    #[comptime] microkernel: CubeRegionSwigluMicrokernel,
+    #[comptime] box_rows: usize,
+    #[comptime] box_cols: usize,
+    #[comptime] shared: bool,
+    #[define(E)] _element: ElemType,
+) {
+    let x = input.tile(&partitioning);
+    let o = out.tile_mut(&partitioning);
+    for cube in &partitioning {
+        let read = x.at(&cube);
+        let bounds = SwigluBoxBounds {
+            row_origin: cube.origin(M),
+            col_origin: cube.origin(N),
+            rows: valid_rows as usize,
+            cols: valid_cols as usize,
+            box_rows,
+            box_cols,
+        };
+        if shared {
+            let mut boxed = read.smem_box();
+            boxed.copy_from(&read);
+            sync_cube();
+            microkernel.runtime().swiglu_with_amax(
+                &boxed.restricted(S, 0usize),
+                &boxed.restricted(S, 1usize),
+                &o.at(&cube),
+                amax,
+                bounds,
+            );
+        } else {
+            microkernel.runtime().swiglu_with_amax(
+                &read.restricted(S, 0usize),
+                &read.restricted(S, 1usize),
+                &o.at(&cube),
+                amax,
+                bounds,
             );
         }
     }

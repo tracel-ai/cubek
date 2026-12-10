@@ -14,8 +14,8 @@ use cubecl::tile::launch::{
 use cubecl::tile::layout::RuntimeGeometry;
 use cubecl::tile::{Partitioning, Region, Tile, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube, prelude::*, unexpanded};
-use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
-use cubek_std::matmul_dimensions::{M, N, S};
+use cubek_microkernel::swiglu::cube::{CubeRegionSwigluMicrokernel, SwigluBoxBounds};
+use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI, S};
 
 /// A product's destination that gates each Region its cubes hand over whole into the half:
 /// `silu` of the gate's role times the up's, at the Region's place in the half.
@@ -57,6 +57,12 @@ pub struct GatedSwigluArg {
     /// The cube's gating.
     #[cube(comptime)]
     pub microkernel: CubeRegionSwigluMicrokernel,
+    /// Rows of `half` one cube's box covers.
+    #[cube(comptime)]
+    pub box_rows: usize,
+    /// Columns of `half` one cube's box covers.
+    #[cube(comptime)]
+    pub box_cols: usize,
 }
 
 /// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes, the half,
@@ -72,6 +78,16 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
+    box_rows: usize,
+    #[cube(comptime)]
+    box_cols: usize,
+    #[cube(comptime)]
+    block_split: bool,
+    #[cube(comptime)]
+    mi_extent: usize,
+    #[cube(comptime)]
+    ni_extent: usize,
+    #[cube(comptime)]
     _box: PhantomData<E>,
 }
 
@@ -84,6 +100,16 @@ pub struct GatedSwigluOpenedDestination<E: Numeric> {
     half_cols: u32,
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
+    #[cube(comptime)]
+    box_rows: usize,
+    #[cube(comptime)]
+    box_cols: usize,
+    #[cube(comptime)]
+    block_split: bool,
+    #[cube(comptime)]
+    mi_extent: usize,
+    #[cube(comptime)]
+    ni_extent: usize,
     #[cube(comptime)]
     _box: PhantomData<E>,
 }
@@ -117,6 +143,10 @@ impl Destination for GatedSwigluDestination {
             Write::Replace,
         )
         .tile::<E>(comptime!(partitioning.levels().to_vec()));
+        let space = comptime!(partitioning.space().clone());
+        let block_split = comptime!(space.contains(MI));
+        let mi_extent = comptime!(if block_split { space.extent(MI) } else { 1 });
+        let ni_extent = comptime!(if block_split { space.extent(NI) } else { 1 });
         GatedSwigluServedDestination::<E> {
             product,
             half: arg.half.tile_mut(partitioning),
@@ -124,6 +154,11 @@ impl Destination for GatedSwigluDestination {
             half_rows: arg.half_rows,
             half_cols: arg.half_cols,
             microkernel: comptime!(arg.microkernel),
+            box_rows: comptime!(arg.box_rows),
+            box_cols: comptime!(arg.box_cols),
+            block_split,
+            mi_extent,
+            ni_extent,
             _box: PhantomData,
         }
     }
@@ -148,6 +183,11 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
             half_rows: self.half_rows,
             half_cols: self.half_cols,
             microkernel: comptime!(self.microkernel),
+            box_rows: comptime!(self.box_rows),
+            box_cols: comptime!(self.box_cols),
+            block_split: comptime!(self.block_split),
+            mi_extent: comptime!(self.mi_extent),
+            ni_extent: comptime!(self.ni_extent),
             _box: PhantomData,
         }
     }
@@ -174,15 +214,29 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
         #[comptime]
         match self.amax.clone() {
             ComptimeOption::Some(amax) => {
+                let row_origin = if comptime!(self.block_split) {
+                    at.origin(MB) * comptime!(self.mi_extent) + at.origin(MI)
+                } else {
+                    at.origin(M)
+                };
+                let col_origin = if comptime!(self.block_split) {
+                    at.origin(NB) * comptime!(self.ni_extent) + at.origin(NI)
+                } else {
+                    at.origin(N)
+                };
                 microkernel.runtime().swiglu_with_amax(
                     &gate,
                     &up,
                     &out,
                     amax,
-                    at.origin(M),
-                    at.origin(N),
-                    self.half_rows as usize,
-                    self.half_cols as usize,
+                    SwigluBoxBounds {
+                        row_origin,
+                        col_origin,
+                        rows: self.half_rows as usize,
+                        cols: self.half_cols as usize,
+                        box_rows: comptime!(self.box_rows),
+                        box_cols: comptime!(self.box_cols),
+                    },
                 );
             }
             ComptimeOption::None => {
@@ -207,6 +261,8 @@ pub struct GatedSwigluOperand {
     pub half_cols: u32,
     pub product: Unbound,
     pub microkernel: CubeRegionSwigluMicrokernel,
+    pub box_rows: usize,
+    pub box_cols: usize,
 }
 
 impl DestinationLaunch for GatedSwigluDestination {
@@ -231,6 +287,8 @@ impl DestinationLaunch for GatedSwigluDestination {
             geometry.rank(),
             spec,
             operand.microkernel,
+            operand.box_rows,
+            operand.box_cols,
         )
     }
 }

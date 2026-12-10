@@ -5,11 +5,26 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
 /// A cube gating a Region of a product its planes drained into memory: the gate's and the up's
 /// values of the Region as two tiles, and the Region's window of the output, `silu(gate) ⊙ up` cell
-/// by cell. The cube's units deal the Region's cells among them and meet nowhere.
+/// by cell. Plain [`swiglu`](Self::swiglu) issues no barrier; [`swiglu_with_amax`](Self::swiglu_with_amax)
+/// additionally reduces the cube's maximum magnitude into a shared `Atomic<u32>` before publishing
+/// once per cube.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRegionSwigluMicrokernel {
     #[cube(comptime)]
     element: ElemType,
+}
+
+/// Origin and bounds of a cube's SwiGLU output box inside the full `[rows, cols]` half.
+#[derive(CubeType, Clone, Copy)]
+pub struct SwigluBoxBounds {
+    pub row_origin: usize,
+    pub col_origin: usize,
+    pub rows: usize,
+    pub cols: usize,
+    #[cube(comptime)]
+    pub box_rows: usize,
+    #[cube(comptime)]
+    pub box_cols: usize,
 }
 
 impl CubeRegionSwigluMicrokernel {
@@ -36,110 +51,158 @@ impl CubeRegionSwigluMicrokernel {
     }
 
     /// As [`swiglu`](Self::swiglu), also raising `amax[0]` (the bit-pattern of a non-negative
-    /// `f32` held in `Atomic<u32>`) to the largest magnitude written inside `[0..rows, 0..cols)`
-    /// for a box whose origin is `(row_origin, col_origin)`.
+    /// `f32` held in `Atomic<u32>`) to the largest finite magnitude written inside
+    /// `[0..bounds.rows, 0..bounds.cols)` for a box at `(bounds.row_origin, bounds.col_origin)`.
     ///
     /// # Assumptions
     ///
-    /// - Those of `cube_region_swiglu_microkernel`.
+    /// - `gate`, `up`, and `out` satisfy the tiling and element preconditions of [`swiglu`](Self::swiglu).
     /// - `amax` holds at least one word, initialized to the bit-pattern of a non-negative `f32`
     ///   (typically `0` for `0.0f32`).
-    /// - `out`'s vector width divides both `out`'s innermost extent and `cols`.
-    #[allow(clippy::too_many_arguments)]
+    /// - `CUBE_DIM` is a multiple of `PLANE_DIM` (no partial planes).
+    /// - `out`'s vector width divides `bounds.box_cols`, `bounds.col_origin`, and `bounds.cols`.
+    /// - The device supports plane operations (`Plane::Ops`), shared `Atomic<u32>` load/store/max,
+    ///   and global `Atomic<u32>` max.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every cell of `out` identically to [`swiglu`](Self::swiglu).
+    /// - Atomically raises `amax[0]` to at least the largest finite magnitude written within
+    ///   `[0..bounds.rows, 0..bounds.cols)`; NaN handling follows the backend's `max` / `plane_max`
+    ///   semantics (NaNs are ignored by IEEE `maxNum` backends).
+    /// - Issues two cube barriers (`sync_cube`) for the cube-local shared-memory reduction.
     pub fn swiglu_with_amax(
         &self,
         gate: &Tile,
         up: &Tile,
         out: &Tile,
         amax: &[Atomic<u32>],
-        row_origin: usize,
-        col_origin: usize,
-        rows: usize,
-        cols: usize,
+        bounds: SwigluBoxBounds,
     ) {
         let define!(E) = comptime!(self.element);
         let size!(G) = gate.vector_size();
         let size!(U) = up.vector_size();
         let size!(V) = out.vector_size();
-        cube_region_swiglu_with_amax_microkernel::<E, G, U, V>(
-            gate, up, out, amax, row_origin, col_origin, rows, cols,
-        )
+        cube_region_swiglu_with_amax_microkernel::<E, G, U, V>(gate, up, out, amax, bounds)
     }
 }
 
-/// As [`cube_region_swiglu_microkernel`], additionally reducing the largest magnitude of all
-/// in-bound cells written by the cube into `amax[0]` via plane reduction and `Atomic::fetch_max`.
+/// As `cube_region_swiglu_microkernel`, additionally reducing the largest magnitude of all
+/// in-bound cells written by the cube into `amax[0]` via plane reduction, a cube-local
+/// `Shared<[Atomic<u32>]>`, and one global `Atomic::fetch_max` per cube.
+///
+/// # Assumptions / # Guarantees
+///
+/// See [`CubeRegionSwigluMicrokernel::swiglu_with_amax`].
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cube_region_swiglu_with_amax_microkernel<E: Float, G: Size, U: Size, V: Size>(
     gate: &Tile,
     up: &Tile,
     out: &Tile,
     amax: &[Atomic<u32>],
-    row_origin: usize,
-    col_origin: usize,
-    rows: usize,
-    cols: usize,
+    bounds: SwigluBoxBounds,
 ) {
-    let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
-    let chunk = comptime!(gate_width.max(up_width).max(width));
-    let lines = comptime!(chunk / width);
-    let chunks = comptime!(out.space().cells() / chunk);
-    let box_rows = comptime!(out.space().extent_at(out.space().rank() - 2));
-    let box_cols = comptime!(out.space().extent_at(out.space().rank() - 1));
-    let full_box = row_origin + box_rows <= rows && col_origin + box_cols <= cols;
     let cube_max = Shared::<[Atomic<u32>]>::new_slice(1usize);
     if UNIT_POS == 0 {
         cube_max[0usize].store(0u32);
     }
+
+    let full_box = bounds.row_origin + comptime!(bounds.box_rows) <= bounds.rows
+        && bounds.col_origin + comptime!(bounds.box_cols) <= bounds.cols;
+    let most = if full_box {
+        gate_box_full::<E, G, U, V>(gate, up, out)
+    } else {
+        gate_box_masked::<E, G, U, V>(gate, up, out, bounds)
+    };
+
+    publish_cube_amax::<E, V>(most, cube_max, amax);
+}
+
+#[cube]
+fn gate_box_full<E: Float, G: Size, U: Size, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+) -> Vector<E, V> {
+    let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
+    let chunk = comptime!(gate_width.max(up_width).max(width));
+    let lines = comptime!(chunk / width);
+    let chunks = comptime!(out.space().cells() / chunk);
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
     let mut most = Vector::<E, V>::new(E::new(0.0));
 
-    if full_box {
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            let g = cells_of::<E, G>(gate, at, chunk);
-            let u = cells_of::<E, U>(up, at, chunk);
-            #[unroll]
-            for line in 0..lines {
-                let first = comptime!(line * width);
-                let vec_idx = at * lines + line;
-                let value =
-                    gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
-                written.write(vec_idx, value);
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        let g = cells_of::<E, G>(gate, at, chunk);
+        let u = cells_of::<E, U>(up, at, chunk);
+        #[unroll]
+        for line in 0..lines {
+            let first = comptime!(line * width);
+            let vec_idx = at * lines + line;
+            let value = gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
+            written.write(vec_idx, value);
+            most = max(most, Vector::abs(value));
+        }
+    }
+    most
+}
+
+#[cube]
+fn gate_box_masked<E: Float, G: Size, U: Size, V: Size>(
+    gate: &Tile,
+    up: &Tile,
+    out: &Tile,
+    bounds: SwigluBoxBounds,
+) -> Vector<E, V> {
+    let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
+    let chunk = comptime!(gate_width.max(up_width).max(width));
+    let lines = comptime!(chunk / width);
+    let chunks = comptime!(out.space().cells() / chunk);
+    let box_cols = comptime!(bounds.box_cols);
+    let mut window = out.clone();
+    let mut written = window.flat_mut::<E, V>();
+    let mut most = Vector::<E, V>::new(E::new(0.0));
+
+    for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
+        let g = cells_of::<E, G>(gate, at, chunk);
+        let u = cells_of::<E, U>(up, at, chunk);
+        #[unroll]
+        for line in 0..lines {
+            let first = comptime!(line * width);
+            let vec_idx = at * lines + line;
+            let value = gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
+            written.write(vec_idx, value);
+            let cell = vec_idx * width;
+            let local_row = cell / box_cols;
+            let local_col = cell % box_cols;
+            if bounds.row_origin + local_row < bounds.rows
+                && bounds.col_origin + local_col < bounds.cols
+            {
                 most = max(most, Vector::abs(value));
             }
         }
-    } else {
-        for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-            let g = cells_of::<E, G>(gate, at, chunk);
-            let u = cells_of::<E, U>(up, at, chunk);
-            #[unroll]
-            for line in 0..lines {
-                let first = comptime!(line * width);
-                let vec_idx = at * lines + line;
-                let value =
-                    gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
-                written.write(vec_idx, value);
-                let cell = vec_idx * width;
-                let local_row = cell / box_cols;
-                let local_col = cell % box_cols;
-                if row_origin + local_row < rows && col_origin + local_col < cols {
-                    most = max(most, Vector::abs(value));
-                }
-            }
-        }
     }
+    most
+}
 
+#[cube]
+fn publish_cube_amax<E: Float, V: Size>(
+    most: Vector<E, V>,
+    cube_max: Shared<[Atomic<u32>]>,
+    amax: &[Atomic<u32>],
+) {
     let mut one = most.extract(0usize);
     #[unroll]
     for i in 1..V::value() {
         one = max(one, most.extract(i));
     }
-    let plane_most = f32::cast_from(plane_max(one));
+    let plane_most = plane_max(f32::cast_from(one));
     sync_cube();
     if UNIT_POS_PLANE == 0 {
-        cube_max[0usize].fetch_max(u32::reinterpret(plane_most));
+        let bits = u32::reinterpret(plane_most);
+        if bits > 0u32 {
+            cube_max[0usize].fetch_max(bits);
+        }
     }
     sync_cube();
     if UNIT_POS == 0 {

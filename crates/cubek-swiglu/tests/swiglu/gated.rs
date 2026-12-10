@@ -111,14 +111,14 @@ fn the_gated_product_matches_the_product_then_swiglu() {
 }
 
 /// When `amax` is bound, the gated product records the exact maximum magnitude written into
-/// `half` across all in-bound cells (including overhanging row counts).
+/// `half` across all in-bound cells, including multi-cube overhanging row and column shapes.
 #[test]
 fn the_gated_product_records_exact_amax_while_gating() {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let weight = weight_in(&client, K_EXTENT, 2 * ROLE, ColumnRoles::Pairs);
     let mut matched = 0;
-    for rows in ROWS {
+    for rows in [1usize, 37, 65, 512] {
         let activation = nvfp4_matrix(&client, rows, K_EXTENT, 3 + rows, M, |row| row);
         for settings in CubeStagedGatedProductRoutine::settings(&hw) {
             let amax = TestInput::builder(client.clone(), shape![1])
@@ -145,6 +145,10 @@ fn the_gated_product_records_exact_amax_while_gating() {
                     expected_max = expected_max.max(gated.get_f32(&[row, col]).abs());
                 }
             }
+            assert!(
+                expected_max > 0.0,
+                "{settings} at {rows} rows: expected non-trivial gated output"
+            );
             let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
             assert_eq!(
                 got.to_bits(),
@@ -152,12 +156,30 @@ fn the_gated_product_records_exact_amax_while_gating() {
                 "{settings} at {rows} rows: amax {got} != expected {expected_max}"
             );
             matched += 1;
-            break;
         }
     }
     if matched == 0 {
         println!("skipped: the device declined every setting as Unsupported");
     }
+}
+
+/// Invalid `amax` buffers (wrong dtype or empty) decline as `Broken` before launch.
+#[test]
+fn gated_call_with_invalid_amax_is_broken() {
+    let client = cubecl::test_device().client();
+    let weight = weight_in(&client, K_EXTENT, 2 * ROLE, ColumnRoles::Pairs);
+    let activation = nvfp4_matrix(&client, 37, K_EXTENT, 7, M, |row| row);
+
+    let wrong_dtype = TestInput::builder(client.clone(), shape![1])
+        .dtype(F16)
+        .zeros()
+        .generate_without_host_data();
+    let mut call = gated_call(&client, &activation, &weight, 37, ROLE);
+    call.amax = Some(wrong_dtype);
+    let decline = call
+        .problem()
+        .expect_err("f16 amax should decline as broken");
+    assert!(decline.is_broken(), "{decline:?}");
 }
 
 /// Each cell of `actual` within one `f16` ULP of `expected`'s.
