@@ -3,7 +3,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_unstaged_attention_partial_microkernel;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, ScoreTables, VisibleKeys};
 use cubek_microkernel::split_keys_merge::hypercube::{
     HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
 };
@@ -15,8 +15,8 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 /// the sum, `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in
 /// `EO`.
 ///
-/// - `query`, `key`, `value`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
-///   `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`, `keys`,
+///   `scale`: as `unit_attention_kernel`'s.
 /// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
 /// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
 ///   slot for every cube sharing its box
@@ -41,6 +41,7 @@ pub fn hypercube_attention_arrival_kernel<
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -51,7 +52,10 @@ pub fn hypercube_attention_arrival_kernel<
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = ScoreTables {
+        mask: mask.map(|mask| mask.tile(&partitioning)),
+        distance: distance_bias.map(|table| table.tile(&partitioning)),
+    };
     let key = TileStepReads::<EK>::new(&key.tile(&partitioning));
     let value = TileStepReads::<EV>::new(&value.tile(&partitioning));
 
@@ -66,7 +70,7 @@ pub fn hypercube_attention_arrival_kernel<
         &first_step,
         queries,
         keys,
-        &mask,
+        &tables,
         visibility,
     );
     let active_cubes = visible.active_cubes(
@@ -126,9 +130,9 @@ pub fn hypercube_attention_arrival_kernel<
 /// [`hypercube_attention_arrival_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
 ///
-/// - `query`, `key`, `value`, `out`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`, `mask`, `len`,
-///   `queries`, `keys`, `scale`: as [`hypercube_attention_arrival_kernel`]'s, the keys and values
-///   packed.
+/// - `query`, `key`, `value`, `out`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`, `mask`,
+///   `distance_bias`, `len`, `queries`, `keys`, `scale`: as
+///   [`hypercube_attention_arrival_kernel`]'s, the keys and values packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
 pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
@@ -142,6 +146,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -152,7 +157,10 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = ScoreTables {
+        mask: mask.map(|mask| mask.tile(&partitioning)),
+        distance: distance_bias.map(|table| table.tile(&partitioning)),
+    };
     let key = PackedStepReads {
         tile: key.tile(&partitioning),
         fixup: key_fixup.map(|fixup| fixup.tile(&partitioning)),
@@ -173,7 +181,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         &first_step,
         queries,
         keys,
-        &mask,
+        &tables,
         visibility,
     );
     let active_cubes = visible.active_cubes(

@@ -23,6 +23,9 @@ pub struct AttentionBinding {
     /// Which keys each query does not see, over `[B, KV, G, Q, S]`, where the tensors carry a
     /// mask.
     pub mask: Option<TileTensorLaunch>,
+    /// What each seen score takes by its key's distance before its query, over `[B, KV, G, Q, S]`
+    /// with the distance along `S`, where the tensors carry a distance bias.
+    pub distance_bias: Option<TileTensorLaunch>,
     /// The attended length of each sequence.
     pub lengths: TensorArg,
     /// Where every sequence's queries lie end to end, their cumulative counts, one a sequence.

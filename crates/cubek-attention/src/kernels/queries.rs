@@ -69,6 +69,8 @@ pub(crate) mod tests {
         one_length: bool,
         window: Option<usize>,
         paged: bool,
+        /// The extent of a distance bias over the packed queries, where the case has one.
+        distance_extent: Option<usize>,
     }
 
     const BASE: Case = Case {
@@ -78,6 +80,7 @@ pub(crate) mod tests {
         one_length: false,
         window: None,
         paged: false,
+        distance_extent: None,
     };
 
     /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
@@ -122,34 +125,68 @@ pub(crate) mod tests {
     ];
 
     /// How a check launches one attention: its output, or `None` where it declines.
-    type Launch<'a> =
-        &'a dyn Fn(&Client, AttentionQueries, KvSource, AttentionScoring) -> Option<TensorHandle>;
+    type Launch<'a> = &'a dyn Fn(
+        &Client,
+        AttentionQueries,
+        KvSource,
+        AttentionScoring,
+        Option<PlainTensor>,
+    ) -> Option<TensorHandle>;
+
+    /// Positions a distance bias reaches back over in the cases that have one: fewer than the
+    /// longest sequence's queries, so the last rows read past the table.
+    const DISTANCE_EXTENT: usize = 9;
 
     /// The cube routines, the only ones that read packed queries, write each sequence's queries
     /// as one launch of that sequence alone does, under the causal mask placed at the sequence's
     /// own length, in every case.
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
+        let failures = failures_of(&CASES);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The same under a distance bias laid over the packed queries as `[Σ q, h, extent]`: each
+    /// run reads the rows of its own queries, which the launch of its sequence alone reads as
+    /// `[1, h, q, extent]`.
+    #[test]
+    fn packed_queries_with_a_distance_bias_match_a_launch_per_sequence() {
+        let failures = failures_of(&CASES.map(|case| Case {
+            distance_extent: Some(DISTANCE_EXTENT),
+            ..case
+        }));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// What each cube routine writes for `cases` that differs from a launch per sequence.
+    fn failures_of(cases: &[Case]) -> Vec<String> {
         let launches: [(&str, Launch); 3] = [
-            ("cube staged", &|client, queries, kv, scoring| {
+            ("cube staged", &|client, queries, kv, scoring, bias| {
                 lead(
                     DirectAttention(CubeStagedAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
+                    bias,
                 )
             }),
-            ("cube staged last-first", &|client, queries, kv, scoring| {
-                let tensors = AttentionTensors::attention(client, queries, kv, scoring)
-                    .expect("the case's tensors are verified");
-                let hw = Hardware::from_client(client);
-                let settings = CubeStagedAttentionRoutineSettings {
-                    queries: QueryOrder::LastFirst,
-                    ..CubeStagedAttentionRoutineSettings::DEFAULT
-                };
-                let (blueprint, grid) =
-                    match CubeStagedAttentionRoutine::prepare(&hw, &tensors.problem(), &settings) {
+            (
+                "cube staged last-first",
+                &|client, queries, kv, scoring, bias| {
+                    let tensors = AttentionTensors::attention(client, queries, kv, scoring)
+                        .expect("the case's tensors are verified");
+                    let tensors = with_bias(tensors, bias);
+                    let hw = Hardware::from_client(client);
+                    let settings = CubeStagedAttentionRoutineSettings {
+                        queries: QueryOrder::LastFirst,
+                        ..CubeStagedAttentionRoutineSettings::DEFAULT
+                    };
+                    let (blueprint, grid) = match CubeStagedAttentionRoutine::prepare(
+                        &hw,
+                        &tensors.problem(),
+                        &settings,
+                    ) {
                         Ok(prepared) => prepared,
                         Err(broken) if broken.is_broken() => panic!("{broken}"),
                         Err(decline) => {
@@ -158,30 +195,44 @@ pub(crate) mod tests {
                             return None;
                         }
                     };
-                CubeStagedAttentionRoutine
-                    .dispatch(&tensors, blueprint, grid)
-                    .unwrap_or_else(|decline| panic!("{decline}"));
-                Some(tensors.into_out())
-            }),
-            ("cube shuffle", &|client, queries, kv, scoring| {
+                    CubeStagedAttentionRoutine
+                        .dispatch(&tensors, blueprint, grid)
+                        .unwrap_or_else(|decline| panic!("{decline}"));
+                    Some(tensors.into_out())
+                },
+            ),
+            ("cube shuffle", &|client, queries, kv, scoring, bias| {
                 lead(
                     DirectAttention(CubeShuffleAttentionRoutine),
                     client,
                     queries,
                     kv,
                     scoring,
+                    bias,
                 )
             }),
         ];
-        let failures: Vec<String> = CASES
+        cases
             .iter()
             .flat_map(|case| {
                 launches
                     .iter()
                     .filter_map(move |(name, launch)| check(case, name, *launch))
             })
-            .collect();
-        assert!(failures.is_empty(), "{failures:#?}");
+            .collect()
+    }
+
+    /// `tensors` with `distance_bias` laid over them, if any.
+    fn with_bias(
+        tensors: AttentionTensors,
+        distance_bias: Option<PlainTensor>,
+    ) -> AttentionTensors {
+        match distance_bias {
+            Some(table) => tensors
+                .with_distance_bias(table)
+                .expect("the table is a row of distances a query"),
+            None => tensors,
+        }
     }
 
     /// `launch` at its lead, or `None` where it declines on this device, which reports a skip. A
@@ -192,9 +243,11 @@ pub(crate) mod tests {
         queries: AttentionQueries,
         kv: KvSource,
         scoring: AttentionScoring,
+        distance_bias: Option<PlainTensor>,
     ) -> Option<TensorHandle> {
         let tensors = AttentionTensors::attention(client, queries, kv, scoring)
             .expect("the case's tensors are verified");
+        let tensors = with_bias(tensors, distance_bias);
         match launch.launch_lead_on(&Hardware::from_client(client), tensors) {
             Ok(out) => Some(out),
             Err(broken) if broken.is_broken() => panic!("{broken}"),
@@ -303,11 +356,43 @@ pub(crate) mod tests {
             longest: *case.queries.iter().max().unwrap(),
             lengths: lengths(case.lengths),
         };
+        let extent = case.distance_extent;
+        // A cell different from its neighbours' in every dimension, by the packed query it biases.
+        let cell = |query: usize, head: usize, distance: usize| {
+            ((5 * query + 3 * head + 7 * distance) % 13) as f32 / 4. - 1.5
+        };
+        // The sequence's rows `[1, h, q, extent]`, where its queries are the packed ones from
+        // `first`.
+        let own_table = |first: usize, count: usize| {
+            extent.map(|extent| {
+                let mut cells = Vec::with_capacity(HEAD_COUNT * count * extent);
+                for head in 0..HEAD_COUNT {
+                    for query in first..first + count {
+                        cells.extend((0..extent).map(|d| cell(query, head, d)));
+                    }
+                }
+                tensor(
+                    &[1, HEAD_COUNT, count, extent],
+                    f32::elem_type_native(),
+                    cells,
+                )
+            })
+        };
+        let packed_table = extent.map(|extent| {
+            let mut cells = Vec::with_capacity(total * HEAD_COUNT * extent);
+            for query in 0..total {
+                for head in 0..HEAD_COUNT {
+                    cells.extend((0..extent).map(|d| cell(query, head, d)));
+                }
+            }
+            tensor(&[total, HEAD_COUNT, extent], f32::elem_type_native(), cells)
+        });
         let out = launch(
             &client,
             packed,
             cache(&keys, &cached_values, sequences),
             scoring,
+            packed_table,
         )?;
         let packed = HostData::from_tensor_handle(&client, out, HostDataType::F32);
 
@@ -331,7 +416,7 @@ pub(crate) mod tests {
                 lengths: lengths(&case.lengths[sequence..=sequence]),
             };
             let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-            let out = launch(&client, dense, kv, scoring)
+            let out = launch(&client, dense, kv, scoring, own_table(start, count))
                 .expect("what reads packed queries reads dense ones");
             let dense = HostData::from_tensor_handle(&client, out, HostDataType::F32);
             for query in 0..count {
@@ -442,6 +527,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
+                    None,
                 )
             }),
             ("cube shuffle", &|queries| {
@@ -451,6 +537,7 @@ pub(crate) mod tests {
                     queries,
                     cache(),
                     scoring,
+                    None,
                 )
             }),
         ];

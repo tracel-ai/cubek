@@ -16,7 +16,7 @@ use cubek_microkernel::attention::cube::{
 use cubek_microkernel::attention::plane::TileStepReads;
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S,
-    VisibleKeys,
+    ScoreTables, VisibleKeys,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -254,7 +254,10 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 &cube,
                 queries,
                 keys,
-                &mask,
+                &ScoreTables {
+                    mask: mask.clone(),
+                    distance: ComptimeOption::new_None(),
+                },
                 visibility,
             );
             let k = key.within(S, 0, visible.attended as usize);
@@ -311,7 +314,10 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                 &cube,
                 queries,
                 keys,
-                &mask,
+                &ScoreTables {
+                    mask: mask.clone(),
+                    distance: ComptimeOption::new_None(),
+                },
                 visibility,
             );
             let steps = visible.steps(

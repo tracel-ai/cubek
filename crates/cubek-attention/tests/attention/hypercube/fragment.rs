@@ -5,7 +5,8 @@ use cubek_attention::kernels::HypercubeFragmentPartialAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
+    PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The routine's lead, merged, on every prompt case.
@@ -63,4 +64,12 @@ fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
         .into_iter()
         .filter(|settings| settings.cubes_along_keys.get() == 8);
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The routine's lead under a distance bias, its keys split across cubes and merged: each cube's
+/// partial holds the bias of its own keys.
+#[test]
+fn the_hypercube_fragment_routine_adds_a_distance_bias() {
+    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
 }

@@ -12,7 +12,7 @@ use cubek_microkernel::attention::plane::{
 };
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S,
-    VisibleKeys,
+    ScoreTables, VisibleKeys,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -200,7 +200,10 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &plane,
             queries,
             keys,
-            &mask,
+            &ScoreTables {
+                mask: mask.clone(),
+                distance: ComptimeOption::new_None(),
+            },
             visibility,
         );
         let k = key.within(S, 0, visible.attended as usize);

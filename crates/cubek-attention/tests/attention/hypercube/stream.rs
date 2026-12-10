@@ -4,7 +4,9 @@
 use cubek_attention::kernels::HypercubeStreamFragmentAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR};
+use crate::attention::{
+    Forward, PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+};
 
 /// The routine's lead on every prompt case.
 #[test]
@@ -35,4 +37,11 @@ fn every_hypercube_stream_setting_reads_every_fp8_cache() {
 fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The routine's lead under a distance bias, a box's keys on runs its cubes share.
+#[test]
+fn the_hypercube_stream_routine_adds_a_distance_bias() {
+    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
 }

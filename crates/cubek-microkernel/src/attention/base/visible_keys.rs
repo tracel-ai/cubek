@@ -1,11 +1,14 @@
-use crate::attention::{AttentionVisibility, B, G, Q, QueryPlacement, S};
+use crate::attention::{
+    AttentionVisibility, B, DistanceBias, G, Q, QueryPlacement, S, ScoreTables,
+};
 use cubecl::tile::procedural::{
     MemoryValues, Procedural, Reads, Recipe, RecipeCoords, RecipeExpand,
 };
 use cubecl::tile::{Dimension, Partitioning, Region, Space, Tile};
 use cubecl::{self as cubecl, cube, ir::Scope, prelude::*};
 
-/// Which keys a query sees, and the bias its scores are summed with: zero at a key it sees, the
+/// Which keys a query sees, and the bias its scores are summed with: at a key it sees, zero or,
+/// where there is a [`DistanceBias`], the table's cell at the key's distance before the query; the
 /// minimum value elsewhere. A microkernel that holds a tile of scores sums the bias into it; one
 /// that scores keys in its own registers asks [`sees`](VisibleKeys::sees). A query sees the first
 /// `attended` keys; under [`Causal`](AttentionVisibility::Causal) none past its own position: query
@@ -13,7 +16,9 @@ use cubecl::{self as cubecl, cube, ir::Scope, prelude::*};
 /// [`Windowed`](AttentionVisibility::Windowed) none `window` or more before it either, where `s +
 /// queries + window > q + queries_end`; under [`Recent`](AttentionVisibility::Recent) the last
 /// `window` of them, where `s + window ≥ attended`; and, where there is a mask, none whose cell is
-/// not zero.
+/// not zero. Under a causal visibility query `q` lies at position `q + queries_end − queries`;
+/// under any other every query lies at the last attended position, as a single position's heads
+/// read along the queries do.
 #[derive(CubeType, Clone)]
 pub struct VisibleKeys {
     /// Keys attended, a prefix of the buffers': none past it is read.
@@ -24,6 +29,9 @@ pub struct VisibleKeys {
     pub queries_end: u32,
     /// The mask cut to the owner's sequence and key head: a key whose cell is not zero is hidden.
     pub mask: ComptimeOption<MemoryValues>,
+    /// The bias each seen score takes by its key's distance before its query, cut to the owner's
+    /// sequence and key head.
+    pub distance: ComptimeOption<DistanceBias>,
     #[cube(comptime)]
     pub visibility: AttentionVisibility,
 }
@@ -33,8 +41,8 @@ impl VisibleKeys {
     /// What the queries of `owner`'s sequence and key head see: its sequence's attended length
     /// ([`attended_length`](VisibleKeys::attended_length)); `queries` of them, or, where every
     /// sequence's queries lie end to end, the count of its run of `query_ends`, their cumulative
-    /// counts, over `queries` in all; and the cells of `mask`, over `[B, KV, G, Q, S]`, where there
-    /// is one.
+    /// counts, over `queries` in all; and the cells of `tables`' mask and distance bias where it
+    /// holds them, the bias's queries placed as the query's are.
     ///
     /// # Assumptions
     ///
@@ -57,21 +65,23 @@ impl VisibleKeys {
         owner: &Region,
         queries: u32,
         keys: u32,
-        mask: &ComptimeOption<Tile>,
+        tables: &ScoreTables,
         #[comptime] visibility: AttentionVisibility,
     ) -> VisibleKeys {
         let sequence = owner.origin(B);
         let attended = VisibleKeys::attended_length(len, sequence, keys);
+        let distance = tables.distance.clone().map(|table| {
+            let first_query = query_ends
+                .clone()
+                .map::<u32, _>(|ends| VisibleKeys::run_start(ends, sequence, queries))
+                .unwrap_or(0u32);
+            DistanceBias::new(&table, owner, first_query)
+        });
         let queries = query_ends
             .clone()
             .map::<u32, _>(|ends| {
-                let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
-                let end = ends[run].min(queries);
-                let mut start = 0u32;
-                if run > 0 {
-                    start = ends[run - 1].min(end);
-                }
-                end - start
+                VisibleKeys::run_end(ends, sequence, queries)
+                    - VisibleKeys::run_start(ends, sequence, queries)
             })
             .unwrap_or(queries);
         // A box that starts past its sequence's run holds no query, so it attends no key.
@@ -88,7 +98,8 @@ impl VisibleKeys {
             attended,
             seq_q: queries,
             queries_end,
-            mask: mask.clone().map(|mask| mask.at(owner).values()),
+            mask: tables.mask.clone().map(|mask| mask.at(owner).values()),
+            distance,
             visibility,
         }
     }
@@ -126,6 +137,7 @@ impl VisibleKeys {
             seq_q: queries,
             queries_end,
             mask: ComptimeOption::new_None(),
+            distance: ComptimeOption::new_None(),
             visibility,
         }
     }
@@ -148,13 +160,20 @@ impl VisibleKeys {
     }
 
     /// The biases a walk over `region`'s keys sums its steps' scores with, over `partitioning`'s
-    /// heads, queries and keys ([`StepBias`]): none on a step whose every key every query of
-    /// `region` sees, the visibility's on any other.
+    /// heads, queries and keys ([`StepBias`]): on a step whose every key every query of `region`
+    /// sees, none, or the visibility's where a distance bias gives the seen keys one; the
+    /// visibility's on any other.
     pub fn step_bias<E: Numeric>(&self, partitioning: &Partitioning, region: &Region) -> StepBias {
+        let masked = self.bias::<E>(partitioning);
+        let unmasked = if comptime!(self.distance.is_some()) {
+            masked.clone()
+        } else {
+            Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
+                .tile_in::<E>(partitioning)
+        };
         StepBias {
-            masked: self.bias::<E>(partitioning),
-            unmasked: Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
-                .tile_in::<E>(partitioning),
+            masked,
+            unmasked,
             seen_by_all: self.seen_by_all(region),
         }
     }
@@ -226,6 +245,20 @@ impl VisibleKeys {
     pub fn sees(&self, head: u32, query: u32, key: u32) -> bool {
         key < self.attended && self.placed_sees(query, key) && self.mask_shows(head, query, key)
     }
+
+    /// What the score of query `query` of head `head` over key `key` is summed with where the
+    /// query sees the key: the distance bias's cell, zero where there is none. Meaningless at a
+    /// key the query does not see, which may lie after it.
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "the cube macro expands no dereference of a comptime option, only its clone"
+    )]
+    pub fn seen_bias<E: Numeric>(&self, head: u32, query: u32, key: u32) -> E {
+        self.distance
+            .clone()
+            .map::<E, _>(|bias| bias.at::<E>(head, query, self.distance_back(query, key)))
+            .unwrap_or(E::from_int(0))
+    }
 }
 
 #[cube]
@@ -242,6 +275,38 @@ impl VisibleKeys {
         let reach = region.origin(Q) + region_queries + self.queries_end as usize;
         self.seen_below(reach).div_ceil(keys_per_step)
     }
+
+    /// Where sequence `sequence`'s run of `ends`, the cumulative counts of `queries` lying end to
+    /// end, ends: at most `queries`.
+    fn run_end(ends: &Tensor<u32>, sequence: usize, queries: u32) -> u32 {
+        let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
+        ends[run].min(queries)
+    }
+
+    /// Where sequence `sequence`'s run of `ends` starts: at most where it ends.
+    fn run_start(ends: &Tensor<u32>, sequence: usize, queries: u32) -> u32 {
+        let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
+        let mut start = 0u32;
+        if run > 0 {
+            start = ends[run - 1].min(VisibleKeys::run_end(ends, sequence, queries));
+        }
+        start
+    }
+
+    /// How many positions key `key` lies before query `query`, zero for a key past it: under a
+    /// causal visibility `(q + queries_end) − (s + queries)`, under any other the last attended
+    /// position's, `queries_end − (s + 1)`.
+    fn distance_back(&self, query: u32, key: u32) -> u32 {
+        let (query, key) = (query as usize, key as usize);
+        let queries_end = self.queries_end as usize;
+        let distance = if comptime!(self.visibility.is_causal()) {
+            VisibleKeys::past(query + queries_end, key + self.seq_q as usize)
+        } else {
+            VisibleKeys::past(queries_end, key + 1)
+        };
+        distance as u32
+    }
+
     /// `sequence`, a sequence's entry of a tensor holding `entries`, read as the last past them.
     fn capped_entry(sequence: usize, entries: usize) -> usize {
         sequence.min(entries - 1)
@@ -323,6 +388,7 @@ impl VisibleKeys {
                 seq_q: self.seq_q,
                 queries_end: self.queries_end,
                 mask: self.mask.clone(),
+                distance: self.distance.clone(),
                 visibility: comptime!(self.visibility),
             },
         )
@@ -339,25 +405,33 @@ impl<E: Numeric> Recipe<E> for VisibleKeys {
             coordinates.along(S),
         );
 
-        select(seen, E::from_int(0), E::min_value())
+        select(
+            seen,
+            self.seen_bias::<E>(
+                coordinates.along(G),
+                coordinates.along(Q),
+                coordinates.along(S),
+            ),
+            E::min_value(),
+        )
     }
 }
 
 impl Reads for VisibleKeysExpand {
     fn reads(&self, _scope: &Scope, dimension: Dimension) -> bool {
-        let masked = self.mask.is_some();
+        let cells = self.mask.is_some() || self.distance.is_some();
         dimension == S
-            || ((self.visibility.is_causal() || masked) && dimension == Q)
-            || (masked && dimension == G)
+            || ((self.visibility.is_causal() || cells) && dimension == Q)
+            || (cells && dimension == G)
     }
 }
 
 /// The biases of a walk's steps ([`VisibleKeys::step_bias`]): a step that lies within the first
 /// `seen_by_all` keys, which every query of the walk's region sees, sums its scores with
 /// `unmasked`, zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]): the max
-/// over the raw scores, scaled once a row, and each cell's exponential one multiply-add. Any other
-/// with `masked`, the visibility's, read at each cell. The unmasked steps of a walk in key order
-/// come first ([`unmasked_steps`](Self::unmasked_steps)).
+/// over the raw scores, scaled once a row, and each cell's exponential one multiply-add; under a
+/// distance bias, `masked` itself. Any other with `masked`, the visibility's, read at each cell.
+/// The unmasked steps of a walk in key order come first ([`unmasked_steps`](Self::unmasked_steps)).
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,

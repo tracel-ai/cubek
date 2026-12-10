@@ -99,6 +99,10 @@ pub struct KvSource {
     /// The blocks each sequence reads, in order. `None` where a sequence reads every position its
     /// length attends.
     pub blocks: Option<KeyBlocks>,
+    /// Whether the keys are the listed blocks read as pages of one block each
+    /// ([`read_as_block_pages`](Self::read_as_block_pages)): a key's index is then its slot in the
+    /// list, not its position.
+    pub keys_listed: bool,
     /// The scale each side of a float cache is stored under.
     pub scales: CacheScales,
 }
@@ -158,6 +162,7 @@ impl KvSource {
             cache,
             pages: None,
             blocks: None,
+            keys_listed: false,
             scales: CacheScales::default(),
         }
     }
@@ -274,6 +279,7 @@ impl KvSource {
                 value: pools.value.view,
             },
             blocks: None,
+            keys_listed: true,
             scales: self.scales,
         }
     }

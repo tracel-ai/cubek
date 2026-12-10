@@ -113,6 +113,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     ///
     /// - When `checked`, keys not seen by a query row contribute zero weight and do not affect
     ///   that row's running max or sum.
+    /// - Every seen score takes its distance bias.
     /// - Applies `values.per_tensor_scale()` to every weighted value accumulation without scaling
     ///   each row's running maximum or softmax denominator.
     pub fn step<K: StepReads<N>, L: StepReads<N>>(
@@ -180,6 +181,20 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                 scores[c] = team_share
                     .reduce::<Vector<EA, W1>>(Vector::cast_from(partial), Monoid::Sum)
                     .extract(0usize);
+            }
+
+            // A statement, not an expression: the scores are an array the cube macro updates in
+            // place.
+            if comptime!(visible.distance.is_some()) {
+                add_distance_bias::<EA>(
+                    &mut scores,
+                    visible,
+                    head,
+                    query,
+                    first_key + team,
+                    teams,
+                    in_flight,
+                );
             }
 
             let before = self.max[r];
@@ -428,6 +443,27 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
                 }
             }
         }
+    }
+}
+
+/// Each of `scores`, the step's keys `first`, `first + teams`, and on, against query `query` of
+/// head `head`, summed with its distance bias: in the scores' log2 units, which the bias's natural
+/// ones are scaled to.
+#[cube]
+fn add_distance_bias<EA: Float>(
+    scores: &mut Array<EA>,
+    visible: &VisibleKeys,
+    head: u32,
+    query: u32,
+    first: usize,
+    #[comptime] teams: usize,
+    #[comptime] in_flight: usize,
+) {
+    let log2_e = EA::new(core::f64::consts::LOG2_E);
+    #[unroll]
+    for c in 0..in_flight {
+        let key = (first + c * teams) as u32;
+        scores[c] += visible.seen_bias::<EA>(head, query, key) * log2_e;
     }
 }
 

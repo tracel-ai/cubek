@@ -72,6 +72,27 @@ pub const ATTENTION_MASK_UNREAD: Decline = Decline::Unserved {
     why: "a mask is [b, h, q, s], one cell a score, over queries [b, h, q, d]",
 };
 
+/// What an attention declines of a distance bias: a table that is no `[b, h, q, extent]`, or
+/// `[Σ q_b, h, extent]` for queries that lie end to end, of a float element the device runs, its
+/// extent at least one.
+pub const ATTENTION_DISTANCE_BIAS_UNREAD: Decline = Decline::Unserved {
+    why: "a distance bias is [b, h, q, extent], or [Σ q_b, h, extent] for queries end to end, of \
+          f32, f16 or bf16, its extent at least one",
+};
+
+/// What an attention declines of a distance bias over keys read through an index list: a listed
+/// key's position is its slot in the list, not the cache's.
+pub const ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS: Decline = Decline::Unserved {
+    why: "keys read through an index list have no position a distance is counted from",
+};
+
+/// What an attention declines of a distance bias over several query positions that no causal
+/// visibility places among the keys: the routines place a query by its causal diagonal, or, seeing
+/// every attended key, at the last attended position.
+pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved {
+    why: "a distance bias over several query positions needs a causal visibility to place them",
+};
+
 /// What an attention declines of a logsumexp: one over a packed cache, or of queries that lie end
 /// to end.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
@@ -114,6 +135,9 @@ pub struct AttentionTensors {
     /// buffer as the query is ([`with_mask`](Self::with_mask)); `None` where it sees every key
     /// its visibility admits.
     mask: Option<PlainTensor>,
+    /// What each seen score takes by its key's distance before its query, `[b, kv, g, q, extent]`
+    /// over the caller's buffer as the query is ([`with_distance_bias`](Self::with_distance_bias)).
+    distance_bias: Option<PlainTensor>,
 }
 
 impl core::fmt::Debug for AttentionTensors {
@@ -131,6 +155,7 @@ impl core::fmt::Debug for AttentionTensors {
             .field("arrivals", &self.arrivals)
             .field("logsumexp", &self.logsumexp)
             .field("mask", &self.mask)
+            .field("distance_bias", &self.distance_bias)
             .finish()
     }
 }
@@ -340,6 +365,56 @@ impl AttentionTensors {
         }
         let group = heads / self.kv.num_kv_heads();
         self.mask = Some(self.dimension.view(&mask, group, [0, 1, 2, 3]));
+        Ok(self)
+    }
+
+    /// Binds a score bias indexed by how far each key lies before its query. `table` is
+    /// `[b, h, q, extent]`, or `[Σ q_b, h, extent]` where the queries lie end to end, and is read
+    /// where it lies, viewed along the query dimension as the query is.
+    ///
+    /// # Guarantees
+    ///
+    /// - The score of query `q` over the key `d` positions before it takes `table[b, h, q, d]`
+    ///   for `0 <= d < extent`, and nothing for a farther key; after the score scale, before the
+    ///   softmax.
+    /// - A query lies where its visibility places it: under a causal one, query `q` of `queries`
+    ///   at position `q + end − queries`, `end` the attended keys where the queries are their last
+    ///   positions and `queries` where they are the first; under any other, a single position at
+    ///   the last attended key.
+    /// - A key a query does not see takes no bias: it stays unseen.
+    ///
+    /// The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias, and no backward pass
+    /// takes it: a backward pass that reads that logsumexp computes wrong gradients.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_DISTANCE_BIAS_UNREAD`] for a table of other heads or queries than the
+    /// attention's, or of an element the routines do not read; [`ELEMENT_NOT_ON_DEVICE`] for an
+    /// element this device's runtime does not run; [`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`]
+    /// over keys read through an index list; and [`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`] over
+    /// several query positions under a visibility that is not causal.
+    pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
+        if self.kv.keys_listed {
+            return Err(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS);
+        }
+        if !self.scoring.visibility.is_causal() && self.dimension == QueryDimension::Positions {
+            return Err(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED);
+        }
+        if !Self::VERIFIED.contains(&table.elem) {
+            return Err(ATTENTION_DISTANCE_BIAS_UNREAD);
+        }
+        if !table.runs_on(&self.client) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
+        }
+        if !self.rows_a_query(&table) {
+            return Err(ATTENTION_DISTANCE_BIAS_UNREAD);
+        }
+        let table = match &self.query_runs {
+            None => table,
+            Some((ends, _)) => Self::end_to_end(table, ends)?,
+        };
+        let group = table.shape()[1] / self.kv.num_kv_heads();
+        self.distance_bias = Some(self.dimension.view(&table, group, [0, 1, 2, 3]));
         Ok(self)
     }
 
@@ -628,6 +703,17 @@ impl AttentionTensors {
                     .map(Bound::arg)
             })
             .transpose()?;
+        // A cell a read, at the key's distance along `S`: one past the table's extent reads zero.
+        let distance_bias = self
+            .distance_bias
+            .as_ref()
+            .map(|table| {
+                arg(table, &[B, KV, G, Q, S], 1, table.elem)
+                    .build()
+                    .or_broken(ADMITTED_PLAN_RUNS)
+                    .map(Bound::arg)
+            })
+            .transpose()?;
         // The query last: one read at another element is converted into a buffer of its own, the
         // one launch a binding makes.
         let query_read = read.get(AttentionOperand::Query);
@@ -655,6 +741,7 @@ impl AttentionTensors {
             out,
             logsumexp,
             mask,
+            distance_bias,
             lengths: self.lengths.binding.clone().into_tensor_arg(),
             query_ends: self
                 .query_runs
@@ -841,6 +928,7 @@ impl AttentionTensors {
             arrivals: None,
             logsumexp: None,
             mask: None,
+            distance_bias: None,
         }
     }
 
@@ -948,6 +1036,21 @@ impl AttentionTensors {
             DV,
         )?;
         Ok(AttentionCacheBinding::Tiles { key, value })
+    }
+
+    /// Whether `table` holds a row of at least one cell for each query of each head: `[b, h, q, ·]`,
+    /// or `[Σ q_b, h, ·]` where the queries lie end to end, as the output lays them.
+    fn rows_a_query(&self, table: &PlainTensor) -> bool {
+        let out = self.out.shape();
+        let rows = match self.query_runs {
+            None => vec![out[0], out[2], out[1]],
+            Some(_) => vec![out[0], out[1]],
+        };
+        let shape = table.shape();
+        shape
+            .as_slice()
+            .split_last()
+            .is_some_and(|(&extent, leading)| leading == rows.as_slice() && extent > 0)
     }
 
     /// Every sequence's queries end to end, `query` `[Σ q_b, h, d]`, viewed as a query of each
@@ -1234,6 +1337,111 @@ mod tests {
         let declined = tensors.with_mask(mask).err();
 
         assert_eq!(declined, Some(ATTENTION_MASK_UNREAD));
+    }
+
+    /// The causal attention of one sequence's three queries of four heads over four keys of two
+    /// heads, of head dim eight, float.
+    fn attend_causal() -> AttentionTensors {
+        let client: Client = cubecl::test_device().client();
+        let f32 = f32::elem_type_native();
+        let visibility = AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        };
+        AttentionTensors::new(
+            &client,
+            zeros(&QUERY, f32),
+            zeros(&VALUE, f32),
+            zeros(&VALUE, f32),
+            one_length(),
+            AttentionScoring::standard(visibility, 8),
+        )
+        .expect("an attention")
+    }
+
+    #[test]
+    fn a_distance_bias_over_the_scores_heads_and_queries_is_taken() {
+        let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+        assert!(attend_causal().with_distance_bias(table).is_ok());
+    }
+
+    #[test]
+    fn a_distance_bias_of_other_heads_declines() {
+        let table = zeros(&[1, 2, 3, 5], f32::elem_type_native());
+
+        let declined = attend_causal().with_distance_bias(table).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+    }
+
+    #[test]
+    fn a_distance_bias_of_other_queries_declines() {
+        let table = zeros(&[1, 4, 2, 5], f32::elem_type_native());
+
+        let declined = attend_causal().with_distance_bias(table).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+    }
+
+    #[test]
+    fn a_distance_bias_of_integers_declines() {
+        let table = zeros(&[1, 4, 3, 5], u32::elem_type_native());
+
+        let declined = attend_causal().with_distance_bias(table).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+    }
+
+    /// Several queries that no causal visibility places among the keys have no distance to them.
+    #[test]
+    fn a_distance_bias_over_queries_seeing_every_key_declines() {
+        let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+        let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+        let declined = tensors.with_distance_bias(table).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED));
+    }
+
+    /// A listed key's position is its slot in the list, which no distance is counted from.
+    #[test]
+    fn a_distance_bias_over_listed_keys_declines() {
+        let f32 = f32::elem_type_native();
+        let client: Client = cubecl::test_device().client();
+        let queries = AttentionQueries::Dense {
+            query: zeros(&[1, 4, 1, 8], f32),
+            lengths: one_length(),
+        };
+        let kv = float_kv().indexed(zeros(&[1, 1], u32::elem_type_native()), NonZeroUsize::MIN);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let tensors =
+            AttentionTensors::attention(&client, queries, kv, scoring).expect("listed keys");
+
+        let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
+    }
+
+    /// A source converted before the attention is built still carries that its keys are listed.
+    #[test]
+    fn a_distance_bias_over_keys_converted_first_declines() {
+        let f32 = f32::elem_type_native();
+        let client: Client = cubecl::test_device().client();
+        let queries = AttentionQueries::Dense {
+            query: zeros(&[1, 4, 1, 8], f32),
+            lengths: one_length(),
+        };
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let kv = float_kv()
+            .indexed(zeros(&[1, 1], u32::elem_type_native()), NonZeroUsize::MIN)
+            .read_as_block_pages(&client, scoring.visibility)
+            .expect("listed keys");
+        let tensors =
+            AttentionTensors::attention(&client, queries, kv, scoring).expect("converted keys");
+
+        let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
     }
 
     /// Two sequences' two queries end to end, over their float keys and values.

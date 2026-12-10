@@ -7,7 +7,8 @@ use cubek_attention::kernels::{
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE,
+    DECODES_WIDE_FP8, DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -54,4 +55,54 @@ fn every_hypercube_shuffle_setting_decodes_through_a_window() {
     partial.check(partial.at_every_setting(&[DECODE_WINDOWED]));
     let last_arrival = Forward::new(HypercubeLastArrivalShuffleAttentionRoutine::new());
     last_arrival.check(last_arrival.at_every_setting(&[DECODE_WINDOWED]));
+}
+
+/// The partial routine's lead under a distance bias, its keys split across cubes and merged by a
+/// second launch, on a decode step and through a window, and over a paged cache: each cube's
+/// partial holds the bias of its own keys.
+#[test]
+fn the_partial_routine_merged_adds_a_distance_bias() {
+    let forward = Forward::split_keys(HypercubeShufflePartialAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&DECODES_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+}
+
+/// The last arrival's lead under a distance bias, on a decode step and through a window, and
+/// over a paged cache.
+#[test]
+fn the_last_arrival_routine_adds_a_distance_bias() {
+    let forward = Forward::new(HypercubeLastArrivalShuffleAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&DECODES_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+}
+
+/// The partial routine's lead under a distance bias over sequences attending fewer keys than the
+/// cache holds, each its own number, merged by a second launch.
+#[test]
+fn the_partial_routine_merged_adds_a_distance_bias_per_sequence_length() {
+    let forward = Forward::split_keys(HypercubeShufflePartialAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&[DECODE_LENGTHS_DISTANCE]));
+}
+
+/// The last arrival's lead under a distance bias over sequences attending fewer keys than the
+/// cache holds, each its own number.
+#[test]
+fn the_last_arrival_routine_adds_a_distance_bias_per_sequence_length() {
+    let forward = Forward::new(HypercubeLastArrivalShuffleAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&[DECODE_LENGTHS_DISTANCE]));
+}
+
+/// A head that sees no key takes no bias: it writes zeros and the minimum logsumexp, merged by a
+/// second launch.
+#[test]
+fn the_partial_routine_merged_biases_no_key_a_row_does_not_see() {
+    let forward = Forward::split_keys(HypercubeShufflePartialAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&[DECODE_BLIND_ROW_DISTANCE]));
+}
+
+/// A head that sees no key takes no bias: it writes zeros and the minimum logsumexp.
+#[test]
+fn the_last_arrival_routine_biases_no_key_a_row_does_not_see() {
+    let forward = Forward::new(HypercubeLastArrivalShuffleAttentionRoutine::new());
+    forward.check(forward.at_its_lead(&[DECODE_BLIND_ROW_DISTANCE]));
 }

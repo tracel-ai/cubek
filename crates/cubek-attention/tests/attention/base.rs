@@ -1,7 +1,7 @@
 //! What every attention routine computes: `out = softmax(scale · q · kᵀ) · v` over the keys each
 //! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`.
 //! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
-//! among the keys last or first, and a mask differs from head to head.
+//! among the keys last or first, and a mask and a distance bias differ from head to head.
 
 use core::f64::consts::LN_2;
 use core::fmt::Debug;
@@ -55,7 +55,27 @@ pub(crate) struct AttentionCase {
     /// value is near zero, as a model's sink's is, and the others' lie in `[0, 2)`, so the output
     /// is what that share carries. `None` where the scores lie close.
     pub sink_exponent: Option<u32>,
+    /// A distance bias, where the case has one.
+    pub distance_bias: Option<DistanceTable>,
+    /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
+    /// sequences. `None` where every sequence attends all `seq_kv`.
+    pub lengths: Option<&'static [usize]>,
 }
+
+/// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
+/// score over the key `d` positions before it, for `d` below `extent`, and nothing past it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DistanceTable {
+    pub extent: usize,
+    pub cell: fn([usize; 4]) -> f32,
+}
+
+/// A table of nine distances, fewer than most queries reach back, that differs from head to head
+/// and from query to query, so a routine reading another head's or query's row is caught.
+pub(crate) const NINE_DISTANCES: DistanceTable = DistanceTable {
+    extent: 9,
+    cell: AttentionCase::ramp,
+};
 
 /// The scale over every key, and the one over every value, a cache quantized per tensor is
 /// stored under.
@@ -89,6 +109,8 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     scales: None,
     page_size: None,
     sink_exponent: None,
+    distance_bias: None,
+    lengths: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -237,6 +259,110 @@ pub(crate) const DECODE_MASKED: AttentionCase = AttentionCase {
     ..DECODE
 };
 
+/// The prompt under a distance bias: most keys lie past the table's extent and take no bias.
+pub(crate) const PROMPT_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(NINE_DISTANCES),
+    ..PROMPT
+};
+
+/// The prompt under a distance bias, its queries placed first.
+pub(crate) const PROMPT_PLACED_FIRST_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(NINE_DISTANCES),
+    ..PROMPT_PLACED_FIRST
+};
+
+/// Two prompt sequences attending fewer keys than the cache holds, each its own number, under a
+/// distance bias: the bias is counted from each sequence's own end.
+pub(crate) const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+    batch: 2,
+    seq_kv: 48,
+    lengths: Some(&[37, 29]),
+    ..PROMPT_DISTANCE
+};
+
+/// Two single positions attending fewer keys than the cache holds, each its own number, under a
+/// distance bias.
+pub(crate) const DECODE_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+    batch: 2,
+    seq_kv: 48,
+    lengths: Some(&[37, 29]),
+    ..DECODE_DISTANCE
+};
+
+/// The prompt seeing the six keys up to each query, under a distance bias of four of them: the
+/// window and the table end at different keys.
+pub(crate) const PROMPT_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
+    visibility: AttentionVisibility::Windowed {
+        window: match NonZeroUsize::new(6) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        queries: QueryPlacement::Last,
+    },
+    distance_bias: Some(DistanceTable {
+        extent: 4,
+        ..NINE_DISTANCES
+    }),
+    ..PROMPT
+};
+
+/// A single position under a distance bias, its group's heads walked as its queries.
+pub(crate) const DECODE_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(NINE_DISTANCES),
+    ..DECODE
+};
+
+/// A single position seeing its last five keys, under a distance bias of three of them.
+pub(crate) const DECODE_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(DistanceTable {
+        extent: 3,
+        ..NINE_DISTANCES
+    }),
+    ..DECODE_WINDOWED
+};
+
+/// Every prompt case under a distance bias.
+pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 3] = [
+    PROMPT_DISTANCE,
+    PROMPT_PLACED_FIRST_DISTANCE,
+    PROMPT_WINDOWED_DISTANCE,
+];
+
+/// Every decode case under a distance bias.
+pub(crate) const DECODES_DISTANCE: [AttentionCase; 2] = [DECODE_DISTANCE, DECODE_WINDOWED_DISTANCE];
+
+/// The prompt under a distance bias and a mask hiding every key from one row: the row sees no
+/// key, biased or not, and writes zeros.
+pub(crate) const PROMPT_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::blind_row),
+    ..PROMPT_DISTANCE
+};
+
+/// A single position under a distance bias and a mask hiding every key from one head.
+pub(crate) const DECODE_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::blind_row),
+    ..DECODE_DISTANCE
+};
+
+/// The wide prompt under a distance bias of a hundred of its three hundred keys, over a paged
+/// cache: the table is read by distance, wherever the pages lie.
+pub(crate) const PROMPTS_WIDE_PAGED_DISTANCE: [AttentionCase; 2] = paged_caches(AttentionCase {
+    distance_bias: Some(DistanceTable {
+        extent: 100,
+        ..NINE_DISTANCES
+    }),
+    ..PROMPT_WIDE
+});
+
+/// The wide decode step under a distance bias of a hundred keys, over a paged cache.
+pub(crate) const DECODES_WIDE_PAGED_DISTANCE: [AttentionCase; 2] = paged_caches(AttentionCase {
+    distance_bias: Some(DistanceTable {
+        extent: 100,
+        ..NINE_DISTANCES
+    }),
+    ..DECODE_WIDE
+});
+
 /// Every prompt case a routine of many positions is checked on.
 pub(crate) const PROMPTS: [AttentionCase; 4] = [
     PROMPT,
@@ -259,16 +385,52 @@ impl AttentionCase {
         key > 0 && (query + 2 * key + 3 * head).is_multiple_of(5)
     }
 
-    /// Whether query `i` of head `h` in sequence `b` sees key `j`: the queries sit among the keys
-    /// as the visibility places them, the last positions or the first, and the mask hides what it
-    /// hides.
-    fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
-        let (queries, keys) = (self.seq_q, self.seq_kv);
+    /// A distance bias's cell, in `[-1.5, 1.5]`, that differs from head to head and query to query.
+    fn ramp([batch, head, query, distance]: [usize; 4]) -> f32 {
+        ((batch + 3 * head + 5 * query + 7 * distance) % 13) as f32 / 4. - 1.5
+    }
+
+    /// A mask hiding every key from query 0 of head 1.
+    fn blind_row([_batch, head, query, _key]: [usize; 4]) -> bool {
+        head == 1 && query == 0
+    }
+
+    /// The keys sequence `b` attends.
+    fn attended(&self, b: usize) -> usize {
+        self.lengths.map_or(self.seq_kv, |lengths| lengths[b])
+    }
+
+    /// What the score of query `i` of head `h` in sequence `b` over key `j` is summed with, where
+    /// the query sees the key: its distance bias's cell at the key's distance before it, the query
+    /// placed by its causal diagonal or, under any other visibility, at the last key; zero past the
+    /// table's extent or where the case has no bias.
+    fn score_bias(&self, b: usize, h: usize, i: usize, j: usize) -> f64 {
+        let (queries, keys) = (self.seq_q, self.attended(b));
         let queries_end = match self.visibility.queries() {
             Some(QueryPlacement::First) => queries,
             Some(QueryPlacement::Last) | None => keys,
         };
-        let mut seen = true;
+        let (reach, key_end) = match self.visibility.is_causal() {
+            true => (i + queries_end, j + queries),
+            false => (keys, j + 1),
+        };
+        let biased = |table: DistanceTable| {
+            let distance = reach.checked_sub(key_end)?;
+            (distance < table.extent).then(|| (table.cell)([b, h, i, distance]) as f64)
+        };
+        self.distance_bias.and_then(biased).unwrap_or(0.0)
+    }
+
+    /// Whether query `i` of head `h` in sequence `b` sees key `j`: the queries sit among the keys
+    /// as the visibility places them, the last positions or the first, and the mask hides what it
+    /// hides.
+    fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
+        let (queries, keys) = (self.seq_q, self.attended(b));
+        let queries_end = match self.visibility.queries() {
+            Some(QueryPlacement::First) => queries,
+            Some(QueryPlacement::Last) | None => keys,
+        };
+        let mut seen = j < keys;
         if self.visibility.is_causal() {
             seen &= j + queries <= i + queries_end;
         }
@@ -282,6 +444,22 @@ impl AttentionCase {
             seen &= !hidden([b, h, i, j]);
         }
         seen
+    }
+
+    /// `table`'s cells `[b, h, q, extent]`, row-major.
+    fn distance_cells(&self, table: DistanceTable) -> Vec<f32> {
+        let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
+        let mut cells = Vec::with_capacity(batch * heads * queries * table.extent);
+        for b in 0..batch {
+            for h in 0..heads {
+                for i in 0..queries {
+                    for d in 0..table.extent {
+                        cells.push((table.cell)([b, h, i, d]));
+                    }
+                }
+            }
+        }
+        cells
     }
 
     /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, each drawn
@@ -418,6 +596,7 @@ impl AttentionCase {
                                     .map(|(x, y)| *x as f64 * *y as f64 * key_scale)
                                     .sum::<f64>()
                                     * scale
+                                    + self.score_bias(b, h, i, j)
                             })
                         })
                         .collect();
@@ -428,7 +607,11 @@ impl AttentionCase {
                         .reduce(f64::max)
                         .unwrap_or(f64::NEG_INFINITY);
                     let total: f64 = scores.iter().flatten().map(|s| (s - max).exp()).sum();
-                    logsumexp[(b * heads + h) * seq_q + i] = (max + total.ln()) as f32;
+                    // A query that sees no key holds the minimum value, as the routines write it.
+                    logsumexp[(b * heads + h) * seq_q + i] = match total > 0.0 {
+                        true => (max + total.ln()) as f32,
+                        false => f32::MIN,
+                    };
                     for c in 0..val_dim {
                         let value: f64 = scores
                             .iter()
@@ -455,7 +638,8 @@ impl AttentionCase {
     }
 
     /// The case's tensors on `client`, asking for each query's logsumexp, its cache under its
-    /// scales and the scores under its mask where it has them, the mask stored as `u32` cells.
+    /// scales, the scores under its mask and its distance bias where it has them, the mask stored
+    /// as `u32` cells and the table as `f32`.
     fn tensors(&self, client: &Client) -> AttentionTensors {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
@@ -478,7 +662,14 @@ impl AttentionCase {
         };
         let key = side(k, k_shape, keys);
         let value = side(v, v_shape, values);
-        let lengths = upload(vec![self.seq_kv as f32], shape![1], u32::elem_type_native());
+        let lengths = match self.lengths {
+            Some(lengths) => upload(
+                lengths.iter().map(|&length| length as f32).collect(),
+                shape![self.batch],
+                u32::elem_type_native(),
+            ),
+            None => upload(vec![self.seq_kv as f32], shape![1], u32::elem_type_native()),
+        };
         let scale = |scale: f32| upload(vec![scale], shape![1], f32::elem_type_native());
         let scales = match self.scales {
             Some(KvScales { key, value }) => CacheScales {
@@ -515,7 +706,7 @@ impl AttentionCase {
         .expect("the case's tensors are verified")
         .with_logsumexp()
         .expect("a float cache's attention writes its logsumexp");
-        match self.hidden {
+        let tensors = match self.hidden {
             Some(hidden) => {
                 let (batch, heads, queries, keys) =
                     (self.batch, self.heads, self.seq_q, self.seq_kv);
@@ -537,6 +728,16 @@ impl AttentionCase {
                     ))
                     .expect("the mask is a cell a score")
             }
+            None => tensors,
+        };
+        match self.distance_bias {
+            Some(table) => tensors
+                .with_distance_bias(upload(
+                    self.distance_cells(table),
+                    shape![self.batch, self.heads, self.seq_q, table.extent],
+                    f32::elem_type_native(),
+                ))
+                .expect("the table is a row of distances a query"),
             None => tensors,
         }
     }
