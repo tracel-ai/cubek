@@ -31,7 +31,7 @@ pub struct VisibleKeys {
     pub mask: ComptimeOption<MemoryValues>,
     /// The bias each seen score takes by its key's distance before its query, cut to the owner's
     /// sequence and key head.
-    pub distance: ComptimeOption<DistanceBias>,
+    pub distance_bias: ComptimeOption<DistanceBias>,
     #[cube(comptime)]
     pub visibility: AttentionVisibility,
 }
@@ -70,7 +70,7 @@ impl VisibleKeys {
     ) -> VisibleKeys {
         let sequence = owner.origin(B);
         let attended = VisibleKeys::attended_length(len, sequence, keys);
-        let distance = tables.distance.clone().map(|table| {
+        let distance_bias = tables.distance_bias.clone().map(|table| {
             let first_query = query_ends
                 .clone()
                 .map::<u32, _>(|ends| VisibleKeys::run_start(ends, sequence, queries))
@@ -99,7 +99,7 @@ impl VisibleKeys {
             seq_q: queries,
             queries_end,
             mask: tables.mask.clone().map(|mask| mask.at(owner).values()),
-            distance,
+            distance_bias,
             visibility,
         }
     }
@@ -137,7 +137,7 @@ impl VisibleKeys {
             seq_q: queries,
             queries_end,
             mask: ComptimeOption::new_None(),
-            distance: ComptimeOption::new_None(),
+            distance_bias: ComptimeOption::new_None(),
             visibility,
         }
     }
@@ -165,7 +165,7 @@ impl VisibleKeys {
     /// visibility's on any other.
     pub fn step_bias<E: Numeric>(&self, partitioning: &Partitioning, region: &Region) -> StepBias {
         let masked = self.bias::<E>(partitioning);
-        let unmasked = if comptime!(self.distance.is_some()) {
+        let seen_by_all_bias = if comptime!(self.distance_bias.is_some()) {
             masked.clone()
         } else {
             Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
@@ -173,7 +173,7 @@ impl VisibleKeys {
         };
         StepBias {
             masked,
-            unmasked,
+            seen_by_all_bias,
             seen_by_all: self.seen_by_all(region),
         }
     }
@@ -254,7 +254,7 @@ impl VisibleKeys {
         reason = "the cube macro expands no dereference of a comptime option, only its clone"
     )]
     pub fn seen_bias<E: Numeric>(&self, head: u32, query: u32, key: u32) -> E {
-        self.distance
+        self.distance_bias
             .clone()
             .map::<E, _>(|bias| bias.at::<E>(head, query, self.distance_back(query, key)))
             .unwrap_or(E::from_int(0))
@@ -388,7 +388,7 @@ impl VisibleKeys {
                 seq_q: self.seq_q,
                 queries_end: self.queries_end,
                 mask: self.mask.clone(),
-                distance: self.distance.clone(),
+                distance_bias: self.distance_bias.clone(),
                 visibility: comptime!(self.visibility),
             },
         )
@@ -419,7 +419,7 @@ impl<E: Numeric> Recipe<E> for VisibleKeys {
 
 impl Reads for VisibleKeysExpand {
     fn reads(&self, _scope: &Scope, dimension: Dimension) -> bool {
-        let cells = self.mask.is_some() || self.distance.is_some();
+        let cells = self.mask.is_some() || self.distance_bias.is_some();
         dimension == S
             || ((self.visibility.is_causal() || cells) && dimension == Q)
             || (cells && dimension == G)
@@ -428,14 +428,14 @@ impl Reads for VisibleKeysExpand {
 
 /// The biases of a walk's steps ([`VisibleKeys::step_bias`]): a step that lies within the first
 /// `seen_by_all` keys, which every query of the walk's region sees, sums its scores with
-/// `unmasked`, zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]): the max
+/// `seen_by_all_bias`, zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]): the max
 /// over the raw scores, scaled once a row, and each cell's exponential one multiply-add; under a
 /// distance bias, `masked` itself. Any other with `masked`, the visibility's, read at each cell.
 /// The unmasked steps of a walk in key order come first ([`unmasked_steps`](Self::unmasked_steps)).
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,
-    pub unmasked: Tile,
+    pub seen_by_all_bias: Tile,
     pub seen_by_all: usize,
 }
 
@@ -445,7 +445,7 @@ impl StepBias {
     pub fn at(&self, region: &Region) -> StepBias {
         StepBias {
             masked: self.masked.at(region),
-            unmasked: self.unmasked.at(region),
+            seen_by_all_bias: self.seen_by_all_bias.at(region),
             seen_by_all: self.seen_by_all,
         }
     }

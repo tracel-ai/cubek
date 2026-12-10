@@ -43,7 +43,7 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
 ) {
     let tables = ScoreTables {
         mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance: distance_bias.map(|table| table.tile(&partitioning)),
+        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
     };
 
     // The cube level's walk, this cube's run of the steps of keys: once for the staging ring,

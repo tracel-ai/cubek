@@ -10,5 +10,5 @@ pub struct ScoreTables {
     pub mask: ComptimeOption<Tile>,
     /// What each seen score takes by its key's distance before its query, over `[B, KV, G, Q, S]`
     /// with the distance along `S` ([`DistanceBias`](crate::attention::DistanceBias)).
-    pub distance: ComptimeOption<Tile>,
+    pub distance_bias: ComptimeOption<Tile>,
 }

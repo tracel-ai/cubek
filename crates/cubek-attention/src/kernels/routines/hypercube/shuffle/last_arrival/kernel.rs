@@ -54,7 +54,7 @@ pub fn hypercube_attention_arrival_kernel<
 ) {
     let tables = ScoreTables {
         mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance: distance_bias.map(|table| table.tile(&partitioning)),
+        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
     };
     let key = TileStepReads::<EK>::new(&key.tile(&partitioning));
     let value = TileStepReads::<EV>::new(&value.tile(&partitioning));
@@ -159,7 +159,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
 ) {
     let tables = ScoreTables {
         mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance: distance_bias.map(|table| table.tile(&partitioning)),
+        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
     };
     let key = PackedStepReads {
         tile: key.tile(&partitioning),

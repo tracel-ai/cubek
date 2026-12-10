@@ -202,7 +202,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             keys,
             &ScoreTables {
                 mask: mask.clone(),
-                distance: ComptimeOption::new_None(),
+                distance_bias: ComptimeOption::new_None(),
             },
             visibility,
         );

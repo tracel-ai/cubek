@@ -51,7 +51,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
 ) {
     let tables = ScoreTables {
         mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance: distance_bias.map(|table| table.tile(&partitioning)),
+        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
     };
 
     let q = query.tile(&partitioning);

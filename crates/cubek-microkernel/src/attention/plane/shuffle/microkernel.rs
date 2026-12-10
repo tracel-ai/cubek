@@ -185,7 +185,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
             // A statement, not an expression: the scores are an array the cube macro updates in
             // place.
-            if comptime!(visible.distance.is_some()) {
+            if comptime!(visible.distance_bias.is_some()) {
                 add_distance_bias::<EA>(
                     &mut scores,
                     visible,

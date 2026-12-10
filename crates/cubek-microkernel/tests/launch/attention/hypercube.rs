@@ -351,7 +351,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         keys,
         &ScoreTables {
             mask: ComptimeOption::new_None(),
-            distance: ComptimeOption::new_None(),
+            distance_bias: ComptimeOption::new_None(),
         },
         visibility,
     );

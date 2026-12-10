@@ -256,7 +256,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 keys,
                 &ScoreTables {
                     mask: mask.clone(),
-                    distance: ComptimeOption::new_None(),
+                    distance_bias: ComptimeOption::new_None(),
                 },
                 visibility,
             );
@@ -316,7 +316,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                 keys,
                 &ScoreTables {
                     mask: mask.clone(),
-                    distance: ComptimeOption::new_None(),
+                    distance_bias: ComptimeOption::new_None(),
                 },
                 visibility,
             );

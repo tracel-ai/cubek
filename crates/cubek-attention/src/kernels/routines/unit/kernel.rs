@@ -37,7 +37,7 @@ pub fn unit_attention_kernel<EA: Float>(
 ) {
     let tables = ScoreTables {
         mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance: distance_bias.map(|table| table.tile(&partitioning)),
+        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
     };
 
     let q = query.tile(&partitioning);
