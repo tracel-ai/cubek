@@ -70,10 +70,10 @@ impl CubeStagedMatmulRoutineSettings {
 
 impl CubeStagedMatmulRoutine {
     /// What a packed rhs stack whose outer scales are one a row of each slab declines where its
-    /// fill decodes it into more than one stage in flight.
+    /// fill stages it into more than one stage in flight, decoded or as packed.
     pub const ROW_SCALES_IN_A_RING: Decline = Decline::Unserved {
-        why: "a staged cube decodes a packed stack whose outer scales are one a row of each slab \
-              into one stage in flight",
+        why: "a staged cube serves a packed stack whose outer scales are one a row of each slab \
+              in one stage in flight",
     };
 
     /// Boxes against a packed input several steps of `M` a plane, `(steps, planes)` as

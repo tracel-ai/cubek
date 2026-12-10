@@ -265,12 +265,16 @@ mod base {
     }
 
     /// Over a stack whose outer scales are one a row of each slab, every packed setting whose fill
-    /// decodes into more than one stage in flight declines, and each prepares over a stack under
-    /// per-row scales alone; every other setting prepares alike over both.
+    /// stages into more than one stage in flight declines, decoded or as packed, and each prepares
+    /// over a stack under per-row scales alone; every other setting prepares alike over both.
     #[test]
-    fn a_decoded_ring_declines_a_stack_scaled_by_slab_row() {
+    fn a_ring_declines_a_stack_scaled_by_slab_row() {
         let hw = offering(devices::strix_halo());
-        let settings = CubeStagedMatmulRoutine.packed_settings(&hw);
+        let settings = [
+            CubeStagedMatmulRoutine.packed_settings(&hw),
+            CubeStagedMatmulRoutine.packed_group_settings(),
+        ]
+        .concat();
         let by_slab_row = prepared_by::<CubeStagedMatmulRoutine>(
             &hw,
             &routed_over(OuterScaleSpread::PerSlabRow),
@@ -281,22 +285,24 @@ mod base {
             &routed_over(OuterScaleSpread::PerRow),
             settings,
         );
-        let decoded_ring =
-            |prepared: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>| {
-                prepared.as_ref().is_ok_and(|(blueprint, _)| {
-                    blueprint.microkernel.decoded_stage().is_some()
-                        && blueprint.microkernel.pipelining.stage_count() > 1
-                })
-            };
+        let ring = |prepared: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+                    decoded: bool| {
+            prepared.as_ref().is_ok_and(|(blueprint, _)| {
+                blueprint.microkernel.decoded_stage().is_some() == decoded
+                    && blueprint.microkernel.pipelining.stage_count() > 1
+            })
+        };
         for ((name, slab_row), (_, row)) in by_slab_row.iter().zip(&by_row) {
-            let expected = match decoded_ring(row) {
+            let expected = match ring(row, true) || ring(row, false) {
                 true => Some(&CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING),
                 false => row.as_ref().err(),
             };
             assert_eq!(slab_row.as_ref().err(), expected, "{name}");
         }
-        let declined = by_row.iter().filter(|(_, row)| decoded_ring(row)).count();
-        assert!(declined > 0, "no decoded ring among the packed settings");
+        for decoded in [true, false] {
+            let declined = by_row.iter().filter(|(_, row)| ring(row, decoded)).count();
+            assert!(declined > 0, "no ring decoded {decoded} among the packed settings");
+        }
     }
 
     /// A setting settles to one launch at an anchored row count and at a row count the key
