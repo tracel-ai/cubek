@@ -4,11 +4,11 @@ use cubek_attention::kernels::CubeShuffleAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODES, DECODES_DISTANCE, DECODES_SINKS,
-    DECODES_WIDE_FP8, DECODES_WIDE_FP8_SINKS, DECODES_WIDE_PAGED_DISTANCE,
-    DECODES_WIDE_PAGED_SINKS, DECODES_WIDE_PER_TENSOR, Forward, PROMPT_BLIND_ROW_DISTANCE,
-    PROMPT_LENGTHS_DISTANCE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_FP8_SINKS, PROMPTS_WIDE_PAGED_SINKS, PROMPTS_WIDE_PER_TENSOR,
+    DECODE_BLIND_ROW_DISTANCE, DECODE_LENGTHS_DISTANCE, DECODE_SINKS, DECODE_WIDE_SINKS, DECODES,
+    DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8, DECODES_WIDE_FP8_SINKS,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PAGED_SINKS, DECODES_WIDE_PER_TENSOR, Forward,
+    PROMPT_BLIND_ROW_DISTANCE, PROMPT_LENGTHS_DISTANCE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_FP8_SINKS, PROMPTS_WIDE_PAGED_SINKS, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -93,7 +93,7 @@ fn the_cube_shuffle_routine_takes_in_sinks() {
 #[test]
 fn every_cube_shuffle_setting_takes_in_sinks() {
     let forward = Forward::new(CubeShuffleAttentionRoutine);
-    forward.check(forward.at_every_setting(&DECODES_SINKS));
+    forward.check(forward.at_every_setting(&[DECODE_SINKS, DECODE_WIDE_SINKS]));
 }
 
 /// The cube shuffle routine taking in a logit over every FP8 cache and a paged cache: the logit

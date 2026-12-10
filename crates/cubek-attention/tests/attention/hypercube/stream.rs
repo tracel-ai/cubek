@@ -56,13 +56,18 @@ fn the_hypercube_stream_routine_takes_in_sinks() {
     forward.check(forward.at_its_lead(&PROMPTS_SINKS));
 }
 
-/// Every setting the routine lists taking in a logit a row at a model's head dim, over every FP8
-/// cache and a paged cache at its lead: the settings that cut a box's keys into several runs merge
-/// them.
+/// Every setting the routine lists taking in a logit a row at a model's head dim: the settings
+/// that cut a box's keys into several runs merge them.
 #[test]
 fn every_hypercube_stream_setting_takes_in_sinks() {
     let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
     forward.check(forward.at_every_setting(&[PROMPT_WIDE_SINKS]));
+}
+
+/// The routine's lead taking in a logit over every FP8 cache and a paged cache.
+#[test]
+fn the_hypercube_stream_routine_takes_in_sinks_over_fp8_and_paged_caches() {
+    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_FP8_SINKS));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_SINKS));
 }

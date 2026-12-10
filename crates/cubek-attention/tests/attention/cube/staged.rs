@@ -13,7 +13,7 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     Forward, PROMPT, PROMPT_BLIND_ROW_DISTANCE, PROMPT_HEAD_DIM_256, PROMPT_LENGTHS_DISTANCE,
-    PROMPT_SINKS, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_SINKS, PROMPTS, PROMPTS_DISTANCE,
+    PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_SINKS, PROMPTS, PROMPTS_DISTANCE,
     PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_SINKS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_FP8_SINKS,
     PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_SINKS,
     PROMPTS_WIDE_PER_TENSOR,
@@ -219,18 +219,6 @@ fn the_cube_staged_routine_adds_a_distance_bias_per_sequence_length() {
 fn the_cube_staged_routine_takes_in_sinks() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_its_lead(&PROMPTS_SINKS));
-}
-
-/// Planes that split the same rows' keys take the logit in once, after they merge their state.
-#[test]
-fn planes_splitting_the_keys_take_in_sinks() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
-    let split = forward
-        .settings()
-        .into_iter()
-        .filter(|settings| settings.microkernel.planes_along_keys.get() > 1)
-        .take(1);
-    forward.check(forward.at(split, &[PROMPT_SINKS]));
 }
 
 /// Every setting the routine lists taking in a logit a row at a model's head dim.

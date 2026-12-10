@@ -83,7 +83,8 @@ impl SinkRows {
         let logit = (self.logit)(row);
         match self.stored {
             FloatKind::F32 => logit,
-            _ => f16::from_f32(logit).to_f32(),
+            FloatKind::F16 => f16::from_f32(logit).to_f32(),
+            other => unreachable!("sink logits are stored in f32 or f16, not {other:?}"),
         }
     }
 }
