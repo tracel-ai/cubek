@@ -95,9 +95,24 @@ impl Grid {
         partitioning: &Partitioning,
         cube: CubeResources,
     ) -> Result<Self, Decline> {
+        Self::with_cube_count(hw, partitioning, cube, partitioning.cube_count())
+    }
+
+    /// As [`new`](Self::new), spawning an explicit `cube_count` validated against `hw` instead of
+    /// `partitioning.cube_count()` (for compact grids whose cubes route their own tiles).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn with_cube_count(
+        hw: &Hardware,
+        partitioning: &Partitioning,
+        cube: CubeResources,
+        cube_count: CubeCount,
+    ) -> Result<Self, Decline> {
         let launch = LaunchSettings {
             cube_dim: partitioning.cube_dim(cube.plane_width),
-            cube_count: partitioning.cube_count(),
+            cube_count,
             vectors: (),
         }
         .validate(hw)?;

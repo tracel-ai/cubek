@@ -391,11 +391,14 @@ impl AttentionTensors {
 
     /// The problem the tensors state.
     pub fn problem(&self) -> AttentionRoutineProblem {
-        let [batch, queries, heads, value] = match &self.query_runs {
-            None => self.out.shape().dims::<4>(),
+        let ([batch, queries, heads, value], packed_query_count) = match &self.query_runs {
+            None => (self.out.shape().dims::<4>(), None),
             Some((ends, longest)) => {
-                let [_, heads, value] = self.out.shape().dims::<3>();
-                [ends.shape()[0], *longest, heads, value]
+                let [total_queries, heads, value] = self.out.shape().dims::<3>();
+                (
+                    [ends.shape()[0], *longest, heads, value],
+                    Some(total_queries),
+                )
             }
         };
         let kv_heads = self.kv.num_kv_heads();
@@ -454,6 +457,7 @@ impl AttentionTensors {
             },
             cache: self.kv.layout(),
             packed_queries: self.query_runs.is_some(),
+            packed_query_count,
         }
     }
 

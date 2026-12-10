@@ -1,5 +1,5 @@
 use super::kernel::cube_shuffle_attention_kernel;
-use crate::kernels::routines::cube::packed::packed_query_cube_count;
+use crate::kernels::routines::cube::packed::{packed_max_q_blocks, packed_query_cube_count};
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
@@ -126,7 +126,14 @@ impl Routine for CubeShuffleAttentionRoutine {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let (cube_count, compact) = packed_query_cube_count(
+            hw,
+            problem,
+            microkernel.seq_q(),
+            microkernel.heads,
+            partitioning.as_tile().cube_count(),
+        );
+        let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint::new(
@@ -136,7 +143,8 @@ impl Routine for CubeShuffleAttentionRoutine {
             partitioning,
             vectorization,
             storage,
-        );
+        )
+        .with_compact_packed_queries(compact);
         // The plane shuffle lines every operand alike, and the kernel binds them at one width.
         let widths = &blueprint.widths;
         if [widths.key, widths.value, widths.out] != [widths.query; 3] {
@@ -156,13 +164,10 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
-        let (cube_count, compact) = packed_query_cube_count(
-            tensors.client(),
-            &problem,
-            blueprint.microkernel.seq_q(),
-            blueprint.microkernel.heads,
+        let max_q_blocks = packed_max_q_blocks(
+            problem.seq_q,
             binding.query_count as usize,
-            grid.launch.cube_count,
+            blueprint.microkernel.seq_q(),
         );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
@@ -173,7 +178,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         unsafe {
             cube_shuffle_attention_kernel::launch_unchecked(
                 tensors.client(),
-                cube_count,
+                grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.query,
                 binding.query,
@@ -185,14 +190,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,
-                problem.seq_q as u32,
+                max_q_blocks,
                 problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.val_dim,
                 problem.visibility,
-                compact,
+                blueprint.compact_packed_queries,
                 problem.work_item().operand_elements(),
             );
         }

@@ -3,7 +3,7 @@
 //! read them where they lie.
 
 mod base;
-pub(crate) mod packed;
+mod packed;
 mod shuffle;
 mod staged;
 

@@ -36,7 +36,7 @@ pub fn cube_shuffle_attention_kernel<
     len: &Tensor<u32>,
     query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
-    longest: u32,
+    max_q_blocks: u32,
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
@@ -57,48 +57,24 @@ pub fn cube_shuffle_attention_kernel<
 
     #[comptime]
     if compact {
-        #[comptime]
-        match query_ends.clone() {
-            ComptimeOption::Some(ends) => {
-                let route = route_packed_tile(
-                    ends,
-                    queries,
-                    longest,
-                    microkernel.seq_q(),
-                    comptime!(partitioning.levels()[1].is_reversed(Q)),
-                );
-                if route.valid {
-                    let g_block = CUBE_POS_Y as usize;
-                    let kv_head = CUBE_POS_Z as usize;
-                    for sequence in partitioning
-                        .walk()
-                        .routed(B, route.sequence)
-                        .routed(KV, kv_head)
-                    {
-                        for cube in sequence.walk().routed(Q, route.q_block).routed(G, g_block) {
-                            run_cube_shuffle::<EA, EQ, EK, EV, EO, N>(
-                                &cube,
-                                &q,
-                                &k,
-                                &v,
-                                &o,
-                                &lse,
-                                &mask,
-                                len,
-                                &query_ends,
-                                queries,
-                                keys,
-                                scale,
-                                microkernel,
-                                value_dim,
-                                visibility,
-                            );
-                        }
-                    }
-                }
-            }
-            ComptimeOption::None => {}
-        }
+        run_compact_shuffle::<EA, EQ, EK, EV, EO, N>(
+            &partitioning,
+            &q,
+            &k,
+            &v,
+            &o,
+            &lse,
+            &mask,
+            len,
+            &query_ends,
+            queries,
+            max_q_blocks,
+            keys,
+            scale,
+            microkernel,
+            value_dim,
+            visibility,
+        );
     } else {
         for sequence in &partitioning {
             for cube in sequence {
@@ -118,13 +94,80 @@ pub fn cube_shuffle_attention_kernel<
                     microkernel,
                     value_dim,
                     visibility,
+                    comptime!(query_ends.is_some()),
                 );
             }
         }
     }
 }
 
-/// Runs one shuffle attention cube when its query box holds at least one query of its sequence.
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::clone_on_copy)]
+fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Size>(
+    partitioning: &Partitioning,
+    q: &Tile,
+    k: &TileStepReads<EK>,
+    v: &TileStepReads<EV>,
+    o: &Tile,
+    lse: &ComptimeOption<Tile>,
+    mask: &ComptimeOption<Tile>,
+    len: &Tensor<u32>,
+    query_ends: &ComptimeOption<&Tensor<u32>>,
+    queries: u32,
+    max_q_blocks: u32,
+    keys: u32,
+    scale: f32,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] value_dim: usize,
+    #[comptime] visibility: AttentionVisibility,
+) {
+    #[comptime]
+    let ends = match query_ends.clone() {
+        ComptimeOption::Some(ends) => ends,
+        ComptimeOption::None => {
+            comptime!(panic!("compact packed-query launch requires query_ends"))
+        }
+    };
+    let last_first = comptime!(
+        partitioning
+            .levels()
+            .iter()
+            .any(|level| level.is_reversed(Q))
+    );
+    let route = route_packed_tile(ends, queries, max_q_blocks, microkernel.seq_q(), last_first);
+    if route.valid {
+        let g_block = CUBE_POS_Y as usize;
+        let kv_head = CUBE_POS_Z as usize;
+        for sequence in partitioning
+            .walk()
+            .routed(B, route.sequence)
+            .routed(KV, kv_head)
+        {
+            for cube in sequence.walk().routed(Q, route.q_block).routed(G, g_block) {
+                run_cube_shuffle::<EA, EQ, EK, EV, EO, N>(
+                    &cube,
+                    q,
+                    k,
+                    v,
+                    o,
+                    lse,
+                    mask,
+                    len,
+                    query_ends,
+                    queries,
+                    keys,
+                    scale,
+                    microkernel,
+                    value_dim,
+                    visibility,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+/// Runs one shuffle attention cube, skipping empty boxes when `check_box_in_bounds` is set.
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Size>(
@@ -143,23 +186,68 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     #[comptime] microkernel: CubeAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
+    #[comptime] check_box_in_bounds: bool,
 ) {
     let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility);
-    if u32::cast_from(cube.origin(Q)) < visible.seq_q {
-        let steps = visible.steps(cube, microkernel.seq_q(), microkernel.region_keys(), 1usize);
-
-        cube_unstaged_attention_microkernel::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
+    #[comptime]
+    if check_box_in_bounds {
+        if u32::cast_from(cube.origin(Q)) < visible.seq_q {
+            run_cube_shuffle_active::<EA, EQ, EK, EV, EO, N>(
+                cube,
+                q,
+                k,
+                v,
+                o,
+                lse,
+                &visible,
+                scale,
+                microkernel,
+                value_dim,
+            );
+        }
+    } else {
+        run_cube_shuffle_active::<EA, EQ, EK, EV, EO, N>(
             cube,
-            &o.at(cube),
-            &lse.clone().map(|lse| lse.at(cube)),
-            &q.at(cube),
+            q,
             k,
             v,
+            o,
+            lse,
             &visible,
-            steps,
-            EA::cast_from(scale),
-            value_dim,
+            scale,
             microkernel,
+            value_dim,
         );
     }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Size>(
+    cube: &Region,
+    q: &Tile,
+    k: &TileStepReads<EK>,
+    v: &TileStepReads<EV>,
+    o: &Tile,
+    lse: &ComptimeOption<Tile>,
+    visible: &VisibleKeys,
+    scale: f32,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] value_dim: usize,
+) {
+    let steps = visible.steps(cube, microkernel.seq_q(), microkernel.region_keys(), 1usize);
+
+    cube_unstaged_attention_microkernel::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
+        cube,
+        &o.at(cube),
+        &lse.clone().map(|lse| lse.at(cube)),
+        &q.at(cube),
+        k,
+        v,
+        visible,
+        steps,
+        EA::cast_from(scale),
+        value_dim,
+        microkernel,
+    );
 }

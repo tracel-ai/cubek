@@ -49,6 +49,7 @@ pub(crate) mod tests {
     use cubecl::zspace::Shape;
     use cubek_matmul::kernels::tensor::PlainTensor;
     use cubek_std::Hardware;
+    use cubek_std::routine::Routine;
     use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 
     const HEAD_COUNT: usize = 4;
@@ -129,7 +130,7 @@ pub(crate) mod tests {
     /// own length, in every case.
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
-        let launches: [(&str, Launch); 2] = [
+        let launches: [(&str, Launch); 3] = [
             ("cube staged", &|client, queries, kv, scoring| {
                 lead(
                     DirectAttention(CubeStagedAttentionRoutine),
@@ -138,6 +139,29 @@ pub(crate) mod tests {
                     kv,
                     scoring,
                 )
+            }),
+            ("cube staged last-first", &|client, queries, kv, scoring| {
+                let tensors = AttentionTensors::attention(client, queries, kv, scoring)
+                    .expect("the case's tensors are verified");
+                let hw = Hardware::from_client(client);
+                let settings = CubeStagedAttentionRoutineSettings {
+                    queries: QueryOrder::LastFirst,
+                    ..CubeStagedAttentionRoutineSettings::DEFAULT
+                };
+                let (blueprint, grid) =
+                    match CubeStagedAttentionRoutine::prepare(&hw, &tensors.problem(), &settings) {
+                        Ok(prepared) => prepared,
+                        Err(broken) if broken.is_broken() => panic!("{broken}"),
+                        Err(decline) => {
+                            let why = format!("declined on this device: {decline}");
+                            TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
+                            return None;
+                        }
+                    };
+                CubeStagedAttentionRoutine
+                    .dispatch(&tensors, blueprint, grid)
+                    .unwrap_or_else(|decline| panic!("{decline}"));
+                Some(tensors.into_out())
             }),
             ("cube shuffle", &|client, queries, kv, scoring| {
                 lead(
