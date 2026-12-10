@@ -134,7 +134,7 @@ pub(crate) mod tests {
     /// own length, in every case.
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
-        let failures = failures_of(CASES);
+        let failures = failures_of(&CASES);
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
@@ -143,7 +143,7 @@ pub(crate) mod tests {
     /// `[1, h, q, extent]`.
     #[test]
     fn packed_queries_with_a_distance_bias_match_a_launch_per_sequence() {
-        let failures = failures_of(CASES.map(|case| Case {
+        let failures = failures_of(&CASES.map(|case| Case {
             distance_extent: Some(DISTANCE_EXTENT),
             ..case
         }));
@@ -151,7 +151,7 @@ pub(crate) mod tests {
     }
 
     /// What each cube routine writes for `cases` that differs from a launch per sequence.
-    fn failures_of(cases: [Case; 6]) -> Vec<String> {
+    fn failures_of(cases: &[Case]) -> Vec<String> {
         let launches: [(&str, Launch); 2] = [
             ("cube staged", &|client, queries, kv, scoring, bias| {
                 lead(

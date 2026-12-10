@@ -47,6 +47,14 @@ fn the_cube_shuffle_routine_adds_a_distance_bias() {
     forward.check(forward.at_its_lead(&cases));
 }
 
+/// Every cube shuffle setting under a distance bias on a decode step: a setting that keeps several
+/// keys in flight reads each key's own distance.
+#[test]
+fn every_cube_shuffle_setting_adds_a_distance_bias() {
+    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    forward.check(forward.at_every_setting(&DECODES_DISTANCE));
+}
+
 /// The cube shuffle routine's lead under a distance bias over a paged cache, `f16` and `e4m3`.
 #[test]
 fn the_cube_shuffle_routine_reads_a_distance_bias_over_a_paged_cache() {

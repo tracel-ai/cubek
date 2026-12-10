@@ -349,7 +349,10 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &first_step,
         queries,
         keys,
-        &ScoreTables::none(),
+        &ScoreTables {
+            mask: ComptimeOption::new_None(),
+            distance: ComptimeOption::new_None(),
+        },
         visibility,
     );
     let steps = visible.steps(

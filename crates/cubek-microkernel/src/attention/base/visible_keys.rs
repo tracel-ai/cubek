@@ -80,13 +80,8 @@ impl VisibleKeys {
         let queries = query_ends
             .clone()
             .map::<u32, _>(|ends| {
-                let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
-                let end = ends[run].min(queries);
-                let mut start = 0u32;
-                if run > 0 {
-                    start = ends[run - 1].min(end);
-                }
-                end - start
+                VisibleKeys::run_end(ends, sequence, queries)
+                    - VisibleKeys::run_start(ends, sequence, queries)
             })
             .unwrap_or(queries);
         // A box that starts past its sequence's run holds no query, so it attends no key.

@@ -82,14 +82,14 @@ pub const ATTENTION_DISTANCE_BIAS_UNREAD: Decline = Decline::Unserved {
 
 /// What an attention declines of a distance bias over keys read through an index list: a listed
 /// key's position is its slot in the list, not the cache's.
-pub const DISTANCE_BIAS_OVER_LISTED_KEYS: Decline = Decline::Unserved {
+pub const ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS: Decline = Decline::Unserved {
     why: "keys read through an index list have no position a distance is counted from",
 };
 
 /// What an attention declines of a distance bias over several query positions that no causal
 /// visibility places among the keys: the routines place a query by its causal diagonal, or, seeing
 /// every attended key, at the last attended position.
-pub const DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved {
+pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved {
     why: "a distance bias over several query positions needs a causal visibility to place them",
 };
 
@@ -368,33 +368,37 @@ impl AttentionTensors {
         Ok(self)
     }
 
-    /// Adds `table[b, h, q, d]` to the score of query `q` and the key `d` positions before it,
-    /// for `0 <= d < extent` (`extent` is the table's last dimension); other keys get no bias.
-    /// Applied after the score scale, before the softmax.
+    /// Binds a score bias indexed by how far each key lies before its query. `table` is
+    /// `[b, h, q, extent]`, or `[Σ q_b, h, extent]` where the queries lie end to end, and is read
+    /// where it lies, viewed along the query dimension as the query is.
     ///
-    /// `table` is `[b, h, q, extent]`, or `[Σ q_b, h, extent]` where the queries lie end to end,
-    /// and is read where it lies, viewed along the query dimension as the query is.
+    /// # Guarantees
     ///
-    /// A query lies where its visibility places it: under a causal one, query `q` of `queries` at
-    /// position `q + end − queries`, `end` the attended keys where the queries are their last
-    /// positions and `queries` where they are the first; under any other, a single position at the
-    /// last attended key. A key a query does not see takes no bias: it stays unseen.
+    /// - The score of query `q` over the key `d` positions before it takes `table[b, h, q, d]`
+    ///   for `0 <= d < extent`, and nothing for a farther key; after the score scale, before the
+    ///   softmax.
+    /// - A query lies where its visibility places it: under a causal one, query `q` of `queries`
+    ///   at position `q + end − queries`, `end` the attended keys where the queries are their last
+    ///   positions and `queries` where they are the first; under any other, a single position at
+    ///   the last attended key.
+    /// - A key a query does not see takes no bias: it stays unseen.
     ///
-    /// The backward pass does not take the bias, so gradients through a biased forward ignore it.
+    /// The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias, and no backward pass
+    /// takes it: a backward pass that reads that logsumexp computes wrong gradients.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_DISTANCE_BIAS_UNREAD`] for a table of other heads or queries than the
     /// attention's, or of an element the routines do not read; [`ELEMENT_NOT_ON_DEVICE`] for an
-    /// element this device's runtime does not run; [`DISTANCE_BIAS_OVER_LISTED_KEYS`] over keys
-    /// read through an index list; and [`DISTANCE_BIAS_QUERIES_UNPLACED`] over several query
-    /// positions under a visibility that is not causal.
+    /// element this device's runtime does not run; [`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`]
+    /// over keys read through an index list; and [`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`] over
+    /// several query positions under a visibility that is not causal.
     pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
         if self.kv.keys_listed {
-            return Err(DISTANCE_BIAS_OVER_LISTED_KEYS);
+            return Err(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS);
         }
         if !self.scoring.visibility.is_causal() && self.dimension == QueryDimension::Positions {
-            return Err(DISTANCE_BIAS_QUERIES_UNPLACED);
+            return Err(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED);
         }
         if !Self::VERIFIED.contains(&table.elem) {
             return Err(ATTENTION_DISTANCE_BIAS_UNREAD);
@@ -1390,7 +1394,7 @@ mod tests {
 
         let declined = tensors.with_distance_bias(table).err();
 
-        assert_eq!(declined, Some(DISTANCE_BIAS_QUERIES_UNPLACED));
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED));
     }
 
     /// A listed key's position is its slot in the list, which no distance is counted from.
@@ -1409,7 +1413,7 @@ mod tests {
 
         let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
 
-        assert_eq!(declined, Some(DISTANCE_BIAS_OVER_LISTED_KEYS));
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
     }
 
     /// A source converted before the attention is built still carries that its keys are listed.
@@ -1431,7 +1435,7 @@ mod tests {
 
         let declined = tensors.with_distance_bias(zeros(&[1, 4, 1, 5], f32)).err();
 
-        assert_eq!(declined, Some(DISTANCE_BIAS_OVER_LISTED_KEYS));
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
     }
 
     /// Two sequences' two queries end to end, over their float keys and values.
