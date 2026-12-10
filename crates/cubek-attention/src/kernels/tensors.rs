@@ -318,6 +318,17 @@ impl AttentionTensors {
         self
     }
 
+    /// The same paged attention, reading through `pages` in place of its own page table.
+    ///
+    /// # Assumptions
+    ///
+    /// `pages` is `u32`, matching the existing page table's shape, every entry in bounds of the
+    /// key and value page pools.
+    pub fn with_pages(mut self, pages: PlainTensor) -> Self {
+        self.kv.pages = Some(pages);
+        self
+    }
+
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
     /// `mask[b, h, q, s]` is not zero, on top of what its visibility hides. A dim the mask does
     /// not vary along is read at stride zero, so a mask broadcast over the batch or the heads is

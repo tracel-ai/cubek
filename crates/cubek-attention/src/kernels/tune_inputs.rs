@@ -161,20 +161,38 @@ impl AttentionTuneInputs {
     }
 
     /// The same call as a race measures it: every sequence attending as many keys as its key's
-    /// depth reaches, on the call's own tensors otherwise. The call's lengths are those its
-    /// cache holds now, a walk's few keys at a bucket's first call, and candidates raced over them
-    /// tie where the bucket's real depth tells them apart.
+    /// depth reaches, spreading a paged call's table across the pool's distinct pages rather than
+    /// aliasing every slot to one null page, on the call's own tensors otherwise. The call's
+    /// lengths and page table are those its cache holds now (a walk's empty batch over one null
+    /// page), and candidates raced over them read from L1/L2 cache instead of DRAM where the
+    /// bucket's real depth tells them apart.
     ///
     /// # Guarantees
     ///
-    /// Every sequence attends the key's depth, or the keys its cache holds where fewer; the call's own
-    /// lengths are left as they are.
+    /// Every sequence attends the key's depth, or the keys its cache holds where fewer, through
+    /// distinct in-bounds pages of the pool where paged; the call's own lengths and page table are
+    /// left as they are.
     pub fn raced_at_depth(&self) -> Self {
         let depth = self.positions_read() as u32;
         let lengths = vec![depth; self.sequences()];
         let lengths = PlainTensor::of_u32s(&self.client, &[lengths.len()], &lengths);
+        let tensors = self.tensors.clone().with_lengths(lengths);
+        let (pages, tensors) = match &self.pages {
+            Some(pages) => {
+                let rows = pages.shape()[0];
+                let cols = pages.shape()[1];
+                let pool_pages = self.key.shape()[0].max(1);
+                let indices: Vec<u32> = (0..rows * cols)
+                    .map(|idx| (idx % pool_pages) as u32)
+                    .collect();
+                let spread = PlainTensor::of_u32s(&self.client, &[rows, cols], &indices);
+                (Some(spread.clone()), tensors.with_pages(spread))
+            }
+            None => (None, tensors),
+        };
         Self {
-            tensors: self.tensors.clone().with_lengths(lengths),
+            pages,
+            tensors,
             ..self.clone()
         }
     }
