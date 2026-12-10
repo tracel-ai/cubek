@@ -186,9 +186,11 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// multiplied by the values' scale, and its rows' softmax state, which no scale of the values
     /// enters, into two more, a cell a row, each written by a unit that holds it
     /// ([`OnlineSoftmax::store_rows`]); then each row's elements are copied from there into its
-    /// slot by the plane's units in turn, beside its state. The scratches hold the walk's rows
-    /// once, so planes holding the same rows would share them: its walker holds one plane along
-    /// the keys where it stores this way.
+    /// slot by the plane's units in turn, beside its state. Under a probability scale that state
+    /// is the max the softmax keeps and a sum under the scale, beside an output under the same
+    /// scale: a slot that merges as a plain one does. The scratches hold the walk's rows once, so
+    /// planes holding the same rows would share them: its walker holds one plane along the keys
+    /// where it stores this way.
     #[allow(clippy::too_many_arguments)]
     pub fn store_partial(
         &mut self,
@@ -335,9 +337,9 @@ impl StageScore {
     }
 
     /// The softmax state of `microkernel`'s rows of one plane, kept where the score is: every row
-    /// of the window by every unit, or by each unit the rows it holds fragment cells of. Its max
-    /// follows a row's scores past the headroom of the element their probabilities are cast to
-    /// ([`PlaneFragmentAttentionMicrokernel::softmax_headroom`]).
+    /// of the window by every unit, or by each unit the rows it holds fragment cells of. It stores
+    /// the probabilities under the scale of the element they are cast to
+    /// ([`PlaneFragmentAttentionMicrokernel::probability_scale_exponent`]).
     pub fn softmax<EA: Float>(
         &self,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
@@ -346,7 +348,7 @@ impl StageScore {
             StageScore::Window(_, _) => OnlineSoftmax::<EA>::new(microkernel.seq_q(), S),
             StageScore::Fragments(logits) => OnlineSoftmax::<EA>::along(logits, S),
         };
-        softmax.with_headroom(microkernel.softmax_headroom())
+        softmax.with_probability_scale(microkernel.probability_scale_exponent)
     }
 
     /// One stage of one plane's rows: the scores of its keys, taken into the rows' softmax, and
@@ -440,7 +442,7 @@ impl StageScore {
         // The probabilities land before the fragments load them.
         sync_plane();
 
-        sum.along(DV).rescale_every_slice(&correction);
+        sum.along(DV).mul_every_slice(&correction);
 
         // A tile's clone is a handle to the same cells: the shared microkernel reads the
         // probabilities and adds into the sum through it.
@@ -488,7 +490,7 @@ impl StageScore {
 
         // The keys' scale multiplies the softmax's; the fragments hold the probabilities after it.
         let correction = softmax.step(&logits.mul(key_scale), bias, scale);
-        sum.along(DV).rescale(&correction);
+        sum.along(DV).mul(&correction);
 
         let probabilities = logits.cast::<E>();
         plane_fragment_microkernel(

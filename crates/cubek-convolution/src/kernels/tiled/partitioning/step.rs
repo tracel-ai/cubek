@@ -34,14 +34,14 @@ impl ConvStep {
 }
 
 impl ConvStep {
-    pub(super) fn beside(self) -> usize {
+    pub fn beside(self) -> usize {
         match self {
             Self::Alone { .. } => 1,
             Self::Beside { beside, .. } => beside,
         }
     }
 
-    pub(super) fn cells(self) -> usize {
+    pub fn cells(self) -> usize {
         match self {
             Self::Alone { k } => k,
             Self::Beside { cells, .. } => cells,
@@ -50,7 +50,7 @@ impl ConvStep {
 
     /// The dimension a stage walks and the steps along it: the contracted dimension alone, or the
     /// second one where it shares the step.
-    pub(super) fn walk(self, roles: &ConvRoles, problem: &ConvProblem) -> (Dimension, usize) {
+    pub fn walk(self, roles: &ConvRoles, problem: &ConvProblem) -> (Dimension, usize) {
         let (dimension, step) = match self {
             Self::Alone { k } => (roles.dimensions().k, k),
             Self::Beside {

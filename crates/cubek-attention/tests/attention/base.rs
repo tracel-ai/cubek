@@ -3,6 +3,7 @@
 //! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
 //! among the keys last or first, and a mask and a distance bias differ from head to head.
 
+use core::f64::consts::LN_2;
 use core::fmt::Debug;
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -18,8 +19,11 @@ use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{
+    Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
+};
 use half::f16;
+use std::collections::HashMap;
 
 /// The shape of one attention, and how its queries see its keys.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +54,12 @@ pub(crate) struct AttentionCase {
     /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
     /// sequences. `None` where every sequence attends all `seq_kv`.
     pub lengths: Option<&'static [usize]>,
+    /// `Some(e)` draws the first key as a model's attention sink: every query's score at it lies
+    /// about `e · ln 2` above its others', whose probabilities fall about `2^-e` under its own and,
+    /// where the keys are many, still hold a large share of the row's weight together. The sink's
+    /// value is near zero, as a model's sink's is, and the others' lie in `[0, 2)`, so the output
+    /// is what that share carries. `None` where the scores lie close.
+    pub sink_exponent: Option<u32>,
 }
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
@@ -100,6 +110,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     page_size: None,
     distance_bias: None,
     lengths: None,
+    sink_exponent: None,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -152,6 +163,16 @@ pub(crate) const fn fp8_caches(case: AttentionCase) -> [AttentionCase; 3] {
 
 /// The wide prompt over every FP8 cache.
 pub(crate) const PROMPTS_WIDE_FP8: [AttentionCase; 3] = fp8_caches(PROMPT_WIDE);
+
+/// The wide prompt over two thousand positions of an `e4m3` cache under a sink `2^11` above the
+/// other keys: many of their probabilities fall under `e4m3`'s least value, `2^-9`.
+pub(crate) const PROMPT_SUNK_FP8: AttentionCase = AttentionCase {
+    seq_kv: 2000,
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    sink_exponent: Some(11),
+    ..PROMPT_WIDE
+};
 
 /// The wide decode step over every FP8 cache.
 pub(crate) const DECODES_WIDE_FP8: [AttentionCase; 3] = fp8_caches(DECODE_WIDE);
@@ -441,17 +462,30 @@ impl AttentionCase {
         cells
     }
 
-    /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, in `[-1, 1)` and
-    /// not periodic in any extent a case uses, each rounded to the element it is stored in.
+    /// The query `[b, h, q, d]`, key `[b, kv, s, d]` and value `[b, kv, s, dv]`, each drawn
+    /// uniformly from `[-1, 1)` by a generator seeded with its own salt, then rounded to the
+    /// element it is stored in: no two positions, heads, pages or batches of an input hold the
+    /// same numbers, so a routine that reads the wrong one is caught. Under a sink, every query's
+    /// first dim is 1 and the first key's is `e · ln 2` over the score's scale, as the key's
+    /// element rounds it, and the first key's value is its draw over 64 while every other value is
+    /// its draw plus 1 ([`sink_exponent`](Self::sink_exponent)).
     fn inputs(&self) -> [(Vec<f32>, [usize; 4]); 3] {
-        let input = |shape: [usize; 4], salt: usize, element: FloatKind| {
-            let values = (0..shape.iter().product::<usize>())
-                .map(|i| {
-                    let value = ((i * 2654435761 + salt * 40503) % 2048) as f32 / 1024. - 1.;
-                    match element {
-                        FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
-                        _ => f16::from_f32(value).to_f32(),
-                    }
+        let sink = self
+            .sink_exponent
+            .map(|exponent| (f64::from(exponent) * LN_2 / self.scale()) as f32);
+        let input = |shape: [usize; 4],
+                     salt: u64,
+                     element: FloatKind,
+                     sunk: &dyn Fn(usize, usize, f32) -> f32| {
+            let [_, _, positions, dims] = shape;
+            let values = Distribution::Uniform(-1.0, 1.0)
+                .sample(salt, shape.iter().product())
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| sunk(i / dims % positions, i % dims, value))
+                .map(|value| match element {
+                    FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
+                    _ => f16::from_f32(value).to_f32(),
                 })
                 .collect();
             (values, shape)
@@ -461,16 +495,29 @@ impl AttentionCase {
                 [self.batch, self.heads, self.seq_q, self.head_dim],
                 1,
                 FloatKind::F16,
+                &|_, dim, value| match (sink, dim) {
+                    (Some(_), 0) => 1.,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.head_dim],
                 2,
                 self.keys,
+                &|position, dim, value| match (sink, position, dim) {
+                    (Some(sink), 0, 0) => sink,
+                    _ => value,
+                },
             ),
             input(
                 [self.batch, self.kv_heads, self.seq_kv, self.val_dim],
                 3,
                 self.values,
+                &|position, _, value| match (sink, position) {
+                    (Some(_), 0) => value / 64.,
+                    (Some(_), _) => value + 1.,
+                    (None, _) => value,
+                },
             ),
         ]
     }
@@ -815,6 +862,55 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
                 2e-2 * scale
             }
             _ => 1e-2,
+        }
+    }
+}
+
+/// No input of a case holds the same `d` cells at two of its rows, one per batch, head and
+/// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
+#[test]
+fn no_case_repeats_a_row_of_its_inputs() {
+    let every_case: [(&str, &[AttentionCase]); 19] = [
+        ("PROMPT", &[PROMPT]),
+        ("PROMPT_WIDE", &[PROMPT_WIDE]),
+        ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
+        ("DECODE_WIDE", &[DECODE_WIDE]),
+        ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
+        ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
+        ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
+        ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
+        ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
+        ("PROMPTS_WIDE_PAGED", &PROMPTS_WIDE_PAGED),
+        ("PROMPTS_HEAD_DIM_256_PAGED", &PROMPTS_HEAD_DIM_256_PAGED),
+        ("DECODE", &[DECODE]),
+        ("DECODE_WINDOWED", &[DECODE_WINDOWED]),
+        ("PROMPT_PLACED_FIRST", &[PROMPT_PLACED_FIRST]),
+        ("PROMPT_MASKED", &[PROMPT_MASKED]),
+        ("PROMPT_MASKED_PLACED_FIRST", &[PROMPT_MASKED_PLACED_FIRST]),
+        ("DECODE_MASKED", &[DECODE_MASKED]),
+        ("PROMPTS", &PROMPTS),
+        ("DECODES", &DECODES),
+    ];
+    for (name, cases) in every_case {
+        for (index, case) in cases.iter().enumerate() {
+            let inputs = case.inputs().into_iter().zip(["query", "key", "value"]);
+            for ((values, [_, heads, positions, dim]), tensor) in inputs {
+                let mut rows = HashMap::new();
+                for (row, cells) in values.chunks_exact(dim).enumerate() {
+                    let bits: Vec<u32> = cells.iter().map(|cell| cell.to_bits()).collect();
+                    let at = [
+                        row / (heads * positions),
+                        row / positions % heads,
+                        row % positions,
+                    ];
+                    if let Some(first) = rows.insert(bits, at) {
+                        panic!(
+                            "case {index} of {name}: the {tensor}'s row at [b, h, s] = {at:?} \
+                             repeats the one at {first:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

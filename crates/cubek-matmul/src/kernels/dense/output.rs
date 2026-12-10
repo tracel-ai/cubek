@@ -32,6 +32,9 @@ pub trait MatmulLanding {
 
     /// The roles the weight's columns hold, as the product landing here reads them.
     fn roles(&self) -> ColumnRoles;
+
+    /// Bytes the output view starts past its buffer's own start, or `0` for a sink.
+    fn start_bytes(&self) -> u64;
 }
 
 /// Where a routine's dispatch writes a product, as a launch that stores its boxes through the TMA
@@ -62,6 +65,10 @@ impl MatmulLanding for MatmulOutputBuffer {
     fn roles(&self) -> ColumnRoles {
         ColumnRoles::Single
     }
+
+    fn start_bytes(&self) -> u64 {
+        self.bound.start_bytes()
+    }
 }
 
 impl MatmulOutput for Geometry {
@@ -83,6 +90,10 @@ impl MatmulLanding for Geometry {
 
     fn roles(&self) -> ColumnRoles {
         ColumnRoles::Single
+    }
+
+    fn start_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -114,6 +125,10 @@ impl MatmulLanding for MatmulRegionOutput {
 
     fn roles(&self) -> ColumnRoles {
         self.roles
+    }
+
+    fn start_bytes(&self) -> u64 {
+        self.half.start_bytes()
     }
 }
 

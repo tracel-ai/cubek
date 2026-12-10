@@ -1,11 +1,10 @@
 use crate::kernels::tiled::{
-    ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvPrepared, CubeStagedConvRoutine,
-    CubeStagedConvSettings, CubeStagedConvTuneKey,
+    ConvTensors, CubeStagedConvPrepared, CubeStagedConvPreparer, CubeStagedConvSettings,
+    CubeStagedConvTuneKey,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::RoutineCandidate;
 
 /// One setting the cube staged routine lists, for the device it was listed on: what a caller that
 /// measures the settings identifies a candidate by, and launches again once it is found fastest.
@@ -15,14 +14,14 @@ use cubek_std::routine::RoutineCandidate;
 /// Clones share the launches the candidate prepared, each problem prepared once.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvCandidate {
-    candidate: RoutineCandidate<CubeStagedConvRoutine>,
+    preparer: CubeStagedConvPreparer,
 }
 
 impl CubeStagedConvCandidate {
     /// `settings` on `hw`, having prepared nothing yet.
     pub fn new(settings: CubeStagedConvSettings, hw: &Hardware) -> Self {
         Self {
-            candidate: RoutineCandidate::new(CubeStagedConvRoutine, settings, hw),
+            preparer: CubeStagedConvPreparer::new(settings, hw),
         }
     }
 
@@ -33,38 +32,44 @@ impl CubeStagedConvCandidate {
     /// The same settings in the same order for the same `hw`, so a set raced over them checksums
     /// alike.
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        RoutineCandidate::list(CubeStagedConvRoutine, hw)
+        CubeStagedConvPreparer::list(hw)
             .into_iter()
-            .map(|candidate| Self { candidate })
+            .map(|preparer| Self { preparer })
             .collect()
     }
 
     /// The settings this candidate launches, which name it.
     pub fn settings(&self) -> &CubeStagedConvSettings {
-        self.candidate.settings()
+        self.preparer.settings()
     }
 
     /// The convolution `tensors` state, at this candidate's settings.
+    ///
+    /// # Assumptions
+    ///
+    /// The tensors live on the device `hw` named at [`new`](Self::new), and on one client for the
+    /// candidate's life: the grid a candidate keeps settles its launcher on the first client it
+    /// binds for.
     ///
     /// # Errors
     ///
     /// Why the device cannot run it at these settings, as [`serves`](Self::serves) says.
     pub fn launch(&self, tensors: ConvTensors) -> Result<(), Decline> {
-        let problem = self.problem(tensors.problem())?;
-        let prepared = self.candidate.prepare(&problem)?;
-        CubeStagedConvRoutine.launch_prepared(&problem, tensors, prepared)
+        self.preparer.launch(tensors)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`launch`](Self::launch).
     ///
     /// # Errors
     ///
     /// The refusal of the routine's preparation, or of the binding at a width its operands cannot
     /// serve.
     pub fn serves(&self, tensors: &ConvTensors) -> Result<(), Decline> {
-        let problem = self.problem(tensors.problem())?;
-        let (blueprint, grid) = self.candidate.prepare(&problem)?;
-        tensors.clone().bind(&problem, &blueprint, &grid).map(drop)
+        self.preparer.serves(tensors)
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
@@ -72,26 +77,25 @@ impl CubeStagedConvCandidate {
     ///
     /// # Guarantees
     ///
-    /// - The launch is the one [`launch`](Self::launch) compiles for every convolution `key`
-    ///   keys.
-    /// - Where it is `None`, [`launch`](Self::launch) declines before compiling anything.
+    /// Where it is `None`, [`launch`](Self::launch) declines before compiling anything. The launch
+    /// is the one [`launch`](Self::launch) compiles for a convolution `key` keys only where its
+    /// batch is exact (or not contracted) and its output is dense: the key rounds a contracted
+    /// batch up to a power of two, which sets the stage walk, and omits the output's layout, which
+    /// sets the masking.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
-        let problem = self.problem(ConvProblem::from(key)).ok()?;
-        let (blueprint, cube_dim) = self.candidate.launch_of(&problem)?;
-        Some(CubeStagedConvPrepared::new(&problem, blueprint, cube_dim))
+        self.preparer.prepare_keyed(key)
     }
 
     /// The estimate of the launch this candidate prepares for the problem `key` describes, its
     /// demand the problem's, or `None` where the routine declines it: what a caller that measures
     /// the settings places the candidate by before timing it.
+    ///
+    /// # Guarantees
+    ///
+    /// The estimate is of the launch [`prepared`](Self::prepared) returns, so it describes the
+    /// launch of a convolution `key` keys under the same two conditions.
     pub fn estimate(&self, key: &CubeStagedConvTuneKey) -> Option<KernelEstimate> {
-        let problem = self.problem(ConvProblem::from(key)).ok()?;
-        self.candidate.estimate(&problem)
-    }
-
-    /// `problem` with its batch and output positions flattened as this candidate's settings run it.
-    fn problem(&self, problem: ConvProblem) -> Result<ConvProblem, Decline> {
-        problem.with_flatten(CubeStagedConvRoutine::flatten(self.settings()))
+        self.preparer.estimate_keyed(key)
     }
 }
 
@@ -99,37 +103,38 @@ impl CubeStagedConvCandidate {
 mod tests {
     use super::*;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
-    use crate::kernels::tiled::routines::PlaneWindowConvRoutine;
+    use crate::kernels::tiled::ConvProblem;
     use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
+    use crate::kernels::tiled::{ConvRoutine, CubeStagedConvRoutine};
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
     use cubek_std::routine::Routine;
 
-    const ROWS_8: usize = 8;
-    const FRAGMENTS_16: usize = 16;
+    const ROW_COUNT: usize = 8;
+    const FRAGMENT_COUNT: usize = 16;
 
     /// Every grid is wide enough to fill the device, so only the boxes' fit varies, and stays
     /// within the 65535 cubes a device takes along z.
-    const WIDE: usize = 4096;
+    const WIDE_BATCH_COUNT: usize = 4096;
 
     fn key(problem: Conv2dProblem) -> CubeStagedConvTuneKey {
         CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&problem), &nvidia())
     }
 
-    /// `WIDE` batches of a map 56 wide, held by a few rows.
+    /// `WIDE_BATCH_COUNT` batches of a map 56 wide, held by a few rows.
     fn wide_map_56() -> Conv2dProblem {
         Conv2dProblem {
-            input_shape: [WIDE, 64, 12, 58],
+            input_shape: [WIDE_BATCH_COUNT, 64, 12, 58],
             weight_shape: [128, 64, 3, 3],
             ..dense()
         }
     }
 
-    /// `WIDE` batches of a map 7 wide and 7 tall.
+    /// `WIDE_BATCH_COUNT` batches of a map 7 wide and 7 tall.
     fn wide_map_7() -> Conv2dProblem {
         Conv2dProblem {
-            input_shape: [WIDE, 64, 9, 9],
+            input_shape: [WIDE_BATCH_COUNT, 64, 9, 9],
             ..dense()
         }
     }
@@ -159,7 +164,7 @@ mod tests {
     fn a_map_56_wide_is_covered_closely_by_the_56_row_candidate_and_the_base() {
         let (hw, key) = (cmma_8x32_only(), key(wide_map_56()));
         let base = CubeStagedConvSettings::new(
-            ROWS_8,
+            ROW_COUNT,
             Fragments::grid(2, 2, 1),
             MatmulPlaneLayout::new(2, 2),
         );
@@ -177,8 +182,8 @@ mod tests {
     fn boxes_of_sixteen_fragments_cover_twice_a_map_56_wide() {
         let (hw, key) = (cmma_8x32_only(), key(wide_map_56()));
         let overhanging = CubeStagedConvSettings::new(
-            ROWS_8,
-            Fragments::grid(FRAGMENTS_16, 1, 1),
+            ROW_COUNT,
+            Fragments::grid(FRAGMENT_COUNT, 1, 1),
             MatmulPlaneLayout::new(1, 2),
         );
         let coverage = *prepared(overhanging, &hw, &key).coverage();
@@ -186,7 +191,7 @@ mod tests {
     }
 
     /// One batch of a map 7 wide spawns a cube for each box of its one position across, so its
-    /// grid falls short of half what fills the device, where `WIDE` batches fill it.
+    /// grid falls short of half what fills the device, where `WIDE_BATCH_COUNT` batches fill it.
     #[test]
     fn one_batch_of_a_map_7_wide_spawns_short_of_half_the_device() {
         let hw = cmma_8x32_only();
@@ -241,38 +246,52 @@ mod tests {
         assert_eq!(names(), names());
     }
 
-    /// Whether the plane window routine serves `problem` on `hw`.
-    fn plane_window_serves(hw: &Hardware, problem: &Conv2dProblem) -> bool {
-        PlaneWindowConvRoutine::prepare_first_served(hw, &ConvProblem::from(problem)).is_ok()
+    /// The launch a candidate prepares for a key is the one the real problem prepares, so the
+    /// candidate tuned is the one run.
+    #[test]
+    fn a_candidate_prepares_for_a_key_the_launch_it_prepares_for_the_problem() {
+        let hw = nvidia();
+        let aligned = ConvProblem::from(&dense());
+        let mut shifted = aligned.clone();
+        shifted.start_bytes.lhs = 2;
+        for problem in [aligned, shifted] {
+            let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
+            for candidate in CubeStagedConvCandidate::list(&hw) {
+                let settings = candidate.settings();
+                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
+                let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
+                    .ok()
+                    .map(|(blueprint, grid)| {
+                        CubeStagedConvPrepared::new(&problem, blueprint, grid.launch.cube_dim)
+                    });
+                assert_eq!(real, candidate.prepared(&key), "{settings}");
+            }
+        }
     }
 
-    /// A device whose plane width is a range lists nothing, and the plane window routine still
-    /// serves it.
+    /// A device whose plane width is a range lists nothing.
     #[test]
-    fn a_ranged_plane_width_lists_nothing_the_plane_window_routine_serves() {
+    fn a_ranged_plane_width_lists_nothing() {
         let mut hw = nvidia();
         let device = topology(&mut hw);
         (device.plane_size_min, device.plane_size_max) = (32, 64);
         assert!(CubeStagedConvCandidate::list(&hw).is_empty());
-        assert!(plane_window_serves(&hw, &dense()));
     }
 
     /// An element the device has no matrix instruction for leaves every listed setting declining
-    /// the key, and the plane window routine still serves it.
+    /// the key.
     #[test]
-    fn an_f32_problem_without_f32_instructions_is_served_by_the_plane_window_routine_alone() {
+    fn an_f32_problem_without_f32_instructions_is_declined_by_every_listed_setting() {
         let hw = nvidia();
-        let problem = Conv2dProblem {
+        let key = key(Conv2dProblem {
             element: Conv2dElement::F32,
             ..dense()
-        };
-        let key = key(problem.clone());
+        });
         let list = CubeStagedConvCandidate::list(&hw);
         assert!(!list.is_empty());
         assert!(
             list.iter()
                 .all(|candidate| candidate.prepared(&key).is_none())
         );
-        assert!(plane_window_serves(&hw, &problem));
     }
 }
