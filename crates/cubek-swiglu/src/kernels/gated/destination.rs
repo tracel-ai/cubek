@@ -12,10 +12,39 @@ use cubecl::tile::launch::{
     ServedDestinationExpand, Unbound,
 };
 use cubecl::tile::layout::RuntimeGeometry;
-use cubecl::tile::{Partitioning, Region, Tile, TileSpec, TileTensor, TileTensorLaunch};
+use cubecl::tile::{
+    Dimension, Partitioning, Region, Space, Tile, TileSpec, TileTensor, TileTensorLaunch,
+};
 use cubecl::{self as cubecl, cube, prelude::*, unexpanded};
 use cubek_microkernel::swiglu::cube::{CubeRegionSwigluMicrokernel, SwigluBoxBounds};
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI, S};
+
+/// How a cube's origin along one matrix axis (rows or columns) is computed from its [`Region`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisLayout {
+    /// Plain space (`M` or `N`).
+    Plain,
+    /// Block-split space whose block dimension has extent `1` (`MI` or `NI` alone, safe when `MI`
+    /// is dynamic).
+    InnerOnly,
+    /// Block-split space with multiple blocks, each `inner_extent` elements wide.
+    Split(usize),
+}
+
+impl AxisLayout {
+    fn from_space(space: &Space, block: Dimension, inner: Dimension) -> Self {
+        if !space.contains(inner) {
+            return Self::Plain;
+        }
+        let single_block =
+            space.contains(block) && !space.is_dynamic(block) && space.extent(block) <= 1;
+        if space.is_dynamic(inner) || single_block {
+            Self::InnerOnly
+        } else {
+            Self::Split(space.extent(inner))
+        }
+    }
+}
 
 /// A product's destination that gates each Region its cubes hand over whole into the half:
 /// `silu` of the gate's role times the up's, at the Region's place in the half.
@@ -82,11 +111,9 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
     #[cube(comptime)]
     box_cols: usize,
     #[cube(comptime)]
-    block_split: bool,
+    row_layout: AxisLayout,
     #[cube(comptime)]
-    mi_extent: usize,
-    #[cube(comptime)]
-    ni_extent: usize,
+    col_layout: AxisLayout,
     #[cube(comptime)]
     _box: PhantomData<E>,
 }
@@ -105,11 +132,9 @@ pub struct GatedSwigluOpenedDestination<E: Numeric> {
     #[cube(comptime)]
     box_cols: usize,
     #[cube(comptime)]
-    block_split: bool,
+    row_layout: AxisLayout,
     #[cube(comptime)]
-    mi_extent: usize,
-    #[cube(comptime)]
-    ni_extent: usize,
+    col_layout: AxisLayout,
     #[cube(comptime)]
     _box: PhantomData<E>,
 }
@@ -144,9 +169,8 @@ impl Destination for GatedSwigluDestination {
         )
         .tile::<E>(comptime!(partitioning.levels().to_vec()));
         let space = comptime!(partitioning.space().clone());
-        let block_split = comptime!(space.contains(MI));
-        let mi_extent = comptime!(if block_split { space.extent(MI) } else { 1 });
-        let ni_extent = comptime!(if block_split { space.extent(NI) } else { 1 });
+        let row_layout = comptime!(AxisLayout::from_space(&space, MB, MI));
+        let col_layout = comptime!(AxisLayout::from_space(&space, NB, NI));
         GatedSwigluServedDestination::<E> {
             product,
             half: arg.half.tile_mut(partitioning),
@@ -156,9 +180,8 @@ impl Destination for GatedSwigluDestination {
             microkernel: comptime!(arg.microkernel),
             box_rows: comptime!(arg.box_rows),
             box_cols: comptime!(arg.box_cols),
-            block_split,
-            mi_extent,
-            ni_extent,
+            row_layout,
+            col_layout,
             _box: PhantomData,
         }
     }
@@ -185,15 +208,58 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
             microkernel: comptime!(self.microkernel),
             box_rows: comptime!(self.box_rows),
             box_cols: comptime!(self.box_cols),
-            block_split: comptime!(self.block_split),
-            mi_extent: comptime!(self.mi_extent),
-            ni_extent: comptime!(self.ni_extent),
+            row_layout: comptime!(self.row_layout),
+            col_layout: comptime!(self.col_layout),
             _box: PhantomData,
         }
     }
 
     /// Nothing: each cube met after its last box ([`OpenedDestination::close`]).
     fn finish(&self) {}
+}
+
+#[cube]
+impl<E: Numeric> GatedSwigluOpenedDestination<E> {
+    fn box_bounds(&self, at: &Region) -> SwigluBoxBounds {
+        SwigluBoxBounds {
+            row_origin: axis_origin(at, comptime!(self.row_layout), M, MB, MI),
+            col_origin: axis_origin(at, comptime!(self.col_layout), N, NB, NI),
+            rows: self.half_rows as usize,
+            cols: self.half_cols as usize,
+            box_rows: comptime!(self.box_rows),
+            box_cols: comptime!(self.box_cols),
+        }
+    }
+
+    fn gate_with_amax(
+        &self,
+        at: &Region,
+        gate: &Tile,
+        up: &Tile,
+        out: &Tile,
+        amax: &[Atomic<u32>],
+    ) {
+        let microkernel = comptime!(self.microkernel);
+        microkernel
+            .runtime()
+            .swiglu_with_amax(gate, up, out, amax, self.box_bounds(at));
+    }
+}
+
+#[cube]
+fn axis_origin(
+    at: &Region,
+    #[comptime] layout: AxisLayout,
+    #[comptime] plain: Dimension,
+    #[comptime] block: Dimension,
+    #[comptime] inner: Dimension,
+) -> usize {
+    #[comptime]
+    match layout {
+        AxisLayout::Plain => at.origin(plain),
+        AxisLayout::InnerOnly => at.origin(inner),
+        AxisLayout::Split(inner_extent) => at.origin(block) * inner_extent + at.origin(inner),
+    }
 }
 
 #[cube]
@@ -213,35 +279,8 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
         let out = self.half.at(at);
         #[comptime]
         match self.amax.clone() {
-            ComptimeOption::Some(amax) => {
-                let row_origin = if comptime!(self.block_split) {
-                    at.origin(MB) * comptime!(self.mi_extent) + at.origin(MI)
-                } else {
-                    at.origin(M)
-                };
-                let col_origin = if comptime!(self.block_split) {
-                    at.origin(NB) * comptime!(self.ni_extent) + at.origin(NI)
-                } else {
-                    at.origin(N)
-                };
-                microkernel.runtime().swiglu_with_amax(
-                    &gate,
-                    &up,
-                    &out,
-                    amax,
-                    SwigluBoxBounds {
-                        row_origin,
-                        col_origin,
-                        rows: self.half_rows as usize,
-                        cols: self.half_cols as usize,
-                        box_rows: comptime!(self.box_rows),
-                        box_cols: comptime!(self.box_cols),
-                    },
-                );
-            }
-            ComptimeOption::None => {
-                microkernel.runtime().swiglu(&gate, &up, &out);
-            }
+            ComptimeOption::Some(amax) => self.gate_with_amax(at, &gate, &up, &out, amax),
+            ComptimeOption::None => microkernel.runtime().swiglu(&gate, &up, &out),
         }
     }
 
@@ -350,3 +389,41 @@ impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for Unwritten<E, N> {
 }
 
 impl<E: Numeric, N: Size> WritesLines<E> for Unwritten<E, N> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_layout_is_plain_when_inner_dimension_absent() {
+        let space = Space::new(&[(M, 37), (N, 96)]);
+        assert_eq!(AxisLayout::from_space(&space, MB, MI), AxisLayout::Plain);
+        assert_eq!(AxisLayout::from_space(&space, NB, NI), AxisLayout::Plain);
+    }
+
+    #[test]
+    fn axis_layout_is_inner_only_when_inner_is_dynamic() {
+        let space = Space::new(&[(MB, 1), (MI, 128), (NB, 4), (NI, 128)]).with_dynamic(&[MI]);
+        assert_eq!(
+            AxisLayout::from_space(&space, MB, MI),
+            AxisLayout::InnerOnly
+        );
+        assert_eq!(
+            AxisLayout::from_space(&space, NB, NI),
+            AxisLayout::Split(128)
+        );
+    }
+
+    #[test]
+    fn axis_layout_is_inner_only_when_single_block() {
+        let space = Space::new(&[(MB, 1), (MI, 128), (NB, 2), (NI, 64)]);
+        assert_eq!(
+            AxisLayout::from_space(&space, MB, MI),
+            AxisLayout::InnerOnly
+        );
+        assert_eq!(
+            AxisLayout::from_space(&space, NB, NI),
+            AxisLayout::Split(64)
+        );
+    }
+}

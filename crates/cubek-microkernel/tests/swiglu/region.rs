@@ -100,12 +100,11 @@ fn cube_region_swiglu_matches_its_mirror() {
     RegionSwiglu.check(cases);
 }
 
-/// Multi-cube `swiglu_with_amax` excludes large out-of-bounds sentinel values past
-/// `[0..valid_rows, 0..valid_cols)` and records `0.0` on an all-zero box.
-#[test]
-fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
+/// Returns `Some((client, units))` when the test device supports plane ops and u32 atomic max,
+/// printing a skip reason and returning `None` otherwise.
+fn amax_test_client() -> Option<(Client, usize)> {
     use cubecl::features::{AtomicUsage, Plane};
-    use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
+    use cubecl::ir::{ElemType, Type, UIntKind};
 
     let client = cubecl::test_device().client();
     let props = client.properties();
@@ -118,12 +117,26 @@ fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
             .shared_atomic_type_usage(u32_atomic)
             .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax)
     {
-        return;
+        println!("skipped: test device lacks Plane::Ops or u32 atomic max");
+        return None;
     }
-    let plane_dim = props.hardware.plane_size_min as usize;
-    let units = plane_dim * 2;
+    let plane_dim = props.hardware.plane_size_max as usize;
+    Some((client, plane_dim * 2))
+}
+
+fn assert_swiglu_with_amax(
+    element: ElemType,
+    values: Vec<f32>,
+    valid_rows: usize,
+    valid_cols: usize,
+) {
+    use cubecl::ir::{ElemType, FloatKind};
+
+    let Some((client, units)) = amax_test_client() else {
+        return;
+    };
     let case = RegionSwigluLaunch {
-        element: F32,
+        element,
         rows: 16,
         columns: 16,
         cubes: (2, 2),
@@ -131,12 +144,53 @@ fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
         width: 4,
         units,
     };
-    let [total_rows, roles, total_cols] = case.input_shape(); // 32 x 2 x 32
-    let (valid_rows, valid_cols) = (21usize, 24usize);
+    let [total_rows, roles, total_cols] = case.input_shape();
+    let input = TestInput::builder(client.clone(), shape![total_rows, roles, total_cols])
+        .dtype(element)
+        .custom(values)
+        .generate_without_host_data();
+    let out = TestInput::builder(client.clone(), shape![total_rows, total_cols])
+        .dtype(element)
+        .zeros()
+        .generate_without_host_data();
+    let amax = TestInput::builder(client.clone(), shape![1])
+        .dtype(ElemType::Float(FloatKind::F32))
+        .zeros()
+        .generate_without_host_data();
+    // SAFETY: `amax` holds one 4-byte `f32` word.
+    let amax_arg = unsafe { BufferArg::from_raw_parts(amax.handle.clone(), 1) };
+    case.launch_with_amax(
+        &client,
+        input.binding().into_tensor_arg(),
+        out.clone().binding().into_tensor_arg(),
+        amax_arg,
+        valid_rows,
+        valid_cols,
+    )
+    .expect("launch_with_amax succeeds");
 
-    // Fill in-bound cells with small values and OOB cells (rows >= 21 or cols >= 24) with huge
-    // sentinels so any broken origin/masking immediately corrupts `amax`.
-    let mut data = vec![0.0f32; total_rows * roles * total_cols];
+    let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    let mut expected_max = 0.0f32;
+    for m in 0..valid_rows {
+        for j in 0..valid_cols {
+            expected_max = expected_max.max(out_host.get_f32(&[m, j]).abs());
+        }
+    }
+    let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
+    assert_eq!(
+        got.to_bits(),
+        expected_max.to_bits(),
+        "{element:?}: got {got} != expected {expected_max}"
+    );
+}
+
+fn overhanging_sentinel_data(
+    total_rows: usize,
+    total_cols: usize,
+    valid_rows: usize,
+    valid_cols: usize,
+) -> Vec<f32> {
+    let mut data = vec![0.0f32; total_rows * 2 * total_cols];
     for m in 0..total_rows {
         for j in 0..total_cols {
             let v = if m < valid_rows && j < valid_cols {
@@ -148,47 +202,27 @@ fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
             data[(m * 2 + 1) * total_cols + j] = v;
         }
     }
+    data
+}
 
-    for (label, values) in [
-        ("overhanging_with_oob_sentinels", data),
-        ("all_zero", vec![0.0f32; total_rows * roles * total_cols]),
-    ] {
-        let input = TestInput::builder(client.clone(), shape![total_rows, roles, total_cols])
-            .dtype(F32)
-            .custom(values)
-            .generate_without_host_data();
-        let out = TestInput::builder(client.clone(), shape![total_rows, total_cols])
-            .dtype(F32)
-            .zeros()
-            .generate_without_host_data();
-        let amax = TestInput::builder(client.clone(), shape![1])
-            .dtype(ElemType::Float(FloatKind::F32))
-            .zeros()
-            .generate_without_host_data();
-        // SAFETY: `amax` holds one 4-byte `f32` word.
-        let amax_arg = unsafe { BufferArg::from_raw_parts(amax.handle.clone(), 1) };
-        case.launch_with_amax(
-            &client,
-            input.binding().into_tensor_arg(),
-            out.clone().binding().into_tensor_arg(),
-            amax_arg,
-            valid_rows,
-            valid_cols,
-        )
-        .expect("launch_with_amax succeeds");
+/// Multi-cube `swiglu_with_amax` in `f32` excludes out-of-bounds sentinels past
+/// `[0..valid_rows, 0..valid_cols)`.
+#[test]
+fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f32() {
+    let data = overhanging_sentinel_data(32, 32, 21, 24);
+    assert_swiglu_with_amax(F32, data, 21, 24);
+}
 
-        let out_host = HostData::from_tensor_handle(&client, out, HostDataType::F32);
-        let mut expected_max = 0.0f32;
-        for m in 0..valid_rows {
-            for j in 0..valid_cols {
-                expected_max = expected_max.max(out_host.get_f32(&[m, j]).abs());
-            }
-        }
-        let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
-        assert_eq!(
-            got.to_bits(),
-            expected_max.to_bits(),
-            "{label}: got {got} != expected {expected_max}"
-        );
-    }
+/// Multi-cube `swiglu_with_amax` in `f16` widens magnitudes to `f32` before plane reduction
+/// and excludes out-of-bounds sentinels.
+#[test]
+fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f16() {
+    let data = overhanging_sentinel_data(32, 32, 21, 24);
+    assert_swiglu_with_amax(F16, data, 21, 24);
+}
+
+/// Multi-cube `swiglu_with_amax` leaves `amax[0]` at `0.0` on an all-zero box.
+#[test]
+fn cube_region_swiglu_with_amax_records_zero_on_all_zero_box() {
+    assert_swiglu_with_amax(F32, vec![0.0f32; 32 * 2 * 32], 21, 24);
 }

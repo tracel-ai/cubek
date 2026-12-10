@@ -27,26 +27,31 @@ const GATED_CALL_PREPARED: &str =
 /// Shared memory reserved for the 1-word cube-local `Atomic<u32>` reduction plus alignment.
 const AMAX_SHARED_BYTES: usize = 16;
 
-/// Declined when `GatedSink::SwigluAmax` is requested on a device without plane ops or `Atomic<u32>` max.
-const GATED_AMAX_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "fused SwiGLU amax requires plane operations and shared/global u32 atomic max",
+/// Declined when `GatedSink::SwigluAmax` is requested on a device without shared/global `Atomic<u32>` max.
+const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "fused SwiGLU amax requires shared and global u32 atomic max",
 };
 
 /// `silu(lhs · gate) ⊙ (lhs · up)` in one launch: the TMA-stored staged matmul over a weight in
 /// pairs, each cube's box, every role of its columns, drained whole into shared memory and gated
-/// there into the half.
+/// there into the half. When the call binds `amax` (`GatedSink::SwigluAmax`), each cube also
+/// atomically raises `amax[0]` to the largest finite magnitude written to `half`.
 ///
 /// # Assumptions
 ///
-/// The call's weight is laid in pairs (its tile order's roles are
-/// [`Pairs`](cubek_std::layout::ColumnRoles::Pairs)), and the half is `[rows, n / 2]` of the
-/// product's element.
+/// - The call's weight is laid in pairs (its tile order's roles are
+///   [`Pairs`](cubek_std::layout::ColumnRoles::Pairs)), and the half is `[rows, n / 2]` of the
+///   product's element.
+/// - When `call.amax` is `Some`, it holds at least one 4-byte aligned `f32`/`u32` word initialized
+///   to the bit-pattern of a non-negative `f32` (typically `0`) and is disjoint from `half`.
 ///
 /// # Guarantees
 ///
 /// It writes what the plain product into a buffer, then SwiGLU over that buffer, writes: each
 /// factor rounded to the product's element as the drain rounds it into the box, then gated in
-/// `f32`. It allocates nothing, and the gate|up product never reaches global memory.
+/// `f32`. When `call.amax` is `Some`, `amax[0]` is atomically raised to at least the largest finite
+/// magnitude written inside `half`. It allocates nothing, and the gate|up product never reaches
+/// global memory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedGatedProductRoutine;
 
@@ -77,17 +82,21 @@ impl CubeStagedGatedProductRoutine {
     ///
     /// # Assumptions
     ///
-    /// `blueprint` and `grid` come from [`prepare`](Routine::prepare) on `call`'s problem.
+    /// - `blueprint` and `grid` come from [`prepare`](Routine::prepare) on `call`'s problem.
+    /// - When `call.amax` is `Some`, `amax[0]` is initialized to a non-negative `f32` bit-pattern
+    ///   and disjoint from `half`.
     ///
     /// # Guarantees
     ///
-    /// It launches once and allocates nothing.
+    /// It launches once and allocates nothing. When `call.amax` is `Some`, `amax[0]` is atomically
+    /// raised to the largest finite magnitude written into `half`.
     ///
     /// # Errors
     ///
     /// A [`Broken`](Decline::Broken) decline before anything launches where the call does not
-    /// state the problem the blueprint was prepared on: its weight not laid in pairs, or its half
-    /// not the product's rows by one role's columns
+    /// state the problem the blueprint was prepared on: sink mismatch (`call.sink() != blueprint.mode`),
+    /// invalid `amax` ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), weight not
+    /// laid in pairs, half not the product's rows by one role's columns
     /// ([`GATED_HALF_MISSHAPEN`](cubek_matmul::kernels::GATED_HALF_MISSHAPEN)); where the
     /// blueprint was not prepared for the call's roles; and where a descriptor finds false what
     /// the preparation claimed.
@@ -158,6 +167,59 @@ impl CubeStagedGatedProductRoutine {
         });
         vectorization.width(out, |_| hw.load_values(element))
     }
+
+    /// Checks hardware support required by `GatedSink::SwigluAmax`.
+    fn check_amax_support(hw: &Hardware, sink: GatedSink) -> Result<(), Decline> {
+        if sink != GatedSink::SwigluAmax {
+            return Ok(());
+        }
+        Self::check_amax_plane_ops(hw)?;
+        Self::check_amax_atomics(hw)
+    }
+
+    fn check_amax_plane_ops(hw: &Hardware) -> Result<(), Decline> {
+        if !hw.properties.features.plane.contains(Plane::Ops) {
+            return Err(Decline::PlanesUnavailable);
+        }
+        Ok(())
+    }
+
+    fn check_amax_atomics(hw: &Hardware) -> Result<(), Decline> {
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        let has_global_max = hw
+            .properties
+            .atomic_type_usage(u32_atomic)
+            .contains(AtomicUsage::MinMax);
+        let has_shared_max = hw
+            .properties
+            .shared_atomic_type_usage(u32_atomic)
+            .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax);
+        if !has_global_max || !has_shared_max {
+            return Err(GATED_AMAX_ATOMIC_UNSUPPORTED);
+        }
+        Ok(())
+    }
+
+    /// Reserves shared memory for `GatedSink::SwigluAmax`'s cube-local `Atomic<u32>` reduction.
+    fn reserve_amax_shared_memory(
+        hw: &Hardware,
+        sink: GatedSink,
+        grid: &mut Grid,
+    ) -> Result<(), Decline> {
+        if sink != GatedSink::SwigluAmax {
+            return Ok(());
+        }
+        let needed = grid.shared_memory.saturating_add(AMAX_SHARED_BYTES);
+        let available = hw.shared_memory_budget();
+        if needed > available {
+            return Err(Decline::SharedMemoryPastDevice {
+                bytes: needed,
+                most: available,
+            });
+        }
+        grid.shared_memory = needed;
+        Ok(())
+    }
 }
 
 impl Routine for CubeStagedGatedProductRoutine {
@@ -197,36 +259,13 @@ impl Routine for CubeStagedGatedProductRoutine {
         problem: &GatedProductProblem,
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
-        if problem.sink == GatedSink::SwigluAmax {
-            let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-            let has_plane_ops = hw.properties.features.plane.contains(Plane::Ops);
-            let has_global_max = hw
-                .properties
-                .atomic_type_usage(u32_atomic)
-                .contains(AtomicUsage::MinMax);
-            let has_shared_max = hw
-                .properties
-                .shared_atomic_type_usage(u32_atomic)
-                .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax);
-            if !has_plane_ops || !has_global_max || !has_shared_max {
-                return Err(GATED_AMAX_UNSUPPORTED);
-            }
-        }
-        let (mut product, grid) = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+        Self::check_amax_support(hw, problem.sink)?;
+        let (mut product, mut grid) = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
             hw,
             &problem.product,
             &settings.product,
         )?;
-        if problem.sink == GatedSink::SwigluAmax {
-            let needed = grid.shared_memory.saturating_add(AMAX_SHARED_BYTES);
-            let available = hw.shared_memory_budget();
-            if needed > available {
-                return Err(Decline::SharedMemoryPastDevice {
-                    bytes: needed,
-                    most: available,
-                });
-            }
-        }
+        Self::reserve_amax_shared_memory(hw, problem.sink, &mut grid)?;
         product.widths.out = Self::half_width(hw, problem, &product);
         let sink = CubeRegionSwigluMicrokernel::new(problem.product.elements.out);
         Ok((
@@ -304,18 +343,87 @@ mod tests {
         }
     }
 
-    /// A device without plane ops declines `GatedSink::SwigluAmax` as `Unsupported`.
-    #[test]
-    fn fused_amax_declines_without_plane_ops() {
+    fn gated_problem(hw: &Hardware, sink: GatedSink) -> GatedProductProblem {
+        use cubecl::tile::Dimension;
+        use cubek_matmul::kernels::select::packed::nvfp4_scheme;
+        use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+        use cubek_std::matmul_dimensions::{K, M, N};
+
         let f16 = ElemType::Float(FloatKind::F16);
-        let problem = GatedProductProblem {
-            product: MatmulRoutineProblem::dense(37, 2 * 96, 256, f16).in_roles(ColumnRoles::Pairs),
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let packing = |scheme: cubecl::quant::scheme::QuantScheme,
+                       dimensions: [Dimension; 2],
+                       order: TileOrder,
+                       across| Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions)
+                .and_then(|operand| {
+                    operand.in_tile_order(
+                        order,
+                        across,
+                        hw.load_values(ElemType::UInt(UIntKind::U32)),
+                    )
+                })
+                .expect("NVFP4 reads in tile order"),
+            scheme,
+        };
+        let tile = Some(MatmulStoredTile {
+            rows: 8,
+            columns: 128,
+        });
+        let product = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: tile,
+                rhs: tile,
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                37,
+                2 * 96,
+                512,
+                f16,
+                MatmulOperands {
+                    lhs: Some(packing(nvfp4_scheme(), [M, K], order, M)),
+                    rhs: Some(packing(
+                        tile_order::nvfp4_scheme(),
+                        [K, N],
+                        order.in_roles(ColumnRoles::Pairs),
+                        N,
+                    )),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs);
+        GatedProductProblem {
+            product,
             half_alignment: ElemAlignment::dense_rows(96),
             half_start_bytes: 0,
-            sink: GatedSink::SwigluAmax,
-        };
-        let mut hw = devices::rtx_pro_6000();
+            sink,
+        }
+    }
+
+    fn rtx_pro_6000_for_amax() -> Hardware {
+        let mut hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        let props = std::sync::Arc::make_mut(&mut hw.properties);
+        props.register_atomic_type_usage(u32_atomic, AtomicUsage::LoadStore | AtomicUsage::MinMax);
+        props.register_shared_atomic_type_usage(
+            u32_atomic,
+            AtomicUsage::LoadStore | AtomicUsage::MinMax,
+        );
+        hw
+    }
+
+    /// A device without plane ops declines `GatedSink::SwigluAmax` with `PlanesUnavailable`.
+    #[test]
+    fn fused_amax_declines_without_plane_ops() {
+        let mut hw = rtx_pro_6000_for_amax();
+        let problem = gated_problem(&hw, GatedSink::SwigluAmax);
         let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
         std::sync::Arc::make_mut(&mut hw.properties)
             .features
             .plane
@@ -323,7 +431,146 @@ mod tests {
         for settings in settings {
             let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
                 .expect_err("a device without plane ops should decline SwigluAmax");
-            assert!(!decline.is_broken(), "{settings}: {decline:?}");
+            assert_eq!(decline, Decline::PlanesUnavailable, "{settings}");
         }
+    }
+
+    /// A device without global `Atomic<u32>` max declines `GatedSink::SwigluAmax` as `Unserved`.
+    #[test]
+    fn fused_amax_declines_without_global_u32_atomic_max() {
+        let mut hw = rtx_pro_6000_for_amax();
+        let problem = gated_problem(&hw, GatedSink::SwigluAmax);
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        if let Some(usage) = std::sync::Arc::make_mut(&mut hw.properties)
+            .features
+            .types
+            .atomic
+            .get_mut(&u32_atomic)
+        {
+            usage.remove(AtomicUsage::MinMax);
+        }
+        for settings in settings {
+            let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
+                .expect_err("missing global u32 atomic max should decline SwigluAmax");
+            assert_eq!(decline, GATED_AMAX_ATOMIC_UNSUPPORTED, "{settings}");
+        }
+    }
+
+    /// A device without shared `Atomic<u32>` max declines `GatedSink::SwigluAmax` as `Unserved`.
+    #[test]
+    fn fused_amax_declines_without_shared_u32_atomic_max() {
+        let mut hw = rtx_pro_6000_for_amax();
+        let problem = gated_problem(&hw, GatedSink::SwigluAmax);
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        if let Some(usage) = std::sync::Arc::make_mut(&mut hw.properties)
+            .features
+            .types
+            .shared_atomic
+            .get_mut(&u32_atomic)
+        {
+            usage.remove(AtomicUsage::MinMax);
+        }
+        for settings in settings {
+            let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
+                .expect_err("missing shared u32 atomic max should decline SwigluAmax");
+            assert_eq!(decline, GATED_AMAX_ATOMIC_UNSUPPORTED, "{settings}");
+        }
+    }
+
+    /// `prepare` accounts for `AMAX_SHARED_BYTES` in `grid.shared_memory` and declines with
+    /// `SharedMemoryPastDevice` when that addition exceeds the device budget.
+    #[test]
+    fn fused_amax_reserves_shared_memory_and_declines_past_budget() {
+        let hw = rtx_pro_6000_for_amax();
+        let plain_problem = gated_problem(&hw, GatedSink::Swiglu);
+        let amax_problem = gated_problem(&hw, GatedSink::SwigluAmax);
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        let (setting, plain_grid) = settings
+            .into_iter()
+            .find_map(|s| {
+                CubeStagedGatedProductRoutine::prepare(&hw, &plain_problem, &s)
+                    .ok()
+                    .map(|(_, g)| (s, g))
+            })
+            .expect("RTX PRO 6000 admits at least one gated setting");
+
+        let (_, amax_grid) = CubeStagedGatedProductRoutine::prepare(&hw, &amax_problem, &setting)
+            .expect("SwigluAmax should prepare on RTX PRO 6000");
+        assert_eq!(
+            amax_grid.shared_memory,
+            plain_grid.shared_memory + AMAX_SHARED_BYTES
+        );
+
+        let mut tight_hw = hw.clone();
+        std::sync::Arc::make_mut(&mut tight_hw.properties)
+            .hardware
+            .max_shared_memory_size = plain_grid.shared_memory;
+        let decline = CubeStagedGatedProductRoutine::prepare(&tight_hw, &amax_problem, &setting)
+            .expect_err("budget equal to plain shared_memory should decline SwigluAmax");
+        assert!(
+            matches!(decline, Decline::SharedMemoryPastDevice { .. }),
+            "{decline:?}"
+        );
+    }
+
+    /// `launch` declines with `Broken` when `call.sink()` does not match `blueprint.mode`.
+    #[test]
+    fn launch_declines_sink_mismatch_as_broken() {
+        use cubecl::CubeTuneId;
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::zspace::metadata::Metadata;
+        use cubecl::zspace::{Shape, Strides};
+        use cubek_matmul::kernels::plan::{MatmulCall, MatmulCallInput};
+        use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+
+        let hw = rtx_pro_6000_for_amax();
+        let amax_problem = gated_problem(&hw, GatedSink::SwigluAmax);
+        let (blueprint, grid) = CubeStagedGatedProductRoutine::settings(&hw)
+            .into_iter()
+            .find_map(|s| CubeStagedGatedProductRoutine::prepare(&hw, &amax_problem, &s).ok())
+            .expect("RTX PRO 6000 admits SwigluAmax");
+
+        let client = cubecl::test_device().client();
+        let dummy = |shape: [usize; 2]| {
+            let handle = client.empty(shape[0] * shape[1] * 2);
+            TensorHandle::new(
+                handle,
+                Shape::from(shape),
+                Strides::from([shape[1], 1]),
+                ElemType::Float(FloatKind::F16),
+            )
+        };
+        let lhs_handle = dummy([37, 256]);
+        let rhs_handle = dummy([256, 192]);
+        let half_handle = dummy([37, 96]);
+        let call = GatedProductCall {
+            product: MatmulCall {
+                hw: Hardware::from_client(&client),
+                client: client.clone(),
+                tune_id: CubeTuneId::new(&client, &cubecl::test_device()),
+                lhs: MatmulCallInput {
+                    tensor: StoredTensor::plain(PlainTensor::of_handle(lhs_handle)),
+                    meta: Metadata::new(Shape::from([37, 256]), Strides::from([256, 1])),
+                    framework_dequantize: None,
+                },
+                rhs: MatmulCallInput {
+                    tensor: StoredTensor::plain(PlainTensor::of_handle(rhs_handle)),
+                    meta: Metadata::new(Shape::from([256, 192]), Strides::from([192, 1])),
+                    framework_dequantize: None,
+                },
+                out: ElemType::Float(FloatKind::F16),
+                destination: None,
+            },
+            half: half_handle,
+            amax: None, // Swiglu call vs SwigluAmax blueprint!
+        };
+        let decline = CubeStagedGatedProductRoutine
+            .launch(&call, blueprint, grid)
+            .expect_err("sink mismatch should decline");
+        assert!(decline.is_broken(), "{decline:?}");
     }
 }

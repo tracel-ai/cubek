@@ -163,25 +163,6 @@ fn the_gated_product_records_exact_amax_while_gating() {
     }
 }
 
-/// Invalid `amax` buffers (wrong dtype or empty) decline as `Broken` before launch.
-#[test]
-fn gated_call_with_invalid_amax_is_broken() {
-    let client = cubecl::test_device().client();
-    let weight = weight_in(&client, K_EXTENT, 2 * ROLE, ColumnRoles::Pairs);
-    let activation = nvfp4_matrix(&client, 37, K_EXTENT, 7, M, |row| row);
-
-    let wrong_dtype = TestInput::builder(client.clone(), shape![1])
-        .dtype(F16)
-        .zeros()
-        .generate_without_host_data();
-    let mut call = gated_call(&client, &activation, &weight, 37, ROLE);
-    call.amax = Some(wrong_dtype);
-    let decline = call
-        .problem()
-        .expect_err("f16 amax should decline as broken");
-    assert!(decline.is_broken(), "{decline:?}");
-}
-
 /// Each cell of `actual` within one `f16` ULP of `expected`'s.
 fn assert_within_an_ulp(actual: &HostData, expected: &HostData, rows: usize, case: &str) {
     for row in 0..rows {

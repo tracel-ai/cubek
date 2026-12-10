@@ -46,21 +46,7 @@ impl RegionSwigluLaunch {
     ///
     /// Why the tile DSL cannot bind the launch.
     pub fn launch(&self, client: &Client, input: TensorArg, out: TensorArg) -> Result<(), Decline> {
-        let [rows, roles, columns] = self.input_shape();
-        let space = Space::new(&[(M, rows), (S, roles), (N, columns)]);
-        let region = [(M, self.rows), (S, roles), (N, self.columns)];
-        let partitioning =
-            Partitioning::new(space.clone(), Levels::leaf(&region).cubes(&[M, N]).build());
-        let grid = Grid::Stated {
-            cube_count: partitioning.cube_count(),
-            cube_dim: partitioning.cube_dim(self.units as u32),
-        };
-        let launcher = Launcher::new(client, partitioning, &space, grid)?;
-        let microkernel = CubeRegionSwigluMicrokernel::new(self.element);
-        let (input_width, shared) = match self.input {
-            RegionSwigluInput::Global { width } => (width, false),
-            RegionSwigluInput::Shared => (1, true),
-        };
+        let (launcher, microkernel, input_width, shared) = self.prepare_launcher(client)?;
         // SAFETY: both operands are bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles and the shared box it copies into.
         unsafe {
@@ -86,6 +72,10 @@ impl RegionSwigluLaunch {
 
     /// As [`launch`](Self::launch), additionally recording the largest magnitude written inside
     /// `[0..valid_rows, 0..valid_cols)` into `amax[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Why the tile DSL cannot bind the launch.
     pub fn launch_with_amax(
         &self,
         client: &Client,
@@ -95,21 +85,7 @@ impl RegionSwigluLaunch {
         valid_rows: usize,
         valid_cols: usize,
     ) -> Result<(), Decline> {
-        let [rows, roles, columns] = self.input_shape();
-        let space = Space::new(&[(M, rows), (S, roles), (N, columns)]);
-        let region = [(M, self.rows), (S, roles), (N, self.columns)];
-        let partitioning =
-            Partitioning::new(space.clone(), Levels::leaf(&region).cubes(&[M, N]).build());
-        let grid = Grid::Stated {
-            cube_count: partitioning.cube_count(),
-            cube_dim: partitioning.cube_dim(self.units as u32),
-        };
-        let launcher = Launcher::new(client, partitioning, &space, grid)?;
-        let microkernel = CubeRegionSwigluMicrokernel::new(self.element);
-        let (input_width, shared) = match self.input {
-            RegionSwigluInput::Global { width } => (width, false),
-            RegionSwigluInput::Shared => (1, true),
-        };
+        let (launcher, microkernel, input_width, shared) = self.prepare_launcher(client)?;
         // SAFETY: `input` and `out` are bound through `launcher`, and `amax` holds one 32-bit
         // atomic word.
         unsafe {
@@ -136,6 +112,30 @@ impl RegionSwigluLaunch {
             );
         }
         Ok(())
+    }
+}
+
+impl RegionSwigluLaunch {
+    fn prepare_launcher(
+        &self,
+        client: &Client,
+    ) -> Result<(Launcher, CubeRegionSwigluMicrokernel, usize, bool), Decline> {
+        let [rows, roles, columns] = self.input_shape();
+        let space = Space::new(&[(M, rows), (S, roles), (N, columns)]);
+        let region = [(M, self.rows), (S, roles), (N, self.columns)];
+        let partitioning =
+            Partitioning::new(space.clone(), Levels::leaf(&region).cubes(&[M, N]).build());
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: partitioning.cube_dim(self.units as u32),
+        };
+        let launcher = Launcher::new(client, partitioning, &space, grid)?;
+        let microkernel = CubeRegionSwigluMicrokernel::new(self.element);
+        let (input_width, shared) = match self.input {
+            RegionSwigluInput::Global { width } => (width, false),
+            RegionSwigluInput::Shared => (1, true),
+        };
+        Ok((launcher, microkernel, input_width, shared))
     }
 }
 
@@ -181,10 +181,21 @@ fn cube_region_swiglu_kernel<E: Float>(
     }
 }
 
+/// Each cube's Region of the input gated into the output while atomically raising `amax[0]` to
+/// the largest magnitude written inside `[0..valid_rows, 0..valid_cols)`.
+///
+/// - `input`: the box `[rows, 2, columns]` of gate and up values.
+/// - `out`: the output `[rows, columns]`.
+/// - `amax`: 1-word `Atomic<u32>` holding the non-negative `f32` bit-pattern of the running max.
+/// - `valid_rows`, `valid_cols`: logical output extents past which cells are excluded from `amax`.
+/// - `partitioning`: the cubes over `input` and `out`.
+/// - `microkernel`: the region SwiGLU microkernel.
+/// - `box_rows`, `box_cols`: rows and columns one cube's box covers.
+/// - `shared`: whether each cube stages `input` into a shared-memory box first.
+/// - `_element`: the output element the kernel is compiled for.
 #[allow(
     clippy::extra_unused_type_parameters,
-    clippy::too_many_arguments,
-    reason = "test harness for CubeRegionSwigluMicrokernel::swiglu_with_amax"
+    reason = "the element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
 fn cube_region_swiglu_with_amax_kernel<E: Float>(
