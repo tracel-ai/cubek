@@ -107,13 +107,13 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     /// - `keys.per_tensor_scale()` was already passed as `key_scale` to
     ///   [`PlaneShuffleAttention::open`].
     /// - When `!checked`, every key in `plane` is `< visible.attended`, in bounds of `keys` and
-    ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane, and
-    ///   `visible` holds no distance bias.
+    ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane.
     ///
     /// # Guarantees
     ///
     /// - When `checked`, keys not seen by a query row contribute zero weight and do not affect
-    ///   that row's running max or sum, and every seen score takes its distance bias.
+    ///   that row's running max or sum.
+    /// - Every seen score takes its distance bias.
     /// - Applies `values.per_tensor_scale()` to every weighted value accumulation without scaling
     ///   each row's running maximum or softmax denominator.
     pub fn step<K: StepReads<N>, L: StepReads<N>>(
@@ -185,7 +185,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
             // A statement, not an expression: the scores are an array the cube macro updates in
             // place.
-            if comptime!(checked && visible.distance.is_some()) {
+            if comptime!(visible.distance.is_some()) {
                 add_distance_bias::<EA>(
                     &mut scores,
                     visible,

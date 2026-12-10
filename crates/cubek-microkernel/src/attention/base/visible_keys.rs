@@ -165,29 +165,33 @@ impl VisibleKeys {
     }
 
     /// The biases a walk over `region`'s keys sums its steps' scores with, over `partitioning`'s
-    /// heads, queries and keys ([`StepBias`]): none on a step whose every key every query of
-    /// `region` sees, the visibility's on any other.
+    /// heads, queries and keys ([`StepBias`]): on a step whose every key every query of `region`
+    /// sees, none, or the visibility's where a distance bias gives the seen keys one; the
+    /// visibility's on any other.
     pub fn step_bias<E: Numeric>(&self, partitioning: &Partitioning, region: &Region) -> StepBias {
+        let masked = self.bias::<E>(partitioning);
+        let unmasked = if comptime!(self.distance.is_some()) {
+            masked.clone()
+        } else {
+            Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
+                .tile_in::<E>(partitioning)
+        };
         StepBias {
-            masked: self.bias::<E>(partitioning),
-            unmasked: Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
-                .tile_in::<E>(partitioning),
+            masked,
+            unmasked,
             seen_by_all: self.seen_by_all(region),
         }
     }
 
     /// Keys from the first that every query of `region` sees: the attended keys, under a causal
     /// visibility those before the first query's own position too. None under a window or a mask,
-    /// which hide keys a count from the first does not say, nor under a distance bias, which every
-    /// seen score reads.
+    /// which hide keys a count from the first does not say.
     pub fn seen_by_all(&self, region: &Region) -> usize {
         // Query `q` sees key `s` where `s + queries ≤ q + queries_end`: the region's first query
         // sees below its reach.
         let reach = region.origin(Q) + 1 + self.queries_end as usize;
         let mut seen = self.seen_below(reach);
-        if comptime!(
-            self.visibility.window().is_some() || self.mask.is_some() || self.distance.is_some()
-        ) {
+        if comptime!(self.visibility.window().is_some() || self.mask.is_some()) {
             seen = 0;
         }
         seen
@@ -430,9 +434,9 @@ impl Reads for VisibleKeysExpand {
 /// The biases of a walk's steps ([`VisibleKeys::step_bias`]): a step that lies within the first
 /// `seen_by_all` keys, which every query of the walk's region sees, sums its scores with
 /// `unmasked`, zero everywhere, which the softmax takes as no bias ([`Procedural::zero`]): the max
-/// over the raw scores, scaled once a row, and each cell's exponential one multiply-add. Any other
-/// with `masked`, the visibility's, read at each cell. The unmasked steps of a walk in key order
-/// come first ([`unmasked_steps`](Self::unmasked_steps)).
+/// over the raw scores, scaled once a row, and each cell's exponential one multiply-add; under a
+/// distance bias, `masked` itself. Any other with `masked`, the visibility's, read at each cell.
+/// The unmasked steps of a walk in key order come first ([`unmasked_steps`](Self::unmasked_steps)).
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,
