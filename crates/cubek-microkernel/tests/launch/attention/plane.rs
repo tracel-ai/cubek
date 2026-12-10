@@ -215,7 +215,6 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &plane,
             &o.at(&plane),
             &lse.clone().map(|lse| lse.at(&plane)),
-            &ComptimeOption::new_None(),
             &q.at(&plane),
             &k.at(&plane),
             &v.at(&plane),

@@ -57,8 +57,7 @@ pub fn unit_attention_microkernel<EA: Float>(
     #[comptime]
     match sinks {
         ComptimeOption::Some(sinks) => {
-            sum.along(DV)
-                .mul(&softmax.recip_l_with_sinks(bias, sinks));
+            sum.along(DV).mul(&softmax.recip_l_with_sinks(bias, sinks));
         }
         ComptimeOption::None => {
             sum.along(DV).mul(&softmax.recip_l());

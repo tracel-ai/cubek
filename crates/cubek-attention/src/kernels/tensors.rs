@@ -146,7 +146,8 @@ pub struct AttentionTensors {
     /// over the caller's buffer as the query is ([`with_distance_bias`](Self::with_distance_bias)).
     distance_bias: Option<PlainTensor>,
     /// The logit each query takes in once with no value, `[b, kv, g, q]` in the sum's element
-    /// over the caller's buffer ([`with_sinks`](Self::with_sinks)).
+    /// over the caller's buffer, or over its copy where it held another element
+    /// ([`with_sinks`](Self::with_sinks)).
     sinks: Option<PlainTensor>,
 }
 
@@ -440,8 +441,8 @@ impl AttentionTensors {
     ///
     /// - With `m` the max, `l` the sum and `o` the unnormalized output of a query's scores, and
     ///   `s` its logit, the query writes `o · e^(m − m') / (l · e^(m − m') + e^(s − m'))` with
-    ///   `m' = max(m, s)`. A logit of `-1e4` leaves the output as it is without one, and one of
-    ///   `+1e4` writes zero.
+    ///   `m' = max(m, s)`. A logit far below every score leaves the output as it is without one,
+    ///   and one far above every score writes zero.
     /// - A query that sees no key writes zero.
     /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) counts the logit, a query that
     ///   sees no key holding it, and no backward pass takes the logit's own gradient.

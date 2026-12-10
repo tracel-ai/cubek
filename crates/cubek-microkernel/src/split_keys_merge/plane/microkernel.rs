@@ -189,6 +189,10 @@ fn merge_strided_rows<EA: Float, E: Float, N: Size>(
 
 /// Merge a single query row `r` of `slot_box` across `0..active_splits`, take in its logit where
 /// there are `sinks`, write its normalized output into `out`, and return its logsumexp.
+#[allow(
+    clippy::clone_on_copy,
+    reason = "the cube macro expands no dereference of a comptime option, only its clone"
+)]
 #[cube]
 fn merge_query_row<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,

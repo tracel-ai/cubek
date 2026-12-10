@@ -12,12 +12,11 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 /// keys and values from tiles, leaving its partial in its slot, then counting itself in at the
 /// box, the last merging it ([`hypercube_split_keys_merge_microkernel()`]), with each query's
 /// logsumexp where the launch binds one, and its logit taken in once where the launch binds
-/// sinks: no partial takes it. Each operand is read in its own element and widened into
-/// the sum, `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in
-/// `EO`.
+/// sinks: no partial takes it. Each operand is read in its own element and widened into the sum,
+/// `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `queries`, `keys`,
-///   `scale`: as `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `queries`,
+///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
 /// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
 ///   slot for every cube sharing its box

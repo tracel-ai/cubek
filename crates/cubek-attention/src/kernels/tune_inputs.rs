@@ -266,8 +266,8 @@ impl AttentionTuneInputs {
     }
 
     /// The key of this call's heads, elements and scoring, `queries` positions over `keys`, each at
-    /// its bucket. The key leaves a distance bias and sinks out because every routine serves them, so
-    /// a winner tuned without them still runs.
+    /// its bucket. The key leaves a distance bias and sinks out because every routine serves them,
+    /// so a winner tuned without them still runs.
     fn key_of(&self, queries: usize, keys: usize) -> AttentionKey {
         let (heads, head_dim) = self.heads_and_dim();
         AttentionKey::new(

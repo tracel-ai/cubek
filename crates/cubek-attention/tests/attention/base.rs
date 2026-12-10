@@ -73,6 +73,19 @@ pub(crate) struct AttentionCase {
 pub(crate) struct SinkRows {
     pub per_head: bool,
     pub logit: fn([usize; 3]) -> f32,
+    /// The element the logits are uploaded in: one other than `f32` is converted at binding.
+    pub stored: FloatKind,
+}
+
+impl SinkRows {
+    /// The logit of `row` as the device holds it, rounded to the element it is stored in.
+    fn at(&self, row: [usize; 3]) -> f32 {
+        let logit = (self.logit)(row);
+        match self.stored {
+            FloatKind::F32 => logit,
+            _ => f16::from_f32(logit).to_f32(),
+        }
+    }
 }
 
 /// Logits that differ from row to row and head to head, and lie where the scores do, a few tenths
@@ -81,24 +94,29 @@ pub(crate) struct SinkRows {
 pub(crate) const SINK_LOGITS: SinkRows = SinkRows {
     per_head: false,
     logit: AttentionCase::sink_ramp,
+    stored: FloatKind::F32,
 };
 
-/// One logit a head, which differs from head to head.
+/// One logit a head, which differs from head to head, stored in `f16` so the binding converts it
+/// and keeps its stride of zero.
 pub(crate) const SINK_LOGITS_PER_HEAD: SinkRows = SinkRows {
     per_head: true,
     logit: AttentionCase::sink_ramp,
+    stored: FloatKind::F16,
 };
 
 /// A logit far under every score, which leaves every output as it is without one.
 pub(crate) const SINK_LOGITS_NEGLIGIBLE: SinkRows = SinkRows {
     per_head: false,
     logit: AttentionCase::negligible_sink,
+    stored: FloatKind::F32,
 };
 
 /// A logit far over every score, which takes the whole row's weight and leaves zeros.
 pub(crate) const SINK_LOGITS_DOMINANT: SinkRows = SinkRows {
     per_head: false,
     logit: AttentionCase::dominant_sink,
+    stored: FloatKind::F32,
 };
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
@@ -752,7 +770,7 @@ impl AttentionCase {
                 true => [0, h, 0],
                 false => [b, h, i],
             };
-            (rows.logit)(row) as f64
+            rows.at(row) as f64
         })
     }
 
@@ -764,7 +782,7 @@ impl AttentionCase {
         upload: &impl Fn(Vec<f32>, Shape, ElemType) -> PlainTensor,
     ) -> PlainTensor {
         let (cells, held) = self.sink_cells(rows);
-        let logits = upload(cells, Shape::new(held), f32::elem_type_native());
+        let logits = upload(cells, Shape::new(held), ElemType::Float(rows.stored));
         match rows.per_head {
             true => logits.viewed(Metadata::new(
                 [self.batch, self.heads, self.seq_q],
@@ -784,7 +802,7 @@ impl AttentionCase {
         for b in 0..batch {
             for h in 0..self.heads {
                 for i in 0..queries {
-                    cells.push((rows.logit)([b, h, i]));
+                    cells.push(rows.at([b, h, i]));
                 }
             }
         }
