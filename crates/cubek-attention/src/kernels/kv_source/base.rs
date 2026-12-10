@@ -82,8 +82,9 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
 ///   one scale over all its keys or all its values;
 /// - where a position lies, the [`pages`](Self::pages): along each sequence's own positions, or in
 ///   pools of pages a table names;
-/// - which positions a sequence reads, the [`blocks`](Self::blocks): every attended one, or the
-///   blocks of consecutive positions its list names.
+/// - which positions a sequence reads, the [`KvPages`] too: every attended one, or the blocks of
+///   consecutive positions its list names, which a conversion reads as pages of one block each
+///   ([`read_as_block_pages`](Self::read_as_block_pages)).
 ///
 /// A source only says how a tile of positions `[p, p + T)` of sequence `b` and key head `h` is
 /// loaded: the attention gives the same answer wherever the pages break, so neither the pages nor
@@ -91,20 +92,34 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
 #[derive(Debug, Clone)]
 pub struct KvSource {
     pub cache: AttentionCache,
-    /// The `u32` table `[b, pages_per_sequence]` naming each sequence's pages in order: sequence
-    /// `b`'s position `s` lies in page `pages[b, s / page_size]`, and the cache's buffers are pools
-    /// of pages, `[pages, kv, page_size, ·]`, a packed cache's words, norms and residual lengths
-    /// alike. `None` where the buffers are `[b, kv, s, ·]`.
-    pub pages: Option<PlainTensor>,
-    /// The blocks each sequence reads, in order. `None` where a sequence reads every position its
-    /// length attends.
-    pub blocks: Option<KeyBlocks>,
-    /// Whether the keys are the listed blocks read as pages of one block each
-    /// ([`read_as_block_pages`](Self::read_as_block_pages)): a key's index is then its slot in the
-    /// list, not its position.
-    pub keys_listed: bool,
+    /// Where the positions lie, and which of them a sequence reads.
+    pub pages: KvPages,
     /// The scale each side of a float cache is stored under.
     pub scales: CacheScales,
+}
+
+/// Where a source's positions lie and which of them its sequences read.
+#[derive(Debug, Clone)]
+pub enum KvPages {
+    /// Keys lie at their positions, and a key's index is its position.
+    ByPosition {
+        /// The `u32` table `[b, pages_per_sequence]` naming each sequence's pages in order:
+        /// sequence `b`'s position `s` lies in page `pages[b, s / page_size]`, and the cache's
+        /// buffers are pools of pages, `[pages, kv, page_size, ·]`, a packed cache's words, norms
+        /// and residual lengths alike. `None` where the buffers are `[b, kv, s, ·]`.
+        pages: Option<PlainTensor>,
+        /// The blocks each sequence reads, in order. `None` where a sequence reads every position
+        /// its length attends.
+        blocks: Option<KeyBlocks>,
+    },
+    /// Keys are the listed blocks read as pages of one block each
+    /// ([`read_as_block_pages`](KvSource::read_as_block_pages)): a key's index is its slot in the
+    /// list, not its position.
+    Listed {
+        /// The `u32` table `[b, blocks]` naming each sequence's blocks as pages of the buffers
+        /// viewed as blocks, composed with the cache's own pages where it had them.
+        pages: PlainTensor,
+    },
 }
 
 /// The one scale each side of a float cache is stored under, over the whole tensor: the keys the
@@ -160,28 +175,38 @@ impl KvSource {
     pub fn new(cache: AttentionCache) -> Self {
         Self {
             cache,
-            pages: None,
-            blocks: None,
-            keys_listed: false,
+            pages: KvPages::ByPosition {
+                pages: None,
+                blocks: None,
+            },
             scales: CacheScales::default(),
         }
     }
 
     /// The same source, its buffers pools of pages named by `pages` ([`pages`](Self::pages)).
     pub fn paged(self, pages: PlainTensor) -> Self {
-        Self {
-            pages: Some(pages),
-            ..self
-        }
+        let pages = match self.pages {
+            KvPages::ByPosition { blocks, .. } => KvPages::ByPosition {
+                pages: Some(pages),
+                blocks,
+            },
+            KvPages::Listed { .. } => KvPages::Listed { pages },
+        };
+        Self { pages, ..self }
     }
 
     /// The same source, each sequence reading the blocks of `size` positions `table` lists
-    /// ([`blocks`](Self::blocks)).
+    /// ([`KvPages::ByPosition`]'s `blocks`). A source already read as block pages lists no
+    /// more.
     pub fn indexed(self, table: PlainTensor, size: NonZeroUsize) -> Self {
-        Self {
-            blocks: Some(KeyBlocks { table, size }),
-            ..self
-        }
+        let pages = match self.pages {
+            KvPages::ByPosition { pages, .. } => KvPages::ByPosition {
+                pages,
+                blocks: Some(KeyBlocks { table, size }),
+            },
+            listed @ KvPages::Listed { .. } => listed,
+        };
+        Self { pages, ..self }
     }
 
     /// The same source, each side of its float cache stored under its scale of `scales`
@@ -234,7 +259,11 @@ impl KvSource {
         visibility: AttentionVisibility,
     ) -> Result<Option<BlockPools>, Decline> {
         self.admit()?;
-        let Some(blocks) = &self.blocks else {
+        let KvPages::ByPosition {
+            blocks: Some(blocks),
+            ..
+        } = &self.pages
+        else {
             return Ok(None);
         };
         let AttentionCache::Float { key, value } = &self.cache else {
@@ -244,8 +273,7 @@ impl KvSource {
             return Err(INDEXED_VISIBILITY_UNREAD);
         }
         let sequences = self
-            .pages
-            .as_ref()
+            .page_table()
             .map_or(key.shape()[0], |pages| pages.shape()[0]);
         admit_table(&blocks.table, sequences)?;
         let key_pool = BlockPool::of(key, blocks.size)?;
@@ -267,20 +295,32 @@ impl KvSource {
         let Some(pools) = pools else {
             return self;
         };
-        let pages = self.pages.unwrap_or_else(|| {
+        let own = match self.pages {
+            KvPages::ByPosition { pages, .. } => pages,
+            KvPages::Listed { pages } => Some(pages),
+        };
+        let pages = own.unwrap_or_else(|| {
             let sequences = pools.key.page_count;
             let pages: Vec<u32> = (0..sequences as u32).collect();
             PlainTensor::of_u32s(client, &[sequences, 1], &pages)
         });
         Self {
-            pages: Some(pools.key.table(client, &pools.table, &pages)),
+            pages: KvPages::Listed {
+                pages: pools.key.table(client, &pools.table, &pages),
+            },
             cache: AttentionCache::Float {
                 key: pools.key.view,
                 value: pools.value.view,
             },
-            blocks: None,
-            keys_listed: true,
             scales: self.scales,
+        }
+    }
+
+    /// The table naming each sequence's pages, where the buffers are pools of pages.
+    pub(crate) fn page_table(&self) -> Option<&PlainTensor> {
+        match &self.pages {
+            KvPages::ByPosition { pages, .. } => pages.as_ref(),
+            KvPages::Listed { pages } => Some(pages),
         }
     }
 
@@ -294,7 +334,7 @@ impl KvSource {
             AttentionCache::Float { key, value } => Self::admit_float(key, value)?,
             AttentionCache::Packed(cache) => cache.admit()?,
         }
-        if let Some(pages) = &self.pages {
+        if let Some(pages) = self.page_table() {
             self.admit_pages(pages)?;
         }
         for scale in [&self.scales.key, &self.scales.value].into_iter().flatten() {
@@ -339,7 +379,7 @@ impl KvSource {
     ///
     /// [`PAGE_TABLE_UNREAD`] and [`CACHE_SEQUENCES_DISAGREE`].
     pub(crate) fn admit_sequences(&self, sequences: usize) -> Result<(), Decline> {
-        match &self.pages {
+        match self.page_table() {
             Some(pages) => admit_table(pages, sequences),
             None if self.rows()[0] == sequences => Ok(()),
             None => Err(CACHE_SEQUENCES_DISAGREE),
@@ -367,7 +407,7 @@ impl KvSource {
     /// Keys each sequence holds, attended or not: a pool's are its table's pages.
     pub(crate) fn seq_kv(&self) -> usize {
         let [_, positions] = self.rows();
-        match &self.pages {
+        match self.page_table() {
             Some(pages) => pages.shape()[1] * positions,
             None => positions,
         }
@@ -385,7 +425,7 @@ impl KvSource {
     /// cache is packed wherever it lies: its pages are its binding's, which reads them through the
     /// table as it decodes ([`PackedAttentionCache::bind`]).
     pub(crate) fn layout(&self) -> AttentionCacheLayout {
-        match (&self.cache, &self.pages) {
+        match (&self.cache, self.page_table()) {
             (AttentionCache::Packed(cache), _) => AttentionCacheLayout::Packed(cache.layout()),
             (AttentionCache::Float { .. }, None) => AttentionCacheLayout::Sequences,
             (AttentionCache::Float { key, .. }, Some(_)) => AttentionCacheLayout::Pages {
@@ -595,6 +635,51 @@ mod tests {
         let listed_packed =
             KvSource::new(AttentionCache::Packed(packed)).indexed(tensor(&[1, 2], u32), block(4));
         assert_eq!(attention(dense(), listed_packed), Some(INDEXED_KEYS_UNREAD));
+    }
+
+    /// A source by position reads the page table it was given and lists no keys; read as block
+    /// pages, it reads the table of its listed blocks, in pages of one block each, and lists keys.
+    #[test]
+    fn each_kind_of_pages_reads_its_own_table() {
+        let client: Client = cubecl::test_device().client();
+        let tensor = |shape: &[usize]| {
+            PlainTensor::of_handle(
+                TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                    .dtype(u32::elem_type_native())
+                    .zeros()
+                    .generate_without_host_data(),
+            )
+        };
+        let float = || {
+            let f32 = f32::elem_type_native();
+            let zeros = |shape: &[usize]| {
+                PlainTensor::of_handle(
+                    TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                        .dtype(f32)
+                        .zeros()
+                        .generate_without_host_data(),
+                )
+            };
+            KvSource::new(AttentionCache::Float {
+                key: zeros(&[1, 2, 16, 8]),
+                value: zeros(&[1, 2, 16, 8]),
+            })
+        };
+        let block = NonZeroUsize::new(4).unwrap();
+
+        let by_position = float().paged(tensor(&[1, 3]));
+        assert!(matches!(
+            by_position.pages,
+            KvPages::ByPosition { blocks: None, .. }
+        ));
+        assert_eq!(by_position.page_table().map(|t| t.shape()[1]), Some(3));
+
+        let listing = float().indexed(tensor(&[1, 2]), block);
+        let listed = listing
+            .read_as_block_pages(&client, AttentionVisibility::Attended)
+            .expect("blocks of a page");
+        assert!(matches!(listed.pages, KvPages::Listed { .. }));
+        assert_eq!(listed.page_table().map(|t| t.shape()[1]), Some(2));
     }
 
     /// Attention over listed blocks of keys reads what attention over the same keys gathered into a

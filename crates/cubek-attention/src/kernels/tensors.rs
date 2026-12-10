@@ -5,8 +5,8 @@ use crate::kernels::CACHE_SEQUENCES_DISAGREE;
 use crate::kernels::conversion::{converted, distinct_elements};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding, AttentionQueries,
-    AttentionRoutineProblem, AttentionScoring, KvSource, PackedAttentionCache, QueryDimension,
-    SCALED_PACKED_UNREAD, page_table,
+    AttentionRoutineProblem, AttentionScoring, KvPages, KvSource, PackedAttentionCache,
+    QueryDimension, SCALED_PACKED_UNREAD, page_table,
 };
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
@@ -393,7 +393,7 @@ impl AttentionTensors {
     /// over keys read through an index list; and [`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`] over
     /// several query positions under a visibility that is not causal.
     pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
-        if self.kv.keys_listed {
+        if matches!(self.kv.pages, KvPages::Listed { .. }) {
             return Err(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS);
         }
         if !self.scoring.visibility.is_causal() && self.dimension == QueryDimension::Positions {
@@ -678,7 +678,7 @@ impl AttentionTensors {
                 self.bind_float_cache(key, value, blueprint, &read_side)?
             }
             AttentionCache::Packed(cache) => {
-                AttentionCacheBinding::Packed(cache.bind(&launcher, self.kv.pages.as_ref())?)
+                AttentionCacheBinding::Packed(cache.bind(&launcher, self.kv.page_table())?)
             }
         };
         let out = runs(
@@ -1003,7 +1003,7 @@ impl AttentionTensors {
                 Some(scale) => arg.scales(per_tensor(scale, head)),
                 None => arg,
             };
-            match &self.kv.pages {
+            match self.kv.page_table() {
                 Some(pages) => arg
                     .indexed_covering(page_table(pages), Indexing::Coordinate(B))
                     .or_broken(ADMITTED_PLAN_RUNS),
