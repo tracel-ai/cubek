@@ -382,9 +382,8 @@ impl AttentionTensors {
     ///   positions and `queries` where they are the first; under any other, a single position at
     ///   the last attended key.
     /// - A key a query does not see takes no bias: it stays unseen.
-    ///
-    /// The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias, and no backward pass
-    /// takes it: a backward pass that reads that logsumexp computes wrong gradients.
+    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias, and no backward
+    ///   pass takes it: a backward pass that reads that logsumexp computes wrong gradients.
     ///
     /// # Errors
     ///
