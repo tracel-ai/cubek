@@ -28,6 +28,7 @@ use cubek_microkernel::matmul::cube::{
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
+use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
@@ -425,6 +426,11 @@ impl<'a> CubeStagedPlacement<'a> {
             None => float_blueprint(hw, problem, microkernel, partitioning, storage),
             Some(_) => blueprint_in_blocks(hw, problem, &item, microkernel, partitioning, storage),
         }?;
+        let decoded_ring = blueprint.microkernel.decoded_stage().is_some()
+            && blueprint.microkernel.pipelining.stage_count() > 1;
+        if problem.inputs.rhs.outer_spread == OuterScaleSpread::PerSlabRow && decoded_ring {
+            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
+        }
         Ok((blueprint, grid))
     }
 }
