@@ -1,5 +1,5 @@
 use super::kernel::cube_shuffle_attention_kernel;
-use crate::kernels::routines::cube::packed::{packed_max_q_blocks, packed_query_cube_count};
+use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
@@ -114,7 +114,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         }
         let item = problem.work_item();
         let microkernel = CubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let partitioning = AttentionPartitioning::new(
+        let mut partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.tiling(),
             microkernel.page_steps,
@@ -126,25 +126,35 @@ impl Routine for CubeShuffleAttentionRoutine {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
         };
-        let (cube_count, compact) = packed_query_cube_count(
+        let (cube_count, compact) = PackedQueryGrid::cube_count(
             hw,
             problem,
             microkernel.seq_q(),
             microkernel.heads,
             partitioning.as_tile().cube_count(),
         );
+        if compact {
+            partitioning = AttentionPartitioning::compact_packed_queries(
+                problem.space(),
+                microkernel.tiling(),
+                microkernel.page_steps,
+                settings.queries,
+            );
+        }
         let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = AttentionBlueprint::new(
-            hw,
-            problem,
-            microkernel,
-            partitioning,
-            vectorization,
-            storage,
-        )
-        .with_compact_packed_queries(compact);
+        let blueprint = AttentionBlueprint {
+            compact_packed_queries: compact,
+            ..AttentionBlueprint::new(
+                hw,
+                problem,
+                microkernel,
+                partitioning,
+                vectorization,
+                storage,
+            )
+        };
         // The plane shuffle lines every operand alike, and the kernel binds them at one width.
         let widths = &blueprint.widths;
         if [widths.key, widths.value, widths.out] != [widths.query; 3] {
@@ -162,9 +172,12 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         grid: Grid,
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
+        if blueprint.compact_packed_queries && binding.query_ends.is_none() {
+            return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
+        }
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
-        let max_q_blocks = packed_max_q_blocks(
+        let max_q_blocks = PackedQueryGrid::max_q_blocks(
             problem.seq_q,
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),

@@ -101,6 +101,16 @@ impl Grid {
     /// As [`new`](Self::new), spawning an explicit `cube_count` validated against `hw` instead of
     /// `partitioning.cube_count()` (for compact grids whose cubes route their own tiles).
     ///
+    /// # Assumptions
+    ///
+    /// - The kernel launched on this grid routes its cubes within `cube_count` so every active
+    ///   work item of `partitioning` is covered.
+    ///
+    /// # Guarantees
+    ///
+    /// - `launch.cube_count` and `launch.cube_dim` are validated against `hw`'s hardware limits,
+    ///   and `shared_memory` does not exceed `hw.shared_memory_budget()`.
+    ///
     /// # Errors
     ///
     /// As [`new`](Self::new).
@@ -160,5 +170,53 @@ impl From<&Grid> for KernelEstimate {
             staging: None,
             work: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices;
+    use cubecl::tile::{Dimension, Levels};
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    fn sample_partitioning() -> Partitioning {
+        let space = Space::new(&[(M, 64), (N, 64)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 16)]).cubes(&[M, N]).build();
+        Partitioning::new(space, levels)
+    }
+
+    #[test]
+    fn with_cube_count_accepts_valid_override() {
+        let hw = devices::rtx_pro_6000();
+        let partitioning = sample_partitioning();
+        let cube = CubeResources {
+            plane_width: 32,
+            shared_memory: 0,
+        };
+        let grid = Grid::with_cube_count(&hw, &partitioning, cube, CubeCount::Static(7, 2, 3))
+            .expect("valid cube count should be accepted");
+        assert_eq!(grid.cubes(), Some(42));
+    }
+
+    #[test]
+    fn with_cube_count_declines_cube_count_past_device_limit() {
+        let hw = devices::rtx_pro_6000();
+        let partitioning = sample_partitioning();
+        let cube = CubeResources {
+            plane_width: 32,
+            shared_memory: 0,
+        };
+        let (_, _, max_z) = hw.properties.hardware.max_cube_count;
+        let decline = Grid::with_cube_count(
+            &hw,
+            &partitioning,
+            cube,
+            CubeCount::Static(1, 1, max_z.saturating_add(1)),
+        )
+        .expect_err("Z past max_cube_count should decline");
+        assert!(!decline.is_broken(), "{decline:?}");
     }
 }

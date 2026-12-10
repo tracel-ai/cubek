@@ -25,7 +25,8 @@ pub struct AttentionBlueprint<M, SM = ()> {
     pub widths: AttentionOperands<usize>,
     /// How the routine lays out the shared memory its walk holds; `()` for one that holds none.
     pub shared_memory: SM,
-    /// Whether packed-query `(B, Q)` tiles are collapsed onto `CUBE_POS_X` with in-kernel routing.
+    /// Whether packed-query `(B, Q)` tiles are collapsed onto a compact tile axis with in-kernel
+    /// routing.
     pub compact_packed_queries: bool,
 }
 
@@ -91,11 +92,5 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             shared_memory,
             compact_packed_queries: false,
         }
-    }
-
-    /// Marks whether this launch uses the compact packed-query cube grid.
-    pub fn with_compact_packed_queries(mut self, compact: bool) -> Self {
-        self.compact_packed_queries = compact;
-        self
     }
 }
