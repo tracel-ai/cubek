@@ -1378,6 +1378,46 @@ mod tests {
     }
 
     #[test]
+    fn a_distance_bias_of_no_distance_declines() {
+        let table = zeros(&[1, 4, 3, 0], f32::elem_type_native());
+
+        let declined = attend_causal().with_distance_bias(table).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+    }
+
+    /// Queries end to end are a row of the table each: a table of a batch's queries is another shape.
+    #[test]
+    fn a_distance_bias_of_a_batch_over_packed_queries_declines() {
+        let client: Client = cubecl::test_device().client();
+        let f32 = f32::elem_type_native();
+        let queries = AttentionQueries::Packed {
+            query: zeros(&[2, 4, 8], f32),
+            ends: zeros(&[2], u32::elem_type_native()),
+            longest: 1,
+            lengths: one_length(),
+        };
+        let kv = KvSource::new(AttentionCache::Float {
+            key: zeros(&[2, 2, 4, 8], f32),
+            value: zeros(&[2, 2, 4, 8], f32),
+        });
+        let visibility = AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        };
+        let tensors = AttentionTensors::attention(
+            &client,
+            queries,
+            kv,
+            AttentionScoring::standard(visibility, 8),
+        )
+        .expect("an attention");
+
+        let declined = tensors.with_distance_bias(zeros(&[2, 4, 1, 5], f32)).err();
+
+        assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+    }
+
+    #[test]
     fn a_distance_bias_of_integers_declines() {
         let table = zeros(&[1, 4, 3, 5], u32::elem_type_native());
 
