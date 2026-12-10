@@ -32,35 +32,9 @@ pub struct HostAttention {
 impl HostAttention {
     /// The output, `val_dim` wide, of `query` over the keys `seen` names: key `j`'s coordinate `d`
     /// is `key(j, d)`, and its value's coordinate `c` is `value(j, c)`. A query that sees no key
-    /// outputs zeros.
+    /// outputs zeros. A `sink` is one more score that holds a value of zero: it takes its share
+    /// of the softmax and gives none of it to the output.
     pub fn attend(
-        &self,
-        query: &[f64],
-        seen: &[usize],
-        key: impl Fn(usize, usize) -> f64,
-        value: impl Fn(usize, usize) -> f64,
-        val_dim: usize,
-    ) -> Vec<f64> {
-        self.attend_over(query, seen, key, value, val_dim, None)
-    }
-
-    /// [`attend`](Self::attend) with one more score, `sink`, which holds a value of zero: it takes
-    /// its share of the softmax and gives none of it to the output.
-    pub fn attend_with_sink(
-        &self,
-        query: &[f64],
-        seen: &[usize],
-        key: impl Fn(usize, usize) -> f64,
-        value: impl Fn(usize, usize) -> f64,
-        val_dim: usize,
-        sink: f64,
-    ) -> Vec<f64> {
-        self.attend_over(query, seen, key, value, val_dim, Some(sink))
-    }
-}
-
-impl HostAttention {
-    fn attend_over(
         &self,
         query: &[f64],
         seen: &[usize],

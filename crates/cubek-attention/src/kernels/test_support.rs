@@ -51,3 +51,9 @@ pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
     );
     AttentionRoutineProblem::try_from(&key).expect("an even group")
 }
+
+/// The logit with no value that query `query` of head `head` takes in: a few tenths either side
+/// of the scores, which differ from row to row and head to head.
+pub(crate) fn sink_ramp(query: usize, head: usize) -> f32 {
+    ((3 * query + 5 * head) % 11) as f32 / 4. - 1.
+}

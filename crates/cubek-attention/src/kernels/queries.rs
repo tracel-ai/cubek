@@ -40,6 +40,7 @@ pub enum AttentionQueries {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::kernels::test_support::sink_ramp;
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
@@ -131,9 +132,9 @@ pub(crate) mod tests {
     /// The tensors that add to a launch's scores: a distance bias and the logits of sinks, where
     /// the case has them.
     #[derive(Default)]
-    struct Terms {
-        distance_bias: Option<PlainTensor>,
-        sinks: Option<PlainTensor>,
+    pub struct Terms {
+        pub distance_bias: Option<PlainTensor>,
+        pub sinks: Option<PlainTensor>,
     }
 
     /// Positions a distance bias reaches back over in the cases that have one: fewer than the
@@ -161,7 +162,8 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// The same under a distance bias and a logit a query together.
+    /// The same under a distance bias and a logit a query together: the run places both in one
+    /// binding.
     #[test]
     fn packed_queries_with_a_distance_bias_and_sinks_match_a_launch_per_sequence() {
         let failures = failures_of(&CASES.map(|case| Case {
@@ -381,14 +383,12 @@ pub(crate) mod tests {
             }
             tensor(&[total, HEAD_COUNT, extent], f32::elem_type_native(), cells)
         });
-        // A logit different from its neighbours' in both dimensions, by the packed query it joins.
-        let logit = |query: usize, head: usize| ((3 * query + 5 * head) % 11) as f32 / 4. - 1.;
         // The sequence's logits `[1, h, q]`, where its queries are the packed ones from `first`.
         let own_logits = |first: usize, count: usize| {
             case.sinks.then(|| {
                 let mut cells = Vec::with_capacity(HEAD_COUNT * count);
                 for head in 0..HEAD_COUNT {
-                    cells.extend((first..first + count).map(|query| logit(query, head)));
+                    cells.extend((first..first + count).map(|query| sink_ramp(query, head)));
                 }
                 tensor(&[1, HEAD_COUNT, count], f32::elem_type_native(), cells)
             })
@@ -396,7 +396,7 @@ pub(crate) mod tests {
         let packed_logits = case.sinks.then(|| {
             let mut cells = Vec::with_capacity(total * HEAD_COUNT);
             for query in 0..total {
-                cells.extend((0..HEAD_COUNT).map(|head| logit(query, head)));
+                cells.extend((0..HEAD_COUNT).map(|head| sink_ramp(query, head)));
             }
             tensor(&[total, HEAD_COUNT], f32::elem_type_native(), cells)
         });

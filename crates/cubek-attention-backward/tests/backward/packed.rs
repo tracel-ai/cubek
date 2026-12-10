@@ -178,6 +178,7 @@ fn check_packed(case: Case) {
                     |j, d| decoded_keys.decoded(key_row(j), d),
                     |j, c| decoded_values.decoded(key_row(j), c),
                     val_dim,
+                    None,
                 ));
             }
         }
