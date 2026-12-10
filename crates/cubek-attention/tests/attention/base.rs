@@ -273,7 +273,7 @@ pub(crate) const PROMPT_PLACED_FIRST_DISTANCE: AttentionCase = AttentionCase {
 
 /// Two prompt sequences attending fewer keys than the cache holds, each its own number, under a
 /// distance bias: the bias is counted from each sequence's own end.
-pub(crate) const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
     batch: 2,
     seq_kv: 48,
     lengths: Some(&[37, 29]),
@@ -282,7 +282,7 @@ pub(crate) const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
 
 /// Two single positions attending fewer keys than the cache holds, each its own number, under a
 /// distance bias.
-pub(crate) const DECODE_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
+const DECODE_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
     batch: 2,
     seq_kv: 48,
     lengths: Some(&[37, 29]),
@@ -321,25 +321,34 @@ pub(crate) const DECODE_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
     ..DECODE_WINDOWED
 };
 
-/// Every prompt case under a distance bias.
-pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 3] = [
+/// Every prompt case under a distance bias: placed last and first, windowed, over sequences of
+/// their own lengths, and with a row that sees no key.
+pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 5] = [
     PROMPT_DISTANCE,
     PROMPT_PLACED_FIRST_DISTANCE,
     PROMPT_WINDOWED_DISTANCE,
+    PROMPT_LENGTHS_DISTANCE,
+    PROMPT_BLIND_ROW_DISTANCE,
 ];
 
-/// Every decode case under a distance bias.
-pub(crate) const DECODES_DISTANCE: [AttentionCase; 2] = [DECODE_DISTANCE, DECODE_WINDOWED_DISTANCE];
+/// Every decode case under a distance bias: whole, windowed, over sequences of their own lengths,
+/// and with a head that sees no key.
+pub(crate) const DECODES_DISTANCE: [AttentionCase; 4] = [
+    DECODE_DISTANCE,
+    DECODE_WINDOWED_DISTANCE,
+    DECODE_LENGTHS_DISTANCE,
+    DECODE_BLIND_ROW_DISTANCE,
+];
 
 /// The prompt under a distance bias and a mask hiding every key from one row: the row sees no
 /// key, biased or not, and writes zeros.
-pub(crate) const PROMPT_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
+const PROMPT_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
     hidden: Some(AttentionCase::blind_row),
     ..PROMPT_DISTANCE
 };
 
 /// A single position under a distance bias and a mask hiding every key from one head.
-pub(crate) const DECODE_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
+const DECODE_BLIND_ROW_DISTANCE: AttentionCase = AttentionCase {
     hidden: Some(AttentionCase::blind_row),
     ..DECODE_DISTANCE
 };
@@ -870,7 +879,7 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 19] = [
+    let every_case: [(&str, &[AttentionCase]); 23] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -890,6 +899,10 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("DECODE_MASKED", &[DECODE_MASKED]),
         ("PROMPTS", &PROMPTS),
         ("DECODES", &DECODES),
+        ("PROMPTS_DISTANCE", &PROMPTS_DISTANCE),
+        ("DECODES_DISTANCE", &DECODES_DISTANCE),
+        ("PROMPTS_WIDE_PAGED_DISTANCE", &PROMPTS_WIDE_PAGED_DISTANCE),
+        ("DECODES_WIDE_PAGED_DISTANCE", &DECODES_WIDE_PAGED_DISTANCE),
     ];
     for (name, cases) in every_case {
         for (index, case) in cases.iter().enumerate() {
