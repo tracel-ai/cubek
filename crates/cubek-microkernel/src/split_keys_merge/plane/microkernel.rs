@@ -1,3 +1,4 @@
+use crate::attention::fold_sink;
 use crate::split_keys_merge::{SlotBox, SlotShape};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Tile};
@@ -6,24 +7,24 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// The slots of `slot_box`'s queries, laid out as `slots` states, merged into those queries of
 /// `out` by one plane, a query at a time (`MergedSlotRow::new`), the first `queries` of the box,
 /// and each query's logsumexp written where the caller asks for it. A query whose every slot saw
-/// nothing stays zero, its logsumexp the minimum value. Where there are `sinks`, one logit a query
-/// with no value, each merged query takes it in once before it is normalized, and the logsumexp
-/// counts it: a query that saw nothing then stays zero with its logit as its logsumexp.
+/// nothing stays zero, its logsumexp the minimum value.
 ///
 /// The slots lie as [`SlotBox`] states; `out` is the attention's output,
-/// `[b, kv, g, q, dv]` at its own strides, and `logsumexp` and `sinks` `[b, kv, g, q]` at their
-/// own.
+/// `[b, kv, g, q, dv]` at its own strides, and `logsumexp` `[b, kv, g, q]` at its own.
 ///
 /// # Assumptions
 ///
 /// - `active_splits <= slots.splits` and every slot in `0..active_splits` of `slot_box` has been
 ///   written before this microkernel runs.
 /// - Called by one full plane of `slots.units` units (`UNIT_POS_PLANE < slots.units`).
+/// - `sinks`, when present, is laid out `[b, kv, g, q]` like `logsumexp`.
 ///
 /// # Guarantees
 ///
 /// - Reads only slots `0..active_splits` and writes the normalized merged output (and `logsumexp`
 ///   when present) for `0..slot_box.seq_q.min(queries)`.
+/// - Where there are `sinks`, one logit a query with no value, each query's logit is taken in
+///   once, and a query that saw nothing writes zero with its logit as its logsumexp.
 #[cube]
 pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
@@ -240,7 +241,8 @@ fn slot_row_offset<T: CubePrimitive>(
         + (slot_box.first_query + r) * tensor.stride(3)
 }
 
-/// The logit of row `r` of `slot_box` in `sinks`, laid out as the logsumexp is.
+/// The logit of row `r` of `slot_box` in `sinks`, laid out as the logsumexp is. Apart
+/// from `slot_row_offset`, which takes its tensor by `&mut` where `sinks` is only read.
 #[cube]
 fn sink_of_row<EA: Float>(sinks: &Tensor<EA>, slot_box: &SlotBox, r: usize) -> EA {
     sinks[slot_box.batch * sinks.stride(0)
@@ -353,13 +355,7 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
                 slots,
             );
 
-            #[comptime]
-            match sinks {
-                ComptimeOption::Some(sinks) => {
-                    row.fold_sink(sinks.flat::<EA, Const<1>>().read(r).extract(0usize));
-                }
-                ComptimeOption::None => {}
-            }
+            row.fold_sink_of(sinks, r);
 
             #[comptime]
             match logsumexp {
@@ -430,13 +426,7 @@ pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
                 slots,
             );
 
-            #[comptime]
-            match sinks {
-                ComptimeOption::Some(sinks) => {
-                    row.fold_sink(sinks.flat::<EA, Const<1>>().read(r).extract(0usize));
-                }
-                ComptimeOption::None => {}
-            }
+            row.fold_sink_of(sinks, r);
 
             #[comptime]
             match logsumexp {
@@ -667,14 +657,25 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
     ///
     /// Only a merge that ends its rows calls it: a partial merge is itself merged again.
     fn fold_sink(&mut self, sink: EA) {
-        let merged = max(self.max, sink);
-        let factor = (self.max - merged).exp();
-        self.sum = self.sum * factor + (sink - merged).exp();
-        self.max = merged;
+        let folded = fold_sink::<EA>(self.max, self.sum, sink);
+        self.sum = folded.total;
+        self.max = folded.max;
 
         #[unroll]
         for e in 0..self.lines.len() {
-            self.lines[e] *= Vector::cast_from(factor);
+            self.lines[e] *= Vector::cast_from(folded.factor);
+        }
+    }
+
+    /// The logit of the window's row `r` in `sinks`, where there are any, taken in
+    /// (`fold_sink`).
+    fn fold_sink_of(&mut self, sinks: &ComptimeOption<Tile>, r: usize) {
+        #[comptime]
+        match sinks {
+            ComptimeOption::Some(sinks) => {
+                self.fold_sink(sinks.flat::<EA, Const<1>>().read(r).extract(0usize));
+            }
+            ComptimeOption::None => {}
         }
     }
 

@@ -1,6 +1,6 @@
 use super::base::PlaneShuffleAttentionMicrokernel;
 use super::step_reads::{StepReads, StepReadsExpand, StepWalk};
-use crate::attention::{D, G, Q, S, VisibleKeys};
+use crate::attention::{D, G, Q, S, VisibleKeys, fold_sink};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -390,14 +390,13 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
 
         #[unroll]
         for r in 0..rows {
-            let raised = max(self.max[r], logits[r]);
-            let factor = (self.max[r] - raised).exp();
-            self.total[r] = self.total[r] * factor + (logits[r] - raised).exp();
-            self.max[r] = raised;
+            let folded = fold_sink::<EA>(self.max[r], self.total[r], logits[r]);
+            self.total[r] = folded.total;
+            self.max[r] = folded.max;
 
             #[unroll]
             for p in 0..per_value {
-                self.sum[r * per_value + p] *= Vector::cast_from(factor);
+                self.sum[r * per_value + p] *= Vector::cast_from(folded.factor);
             }
         }
     }

@@ -5,8 +5,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The cube that stored its partial of `slot_box`'s queries counting itself in at the box, and the
 /// last of the box's cubes to count merging the box into `out`, and into `logsumexp` where the
-/// caller asks for it, across its planes. Where there are `sinks`, one logit a query with no value,
-/// the merge takes each in once, as the only place its query is final.
+/// caller asks for it, across its planes.
 ///
 /// # Assumptions
 ///
@@ -18,6 +17,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// - `CUBE_DIM >= merge.slots.units`, where `merge.slots.units` equals the hardware plane width
 ///   (`PLANE_DIM`); the `CUBE_DIM / merge.slots.units` full planes participate uniformly in the
 ///   merge and any trailing partial-plane units remain idle.
+/// - `sinks`, when present, is laid out `[b, kv, g, q]` like `logsumexp`.
 ///
 /// # Guarantees
 ///
@@ -26,6 +26,8 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// - When `active_cubes > 1`, the last cube to arrive merges slots `0..active_cubes` across its
 ///   planes (each plane handling its strided share of queries) and resets its `arrivals` counter
 ///   to zero.
+/// - Where there are `sinks`, one logit a query with no value, each query's logit is taken in
+///   once, and a query that saw nothing writes zero with its logit as its logsumexp.
 #[cube]
 pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_box: &SlotBox,
