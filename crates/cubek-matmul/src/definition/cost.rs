@@ -380,4 +380,46 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn compute_key_selects_scaled_mma_for_e2m1_and_e2m1x2() {
+        use cubecl::features::ScaledMmaConfig;
+        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let mut features = Features::default();
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: f32_elem,
+            scales_type: ElemType::Float(FloatKind::E4M3),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+
+        for input in [e2m1, e2m1x2] {
+            let elems = MatmulElems::from_globals(&MatmulGlobalElems {
+                lhs: input,
+                rhs: input,
+                out: bf16,
+            });
+            assert_eq!(
+                compute_key_for_features(&features, &elems),
+                ThroughputKey {
+                    mode: ThroughputMode::ComputeCmma {
+                        dtype: input,
+                        config: ComputeCmmaConfig {
+                            accumulator_type: f32_elem,
+                            cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
+                        },
+                    },
+                }
+            );
+        }
+    }
 }
