@@ -237,7 +237,7 @@ impl Routine for UnitWholeKMatmulRoutine {
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
+            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())?;
         let cube = CubeResources {
             plane_width,
             shared_memory: 0,

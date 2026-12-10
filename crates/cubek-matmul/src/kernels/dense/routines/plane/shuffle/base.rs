@@ -1,5 +1,4 @@
 use super::kernel::plane_shuffle_matmul_kernel;
-use crate::kernels::tensor::ROW_SCALES_KEPT_ACROSS_ROWS;
 use crate::kernels::{
     MATMUL_STREAMED_INPUT_FLOAT, MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning,
     MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -14,7 +13,7 @@ use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::plane::{PlaneShuffleMicrokernel, PlaneShuffleMicrokernelSettings};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::Packing;
+use cubek_std::layout::stored::{OuterScale, Packing};
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
@@ -113,6 +112,14 @@ impl PlaneShuffleMatmulRoutine {
         why: "a plane shuffle's capped launch walks one dimension of columns, not batches beside them",
     };
 
+    /// What a packed rhs with one outer scale a row, multiplied into its values as they are read,
+    /// declines where a unit decodes several of its rows a step: the unit's decode reads that
+    /// scale at the first of them alone.
+    pub const ROW_SCALES_ACROSS_COLUMNS: Decline = Decline::Unserved {
+        why: "a plane shuffle decodes a packed rhs whose outer scales, one a row, go into its \
+              values one row a step",
+    };
+
     /// What a device that does not say how many compute units it has declines a capped launch
     /// with: uncapped, it would be [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED) again,
     /// raced twice under two names.
@@ -197,7 +204,7 @@ impl PlaneShuffleMatmulRoutine {
     ///
     /// # Errors
     ///
-    /// Why the microkernel cannot read the widths the problem admits.
+    /// As [`MatmulBlueprint::new`].
     pub fn blueprint(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
@@ -206,14 +213,7 @@ impl PlaneShuffleMatmulRoutine {
     ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
         let mut vectorization = Vectorization::new();
         PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
-        Ok(MatmulBlueprint::new(
-            hw,
-            problem,
-            microkernel,
-            partitioning,
-            vectorization,
-            (),
-        ))
+        MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())
     }
 
     /// [`Routine::estimate`] against a float rhs.
@@ -382,9 +382,6 @@ impl PlaneShuffleMatmulRoutine {
             columns,
             planes,
         } = PlaneShufflePackedPlacement::new(hw, problem, settings)?;
-        if problem.rhs_stack_scaled_by_row() && !microkernel.decodes_a_row_at_a_time() {
-            return Err(ROW_SCALES_KEPT_ACROSS_ROWS);
-        }
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         if settings.planes_per_worker.is_some() && !view.distributed_batch_dimensions().is_empty() {
             return Err(Self::PERSISTENT_BATCHED);
@@ -402,7 +399,13 @@ impl PlaneShuffleMatmulRoutine {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
+        let blueprint = MatmulBlueprint::packed(problem, packing, microkernel, partitioning)?;
+        if blueprint.outer_scales.rhs == OuterScale::Kept
+            && problem.inputs.rhs.outer_spread.by_row()
+            && blueprint.microkernel.columns() > 1
+        {
+            return Err(Self::ROW_SCALES_ACROSS_COLUMNS);
+        }
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -612,13 +615,15 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{MatmulIndex, SlabRows};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::BlockSize;
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::layout::Run;
     use cubek_microkernel::matmul::plane::PlaneShuffleKSplit;
     use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::Operand;
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread, StoredInput};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -636,6 +641,75 @@ mod tests {
     /// A decode projection, `m` rows against a `2048 × 2048` rhs laid as `rhs_layout`.
     fn projection(m: usize, rhs_layout: MatmulLayout) -> MatmulRoutineProblem {
         MatmulRoutineProblem::dense(m, 2048, 2048, F16).laid(MatmulOperand::Rhs, rhs_layout)
+    }
+
+    /// One token routed to 3 of 4 slabs of an NVFP4 stack whose outer scales are one a row of
+    /// each slab.
+    fn routed_over_row_scaled_slabs() -> MatmulRoutineProblem {
+        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
+            BlockScale::per_block([16], ScaleDtype::UE4M3),
+            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+        ]);
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
+            scheme,
+        };
+        let (rows, columns, depth) = (1, 2048, 2048);
+        let problem = MatmulRoutineProblem::packed(
+            rows,
+            columns,
+            depth,
+            F16,
+            MatmulOperands {
+                rhs: Some(packing),
+                ..MatmulOperands::all(None)
+            },
+        );
+        let rhs = StoredInput {
+            outer_spread: OuterScaleSpread::PerSlabRow,
+            ..problem.inputs.rhs
+        };
+        MatmulRoutineProblem {
+            batches: vec![1, 3],
+            batches_held: MatmulOperands {
+                lhs: 1,
+                rhs: 1,
+                out: 3,
+            },
+            inputs: MatmulOperands {
+                rhs,
+                ..problem.inputs
+            },
+            index: Some(MatmulIndex::Slab {
+                slabs: 4,
+                rows: SlabRows::PerBatch,
+            }),
+            ..problem
+        }
+    }
+
+    /// Scales of each slab's rows, multiplied into the values, decline a unit decoding two rows
+    /// a step and are served by one decoding one.
+    #[test]
+    fn row_scales_of_slabs_are_decoded_a_row_a_step() {
+        let hw = devices::strix_halo();
+        let problem = routed_over_row_scaled_slabs();
+        let two_columns = PlaneShuffleMatmulRoutineSettings {
+            microkernel: PlaneShuffleMicrokernelSettings::stepping(2, None),
+            ..PlaneShuffleMatmulRoutineSettings::PACKED
+        };
+        let prepared = |settings| {
+            PlaneShuffleMatmulRoutine::prepare(&hw, &problem, settings)
+                .map(|(blueprint, _)| (blueprint.outer_scales.rhs, blueprint.microkernel.columns()))
+        };
+        assert_eq!(
+            prepared(&two_columns),
+            Err(PlaneShuffleMatmulRoutine::ROW_SCALES_ACROSS_COLUMNS)
+        );
+        assert_eq!(
+            prepared(&PlaneShuffleMatmulRoutineSettings::PACKED),
+            Ok((OuterScale::Kept, 1))
+        );
     }
 
     /// The default leads the list and no setting is listed twice.

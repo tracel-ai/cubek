@@ -1,21 +1,27 @@
 //! A packed weight against a float activation.
 
 use core::num::NonZeroUsize;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::stage::Pipelining;
+use cubecl::zspace::Shape;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
     HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
-    MatmulRoutine, MatmulTensors, PlaneShuffleMatmulRoutine,
+    MatmulRoutine, MatmulTensors, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
-use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
+use cubek_test_utils::{
+    HostData, HostDataType, HostDataVec, ScopeChecker, TestOutcome, ValidationResult,
+    assert_equals_approx,
+};
 
 use crate::matmul::Declines;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, PackedSlabs, PackedSlabsSpec, Stored};
 use crate::tiled::{AtSetting, ByRoutine};
 
 /// A packed matrix seen through a transposed view, as a framework hands a tied embedding to the
@@ -271,13 +277,6 @@ fn holds_in_registers(
 /// decodes it: each row under its own scale, which the decode multiplies into its values.
 #[test]
 fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
-    use crate::tiled::packed::{PackedSlabs, PackedSlabsSpec};
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::zspace::Shape;
-    use cubek_matmul::kernels::PlaneDequantizeMatmulRoutine;
-    use cubek_microkernel::matmul::MatmulOperand;
-    use cubek_test_utils::{HostData, HostDataType, HostDataVec, assert_equals_approx};
-
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let (rows, k) = (96, 128);

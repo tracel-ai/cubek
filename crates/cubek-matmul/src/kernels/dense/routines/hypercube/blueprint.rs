@@ -1,9 +1,9 @@
 use crate::kernels::dense::routines::cube::widths_in_blocks;
 use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::StageStorage;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulWorkItem};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -13,6 +13,10 @@ use cubek_std::microkernel::Microkernel;
 /// of the sum the cubes meet in. Over a block-split space, the widths a cube staged routine binds
 /// there ([`widths_in_blocks`]), each cube contracting the item its
 /// microkernel reads.
+///
+/// # Errors
+///
+/// As [`MatmulBlueprint::new`].
 pub(super) fn hypercube_blueprint(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
@@ -20,7 +24,7 @@ pub(super) fn hypercube_blueprint(
     microkernel: HypercubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
     storage: StageStorage,
-) -> MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage> {
+) -> Result<MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage>, Decline> {
     match item.blocks {
         None => {
             assert_eq!(
@@ -43,7 +47,8 @@ pub(super) fn hypercube_blueprint(
                 storage,
             )
         }
-        Some(_) => MatmulBlueprint {
+        Some(_) => Ok(MatmulBlueprint {
+            outer_scales: problem.outer_scales(microkernel.outer_scale())?,
             widths: widths_in_blocks(
                 hw,
                 problem,
@@ -55,6 +60,6 @@ pub(super) fn hypercube_blueprint(
             microkernel,
             partitioning,
             shared_memory: storage,
-        },
+        }),
     }
 }

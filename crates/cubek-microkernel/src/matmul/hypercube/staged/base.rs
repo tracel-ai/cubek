@@ -266,11 +266,6 @@ impl MatmulMicrokernel for HypercubeStagedMicrokernel {
         self.cube.outer_scale()
     }
 
-    /// Its cubes'.
-    fn decodes_a_row_at_a_time(&self) -> bool {
-        self.cube.decodes_a_row_at_a_time()
-    }
-
     /// Its cubes': the element their fill decodes their inputs into.
     fn decoded_stage(&self) -> Option<ElemType> {
         self.cube.decoded_stage()

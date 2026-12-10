@@ -43,13 +43,6 @@ pub trait MatmulMicrokernel:
         OuterScale::Factored
     }
 
-    /// Whether each unit decodes the packed rhs one of its rows at a time, which a scale of one
-    /// row multiplied into the values as they are read ([`OuterScale::Kept`]) needs: a unit that
-    /// decodes several rows together reads such a scale at its first row alone.
-    fn decodes_a_row_at_a_time(&self) -> bool {
-        true
-    }
-
     /// The block-split space it planned on, every packed input at the reads it takes, where it
     /// re-read them from those its work item stated: its routine plans and binds the inputs so.
     /// `None` for one that reads them as stated.

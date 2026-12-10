@@ -595,11 +595,6 @@ impl MatmulMicrokernel for PlaneShuffleMicrokernel {
     fn planned_space(&self) -> Option<MatmulBlocks> {
         self.blocks.map(|blocks| blocks.space)
     }
-
-    /// A unit decodes the columns it reads a step together.
-    fn decodes_a_row_at_a_time(&self) -> bool {
-        self.columns() == 1
-    }
 }
 
 #[cfg(test)]

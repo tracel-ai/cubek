@@ -80,12 +80,16 @@ impl UnitRegistersMatmulRoutine {
 
     /// `microkernel` placed by `partitioning`, its widths settled. A register block reads its
     /// operands from global memory and drains cell by cell, so the walk holds no shared memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`MatmulBlueprint::new`].
     pub fn blueprint(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         microkernel: UnitRegistersMicrokernel,
         partitioning: MatmulPartitioning,
-    ) -> UnitRegistersMatmulRoutineBlueprint {
+    ) -> Result<UnitRegistersMatmulRoutineBlueprint, Decline> {
         let mut vectorization = Vectorization::new();
         UnitRegistersMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
         MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())
@@ -298,7 +302,7 @@ impl Routine for UnitRegistersMatmulRoutine {
             shared_memory: 0,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let blueprint = Self::blueprint(hw, problem, microkernel, partitioning);
+        let blueprint = Self::blueprint(hw, problem, microkernel, partitioning)?;
         Ok((blueprint, grid))
     }
 }

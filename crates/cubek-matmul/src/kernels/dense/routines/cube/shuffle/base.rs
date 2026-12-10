@@ -229,7 +229,7 @@ impl CubeShuffleMatmulRoutine {
         let mut vectorization = Vectorization::new();
         CubeShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
+            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())?;
         let cube = CubeResources {
             plane_width: microkernel.plane.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, blueprint.partitioning.cells()),
@@ -287,7 +287,7 @@ impl CubeShuffleMatmulRoutine {
             plane_width: microkernel.plane.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
         };
-        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
+        let blueprint = MatmulBlueprint::packed(problem, packing, microkernel, partitioning)?;
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }

@@ -424,7 +424,7 @@ impl<'a> CubeStagedPlacement<'a> {
         let blueprint = match item.blocks {
             None => float_blueprint(hw, problem, microkernel, partitioning, storage),
             Some(_) => blueprint_in_blocks(hw, problem, &item, microkernel, partitioning, storage),
-        };
+        }?;
         Ok((blueprint, grid))
     }
 }
@@ -757,7 +757,7 @@ fn float_blueprint(
     microkernel: CubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
     storage: StageStorage,
-) -> CubeStagedMatmulRoutineBlueprint {
+) -> Result<CubeStagedMatmulRoutineBlueprint, Decline> {
     let mut vectorization = Vectorization::new();
     vectorize(&microkernel, &partitioning, &mut vectorization);
     MatmulBlueprint::new(
@@ -779,14 +779,15 @@ fn blueprint_in_blocks(
     microkernel: CubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
     storage: StageStorage,
-) -> CubeStagedMatmulRoutineBlueprint {
+) -> Result<CubeStagedMatmulRoutineBlueprint, Decline> {
     let widths = widths_in_blocks(hw, problem, item, &microkernel, &partitioning, &storage);
-    MatmulBlueprint {
+    Ok(MatmulBlueprint {
         widths,
+        outer_scales: problem.outer_scales(microkernel.outer_scale())?,
         microkernel,
         partitioning,
         shared_memory: storage,
-    }
+    })
 }
 
 /// The widths a cube staged `microkernel` binds the operands of `problem`, stated as `item`, at

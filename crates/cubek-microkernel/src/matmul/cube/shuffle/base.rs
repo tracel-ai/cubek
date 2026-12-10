@@ -577,14 +577,6 @@ impl MatmulMicrokernel for CubeShuffleMicrokernel {
         }
     }
 
-    /// Its planes'.
-    fn decodes_a_row_at_a_time(&self) -> bool {
-        match self.plane {
-            CubeShufflePlane::Shuffle(plane) => plane.decodes_a_row_at_a_time(),
-            CubeShufflePlane::Fragment(plane) => plane.decodes_a_row_at_a_time(),
-        }
-    }
-
     fn planned_space(&self) -> Option<MatmulBlocks> {
         match self.plane {
             CubeShufflePlane::Shuffle(plane) => plane.planned_space(),

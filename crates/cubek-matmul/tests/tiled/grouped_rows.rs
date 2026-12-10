@@ -11,7 +11,7 @@ use cubecl::{
     tile::launch::Decline,
     zspace::Shape,
 };
-use cubek_matmul::kernels::tensor::{PlainTensor, ROW_SCALES_KEPT_ACROSS_ROWS, StoredTensor};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings, MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
@@ -78,10 +78,17 @@ impl GroupedRowsProduct {
     }
 
     fn activation(&self) -> Vec<f16> {
-        (0..self.rows() * self.k)
-            .map(|i| f16::from_f32(((i * 7919 + 104_729) % 2003) as f32 / 1001.5 - 1.))
-            .collect()
+        activation(self.rows() * self.k, (7919, 104_729, 2003))
     }
+}
+
+/// `len` activations in `[-1, 1)`, the `i`-th `(i · step + start) mod modulus` scaled over the
+/// modulus.
+fn activation(len: usize, (step, start, modulus): (usize, usize, usize)) -> Vec<f16> {
+    let half = modulus as f32 / 2.;
+    (0..len)
+        .map(|i| f16::from_f32(((i * step + start) % modulus) as f32 / half - 1.))
+        .collect()
 }
 
 /// Each row group's `(start, end, slab)`, from its `(rows, slab)`.
@@ -271,9 +278,7 @@ impl RoutedProduct {
     }
 
     fn activation(&self) -> Vec<f16> {
-        (0..self.batches() * self.rows * self.k)
-            .map(|i| f16::from_f32(((i * 6007 + 7919) % 1999) as f32 / 999.5 - 1.))
-            .collect()
+        activation(self.batches() * self.rows * self.k, (6007, 7919, 1999))
     }
 }
 
@@ -355,30 +360,8 @@ fn plane_shuffle_routed_batches_read_their_slabs_scales() {
 /// What the plane shuffle declines over a stack under one scale a row: a capped launch, and the
 /// settings whose units decode several of the stack's rows together.
 fn row_scale_declines(why: &Decline) -> bool {
-    *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED || *why == ROW_SCALES_KEPT_ACROSS_ROWS
-}
-
-/// A stack under one scale a row is refused by the plane shuffle settings whose units read two
-/// columns a step, which decode two of its rows together, and served by those reading one.
-#[test]
-fn plane_shuffle_units_of_two_rows_decline_a_stack_scaled_by_row() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    let routed = [RoutedProduct {
-        format: PackedFormat::Nvfp4RowFactored,
-        k: 128,
-        rows: 1,
-    }];
-    let two_rows = PlaneShuffleMatmulRoutineSettings {
-        microkernel: cubek_microkernel::matmul::plane::PlaneShuffleMicrokernelSettings::stepping(
-            2, None,
-        ),
-        ..PlaneShuffleMatmulRoutineSettings::PACKED
-    };
-    let (launched, refused) = shuffle.attempt_all(shuffle.at([two_rows], &routed));
-    assert_eq!((launched, refused), (0, vec![ROW_SCALES_KEPT_ACROSS_ROWS]));
-    let (launched, _) =
-        shuffle.attempt_all(shuffle.at([PlaneShuffleMatmulRoutineSettings::PACKED], &routed));
-    assert_eq!(launched, 1);
+    *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED
+        || *why == PlaneShuffleMatmulRoutine::ROW_SCALES_ACROSS_COLUMNS
 }
 
 /// The element a gathered product reads and writes.
