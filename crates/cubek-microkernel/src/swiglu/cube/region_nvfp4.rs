@@ -446,7 +446,8 @@ fn read_eight_wide<E: Float, W: Size>(
     lane_in_group: u32,
 ) -> Vector<f32, Const<8>> {
     let values = tile.flat::<E, W>();
-    let slices_per_line = W::value() / 8;
+    let width = W::value();
+    let slices_per_line = comptime!(width / 8);
     let slice_idx = (group * 8u32 + lane_in_group) as usize;
     let vec = values.read(slice_idx / slices_per_line);
     let sub = (slice_idx % slices_per_line) as u32;
