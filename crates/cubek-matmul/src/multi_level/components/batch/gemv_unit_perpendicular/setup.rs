@@ -82,14 +82,14 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
     type Blueprint = VecMatUnitPerpendicularBlueprint;
 
     fn expand_config(
-        device_props: &DeviceProperties,
+        _device_props: &DeviceProperties,
         blueprint: &Self::Blueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
         Ok(VecMatUnitPerpendicularConfig {
-            plane_dim: device_props.hardware.plane_size_max,
+            plane_dim,
             num_planes: blueprint.num_planes as u32,
             check_bounds: blueprint.check_bounds,
         })
@@ -109,7 +109,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: VecMatUnitPerpendicularBlueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -124,6 +124,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
                 (),
                 cube_mapping,
                 blueprint,
+                plane_dim,
                 [dtypes.lhs_global, dtypes.rhs_global, dtypes.acc_global],
                 [vector_sizes.lhs, vector_sizes.rhs, vector_sizes.out],
             )
@@ -144,7 +145,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         problem: &MatmulProblem,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
@@ -169,7 +170,7 @@ impl BatchMatmulFamily<()> for VecMatUnitPerpendicularFamily {
             ))));
         }
 
-        let plane_dim = client.properties().hardware.plane_size_max as usize;
+        let plane_dim = plane_dim as usize;
         if blueprint.tile_dim != plane_dim * vector_size {
             return Err(MatmulSetupError::InvalidConfig(Box::new(format!(
                 "Tile dim must equal plane_dim * vector_size, got {:?} != {:?} * {:?}",

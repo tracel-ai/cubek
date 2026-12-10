@@ -95,7 +95,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: NaiveBlueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -110,6 +110,7 @@ impl BatchMatmulFamily<()> for NaiveBatchMatmulFamily {
                 (),
                 cube_mapping,
                 blueprint,
+                plane_dim,
                 [dtypes.lhs_global, dtypes.rhs_global, dtypes.acc_global],
                 [vector_sizes.lhs, vector_sizes.rhs, vector_sizes.out],
             )

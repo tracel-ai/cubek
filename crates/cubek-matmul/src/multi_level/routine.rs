@@ -16,6 +16,11 @@ use crate::{
 };
 
 /// The launch pipeline for matmuls with a batch matmul (might become legacy)
+///
+/// # Assumptions
+///
+/// Every `plane_dim` its functions take is the plane width the cube launches with, the same for
+/// every call made for one launch.
 pub trait BatchMatmulRoutine<RC: RuntimeConfig>: Routine<RC, Blueprint: Blueprint> {
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     fn launch<MA: MatmulArgs<Config = RC>>(

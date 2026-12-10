@@ -21,6 +21,11 @@ use cubecl::std::tensor::{View, layout::Coords2d};
 use std::{fmt::Debug, hash::Hash};
 
 /// A family of [matmuls](GlobalMatmul) working with any precision.
+///
+/// # Assumptions
+///
+/// Every `plane_dim` its functions take is the plane width the cube launches with, the same for
+/// every call made for one launch.
 pub trait GlobalMatmulFamily<RC: RuntimeConfig>: Send + Sync + 'static {
     /// The specific [GlobalMatmul] implementation associated with this family.
     type Matmul<MP: MatmulTypes>: GlobalMatmul<RC, MP, Config = Self::Config>;

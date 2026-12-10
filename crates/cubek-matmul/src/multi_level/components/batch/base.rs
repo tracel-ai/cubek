@@ -10,6 +10,11 @@ use cubecl::{ir::DeviceProperties, prelude::*};
 use std::{fmt::Debug, hash::Hash};
 
 /// A family of [matmuls](BatchMatmul) working with any precision.
+///
+/// # Assumptions
+///
+/// Every `plane_dim` its functions take is the plane width the cube launches with, the same for
+/// every call made for one launch.
 pub trait BatchMatmulFamily<RC: RuntimeConfig>: 'static + Send + Sync {
     /// The specific [BatchMatmul] implementation associated with this family.
     type Matmul<MP: MatmulTypes>: BatchMatmul<RC, MP, Config = Self::Config>;

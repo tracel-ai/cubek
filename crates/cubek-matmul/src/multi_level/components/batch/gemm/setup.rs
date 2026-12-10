@@ -86,14 +86,14 @@ impl BatchMatmulFamily<()> for GemmFamily {
     type Blueprint = GemmBlueprint;
 
     fn expand_config(
-        device_props: &DeviceProperties,
+        _device_props: &DeviceProperties,
         blueprint: &Self::Blueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         _dtypes: &MatmulElems,
         _vector_sizes: &MatmulVectorSizes,
     ) -> Result<Self::Config, MatmulSetupError> {
         Ok(GemmConfig {
-            plane_dim: device_props.hardware.plane_size_max,
+            plane_dim,
             num_planes: blueprint.num_planes as u32,
             variant: blueprint.variant,
             planes_split: blueprint.planes_split,
@@ -115,7 +115,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
         _config: ConfigRuntimeArg<MA>,
         cube_mapping: CubeMappingLaunch,
         blueprint: GemmBlueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), LaunchError> {
@@ -130,6 +130,7 @@ impl BatchMatmulFamily<()> for GemmFamily {
                 (),
                 cube_mapping,
                 blueprint,
+                plane_dim,
                 [dtypes.lhs_global, dtypes.rhs_global, dtypes.acc_global],
                 [vector_sizes.lhs, vector_sizes.rhs, vector_sizes.out],
             )
@@ -150,12 +151,12 @@ impl BatchMatmulFamily<()> for GemmFamily {
     fn validate_blueprint(
         client: &Client,
         blueprint: &Self::Blueprint,
-        _plane_dim: u32,
+        plane_dim: u32,
         problem: &MatmulProblem,
         _dtypes: &MatmulElems,
         vector_sizes: &MatmulVectorSizes,
     ) -> Result<(), MatmulSetupError> {
-        let plane_dim = client.properties().hardware.plane_size_max as usize;
+        let plane_dim = plane_dim as usize;
 
         if vector_sizes.lhs != vector_sizes.rhs {
             return Err(MatmulSetupError::InvalidConfig(Box::new(format!(

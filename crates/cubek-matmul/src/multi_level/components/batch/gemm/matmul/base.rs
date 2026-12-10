@@ -40,6 +40,7 @@ pub fn matmul_entry<
     runtime_config: (),
     cube_mapping: CubeMapping,
     #[comptime] blueprint: GemmBlueprint,
+    #[comptime] plane_dim: u32,
     #[define(Lhs, Rhs, Acc)] _global: [ElemType; 3],
     #[define(LhsSize, RhsSize, AccSize)] _sizes: [usize; 3],
 ) {
@@ -65,7 +66,7 @@ pub fn matmul_entry<
     let config = comptime!(GemmFamily::expand_config(
         &device_props,
         &blueprint,
-        device_props.hardware.plane_size_max,
+        plane_dim,
         &blueprint.dtypes,
         &vector_sizes
     ));
