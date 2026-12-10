@@ -23,7 +23,8 @@ struct HypercubeMerge {
 }
 
 /// `queries` queries of `splits` slots `val_dim` wide, in boxes of `box_queries`, each box counted
-/// in by `cubes` cubes of `planes` planes each, merged into an output of `out`.
+/// in by `cubes` cubes of `planes` planes each, merged into an output of `out`, each taking in a
+/// logit with no value where `sinks`.
 #[derive(Debug, Clone, Copy)]
 struct HypercubeMergeCase {
     out: ElemType,
@@ -33,6 +34,7 @@ struct HypercubeMergeCase {
     box_queries: usize,
     cubes: usize,
     planes: usize,
+    sinks: bool,
 }
 
 impl ScopeChecker for HypercubeMerge {
@@ -52,6 +54,7 @@ impl ScopeChecker for HypercubeMerge {
             box_queries,
             cubes,
             planes,
+            sinks,
         } = *case;
         let launch = HypercubeMergeLaunch {
             merge: HypercubeMergeShape {
@@ -98,6 +101,10 @@ impl ScopeChecker for HypercubeMerge {
             let mut tensors = HypercubeMergeTensors {
                 out: early_out.clone(),
                 logsumexp: early_logsumexp.clone(),
+                sinks: sinks.then(|| {
+                    let logits = (0..queries).map(HostSlots::sink).collect();
+                    tensor(logits, shape![1, 1, 1, queries], F32)
+                }),
                 source_out: tensor(slots.out.clone(), row_shape.clone(), F32),
                 source_max: tensor(slots.max.clone(), slot_shape.clone(), F32),
                 source_sum: tensor(slots.sum.clone(), slot_shape.clone(), F32),
@@ -139,7 +146,7 @@ impl ScopeChecker for HypercubeMerge {
             let cells = shape.num_elements();
             HostData::row_major(HostDataVec::F32(vec![POISON; cells]), shape)
         };
-        let [out, logsumexp] = HostSlots::new(queries, case.splits, val_dim).merged();
+        let [out, logsumexp] = HostSlots::new(queries, case.splits, val_dim).merged(case.sinks);
         vec![
             untouched(shape![1, 1, 1, queries, val_dim]),
             untouched(shape![1, 1, 1, queries]),
@@ -157,13 +164,10 @@ impl ScopeChecker for HypercubeMerge {
     }
 }
 
-/// The last of a box's cubes merges every query of the box as the host does, written in `f16` and
-/// `f32`: one query a box, and boxes of two whose last holds one, among three cubes a box; and a
-/// box the one cube that counts in merges alone.
-#[test]
-fn the_last_cube_of_a_box_merges_it_like_the_host() {
-    let hw = Hardware::from_client(&cubecl::test_device().client());
-    let shapes = [
+/// The shapes the merge runs over: one query a box, and boxes of two whose last holds one, among
+/// three cubes a box; and a box the one cube that counts in merges alone.
+fn shapes() -> [HypercubeMergeCase; 5] {
+    [
         // A query a box, three cubes a box, single plane.
         HypercubeMergeCase {
             out: F32,
@@ -173,6 +177,7 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
             box_queries: 1,
             cubes: 3,
             planes: 1,
+            sinks: false,
         },
         // Boxes of two queries, the last holding one, rows and splits wider than the plane, two
         // planes a cube (`planes == box_queries`).
@@ -184,6 +189,7 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
             box_queries: 2,
             cubes: 48,
             planes: 2,
+            sinks: false,
         },
         // Multi-plane strided merge with more queries than planes (`planes < box_queries`) and a
         // partial tail box.
@@ -195,6 +201,7 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
             box_queries: 5,
             cubes: 4,
             planes: 2,
+            sinks: false,
         },
         // Multi-plane merge with more planes than queries in a box (`planes > box_queries`) so
         // idle planes skip cleanly.
@@ -206,6 +213,7 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
             box_queries: 2,
             cubes: 2,
             planes: 4,
+            sinks: false,
         },
         // A box one cube counts in and merges alone across multiple planes.
         HypercubeMergeCase {
@@ -216,11 +224,30 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
             box_queries: 4,
             cubes: 1,
             planes: 2,
+            sinks: false,
         },
-    ];
-    let cases: Vec<_> = [F16, F32]
+    ]
+}
+
+/// Every shape written in `f16` and `f32`.
+fn cases(sinks: bool) -> Vec<HypercubeMergeCase> {
+    [F16, F32]
         .into_iter()
-        .flat_map(|out| shapes.map(|case| HypercubeMergeCase { out, ..case }))
-        .collect();
-    HypercubeMerge { hw }.check(cases);
+        .flat_map(|out| shapes().map(|case| HypercubeMergeCase { out, sinks, ..case }))
+        .collect()
+}
+
+/// The last of a box's cubes merges every query of the box as the host does.
+#[test]
+fn the_last_cube_of_a_box_merges_it_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    HypercubeMerge { hw }.check(cases(false));
+}
+
+/// The last of a box's cubes takes in a logit with no value a query, as one more score of the
+/// host's softmax, once the box's slots are whole.
+#[test]
+fn the_last_cube_of_a_box_takes_in_sinks_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    HypercubeMerge { hw }.check(cases(true));
 }

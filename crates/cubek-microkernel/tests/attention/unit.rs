@@ -35,3 +35,13 @@ fn unit_attention_matches_the_cpu() {
     ));
     attention.check(attention.every_setting());
 }
+
+/// The unit attention microkernel at each of its settings taking in a logit with no value a
+/// query, as one more score of the host's softmax.
+#[test]
+fn unit_attention_takes_in_sinks() {
+    let attention = Attention::<UnitAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    attention.check(Attention::taking_sinks(attention.every_setting()));
+}

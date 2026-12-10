@@ -147,6 +147,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -168,6 +169,9 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             logsumexp: logsumexp
                 .is_some()
                 .then(|| zeros(&[1, 1, 1, queries], item.sum).binding()),
+            sinks: sinks
+                .is_some()
+                .then(|| zeros(&[1, 1, 1, queries], item.sum).binding()),
             lengths: TensorHandle::new_contiguous(
                 [1],
                 client.create_from_slice(u32::as_bytes(&[keys as u32])),
@@ -182,6 +186,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            sinks,
             lengths,
         };
         self.dispatch(client, given, scale, visibility, &arrivals)
@@ -196,6 +201,7 @@ struct AttentionBindings {
     value: TensorBinding,
     out: TensorBinding,
     logsumexp: Option<TensorBinding>,
+    sinks: Option<TensorBinding>,
     lengths: TensorArg,
 }
 
@@ -216,6 +222,7 @@ impl HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            sinks,
             lengths,
         } = bindings;
         let [queries, keys] = self.seq;
@@ -296,6 +303,7 @@ impl HypercubeAttentionLaunch {
                 logsumexp
                     .map(|logsumexp| logsumexp.into_tensor_arg())
                     .into(),
+                sinks.map(|sinks| sinks.into_tensor_arg()).into(),
                 slot_out.into_arg(),
                 slot_max.into_arg(),
                 slot_sum.into_arg(),
@@ -323,6 +331,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     value: &TileTensor<'_>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -389,7 +398,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
-        &ComptimeOption::new_None(),
+        &sinks,
         arrivals,
         merge.cubes,
         merge,

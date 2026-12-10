@@ -2,6 +2,8 @@
 //! walked a part of the keys, merged into its output and logsumexp. With `M` the slots' largest
 //! max and `w_t = exp(max_t − M)`, the output is `Σ w_t · out_t / Σ w_t · sum_t` and the logsumexp
 //! `M + ln Σ w_t · sum_t`; a query whose every slot saw nothing writes zeros and the minimum value.
+//! Where there are sinks, each query's logit is one more score with a value of zero: it joins the
+//! max and the sum, and a query that saw nothing writes zeros and its logit.
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::zspace::shape;
@@ -52,16 +54,25 @@ impl HostSlots {
         }
     }
 
-    /// The merged output `[1, 1, 1, queries, val_dim]`, then the logsumexp `[1, 1, 1, queries]`.
-    pub(crate) fn merged(&self) -> [HostData; 2] {
+    /// The logit with no value that query `query` takes in where there are sinks: a few tenths
+    /// either side of the slots' maxima, which differs from query to query.
+    pub(crate) fn sink(query: usize) -> f32 {
+        ((3 * query + 1) % 11) as f32 / 4.0 - 1.0
+    }
+
+    /// The merged output `[1, 1, 1, queries, val_dim]`, then the logsumexp `[1, 1, 1, queries]`,
+    /// each query's logit ([`sink`](Self::sink)) taken in once where `sinks`.
+    pub(crate) fn merged(&self, sinks: bool) -> [HostData; 2] {
         let (splits, val_dim) = (self.splits, self.val_dim);
         let mut out = Vec::with_capacity(self.queries * val_dim);
         let mut logsumexp = Vec::with_capacity(self.queries);
         for q in 0..self.queries {
             let slots = q * splits..(q + 1) * splits;
+            let sink = sinks.then(|| Self::sink(q));
             let merged = self.max[slots.clone()]
                 .iter()
                 .copied()
+                .chain(sink)
                 .fold(f32::MIN, f32::max);
             let weights: Vec<f32> = slots
                 .clone()
@@ -71,7 +82,8 @@ impl HostSlots {
                 .clone()
                 .zip(&weights)
                 .map(|(t, w)| self.sum[t] * w)
-                .sum();
+                .sum::<f32>()
+                + sink.map_or(0.0, |sink| (sink - merged).exp());
             logsumexp.push(match total > 0.0 {
                 true => merged + total.ln(),
                 false => f32::MIN,

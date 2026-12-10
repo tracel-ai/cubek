@@ -29,18 +29,12 @@ impl AttentionSettings for HypercubeAttentionMicrokernelSettings {
     }
 }
 
-/// Every hypercube attention microkernel of plane shuffles the test device runs, at each of its
-/// settings, its keys shared by three cubes: one step long, where two cubes walk nothing; three,
-/// one step each; and four and five, where the runs differ in length. For `f16` and `f32` inputs
-/// summed in `f32` and written as read, every key attended; and over three and five steps under
-/// each visibility that hides keys, where a cube's whole run may lie past what its queries see.
-/// Planes of fragments leave slots a second launch merges, not the last arrival this tests.
-#[test]
-fn hypercube_attention_matches_the_cpu() {
-    let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
-        &cubecl::test_device().client(),
-    ));
-    let cases: Vec<_> = attention
+/// The cases of the hypercube microkernel of plane shuffles: its settings at each key count, over
+/// every key and under each visibility that hides keys.
+fn shuffle_cases(
+    attention: &Attention<HypercubeAttentionMicrokernelSettings>,
+) -> Vec<AttentionCase<HypercubeAttentionMicrokernelSettings>> {
+    attention
         .every_setting()
         .into_iter()
         .filter(|case| {
@@ -59,6 +53,29 @@ fn hypercube_attention_matches_the_cpu() {
                 .iter()
                 .map(move |&steps| AttentionCase { steps, ..case })
         })
-        .collect();
-    attention.check(cases);
+        .collect()
+}
+
+/// Every hypercube attention microkernel of plane shuffles the test device runs, at each of its
+/// settings, its keys shared by three cubes: one step long, where two cubes walk nothing; three,
+/// one step each; and four and five, where the runs differ in length. For `f16` and `f32` inputs
+/// summed in `f32` and written as read, every key attended; and over three and five steps under
+/// each visibility that hides keys, where a cube's whole run may lie past what its queries see.
+/// Planes of fragments leave slots a second launch merges, not the last arrival this tests.
+#[test]
+fn hypercube_attention_matches_the_cpu() {
+    let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    attention.check(shuffle_cases(&attention));
+}
+
+/// The same cases taking in a logit with no value a query: the box's last arrival takes it in
+/// once, after merging the slots.
+#[test]
+fn hypercube_attention_takes_in_sinks() {
+    let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    attention.check(Attention::taking_sinks(shuffle_cases(&attention)));
 }

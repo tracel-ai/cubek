@@ -96,7 +96,9 @@ pub trait AttentionLaunch: Debug {
     /// `[1, 1, 1, queries, val_dim]`, all row-major (`[B, KV, G, Q, _]` and `[B, KV, S, _]`);
     /// `lengths` holds the one sequence's attended keys, as `u32`, of which each query sees those
     /// `visibility` says. Where `logsumexp` is given, `[1, 1, 1, queries]` in the sum's element,
-    /// each query's `ln Σ exp(score)` over the keys it sees lands there.
+    /// each query's `ln Σ exp(score)` over the keys it sees lands there. Where `sinks` is given,
+    /// `[1, 1, 1, queries]` in the sum's element, each query's logit is one more score, with a
+    /// value of zero, in its softmax and its logsumexp.
     ///
     /// # Errors
     ///
@@ -110,6 +112,7 @@ pub trait AttentionLaunch: Debug {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,

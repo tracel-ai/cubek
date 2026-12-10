@@ -81,10 +81,16 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
     ) -> Result<(), Decline> {
+        if sinks.is_some() {
+            return Err(Decline::Unserved {
+                why: "the plane fragment microkernel takes no sinks: its cube takes them in",
+            });
+        }
         let [queries, keys] = self.seq;
         let item = &self.item;
         let space = Space::new(&[

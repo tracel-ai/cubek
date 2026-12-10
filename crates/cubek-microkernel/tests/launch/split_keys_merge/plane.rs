@@ -18,13 +18,15 @@ pub struct PlaneMergeLaunch {
 impl PlaneMergeLaunch {
     /// `out` `[1, 1, 1, queries, val_dim]` of `out_element` and `logsumexp` `[1, 1, 1, queries]`
     /// merged from `slot_out` `[1, 1, 1, queries, splits, val_dim]` and `slot_max` and `slot_sum`
-    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major.
+    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major. Where `sinks` is given,
+    /// `[1, 1, 1, queries]`, each query takes its logit in once.
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
         client: &Client,
         out: TensorArg,
         logsumexp: TensorArg,
+        sinks: Option<TensorArg>,
         slot_out: TensorArg,
         slot_max: TensorArg,
         slot_sum: TensorArg,
@@ -40,6 +42,7 @@ impl PlaneMergeLaunch {
                 1,
                 out,
                 Some(logsumexp).into(),
+                sinks.into(),
                 slot_out,
                 slot_max,
                 slot_sum,
@@ -55,6 +58,7 @@ impl PlaneMergeLaunch {
 fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -68,7 +72,7 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
-        &ComptimeOption::new_None(),
+        &sinks,
         &slot_box,
         slots.splits,
         slots,

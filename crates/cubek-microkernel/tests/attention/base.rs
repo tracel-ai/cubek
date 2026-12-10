@@ -1,6 +1,7 @@
 //! What every attention microkernel computes alone: `softmax(scale · q · kᵀ) · v` over one batch
 //! and one head, each query over the keys a visibility lets it see, all row-major, and each
-//! query's `ln Σ exp(scale · q · kᵀ)` over the same keys.
+//! query's `ln Σ exp(scale · q · kᵀ)` over the same keys. Where a case has sinks, each query's
+//! logit is one more score of those keys, with a value of zero.
 
 use crate::launch::Lines;
 use crate::launch::attention::{AttentionElements, AttentionLaunch};
@@ -111,9 +112,16 @@ impl HostAttention {
         (0..queries).any(|query| (0..keys).all(|key| !Self::sees(seq, visibility, query, key)))
     }
 
+    /// The logit with no value that query `query` takes in where a case has sinks: a few tenths
+    /// either side of the scores, which differs from query to query.
+    pub(crate) fn sink(query: usize) -> f32 {
+        ((3 * query) % 11) as f32 / 4.0 - 1.0
+    }
+
     /// The output over `[B, KV, G, Q, DV]`, and the logsumexp over `[B, KV, G, Q]`, each query
-    /// over the keys it sees under `visibility`.
-    pub(crate) fn out(&self, visibility: AttentionVisibility) -> [HostData; 2] {
+    /// over the keys it sees under `visibility`, and its logit ([`sink`](Self::sink)) where
+    /// `sinks`.
+    pub(crate) fn out(&self, visibility: AttentionVisibility, sinks: bool) -> [HostData; 2] {
         let [queries, keys] = self.seq;
         let [head, val] = self.dims;
         let scale = self.scale();
@@ -132,9 +140,15 @@ impl HostAttention {
                             .sum::<f32>()
                 })
                 .collect();
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sink = sinks.then(|| Self::sink(i));
+            let max = scores
+                .iter()
+                .copied()
+                .chain(sink)
+                .fold(f32::NEG_INFINITY, f32::max);
             let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            let total: f32 = weights.iter().sum();
+            let total: f32 =
+                weights.iter().sum::<f32>() + sink.map_or(0.0, |sink| (sink - max).exp());
             logsumexp[i] = max + total.ln();
             for d in 0..val {
                 out[i * val + d] = seen
@@ -170,7 +184,8 @@ pub(crate) trait AttentionSettings: Debug + Copy {
 }
 
 /// An attention of `elements` at `settings`, `steps` of the microkernel's step of keys long, its
-/// operands bound as `lines` says, each query seeing the keys `visibility` lets it.
+/// operands bound as `lines` says, each query seeing the keys `visibility` lets it, and taking in
+/// a logit with no value where `sinks`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttentionCase<S> {
     pub elements: AttentionElements,
@@ -178,6 +193,7 @@ pub(crate) struct AttentionCase<S> {
     pub lines: Lines,
     pub visibility: AttentionVisibility,
     pub steps: usize,
+    pub sinks: bool,
 }
 
 /// The attention microkernel `hw` picks at each case's settings.
@@ -215,6 +231,7 @@ impl<S: AttentionSettings> Attention<S> {
                             lines,
                             visibility: AttentionVisibility::Attended,
                             steps,
+                            sinks: false,
                         })
                     })
                 });
@@ -228,8 +245,24 @@ impl<S: AttentionSettings> Attention<S> {
                     lines: Lines::One,
                     visibility,
                     steps: 3,
+                    sinks: false,
                 });
                 attended.chain(hiding)
+            })
+            .collect()
+    }
+}
+
+impl<S: AttentionSettings> Attention<S> {
+    /// `cases`, each taking in a logit a query.
+    pub(crate) fn taking_sinks(
+        cases: impl IntoIterator<Item = AttentionCase<S>>,
+    ) -> Vec<AttentionCase<S>> {
+        cases
+            .into_iter()
+            .map(|case| AttentionCase {
+                sinks: true,
+                ..case
             })
             .collect()
     }
@@ -265,6 +298,10 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
         );
         let logsumexp = tensor(vec![-1e4; queries], shape![1, 1, 1, queries], item.sum);
         let lengths = tensor(vec![keys as f32], shape![1], ElemType::UInt(UIntKind::U32));
+        let sinks = case.sinks.then(|| {
+            let logits = (0..queries).map(HostAttention::sink).collect();
+            tensor(logits, shape![1, 1, 1, queries], item.sum).binding()
+        });
         let scale = attention.scale();
         launch.launch(
             client,
@@ -273,6 +310,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             tensor(attention.value, shape![1, 1, keys, val], input).binding(),
             out.clone().binding(),
             Some(logsumexp.clone().binding()),
+            sinks,
             lengths.binding().into_tensor_arg(),
             scale,
             case.visibility,
@@ -297,7 +335,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             .launch(&self.hw, case.elements, case.lines, case.steps)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
         HostAttention::new(launch.seq(), DIMS)
-            .out(case.visibility)
+            .out(case.visibility, case.sinks)
             .into()
     }
 

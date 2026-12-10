@@ -106,6 +106,7 @@ impl AttentionLaunch for CubeAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -166,6 +167,11 @@ impl AttentionLaunch for CubeAttentionLaunch {
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
         let logsumexp = logsumexp.map(|logsumexp| logsumexp.arg()).into();
+        // A logit a query, read by whoever holds its row.
+        let sinks = sinks
+            .map(|sinks| bound(sinks, item.sum, 1, &[B, KV, G, Q]).build())
+            .transpose()?;
+        let sinks = sinks.map(|sinks| sinks.arg()).into();
         let no_mask = Option::<TileTensorLaunch>::None.into();
         // SAFETY: every operand is bound through the launcher at the problem's own extents, the
         // keys and values are read no further than the attended length, and the kernel indexes
@@ -182,6 +188,7 @@ impl AttentionLaunch for CubeAttentionLaunch {
                     value.arg(),
                     out.arg(),
                     logsumexp,
+                    sinks,
                     no_mask,
                     lengths,
                     queries as u32,
@@ -204,6 +211,7 @@ impl AttentionLaunch for CubeAttentionLaunch {
                     value.arg(),
                     out.arg(),
                     logsumexp,
+                    sinks,
                     no_mask,
                     lengths,
                     queries as u32,
@@ -229,6 +237,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
@@ -246,6 +255,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     let value = value.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for sequence in &partitioning {
         for cube in sequence {
             let visible = VisibleKeys::new(
@@ -268,7 +278,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 &cube,
                 &o.at(&cube),
                 &lse.clone().map(|lse| lse.at(&cube)),
-                &ComptimeOption::new_None(),
+                &sinks.clone().map(|sinks| sinks.at(&cube)),
                 &q.at(&cube),
                 &k.at(&cube),
                 &v.at(&cube),
@@ -290,6 +300,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
@@ -307,6 +318,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     let v = TileStepReads::<E>::new(&value.tile(&partitioning));
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for sequence in &partitioning {
         for cube in sequence {
             let visible = VisibleKeys::new(
@@ -331,7 +343,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                 &cube,
                 &o.at(&cube),
                 &lse.clone().map(|lse| lse.at(&cube)),
-                &ComptimeOption::new_None(),
+                &sinks.clone().map(|sinks| sinks.at(&cube)),
                 &q.at(&cube),
                 &k,
                 &v,
