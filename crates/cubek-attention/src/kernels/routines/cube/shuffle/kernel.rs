@@ -1,18 +1,23 @@
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use crate::kernels::routines::cube::packed::route_packed_tile;
+use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::{
     CubeAttentionMicrokernel, cube_unstaged_attention_microkernel,
 };
 use cubek_microkernel::attention::plane::TileStepReads;
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, VisibleKeys};
 
 /// Every cube running the cube microkernel on its box with planes of shuffles, each reading its
 /// keys where they lie, over the keys its rows see, and writing each row's logsumexp where the
 /// launch binds one. Each operand is read in its own element and widened into the sum, `EA`:
 /// the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `query_ends`, `queries`, `keys`,
-///   `scale`: as `cube_staged_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `query_ends`, `queries`,
+///   `longest`, `keys`, `scale`, `compact`: as `cube_staged_attention_kernel`'s.
+#[allow(
+    clippy::clone_on_copy,
+    reason = "cube macro expands ComptimeOption clone"
+)]
 #[cube(launch_unchecked)]
 pub fn cube_shuffle_attention_kernel<
     EA: Float,
@@ -31,12 +36,14 @@ pub fn cube_shuffle_attention_kernel<
     len: &Tensor<u32>,
     query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
+    longest: u32,
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: CubeAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
+    #[comptime] compact: bool,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
@@ -48,37 +55,111 @@ pub fn cube_shuffle_attention_kernel<
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
 
-    for sequence in &partitioning {
-        for cube in sequence {
-            let visible =
-                VisibleKeys::new(len, &query_ends, &cube, queries, keys, &mask, visibility);
-            let steps = visible.steps(
-                &cube,
-                microkernel.seq_q(),
-                microkernel.region_keys(),
-                1usize,
-            );
-
-            cube_unstaged_attention_microkernel::<
-                EA,
-                EQ,
-                EO,
-                N,
-                TileStepReads<EK>,
-                TileStepReads<EV>,
-            >(
-                &cube,
-                &o.at(&cube),
-                &lse.clone().map(|lse| lse.at(&cube)),
-                &q.at(&cube),
-                &k,
-                &v,
-                &visible,
-                steps,
-                EA::cast_from(scale),
-                value_dim,
-                microkernel,
-            );
+    #[comptime]
+    if compact {
+        #[comptime]
+        match query_ends.clone() {
+            ComptimeOption::Some(ends) => {
+                let route = route_packed_tile(
+                    ends,
+                    queries,
+                    longest,
+                    microkernel.seq_q(),
+                    comptime!(partitioning.levels()[1].is_reversed(Q)),
+                );
+                if route.valid {
+                    let g_block = CUBE_POS_Y as usize;
+                    let kv_head = CUBE_POS_Z as usize;
+                    for sequence in partitioning
+                        .walk()
+                        .routed(B, route.sequence)
+                        .routed(KV, kv_head)
+                    {
+                        for cube in sequence.walk().routed(Q, route.q_block).routed(G, g_block) {
+                            run_cube_shuffle::<EA, EQ, EK, EV, EO, N>(
+                                &cube,
+                                &q,
+                                &k,
+                                &v,
+                                &o,
+                                &lse,
+                                &mask,
+                                len,
+                                &query_ends,
+                                queries,
+                                keys,
+                                scale,
+                                microkernel,
+                                value_dim,
+                                visibility,
+                            );
+                        }
+                    }
+                }
+            }
+            ComptimeOption::None => {}
         }
+    } else {
+        for sequence in &partitioning {
+            for cube in sequence {
+                run_cube_shuffle::<EA, EQ, EK, EV, EO, N>(
+                    &cube,
+                    &q,
+                    &k,
+                    &v,
+                    &o,
+                    &lse,
+                    &mask,
+                    len,
+                    &query_ends,
+                    queries,
+                    keys,
+                    scale,
+                    microkernel,
+                    value_dim,
+                    visibility,
+                );
+            }
+        }
+    }
+}
+
+/// Runs one shuffle attention cube when its query box holds at least one query of its sequence.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Size>(
+    cube: &Region,
+    q: &Tile,
+    k: &TileStepReads<EK>,
+    v: &TileStepReads<EV>,
+    o: &Tile,
+    lse: &ComptimeOption<Tile>,
+    mask: &ComptimeOption<Tile>,
+    len: &Tensor<u32>,
+    query_ends: &ComptimeOption<&Tensor<u32>>,
+    queries: u32,
+    keys: u32,
+    scale: f32,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] value_dim: usize,
+    #[comptime] visibility: AttentionVisibility,
+) {
+    let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility);
+    if u32::cast_from(cube.origin(Q)) < visible.seq_q {
+        let steps = visible.steps(cube, microkernel.seq_q(), microkernel.region_keys(), 1usize);
+
+        cube_unstaged_attention_microkernel::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
+            cube,
+            &o.at(cube),
+            &lse.clone().map(|lse| lse.at(cube)),
+            &q.at(cube),
+            k,
+            v,
+            &visible,
+            steps,
+            EA::cast_from(scale),
+            value_dim,
+            microkernel,
+        );
     }
 }

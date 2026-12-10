@@ -1,4 +1,5 @@
 use super::kernel::cube_shuffle_attention_kernel;
+use crate::kernels::routines::cube::packed::packed_query_cube_count;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
@@ -155,6 +156,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
+        let (cube_count, compact) = packed_query_cube_count(
+            tensors.client(),
+            &problem,
+            blueprint.microkernel.seq_q(),
+            blueprint.microkernel.heads,
+            binding.query_count as usize,
+            grid.launch.cube_count,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -164,7 +173,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         unsafe {
             cube_shuffle_attention_kernel::launch_unchecked(
                 tensors.client(),
-                grid.launch.cube_count,
+                cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.query,
                 binding.query,
@@ -176,12 +185,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,
+                problem.seq_q as u32,
                 problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.val_dim,
                 problem.visibility,
+                compact,
                 problem.work_item().operand_elements(),
             );
         }

@@ -1,4 +1,5 @@
 use super::kernel::cube_staged_attention_kernel;
+use crate::kernels::routines::cube::packed::packed_query_cube_count;
 use crate::kernels::{
     AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning, AttentionRoutine,
     AttentionRoutineProblem, AttentionTensors, KeyFixup, PackedLayout, QueryOrder,
@@ -188,6 +189,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
             .microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
+        let (cube_count, compact) = packed_query_cube_count(
+            tensors.client(),
+            &problem,
+            blueprint.microkernel.seq_q(),
+            blueprint.microkernel.heads,
+            binding.query_count as usize,
+            grid.launch.cube_count,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -197,7 +206,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
         unsafe {
             cube_staged_attention_kernel::launch_unchecked(
                 tensors.client(),
-                grid.launch.cube_count,
+                cube_count,
                 grid.launch.cube_dim,
                 binding.query,
                 key,
@@ -208,12 +217,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,
+                problem.seq_q as u32,
                 problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 blueprint.shared_memory.clone(),
                 problem.visibility,
+                compact,
                 [sum, staged, probabilities],
             );
         }

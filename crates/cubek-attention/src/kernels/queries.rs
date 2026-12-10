@@ -80,12 +80,19 @@ pub(crate) mod tests {
     };
 
     /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
-    /// their runs; a sequence with no queries holds an empty run; one sequence is a run alone.
-    const CASES: [Case; 6] = [
+    /// their runs; a sequence with no queries holds an empty run; one sequence is a run alone;
+    /// mostly empty sequences stress the compacted packed-queries grid.
+    const CASES: [Case; 7] = [
         BASE,
         Case {
             name: "a sequence with no queries",
             queries: &[5, 0, 40],
+            ..BASE
+        },
+        Case {
+            name: "mostly empty sequences with riding decode",
+            queries: &[0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0],
+            lengths: &[0, 0, 48, 0, 0, 0, 16, 0, 0, 0, 0, 0, 12, 0, 0, 0],
             ..BASE
         },
         Case {
