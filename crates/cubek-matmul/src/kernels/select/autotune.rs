@@ -58,10 +58,12 @@ pub fn float_few_rows(rows: usize) -> bool {
     (1..=FLOAT_FEW_ROWS).contains(&rows)
 }
 
-/// The most rows a packed product goes to the few-rows race with. Past it the staged routines
-/// win on arithmetic, and measuring a routine that does not stage at prefill widths would cost
-/// minutes of first-touch tuning for a candidate that cannot win there.
-pub const QUANTIZED_FEW_ROWS: usize = 32;
+/// The most rows a packed product goes to the few-rows race with: the sixteen rows of a
+/// tensor-core shuffle fragment (`CubeShuffleMatmulRoutine` declines past 16 rows, leaving only
+/// one-step staged fallbacks in the few-rows race). Past it the staged and block-scaled routines
+/// win on both bandwidth and arithmetic, and measuring a routine that does not stage at prefill
+/// widths would cost minutes of first-touch tuning for candidates that decline or cannot win.
+pub const QUANTIZED_FEW_ROWS: usize = 16;
 
 /// Whether a packed product of `rows` rows goes to the few-rows race: up to
 /// [`QUANTIZED_FEW_ROWS`], no rows included, the packed candidates' own admission answering every
