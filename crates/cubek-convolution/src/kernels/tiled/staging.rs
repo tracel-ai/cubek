@@ -16,11 +16,11 @@ pub enum ConvStaging {
 
 impl ConvStaging {
     /// Whether the output is masked whatever its extent.
-    pub(super) fn masks_out(self) -> bool {
+    pub fn masks_out(self) -> bool {
         self == Self::Masked
     }
 
-    pub(super) fn operands(self) -> &'static [MatmulOperand] {
+    pub fn operands(self) -> &'static [MatmulOperand] {
         match self {
             Self::Staged | Self::Masked => &[MatmulOperand::Lhs, MatmulOperand::Rhs],
             Self::Direct => &MatmulOperand::ALL,

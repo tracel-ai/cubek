@@ -575,6 +575,18 @@ fn the_quantized_bound_holds_its_edges() {
     assert!(!quantized_few_rows(QUANTIZED_FEW_ROWS + 1));
 }
 
+/// The quantized bound is what the widest non-staged packed candidate holds: the plane
+/// fragment holds at most one fragment's rows against a packed rhs, so a wider width routed
+/// to the few-rows autotune meets only non-staged candidates that decline it.
+#[test]
+fn the_quantized_bound_is_what_the_plane_fragment_holds() {
+    use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
+    assert_eq!(
+        QUANTIZED_FEW_ROWS,
+        PlaneFragmentMicrokernel::MAX_PACKED_ROWS
+    );
+}
+
 /// A packed input reaches its few-rows autotune by its own row ceiling, past the float one: the
 /// packed kernels stream to [`QUANTIZED_FEW_ROWS`], a float one to [`FLOAT_FEW_ROWS`].
 ///

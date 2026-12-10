@@ -1,17 +1,19 @@
+use super::tensors::ConvOperands;
 use super::{
     ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
 };
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
-use crate::launch::SpatialWindow;
+use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::Decline;
+use cubecl::prelude::TensorBinding;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
-    MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows, MatmulWorkItem,
+    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulReading, MatmulRows,
+    MatmulWorkItem,
 };
 use cubek_std::microkernel::OperandSource;
 use cubek_std::routine::EstimatedProblem;
@@ -25,13 +27,33 @@ pub const G: Dimension = Dimension(3);
 /// The batch and the output positions flattened into one dimension ([`ConvFlatten::Flattened`]).
 pub const P: Dimension = Dimension(4);
 
+/// The output dimension of each spatial dim.
+pub const OUT: [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] = spatial_labels(0);
+/// The tap dimension of each spatial dim.
+pub const TAP: [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] = spatial_labels(1);
+/// The phase dimension of each spatial dim.
+pub const PHASE: [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] = spatial_labels(2);
+
+/// The dimension of each spatial dim for the `part` of its labels: its out, tap or phase.
+const fn spatial_labels(part: u8) -> [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] {
+    let mut labels = [B; ConvDimension::MAX_SPATIAL_DIM_COUNT];
+    let mut dim = 0;
+    while dim < labels.len() {
+        let first =
+            ConvDimension::FIRST_SPATIAL + ConvDimension::LABEL_COUNT_PER_SPATIAL_DIM * dim as u8;
+        labels[dim] = Dimension(first + part);
+        dim += 1;
+    }
+    labels
+}
+
 /// How many spatial dims a convolution has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpatialDimCount(pub usize);
 
 /// What a dimension of the space measures: the one place that numbers the labels of the dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConvDimension {
+pub enum ConvDimension {
     Batch,
     ChannelsOut,
     ChannelsIn,
@@ -47,59 +69,74 @@ pub(crate) enum ConvDimension {
     Phase(usize),
 }
 
+const BATCH_LABEL: u8 = B.0;
+const CHANNELS_OUT_LABEL: u8 = CO.0;
+const CHANNELS_IN_LABEL: u8 = CI.0;
+const GROUPS_LABEL: u8 = G.0;
+const POSITIONS_LABEL: u8 = P.0;
+
 impl ConvDimension {
     /// The label of the first spatial dimension, which follows the channel, batch, group and
     /// positions labels.
     const FIRST_SPATIAL: u8 = P.0 + 1;
     /// A spatial dim takes three labels: its out, tap and phase dimensions.
-    const PER_SPATIAL_DIM: u8 = 3;
+    const LABEL_COUNT_PER_SPATIAL_DIM: u8 = 3;
     /// The most spatial dims whose labels, the last tap dimension included, fit in a label.
-    pub const MAX_SPATIAL_DIMS: usize =
-        ((u8::MAX - Self::FIRST_SPATIAL) / Self::PER_SPATIAL_DIM) as usize;
+    pub const MAX_SPATIAL_DIM_COUNT: usize =
+        ((u8::MAX - Self::FIRST_SPATIAL) / Self::LABEL_COUNT_PER_SPATIAL_DIM) as usize;
 
-    /// The dimension of this measure, the label [`Self::of`] reads back.
-    pub const fn dimension(self) -> Dimension {
+    /// The dimension of this measure, the label [`Self::from_dimension`] reads back.
+    ///
+    /// # Panics
+    ///
+    /// For a spatial dim of [`Self::MAX_SPATIAL_DIM_COUNT`] or more, whose label would not fit.
+    pub const fn as_dimension(self) -> Dimension {
         match self {
             Self::Batch => B,
             Self::ChannelsOut => CO,
             Self::ChannelsIn => CI,
             Self::Groups => G,
             Self::Positions => P,
-            Self::Out(dim) => Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8),
-            Self::Tap(dim) => {
-                Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8 + 1)
-            }
-            Self::Phase(dim) => {
-                Dimension(Self::FIRST_SPATIAL + Self::PER_SPATIAL_DIM * dim as u8 + 2)
-            }
+            Self::Out(dim) => OUT[dim],
+            Self::Tap(dim) => TAP[dim],
+            Self::Phase(dim) => PHASE[dim],
         }
     }
 
-    /// The measure of `dimension`, a label [`Self::dimension`] made.
-    pub fn of(dimension: Dimension) -> Self {
-        match dimension {
-            B => Self::Batch,
-            CO => Self::ChannelsOut,
-            CI => Self::ChannelsIn,
-            G => Self::Groups,
-            P => Self::Positions,
-            Dimension(label) if label >= Self::FIRST_SPATIAL => Self::of_spatial(label),
+    /// The measure of `dimension`, a label [`Self::as_dimension`] made.
+    ///
+    /// # Panics
+    ///
+    /// On a label that is none of a convolution's.
+    pub fn from_dimension(dimension: Dimension) -> Self {
+        match dimension.0 {
+            BATCH_LABEL => Self::Batch,
+            CHANNELS_OUT_LABEL => Self::ChannelsOut,
+            CHANNELS_IN_LABEL => Self::ChannelsIn,
+            GROUPS_LABEL => Self::Groups,
+            POSITIONS_LABEL => Self::Positions,
+            label if label >= Self::FIRST_SPATIAL => Self::from_spatial_label(label),
             _ => panic!("{dimension:?} is not a dimension of a convolution"),
         }
     }
 
     /// The `[out, tap]` dimension pair of each of `spatial_dims` spatial dims.
     pub fn spatial(spatial_dims: SpatialDimCount) -> impl Iterator<Item = [Dimension; 2]> {
-        (0..spatial_dims.0).map(|dim| [Self::Out(dim).dimension(), Self::Tap(dim).dimension()])
+        (0..spatial_dims.0)
+            .map(|dim| [Self::Out(dim).as_dimension(), Self::Tap(dim).as_dimension()])
     }
 }
 
 impl ConvDimension {
     /// The measure of a spatial `label`.
-    fn of_spatial(label: u8) -> Self {
+    ///
+    /// # Assumptions
+    ///
+    /// `label` is at least [`Self::FIRST_SPATIAL`].
+    fn from_spatial_label(label: u8) -> Self {
         let offset = label - Self::FIRST_SPATIAL;
-        let dim = usize::from(offset / Self::PER_SPATIAL_DIM);
-        match offset % Self::PER_SPATIAL_DIM {
+        let dim = usize::from(offset / Self::LABEL_COUNT_PER_SPATIAL_DIM);
+        match offset % Self::LABEL_COUNT_PER_SPATIAL_DIM {
             0 => Self::Out(dim),
             1 => Self::Tap(dim),
             _ => Self::Phase(dim),
@@ -116,18 +153,18 @@ pub enum ConvBias {
     PerChannel,
 }
 
-/// A convolution of `groups` blocks of channels, each a convolution of its own, and at most one bias
+/// A convolution of `group_count` blocks of channels, each a convolution of its own, and at most one bias
 /// value a channel, as the host describes it. Operands are read as a matmul's: the input is the lhs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvProblem {
     pub operation: ConvolutionOperation,
-    pub batch: usize,
+    pub batch_count: usize,
     /// The blocks of channels, one for an ungrouped convolution.
-    pub groups: usize,
+    pub group_count: usize,
     /// The input channels of one group.
-    pub channels_in: usize,
+    pub in_channel_count: usize,
     /// The output channels of one group.
-    pub channels_out: usize,
+    pub out_channel_count: usize,
     /// The extents and the window of each spatial dim.
     pub spatial: Vec<SpatialDim>,
     /// The element each operand is stored in.
@@ -150,6 +187,15 @@ pub struct ConvProblem {
 impl ConvProblem {
     /// The problem of `roles`' operation over operands whose shapes, as `roles` view them
     /// ([`ConvRoles::views`]), are `views`, summing in `dtypes`' registers.
+    ///
+    /// # Assumptions
+    ///
+    /// `views` hold every dim `roles`' extents read, and `window` has as many entries as the roles
+    /// have spatial dims.
+    ///
+    /// # Panics
+    ///
+    /// On a view shorter than the dims the roles read, against the assumption.
     pub fn from_views(
         roles: &ConvRoles,
         window: &[SpatialWindow],
@@ -164,15 +210,15 @@ impl ConvProblem {
         let gathered = extents.gathered.read(&views);
         Self {
             operation: roles.operation,
-            batch: extents.batch.read(&views),
-            groups: extents.groups.map_or(1, |groups| groups.read(&views)),
-            channels_in: extents.channels_in.read(&views),
-            channels_out: extents.channels_out.read(&views),
+            batch_count: extents.batch.read(&views),
+            group_count: extents.groups.map_or(1, |groups| groups.read(&views)),
+            in_channel_count: extents.channels_in.read(&views),
+            out_channel_count: extents.channels_out.read(&views),
             spatial: (0..window.len())
                 .map(|dim| SpatialDim {
-                    gathered: gathered[dim],
-                    kernel: kernel[dim],
-                    out: out[dim],
+                    gathered_cells: gathered[dim],
+                    tap_count: kernel[dim],
+                    out_cells: out[dim],
                     window: window[dim],
                 })
                 .collect(),
@@ -190,6 +236,80 @@ impl ConvProblem {
         }
     }
 
+    /// The problem the `operands` of `operation` state over `window`, each element as `dtypes`
+    /// says. Their shapes are already the roles' views, as the checks that built them read each
+    /// dim through those views.
+    ///
+    /// # Panics
+    ///
+    /// On a transposed forward, which [`ConvTensors`](super::ConvTensors) refuses before any
+    /// operands are held.
+    pub fn stated_by(
+        operands: &ConvOperands,
+        operation: ConvolutionOperation,
+        grouping: ConvGrouping,
+        window: &[SpatialWindow],
+        dtypes: &MatmulElems,
+    ) -> Self {
+        let start = |tensor: &TensorBinding| tensor.handle.offset_start.unwrap_or(0);
+        let shape = |tensor: &TensorBinding| tensor.shape.to_vec();
+        let bias = match operands.bias {
+            Some(_) => ConvBias::PerChannel,
+            None => ConvBias::Absent,
+        };
+        let roles = ConvRoles::of(operation, grouping, window)
+            .expect("tensors are checked when they are built");
+        Self::from_views(
+            &roles,
+            window,
+            MatmulOperands {
+                lhs: shape(&operands.input),
+                rhs: shape(&operands.rhs),
+                out: shape(&operands.out),
+            },
+            dtypes,
+            MatmulOperands {
+                lhs: ElemAlignment::from(&operands.input),
+                rhs: ElemAlignment::from(&operands.rhs),
+                out: ElemAlignment::from(&operands.out),
+            },
+            MatmulOperands {
+                lhs: start(&operands.input),
+                rhs: start(&operands.rhs),
+                out: start(&operands.out),
+            },
+            bias,
+        )
+        .with_out_strides(operands.out.strides.to_vec())
+    }
+
+    /// Why the window is not one a convolution steps by, or does not yield the spatial extents
+    /// this problem states.
+    pub fn window_mismatch(&self) -> Option<ConvDecline> {
+        if self
+            .spatial
+            .iter()
+            .any(|spatial_dim| spatial_dim.tap_count == 0)
+        {
+            return Some(ConvDecline::KernelEmpty);
+        }
+        let steps_zero = |spatial_dim: &SpatialDim| {
+            spatial_dim.window.stride == 0 || spatial_dim.window.dilation == 0
+        };
+        if self.spatial.iter().any(steps_zero) {
+            return Some(ConvDecline::WindowStepZero);
+        }
+        let roles = self.roles();
+        let states_output = |spatial_dim: &SpatialDim| {
+            let (input, output) = roles.gather.window_ends(spatial_dim);
+            spatial_dim
+                .window
+                .output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
+                == output
+        };
+        (!self.spatial.iter().all(states_output)).then_some(roles.extent_mismatch)
+    }
+
     /// This problem writing an output whose axes, as the roles view it, step by `strides`.
     pub fn with_out_strides(mut self, strides: Vec<usize>) -> Self {
         self.out_strides = Some(strides);
@@ -198,34 +318,43 @@ impl ConvProblem {
 
     /// This problem with its batch and output positions flattened or not, as `flatten` says.
     ///
-    /// # Errors
-    ///
-    /// [`ConvDecline::Unflattenable`] for flattened positions in a transposed forward or a phased
-    /// data backward, or over one spatial dim.
-    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Result<Self, Decline> {
+    /// Flattening a problem that is not [`flattenable`](Self::flattenable) states a problem whose
+    /// roles do not exist: the routine that prepares it declines it before it reads them.
+    pub fn with_flatten(mut self, flatten: ConvFlatten) -> Self {
+        self.flatten = flatten;
+        self
+    }
+
+    /// Whether the batch and the output positions can run flattened into one dimension: not in a
+    /// transposed forward or a phased data backward, nor over one spatial dim.
+    pub fn flattenable(&self) -> bool {
         let flattens = match self.operation {
             ConvolutionOperation::Forward | ConvolutionOperation::BackwardWeight => true,
             ConvolutionOperation::BackwardData => self.phasing() == ConvPhasing::Whole,
             ConvolutionOperation::ForwardTransposed => false,
         };
-        let flattenable = flattens && self.spatial.len() > 1;
-        if flatten == ConvFlatten::Flattened && !flattenable {
-            return Err(ConvDecline::Unflattenable.into());
-        }
-        self.flatten = flatten;
-        Ok(self)
+        flattens && self.spatial.len() > 1
     }
 
     /// The roles the operation gives the dimensions of the space.
     ///
+    /// # Assumptions
+    ///
+    /// The problem is flattened only where it is [`flattenable`](Self::flattenable).
+    ///
     /// # Panics
     ///
     /// On a transposed forward, which [`ConvTensors`](super::ConvTensors) refuses before any
-    /// problem is stated.
+    /// problem is stated, and on a flattened problem that is not flattenable, against the
+    /// assumption.
     pub fn roles(&self) -> ConvRoles {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
-        let roles = ConvRoles::of(self.operation, ConvGrouping::of(self.groups), &windows)
-            .expect("a problem is stated by tensors that were checked");
+        let roles = ConvRoles::of(
+            self.operation,
+            ConvGrouping::from_group_count(self.group_count),
+            &windows,
+        )
+        .expect("a problem is stated by tensors that were checked");
         match self.flatten {
             ConvFlatten::Unflattened => roles,
             ConvFlatten::Flattened => roles.flattened(),
@@ -240,41 +369,12 @@ impl ConvProblem {
         )
     }
 
-    /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows
-    /// are not contiguous or do not step evenly.
-    fn layouts(&self) -> MatmulOperands<MatmulLayout> {
-        let layouts = self.roles().layouts();
-        let out = match layouts.out {
-            MatmulLayout::Row if !self.out_steps_in_rows() => MatmulLayout::Strided,
-            layout => layout,
-        };
-        MatmulOperands { out, ..layouts }
-    }
-
-    /// Whether the output's innermost axis is contiguous and its rows one step apart: a phase's rows
-    /// lie a stride apart, and flattened positions cross every axis they flatten.
-    fn out_steps_in_rows(&self) -> bool {
-        let roles = self.roles();
-        if roles.phasing != ConvPhasing::Whole {
-            return false;
-        }
-        let Some(strides) = &self.out_strides else {
-            return true;
-        };
-        let flattened = match roles.flatten {
-            ConvFlatten::Unflattened => Vec::new(),
-            ConvFlatten::Flattened => roles.flattened_dimensions(),
-        };
-        let axes = roles.unflattened(&roles.out_coordinates());
-        let crossed: Vec<(usize, usize)> = axes
-            .iter()
-            .zip(strides)
-            .filter(|(axis, _)| flattened.contains(axis))
-            .map(|(&axis, &stride)| (self.extent(axis), stride))
-            .filter(|&(extent, _)| extent > 1)
-            .collect();
-        let adjoin = |pair: &[(usize, usize)]| pair[0].1 == pair[1].0 * pair[1].1;
-        strides.last() == Some(&1) && crossed.windows(2).all(adjoin)
+    /// The alignment a view of `operand` starts at, as the launch reads it.
+    pub fn start_alignment(&self, operand: MatmulOperand) -> ElemAlignment {
+        ElemAlignment::at_start(
+            self.start_bytes.get(operand),
+            self.elements.get(operand).size(),
+        )
     }
 
     /// What every microkernel of this problem is handed.
@@ -316,20 +416,38 @@ impl ConvProblem {
     }
 
     /// What `dimension` measures in this problem.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is a dimension of a convolution, and a spatial one is of a dim this problem has.
+    ///
+    /// # Panics
+    ///
+    /// On a dimension that is not one, or one of a spatial dim the problem lacks, against the
+    /// assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
         let phasing = self.phasing();
-        match ConvDimension::of(dimension) {
-            ConvDimension::Batch => self.batch,
-            ConvDimension::ChannelsOut => self.channels_out,
-            ConvDimension::ChannelsIn => self.channels_in,
-            ConvDimension::Groups => self.groups,
+        match ConvDimension::from_dimension(dimension) {
+            ConvDimension::Batch => self.batch_count,
+            ConvDimension::ChannelsOut => self.out_channel_count,
+            ConvDimension::ChannelsIn => self.in_channel_count,
+            ConvDimension::Groups => self.group_count,
             ConvDimension::Positions => {
-                self.batch * self.spatial.iter().map(|dim| dim.out).product::<usize>()
+                self.batch_count
+                    * self
+                        .spatial
+                        .iter()
+                        .map(|dim| dim.out_cells)
+                        .product::<usize>()
             }
-            ConvDimension::Out(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_out(),
-            ConvDimension::Out(dim) => self.spatial[dim].out,
-            ConvDimension::Tap(dim) if phasing.is_phased(dim) => self.spatial[dim].phased_taps(),
-            ConvDimension::Tap(dim) => self.spatial[dim].kernel,
+            ConvDimension::Out(dim) if phasing.is_phased_spatial_dim(dim) => {
+                self.spatial[dim].phased_out()
+            }
+            ConvDimension::Out(dim) => self.spatial[dim].out_cells,
+            ConvDimension::Tap(dim) if phasing.is_phased_spatial_dim(dim) => {
+                self.spatial[dim].phased_taps()
+            }
+            ConvDimension::Tap(dim) => self.spatial[dim].tap_count,
             ConvDimension::Phase(dim) => self.spatial[dim].window.stride,
         }
     }
@@ -359,20 +477,6 @@ impl ConvProblem {
                 .any(|spatial_dim| spatial_dim.window.padding > 0)
     }
 
-    /// How each operand's cells lie in its buffer: the input gathered by the window, and the
-    /// weight and the input gradient gathered by the phases where a data backward is phased.
-    fn sources(&self) -> MatmulOperands<OperandSource> {
-        let phased = match self.roles().phasing {
-            ConvPhasing::Whole => OperandSource::Direct,
-            ConvPhasing::Strided(_) => OperandSource::Gathered,
-        };
-        MatmulOperands {
-            lhs: OperandSource::Gathered,
-            rhs: phased,
-            out: phased,
-        }
-    }
-
     /// The input as the tiled contraction reads it, over [`ConvRoles::lhs`]: a channels last buffer,
     /// its channels split by group where the convolution is grouped, whose spatial dims are each
     /// addressed by an output dimension and a tap dimension. The data backward reads the gradient
@@ -380,7 +484,7 @@ impl ConvProblem {
     pub fn input_projection(&self) -> Projection {
         let roles = self.roles();
         let spatial = roles.spatial().zip(&self.spatial).enumerate().map(
-            |(dim, ([out, tap], spatial_dim))| match roles.phasing.is_phased(dim) {
+            |(dim, ([out, tap], spatial_dim))| match roles.phasing.is_phased_spatial_dim(dim) {
                 true => spatial_dim.phased_gradient_map(out, tap),
                 false => roles.gather.map(&spatial_dim.window, out, tap),
             },
@@ -403,20 +507,13 @@ impl ConvProblem {
         }
     }
 
-    /// The dimensions [`P`] flattens, outermost first, each with its extent.
-    fn flattened_extents(&self, roles: &ConvRoles) -> Vec<(Dimension, usize)> {
-        (roles.flattened_dimensions().into_iter())
-            .map(|dimension| (dimension, self.extent(dimension)))
-            .collect()
-    }
-
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each
     /// addressed by a tap dimension and a phase dimension where the dim is strided.
     pub fn phased_weight_projection(&self) -> Projection {
         let roles = self.roles();
         let taps = self.spatial.iter().enumerate().map(|(dim, spatial_dim)| {
-            let tap = ConvDimension::Tap(dim).dimension();
-            match roles.phasing.phase(dim) {
+            let tap = ConvDimension::Tap(dim).as_dimension();
+            match roles.phasing.phase_of_spatial_dim(dim) {
                 Some(phase) => spatial_dim.phased_tap_map(tap, phase),
                 None => PhysicalAxisMap::of(tap),
             }
@@ -434,8 +531,8 @@ impl ConvProblem {
     pub fn phased_output_projection(&self) -> Projection {
         let roles = self.roles();
         let spatial = self.spatial.iter().enumerate().map(|(dim, spatial_dim)| {
-            let out = ConvDimension::Out(dim).dimension();
-            match roles.phasing.phase(dim) {
+            let out = ConvDimension::Out(dim).as_dimension();
+            match roles.phasing.phase_of_spatial_dim(dim) {
                 Some(phase) => spatial_dim.phased_out_map(out, phase),
                 None => PhysicalAxisMap::of(out),
             }
@@ -446,17 +543,18 @@ impl ConvProblem {
             .chain(spatial)
             .chain([PhysicalAxisMap::of(CI)])
             .collect();
-        Projection::new(&roles.free.in_order(), &maps)
+        Projection::new(&roles.free.in_order().collect::<Vec<_>>(), &maps)
     }
 
     /// The value of each tap map's launch coefficient ([`SpatialDim::phased_tap_map`]), the stride
     /// of each dim with a ragged phase, in the order of the weight's axes.
-    pub fn phased_tap_strides(&self) -> Vec<u32> {
+    pub fn phased_tap_strides(&self) -> impl Iterator<Item = u32> + '_ {
         let phasing = self.phasing();
         (self.spatial.iter().enumerate())
-            .filter(|&(dim, spatial_dim)| phasing.is_phased(dim) && spatial_dim.has_ragged_taps())
+            .filter(move |&(dim, spatial_dim)| {
+                phasing.is_phased_spatial_dim(dim) && spatial_dim.has_ragged_taps()
+            })
             .map(|(_, spatial_dim)| spatial_dim.window.stride as u32)
-            .collect()
     }
 
     /// Whether every position the window reads lies in the input, so no read needs a check of its
@@ -469,15 +567,75 @@ impl ConvProblem {
     }
 }
 
+impl ConvProblem {
+    /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows
+    /// are not contiguous or do not step evenly.
+    fn layouts(&self) -> MatmulOperands<MatmulLayout> {
+        let layouts = self.roles().layouts();
+        let out = match layouts.out {
+            MatmulLayout::Row if !self.out_steps_in_rows() => MatmulLayout::Strided,
+            layout => layout,
+        };
+        MatmulOperands { out, ..layouts }
+    }
+
+    /// Whether the output's innermost axis is contiguous and its rows one step apart: a phase's rows
+    /// lie a stride apart, and flattened positions cross every axis they flatten.
+    fn out_steps_in_rows(&self) -> bool {
+        let roles = self.roles();
+        if roles.phasing != ConvPhasing::Whole {
+            return false;
+        }
+        let Some(strides) = &self.out_strides else {
+            return true;
+        };
+        let flattened = match roles.flatten {
+            ConvFlatten::Unflattened => Vec::new(),
+            ConvFlatten::Flattened => roles.flattened_dimensions(),
+        };
+        let axes = roles.unflattened(&roles.out_coordinates().collect::<Vec<_>>());
+        let crossed: Vec<(usize, usize)> = axes
+            .iter()
+            .zip(strides)
+            .filter(|(axis, _)| flattened.contains(axis))
+            .map(|(&axis, &stride)| (self.extent(axis), stride))
+            .filter(|&(extent, _)| extent > 1)
+            .collect();
+        let adjoin = |pair: &[(usize, usize)]| pair[0].1 == pair[1].0 * pair[1].1;
+        strides.last() == Some(&1) && crossed.windows(2).all(adjoin)
+    }
+
+    /// How each operand's cells lie in its buffer: the input gathered by the window, and the
+    /// weight and the input gradient gathered by the phases where a data backward is phased.
+    fn sources(&self) -> MatmulOperands<OperandSource> {
+        let phased = match self.roles().phasing {
+            ConvPhasing::Whole => OperandSource::Direct,
+            ConvPhasing::Strided(_) => OperandSource::Gathered,
+        };
+        MatmulOperands {
+            lhs: OperandSource::Gathered,
+            rhs: phased,
+            out: phased,
+        }
+    }
+
+    /// The dimensions [`P`] flattens, outermost first, each with its extent.
+    fn flattened_extents(&self, roles: &ConvRoles) -> Vec<(Dimension, usize)> {
+        (roles.flattened_dimensions().into_iter())
+            .map(|dimension| (dimension, self.extent(dimension)))
+            .collect()
+    }
+}
+
 impl EstimatedProblem for ConvProblem {
     fn demand(&self) -> Work {
         // The data backward is the forward convolution of the gradient's shape over the input's.
         let gather = self.roles().gather;
         ConvCost {
-            batch: self.batch,
-            groups: self.groups,
-            channels_in: self.channels_in,
-            channels_out: self.channels_out,
+            batch: self.batch_count,
+            groups: self.group_count,
+            channels_in: self.in_channel_count,
+            channels_out: self.out_channel_count,
             spatial: self
                 .spatial
                 .iter()
@@ -485,14 +643,14 @@ impl EstimatedProblem for ConvProblem {
                     let (input, out) = gather.window_ends(spatial_dim);
                     ConvCostDim {
                         input,
-                        kernel: spatial_dim.kernel,
+                        kernel: spatial_dim.tap_count,
                         out,
                     }
                 })
                 .collect(),
             bias_elems: match self.bias {
                 ConvBias::Absent => 0,
-                ConvBias::PerChannel => self.groups * self.channels_out,
+                ConvBias::PerChannel => self.group_count * self.out_channel_count,
             },
             elems: MatmulGlobalElems {
                 lhs: self.elements.lhs,
@@ -542,28 +700,50 @@ mod tests {
         assert_eq!(sources(BackwardData, 2), MatmulOperands::all(Gathered));
     }
 
-    /// A data backward flattens unphased only: a strided one reads its gradient by phases.
+    /// A forward over a 3x3 window of 10 by 8 that states its extents.
+    fn windowed_forward() -> ConvProblem {
+        ConvProblem::from(&Conv2dProblem {
+            input_shape: [2, 4, 10, 8],
+            weight_shape: [4, 4, 3, 3],
+            args: ConvolutionArgs {
+                stride: [1; 2],
+                padding: [1; 2],
+                dilation: [1; 2],
+            },
+            operation: Forward,
+            element: Conv2dElement::F32,
+            bias: ConvBias::Absent,
+        })
+    }
+
+    /// A window whose extents it yields has no mismatch.
     #[test]
-    fn a_phased_data_backward_does_not_flatten() {
-        let problem = |stride| {
-            ConvProblem::from(&Conv2dProblem {
-                input_shape: [2, 4, 10, 8],
-                weight_shape: [4, 4, 3, 3],
-                args: ConvolutionArgs {
-                    stride: [stride; 2],
-                    padding: [1; 2],
-                    dilation: [1; 2],
-                },
-                operation: BackwardData,
-                element: Conv2dElement::F32,
-                bias: ConvBias::Absent,
-            })
-        };
-        assert!(problem(1).with_flatten(ConvFlatten::Flattened).is_ok());
-        assert_eq!(
-            problem(2).with_flatten(ConvFlatten::Flattened).err(),
-            Some(ConvDecline::Unflattenable.into())
-        );
+    fn a_window_that_states_its_extents_has_no_mismatch() {
+        assert_eq!(windowed_forward().window_mismatch(), None);
+    }
+
+    /// A window with no taps is named an empty kernel.
+    #[test]
+    fn a_window_with_no_taps_is_an_empty_kernel() {
+        let mut problem = windowed_forward();
+        problem.spatial[0].tap_count = 0;
+        assert_eq!(problem.window_mismatch(), Some(ConvDecline::KernelEmpty));
+    }
+
+    /// A window that steps by nothing is named so.
+    #[test]
+    fn a_window_that_steps_by_nothing_is_named() {
+        let mut problem = windowed_forward();
+        problem.spatial[1].window.stride = 0;
+        assert_eq!(problem.window_mismatch(), Some(ConvDecline::WindowStepZero));
+    }
+
+    /// An output longer than the window yields is named a forward extent.
+    #[test]
+    fn an_output_longer_than_the_window_yields_is_a_forward_extent() {
+        let mut problem = windowed_forward();
+        problem.spatial[0].out_cells += 1;
+        assert_eq!(problem.window_mismatch(), Some(ConvDecline::ForwardExtent));
     }
 
     #[test]
@@ -585,14 +765,12 @@ mod tests {
             ]
             .into_iter()
             .chain(spatial);
-            let mut labels = Vec::new();
             for measure in measures {
-                assert_eq!(ConvDimension::of(measure.dimension()), measure);
-                labels.push(measure.dimension().0);
+                assert_eq!(
+                    ConvDimension::from_dimension(measure.as_dimension()),
+                    measure
+                );
             }
-            labels.sort_unstable();
-            labels.dedup();
-            assert_eq!(labels.len(), 5 + 3 * count);
         }
     }
 
@@ -614,7 +792,13 @@ mod tests {
                 bias: ConvBias::Absent,
             });
             let spatial: Vec<_> = (problem.spatial.iter())
-                .map(|spatial_dim| (spatial_dim.gathered, spatial_dim.kernel, spatial_dim.out))
+                .map(|spatial_dim| {
+                    (
+                        spatial_dim.gathered_cells,
+                        spatial_dim.tap_count,
+                        spatial_dim.out_cells,
+                    )
+                })
                 .collect();
             let expected = match operation {
                 BackwardData => [(8, 3, 10), (7, 2, 8)],
@@ -622,9 +806,24 @@ mod tests {
                     [(10, 3, 8), (8, 2, 7)]
                 }
             };
-            let channels = (problem.batch, problem.channels_in, problem.channels_out);
+            let channels = (
+                problem.batch_count,
+                problem.in_channel_count,
+                problem.out_channel_count,
+            );
             assert_eq!(channels, (2, 3, 5), "{operation:?}");
             assert_eq!(spatial, expected, "{operation:?}");
+        }
+    }
+
+    /// Each constant is the label the measure made: `FIRST_SPATIAL` and three to a spatial dim.
+    #[test]
+    fn every_spatial_constant_is_the_label_its_measure_made() {
+        for dim in 0..ConvDimension::MAX_SPATIAL_DIM_COUNT {
+            let first = ConvDimension::FIRST_SPATIAL + 3 * dim as u8;
+            assert_eq!(OUT[dim], Dimension(first), "out {dim}");
+            assert_eq!(TAP[dim], Dimension(first + 1), "tap {dim}");
+            assert_eq!(PHASE[dim], Dimension(first + 2), "phase {dim}");
         }
     }
 }

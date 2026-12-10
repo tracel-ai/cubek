@@ -12,8 +12,8 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_WIDE, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS,
+    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube staged routine's lead on every prompt case.
@@ -159,6 +159,15 @@ fn every_cube_staged_setting_matches_the_host_at_a_head_dim_of_128() {
 fn every_cube_staged_setting_reads_every_fp8_cache() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_FP8));
+}
+
+/// Every setting the routine lists over an `e4m3` cache whose first key draws every query's score
+/// far above the others', as a model's attention sink does: the others' probabilities, cast to
+/// `e4m3` beside the values, would round to zero while the softmax's sum still counts them.
+#[test]
+fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    forward.check(forward.at_every_setting(&[PROMPT_SUNK_FP8]));
 }
 
 /// Every setting the routine lists over a cache quantized per tensor at a model's head dim: the

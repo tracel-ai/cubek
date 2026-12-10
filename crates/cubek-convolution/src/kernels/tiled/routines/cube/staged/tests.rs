@@ -3,21 +3,24 @@
 
 use super::*;
 use crate::components::ConvolutionOperation;
+use crate::eval::benchmarks::Conv2dElement;
 use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
+use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
-    cell_stating_cmma, cmma_8x32_only, cmma_only, dense, mma_only, nvidia, problems,
+    cell_stating_cmma, cmma_8x32_only, cmma_only, cpu, dense, mma_only, nvidia, problems,
 };
-use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
+use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::space::ComputeScope;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::{KernelEstimate, StageLayout};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::routine::Routine;
 
-fn conv2d(name: &str) -> Conv2dProblem {
+fn conv2d_named(name: &str) -> Conv2dProblem {
     problems()
         .into_iter()
         .find(|(known, _)| *known == name)
@@ -25,14 +28,14 @@ fn conv2d(name: &str) -> Conv2dProblem {
         .1
 }
 
-fn problem(name: &str) -> ConvProblem {
-    ConvProblem::from(&conv2d(name))
+fn problem_named(name: &str) -> ConvProblem {
+    ConvProblem::from(&conv2d_named(name))
 }
 
 /// A few channels make a step of taps beside the channels, which both instructions serve.
 #[test]
 fn a_step_of_taps_is_served_by_either_instruction() {
-    let problem = problem("few_channels_deep_filter");
+    let problem = problem_named("few_channels_deep_filter");
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for settings in [settings::F2X2_P2X2_T16, settings::F1X2_P1X2_T16] {
             assert!(
@@ -47,11 +50,12 @@ fn a_step_of_taps_is_served_by_either_instruction() {
 /// writes its own cells and masks only where the extent needs it.
 #[test]
 fn only_a_cmma_output_is_masked_to_bounce() {
-    let problem = problem("channels_64");
+    let problem = problem_named("channels_64");
     let masks_out = |hw| {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     assert!(masks_out(nvidia()));
@@ -76,6 +80,7 @@ fn a_cmma_output_whose_rows_are_not_stored_in_turn_is_masked() {
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     assert!(masks_out(ConvolutionOperation::BackwardWeight, 1));
@@ -93,10 +98,11 @@ fn a_cmma_output_bound_at_other_strides_than_rows_is_masked() {
     let problem = ConvProblem::from(&dense());
     let masks_out = |settings: CubeStagedConvSettings, strides: [usize; 4]| {
         let problem = problem.clone().with_out_strides(strides.to_vec());
-        let problem = flattened(&problem, &settings).expect("a forward flattens");
+        let problem = flattened(&problem, &settings);
         CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares")
             .0
+            .placement
             .masks_out
     };
     let whole = settings::F2X2_P2X2_T16;
@@ -133,7 +139,7 @@ fn a_device_with_no_matrix_instruction_or_planes_declines_every_problem() {
 /// launch, at either plane width, on a device whose tile picks the eight-row instruction.
 #[test]
 fn planes_across_past_the_cube_are_refused_by_name() {
-    let narrow = problem("map_7_wide");
+    let narrow = problem_named("map_7_wide");
     let settings = settings::F1X1_P1X2_T8.across(7);
     for (plane_width, most_units) in [(32, 256), (64, 512)] {
         let mut hw = cmma_8x32_only();
@@ -151,8 +157,8 @@ fn planes_across_past_the_cube_are_refused_by_name() {
 
 /// The catalog's 64 channel shape read as a data backward of `channels_out` output channels,
 /// which it contracts.
-fn data_backward(channels_out: usize) -> ConvProblem {
-    let forward = conv2d("channels_64");
+fn data_backward_of_out_channels(channels_out: usize) -> ConvProblem {
+    let forward = conv2d_named("channels_64");
     let [_, channels_in, kh, kw] = forward.weight_shape;
     ConvProblem::from(&Conv2dProblem {
         operation: ConvolutionOperation::BackwardData,
@@ -167,10 +173,15 @@ fn data_backward(channels_out: usize) -> ConvProblem {
 fn a_data_backward_over_overhanging_channels_reads_one_element_wide() {
     let widths = |channels_out| {
         let settings = settings::F2X2_P2X2_T16;
-        CubeStagedConvRoutine::prepare(&nvidia(), &data_backward(channels_out), &settings)
-            .expect("cmma serves whole steps of channels")
-            .0
-            .widths
+        CubeStagedConvRoutine::prepare(
+            &nvidia(),
+            &data_backward_of_out_channels(channels_out),
+            &settings,
+        )
+        .expect("cmma serves whole steps of channels")
+        .0
+        .placement
+        .widths
     };
     assert!(widths(32).lhs > 1);
     assert_eq!(widths(24).lhs, 1);
@@ -180,7 +191,7 @@ fn a_data_backward_over_overhanging_channels_reads_one_element_wide() {
 /// instructions serve.
 #[test]
 fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
-    let problem = data_backward(3);
+    let problem = data_backward_of_out_channels(3);
     let settings = settings::F2X2_P2X2_T16;
     for hw in [nvidia(), cmma_only(), mma_only()] {
         assert!(CubeStagedConvRoutine::prepare(&hw, &problem, &settings).is_ok());
@@ -188,13 +199,8 @@ fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
 }
 
 /// `problem` with its output positions flattened as `settings` run it, as a launch flattens it.
-fn flattened(
-    problem: &ConvProblem,
-    settings: &CubeStagedConvSettings,
-) -> Result<ConvProblem, Decline> {
-    problem
-        .clone()
-        .with_flatten(CubeStagedConvRoutine::flatten(settings))
+fn flattened(problem: &ConvProblem, settings: &CubeStagedConvSettings) -> ConvProblem {
+    CubeStagedConvRoutine::flatten_problem(problem.clone(), settings)
 }
 
 /// The catalog problems as the launch states them.
@@ -229,20 +235,27 @@ fn named(refusal: &Decline) -> bool {
         || matches!(refusal, Decline::SharedMemoryPastDevice { .. })
 }
 
-/// Every listed setting prepares each problem or is declined by name, and some setting serves
-/// each problem, through either instruction.
+/// Every listed setting prepares each problem or is declined by name.
 #[test]
-fn every_setting_prepares_or_declines_by_name() {
+fn every_setting_prepares_or_is_declined_by_name() {
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for (name, problem) in staged_problems() {
             for settings in CubeStagedConvRoutine::settings(&hw) {
-                let Err(refusal) = flattened(&problem, &settings)
-                    .and_then(|problem| CubeStagedConvRoutine::prepare(&hw, &problem, &settings))
-                else {
+                let problem = flattened(&problem, &settings);
+                let Err(refusal) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings) else {
                     continue;
                 };
                 assert!(named(&refusal), "{settings} on {name}: {refusal:?}");
             }
+        }
+    }
+}
+
+/// Some setting serves each problem, through either instruction.
+#[test]
+fn some_setting_serves_each_problem() {
+    for hw in [nvidia(), cmma_only(), mma_only()] {
+        for (name, problem) in staged_problems() {
             assert!(
                 CubeStagedConvRoutine::prepare_first_served(&hw, &problem).is_ok(),
                 "no setting serves {name}"
@@ -251,33 +264,53 @@ fn every_setting_prepares_or_declines_by_name() {
     }
 }
 
-/// A cube's estimate holds the staging its partitioning places, and the cubes perform at least
-/// what the problem asks.
+/// A device with no plane instruction lists no cube staged setting.
 #[test]
-fn every_setting_estimates_whole() {
+fn a_device_with_no_plane_instruction_lists_no_cube_staged_setting() {
+    assert!(CubeStagedConvRoutine::settings(&cpu(12, 12)).is_empty());
+    assert!(!CubeStagedConvRoutine::settings(&nvidia()).is_empty());
+}
+
+/// Every listed setting that prepares a catalog problem on the device, with the problem it
+/// prepared and the estimate of its launch.
+fn estimates() -> Vec<(String, ConvProblem, KernelEstimate, CubeStagedConvSettings)> {
     let hw = nvidia();
-    let mut prepared = 0;
+    let mut estimates = Vec::new();
     for settings in CubeStagedConvRoutine::settings(&hw) {
         for (name, problem) in staged_problems() {
-            let Ok(problem) = flattened(&problem, &settings) else {
-                continue;
-            };
+            let problem = flattened(&problem, &settings);
             let Ok((blueprint, grid)) = CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             else {
                 continue;
             };
-            prepared += 1;
             let mut estimate = KernelEstimate::from(&grid);
             CubeStagedConvRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
-            let staging = estimate.staging.as_ref().expect("a staging");
-            assert!(estimate.work.is_some(), "{settings} on {name}: no work");
-            assert!(!staging.reads.is_empty(), "{settings} on {name}");
-            let performed = staging.operations * estimate.cubes.expect("a static grid") as f64;
-            let useful = problem.demand().compute_ops as f64;
-            assert!(performed >= useful, "{settings} on {name}");
+            estimates.push((name.to_string(), problem, estimate, settings));
         }
     }
-    assert!(prepared > 0, "no setting prepares here");
+    assert!(!estimates.is_empty(), "no setting prepares here");
+    estimates
+}
+
+/// A cube's estimate holds the staging its partitioning places.
+#[test]
+fn an_estimate_holds_the_staging_its_partitioning_places() {
+    for (name, _, estimate, settings) in estimates() {
+        let staging = estimate.staging.as_ref().expect("a staging");
+        assert!(estimate.work.is_some(), "{settings} on {name}: no work");
+        assert!(!staging.reads.is_empty(), "{settings} on {name}");
+    }
+}
+
+/// The cubes perform at least what the problem asks.
+#[test]
+fn the_cubes_perform_at_least_what_the_problem_asks() {
+    for (name, problem, estimate, settings) in estimates() {
+        let staging = estimate.staging.as_ref().expect("a staging");
+        let performed = staging.operations * estimate.cubes.expect("a static grid") as f64;
+        let useful = problem.demand().compute_ops as f64;
+        assert!(performed >= useful, "{settings} on {name}");
+    }
 }
 
 /// A flattened forward without groups has no dimension across, so planes spread across one are
@@ -286,7 +319,7 @@ fn every_setting_estimates_whole() {
 fn planes_across_a_flattened_forward_are_declined() {
     let settings = settings::F1X2_P1X2_T16.across(2).flattened();
     let problem = ConvProblem::from(&dense());
-    let problem = flattened(&problem, &settings).expect("a 2D forward flattens");
+    let problem = flattened(&problem, &settings);
     assert_eq!(
         CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
         Some(ConvDecline::NothingAcross.into())
@@ -297,17 +330,94 @@ fn planes_across_a_flattened_forward_are_declined() {
 /// they ride `X`.
 #[test]
 fn flattened_rows_of_a_large_batch_ride_the_grid_x() {
-    const BATCH: usize = 2048;
+    const BATCH_COUNT: usize = 2048;
     let settings = settings::F2X2_P2X2_T16.flattened();
     let large = Conv2dProblem {
-        input_shape: [BATCH, 64, 58, 58],
+        input_shape: [BATCH_COUNT, 64, 58, 58],
         ..dense()
     };
-    let problem = flattened(&ConvProblem::from(&large), &settings).expect("a 2D forward flattens");
+    let problem = flattened(&ConvProblem::from(&large), &settings);
     let (_, grid) = CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
         .expect("the boxes fit the grid's X");
     let CubeCount::Static(x, ..) = grid.launch.cube_count else {
         panic!("a prepared grid states its cubes");
     };
     assert!(x as usize > u16::MAX as usize, "{x} cubes along X");
+}
+
+/// A flattened setting declines a problem that is not flattened, by name.
+#[test]
+fn a_flattened_setting_declines_an_unflattened_problem() {
+    let problem = ConvProblem::from(&dense());
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::FlattenElsewhere.into())
+    );
+}
+
+/// A phased data backward flattened is declined by `prepare` as unflattenable, before any role of
+/// it is read.
+#[test]
+fn a_phased_data_backward_flattened_is_declined_by_prepare() {
+    let phased = ConvProblem::from(&Conv2dProblem {
+        input_shape: [2, 4, 10, 8],
+        weight_shape: [4, 4, 3, 3],
+        args: ConvolutionArgs {
+            stride: [2; 2],
+            padding: [1; 2],
+            dilation: [1; 2],
+        },
+        operation: ConvolutionOperation::BackwardData,
+        element: Conv2dElement::F32,
+        bias: ConvBias::Absent,
+    });
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    let problem = flattened(&phased, &settings);
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::Unflattenable.into())
+    );
+}
+
+/// A setting whose instruction has rows the device offers none of is declined by name.
+#[test]
+fn a_setting_of_rows_the_device_does_not_offer_is_declined() {
+    let problem = ConvProblem::from(&dense());
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&cmma_8x32_only(), &problem, &settings::F2X2_P2X2_T16).err(),
+        Some(ConvDecline::RowsNotPicked.into())
+    );
+}
+
+/// A setting whose planes issue one instruction together is declined by name.
+#[test]
+fn a_plane_group_setting_is_declined() {
+    let problem = ConvProblem::from(&dense());
+    let mut settings = settings::F2X2_P2X2_T16;
+    settings.microkernel.plane.holder = ComputeScope::PlaneGroup { planes: 4 };
+    assert_eq!(
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
+        Some(ConvDecline::WgmmaUnserved.into())
+    );
+}
+
+/// A forward contracts the input channels, and a flattened weight backward its flattened batch and
+/// positions.
+#[test]
+fn a_blueprint_names_the_contracted_dimension_of_its_roles() {
+    let settings = settings::F2X2_P2X2_T16;
+    let contracted = |problem: ConvProblem, settings: CubeStagedConvSettings| {
+        let problem = flattened(&problem, &settings);
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
+            .expect("the setting prepares")
+            .0
+            .contracted
+    };
+    let weight = ConvProblem::from(&Conv2dProblem {
+        operation: ConvolutionOperation::BackwardWeight,
+        ..dense()
+    });
+    assert_eq!(contracted(ConvProblem::from(&dense()), settings), CI);
+    assert_eq!(contracted(weight, settings.flattened()), P);
 }

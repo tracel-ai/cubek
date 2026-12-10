@@ -11,7 +11,7 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
+    CubeStagedFill, CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
@@ -261,10 +261,11 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         let stated = item(problem)?;
         let read = problem.read_as(stated.2.planned_space());
         let problem: &MatmulRoutineProblem = &read;
-        let (view, item, microkernel) = match read {
+        let (view, item, mut microkernel) = match read {
             Cow::Borrowed(_) => stated,
             Cow::Owned(_) => item(problem)?,
         };
+        microkernel.cube.fill = CubeStagedFill::on(hw);
         problem.check_block_scales(
             microkernel.block_scales(),
             microkernel.cube.fill.engine == cubecl::tile::launch::CopyEngine::Tma,
@@ -677,5 +678,58 @@ mod tests {
             .estimated_ring(&item, &blueprint.partitioning.stage());
         assert_eq!((ring.slot_count, ring.held), (1, true));
         assert_eq!(grid.shared_memory, room.stage_bytes + beside);
+    }
+
+    /// On a device whose copy engine fills copied stages directly (so waiting stages cannot be
+    /// held in registers and every stage in flight takes a shared-memory slot), a multi-stage
+    /// setting whose slots exceed the device's shared memory declines in `prepare` rather than
+    /// overflowing at launch.
+    #[test]
+    fn declines_past_shared_memory_under_copy_async() {
+        use cubek_microkernel::matmul::MatmulOperands;
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let mut hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: bf16,
+                b_type: bf16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        devices::topology(&mut hw).max_shared_memory_size = 101_376;
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            512,
+            5120,
+            4096,
+            bf16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let name = "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 scratch=none \
+                    stages_in_flight=3 stage_steps=4 cubes_per_worker=1";
+        let settings = HypercubeLastArrivalMatmulRoutine
+            .packed_settings(&hw)
+            .into_iter()
+            .find(|settings| settings.to_string() == name)
+            .expect("the box is listed against a packed weight");
+        let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
+        assert!(
+            matches!(declined, Err(Decline::SharedMemoryPastDevice { .. })),
+            "expected SharedMemoryPastDevice, got {declined:?}"
+        );
     }
 }

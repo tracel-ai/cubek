@@ -8,13 +8,17 @@
 
 mod bias;
 mod binding;
-mod blueprint;
 mod candidate;
+#[cfg(test)]
+mod component_support;
 mod decline;
 mod key;
 mod launch;
+mod launcher;
 mod partitioning;
+mod placement;
 mod prepared;
+mod preparer;
 mod problem;
 mod roles;
 mod routines;
@@ -33,14 +37,16 @@ pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
 
-pub(crate) use bias::BiasTile;
-pub(crate) use binding::ConvBinding;
-pub(crate) use blueprint::TileConvBlueprint;
+pub(crate) use bias::{bias_tile, cube_bias_add, plane_bias_add_inside, wait_for_plane};
+pub(crate) use binding::{ConvBinding, ConvLaunch};
 pub(crate) use launch::ConvRoutine;
+pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
+pub(crate) use placement::ConvPlacement;
+pub(crate) use preparer::CubeStagedConvPreparer;
 pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };
-pub(crate) use routines::CubeStagedConvRoutine;
+pub(crate) use routines::{CubeStagedConvBlueprint, CubeStagedConvRoutine};
 pub(crate) use staging::ConvStaging;
