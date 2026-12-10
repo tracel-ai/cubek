@@ -756,6 +756,24 @@ impl AttentionCase {
         })
     }
 
+    /// The logits as `upload` stores them, `[b, h, q]`: one a head is read where it lies, at stride
+    /// zero along the rest.
+    fn sink_logits(
+        &self,
+        rows: SinkRows,
+        upload: &impl Fn(Vec<f32>, Shape, ElemType) -> PlainTensor,
+    ) -> PlainTensor {
+        let (cells, held) = self.sink_cells(rows);
+        let logits = upload(cells, Shape::new(held), f32::elem_type_native());
+        match rows.per_head {
+            true => logits.viewed(Metadata::new(
+                [self.batch, self.heads, self.seq_q],
+                [0, 1, 0],
+            )),
+            false => logits,
+        }
+    }
+
     /// The logits `[b, h, q]` row-major, or `[1, h, 1]` where they are one a head.
     fn sink_cells(&self, rows: SinkRows) -> (Vec<f32>, [usize; 3]) {
         let (batch, queries) = match rows.per_head {
@@ -971,21 +989,9 @@ impl AttentionCase {
             None => tensors,
         };
         match self.sinks {
-            Some(rows) => {
-                let (cells, held) = self.sink_cells(rows);
-                let logits = upload(cells, Shape::new(held), f32::elem_type_native());
-                // One logit a head is read where it lies, at stride zero along the rest.
-                let logits = match rows.per_head {
-                    true => logits.viewed(Metadata::new(
-                        [self.batch, self.heads, self.seq_q],
-                        [0, 1, 0],
-                    )),
-                    false => logits,
-                };
-                tensors
-                    .with_sinks(logits)
-                    .expect("the logits are one a query")
-            }
+            Some(rows) => tensors
+                .with_sinks(self.sink_logits(rows, &upload))
+                .expect("the logits are one a query"),
             None => tensors,
         }
     }

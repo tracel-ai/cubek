@@ -211,7 +211,7 @@ fn merge_query_row<EA: Float, E: Float, N: Size>(
     );
 
     #[comptime]
-    match sinks {
+    match sinks.clone() {
         ComptimeOption::Some(sinks) => row.fold_sink(sink_of_row::<EA>(sinks, slot_box, r)),
         ComptimeOption::None => {}
     }

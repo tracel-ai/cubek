@@ -57,7 +57,9 @@ impl HostAttention {
     ) -> Vec<f64> {
         self.attend_over(query, seen, key, value, val_dim, Some(sink))
     }
+}
 
+impl HostAttention {
     fn attend_over(
         &self,
         query: &[f64],
