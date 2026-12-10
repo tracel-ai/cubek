@@ -25,21 +25,32 @@ impl GatedProductProblem {
     /// The operations gating one element of the half costs: the negation, the exponential, the
     /// sum, the division and the product.
     const GATING_OPERATIONS: usize = 5;
+    /// Operations per element for fused SwiGLU + NVFP4 quantization.
+    const NVFP4_GATING_OPERATIONS: usize = 8;
 }
 
 impl EstimatedProblem for GatedProductProblem {
     /// The product of every role, each multiply-add two operations, the weight read whole and
-    /// the activation once; and the half written once, gated at five operations an element. The
-    /// gate|up product is neither written nor read back.
+    /// the activation once; and the half written once (or packed NVFP4 words and block scales for
+    /// NVFP4 sinks). The gate|up product is neither written nor read back.
     fn demand(&self) -> Work {
         let product = &self.product;
         let roles = product.roles.count();
         let one_role = product.demand();
         let weight_role = product.inputs.rhs.bytes(product.k * product.n);
-        Work {
-            compute_ops: roles * one_role.compute_ops
-                + Self::GATING_OPERATIONS * product.stated_rows * product.n,
-            bytes: one_role.bytes + (roles - 1) * weight_role,
+        let elements = product.stated_rows * product.n;
+        if self.sink.is_nvfp4() {
+            let out_bytes = elements / 2 + elements / 16;
+            let plain_out_bytes = elements * product.elements.out.size();
+            Work {
+                compute_ops: roles * one_role.compute_ops + Self::NVFP4_GATING_OPERATIONS * elements,
+                bytes: one_role.bytes - plain_out_bytes + out_bytes + (roles - 1) * weight_role,
+            }
+        } else {
+            Work {
+                compute_ops: roles * one_role.compute_ops + Self::GATING_OPERATIONS * elements,
+                bytes: one_role.bytes + (roles - 1) * weight_role,
+            }
         }
     }
 }
