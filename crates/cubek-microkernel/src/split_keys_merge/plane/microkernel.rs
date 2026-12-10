@@ -650,11 +650,7 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
         }
     }
 
-    /// The row moved on past one more logit with no value, `sink` in natural units: the max rises
-    /// to it where it is higher, the sum and the lines shrink by `exp(max before − max after)`,
-    /// and the sum gains `exp(sink − max after)`. A row that saw no key gets a sum of one and
-    /// lines of zero.
-    ///
+    /// Takes in the row's logit `sink` ([`fold_sink`]), scaling its lines by the fold's factor.
     /// Only a merge that ends its rows calls it: a partial merge is itself merged again.
     fn fold_sink(&mut self, sink: EA) {
         let folded = fold_sink::<EA>(self.max, self.sum, sink);

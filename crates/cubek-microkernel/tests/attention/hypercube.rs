@@ -77,7 +77,8 @@ fn hypercube_attention_takes_in_sinks() {
     let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
-    attention.check(Attention::first_setting_taking_sinks(shuffle_cases(
-        &attention,
-    )));
+    attention.check(Attention::first_settings_taking_sinks(
+        shuffle_cases(&attention),
+        |_| (),
+    ));
 }

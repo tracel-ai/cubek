@@ -376,11 +376,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         }
     }
 
-    /// Every closed row moved on past one more logit, `sinks` holding one a row in natural units,
-    /// that carries no value: the max rises to it where it is higher, the sum and the output
-    /// shrink by `exp(max before − max after)`, and the sum gains `exp(logit − max after)`. One of
-    /// the two exponents is zero, so neither overflows, and a row that saw no key gets a sum of
-    /// one and an output of zero.
+    /// Takes in each closed row's logit in `sinks`, one a row ([`fold_sink`]), scaling its output
+    /// by the fold's factor.
     fn fold_sinks(&mut self, sinks: &Tile) {
         let microkernel = comptime!(self.microkernel);
         let rows = microkernel.seq_q();

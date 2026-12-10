@@ -5,7 +5,7 @@ use crate::launch::Lines;
 use crate::launch::attention::{AttentionElements, CubeAttentionLaunch};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
+    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
 };
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
@@ -37,14 +37,15 @@ fn cube_attention_matches_the_cpu() {
     attention.check(attention.every_setting());
 }
 
-/// The cube attention microkernel at its first listed setting taking in a logit with no value a
-/// query, as one more score of the host's softmax.
+/// The cube attention microkernel at its first listed setting of planes of fragments and of plane
+/// shuffles, taking in a logit with no value a query, as one more score of the host's softmax.
 #[test]
 fn cube_attention_takes_in_sinks() {
     let attention = Attention::<CubeAttentionMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
-    attention.check(Attention::first_setting_taking_sinks(
+    attention.check(Attention::first_settings_taking_sinks(
         attention.every_setting(),
+        |settings| matches!(settings.plane, CubeAttentionPlaneSettings::Shuffle(_)),
     ));
 }

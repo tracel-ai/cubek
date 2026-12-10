@@ -115,7 +115,7 @@ impl HostAttention {
     /// The logit with no value that query `query` takes in where a case has sinks: a few tenths
     /// either side of the scores, which differs from query to query.
     pub(crate) fn sink(query: usize) -> f32 {
-        ((3 * query) % 11) as f32 / 4.0 - 1.0
+        sink_logit(query, 0)
     }
 
     /// The output over `[B, KV, G, Q, DV]`, and the logsumexp over `[B, KV, G, Q]`, each query
@@ -181,6 +181,12 @@ pub(crate) trait AttentionSettings: Debug + Copy {
         lines: Lines,
         steps: usize,
     ) -> Result<Self::Launch, Decline>;
+}
+
+/// A logit with no value for query `query`, a few tenths either side of zero and differing from
+/// query to query; `shift` moves the ramp so two tests' logits differ.
+pub(crate) fn sink_logit(query: usize, shift: usize) -> f32 {
+    ((3 * query + shift) % 11) as f32 / 4.0 - 1.0
 }
 
 /// An attention of `elements` at `settings`, `steps` of the microkernel's step of keys long, its
@@ -254,15 +260,24 @@ impl<S: AttentionSettings> Attention<S> {
 }
 
 impl<S: AttentionSettings + PartialEq> Attention<S> {
-    /// `cases` at the first setting among them, each taking in a logit a query: the fold is the
-    /// same code at every setting, so one setting's elements, steps and visibilities cover it.
-    pub(crate) fn first_setting_taking_sinks(
+    /// `cases` at the first listed setting of each kind `kind` names, each taking in a logit a
+    /// query: one setting per code path the sink goes through, not every setting.
+    pub(crate) fn first_settings_taking_sinks<K: PartialEq>(
         cases: Vec<AttentionCase<S>>,
+        kind: impl Fn(&S) -> K,
     ) -> Vec<AttentionCase<S>> {
-        let first = cases.first().map(|case| case.settings);
+        let mut firsts: Vec<S> = Vec::new();
+        for case in &cases {
+            if !firsts
+                .iter()
+                .any(|first| kind(first) == kind(&case.settings))
+            {
+                firsts.push(case.settings);
+            }
+        }
         cases
             .into_iter()
-            .filter(|case| Some(case.settings) == first)
+            .filter(|case| firsts.contains(&case.settings))
             .map(|case| AttentionCase {
                 sinks: true,
                 ..case

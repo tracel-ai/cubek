@@ -11,9 +11,19 @@ pub struct SinkFold<EA: Float> {
     pub factor: EA,
 }
 
-/// The row with `running_max` and `running_total` moved on past `sink`, in natural units: the max rises to it
-/// where it is higher, and one of the two exponents is zero, so neither overflows. A row that saw
-/// no key gets a total of one and a factor of zero.
+/// A softmax row's running max and total moved on past one more logit, `sink`, with no value.
+///
+/// # Assumptions
+///
+/// - `sink` is finite, in the natural units of the row's scores.
+/// - `running_max` is finite, or the element's minimum for a row that saw no key.
+///
+/// # Guarantees
+///
+/// - `max = max(running_max, sink)`, `factor = exp(running_max − max)` and
+///   `total = running_total · factor + exp(sink − max)`: one of the two exponents is zero, so
+///   neither overflows.
+/// - A row that saw no key gets a total of one and a factor of zero.
 #[cube]
 pub fn fold_sink<EA: Float>(running_max: EA, running_total: EA, sink: EA) -> SinkFold<EA> {
     let raised = max(running_max, sink);

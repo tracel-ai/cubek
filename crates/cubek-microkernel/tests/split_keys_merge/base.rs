@@ -57,7 +57,7 @@ impl HostSlots {
     /// The logit with no value that query `query` takes in where there are sinks: a few tenths
     /// either side of the slots' maxima, which differs from query to query.
     pub(crate) fn sink(query: usize) -> f32 {
-        ((3 * query + 1) % 11) as f32 / 4.0 - 1.0
+        crate::attention::sink_logit(query, 1)
     }
 
     /// The merged output `[1, 1, 1, queries, val_dim]`, then the logsumexp `[1, 1, 1, queries]`,

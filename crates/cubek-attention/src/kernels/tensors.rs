@@ -440,7 +440,7 @@ impl AttentionTensors {
     ///
     /// # Assumptions
     ///
-    /// - Every logit is finite: an infinite or NaN logit is not handled.
+    /// - Every logit is finite.
     ///
     /// # Guarantees
     ///
@@ -471,13 +471,7 @@ impl AttentionTensors {
             true => sinks,
             false => converted(&self.client, &sinks, AttentionRoutineProblem::SUM),
         };
-        // A last dim one wide, as the logsumexp is viewed.
-        let rank = sinks.shape().rank();
-        let mut shape = sinks.binding.shape[..rank].to_vec();
-        let mut strides = sinks.binding.strides[..rank].to_vec();
-        shape.push(1);
-        strides.push(1);
-        let widened = sinks.viewed(Metadata::new(shape, strides));
+        let widened = Self::with_unit_last_dim(sinks);
         let rows = match &self.query_runs {
             None => widened,
             Some((ends, _)) => Self::end_to_end(widened, ends)?,
@@ -505,13 +499,7 @@ impl AttentionTensors {
             [batch, heads, queries].into(),
             AttentionRoutineProblem::SUM,
         );
-        // Viewed along the query dimension as the output is: a last dim one wide, then left out.
-        let strides = &rows.binding.strides;
-        let widened = rows.viewed(Metadata::new(
-            [batch, heads, queries, 1],
-            [strides[0], strides[1], strides[2], 1],
-        ));
-        let view = self.query_row_view(widened);
+        let view = self.query_row_view(Self::with_unit_last_dim(rows));
         self.logsumexp = Some((handle, view));
         Ok(self)
     }
@@ -1131,6 +1119,17 @@ impl AttentionTensors {
             None => [out[0], out[2], out[1]].into(),
             Some(_) => [out[0], out[1]].into(),
         }
+    }
+
+    /// `rows` viewed with one more dim, one wide, last: how a tensor of one value a query is laid
+    /// along the query dimension as the output is.
+    fn with_unit_last_dim(rows: PlainTensor) -> PlainTensor {
+        let rank = rows.shape().rank();
+        let mut shape = rows.binding.shape[..rank].to_vec();
+        let mut strides = rows.binding.strides[..rank].to_vec();
+        shape.push(1);
+        strides.push(1);
+        rows.viewed(Metadata::new(shape, strides))
     }
 
     /// `rows`, `[b, h, q, 1]` or `[ends, h, Σ q_b, 1]` where the queries lie end to end, viewed

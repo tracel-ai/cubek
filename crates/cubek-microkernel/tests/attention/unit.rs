@@ -43,7 +43,8 @@ fn unit_attention_takes_in_sinks() {
     let attention = Attention::<UnitAttentionMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
-    attention.check(Attention::first_setting_taking_sinks(
+    attention.check(Attention::first_settings_taking_sinks(
         attention.every_setting(),
+        |_| (),
     ));
 }
