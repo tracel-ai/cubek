@@ -4,23 +4,31 @@ use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// What a score is summed with by how far its key lies before its query: `table[.., q, d]` for the
-/// key `d` positions before query `q`, read where `d` is below the table's last extent and as zero
-/// past it, the table being bound over `[B, KV, G, Q, S]` with the distance along `S`.
+/// key `d` positions before query `q`.
+///
+/// # Assumptions
+///
+/// - The table is bound over `[B, KV, G, Q, S]` with the distance along `S`.
+/// - Its query rows start at `first_query` for the sequence the bias is cut to, and the queries
+///   read lie within the rows it holds.
+///
+/// # Guarantees
+///
+/// A distance at or past the table's extent along `S` reads as zero.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct DistanceBias {
-    table: MemoryValues,
-    sequence: u32,
-    key_head: u32,
+    pub table: MemoryValues,
+    pub sequence: u32,
+    pub key_head: u32,
     /// Where the sequence's queries start along the table's queries: their run's start where every
     /// sequence's queries lie end to end, zero otherwise.
-    first_query: u32,
+    pub first_query: u32,
 }
 
 #[cube]
 impl DistanceBias {
-    /// The bias `table` holds for the queries of `owner`'s sequence and key head, which start at
-    /// `first_query` along the table's queries.
+    /// The bias `table` holds for the queries of `owner`'s sequence and key head.
     pub fn new(table: &Tile, owner: &Region, first_query: u32) -> DistanceBias {
         DistanceBias {
             table: table.values(),

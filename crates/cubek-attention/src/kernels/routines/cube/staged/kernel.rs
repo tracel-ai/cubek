@@ -47,10 +47,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     #[comptime] compact: bool,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);

@@ -625,6 +625,18 @@ impl AttentionTensors {
                 .dimensions(dimensions)
                 .vectorize(width)
         };
+        // A table read a cell a score, over the scores' dimensions, in its own element.
+        let score_table = |table: &Option<PlainTensor>| {
+            table
+                .as_ref()
+                .map(|table| {
+                    arg(table, &[B, KV, G, Q, S], 1, table.elem)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)
+                        .map(Bound::arg)
+                })
+                .transpose()
+        };
         let read_operand =
             |tensor: &PlainTensor,
              dimensions: &'static [Dimension],
@@ -693,27 +705,10 @@ impl AttentionTensors {
             })
             .transpose()?;
         // A cell a read: a mask broadcast over a dim lies there at stride zero.
-        let mask = self
-            .mask
-            .as_ref()
-            .map(|mask| {
-                arg(mask, &[B, KV, G, Q, S], 1, mask.elem)
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
-            })
-            .transpose()?;
-        // A cell a read, at the key's distance along `S`: one past the table's extent reads zero.
-        let distance_bias = self
-            .distance_bias
-            .as_ref()
-            .map(|table| {
-                arg(table, &[B, KV, G, Q, S], 1, table.elem)
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
-            })
-            .transpose()?;
+        let mask = score_table(&self.mask)?;
+        // The distance bias's cell is read at the key's distance along `S`: one past the table's
+        // extent reads zero.
+        let distance_bias = score_table(&self.distance_bias)?;
         // The query last: one read at another element is converted into a buffer of its own, the
         // one launch a binding makes.
         let query_read = read.get(AttentionOperand::Query);

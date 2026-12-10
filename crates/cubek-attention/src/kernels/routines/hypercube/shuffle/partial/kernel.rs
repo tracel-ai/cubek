@@ -45,10 +45,7 @@ pub fn hypercube_attention_partial_kernel<
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
     let key = TileStepReads::<EK>::new(&key.tile(&partitioning));
     let value = TileStepReads::<EV>::new(&value.tile(&partitioning));
 
@@ -125,10 +122,7 @@ pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
     let key = PackedStepReads {
         tile: key.tile(&partitioning),
         fixup: key_fixup.map(|fixup| fixup.tile(&partitioning)),

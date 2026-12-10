@@ -41,10 +41,7 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
     #[comptime] storage: StageStorage,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
 
     // The cube level's walk, this cube's run of the steps of keys: once for the staging ring,
     // once for where the slots lie.

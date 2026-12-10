@@ -35,10 +35,7 @@ pub fn unit_attention_kernel<EA: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA)] _sum: ElemType,
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);

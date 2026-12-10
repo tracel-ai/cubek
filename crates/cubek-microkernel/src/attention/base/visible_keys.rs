@@ -46,15 +46,19 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `len` holds at least one entry, and so does `query_ends` where it is given: a launch of no
-    /// sequence runs no cube.
+    /// - `len` holds at least one entry, and so does `query_ends` where it is given: a launch of no
+    ///   sequence runs no cube.
+    /// - Where `query_ends` is given, the distance bias's query rows start at the packed run's
+    ///   start, as `queries` of them hold every sequence's.
     ///
     /// # Guarantees
     ///
-    /// Where the ends never decrease and the last is `queries`, a run holds the queries its ends
-    /// count. Whatever `len` and `query_ends` hold, no key at or past `keys` is seen, and a run
-    /// holds no query past the `queries` there are: an end is read as at most `queries`, and a
-    /// start as at most its end. An owner past the entries of `query_ends` reads the last.
+    /// - The distance bias of a query over a key it sees is the table's cell at the key's distance
+    ///   before the query, zero where that distance reaches past the table's extent.
+    /// - Where the ends never decrease and the last is `queries`, a run holds the queries its ends
+    ///   count. Whatever `len` and `query_ends` hold, no key at or past `keys` is seen, and a run
+    ///   holds no query past the `queries` there are: an end is read as at most `queries`, and a
+    ///   start as at most its end. An owner past the entries of `query_ends` reads the last.
     #[allow(
         clippy::clone_on_copy,
         reason = "the cube macro expands no dereference of a comptime option, only its clone"
@@ -247,8 +251,11 @@ impl VisibleKeys {
     }
 
     /// What the score of query `query` of head `head` over key `key` is summed with where the
-    /// query sees the key: the distance bias's cell, zero where there is none. Meaningless at a
-    /// key the query does not see, which may lie after it.
+    /// query sees the key: the distance bias's cell, zero where there is none.
+    ///
+    /// # Assumptions
+    ///
+    /// The query sees `key`.
     #[allow(
         clippy::clone_on_copy,
         reason = "the cube macro expands no dereference of a comptime option, only its clone"

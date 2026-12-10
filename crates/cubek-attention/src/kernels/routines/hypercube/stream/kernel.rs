@@ -49,10 +49,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     #[comptime] storage: StageStorage,
     #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);

@@ -47,10 +47,7 @@ pub fn cube_shuffle_attention_kernel<
     #[comptime] compact: bool,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
-    let tables = ScoreTables {
-        mask: mask.map(|mask| mask.tile(&partitioning)),
-        distance_bias: distance_bias.map(|table| table.tile(&partitioning)),
-    };
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
 
     let q = query.tile(&partitioning);
     let k = TileStepReads::<EK>::new(&key.tile(&partitioning));
