@@ -7,6 +7,8 @@ use cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkern
 /// logsumexp where the launch binds one, taking in its logit where the launch binds sinks: the
 /// query is `q = x`, head `g = y % group` of key head `kv = y / group`, batch `b = z` of the
 /// cube's position.
+///
+/// - `sinks`: one logit a query, `[b, kv, g, q]` at its own strides, where the launch binds them.
 #[cube(launch_unchecked)]
 pub fn plane_split_keys_merge_kernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
