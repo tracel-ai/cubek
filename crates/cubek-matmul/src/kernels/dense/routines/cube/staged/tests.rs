@@ -303,6 +303,10 @@ mod base {
             let declined = by_row.iter().filter(|(_, row)| ring(row, decoded)).count();
             assert!(declined > 0, "no ring decoded {decoded} among the packed settings");
         }
+        assert!(
+            by_slab_row.iter().any(|(_, slab_row)| slab_row.is_ok()),
+            "no packed setting serves a stack scaled by slab row"
+        );
     }
 
     /// A setting settles to one launch at an anchored row count and at a row count the key
