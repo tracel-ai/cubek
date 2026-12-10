@@ -59,10 +59,11 @@ pub fn float_few_rows(rows: usize) -> bool {
 }
 
 /// The most rows a packed product goes to the few-rows race with: the sixteen rows of a
-/// tensor-core shuffle fragment (`CubeShuffleMatmulRoutine` declines past 16 rows, leaving only
-/// one-step staged fallbacks in the few-rows race). Past it the staged and block-scaled routines
-/// win on both bandwidth and arithmetic, and measuring a routine that does not stage at prefill
-/// widths would cost minutes of first-touch tuning for candidates that decline or cannot win.
+/// tensor-core shuffle fragment (`PlaneFragmentMicrokernel::MAX_PACKED_ROWS`, held to it by a
+/// test). Past it every non-staged candidate (`PlaneShuffleMatmulRoutine` and
+/// `CubeShuffleMatmulRoutine`) declines, so routing wider widths to the many-rows or
+/// block-scaled race lets them compete across the full staged, split-K, and block-scaled
+/// candidate sets rather than only the few-rows race's one-step staged boxes.
 pub const QUANTIZED_FEW_ROWS: usize = 16;
 
 /// Whether a packed product of `rows` rows goes to the few-rows race: up to
