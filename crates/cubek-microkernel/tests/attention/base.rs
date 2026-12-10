@@ -21,6 +21,16 @@ use crate::matmul::{F16, F32};
 /// The rows of the query and key, and of the value.
 pub(crate) const DIMS: [usize; 2] = [64, 64];
 
+/// The distances a distance bias holds a cell for: fewer than the keys, so the farthest keys take
+/// none.
+pub(crate) const DISTANCE_EXTENT: usize = 9;
+
+/// The bias of query `query` over the key `distance` positions before it: it differs from query to
+/// query and from distance to distance, so a microkernel that reads another cell is caught.
+fn distance_cell(query: usize, distance: usize) -> f32 {
+    ((5 * query + 7 * distance) % 13) as f32 / 4.0 - 1.5
+}
+
 /// The visibilities that hide keys from a query: causal with the queries the first positions and
 /// the last, a sliding window of five, and the seven most recent keys. Five and seven divide no
 /// step, so a window's edge falls inside one.
@@ -111,9 +121,53 @@ impl HostAttention {
         (0..queries).any(|query| (0..keys).all(|key| !Self::sees(seq, visibility, query, key)))
     }
 
+    /// How many positions key `key` lies before query `query` under `visibility`, none for a key
+    /// past it: [`VisibleKeys`](cubek_microkernel::attention::VisibleKeys)'s rule, a causal
+    /// query at `query + queries_end - queries` and any other at the last position.
+    fn distance(
+        seq: [usize; 2],
+        visibility: AttentionVisibility,
+        query: usize,
+        key: usize,
+    ) -> usize {
+        let [queries, keys] = seq;
+        let queries_end = match visibility.queries() {
+            Some(QueryPlacement::First) => queries,
+            Some(QueryPlacement::Last) | None => keys,
+        };
+        match visibility.is_causal() {
+            true => (query + queries_end).saturating_sub(key + queries),
+            false => queries_end.saturating_sub(key + 1),
+        }
+    }
+
+    /// The bias the score of `query` over `key` takes under `visibility`: the table's cell at
+    /// their distance, none at `DISTANCE_EXTENT` or past it.
+    fn bias(seq: [usize; 2], visibility: AttentionVisibility, query: usize, key: usize) -> f32 {
+        match Self::distance(seq, visibility, query, key) {
+            distance if distance < DISTANCE_EXTENT => distance_cell(query, distance),
+            _ => 0.0,
+        }
+    }
+
+    /// The table `[queries, DISTANCE_EXTENT]` of a distance bias, row-major.
+    pub(crate) fn distance_table(&self) -> Vec<f32> {
+        let [queries, _] = self.seq;
+        (0..queries)
+            .flat_map(|query| {
+                (0..DISTANCE_EXTENT).map(move |distance| distance_cell(query, distance))
+            })
+            .collect()
+    }
+
     /// The output over `[B, KV, G, Q, DV]`, and the logsumexp over `[B, KV, G, Q]`, each query
-    /// over the keys it sees under `visibility`.
-    pub(crate) fn out(&self, visibility: AttentionVisibility) -> [HostData; 2] {
+    /// over the keys it sees under `visibility`, each seen score summed with the distance bias's
+    /// cell where `distance_bias` is set.
+    pub(crate) fn out(
+        &self,
+        visibility: AttentionVisibility,
+        distance_bias: bool,
+    ) -> [HostData; 2] {
         let [queries, keys] = self.seq;
         let [head, val] = self.dims;
         let scale = self.scale();
@@ -126,10 +180,15 @@ impl HostAttention {
             let scores: Vec<f32> = seen
                 .iter()
                 .map(|&j| {
+                    let bias = match distance_bias {
+                        true => Self::bias(self.seq, visibility, i, j),
+                        false => 0.0,
+                    };
                     scale
                         * (0..head)
                             .map(|d| self.query[i * head + d] * self.key[j * head + d])
                             .sum::<f32>()
+                        + bias
                 })
                 .collect();
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -178,6 +237,8 @@ pub(crate) struct AttentionCase<S> {
     pub lines: Lines,
     pub visibility: AttentionVisibility,
     pub steps: usize,
+    /// Whether each seen score is summed with a distance bias of `DISTANCE_EXTENT` distances.
+    pub distance_bias: bool,
 }
 
 /// The attention microkernel `hw` picks at each case's settings.
@@ -215,6 +276,7 @@ impl<S: AttentionSettings> Attention<S> {
                             lines,
                             visibility: AttentionVisibility::Attended,
                             steps,
+                            distance_bias: false,
                         })
                     })
                 });
@@ -228,8 +290,34 @@ impl<S: AttentionSettings> Attention<S> {
                     lines: Lines::One,
                     visibility,
                     steps: 3,
+                    distance_bias: false,
                 });
                 attended.chain(hiding)
+            })
+            .collect()
+    }
+
+    /// The first setting the device lists that `runs`, at `f32` throughout, one value a line, over
+    /// three steps of keys under the causal visibility with its queries last, each score summed
+    /// with a distance bias.
+    pub(crate) fn with_distance_bias(&self, runs: impl Fn(&S) -> bool) -> Vec<AttentionCase<S>> {
+        S::Microkernel::settings(&self.hw)
+            .into_iter()
+            .filter(|settings| runs(settings))
+            .take(1)
+            .map(|settings| AttentionCase {
+                elements: AttentionElements {
+                    input: F32,
+                    sum: F32,
+                    out: F32,
+                },
+                settings,
+                lines: Lines::One,
+                visibility: AttentionVisibility::Causal {
+                    queries: QueryPlacement::Last,
+                },
+                steps: 3,
+                distance_bias: true,
             })
             .collect()
     }
@@ -266,6 +354,14 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
         let logsumexp = tensor(vec![-1e4; queries], shape![1, 1, 1, queries], item.sum);
         let lengths = tensor(vec![keys as f32], shape![1], ElemType::UInt(UIntKind::U32));
         let scale = attention.scale();
+        let distance_bias = case.distance_bias.then(|| {
+            tensor(
+                attention.distance_table(),
+                shape![1, 1, 1, queries, DISTANCE_EXTENT],
+                item.sum,
+            )
+            .binding()
+        });
         launch.launch(
             client,
             tensor(attention.query, shape![1, 1, 1, queries, head], input).binding(),
@@ -273,6 +369,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             tensor(attention.value, shape![1, 1, keys, val], input).binding(),
             out.clone().binding(),
             Some(logsumexp.clone().binding()),
+            distance_bias,
             lengths.binding().into_tensor_arg(),
             scale,
             case.visibility,
@@ -297,7 +394,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             .launch(&self.hw, case.elements, case.lines, case.steps)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
         HostAttention::new(launch.seq(), DIMS)
-            .out(case.visibility)
+            .out(case.visibility, case.distance_bias)
             .into()
     }
 

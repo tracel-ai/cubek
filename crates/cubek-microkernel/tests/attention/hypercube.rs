@@ -62,3 +62,17 @@ fn hypercube_attention_matches_the_cpu() {
         .collect();
     attention.check(cases);
 }
+
+/// The hypercube attention microkernel of plane shuffles at its first setting with each seen score
+/// summed with a distance bias, causal with the queries last, each cube's partial holding the bias
+/// of its own keys.
+#[test]
+fn hypercube_attention_adds_a_distance_bias() {
+    let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    let shuffles = |settings: &HypercubeAttentionMicrokernelSettings| {
+        matches!(settings.cube.plane, CubeAttentionPlaneSettings::Shuffle(_))
+    };
+    attention.check(attention.with_distance_bias(shuffles));
+}

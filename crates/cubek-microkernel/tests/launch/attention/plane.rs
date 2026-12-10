@@ -81,6 +81,7 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -137,6 +138,10 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
+        // A table of distances over the queries, read where a score lies.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
+            .transpose()?;
         // SAFETY: every operand is bound through the launcher at the problem's own extents, the
         // keys and values are read no further than the attended length, and the kernel indexes
         // no buffer but through its tiles and the one entry of the lengths.
@@ -151,6 +156,7 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
                 out.arg(),
                 logsumexp.map(|logsumexp| logsumexp.arg()).into(),
                 Option::<TileTensorLaunch>::None.into(),
+                distance_bias.map(|table| table.arg()).into(),
                 lengths,
                 queries as u32,
                 keys as u32,
@@ -176,6 +182,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -186,7 +193,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = ScoreTables::new(mask, distance_bias, &partitioning);
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
     let value = value.tile(&partitioning);
@@ -200,10 +207,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &plane,
             queries,
             keys,
-            &ScoreTables {
-                mask: mask.clone(),
-                distance_bias: ComptimeOption::new_None(),
-            },
+            &tables,
             visibility,
         );
         let k = key.within(S, 0, visible.attended as usize);

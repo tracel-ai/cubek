@@ -35,3 +35,13 @@ fn unit_attention_matches_the_cpu() {
     ));
     attention.check(attention.every_setting());
 }
+
+/// The unit attention microkernel at its first setting with each seen score summed with a distance
+/// bias, causal with the queries last.
+#[test]
+fn unit_attention_adds_a_distance_bias() {
+    let attention = Attention::<UnitAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    attention.check(attention.with_distance_bias(|_| true));
+}
