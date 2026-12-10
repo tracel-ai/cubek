@@ -493,6 +493,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(N), batching),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         }
     }
 

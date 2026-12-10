@@ -858,6 +858,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(rhs, MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let cases: [(Option<Dimension>, [usize; 2]); 3] =
             [(Some(K), [1, k]), (Some(N), [n, 1]), (None, [2, 2 * k])];
@@ -888,6 +889,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(N), batching),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let shared = MatmulRoutineProblem::from(&shape(MatmulBatching::Shared));
         let batched = MatmulRoutineProblem::from(&shape(MatmulBatching::Batched));

@@ -1,3 +1,7 @@
+//! Shared kernel foundations: hardware properties ([`Hardware`]), routine and microkernel
+//! traits ([`routine`], [`microkernel`]), storage layouts ([`layout`]), launch plans ([`plan`]),
+//! and autotune key primitives ([`tune_key::KeyedExtent`], [`tune_key::LineAlignment`]).
+
 pub mod config;
 pub mod cube_count;
 pub mod devices;
@@ -9,6 +13,7 @@ pub mod microkernel;
 pub mod plan;
 pub mod routine;
 pub mod selector;
+pub mod tune_key;
 
 mod error;
 mod hardware;

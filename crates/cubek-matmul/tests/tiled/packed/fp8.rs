@@ -10,6 +10,7 @@ use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
+use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
@@ -60,6 +61,7 @@ impl Fp8Rows {
         let scales: Vec<f32> = (0..self.rows).map(Self::scale).collect();
         StoredTensor::of_quantized(
             client,
+            &Hardware::from_client(client),
             values.binding,
             QuantScheme::fp8_per_row().with_store(store),
             upload(client, &[self.rows, 1], &scales),

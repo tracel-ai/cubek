@@ -227,8 +227,16 @@ impl PackedProduct {
         values.shape[0] = k;
         let mut scales = matrix.scales().cloned();
         let block_scales = scales.next().expect("block scales").transposed();
-        StoredTensor::of_quantized(client, values, scheme, block_scales, scales.next(), [K, N])
-            .expect("a transposed view of a packed matrix reads as stored")
+        StoredTensor::of_quantized(
+            client,
+            &Hardware::from_client(client),
+            values,
+            scheme,
+            block_scales,
+            scales.next(),
+            [K, N],
+        )
+        .expect("a transposed view of a packed matrix reads as stored")
     }
 
     /// The operand's values on the host.
