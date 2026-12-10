@@ -68,6 +68,7 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        &ComptimeOption::new_None(),
         &slot_box,
         slots.splits,
         slots,

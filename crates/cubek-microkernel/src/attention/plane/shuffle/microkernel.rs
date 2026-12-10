@@ -241,10 +241,22 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     /// The teams merged (`close`), then each plane's rows of `region` divided and written into
     /// `out`, `region`'s window of the output, in `E`. Planes that split the same rows' keys are
     /// never stored this way: their walker merges them from what each leaves in slots
-    /// (`store_partial`).
-    pub fn store_normalized<E: Float>(&mut self, region: &Region, out: &Tile) {
+    /// (`store_partial`). Where there are `sinks`, `region`'s window of one logit a row with no
+    /// value, each row takes it in once before it is divided, and the logsumexp read after counts
+    /// it.
+    pub fn store_normalized<E: Float>(
+        &mut self,
+        region: &Region,
+        out: &Tile,
+        sinks: &ComptimeOption<Tile>,
+    ) {
         self.close();
         for plane in region.planes() {
+            #[comptime]
+            match sinks {
+                ComptimeOption::Some(sinks) => self.fold_sinks(&sinks.at(&plane)),
+                ComptimeOption::None => {}
+            }
             self.store_rows::<E>(&mut out.at(&plane));
         }
     }
@@ -361,6 +373,33 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         for r in 0..rows {
             let live = self.total[r] > EA::from_int(0);
             self.max[r] = select(live, self.max[r] * ln_2, EA::min_value());
+        }
+    }
+
+    /// Every closed row moved on past one more logit, `sinks` holding one a row in natural units,
+    /// that carries no value: the max rises to it where it is higher, the sum and the output
+    /// shrink by `exp(max before − max after)`, and the sum gains `exp(logit − max after)`. One of
+    /// the two exponents is zero, so neither overflows, and a row that saw no key keeps a sum of
+    /// one and an output of zero.
+    fn fold_sinks(&mut self, sinks: &Tile) {
+        let microkernel = comptime!(self.microkernel);
+        let rows = microkernel.seq_q();
+        let units_per_key = microkernel.settings.units_per_key.get();
+        let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
+        let logits = sinks.cells::<EA>(rows);
+
+        #[unroll]
+        for r in 0..rows {
+            let raised = max(self.max[r], logits[r]);
+            let factor = (self.max[r] - raised).exp();
+            self.total[r] = self.total[r] * factor + (logits[r] - raised).exp();
+            self.max[r] = raised;
+
+            #[unroll]
+            for p in 0..per_value {
+                self.sum[r * per_value + p] =
+                    self.sum[r * per_value + p] * Vector::cast_from(factor);
+            }
         }
     }
 

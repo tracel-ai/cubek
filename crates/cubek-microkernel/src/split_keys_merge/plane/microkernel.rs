@@ -6,10 +6,13 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// The slots of `slot_box`'s queries, laid out as `slots` states, merged into those queries of
 /// `out` by one plane, a query at a time (`MergedSlotRow::new`), the first `queries` of the box,
 /// and each query's logsumexp written where the caller asks for it. A query whose every slot saw
-/// nothing stays zero, its logsumexp the minimum value.
+/// nothing stays zero, its logsumexp the minimum value. Where there are `sinks`, one logit a query
+/// with no value, each merged query takes it in once before it is normalized, and the logsumexp
+/// counts it: a query that saw nothing then stays zero with its logit as its logsumexp.
 ///
 /// The slots lie as [`SlotBox`] states; `out` is the attention's output,
-/// `[b, kv, g, q, dv]` at its own strides, and `logsumexp` `[b, kv, g, q]` at its own.
+/// `[b, kv, g, q, dv]` at its own strides, and `logsumexp` and `sinks` `[b, kv, g, q]` at their
+/// own.
 ///
 /// # Assumptions
 ///
@@ -29,6 +32,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     #[comptime] slots: SlotShape,
@@ -42,6 +46,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        sinks,
         slot_box,
         active_splits,
         plane_index,
@@ -75,6 +80,7 @@ pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N:
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     plane_index: usize,
@@ -91,6 +97,7 @@ pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N:
             slot_sum,
             out,
             logsumexp,
+            sinks,
             slot_box,
             active_splits,
             plane_index,
@@ -103,6 +110,7 @@ pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N:
             slot_max,
             slot_sum,
             out,
+            sinks,
             slot_box,
             active_splits,
             plane_index,
@@ -121,6 +129,7 @@ fn merge_strided_rows_with_logsumexp<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: &mut Tensor<EA>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     plane_index: usize,
@@ -135,6 +144,7 @@ fn merge_strided_rows_with_logsumexp<EA: Float, E: Float, N: Size>(
             slot_max,
             slot_sum,
             out,
+            sinks,
             slot_box,
             active_splits,
             r,
@@ -152,6 +162,7 @@ fn merge_strided_rows<EA: Float, E: Float, N: Size>(
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     plane_index: usize,
@@ -166,6 +177,7 @@ fn merge_strided_rows<EA: Float, E: Float, N: Size>(
             slot_max,
             slot_sum,
             out,
+            sinks,
             slot_box,
             active_splits,
             r,
@@ -175,14 +187,15 @@ fn merge_strided_rows<EA: Float, E: Float, N: Size>(
     }
 }
 
-/// Merge a single query row `r` of `slot_box` across `0..active_splits`, write its normalized
-/// output into `out`, and return its logsumexp.
+/// Merge a single query row `r` of `slot_box` across `0..active_splits`, take in its logit where
+/// there are `sinks`, write its normalized output into `out`, and return its logsumexp.
 #[cube]
 fn merge_query_row<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
     r: usize,
@@ -196,6 +209,13 @@ fn merge_query_row<EA: Float, E: Float, N: Size>(
         active_splits,
         slots,
     );
+
+    #[comptime]
+    match sinks {
+        ComptimeOption::Some(sinks) => row.fold_sink(sink_of_row::<EA>(sinks, slot_box, r)),
+        ComptimeOption::None => {}
+    }
+
     let lse = row.logsumexp();
     let merged = row.normalized();
     write_merged_row::<EA, E, N>(out, slot_box, r, &merged, slot_out.vector_size(), slots);
@@ -214,6 +234,15 @@ fn slot_row_offset<T: CubePrimitive>(
         + slot_box.kv * tensor.stride(1)
         + slot_box.head * tensor.stride(2)
         + (slot_box.first_query + r) * tensor.stride(3)
+}
+
+/// The logit of row `r` of `slot_box` in `sinks`, laid out as the logsumexp is.
+#[cube]
+fn sink_of_row<EA: Float>(sinks: &Tensor<EA>, slot_box: &SlotBox, r: usize) -> EA {
+    sinks[slot_box.batch * sinks.stride(0)
+        + slot_box.kv * sinks.stride(1)
+        + slot_box.head * sinks.stride(2)
+        + (slot_box.first_query + r) * sinks.stride(3)]
 }
 
 /// Store `value` at row `r` of `logsumexp` from lane 0.
@@ -278,7 +307,9 @@ fn store_merged_line<EA: Float, E: Float, N: Size>(
 /// `queries` rows, which lie from row `first_row` of the slots as `slots` states, the plane
 /// merges each `r` whose remainder by the planes splitting the keys is `split`, its place among
 /// them. `out`, and `logsumexp` where the caller asks for each row's, are windowed to the group's
-/// rows. A row whose every slot saw nothing writes zeros, and the minimum value as its logsumexp.
+/// rows, and so are `sinks`, one logit a row with no value that each merged row takes in once
+/// before it is normalized, and the logsumexp counts. A row whose every slot saw nothing writes
+/// zeros, and the minimum value as its logsumexp, or its logit where there are `sinks`.
 #[cube]
 pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the cube holds them: cube code passes no `&mut` where a `&` is asked.
@@ -287,6 +318,7 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut [EA],
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     first_row: usize,
     split: usize,
     #[comptime] slots: SlotShape,
@@ -318,6 +350,14 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
             );
 
             #[comptime]
+            match sinks {
+                ComptimeOption::Some(sinks) => {
+                    row.fold_sink(sinks.flat::<EA, Const<1>>().read(r).extract(0usize));
+                }
+                ComptimeOption::None => {}
+            }
+
+            #[comptime]
             match logsumexp {
                 ComptimeOption::Some(logsumexp) => {
                     if lane == 0 {
@@ -346,8 +386,10 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// One plane's rows merged from the slots the cubes that shared their keys left and written into
 /// `out`, normalized: the first `rows` of the plane's queries, which lie from row `first_row` of
 /// the slots as `slots` states, each from its first `holders` slots (`MergedSlotRow::new`).
-/// `out`, and `logsumexp` where the caller asks for each row's, are windowed to the plane's rows.
-/// A row whose every slot saw nothing writes zeros, and the minimum value as its logsumexp.
+/// `out`, and `logsumexp` where the caller asks for each row's, are windowed to the plane's rows,
+/// and so are `sinks`, one logit a row with no value that each merged row takes in once before it
+/// is normalized, and the logsumexp counts. A row whose every slot saw nothing writes zeros, and
+/// the minimum value as its logsumexp, or its logit where there are `sinks`.
 #[cube]
 pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
@@ -356,6 +398,7 @@ pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut [EA],
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     first_row: usize,
     rows: usize,
     holders: usize,
@@ -382,6 +425,14 @@ pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
                 holders,
                 slots,
             );
+
+            #[comptime]
+            match sinks {
+                ComptimeOption::Some(sinks) => {
+                    row.fold_sink(sinks.flat::<EA, Const<1>>().read(r).extract(0usize));
+                }
+                ComptimeOption::None => {}
+            }
 
             #[comptime]
             match logsumexp {
@@ -602,6 +653,24 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
             lines: sums,
             max: merged,
             sum: plane_sum(total),
+        }
+    }
+
+    /// The row moved on past one more logit with no value, `sink` in natural units: the max rises
+    /// to it where it is higher, the sum and the lines shrink by `exp(max before − max after)`,
+    /// and the sum gains `exp(sink − max after)`. A row that saw no key gets a sum of one and
+    /// lines of zero.
+    ///
+    /// Only a merge that ends its rows calls it: a partial merge is itself merged again.
+    fn fold_sink(&mut self, sink: EA) {
+        let merged = max(self.max, sink);
+        let factor = (self.max - merged).exp();
+        self.sum = self.sum * factor + (sink - merged).exp();
+        self.max = merged;
+
+        #[unroll]
+        for e in 0..self.lines.len() {
+            self.lines[e] *= Vector::cast_from(factor);
         }
     }
 

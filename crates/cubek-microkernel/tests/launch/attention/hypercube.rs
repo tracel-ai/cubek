@@ -389,6 +389,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        &ComptimeOption::new_None(),
         arrivals,
         merge.cubes,
         merge,

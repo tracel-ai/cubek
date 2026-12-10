@@ -205,6 +205,7 @@ fn unit_attention_kernel<EA: Float>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
+            &ComptimeOption::new_None(),
             &q.at(&unit),
             &k.at(&unit),
             &v.at(&unit),

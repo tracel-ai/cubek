@@ -5,7 +5,8 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The cube that stored its partial of `slot_box`'s queries counting itself in at the box, and the
 /// last of the box's cubes to count merging the box into `out`, and into `logsumexp` where the
-/// caller asks for it, across its planes.
+/// caller asks for it, across its planes. Where there are `sinks`, one logit a query with no value,
+/// the merge takes each in once, as the only place its query is final.
 ///
 /// # Assumptions
 ///
@@ -33,6 +34,7 @@ pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     arrivals: &[Atomic<u32>],
     active_cubes: usize,
     #[comptime] merge: HypercubeMergeShape,
@@ -53,6 +55,7 @@ pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
             slot_sum,
             out,
             logsumexp,
+            sinks,
             slot_box,
             arrivals,
             counter,
@@ -81,6 +84,7 @@ fn merge_and_reset<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     arrivals: &[Atomic<u32>],
     counter: usize,
@@ -93,6 +97,7 @@ fn merge_and_reset<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        sinks,
         slot_box,
         active_cubes,
         merge,
@@ -133,6 +138,7 @@ fn merge_slot_box<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: &ComptimeOption<&Tensor<EA>>,
     slot_box: &SlotBox,
     active_cubes: usize,
     #[comptime] merge: HypercubeMergeShape,
@@ -146,6 +152,7 @@ fn merge_slot_box<EA: Float, E: Float, N: Size>(
             slot_sum,
             out,
             logsumexp,
+            sinks,
             slot_box,
             active_cubes,
             plane_index,

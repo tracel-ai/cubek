@@ -81,13 +81,15 @@ impl<EA: Float, N: Size> CubeSlotPlanes<EA, N> for PlaneShuffleAttention<EA, N> 
 /// where the caller asks for it.
 ///
 /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes the first
-/// `steps`, each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are
-/// windowed to it.
+/// `steps`, each held as `storage`; `out`, `logsumexp`, `sinks`, `query`, `key`, `value` and `bias`
+/// are windowed to it. Where there are `sinks`, one logit a row with no value, each row takes it
+/// in once before it is normalized, and the logsumexp counts it.
 #[cube]
 pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -114,7 +116,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    CubeAttentionMicrokernel::store_fragment_rows(&mut planes, cube, out);
+    CubeAttentionMicrokernel::store_fragment_rows(&mut planes, cube, out, sinks);
 
     #[comptime]
     match logsumexp {
@@ -132,9 +134,10 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
 /// Each row's logsumexp is written where the caller asks for it, by the plane that writes the row.
 ///
 /// `cube` is the region the cube owns, its walk the steps of keys or the pages of them, of which
-/// it takes the first `steps`; `out`, `logsumexp` and `query` are windowed to it. The query is
-/// read in `E` and the output written in `EO`, the keys and values in what `key` and `value`
-/// read them in.
+/// it takes the first `steps`; `out`, `logsumexp`, `sinks` and `query` are windowed to it. Where
+/// there are `sinks`, one logit a row with no value, each row takes it in once where its keys are
+/// whole, before it is normalized, and the logsumexp counts it. The query is read in `E` and the
+/// output written in `EO`, the keys and values in what `key` and `value` read them in.
 #[cube]
 pub fn cube_unstaged_attention_microkernel<
     EA: Float,
@@ -147,6 +150,7 @@ pub fn cube_unstaged_attention_microkernel<
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &K,
     value: &L,
@@ -169,7 +173,7 @@ pub fn cube_unstaged_attention_microkernel<
     );
 
     if microkernel.settings.planes_along_keys.get() == 1 {
-        planes.store_normalized::<EO>(cube, out);
+        planes.store_normalized::<EO>(cube, out, sinks);
 
         #[comptime]
         match logsumexp {
@@ -197,6 +201,7 @@ pub fn cube_unstaged_attention_microkernel<
                 &mut slot_sum,
                 &out.at(&plane),
                 &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+                &sinks.clone().map(|sinks| sinks.at(&plane)),
                 group * queries,
                 plane.coord(S),
                 shape,
@@ -332,10 +337,12 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 /// leaves its partial in the box's slot `holder`, the cube's place among the box's `holders`
 /// (`store_plane_partials`), and the cube counts itself in at the box's counter of `arrivals`;
 /// the last to count merges every holder's slots into the box's output, normalized, with the
-/// logsumexp where asked, then leaves the counter at zero.
+/// logsumexp where asked, then leaves the counter at zero. Where there are `sinks`, one logit a
+/// row with no value, a row takes it in once where its keys are whole: in the cube that holds the
+/// box alone, or in the last arrival's merge, never in a partial.
 ///
 /// The cube takes `steps` steps of `cube`'s walk from step `first`, and `run` is that run, read
-/// for where the slots lie. `out`, `logsumexp` and `query`, which span no key, are
+/// for where the slots lie. `out`, `logsumexp`, `sinks` and `query`, which span no key, are
 /// windowed to `cube`, the box; `key`, `value` and `bias` are read at the walk's regions, each
 /// stage of them held as `storage`. A run of no step leaves an empty partial, which merges to
 /// nothing. No cube waits on another: the merge does not depend on how the device schedules them.
@@ -348,6 +355,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     run: &Walk,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -384,7 +392,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     );
 
     if holders == 1 {
-        CubeAttentionMicrokernel::store_fragment_rows(&mut planes, cube, out);
+        CubeAttentionMicrokernel::store_fragment_rows(&mut planes, cube, out, sinks);
 
         #[comptime]
         match logsumexp {
@@ -446,6 +454,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
                     slot_sum,
                     &out.at(&plane),
                     &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+                    &sinks.clone().map(|sinks| sinks.at(&plane)),
                     plane_box.first_row,
                     plane_box.seq_q,
                     holders,
@@ -565,16 +574,18 @@ impl CubeAttentionMicrokernel {
     /// the same rows' keys meet here: the softmax merges their rows' state
     /// ([`OnlineSoftmax::normalizer`](cubecl::tile::ops::softmax::OnlineSoftmax::normalizer)), and
     /// the output sums their products
-    /// ([`PlanesOutput`](cubecl::tile::kind::PlanesOutput)).
+    /// ([`PlanesOutput`](cubecl::tile::kind::PlanesOutput)). Where there are `sinks`, `cube`'s
+    /// window of one logit a row, the merged softmax takes it in once.
     fn store_fragment_rows<EA: Float, EV: Float>(
         planes: &mut PlaneFragmentAttention<EA, EV>,
         cube: &Region,
         out: &Tile,
+        sinks: &ComptimeOption<Tile>,
     ) {
         let mut output = out.planes_output::<EA>(cube);
 
         for plane in cube.planes() {
-            let sum = planes.normalized_sum_at(&plane);
+            let sum = planes.normalized_sum_at(&plane, sinks);
             output.drain(&sum, &plane);
         }
 

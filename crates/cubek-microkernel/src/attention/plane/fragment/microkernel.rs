@@ -160,11 +160,25 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     }
 
     /// `plane`'s rows of the sum, divided by their softmax's normalizer, merged with the planes
-    /// sharing its rows ([`OnlineSoftmax::normalizer`]), under the values' scale.
-    pub fn normalized_sum_at(&mut self, plane: &Region) -> Tile {
+    /// sharing its rows ([`OnlineSoftmax::normalizer`]), under the values' scale. Where there are
+    /// `sinks`, the cube's window of one logit a row with no value, each row's normalizer takes it
+    /// in once ([`OnlineSoftmax::normalizer_with_sinks`]), and the logsumexp read after counts it.
+    pub fn normalized_sum_at(&mut self, plane: &Region, sinks: &ComptimeOption<Tile>) -> Tile {
         let sum = self.sum_at(plane);
-        let normalizer = self.softmax.normalizer(plane);
-        self.score.at(plane).rescale::<EA>(&sum, &normalizer);
+        #[comptime]
+        match sinks {
+            ComptimeOption::Some(sinks) => {
+                let scores = self.score.at(plane).scores();
+                let normalizer =
+                    self.softmax
+                        .normalizer_with_sinks(plane, &scores, &sinks.at(plane));
+                self.score.at(plane).rescale::<EA>(&sum, &normalizer);
+            }
+            ComptimeOption::None => {
+                let normalizer = self.softmax.normalizer(plane);
+                self.score.at(plane).rescale::<EA>(&sum, &normalizer);
+            }
+        }
         sum
     }
 
@@ -529,14 +543,16 @@ pub(crate) fn query_for_planes(
 /// the keys without the scale the softmax takes out of them ([`StagedCache`]), holding as many
 /// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of its first `steps`
 /// steps, drains its rows into `out` normalized under the values' scale, and writes each row's
-/// logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
-/// are windowed to `rows`; `planes` is how many planes along the queries share the cube, which a
+/// logsumexp where the caller asks for it. `out`, `logsumexp`, `sinks`, `query`, `key`, `value` and
+/// `bias` are windowed to `rows`, `sinks` one logit a row with no value that each row's softmax
+/// takes in once, and the logsumexp counts; `planes` is how many planes along the queries share the cube, which a
 /// score read through windows is placed under.
 #[cube]
 pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     rows: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -596,7 +612,15 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
         });
     });
 
-    score.rescale::<EA>(&sum, &softmax.recip_l());
+    #[comptime]
+    match sinks {
+        ComptimeOption::Some(sinks) => {
+            score.rescale::<EA>(&sum, &softmax.recip_l_with_sinks(&score.scores(), sinks));
+        }
+        ComptimeOption::None => {
+            score.rescale::<EA>(&sum, &softmax.recip_l());
+        }
+    }
     sum.drained_into(out);
 
     #[comptime]

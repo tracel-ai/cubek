@@ -131,6 +131,7 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        &ComptimeOption::new_None(),
         arrivals,
         merge.cubes,
         merge,

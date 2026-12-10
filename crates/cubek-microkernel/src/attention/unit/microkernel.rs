@@ -8,11 +8,13 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One unit's rows of one head: `out = softmax(query · keyᵀ · scale + bias) · value`, summed in
 /// `EA` over the first `steps` steps of the rows' walk through `S`.
 ///
-/// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`, `query`,
-/// `key`, `value` and `bias` are already windowed to it. The bias is where the masking lies, read
-/// at each score's own coordinates. Each step is taken into the rows by `unit_attention_step`,
-/// then the rows are normalized and drained into `out`, and each row's logsumexp written where the
-/// caller asks for it.
+/// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`, `sinks`,
+/// `query`, `key`, `value` and `bias` are already windowed to it. The bias is where the masking
+/// lies, read at each score's own coordinates. Each step is taken into the rows by
+/// `unit_attention_step`, then the rows are normalized and drained into `out`, and each row's
+/// logsumexp written where the caller asks for it. Where there are `sinks`, one logit a row with
+/// no value, each row's softmax takes it in once before it is normalized, and the logsumexp
+/// counts it.
 ///
 /// The scale each side shares whole is factored out of it ([`Tile::factor`]) and applied once: the
 /// keys' to every score the softmax reads, the values' to the output as it drains. The probabilities are contracted with the values from the score's
@@ -22,6 +24,7 @@ pub fn unit_attention_microkernel<EA: Float>(
     rows: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -51,7 +54,16 @@ pub fn unit_attention_microkernel<EA: Float>(
         );
     }
 
-    sum.along(DV).mul(&softmax.recip_l());
+    #[comptime]
+    match sinks {
+        ComptimeOption::Some(sinks) => {
+            sum.along(DV)
+                .mul(&softmax.recip_l_with_sinks(bias, sinks));
+        }
+        ComptimeOption::None => {
+            sum.along(DV).mul(&softmax.recip_l());
+        }
+    }
     sum.mul(&value_scale).drained_into(out);
 
     #[comptime]
