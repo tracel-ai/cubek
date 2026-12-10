@@ -534,7 +534,7 @@ impl CubeAttentionMicrokernel {
                 stages.walk(unmasked, |slot, stage| {
                     slot.consume(|key, value| {
                         for plane in stage {
-                            planes.step(&plane, key, value, &bias.unmasked, scale);
+                            planes.step(&plane, key, value, &bias.seen_by_all_bias, scale);
                         }
                     });
                 });

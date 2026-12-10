@@ -77,6 +77,14 @@ pub(crate) const NINE_DISTANCES: DistanceTable = DistanceTable {
     cell: AttentionCase::ramp,
 };
 
+/// A table of 53 distances, more than any prompt or decode case's keys reach back: the table is
+/// bound along the keys' axis at its own length, so its rows past the keys are never read and the
+/// next query's row is never reached.
+const DISTANCES_PAST_THE_KEYS: DistanceTable = DistanceTable {
+    extent: 53,
+    ..NINE_DISTANCES
+};
+
 /// The scale over every key, and the one over every value, a cache quantized per tensor is
 /// stored under.
 #[derive(Debug, Clone, Copy)]
@@ -306,6 +314,18 @@ pub(crate) const PROMPT_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
     ..PROMPT
 };
 
+/// The prompt under a distance table longer than its keys.
+const PROMPT_LONG_TABLE_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(DISTANCES_PAST_THE_KEYS),
+    ..PROMPT
+};
+
+/// A single position under a distance table longer than its keys.
+const DECODE_LONG_TABLE_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(DISTANCES_PAST_THE_KEYS),
+    ..DECODE
+};
+
 /// A single position under a distance bias, its group's heads walked as its queries.
 pub(crate) const DECODE_DISTANCE: AttentionCase = AttentionCase {
     distance_bias: Some(NINE_DISTANCES),
@@ -322,9 +342,10 @@ pub(crate) const DECODE_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
 };
 
 /// Every prompt case under a distance bias: placed last and first, windowed, over sequences of
-/// their own lengths, and with a row that sees no key.
-pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 5] = [
+/// their own lengths, with a row that sees no key, and under a table longer than the keys.
+pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 6] = [
     PROMPT_DISTANCE,
+    PROMPT_LONG_TABLE_DISTANCE,
     PROMPT_PLACED_FIRST_DISTANCE,
     PROMPT_WINDOWED_DISTANCE,
     PROMPT_LENGTHS_DISTANCE,
@@ -332,9 +353,10 @@ pub(crate) const PROMPTS_DISTANCE: [AttentionCase; 5] = [
 ];
 
 /// Every decode case under a distance bias: whole, windowed, over sequences of their own lengths,
-/// and with a head that sees no key.
-pub(crate) const DECODES_DISTANCE: [AttentionCase; 4] = [
+/// with a head that sees no key, and under a table longer than the keys.
+pub(crate) const DECODES_DISTANCE: [AttentionCase; 5] = [
     DECODE_DISTANCE,
+    DECODE_LONG_TABLE_DISTANCE,
     DECODE_WINDOWED_DISTANCE,
     DECODE_LENGTHS_DISTANCE,
     DECODE_BLIND_ROW_DISTANCE,

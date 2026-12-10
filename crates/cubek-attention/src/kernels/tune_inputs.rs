@@ -107,7 +107,7 @@ impl AttentionTuneInputs {
         let AttentionCache::Float { key, value } = read.cache.clone() else {
             return Err(ATTENTION_PACKED_UNREAD);
         };
-        let pages = read.pages.clone();
+        let pages = read.page_table().cloned();
         Ok(Self {
             client: client.clone(),
             query,
