@@ -18,6 +18,7 @@ mod candidate;
 mod dense;
 mod key;
 mod listing;
+mod matmul;
 mod packed_candidate;
 mod routine_prepared;
 mod routine_settings;
@@ -28,6 +29,7 @@ pub use key::*;
 pub use listing::{
     FLOAT_SETTING_PACKED_INPUT, ListedFor, Listing, PACKED_SETTING_FLOAT_INPUTS, Product,
 };
+pub use matmul::*;
 pub use packed_candidate::*;
 pub use routine_prepared::*;
 pub use routine_settings::*;

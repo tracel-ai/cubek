@@ -3,10 +3,10 @@
 
 use crate::kernels::{
     HypercubeAtomicReduceRoutine, ReduceBlueprint, ReduceKey, ReduceRoutine, ReduceRoutineProblem,
-    ReduceTensors, launch_zeroed_atomic, launch_zeroed_atomic_unbound,
+    ReduceTensors, ReduceTileLaunch, launch_zeroed_atomic, launch_zeroed_atomic_unbound,
 };
 use core::marker::PhantomData;
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{LaunchArg, TensorBinding};
 use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, TileOperand, Unbound};
 use cubek_std::Hardware;
@@ -96,6 +96,26 @@ where
     ) -> Result<(), Decline> {
         let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
         R::launch_unbound::<I>(tensors, blueprint, grid, input)
+    }
+
+    /// Prepare a [`ReduceTileLaunch`] with a pre-bound input buffer and an unbound destination
+    /// output at this setting.
+    pub(crate) fn prepare_tile_for_sink(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+    ) -> Result<ReduceTileLaunch<R, M>, Decline> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        ReduceTileLaunch::for_sink(tensors, blueprint, grid)
+    }
+
+    /// Prepare a [`ReduceTileLaunch`] with both a caller-bound input and a caller-bound
+    /// destination output at this setting.
+    pub(crate) fn prepare_tile_unbound_io(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+    ) -> Result<ReduceTileLaunch<R, M>, Decline> {
+        let (blueprint, grid) = R::prepare(&self.hw, tensors.problem(), &self.settings)?;
+        ReduceTileLaunch::unbound_io(tensors, blueprint, grid)
     }
 }
 

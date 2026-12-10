@@ -18,6 +18,7 @@ mod testing;
 mod accumulator;
 mod columns;
 pub mod cube;
+pub mod destination;
 pub mod hypercube;
 mod operand;
 mod operation;
@@ -30,6 +31,7 @@ pub mod write;
 
 pub use accumulator::*;
 pub(crate) use columns::*;
+pub use destination::*;
 pub use operand::*;
 pub use operation::*;
 pub(crate) use partial_indices::*;

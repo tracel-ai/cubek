@@ -63,6 +63,10 @@ impl ServedDestination for CountedServed {
         self.tile.clone()
     }
 
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(false)
+    }
+
     fn finish(&self) {
         self.units[0].fetch_add(1);
     }

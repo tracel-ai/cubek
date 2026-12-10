@@ -6,8 +6,11 @@ use crate::kernels::{
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{
+    Bound, Buffered, Decline, DestinationLaunch, TileOperand, Vectorization,
+};
+use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::unit::{
     UnitDirectReduceMicrokernel, UnitDirectReduceMicrokernelSettings,
 };
@@ -99,39 +102,42 @@ impl Routine for UnitDirectReduceRoutine {
 
 impl ReduceRoutine<UnitDirectReduceMicrokernel> for UnitDirectReduceRoutine {
     const NAME: &'static str = "unit-direct-reduce";
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Unit;
 
-    type Out = TileTensorLaunch;
+    type Out = (Bound, Write);
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> (Bound, Write) {
+        (out, Write::Replace)
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, (Bound, Write)>,
         blueprint: UnitDirectReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
-        // its tiles; it holds no shared memory.
-        unsafe {
-            unit_direct_reduce_kernel::launch_unchecked::<F, I>(
-                client,
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.lane_count,
-                problem.operation.written_per_row(),
-                binding.input,
-                binding.out,
-                binding.indices.map(Bound::arg).into(),
-                launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.compiled_elements(),
-            )
-        }
+        Self::dispatch_into::<F, I, Buffered>(problem, client, launcher, binding, blueprint, grid)
+    }
+
+    fn dispatch_into<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        blueprint: UnitDirectReduceBlueprint,
+        grid: Grid,
+    ) -> Result<(), Decline> {
+        launch_reduce_kernel!(
+            unit_direct_reduce_kernel::<F, I, O>,
+            problem,
+            client,
+            launcher,
+            binding,
+            blueprint,
+            grid,
+        );
         Ok(())
     }
 }

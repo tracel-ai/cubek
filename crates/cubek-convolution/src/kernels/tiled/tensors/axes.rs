@@ -1,8 +1,8 @@
 use crate::kernels::tiled::roles::ViewOrder;
 use crate::kernels::tiled::{ChannelAxis, ConvDecline, ConvGrouping, ConvRoles, SpatialDimCount};
 use cubecl::prelude::TensorBinding;
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::{Dimension, Geometry};
 use cubecl::zspace::{Shape, Strides};
 use cubek_microkernel::matmul::MatmulOperand;
 
@@ -98,21 +98,59 @@ pub fn out_view(roles: &ConvRoles, out: TensorBinding) -> Result<TensorBinding, 
     permute(roles.out_order, out, roles.spatial_dims, roles.grouping)
 }
 
+/// `geometry` with its channel axis cut into `[groups, channels / groups]` where `grouping` is
+/// grouped.
+pub fn split_geometry(roles: &ConvRoles, operand: MatmulOperand, geometry: Geometry) -> Geometry {
+    let ConvGrouping::Grouped(groups) = roles.grouping else {
+        return geometry;
+    };
+    let axis = match roles.channels.axis(operand) {
+        ChannelAxis::First => 0,
+        ChannelAxis::Last => geometry.rank() - 1,
+    };
+    let (extent, stride) = (geometry.shape()[axis], geometry.strides()[axis]);
+    let per_group = extent / groups;
+    let mut dims: Vec<(usize, usize)> = geometry
+        .shape()
+        .iter()
+        .copied()
+        .zip(geometry.strides().iter().copied())
+        .collect();
+    dims.splice(
+        axis..=axis,
+        [(groups, stride * per_group), (per_group, stride)],
+    );
+    Geometry::new(&dims)
+}
+
+/// `out` geometry with its dims listed in the order of [`ConvRoles::free`].
+pub fn out_view_geometry(roles: &ConvRoles, out: Geometry) -> Geometry {
+    let order = roles.out_order;
+    let buffer_dims = order.buffer_dims(roles.spatial_dims, roles.grouping);
+    if buffer_dims.iter().copied().eq(0..out.rank()) {
+        return out;
+    }
+    let shape = order.view(roles.spatial_dims, roles.grouping, out.shape());
+    let strides = order.view(roles.spatial_dims, roles.grouping, out.strides());
+    let dims: Vec<(usize, usize)> = shape.into_iter().zip(strides).collect();
+    Geometry::new(&dims)
+}
+
 /// Whether `rhs` and `out`, viewed through `roles`, and the input's `extent` of `dimension`
 /// (`None` where the input does not carry it) all give `dimension` the same extent.
 pub fn agree_on(
     roles: &ConvRoles,
     dimension: Dimension,
     extent: Option<usize>,
-    [rhs, out]: [&TensorBinding; 2],
+    [rhs, out]: [&[usize]; 2],
 ) -> bool {
     let (rhs_axes, out_axes) = (roles.rhs_axes(), roles.out_axes());
     let named = [(&rhs_axes[..], rhs), (&out_axes[..], out)];
     let mut extents = extent
         .into_iter()
-        .chain(named.iter().filter_map(|(dimensions, tensor)| {
+        .chain(named.iter().filter_map(|(dimensions, shape)| {
             let dim = dimensions.iter().position(|&named| named == dimension)?;
-            Some(tensor.shape[dim])
+            Some(shape[dim])
         }));
     let first = extents.next();
     extents.all(|extent| Some(extent) == first)

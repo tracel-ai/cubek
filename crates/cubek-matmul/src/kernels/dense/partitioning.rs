@@ -133,6 +133,11 @@ impl MatmulPartitioning {
         )
     }
 
+    /// The box one owner at `scope` covers in this partitioning.
+    pub fn owner_box(&self, scope: ComputeScope) -> Space {
+        self.partitioning.box_of(scope)
+    }
+
     /// The batch dimensions a cube is handed one of: the problem's longer than one.
     pub fn batch_dimensions(&self) -> &[Dimension] {
         &self.batch_dimensions

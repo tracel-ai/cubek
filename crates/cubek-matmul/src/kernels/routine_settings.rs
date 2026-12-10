@@ -13,7 +13,7 @@ use crate::kernels::{
     UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutine, UnitWholeKMatmulRoutineSettings,
 };
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::{Decline, SinkLaunchVisitor};
+use cubecl::tile::launch::{Decline, SinkLaunchVisitor, TileLaunchReceiver};
 
 /// A routine at one of its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +95,40 @@ impl MatmulRoutineSettings {
             }
             Self::HypercubeLastArrival(settings) => {
                 sink_launch(HypercubeLastArrivalMatmulRoutine, call, &settings, visitor)
+            }
+        }
+    }
+
+    /// The routine at these settings, prepared on `call`'s inputs for a destination and handed to
+    /// `receiver` ([`TileLaunchReceiver`]).
+    pub fn tile_launch<V: TileLaunchReceiver>(self, call: &MatmulCall, receiver: V) -> V::Output {
+        match self {
+            Self::UnitRegisters(settings) => {
+                tile_launch(UnitRegistersMatmulRoutine, call, &settings, receiver)
+            }
+            Self::PlaneShuffle(settings) => {
+                tile_launch(PlaneShuffleMatmulRoutine, call, &settings, receiver)
+            }
+            Self::UnitWholeK(settings) => {
+                tile_launch(UnitWholeKMatmulRoutine, call, &settings, receiver)
+            }
+            Self::CubeShuffle(settings) => {
+                tile_launch(CubeShuffleMatmulRoutine, call, &settings, receiver)
+            }
+            Self::CubeStaged(settings) => {
+                tile_launch(CubeStagedMatmulRoutine, call, &settings, receiver)
+            }
+            Self::CubeStagedFiller(settings) => {
+                tile_launch(CubeStagedFillerMatmulRoutine, call, &settings, receiver)
+            }
+            Self::CubeStagedTmaStored(settings) => {
+                tile_launch(CubeStagedTmaStoredMatmulRoutine, call, &settings, receiver)
+            }
+            Self::CubeStagedWgmma(settings) => {
+                tile_launch(CubeStagedWgmmaMatmulRoutine, call, &settings, receiver)
+            }
+            Self::HypercubeLastArrival(settings) => {
+                tile_launch(HypercubeLastArrivalMatmulRoutine, call, &settings, receiver)
             }
         }
     }
@@ -184,6 +218,27 @@ where
     V: SinkLaunchVisitor,
 {
     visitor.visit(routine.sink_launch_on(
+        &call.hw,
+        &call.client,
+        call.lhs.tensor.clone(),
+        call.rhs.tensor.clone(),
+        settings,
+    ))
+}
+
+/// `routine` at `settings` on `call`'s inputs, prepared for a destination and handed to `receiver`.
+fn tile_launch<R, M, SM, V>(
+    routine: R,
+    call: &MatmulCall,
+    settings: &R::Settings,
+    receiver: V,
+) -> V::Output
+where
+    R: MatmulRoutine<M, SM>,
+    M: cubek_microkernel::matmul::MatmulMicrokernel,
+    V: TileLaunchReceiver,
+{
+    receiver.receive(routine.sink_launch_on(
         &call.hw,
         &call.client,
         call.lhs.tensor.clone(),

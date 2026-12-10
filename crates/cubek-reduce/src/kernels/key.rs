@@ -85,17 +85,17 @@ fn widest_line_within_value_count(value_count: usize) -> usize {
     }
 }
 
-impl From<&ReduceTensors> for ReduceKey {
-    fn from(tensors: &ReduceTensors) -> Self {
+impl<Out> From<&ReduceTensors<cubecl::prelude::TensorBinding, Out>> for ReduceKey {
+    fn from(tensors: &ReduceTensors<cubecl::prelude::TensorBinding, Out>) -> Self {
         Self::from(tensors.problem())
     }
 }
 
-impl From<&ReduceTensors<Geometry>> for ReduceKey {
+impl<Out> From<&ReduceTensors<Geometry, Out>> for ReduceKey {
     /// The key of the call whose input the caller binds, read off the input's own geometry
     /// rather than the lanes the caller binds it at: the key a call binding that input gets, so a
     /// fused reduction finds the candidate its unfused round settled.
-    fn from(tensors: &ReduceTensors<Geometry>) -> Self {
+    fn from(tensors: &ReduceTensors<Geometry, Out>) -> Self {
         Self::from(&tensors.stated_problem())
     }
 }

@@ -252,6 +252,37 @@ impl ReduceRoutineProblem {
         }
     }
 
+    /// The problem `out = operation(input)` along axis `axis` states, the input a buffer and the
+    /// output bound by the caller as a write-once destination laid out as `out`.
+    pub(crate) fn of_sink(
+        input: &TensorBinding,
+        out: &Geometry,
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+    ) -> Self {
+        Self::stated(&Geometry::from(input), out, axis, operation, elements)
+    }
+
+    /// The problem `out = operation(input)` along axis `axis` states, both operands bound by the
+    /// caller: the input read at exactly `lane_count` and the output written as a write-once
+    /// destination laid out as `out`.
+    pub(crate) fn of_unbound_io(
+        input: &Geometry,
+        lane_count: usize,
+        out: &Geometry,
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+    ) -> Self {
+        let stated = Self::stated(input, out, axis, operation, elements);
+        let [_, out_alignment] = stated.elem_alignments;
+        Self {
+            elem_alignments: [ElemAlignment::stored_piece(lane_count), out_alignment],
+            ..stated
+        }
+    }
+
     /// This problem with its input's buffer aligned as one laid out as `input` is.
     pub(crate) fn with_input_aligned_as(&self, input: &Geometry) -> Self {
         let [_, out_alignment] = self.elem_alignments;

@@ -11,8 +11,10 @@ use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::LaunchArg;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{
+    Bound, Buffered, Decline, DestinationLaunch, TileOperand, Vectorization,
+};
 use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
@@ -217,18 +219,30 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
 
 impl ReduceRoutine<HypercubeLastArrivalReduceMicrokernel> for HypercubeLastArrivalReduceRoutine {
     const NAME: &'static str = "hypercube-last-arrival-reduce";
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Cube;
 
-    type Out = TileTensorLaunch;
+    type Out = (Bound, Write);
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> (Bound, Write) {
+        (out, Write::Replace)
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, (Bound, Write)>,
+        blueprint: HypercubeLastArrivalReduceBlueprint,
+        grid: Grid,
+    ) -> Result<(), Decline> {
+        Self::dispatch_into::<F, I, Buffered>(problem, client, launcher, binding, blueprint, grid)
+    }
+
+    fn dispatch_into<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
         blueprint: HypercubeLastArrivalReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
@@ -277,7 +291,7 @@ impl ReduceRoutine<HypercubeLastArrivalReduceMicrokernel> for HypercubeLastArriv
         // themselves in at by their box's coordinates. A cube writes no partial but its own part's,
         // and the last cube of a box reads them after every cube of the box stored its own.
         launch_reduce_kernel!(
-            hypercube_last_arrival_reduce_kernel::<F, I>,
+            hypercube_last_arrival_reduce_kernel::<F, I, O>,
             problem,
             client,
             launcher,

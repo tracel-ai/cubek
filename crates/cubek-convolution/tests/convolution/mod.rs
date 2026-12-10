@@ -9,6 +9,7 @@ mod im2col;
 mod multi_level;
 mod split;
 mod tile;
+mod tile_compose;
 mod unit;
 
 pub(crate) use base::*;

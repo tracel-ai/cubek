@@ -8,9 +8,9 @@ use crate::kernels::tiled::{
 use core::num::NonZeroUsize;
 use cubecl::prelude::SequenceArg;
 use cubecl::tile::Dimension;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vectorization};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
-use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
@@ -353,11 +353,14 @@ impl Routine for PlaneWindowConvRoutine {
 }
 
 impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Unit;
+    const UNIFORM_CONSUME: bool = false;
+
     /// Every plane of the launch, its units each on a block of the output.
-    fn dispatch(
+    fn dispatch_into<O: DestinationLaunch>(
         &self,
         problem: &ConvProblem,
-        binding: ConvBinding,
+        binding: ConvBinding<O::Operand>,
         blueprint: TileConvBlueprint<UnitRegistersMicrokernel>,
     ) {
         let ConvBinding {
@@ -365,25 +368,24 @@ impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
             input,
             rhs,
             out,
-            bias,
+            ..
         } = binding;
         let (bounded, extents) = Self::bounds(problem);
         // SAFETY: every operand is a tile bound through the launcher, which masks the accesses a
         // box reaches past its tensor; the kernel indexes no buffer but through those tiles and
         // holds no shared memory.
         unsafe {
-            plane_window_conv_kernel::launch_unchecked(
+            plane_window_conv_kernel::launch_unchecked::<O>(
                 launcher.client(),
                 launcher.cube_count(),
                 launcher.cube_dim(),
+                blueprint.widths.out,
                 input,
                 rhs,
-                out,
-                bias.into(),
+                O::arg(out),
                 launcher.partitioning_arg(),
                 blueprint.microkernel.software_matmul().split_edge(),
                 bounded,
-                problem.roles().bias_dimensions(),
                 extents,
                 problem.kernel_elements(),
             );

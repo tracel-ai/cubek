@@ -44,6 +44,7 @@ serde = { workspace = true }
 [dev-dependencies]
 cubecl-ir = { workspace = true, features = ["amd"] }
 cubek-convolution = { path = ".", features = ["benchmarks"] }
+cubek-microkernel = { workspace = true, features = ["reduce"] }
 cubek-test-utils = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }

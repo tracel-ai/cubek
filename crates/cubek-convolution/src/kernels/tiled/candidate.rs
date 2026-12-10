@@ -1,8 +1,9 @@
 use crate::kernels::tiled::{
-    ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvPrepared, CubeStagedConvRoutine,
-    CubeStagedConvSettings, CubeStagedConvTuneKey,
+    ConvProblem, ConvRoutine, ConvTensors, ConvTileLaunch, CubeStagedConvPrepared,
+    CubeStagedConvRoutine, CubeStagedConvSettings, CubeStagedConvTuneKey,
 };
-use cubecl::tile::launch::Decline;
+use cubecl::tile::Geometry;
+use cubecl::tile::launch::{Decline, TileLaunchReceiver};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::RoutineCandidate;
@@ -53,6 +54,20 @@ impl CubeStagedConvCandidate {
         let problem = self.problem(tensors.problem())?;
         let prepared = self.candidate.prepare(&problem)?;
         CubeStagedConvRoutine.launch_prepared(&problem, tensors, prepared)
+    }
+
+    /// Prepare a sink-targeting launch at this candidate's settings and deliver it to `receiver`.
+    pub fn launch_tile<V: TileLaunchReceiver>(
+        &self,
+        tensors: ConvTensors<Geometry>,
+        receiver: V,
+    ) -> V::Output {
+        let prepared = (|| {
+            let problem = self.problem(tensors.problem())?;
+            let (blueprint, grid) = self.candidate.prepare(&problem)?;
+            ConvTileLaunch::new(CubeStagedConvRoutine, problem, tensors, blueprint, grid)
+        })();
+        receiver.receive(prepared)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.

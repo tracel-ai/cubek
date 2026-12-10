@@ -4,7 +4,8 @@ use crate::kernels::tiled::{
     ConvBinding, ConvDecline, ConvFlatten, ConvPartitioning, ConvProblem, ConvRoutine, ConvStaging,
     ConvTiles, CubeStagedConvSettings, TileConvBlueprint,
 };
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMicrokernel, CubeStagedNeighbours,
     CubeStagedWalk,
@@ -136,15 +137,18 @@ impl Routine for CubeStagedConvRoutine {
 }
 
 impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Cube;
+    const UNIFORM_CONSUME: bool = true;
+
     fn flatten(settings: &CubeStagedConvSettings) -> ConvFlatten {
         settings.flatten
     }
 
     /// Every cube staging for its planes, which read the stage.
-    fn dispatch(
+    fn dispatch_into<O: DestinationLaunch>(
         &self,
         problem: &ConvProblem,
-        binding: ConvBinding,
+        binding: ConvBinding<O::Operand>,
         blueprint: TileConvBlueprint<CubeStagedMicrokernel>,
     ) {
         let walk = CubeStagedWalk {
@@ -156,23 +160,22 @@ impl ConvRoutine<CubeStagedMicrokernel> for CubeStagedConvRoutine {
             input,
             rhs,
             out,
-            bias,
+            ..
         } = binding;
         // SAFETY: every operand is a tile bound through the launcher, which masks the accesses a
         // box reaches past its tensor; the kernel indexes no buffer but through those tiles.
         unsafe {
-            cube_staged_conv_kernel::launch_unchecked(
+            cube_staged_conv_kernel::launch_unchecked::<O>(
                 launcher.client(),
                 launcher.cube_count(),
                 launcher.cube_dim(),
+                blueprint.widths.out,
                 input,
                 rhs,
-                out,
-                bias.into(),
+                O::arg(out),
                 launcher.partitioning_arg(),
                 walk,
                 blueprint.partitioning.storage(),
-                problem.roles().bias_dimensions(),
                 problem.kernel_elements(),
             );
         }

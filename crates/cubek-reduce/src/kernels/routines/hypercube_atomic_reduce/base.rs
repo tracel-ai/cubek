@@ -9,6 +9,7 @@ use cubecl::ir::features::AtomicUsage;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{AccumulateArgLaunch, Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
@@ -145,6 +146,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
 
 impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRoutine {
     const NAME: &'static str = "hypercube-atomic-reduce";
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Cube;
 
     /// The output as an argument several cubes add into atomically.
     type Out = AtomicOut;

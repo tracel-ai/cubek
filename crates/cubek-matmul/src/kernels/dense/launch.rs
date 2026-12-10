@@ -15,7 +15,11 @@ use crate::kernels::{
 use cubecl::tile::{
     Geometry, Launcher, TileTensorLaunch,
     kind::Write,
-    launch::{Buffered, DestinationLaunch, SinkLaunch, Unbound},
+    launch::{
+        Buffered, DestinationLaunch, OperandPort, OwnerContract, SinkLaunch, TileLaunchSpec,
+        TileLauncher, Unbound,
+    },
+    space::ComputeScope,
 };
 use cubek_std::routine::{Grid, Routine};
 
@@ -51,6 +55,9 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
 
     /// How the routine's cubes reach the output.
     const WRITE: MatmulCubeWrite = MatmulCubeWrite::Replace;
+
+    /// Execution scope of the owner opening and closing the output destination.
+    const OWNER_SCOPE: ComputeScope = ComputeScope::Cube;
 
     /// What its kernel reads beside the three operands its tensors bind, bound with them before
     /// its kernel launches: `()` for a kernel that reads nothing more.
@@ -251,13 +258,17 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     }
 }
 
+/// Prepared matmul launch implementing [`TileLauncher`] (and [`SinkLaunch`]).
+pub type MatmulTileLaunch<R, M, SM = ()> = MatmulSinkLaunch<R, M, SM>;
+
 /// A product prepared for a sink the caller builds afterwards: the routine at its setting, its
 /// operands, and the launch it settled, bound but for the output, whose spec and geometry the sink
-/// is built from ([`SinkLaunch::launch`]).
+/// is built from ([`TileLauncher::launch_into`] / [`SinkLaunch::launch`]).
 ///
 /// A fused element-wise tail is one such sink: its block stores in lines of the width the kernel
 /// settled ([`SinkLaunch::width`]), so the caller plans it around this launch before binding it.
 pub struct MatmulSinkLaunch<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM = ()> {
+    spec: TileLaunchSpec,
     routine: R,
     tensors: MatmulTensors<Geometry>,
     blueprint: MatmulBlueprint<M, SM>,
@@ -285,7 +296,9 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, S
         }
         let binding = tensors.bind(&blueprint, &grid)?;
         let extras = routine.bind_extras(&tensors, &binding.launcher, &blueprint)?;
+        let spec = matmul_launch_spec::<R, M, SM>(&blueprint, &binding.out, tensors.out());
         Ok(Self {
+            spec,
             routine,
             tensors,
             blueprint,
@@ -293,6 +306,41 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, S
             binding,
             extras,
         })
+    }
+}
+
+fn matmul_launch_spec<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM>(
+    blueprint: &MatmulBlueprint<M, SM>,
+    out_unbound: &Unbound,
+    out_geometry: &Geometry,
+) -> TileLaunchSpec {
+    let output = Some(OperandPort {
+        width_count: blueprint.widths.out,
+        element_count: out_geometry.shape().iter().product(),
+        unbound: out_unbound.clone(),
+    });
+    let owner_box = blueprint.partitioning.owner_box(R::OWNER_SCOPE);
+    let space = blueprint.partitioning.space();
+    let covered_axes = out_unbound
+        .spec
+        .projection()
+        .dimensions()
+        .iter()
+        .copied()
+        .filter(|&dim| {
+            owner_box.contains(dim)
+                && space.contains(dim)
+                && owner_box.extent(dim) >= space.extent(dim)
+        })
+        .collect();
+    TileLaunchSpec {
+        inputs: vec![None, None],
+        output,
+        owner_contract: OwnerContract {
+            scope: R::OWNER_SCOPE,
+            covered_axes,
+            uniform_consume: true,
+        },
     }
 }
 
@@ -310,6 +358,34 @@ where
             .field("blueprint", &self.blueprint)
             .field("grid", &self.grid)
             .finish_non_exhaustive()
+    }
+}
+
+impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> TileLauncher
+    for MatmulSinkLaunch<R, M, SM>
+{
+    fn spec(&self) -> &TileLaunchSpec {
+        &self.spec
+    }
+
+    fn launch_into<O: DestinationLaunch>(
+        self,
+        sink: impl FnOnce(Unbound) -> O::Operand,
+    ) -> Result<(), Decline> {
+        if self.spec.output.is_none() {
+            return Err(Decline::Unserved {
+                why: "accumulating matmul routine writes partial results and cannot feed a write-once destination",
+            });
+        }
+        let binding = self.binding.map_out(sink);
+        self.routine.dispatch::<O, _>(
+            &self.tensors,
+            binding,
+            self.extras,
+            self.blueprint,
+            self.grid,
+        );
+        Ok(())
     }
 }
 

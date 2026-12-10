@@ -10,15 +10,19 @@
 mod coordinate;
 mod filter;
 mod geometry;
+mod interpolate;
 mod launch;
 mod problem;
 mod routines;
 mod select;
 mod space;
 mod strategy;
+mod tile_launch;
 
+pub use interpolate::*;
 pub use launch::*;
 pub use problem::*;
 pub use routines::*;
 pub use select::select;
 pub use strategy::*;
+pub use tile_launch::*;

@@ -7,8 +7,9 @@ use crate::kernels::{
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::launch::{
-    Bound, Decline, StoredTileOperand, TileOperand, Unbound, Vectorization,
+    Bound, Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound, Vectorization,
 };
+use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Geometry, Launcher};
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, ReduceOperand,
@@ -17,6 +18,11 @@ use cubek_microkernel::reduce::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::{Grid, Routine};
+
+/// Why a routine that updates its output atomically declines writing into a write-once destination.
+pub(crate) const ATOMIC_REDUCE_NO_SINK: Decline = Decline::Unserved {
+    why: "atomic hypercube reduction updates the output buffer atomically and cannot write to a write-once destination",
+};
 
 /// A reduce routine around microkernel `M`: it prepares a [`ReduceBlueprint`] and launches it on
 /// tensors.
@@ -28,6 +34,9 @@ pub(crate) trait ReduceRoutine<M>:
 {
     /// The routine's prefix in kebab case, which names its tunables (`"cube-staged-reduce"`).
     const NAME: &'static str;
+
+    /// The scope of the owner that computes and writes each output tile.
+    const OWNER_SCOPE: ComputeScope;
 
     /// The argument its kernel writes the output through.
     type Out;
@@ -50,6 +59,24 @@ pub(crate) trait ReduceRoutine<M>:
         blueprint: ReduceBlueprint<M>,
         grid: Grid,
     ) -> Result<(), Decline>;
+
+    /// Launch the kernel `blueprint` compiles for `problem`, on `grid`, accumulating into `F`'s
+    /// carrier, its input served by `I` and its output written through destination `O`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Unserved`] where this routine cannot write into a write-once destination, or
+    /// [`Decline::Broken`] where the launch breaks what `prepare` claimed of it.
+    fn dispatch_into<F: ReduceCarrierFamily, I: TileOperand, O: DestinationLaunch>(
+        _problem: &ReduceRoutineProblem,
+        _client: &Client,
+        _launcher: &Launcher,
+        _binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        _blueprint: ReduceBlueprint<M>,
+        _grid: Grid,
+    ) -> Result<(), Decline> {
+        Err(ATOMIC_REDUCE_NO_SINK)
+    }
 
     /// The lanes `problem`'s input binds at on `hw` by what `microkernel`, whose lines are at most
     /// `widest_line` wide, asks of them ([`reduce_lane_count`]).
@@ -97,6 +124,38 @@ pub(crate) trait ReduceRoutine<M>:
             ReduceCarrier::TopValues { .. } => Self::dispatch::<TopValuesReduceCarrierFamily, I>(
                 problem, client, launcher, binding, blueprint, grid,
             ),
+        }
+    }
+
+    /// [`dispatch_into`](Self::dispatch_into) into the carrier `problem`'s operation accumulates
+    /// into, writing through destination `O`.
+    ///
+    /// # Errors
+    ///
+    /// As [`dispatch_into`](Self::dispatch_into).
+    fn dispatch_carrier_into<I: TileOperand, O: DestinationLaunch>(
+        problem: &ReduceRoutineProblem,
+        client: &Client,
+        launcher: &Launcher,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, O::Operand>,
+        blueprint: ReduceBlueprint<M>,
+        grid: Grid,
+    ) -> Result<(), Decline> {
+        match problem.operation.carrier() {
+            ReduceCarrier::Values => Self::dispatch_into::<ValuesReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::Indexed => Self::dispatch_into::<IndexedReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::TopK { .. } => Self::dispatch_into::<TopKReduceCarrierFamily, I, O>(
+                problem, client, launcher, binding, blueprint, grid,
+            ),
+            ReduceCarrier::TopValues { .. } => {
+                Self::dispatch_into::<TopValuesReduceCarrierFamily, I, O>(
+                    problem, client, launcher, binding, blueprint, grid,
+                )
+            }
         }
     }
 

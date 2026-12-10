@@ -6,10 +6,11 @@
 //! Activations are channels last and the weight and its gradient `[co, taps.., ci]`. The routines
 //! in `routines` are what runs, one folder per scope.
 
-mod bias;
+mod bias_transform;
 mod binding;
 mod blueprint;
 mod candidate;
+mod convolution;
 mod decline;
 mod key;
 mod launch;
@@ -21,19 +22,26 @@ mod routines;
 mod spatial;
 mod staging;
 mod tensors;
+mod tile_launch;
 
+pub use bias_transform::{
+    BiasTransform, BiasTransformArg, BiasTransformArgLaunch, BiasTransformOperand,
+};
 pub use candidate::CubeStagedConvCandidate;
+pub use convolution::{ConvStrategy, Convolution};
 pub use decline::ConvDecline;
 pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
 pub use roles::ConvFlatten;
-pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
+pub use routines::{
+    ConvRoutineKind, CubeStagedConvSettings, PlaneWindowConvRoutine, PlaneWindowConvSettings,
+};
 pub use spatial::SpatialDim;
-pub use tensors::ConvTensors;
+pub use tensors::{ConvOutOperand, ConvTensors};
+pub use tile_launch::ConvTileLaunch;
 
-pub(crate) use bias::BiasTile;
 pub(crate) use binding::ConvBinding;
 pub(crate) use blueprint::TileConvBlueprint;
 pub(crate) use launch::ConvRoutine;

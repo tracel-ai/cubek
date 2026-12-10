@@ -124,6 +124,10 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
     }
 
     /// Nothing: each cube met after its last box ([`OpenedDestination::close`]).
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(false)
+    }
+
     fn finish(&self) {}
 }
 

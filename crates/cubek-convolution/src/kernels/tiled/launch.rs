@@ -1,5 +1,10 @@
-use super::{ConvBinding, ConvFlatten, ConvProblem, ConvTensors, TileConvBlueprint};
-use cubecl::tile::launch::Decline;
+use super::{
+    BiasTransform, BiasTransformOperand, ConvBinding, ConvFlatten, ConvProblem, ConvTensors,
+    TileConvBlueprint,
+};
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch, MappedDestination};
+use cubecl::tile::space::ComputeScope;
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::{Grid, Routine};
@@ -12,18 +17,76 @@ use cubek_std::routine::{Grid, Routine};
 pub trait ConvRoutine<M: Microkernel>:
     Routine<Problem = ConvProblem, Microkernel = M, Blueprint = TileConvBlueprint<M>>
 {
+    /// Owner scope at which this routine opens and consumes its output destination.
+    const OWNER_SCOPE: ComputeScope;
+
+    /// Whether every unit of the owner scope uniformly reaches `consume`.
+    const UNIFORM_CONSUME: bool;
+
     /// Whether `settings` flatten the batch and the output positions into one dimension.
     fn flatten(_settings: &Self::Settings) -> ConvFlatten {
         ConvFlatten::Unflattened
     }
 
-    /// Launch the kernel `blueprint` compiles over `binding`.
+    /// Launch the kernel `blueprint` compiles over `binding`, writing finished tiles into `O`.
+    fn dispatch_into<O: DestinationLaunch>(
+        &self,
+        problem: &ConvProblem,
+        binding: ConvBinding<O::Operand>,
+        blueprint: TileConvBlueprint<M>,
+    );
+
+    /// Launch the kernel `blueprint` compiles over `binding`, composing [`BiasTransform`] ahead of
+    /// [`Buffered`] whenever a bias tensor is attached.
     fn dispatch(
         &self,
         problem: &ConvProblem,
         binding: ConvBinding,
         blueprint: TileConvBlueprint<M>,
-    );
+    ) {
+        let ConvBinding {
+            launcher,
+            input,
+            rhs,
+            out,
+            bias,
+        } = binding;
+        match bias {
+            Some(bias) => {
+                let operand = (
+                    BiasTransformOperand {
+                        bias,
+                        dimensions: problem.roles().bias_dimensions(),
+                    },
+                    (out, Write::Replace),
+                );
+                self.dispatch_into::<MappedDestination<BiasTransform, Buffered>>(
+                    problem,
+                    ConvBinding {
+                        launcher,
+                        input,
+                        rhs,
+                        out: operand,
+                        bias: None,
+                    },
+                    blueprint,
+                );
+            }
+            None => {
+                self.dispatch_into::<Buffered>(
+                    problem,
+                    ConvBinding {
+                        launcher,
+                        input,
+                        rhs,
+                        out: (out, Write::Replace),
+                        bias: None,
+                    },
+                    blueprint,
+                );
+            }
+        }
+    }
 
     /// The convolution `tensors` state, prepared for `hw` at `settings` and launched on their
     /// client's device.

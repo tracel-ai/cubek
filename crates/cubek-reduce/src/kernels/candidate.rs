@@ -1,13 +1,14 @@
 //! A routine at one of its settings, whichever routine it is ([`ReduceCandidate`]).
 
 use crate::kernels::{
-    CubeStagedReduceRoutine, HypercubeAtomicReduceRoutine, HypercubeLastArrivalReduceRoutine,
-    PlaneShuffleReduceRoutine, ReduceKey, ReducePrepared, ReduceRoutineBlueprint,
-    ReduceSettingLauncher, ReduceTensors, UnitDirectReduceRoutine,
+    ATOMIC_REDUCE_NO_SINK, CubeStagedReduceRoutine, EMPTY_REDUCE_SINK,
+    HypercubeAtomicReduceRoutine, HypercubeLastArrivalReduceRoutine, PlaneShuffleReduceRoutine,
+    ReduceKey, ReducePrepared, ReduceRoutineBlueprint, ReduceSettingLauncher, ReduceTensors,
+    ReduceTileLaunch, UnitDirectReduceRoutine,
 };
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{LaunchArg, TensorBinding};
 use cubecl::tile::Geometry;
-use cubecl::tile::launch::{Decline, TileOperand, Unbound};
+use cubecl::tile::launch::{Decline, TileLaunchReceiver, TileOperand, Unbound};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 
@@ -97,6 +98,42 @@ impl ReduceCandidate {
             return Ok(());
         }
         self.launcher.launch_unbound::<I>(tensors, input)
+    }
+
+    /// Prepare a [`TileLauncher`](cubecl::tile::launch::TileLauncher) for `tensors` (pre-bound
+    /// input buffer, write-once destination output) at this candidate's setting and deliver it to
+    /// `receiver`.
+    ///
+    /// Declines atomically updated routines (`HypercubeAtomic`) and empty outputs before launching
+    /// anything.
+    pub fn launch_tile_for_sink<V: TileLaunchReceiver>(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        receiver: V,
+    ) -> V::Output {
+        if tensors.is_empty() {
+            return receiver
+                .receive::<ReduceTileLaunch<UnitDirectReduceRoutine, _>>(Err(EMPTY_REDUCE_SINK));
+        }
+        self.launcher.launch_tile_for_sink(tensors, receiver)
+    }
+
+    /// Prepare a [`TileLauncher`](cubecl::tile::launch::TileLauncher) for `tensors` (caller-bound
+    /// [`TileOperand`] input and write-once destination output) at this candidate's setting and
+    /// deliver it to `receiver`.
+    ///
+    /// Declines atomically updated routines (`HypercubeAtomic`) and empty outputs before launching
+    /// anything.
+    pub fn launch_tile_unbound_io<V: TileLaunchReceiver>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        receiver: V,
+    ) -> V::Output {
+        if tensors.is_empty() {
+            return receiver
+                .receive::<ReduceTileLaunch<UnitDirectReduceRoutine, _>>(Err(EMPTY_REDUCE_SINK));
+        }
+        self.launcher.launch_tile_unbound_io(tensors, receiver)
     }
 }
 
@@ -220,6 +257,58 @@ impl ReduceCandidateLauncher {
             ReduceCandidateLauncherDispatch::HypercubeAtomic(candidate) => {
                 candidate.launch_zeroed_unbound::<I>(tensors, input)
             }
+        }
+    }
+
+    /// Prepare a sink launch for a pre-bound input buffer and hand it to `receiver`.
+    pub fn launch_tile_for_sink<V: TileLaunchReceiver>(
+        &self,
+        tensors: &ReduceTensors<TensorBinding, Geometry>,
+        receiver: V,
+    ) -> V::Output {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                receiver.receive(candidate.prepare_tile_for_sink(tensors))
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                receiver.receive(candidate.prepare_tile_for_sink(tensors))
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                receiver.receive(candidate.prepare_tile_for_sink(tensors))
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                receiver.receive(candidate.prepare_tile_for_sink(tensors))
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => receiver
+                .receive::<ReduceTileLaunch<UnitDirectReduceRoutine, _>>(Err(
+                    ATOMIC_REDUCE_NO_SINK,
+                )),
+        }
+    }
+
+    /// Prepare a bidirectional unbound I/O launch and hand it to `receiver`.
+    pub fn launch_tile_unbound_io<V: TileLaunchReceiver>(
+        &self,
+        tensors: &ReduceTensors<Geometry, Geometry>,
+        receiver: V,
+    ) -> V::Output {
+        match &self.dispatch {
+            ReduceCandidateLauncherDispatch::UnitDirect(candidate) => {
+                receiver.receive(candidate.prepare_tile_unbound_io(tensors))
+            }
+            ReduceCandidateLauncherDispatch::PlaneShuffle(candidate) => {
+                receiver.receive(candidate.prepare_tile_unbound_io(tensors))
+            }
+            ReduceCandidateLauncherDispatch::CubeStaged(candidate) => {
+                receiver.receive(candidate.prepare_tile_unbound_io(tensors))
+            }
+            ReduceCandidateLauncherDispatch::HypercubeLastArrival(candidate) => {
+                receiver.receive(candidate.prepare_tile_unbound_io(tensors))
+            }
+            ReduceCandidateLauncherDispatch::HypercubeAtomic(_) => receiver
+                .receive::<ReduceTileLaunch<UnitDirectReduceRoutine, _>>(Err(
+                    ATOMIC_REDUCE_NO_SINK,
+                )),
         }
     }
 

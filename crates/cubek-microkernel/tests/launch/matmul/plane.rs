@@ -429,6 +429,6 @@ fn plane_window_kernel<EA: Numeric, E: Numeric>(
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_window_microkernel(plane, &a, &b, &c, block);
+        plane_window_microkernel::<Tile>(plane, &a, &b, &c, block);
     }
 }

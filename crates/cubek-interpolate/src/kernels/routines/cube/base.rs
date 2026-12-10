@@ -172,20 +172,43 @@ impl InterpolateRoutine for CubeInterpolateRoutine {
         )
     }
 
-    fn dispatch<F: SeparableFilterFamily>(
+    fn bind_for_sink(
         &self,
-        tensors: &InterpolateTensors,
-        binding: InterpolateBinding,
+        tensors: &InterpolateTensors<cubecl::tile::Geometry>,
+        blueprint: &CubeInterpolateRoutineBlueprint,
+        grid: &Grid,
+    ) -> Result<InterpolateBinding<cubecl::tile::launch::Unbound>, Decline> {
+        tensors.bind_for_sink(
+            &blueprint.partitioning,
+            blueprint.width,
+            blueprint.checked,
+            grid,
+        )
+    }
+
+    fn output_width(blueprint: &CubeInterpolateRoutineBlueprint) -> usize {
+        blueprint.width
+    }
+
+    fn blueprint_partitioning(blueprint: &CubeInterpolateRoutineBlueprint) -> &Partitioning {
+        &blueprint.partitioning
+    }
+
+    fn dispatch_into<F: SeparableFilterFamily, O: cubecl::tile::launch::DestinationLaunch, Out>(
+        &self,
+        tensors: &InterpolateTensors<Out>,
+        binding: InterpolateBinding<O::Operand>,
         blueprint: CubeInterpolateRoutineBlueprint,
         grid: Grid,
     ) {
         let problem = tensors.problem();
-        cube_interpolate_kernel::launch::<F>(
+        cube_interpolate_kernel::launch::<F, O>(
             tensors.client(),
             grid.launch.cube_count,
             grid.launch.cube_dim,
+            blueprint.width,
             binding.input.arg(),
-            binding.output.arg(),
+            O::arg(binding.output),
             binding.launcher.partitioning_arg(),
             problem.row(),
             problem.col(),

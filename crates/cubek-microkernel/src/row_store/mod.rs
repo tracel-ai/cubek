@@ -13,6 +13,8 @@
 
 mod base;
 mod cube_store;
+pub mod destination;
 
 pub use base::*;
 pub use cube_store::*;
+pub use destination::*;

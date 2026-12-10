@@ -564,6 +564,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
 impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
     /// It holds every row, compiled in, against each step of the rhs.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Whole;
+    const OWNER_SCOPE: cubecl::tile::space::ComputeScope = cubecl::tile::space::ComputeScope::Plane;
 
     type Extras = ();
 

@@ -11,6 +11,8 @@ macro_rules! reduce_kernel {
         { $($before:tt)* }
         { $($reduce:tt)* }
     ) => {
+        use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
+
         $(#[$doc])*
         /// - `input`: the rows, one tensor of any rank read at its own strides, or what the caller
         ///   binds in its place (`I`).
@@ -25,11 +27,13 @@ macro_rules! reduce_kernel {
             Idx: Numeric,
             N: Size,
             K: Size,
+            VO: Size,
             F: ReduceCarrierFamily,
             I: TileOperand,
+            O: cubecl::tile::launch::Destination,
         >(
             input: &I::Arg,
-            out: &mut TileTensor<'_>,
+            out: &mut O::Arg<Out>,
             indices: ComptimeOption<&mut TileTensor<'static>>,
             $($operands)*
             $partitioning: Partitioning,
@@ -37,13 +41,15 @@ macro_rules! reduce_kernel {
             #[define(In, Acc, Out, Idx)] _elements: [ElemType; 4],
         ) {
             let $x = I::tile::<In>(input, &$partitioning);
-            let $o = out.tile_mut(&$partitioning);
+            let dest = O::serve::<Out, VO>(out, &$partitioning);
+            let $o = dest.tile();
             let $i: ComptimeOption<Tile> =
                 indices.map(|indices| indices.tile_mut(&$partitioning));
             $($before)*
             for $owner in &$partitioning {
                 $($reduce)*
             }
+            dest.finish();
         }
     };
 }
@@ -52,7 +58,7 @@ macro_rules! reduce_kernel {
 /// the operands `$binding` holds and the `$operand`s it takes beside them.
 macro_rules! launch_reduce_kernel {
     (
-        $kernel:ident::<$family:ident, $input:ident>,
+        $kernel:ident::<$family:ident, $input:ident, $out:ident>,
         $problem:expr, $client:expr, $launcher:expr, $binding:expr, $blueprint:expr, $grid:expr
         $(, $operand:expr)* $(,)?
     ) => {
@@ -62,14 +68,15 @@ macro_rules! launch_reduce_kernel {
         // counted. What a kernel does with the operands it takes beside these is stated where it is
         // launched.
         unsafe {
-            $kernel::launch_unchecked::<$family, $input>(
+            $kernel::launch_unchecked::<$family, $input, $out>(
                 $client,
                 $grid.launch.cube_count,
                 $grid.launch.cube_dim,
                 $blueprint.lane_count,
                 $problem.operation.written_per_row(),
+                $problem.box_row_count_at_lane_count($blueprint.lane_count),
                 $binding.input,
-                $binding.out,
+                <$out as cubecl::tile::launch::DestinationLaunch>::arg($binding.out),
                 $binding.indices.map(Bound::arg).into(),
                 $($operand,)*
                 $launcher.partitioning_arg(),

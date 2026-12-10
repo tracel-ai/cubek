@@ -151,14 +151,43 @@ impl PoolRoutine for CubeMaxPoolRoutine {
         )
     }
 
-    fn dispatch(&self, tensors: &PoolTensors, binding: PoolBinding, grid: Grid) {
+    fn bind_for_sink(
+        &self,
+        tensors: &PoolTensors<cubecl::tile::Geometry>,
+        blueprint: &CubeMaxPoolRoutineBlueprint,
+        grid: &Grid,
+    ) -> Result<PoolBinding<cubecl::tile::launch::Unbound>, Decline> {
+        tensors.bind_for_sink(
+            &blueprint.partitioning,
+            blueprint.width,
+            blueprint.checked,
+            grid,
+        )
+    }
+
+    fn output_width(blueprint: &CubeMaxPoolRoutineBlueprint) -> usize {
+        blueprint.width
+    }
+
+    fn blueprint_partitioning(blueprint: &CubeMaxPoolRoutineBlueprint) -> &Partitioning {
+        &blueprint.partitioning
+    }
+
+    fn dispatch_into<O: cubecl::tile::launch::DestinationLaunch, Out>(
+        &self,
+        tensors: &PoolTensors<Out>,
+        binding: PoolBinding<O::Operand>,
+        width: usize,
+        grid: Grid,
+    ) {
         let problem = tensors.problem();
-        cube_max_pool_kernel::launch(
+        cube_max_pool_kernel::launch::<O>(
             tensors.client(),
             grid.launch.cube_count,
             grid.launch.cube_dim,
+            width,
             binding.input.arg(),
-            binding.output.arg(),
+            O::arg(binding.output),
             binding.launcher.partitioning_arg(),
             problem.element,
         );

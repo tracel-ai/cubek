@@ -306,6 +306,7 @@ impl Routine for UnitRegistersMatmulRoutine {
 impl MatmulRoutine<UnitRegistersMicrokernel> for UnitRegistersMatmulRoutine {
     /// A unit owns a block of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
+    const OWNER_SCOPE: cubecl::tile::space::ComputeScope = cubecl::tile::space::ComputeScope::Unit;
 
     type Extras = ();
 
