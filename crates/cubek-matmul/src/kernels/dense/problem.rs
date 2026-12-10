@@ -13,7 +13,7 @@ use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
     MatmulOperand, MatmulOperands, MatmulStoredTile,
 };
-use cubek_std::layout::stored::{BlockScales, Packing, StoredInput};
+use cubek_std::layout::stored::{BlockScales, Operand, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{EXPERT, K, batch_dimension};
@@ -232,6 +232,18 @@ impl MatmulIndex {
 }
 
 impl MatmulRoutineProblem {
+    /// Whether the rhs is a packed stack of slabs whose outer scales are one a row, which a launch
+    /// multiplies into the values as it reads them.
+    pub fn rhs_stack_scaled_by_row(&self) -> bool {
+        let by_row = |packing: Packing| {
+            packing.scheme.levels().nth(1).is_some_and(|outer| {
+                (0..2).any(|whole| matches!(Operand::constant_along(&outer, whole), Some(Some(_))))
+            })
+        };
+        matches!(self.index, Some(MatmulIndex::Slab { .. }))
+            && self.inputs.rhs.packing().is_some_and(by_row)
+    }
+
     /// Checks every operand is float: what a routine whose kernel reads no packed operand
     /// declines first.
     ///

@@ -1,4 +1,5 @@
 use super::kernel::plane_shuffle_matmul_kernel;
+use crate::kernels::tensor::ROW_SCALES_KEPT_ACROSS_ROWS;
 use crate::kernels::{
     MATMUL_STREAMED_INPUT_FLOAT, MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning,
     MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -381,6 +382,9 @@ impl PlaneShuffleMatmulRoutine {
             columns,
             planes,
         } = PlaneShufflePackedPlacement::new(hw, problem, settings)?;
+        if problem.rhs_stack_scaled_by_row() && !microkernel.decodes_a_row_at_a_time() {
+            return Err(ROW_SCALES_KEPT_ACROSS_ROWS);
+        }
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         if settings.planes_per_worker.is_some() && !view.distributed_batch_dimensions().is_empty() {
             return Err(Self::PERSISTENT_BATCHED);

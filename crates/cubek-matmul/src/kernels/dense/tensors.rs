@@ -1448,10 +1448,11 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
         out: O,
     ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
         let blocks = self.blocks();
-        let outer_scale = blueprint
-            .microkernel
-            .outer_scale()
-            .read_in(self.decoded_element());
+        let outer_scale = |operand: &StoredTensor| {
+            operand
+                .outer_scale(blueprint.microkernel.outer_scale())
+                .read_in(self.decoded_element())
+        };
         let values = |operand: MatmulOperand,
                       tensor: &PlainTensor,
                       [rows, columns]: [Dimension; 2],
@@ -1491,7 +1492,7 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                     true => BlockScales::Fields,
                     false => blueprint.microkernel.block_scales(),
                 },
-                outer_scale,
+                outer_scale(operand),
             ),
         };
         let [lhs_read, rhs_read] = self.planned_reads(blueprint.microkernel.planned_space());

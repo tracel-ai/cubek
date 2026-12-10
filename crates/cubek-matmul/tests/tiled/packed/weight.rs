@@ -266,3 +266,46 @@ fn holds_in_registers(
         .estimated_ring(&tensors.work_item(), &stage)
         .held
 }
+
+/// A weight under one outer scale a row, decoded into floats as a float product's first launch
+/// decodes it: each row under its own scale, which the decode multiplies into its values.
+#[test]
+fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
+    use crate::tiled::packed::{PackedSlabs, PackedSlabsSpec};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::zspace::Shape;
+    use cubek_matmul::kernels::PlaneDequantizeMatmulRoutine;
+    use cubek_microkernel::matmul::MatmulOperand;
+    use cubek_test_utils::{HostData, HostDataType, HostDataVec, assert_equals_approx};
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, k) = (96, 128);
+    let spec = PackedSlabsSpec {
+        format: PackedFormat::Nvfp4RowFactoredWide,
+        operand: MatmulOperand::Rhs,
+        slabs: 1,
+        rows,
+        k,
+        seed: 6,
+    };
+    let weight = PackedSlabs::new(&client, spec).matrix();
+    let decoded = PlaneDequantizeMatmulRoutine
+        .launch_on(
+            &hw,
+            &client,
+            weight,
+            ElemType::Float(FloatKind::F32),
+            &PlaneDequantizeMatmulRoutine::SETTINGS,
+        )
+        .unwrap_or_else(|why| panic!("the decode refused a weight it reads: {why:?}"));
+    let actual = HostData::from_tensor_handle(&client, decoded, HostDataType::F32);
+    let host = spec.dequantized();
+    let expected = (0..k * rows)
+        .map(|at| host.cell(0, at / rows, at % rows))
+        .collect();
+    let expected = HostData::row_major(HostDataVec::F32(expected), Shape::from(vec![k, rows]));
+    assert_equals_approx(&actual, &expected, 1e-3)
+        .as_test_outcome()
+        .enforce();
+}

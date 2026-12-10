@@ -1250,6 +1250,11 @@ impl MatmulMicrokernel for CubeStagedMicrokernel {
         self.plane.outer_scale()
     }
 
+    /// Its planes'.
+    fn decodes_a_row_at_a_time(&self) -> bool {
+        self.plane.decodes_a_row_at_a_time()
+    }
+
     /// Its decoded stage element ([`Self::decoded`]).
     fn decoded_stage(&self) -> Option<ElemType> {
         self.decoded()
