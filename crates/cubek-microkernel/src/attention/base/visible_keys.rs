@@ -159,6 +159,10 @@ impl VisibleKeys {
     ///
     /// Sets `unmasked` to `Some` iff neither a window nor a mask hides keys, and sets
     /// `seen_by_all` to `0` whenever `unmasked` is `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `partitioning` does not span `[G, Q, S]`.
     pub fn step_bias<E: Numeric>(&self, partitioning: &Partitioning, region: &Region) -> StepBias {
         StepBias {
             masked: self.bias::<E>(partitioning),
@@ -410,9 +414,18 @@ pub struct StepBias {
 impl StepBias {
     /// Both biases windowed to `region`.
     ///
+    /// # Assumptions
+    ///
+    /// `region`'s path covers the placement depth of `self.masked` (and `self.unmasked` when
+    /// present).
+    ///
     /// # Guarantees
     ///
     /// Preserves `seen_by_all` and the presence of `unmasked`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region`'s path does not cover the bias tiles' placement depth.
     pub fn at(&self, region: &Region) -> StepBias {
         StepBias {
             masked: self.masked.at(region),
@@ -456,7 +469,6 @@ impl StepBias {
 
 #[cube]
 impl StepBias {
-    /// Window `unmasked` to `region` when present.
     fn window_unmasked(unmasked: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
         #[comptime]
         match unmasked {

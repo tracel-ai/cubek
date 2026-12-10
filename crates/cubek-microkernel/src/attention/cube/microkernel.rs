@@ -184,13 +184,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    CubeAttentionMicrokernel::store_fragment_rows(&mut planes, cube, out);
-
-    #[comptime]
-    match logsumexp {
-        ComptimeOption::Some(logsumexp) => planes.store_logsumexp(cube, logsumexp),
-        ComptimeOption::None => {}
-    }
+    store_box_rows(&mut planes, cube, out, logsumexp);
 }
 
 /// One cube's box, its planes reading their keys and values where they lie
@@ -348,7 +342,8 @@ pub fn cube_unstaged_attention_partial_microkernel<
 /// # Assumptions
 ///
 /// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], all units in the cube execute
-/// uniformly, `splits > 0`, and `steps` does not exceed `partitioning.walk().total()`.
+/// uniformly, `splits > 0`, `out` spans a static [`DV`] dimension, and `steps` does not exceed
+/// `partitioning.walk().total()`.
 ///
 /// # Guarantees
 ///
@@ -357,7 +352,8 @@ pub fn cube_unstaged_attention_partial_microkernel<
 ///
 /// # Panics
 ///
-/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`].
+/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`] or `out`
+/// does not span a static [`DV`] dimension.
 #[cube]
 pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     partitioning: &Partitioning,
@@ -426,8 +422,9 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 ///
 /// # Assumptions
 ///
-/// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], `holders >= 1`, `holder < holders`,
-/// `arrivals[counter]` starts at `0`, and `first + steps <= cube.walk().total()`.
+/// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], all units in the cube execute
+/// uniformly, `holders >= 1`, `holder < holders`, `holders <= splits`, `arrivals[counter]` starts
+/// at `0`, `out` spans a static [`DV`] dimension, and `first + steps <= cube.walk().total()`.
 ///
 /// # Guarantees
 ///
@@ -436,7 +433,8 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 ///
 /// # Panics
 ///
-/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`].
+/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`] or `out`
+/// does not span a static [`DV`] dimension.
 #[cube]
 pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     cube: &Region,
@@ -478,9 +476,9 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     );
 
     if holders == 1 {
-        CubeAttentionMicrokernel::store_sole_holder_rows(&mut planes, cube, out, logsumexp);
+        store_box_rows(&mut planes, cube, out, logsumexp);
     } else {
-        CubeAttentionMicrokernel::record_shared_holder_partial::<EA, EV, E>(
+        record_shared_holder_partial::<EA, EV, E>(
             &mut planes,
             cube,
             run,
@@ -497,6 +495,247 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
             splits,
             value_dim,
         );
+    }
+}
+
+/// Stage `query` once for every plane and open the cube's fragment planes over `walk`.
+#[cube]
+fn open_fragment_planes<EA: Float, EV: Float>(
+    walk: &Walk,
+    query: &Tile,
+    out: &Tile,
+    key: &Tile,
+    value: &Tile,
+    #[comptime] plane: crate::attention::plane::PlaneFragmentAttentionMicrokernel,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+) -> PlaneFragmentAttention<EA, EV> {
+    // Staged once for every plane, laid out as the stages of keys and values are.
+    let storage = comptime!(microkernel.query_storage(&query.space()));
+    let query = query_for_planes(query, walk, plane, storage);
+    PlaneFragmentAttention::<EA, EV>::open(
+        walk,
+        &query,
+        out,
+        key,
+        value,
+        plane,
+        microkernel.planes(),
+        microkernel.settings.pipelining.fragments,
+    )
+}
+
+/// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_unmasked_then_tail<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    unmasked_walk: Walk,
+    tail_walk: Walk,
+    run: StepRun,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    unmasked_bias: &Tile,
+    bias: &StepBias,
+    scale: EA,
+) {
+    let unmasked = bias.unmasked_steps(
+        run.first_step,
+        run.step_count,
+        run.region_key_count,
+        run.turn_count,
+    );
+    walk_pipelined::<EA, EV>(
+        stages,
+        unmasked_walk.range(run.walk_start, unmasked),
+        planes,
+        unmasked_bias,
+        scale,
+    );
+    walk_tail::<EA, EV>(
+        stages,
+        tail_walk.range(run.walk_start + unmasked, run.step_count - unmasked),
+        planes,
+        &bias.masked,
+        scale,
+    );
+}
+
+/// Walk `walk` through the pipelined ring, summing each stage's scores with `bias`.
+#[cube]
+fn walk_pipelined<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    walk: Walk,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    bias: &Tile,
+    scale: EA,
+) {
+    stages.walk(walk, |slot, stage| {
+        slot.consume(|key, value| {
+            for plane in stage {
+                planes.step(&plane, key, value, bias, scale);
+            }
+        });
+    });
+}
+
+/// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
+/// boundary tail emits a single step body and allocates no second set of prefetch buffers.
+#[cube]
+fn walk_tail<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    walk: Walk,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    bias: &Tile,
+    scale: EA,
+) {
+    for stage in walk {
+        stages.fill(TAIL_SLOT, &stage);
+        stages.slot_mut(TAIL_SLOT).publish();
+        stages.consume(TAIL_SLOT, &stage, |key, value| {
+            for plane in &stage {
+                planes.step(&plane, key, value, bias, scale);
+            }
+        });
+    }
+}
+
+/// Normalize and write `cube`'s rows into `out` and, when present, its row logsumexp.
+#[cube]
+fn store_box_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+) {
+    CubeAttentionMicrokernel::store_fragment_rows(planes, cube, out);
+
+    #[comptime]
+    match logsumexp {
+        ComptimeOption::Some(logsumexp) => planes.store_logsumexp(cube, logsumexp),
+        ComptimeOption::None => {}
+    }
+}
+
+/// Write this holder's partial, count arrival, and merge every holder's slots when last.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    cube: &Region,
+    run: &Walk,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    holder: usize,
+    holders: usize,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] value_dim: usize,
+) {
+    CubeAttentionMicrokernel::store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+        planes,
+        run,
+        holder,
+        slot_out,
+        slot_max,
+        slot_sum,
+        microkernel,
+        splits,
+        value_dim,
+    );
+
+    // The partial lands at device scope before the cube counts itself in.
+    sync_storage();
+
+    let arrived = count_shared_arrival(arrivals, counter);
+
+    // Uniform across the cube: only the box's last cube merges.
+    if arrived as usize + 1 == holders {
+        merge_shared_holder_slots::<EA, E>(
+            cube,
+            out,
+            logsumexp,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            counter,
+            holders,
+            microkernel,
+            splits,
+            value_dim,
+        );
+    }
+}
+
+/// Atomically increment `arrivals[counter]` from unit 0 and broadcast the prior count to the cube.
+#[cube]
+fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
+    let mut arrived = Shared::<[u32]>::new_slice(1usize);
+    if UNIT_POS == 0 {
+        arrived[0] = arrivals[counter].fetch_add(1u32);
+    }
+    sync_cube();
+    arrived[0]
+}
+
+/// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
+/// arrival counter.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn merge_shared_holder_slots<EA: Float, E: Float>(
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    holders: usize,
+    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] value_dim: usize,
+) {
+    // What every other holder stored is acquired before it is read.
+    sync_storage();
+
+    let shape = comptime!(SlotShape {
+        units: microkernel.units,
+        val_dim: value_dim,
+        splits,
+    });
+    let queries = microkernel.plane.seq_q();
+
+    for plane in cube.planes() {
+        let plane_box = SlotBox::new::<EA>(
+            slot_max,
+            plane.origin(B),
+            plane.origin(KV),
+            plane.origin(G),
+            plane.origin(Q),
+            queries,
+        );
+
+        plane_merge_slot_rows_microkernel::<EA, E, Const<1>>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            &out.at(&plane),
+            &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+            plane_box.first_row,
+            plane_box.seq_q,
+            holders,
+            shape,
+            queries,
+        );
+    }
+
+    if UNIT_POS == 0 {
+        arrivals[counter].store(0u32);
     }
 }
 
@@ -535,15 +774,9 @@ impl CubeAttentionMicrokernel {
     ) -> PlaneFragmentAttention<EA, EV> {
         let walk = make_walk();
         let mut planes = match microkernel.plane {
-            CubeAttentionPlane::Fragment(plane) => Self::open_fragment_planes::<EA, EV>(
-                &walk,
-                query,
-                out,
-                key,
-                value,
-                plane,
-                microkernel,
-            ),
+            CubeAttentionPlane::Fragment(plane) => {
+                open_fragment_planes::<EA, EV>(&walk, query, out, key, value, plane, microkernel)
+            }
             CubeAttentionPlane::Shuffle(_) => {
                 unreachable!("a cube whose planes read their keys where they lie stages nothing")
             }
@@ -565,7 +798,7 @@ impl CubeAttentionMicrokernel {
 
         #[comptime]
         match &bias.unmasked {
-            ComptimeOption::Some(unmasked) => Self::walk_unmasked_then_tail::<EA, EV>(
+            ComptimeOption::Some(unmasked) => walk_unmasked_then_tail::<EA, EV>(
                 &mut stages,
                 walk,
                 make_walk(),
@@ -575,7 +808,7 @@ impl CubeAttentionMicrokernel {
                 bias,
                 scale,
             ),
-            ComptimeOption::None => Self::walk_pipelined::<EA, EV>(
+            ComptimeOption::None => walk_pipelined::<EA, EV>(
                 &mut stages,
                 walk.range(run.walk_start, run.step_count),
                 &mut planes,
@@ -591,240 +824,6 @@ impl CubeAttentionMicrokernel {
         sync_cube();
 
         planes
-    }
-
-    /// Stage `query` once for every plane and open the cube's fragment planes over `walk`.
-    fn open_fragment_planes<EA: Float, EV: Float>(
-        walk: &Walk,
-        query: &Tile,
-        out: &Tile,
-        key: &Tile,
-        value: &Tile,
-        #[comptime] plane: crate::attention::plane::PlaneFragmentAttentionMicrokernel,
-        #[comptime] microkernel: Self,
-    ) -> PlaneFragmentAttention<EA, EV> {
-        // Staged once for every plane, laid out as the stages of keys and values are.
-        let storage = comptime!(microkernel.query_storage(&query.space()));
-        let query = query_for_planes(query, walk, plane, storage);
-        PlaneFragmentAttention::<EA, EV>::open(
-            walk,
-            &query,
-            out,
-            key,
-            value,
-            plane,
-            microkernel.planes(),
-            microkernel.settings.pipelining.fragments,
-        )
-    }
-
-    /// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
-    #[allow(clippy::too_many_arguments)]
-    fn walk_unmasked_then_tail<EA: Float, EV: Float>(
-        stages: &mut Stages<OperandPair>,
-        unmasked_walk: Walk,
-        tail_walk: Walk,
-        run: StepRun,
-        planes: &mut PlaneFragmentAttention<EA, EV>,
-        unmasked_bias: &Tile,
-        bias: &StepBias,
-        scale: EA,
-    ) {
-        let unmasked = bias.unmasked_steps(
-            run.first_step,
-            run.step_count,
-            run.region_key_count,
-            run.turn_count,
-        );
-        Self::walk_pipelined::<EA, EV>(
-            stages,
-            unmasked_walk.range(run.walk_start, unmasked),
-            planes,
-            unmasked_bias,
-            scale,
-        );
-        Self::walk_tail::<EA, EV>(
-            stages,
-            tail_walk.range(run.walk_start + unmasked, run.step_count - unmasked),
-            planes,
-            &bias.masked,
-            scale,
-        );
-    }
-
-    /// Walk `walk` through the pipelined ring, summing each stage's scores with `bias`.
-    fn walk_pipelined<EA: Float, EV: Float>(
-        stages: &mut Stages<OperandPair>,
-        walk: Walk,
-        planes: &mut PlaneFragmentAttention<EA, EV>,
-        bias: &Tile,
-        scale: EA,
-    ) {
-        stages.walk(walk, |slot, stage| {
-            slot.consume(|key, value| {
-                for plane in stage {
-                    planes.step(&plane, key, value, bias, scale);
-                }
-            });
-        });
-    }
-
-    /// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
-    /// boundary tail emits a single step body and allocates no second set of prefetch buffers.
-    fn walk_tail<EA: Float, EV: Float>(
-        stages: &mut Stages<OperandPair>,
-        walk: Walk,
-        planes: &mut PlaneFragmentAttention<EA, EV>,
-        bias: &Tile,
-        scale: EA,
-    ) {
-        for stage in walk {
-            stages.fill(TAIL_SLOT, &stage);
-            stages.slot_mut(TAIL_SLOT).publish();
-            stages.consume(TAIL_SLOT, &stage, |key, value| {
-                for plane in &stage {
-                    planes.step(&plane, key, value, bias, scale);
-                }
-            });
-        }
-    }
-
-    /// Normalize and write `cube`'s rows when this cube is its box's sole holder.
-    fn store_sole_holder_rows<EA: Float, EV: Float>(
-        planes: &mut PlaneFragmentAttention<EA, EV>,
-        cube: &Region,
-        out: &Tile,
-        logsumexp: &ComptimeOption<Tile>,
-    ) {
-        Self::store_fragment_rows(planes, cube, out);
-
-        #[comptime]
-        match logsumexp {
-            ComptimeOption::Some(logsumexp) => planes.store_logsumexp(cube, logsumexp),
-            ComptimeOption::None => {}
-        }
-    }
-
-    /// Write this holder's partial, count arrival, and merge every holder's slots when last.
-    #[allow(clippy::too_many_arguments)]
-    fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
-        planes: &mut PlaneFragmentAttention<EA, EV>,
-        cube: &Region,
-        run: &Walk,
-        out: &Tile,
-        logsumexp: &ComptimeOption<Tile>,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
-        slot_max: &mut Tensor<EA>,
-        slot_sum: &mut Tensor<EA>,
-        arrivals: &[Atomic<u32>],
-        counter: usize,
-        holder: usize,
-        holders: usize,
-        #[comptime] microkernel: Self,
-        #[comptime] splits: usize,
-        #[comptime] value_dim: usize,
-    ) {
-        Self::store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
-            planes,
-            run,
-            holder,
-            slot_out,
-            slot_max,
-            slot_sum,
-            microkernel,
-            splits,
-            value_dim,
-        );
-
-        // The partial lands at device scope before the cube counts itself in.
-        sync_storage();
-
-        let arrived = Self::count_shared_arrival(arrivals, counter);
-
-        // Uniform across the cube: only the box's last cube merges.
-        if arrived as usize + 1 == holders {
-            Self::merge_shared_holder_slots::<EA, E>(
-                cube,
-                out,
-                logsumexp,
-                slot_out,
-                slot_max,
-                slot_sum,
-                arrivals,
-                counter,
-                holders,
-                microkernel,
-                splits,
-                value_dim,
-            );
-        }
-    }
-
-    /// Atomically increment `arrivals[counter]` from unit 0 and broadcast the prior count to the
-    /// cube.
-    fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
-        let mut arrived = Shared::<[u32]>::new_slice(1usize);
-        if UNIT_POS == 0 {
-            arrived[0] = arrivals[counter].fetch_add(1u32);
-        }
-        sync_cube();
-        arrived[0]
-    }
-
-    /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the
-    /// box's arrival counter.
-    #[allow(clippy::too_many_arguments)]
-    fn merge_shared_holder_slots<EA: Float, E: Float>(
-        cube: &Region,
-        out: &Tile,
-        logsumexp: &ComptimeOption<Tile>,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
-        slot_max: &mut Tensor<EA>,
-        slot_sum: &mut Tensor<EA>,
-        arrivals: &[Atomic<u32>],
-        counter: usize,
-        holders: usize,
-        #[comptime] microkernel: Self,
-        #[comptime] splits: usize,
-        #[comptime] value_dim: usize,
-    ) {
-        // What every other holder stored is acquired before it is read.
-        sync_storage();
-
-        let shape = comptime!(SlotShape {
-            units: microkernel.units,
-            val_dim: value_dim,
-            splits,
-        });
-        let queries = microkernel.plane.seq_q();
-
-        for plane in cube.planes() {
-            let plane_box = SlotBox::new::<EA>(
-                slot_max,
-                plane.origin(B),
-                plane.origin(KV),
-                plane.origin(G),
-                plane.origin(Q),
-                queries,
-            );
-
-            plane_merge_slot_rows_microkernel::<EA, E, Const<1>>(
-                slot_out,
-                slot_max,
-                slot_sum,
-                &out.at(&plane),
-                &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
-                plane_box.first_row,
-                plane_box.seq_q,
-                holders,
-                shape,
-                queries,
-            );
-        }
-
-        if UNIT_POS == 0 {
-            arrivals[counter].store(0u32);
-        }
     }
 
     /// Every plane's rows of `cube` normalized and written into `out`, `cube`'s window of the

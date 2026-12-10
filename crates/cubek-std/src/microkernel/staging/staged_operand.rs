@@ -84,10 +84,18 @@ impl FillRegisters {
     /// lines and addresses beside what a decoding fill decodes when waiting stages sit in
     /// registers, or one stage's fetched lines otherwise.
     ///
+    /// # Assumptions
+    ///
+    /// When `ring.held` is true, `ring.in_flight >= 1`.
+    ///
     /// # Guarantees
     ///
     /// Returns `ring.register_buffer_count() * (self.fetched + self.addresses) + self.decoded`
     /// when `ring.held` is true, and `self.fetched` when `ring.held` is false.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `ring.held` is true and `ring.in_flight == 0`.
     pub fn in_ring(self, ring: RingShape) -> usize {
         match ring.held {
             true => ring.register_buffer_count() * (self.fetched + self.addresses) + self.decoded,
