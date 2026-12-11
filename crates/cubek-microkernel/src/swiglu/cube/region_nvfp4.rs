@@ -196,7 +196,6 @@ impl CubeRegionSwigluNvfp4Microkernel {
 ///   which writes it to `out_scales`.
 /// - Unit 0 of cube 0 writes `out_global_scale[0] = coarse`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
     gate: &Tile,
     up: &Tile,
@@ -269,7 +268,7 @@ pub(crate) fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
 
         // Pair lanes (0,1), (2,3), (4,5), (6,7) to get the exact 16-element block maximum.
         let block_max = max(local_max, plane_shuffle_xor(local_max, 1u32));
-        let wanted = block_max * comptime!(2.0f32 / 12.0f32);
+        let wanted = block_max * (2.0f32 / 12.0f32);
         let inner = round_up_to_dtype::<f32>(wanted * inv_coarse, ScaleDtype::UE4M3);
         let effective = inner * coarse;
 

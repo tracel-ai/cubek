@@ -86,6 +86,10 @@ pub struct GatedNvfp4SinkArg {
 
 /// Output sink selected at launch time for [`GatedSwigluDestination`].
 #[derive(CubeType, CubeLaunch)]
+#[allow(
+    dead_code,
+    reason = "constructed through CubeLaunch/CubeType expansion"
+)]
 pub enum GatedSwigluSinkArg {
     Half(GatedHalfSinkArg),
     Nvfp4(GatedNvfp4SinkArg),
@@ -145,6 +149,11 @@ pub struct GatedHalfServed {
 /// [`GatedSwigluOpenedDestination`].
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
+#[allow(
+    dead_code,
+    clippy::large_enum_variant,
+    reason = "constructed through CubeType expansion; CubeType enums cannot box variants"
+)]
 pub enum GatedSwigluServedSink {
     Half(GatedHalfServed),
     Nvfp4(GatedNvfp4SinkArg),
@@ -379,7 +388,7 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
             self.read_width,
             sum.space().extent_at(sum.space().rank() - 1),
         ));
-        let wide = if comptime!(read_width > 1) {
+        let wide = if read_width > 1 {
             sum.revectored(read_width)
         } else {
             sum.clone()
