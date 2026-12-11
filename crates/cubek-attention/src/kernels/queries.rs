@@ -1,7 +1,7 @@
 //! The queries of an attention, and where each sequence's sit among its keys.
 
 use cubecl::tile::launch::Decline;
-use cubek_matmul::kernels::tensor::PlainTensor;
+use cubek_std::tensor::PlainTensor;
 
 /// What an attention routine declines where the sequences' queries lie end to end: one that merges
 /// its split keys outside the tiles that place each sequence's run.
@@ -47,9 +47,9 @@ pub(crate) mod tests {
     use cubecl::std::tensor::TensorHandle;
     use cubecl::tile::launch::Decline;
     use cubecl::zspace::Shape;
-    use cubek_matmul::kernels::tensor::PlainTensor;
     use cubek_std::Hardware;
     use cubek_std::routine::Routine;
+    use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 
     const HEAD_COUNT: usize = 4;
@@ -212,7 +212,7 @@ pub(crate) mod tests {
         let client: Client = cubecl::test_device().client();
         let (f16, u32) = (half::f16::elem_type_native(), u32::elem_type_native());
         let tensor = |shape: &[usize], element, data: Vec<f32>| {
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                     .dtype(element)
                     .custom(data)
@@ -376,7 +376,7 @@ pub(crate) mod tests {
         }
         let (f16, u32) = (half::f16::elem_type_native(), u32::elem_type_native());
         let tensor = |shape: &[usize], element, data: Vec<f32>| {
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                     .dtype(element)
                     .custom(data)
@@ -505,7 +505,7 @@ pub(crate) mod tests {
                     random(&client, &[1, HEAD_COUNT, queries, HEAD_DIM], 1),
                     random(&client, &cache_shape, 2),
                     random(&client, &cache_shape, 3),
-                    PlainTensor::of_u32s(&client, &[1], &[length]),
+                    PlainTensor::from_u32s(&client, &[1], &[length]),
                     AttentionScoring::standard(visibility, HEAD_DIM),
                 )
                 .expect("the case's tensors are verified");
@@ -534,8 +534,8 @@ pub(crate) mod tests {
                 random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
                 random(&client, &pool_shape, 2),
                 random(&client, &pool_shape, 3),
-                PlainTensor::of_u32s(&client, &[1, POOL_PAGE_COUNT], &table),
-                PlainTensor::of_u32s(&client, &[1], &[KEY_COUNT as u32]),
+                PlainTensor::from_u32s(&client, &[1, POOL_PAGE_COUNT], &table),
+                PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
                 AttentionScoring::standard(visibility, HEAD_DIM),
             )
             .expect("the case's tensors are verified");
@@ -592,14 +592,14 @@ pub(crate) mod tests {
             key: random(&client, &pool_shape, 2),
             value: random(&client, &pool_shape, 3),
         })
-        .paged(PlainTensor::of_u32s(&client, &[1, pages.len()], pages))
+        .paged(PlainTensor::from_u32s(&client, &[1, pages.len()], pages))
         .indexed(
-            PlainTensor::of_u32s(&client, &[1, blocks.len()], blocks),
+            PlainTensor::from_u32s(&client, &[1, blocks.len()], blocks),
             NonZeroUsize::new(LISTED_BLOCK_KEY_COUNT).expect("a block holds keys"),
         );
         let queries = AttentionQueries::Dense {
             query: random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
-            lengths: PlainTensor::of_u32s(&client, &[1], &[KEY_COUNT as u32]),
+            lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, HEAD_DIM);
         let tensors = AttentionTensors::attention(&client, queries, kv, scoring)
@@ -644,9 +644,9 @@ pub(crate) mod tests {
             };
             let queries = AttentionQueries::Packed {
                 query: random(&client, &[count, HEAD_COUNT, HEAD_DIM], 1),
-                ends: PlainTensor::of_u32s(&client, &[RUNS.len()], &[RUNS[0], last]),
+                ends: PlainTensor::from_u32s(&client, &[RUNS.len()], &[RUNS[0], last]),
                 longest: RUNS[0] as usize,
-                lengths: PlainTensor::of_u32s(&client, &[1], &[KEY_COUNT as u32]),
+                lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
             };
             let kv = KvSource::new(AttentionCache::Float {
                 key: random(&client, &cache_shape, 2),
@@ -689,7 +689,7 @@ pub(crate) mod tests {
 
     /// `f32` values of `shape` drawn uniformly from `[-1, 1)` under `seed`, on `client`.
     fn random(client: &Client, shape: &[usize], seed: u64) -> PlainTensor {
-        PlainTensor::of_handle(
+        PlainTensor::from_handle(
             TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                 .dtype(f32::elem_type_native())
                 .uniform(seed, -1.0, 1.0)

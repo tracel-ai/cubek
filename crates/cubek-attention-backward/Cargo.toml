@@ -21,7 +21,6 @@ std = ["cubecl/std", "cubek-std/std"]
 benchmarks = ["std", "dep:cubek-test-utils", "dep:half", "cubecl/test-runtime"]
 
 [dependencies]
-cubek-matmul = { workspace = true, features = ["tiled"] }
 cubek-microkernel = { workspace = true, features = ["attention-backward"] }
 cubek-std = { workspace = true }
 

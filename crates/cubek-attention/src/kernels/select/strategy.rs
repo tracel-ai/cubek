@@ -98,7 +98,7 @@ impl AttentionOpStrategy {
     }
 
     /// Whether this strategy lets the caller's policy pick the kernel, rather than naming one. See
-    /// [`MatmulOpStrategy::is_policy`](cubek_matmul::kernels::select::MatmulOpStrategy::is_policy).
+    /// Mirrors the strategy policy classification used across cubek operations.
     pub fn is_policy(&self) -> bool {
         !matches!(self, Self::Specific(_))
     }

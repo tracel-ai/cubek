@@ -54,10 +54,7 @@ impl Step<AttentionCall> for Rebuilt {
             AttentionCall::Float(_) => Ok(call.clone()),
             AttentionCall::Packed(packed) => (packed.rebuild)()
                 .map(|float| AttentionCall::Float(Box::new(float)))
-                .map_err(|why| Declined {
-                    plan: self.name(),
-                    why: why.to_string(),
-                }),
+                .map_err(|why| Declined::from_step_decline(self.name(), &why)),
         }
     }
 

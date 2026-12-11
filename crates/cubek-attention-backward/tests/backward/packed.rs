@@ -11,10 +11,10 @@ use cubek_attention::kernels::{
     AttentionLaunch, AttentionScoring, AttentionTensors, CubeStagedAttentionRoutine,
     DirectAttention, KvBitWidths, PackedAttentionCache, PackedAttentionOperand, ScoreScale,
 };
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, PackedVectors, TestInput, TestOutcome, ValidationResult,
 };
@@ -103,7 +103,7 @@ impl PackedSide {
         let words = &self.words;
         let rows = [case.batch, case.kv_heads, case.seq_kv];
         let on_device = |shape: Vec<usize>, bytes: &[u8], element: ElemType| {
-            PlainTensor::of_handle(TensorHandle::new_contiguous(
+            PlainTensor::from_handle(TensorHandle::new_contiguous(
                 Shape::from(shape),
                 client.create_from_slice(bytes),
                 element,
@@ -199,9 +199,9 @@ fn check_packed(case: Case) {
         );
         let tensors = AttentionTensors::packed(
             &client,
-            PlainTensor::of_handle(query.clone()),
+            PlainTensor::from_handle(query.clone()),
             cache,
-            PlainTensor::of_handle(lengths),
+            PlainTensor::from_handle(lengths),
             AttentionScoring {
                 visibility: case.visibility,
                 scale: ScoreScale::Custom(case.scale() as f32),

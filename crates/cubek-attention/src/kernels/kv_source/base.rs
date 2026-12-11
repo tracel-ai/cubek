@@ -13,8 +13,8 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{TileSpec, TileTensorLaunch};
 use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{B, S};
+use cubek_std::tensor::PlainTensor;
 
 /// What an attention routine declines where a packed cache is read through an index list.
 pub const INDEXED_KEYS_UNREAD: Decline = Decline::Unserved {
@@ -265,7 +265,7 @@ impl KvSource {
         let pages = self.pages.unwrap_or_else(|| {
             let sequences = pools.key.page_count;
             let pages: Vec<u32> = (0..sequences as u32).collect();
-            PlainTensor::of_u32s(client, &[sequences, 1], &pages)
+            PlainTensor::from_u32s(client, &[sequences, 1], &pages)
         });
         Self {
             pages: Some(pools.key.table(client, &pools.table, &pages)),
@@ -292,7 +292,8 @@ impl KvSource {
             self.admit_pages(pages)?;
         }
         for scale in [&self.scales.key, &self.scales.value].into_iter().flatten() {
-            if scale.elem != ElemType::Float(FloatKind::F32) || scale.shape().num_elements() != 1 {
+            if scale.elem() != ElemType::Float(FloatKind::F32) || scale.shape().num_elements() != 1
+            {
                 return Err(CACHE_SCALE_UNREAD);
             }
         }
@@ -397,7 +398,7 @@ impl KvSource {
 fn admit_table(table: &PlainTensor, sequences: usize) -> Result<(), Decline> {
     let shape = table.shape();
     let rows = shape.rank() == 2 && shape[0] == sequences && shape[1] > 0;
-    if !rows || table.elem != ElemType::UInt(UIntKind::U32) {
+    if !rows || table.elem() != ElemType::UInt(UIntKind::U32) {
         return Err(PAGE_TABLE_UNREAD);
     }
     Ok(())
@@ -407,7 +408,7 @@ fn admit_table(table: &PlainTensor, sequences: usize) -> Result<(), Decline> {
 /// keys' positions, it covers the launch, its rows the batch and its columns the keys.
 pub(crate) fn page_table(pages: &PlainTensor) -> TileTensorLaunch {
     TileTensorLaunch::new(
-        pages.binding.clone().into_tensor_arg(),
+        pages.binding().clone().into_tensor_arg(),
         ElemType::UInt(UIntKind::U32),
         1,
         TileSpec::direct(&[B, S]),
@@ -446,7 +447,7 @@ impl BlockPool {
     /// [`KEY_BLOCK_SPLITS_A_PAGE`] where `size` does not tile a page or a page's stride is not a
     /// whole number of blocks.
     fn of(buffer: &PlainTensor, size: NonZeroUsize) -> Result<Self, Decline> {
-        let (shape, strides) = (buffer.shape(), &buffer.binding.strides);
+        let (shape, strides) = (buffer.shape(), &buffer.binding().strides);
         let size = size.get();
         let block_stride = size * strides[2];
         if shape[0] == 0 || block_stride == 0 {
@@ -483,9 +484,9 @@ impl BlockPool {
             client,
             calculate_cube_count_elemwise(client, units, cube_dim),
             cube_dim,
-            blocks.binding.clone().into_tensor_arg(),
-            pages.binding.clone().into_tensor_arg(),
-            table.binding.clone().into_tensor_arg(),
+            blocks.binding().clone().into_tensor_arg(),
+            pages.binding().clone().into_tensor_arg(),
+            table.binding().clone().into_tensor_arg(),
             shape[1] as u32,
             self.page_block_count as u32,
             self.page_step_block_count as u32,
@@ -502,8 +503,8 @@ mod tests {
     use cubecl::client::Client;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
-    use cubek_matmul::kernels::tensor::PlainTensor;
     use cubek_std::Hardware;
+    use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{HostData, HostDataType, TestInput, ValidationResult};
 
     /// A packed cache under per-tensor scales, and blocks of keys listed over a packed cache, at a
@@ -514,7 +515,7 @@ mod tests {
     fn the_entry_declines_what_no_routine_reads() {
         let client: Client = cubecl::test_device().client();
         let tensor = |shape: &[usize], element: ElemType| {
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                     .dtype(element)
                     .zeros()
@@ -633,7 +634,7 @@ mod tests {
                     }
                 }
             }
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                     .dtype(f32::elem_type_native())
                     .custom(values)
@@ -657,7 +658,7 @@ mod tests {
                 host.get_f32(&[sequence, at[1], column * PAGE + at[2], at[3]])
             })
         };
-        let u32s = |shape: &[usize], values: &[u32]| PlainTensor::of_u32s(&client, shape, values);
+        let u32s = |shape: &[usize], values: &[u32]| PlainTensor::from_u32s(&client, shape, values);
         let lengths = || u32s(&[SEQUENCES], &[12, 9]);
         let listed = || u32s(&[SEQUENCES, LISTED[0].len()], LISTED.as_flattened());
         let block = NonZeroUsize::new(BLOCK).unwrap();

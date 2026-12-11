@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use cubecl::cmma::MatrixLayout;
 use cubecl::features::{
-    AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, WgmmaConfig,
+    AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, TypeUsage, WgmmaConfig,
 };
 use cubecl::ir::{
-    DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type,
+    DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties, IntKind,
+    MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type, UIntKind,
 };
 use cubecl::profile::TimingMethod;
 
@@ -26,6 +26,7 @@ pub fn strix_halo() -> Hardware {
     });
     device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
     device.features.device_memory_scope = true;
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     hardware(device)
@@ -56,6 +57,7 @@ pub fn rdna_range() -> Hardware {
     });
     device.features.plane = Plane::Ops.into();
     device.features.device_memory_scope = true;
+    u32_atomic_counters(&mut device);
     hardware(device)
 }
 
@@ -69,6 +71,7 @@ pub fn cdna_wave64() -> Hardware {
     });
     device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
     device.features.device_memory_scope = true;
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     hardware(device)
@@ -84,6 +87,7 @@ pub fn m2_pro() -> Hardware {
     });
     device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
     device.features.device_memory_scope = true;
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     hardware(device)
 }
@@ -105,6 +109,7 @@ pub fn h100() -> Hardware {
     device.features.tma = Tma::Base.into();
     device.features.copy_async = true;
     device.features.types.opaque.insert(OpaqueType::Barrier);
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     on(device, cuda_target())
@@ -129,6 +134,7 @@ pub fn rtx_pro_6000() -> Hardware {
     device.features.tma = Tma::Base | Tma::SwizzleAtomicity;
     device.features.copy_async = true;
     device.features.types.opaque.insert(OpaqueType::Barrier);
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     on(device, cuda_target())
@@ -150,6 +156,7 @@ pub fn cpu_12() -> Hardware {
         ..gpu(1, 64 * 1024)
     });
     device.io_width_override = Some(512);
+    u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     hardware(device)
@@ -291,9 +298,9 @@ fn gpu(plane_size: u32, shared_memory: usize) -> HardwareProperties {
     }
 }
 
-/// A device of `hardware` with no feature, which each fixture then grants.
+/// A device of `hardware` with standard scalar types and no feature, which each fixture then grants.
 fn device(hardware: HardwareProperties) -> DeviceProperties {
-    DeviceProperties::new(
+    let mut device = DeviceProperties::new(
         Features::default(),
         MemoryDeviceProperties::new(u64::MAX, 4),
         hardware,
@@ -303,7 +310,9 @@ fn device(hardware: HardwareProperties) -> DeviceProperties {
             fingerprint: "fixture".into(),
             physical: None,
         },
-    )
+    );
+    standard_scalar_types(&mut device);
+    device
 }
 
 /// `device` as a test states it, compiling for [`accumulator_not_a_target`]: what a test asks of
@@ -333,6 +342,33 @@ fn accumulator_not_a_target() -> TargetProperties {
     let mut target = TargetProperties::default();
     target.mma.register_layout_a = MatrixLayout::ColMajor;
     target
+}
+
+fn standard_scalar_types(device: &mut DeviceProperties) {
+    let usage = TypeUsage::Arithmetic | TypeUsage::Buffer | TypeUsage::Conversion;
+    for elem in [
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F64),
+        ElemType::Int(IntKind::I8),
+        ElemType::Int(IntKind::I16),
+        ElemType::Int(IntKind::I32),
+        ElemType::Int(IntKind::I64),
+        ElemType::UInt(UIntKind::U8),
+        ElemType::UInt(UIntKind::U16),
+        ElemType::UInt(UIntKind::U32),
+        ElemType::UInt(UIntKind::U64),
+    ] {
+        device.register_type_usage(elem, usage);
+    }
+}
+
+fn u32_atomic_counters(device: &mut DeviceProperties) {
+    device.register_atomic_type_usage(
+        Type::atomic(ElemType::UInt(UIntKind::U32)),
+        AtomicUsage::Add | AtomicUsage::LoadStore,
+    );
 }
 
 fn f32_atomic_add(device: &mut DeviceProperties) {

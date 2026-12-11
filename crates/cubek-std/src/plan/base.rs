@@ -1,4 +1,5 @@
 use core::fmt::{self, Display};
+use cubecl::tile::launch::Decline;
 
 /// One way to run a call on inputs `I`.
 ///
@@ -35,13 +36,16 @@ impl<I, O> Plan<I> for BoxedPlan<I, O> {
     }
 }
 
-/// Why a plan ran nothing: the plan that declined last, and its reason.
+/// Why a plan ran nothing: the plan that declined last, its reason, and whether it broke an
+/// admitted launch invariant (which stops fallback).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declined {
     /// What the declining plan tries, as [`PlanTree`] writes it.
     pub plan: String,
     /// Its reason.
     pub why: String,
+    /// Whether this decline came from [`Decline::Broken`], which must not be masked by fallback.
+    pub broken: bool,
 }
 
 impl Declined {
@@ -50,6 +54,25 @@ impl Declined {
         Self {
             plan: plan.tree().to_string(),
             why: why.to_string(),
+            broken: false,
+        }
+    }
+
+    /// `plan` declining with a structured [`Decline`], preserving whether it was broken.
+    pub fn from_decline<I>(plan: &impl Plan<I>, decline: &Decline) -> Self {
+        Self {
+            plan: plan.tree().to_string(),
+            why: decline.to_string(),
+            broken: decline.is_broken(),
+        }
+    }
+
+    /// Named step declining with a structured [`Decline`], preserving whether it was broken.
+    pub fn from_step_decline(plan: String, decline: &Decline) -> Self {
+        Self {
+            plan,
+            why: decline.to_string(),
+            broken: decline.is_broken(),
         }
     }
 }

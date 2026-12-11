@@ -18,10 +18,9 @@ default = ["std", "tiled", "cubecl/default"]
 std = ["cubecl/std"]
 
 # The tiled attention's kernels, on the attention microkernels.
-tiled = ["cubecl/tile", "cubek-matmul/tiled", "dep:cubek-microkernel"]
+tiled = ["cubecl/tile", "dep:cubek-microkernel"]
 
 [dependencies]
-cubek-matmul = { workspace = true }
 cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
 cubek-std = { workspace = true }
 

@@ -50,6 +50,7 @@ impl Decoded {
         .map_err(|why| Declined {
             plan: self.name(),
             why,
+            broken: false,
         })
     }
 }
@@ -76,10 +77,7 @@ impl Step<MatmulCall> for FrameworkDequantized {
         let dequantized = |input: &MatmulCallInput| match input.tensor.read() {
             StoredRead::Float => Ok(input.clone()),
             StoredRead::ScalesAlong(_) | StoredRead::Blocks(_) => framework_dequantized(input)
-                .map_err(|why| Declined {
-                    plan: self.name(),
-                    why: why.to_string(),
-                }),
+                .map_err(|why| Declined::from_step_decline(self.name(), &why)),
         };
         Ok(MatmulCall {
             lhs: dequantized(&call.lhs)?,

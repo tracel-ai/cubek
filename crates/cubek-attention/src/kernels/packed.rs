@@ -7,9 +7,9 @@ use cubecl::tile::kind::Field;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Indexing, Launcher, TileSpec, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{B, D, DV, KV, S};
 use cubek_std::routine::Breakable;
+use cubek_std::tensor::PlainTensor;
 
 /// What a packed launch declines before preparing anything: a packed cache whose buffers are not as
 /// [`PackedAttentionCache`] says.
@@ -162,15 +162,14 @@ impl PackedAttentionCache {
             let shape = buffer.shape();
             shape.rank() == 4 && shape[..3] == rows[..3]
         };
-        if !words
-            .into_iter()
-            .all(|words| of_the_rows(words) && words.elem == WORD && words.binding.strides[3] == 1)
-        {
+        if !words.into_iter().all(|words| {
+            of_the_rows(words) && words.elem() == WORD && words.binding().strides[3] == 1
+        }) {
             return Err(PACKED_CACHE_UNREAD);
         }
         if !norms
             .into_iter()
-            .all(|norms| of_the_rows(norms) && norms.elem == TABLE)
+            .all(|norms| of_the_rows(norms) && norms.elem() == TABLE)
         {
             return Err(PACKED_CACHE_UNREAD);
         }
@@ -186,7 +185,7 @@ impl PackedAttentionCache {
         );
         if !codebooks.all(|(table, bits)| {
             let shape = table.shape();
-            table.elem == TABLE && shape.rank() == 1 && shape[0] >= 1 << bits
+            table.elem() == TABLE && shape.rank() == 1 && shape[0] >= 1 << bits
         }) {
             return Err(PACKED_CACHE_UNREAD);
         }
@@ -256,27 +255,27 @@ impl PackedAttentionOperand {
     ) -> Result<TileTensorLaunch, Decline> {
         let dimensions = [B, KV, S, head];
         // A norm per vector, `[b, kv, s, 1]`, scales the vector along `[b, kv, s]`.
-        let binding = &self.norms.binding;
+        let binding = self.norms.binding();
         let rows = self.norms.viewed(Metadata::new(
             binding.shape[..3].to_vec(),
             binding.strides[..3].to_vec(),
         ));
         let norms = launcher
-            .arg(rows.binding, TABLE)
+            .arg(rows.into_binding(), TABLE)
             .dimensions(&dimensions[..3])
             .build()
             .or_broken(CHECKED_BY_ATTENTION)?
             .arg();
         let norms = paged(norms, pages)?;
         let codebook = TileTensorLaunch::new(
-            self.codebook.binding.clone().into_tensor_arg(),
+            self.codebook.binding().clone().into_tensor_arg(),
             TABLE,
             1,
             TileSpec::direct(&[CODEBOOK]),
         );
         // A packed binding is stated in the values its words hold.
         let per_word = 32 / bits as usize;
-        let binding = &self.words.binding;
+        let binding = self.words.binding();
         let mut shape = binding.shape.to_vec();
         shape[3] *= per_word;
         let strides = binding.strides[..3]
@@ -286,7 +285,7 @@ impl PackedAttentionOperand {
             .collect::<Vec<_>>();
         let values = self.words.viewed(Metadata::new(shape, strides));
         let words = launcher
-            .arg(values.binding, ElemType::UInt(UIntKind::U32))
+            .arg(values.into_binding(), ElemType::UInt(UIntKind::U32))
             .dimensions(&dimensions)
             .vectorize(1)
             .packed(Field::Index {
@@ -327,8 +326,8 @@ mod tests {
     use cubecl::client::Client;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
-    use cubek_matmul::kernels::tensor::PlainTensor;
     use cubek_std::Hardware;
+    use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{
         HostAttention, HostData, HostDataType, HostDataVec, PackedVectors, TestInput, TestOutcome,
         ValidationResult,
@@ -440,9 +439,9 @@ mod tests {
         /// `[b, h, 1, d]` at a decode step, end to end otherwise.
         fn queries(self, client: &Client, lengths: &[u32; SEQUENCES_COUNT]) -> AttentionQueries {
             let heads = KV_HEADS_COUNT * GROUP_HEADS_COUNT;
-            let lengths = PlainTensor::of_u32s(client, &[SEQUENCES_COUNT], lengths);
+            let lengths = PlainTensor::from_u32s(client, &[SEQUENCES_COUNT], lengths);
             let query = |shape: &[usize]| {
-                PlainTensor::of_handle(
+                PlainTensor::from_handle(
                     TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                         .dtype(half::f16::elem_type_native())
                         .custom(self.query_values())
@@ -464,7 +463,7 @@ mod tests {
                         heads,
                         self.line_coords(),
                     ]),
-                    ends: PlainTensor::of_u32s(client, &[SEQUENCES_COUNT], &ends),
+                    ends: PlainTensor::from_u32s(client, &[SEQUENCES_COUNT], &ends),
                     longest: RUN_QUERIES.into_iter().max().unwrap_or(0),
                     lengths,
                 },
@@ -559,7 +558,7 @@ mod tests {
             ];
             let norms_shape = [POOL_PAGES_COUNT, KV_HEADS_COUNT, PAGE_POSITIONS_COUNT, 1];
             let f32s = |shape: &[usize], values: &[f32]| {
-                PlainTensor::of_handle(
+                PlainTensor::from_handle(
                     TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                         .dtype(f32::elem_type_native())
                         .custom(values.to_vec())
@@ -567,7 +566,7 @@ mod tests {
                 )
             };
             let operand = |words: &[u32], norms: &[f32], codebook: &[f32]| PackedAttentionOperand {
-                words: PlainTensor::of_u32s(client, &words_shape, words),
+                words: PlainTensor::from_u32s(client, &words_shape, words),
                 norms: f32s(&norms_shape, norms),
                 codebook: f32s(&[codebook.len()], codebook),
             };
@@ -588,7 +587,7 @@ mod tests {
                 fixup,
             );
             let pages =
-                PlainTensor::of_u32s(client, &[SEQUENCES_COUNT, ROW_PAGES_COUNT], &self.table);
+                PlainTensor::from_u32s(client, &[SEQUENCES_COUNT, ROW_PAGES_COUNT], &self.table);
             KvSource::new(AttentionCache::Packed(cache)).paged(pages)
         }
 

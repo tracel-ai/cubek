@@ -8,9 +8,9 @@ use crate::kernels::{
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{StageStorage, TileTensorLaunch};
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_std::routine::Grid;
+use cubek_std::tensor::PlainTensor;
 
 /// The hypercube shuffle merged in its own launch: every cube counts itself in at its box, and
 /// the last to arrive merges the box's slots into the output ([`HypercubeMerge::LastArrival`]).
@@ -88,7 +88,7 @@ fn arrive_over_tiles(
             slot_out,
             slot_max,
             slot_sum,
-            arrivals.binding.into_tensor_arg().into_buffer_arg(),
+            arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
             launch.mask.into(),
             launch.lengths,
             launch.query_count,
@@ -128,7 +128,7 @@ fn arrive_over_packed(
             slot_out,
             slot_max,
             slot_sum,
-            arrivals.binding.into_tensor_arg().into_buffer_arg(),
+            arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
             launch.mask.into(),
             launch.lengths,
             launch.query_count,

@@ -7,10 +7,10 @@ use crate::kernels::{
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::G;
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::microkernel::KernelEstimate;
+use cubek_std::tensor::PlainTensor;
 
 /// The keys' and the values' gradients, summed in `f32` by every cube of a group, each holding
 /// fewer heads than the group's: what a walk owned by the keys with its heads apart adds into.
@@ -25,7 +25,7 @@ impl KeyGradientSums {
     pub(crate) fn zeros(tensors: &AttentionBackwardTensors) -> Self {
         let problem = tensors.problem();
         let sum = |width: usize| {
-            PlainTensor::of_handle(TensorHandle::zeros(
+            PlainTensor::from_handle(TensorHandle::zeros(
                 tensors.client(),
                 [problem.batch, problem.num_kv_heads, problem.seq_kv, width],
                 AttentionBackwardProblem::SUM,

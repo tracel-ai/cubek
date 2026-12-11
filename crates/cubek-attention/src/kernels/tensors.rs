@@ -21,12 +21,12 @@ use cubecl::tile::{
     launch::Grid as LaunchGrid,
 };
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, B, CacheLines, D, DV, G, KV, Q, S,
 };
 use cubek_std::routine::Grid;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 
 /// What a launch declines before preparing anything: an element the routines do not take, or
 /// operands of two elements other than an FP8 score's.
@@ -362,14 +362,14 @@ impl AttentionTensors {
             AttentionRoutineProblem::SUM,
         );
         // Viewed along the query dimension as the output is: a last dim one wide, then left out.
-        let strides = &rows.binding.strides;
+        let strides = &rows.binding().strides;
         let widened = rows.viewed(Metadata::new(
             [batch, heads, queries, 1],
             [strides[0], strides[1], strides[2], 1],
         ));
         let group = heads / self.kv.num_kv_heads();
         let view = self.dimension.view(&widened, group, [0, 1, 2, 3]);
-        let (shape, strides) = (&view.binding.shape, &view.binding.strides);
+        let (shape, strides) = (&view.binding().shape, &view.binding().strides);
         let view = view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()));
         self.logsumexp = Some((handle, view));
         Ok(self)
@@ -386,7 +386,7 @@ impl AttentionTensors {
     pub fn logsumexp_arg(&self) -> Option<TensorArg> {
         self.logsumexp
             .as_ref()
-            .map(|(_, view)| view.binding.clone().into_tensor_arg())
+            .map(|(_, view)| view.binding().clone().into_tensor_arg())
     }
 
     /// The problem the tensors state.
@@ -401,7 +401,7 @@ impl AttentionTensors {
                 .read(heads / kv_heads, queries, self.scoring.visibility);
         let head = self.query.shape()[4];
         let start = PlainTensor::start_bytes;
-        let query_elem = self.query.elem;
+        let query_elem = self.query.elem();
         let (key_alignment, value_alignment, key_start, value_start, key_elem, value_elem) =
             match &self.kv.cache {
                 AttentionCache::Float { key, value } => (
@@ -409,8 +409,8 @@ impl AttentionTensors {
                     value.elem_alignment(),
                     start(key),
                     start(value),
-                    key.elem,
-                    value.elem,
+                    key.elem(),
+                    value.elem(),
                 ),
                 // The decoded lines lie as dense rows of the head dim, at the query's element.
                 AttentionCache::Packed(_) => (
@@ -435,7 +435,7 @@ impl AttentionTensors {
                 query: query_elem,
                 key: key_elem,
                 value: value_elem,
-                out: self.out_view.elem,
+                out: self.out_view.elem(),
             },
             elem_alignments: AttentionOperands {
                 query: self.query.elem_alignment(),
@@ -479,7 +479,7 @@ impl AttentionTensors {
     /// The output, `[b, kv, g, q, dv]` at its own strides, bound as a plain tensor: what a kernel
     /// that writes it by hand addresses.
     pub fn out_arg(&self) -> TensorArg {
-        self.out_view.binding.clone().into_tensor_arg()
+        self.out_view.binding().clone().into_tensor_arg()
     }
 
     /// The operands bound as `blueprint` states them, on `grid`: under its partitioning, at its
@@ -546,7 +546,7 @@ impl AttentionTensors {
                    width: usize,
                    element: ElemType| {
             launcher
-                .arg(tensor.binding.clone(), element)
+                .arg(tensor.binding().clone(), element)
                 .dimensions(dimensions)
                 .vectorize(width)
         };
@@ -566,7 +566,7 @@ impl AttentionTensors {
             Some((ends, _)) => bound
                 .indexed(
                     TileTensorLaunch::new(
-                        ends.binding.clone().into_tensor_arg(),
+                        ends.binding().clone().into_tensor_arg(),
                         Self::COUNTER,
                         1,
                         TileSpec::direct(&[B]),
@@ -622,7 +622,7 @@ impl AttentionTensors {
             .mask
             .as_ref()
             .map(|mask| {
-                arg(mask, &[B, KV, G, Q, S], 1, mask.elem)
+                arg(mask, &[B, KV, G, Q, S], 1, mask.elem())
                     .build()
                     .or_broken(ADMITTED_PLAN_RUNS)
                     .map(Bound::arg)
@@ -655,11 +655,11 @@ impl AttentionTensors {
             out,
             logsumexp,
             mask,
-            lengths: self.lengths.binding.clone().into_tensor_arg(),
+            lengths: self.lengths.binding().clone().into_tensor_arg(),
             query_ends: self
                 .query_runs
                 .as_ref()
-                .map(|(ends, _)| ends.binding.clone().into_tensor_arg()),
+                .map(|(ends, _)| ends.binding().clone().into_tensor_arg()),
             query_count: self.query_count() as u32,
         })
     }
@@ -696,14 +696,14 @@ impl AttentionTensors {
             * problem.group
             * problem.seq_q.div_ceil(box_queries);
         let covers = |kept: &&PlainTensor| {
-            kept.elem == Self::COUNTER && kept.shape().num_elements() >= boxes
+            kept.elem() == Self::COUNTER && kept.shape().num_elements() >= boxes
         };
         self.arrivals
             .as_ref()
             .filter(covers)
             .cloned()
             .unwrap_or_else(|| {
-                PlainTensor::of_handle(TensorHandle::zeros(&self.client, [boxes], Self::COUNTER))
+                PlainTensor::from_handle(TensorHandle::zeros(&self.client, [boxes], Self::COUNTER))
             })
     }
 }
@@ -736,15 +736,15 @@ impl AttentionTensors {
     ) -> Result<(), Decline> {
         Self::admit_element(client, query)?;
         for side in [key, value] {
-            let verified =
-                Self::VERIFIED.contains(&side.elem) || Self::VERIFIED_CACHE.contains(&side.elem);
+            let verified = Self::VERIFIED.contains(&side.elem())
+                || Self::VERIFIED_CACHE.contains(&side.elem());
             if !verified {
                 return Err(ATTENTION_ELEMENT_UNVERIFIED);
             }
             let stored = client
                 .properties()
                 .features
-                .type_usage(side.elem)
+                .type_usage(side.elem())
                 .contains(TypeUsage::Buffer);
             if !stored {
                 return Err(ELEMENT_NOT_ON_DEVICE);
@@ -759,7 +759,7 @@ impl AttentionTensors {
     ///
     /// [`ATTENTION_ELEMENT_UNVERIFIED`] and [`ELEMENT_NOT_ON_DEVICE`].
     fn admit_element(client: &Client, query: &PlainTensor) -> Result<(), Decline> {
-        if !Self::VERIFIED.contains(&query.elem) {
+        if !Self::VERIFIED.contains(&query.elem()) {
             return Err(ATTENTION_ELEMENT_UNVERIFIED);
         }
         if !query.runs_on(client) {
@@ -800,7 +800,7 @@ impl AttentionTensors {
         let value = kv.val_dim();
         // The output is at the query's element, the one the model computes in, whatever each
         // side of the cache is stored in.
-        let out_elem = query.elem;
+        let out_elem = query.elem();
         // Dense, as every arm of the attention seam allocates it: a token's heads are one row, so
         // the caller merges them by a reshape. The views below are a factorization of these
         // strides, which a pitched allocation would invalidate.
@@ -820,7 +820,7 @@ impl AttentionTensors {
             Some(_) => {
                 let (out, end_to_end) =
                     PlainTensor::empty_contiguous(client, [queries, heads, value].into(), out_elem);
-                let strides = &end_to_end.binding.strides;
+                let strides = &end_to_end.binding().strides;
                 let out_plain = end_to_end.viewed(Metadata::new(
                     [batch, queries, heads, value],
                     [0, strides[0], strides[1], strides[2]],
@@ -852,7 +852,7 @@ impl AttentionTensors {
     ///
     /// [`ATTENTION_LENGTHS_UNREAD`].
     fn one_per_sequence(lengths: PlainTensor, sequences: usize) -> Result<PlainTensor, Decline> {
-        if lengths.elem != Self::COUNTER {
+        if lengths.elem() != Self::COUNTER {
             return Err(ATTENTION_LENGTHS_UNREAD);
         }
         match lengths.shape().as_slice() {
@@ -896,8 +896,8 @@ impl AttentionTensors {
         // decode split it.
         let per_tensor = |scale: &PlainTensor, head: Dimension| {
             TileTensorLaunch::new(
-                scale.binding.clone().into_tensor_arg(),
-                scale.elem,
+                scale.binding().clone().into_tensor_arg(),
+                scale.elem(),
                 1,
                 TileSpec::new(Projection::new(&[head], &[PhysicalAxisMap::broadcast()])),
             )
@@ -958,8 +958,8 @@ impl AttentionTensors {
     ///
     /// [`ATTENTION_QUERIES_UNREAD`].
     fn end_to_end(query: PlainTensor, ends: &PlainTensor) -> Result<PlainTensor, Decline> {
-        let (shape, strides) = (&query.binding.shape, &query.binding.strides);
-        if shape.len() != 3 || ends.elem != Self::COUNTER || ends.shape().rank() != 1 {
+        let (shape, strides) = (&query.binding().shape, &query.binding().strides);
+        if shape.len() != 3 || ends.elem() != Self::COUNTER || ends.shape().rank() != 1 {
             return Err(ATTENTION_QUERIES_UNREAD);
         }
         Ok(query.viewed(Metadata::new(
@@ -1040,7 +1040,7 @@ mod tests {
     use cubecl::tile::launch::Decline;
     use cubecl::zspace::Shape;
     use cubecl::zspace::metadata::Metadata;
-    use cubek_matmul::kernels::tensor::PlainTensor;
+    use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::TestInput;
 
     /// The shapes of a packed test cache: its keys' words and norms `[rows, 2, 4, 1]`, its values'
@@ -1057,7 +1057,7 @@ mod tests {
     fn attend_packed(shapes: PackedShapes) -> Option<Decline> {
         let client: Client = cubecl::test_device().client();
         let tensor = |shape: &[usize], element: ElemType| {
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
                     .dtype(element)
                     .zeros()
@@ -1146,7 +1146,7 @@ mod tests {
     /// A tensor of `shape` and `element`, zeros.
     fn zeros(shape: &[usize], element: ElemType) -> PlainTensor {
         let client: Client = cubecl::test_device().client();
-        PlainTensor::of_handle(
+        PlainTensor::from_handle(
             TestInput::builder(client, Shape::from(shape.to_vec()))
                 .dtype(element)
                 .zeros()
@@ -1293,7 +1293,10 @@ mod tests {
 
             let arrivals = tensors.with_arrivals(Some(kept)).box_arrivals(1);
 
-            assert_eq!((arrivals.shape().num_elements(), arrivals.elem), (12, u32));
+            assert_eq!(
+                (arrivals.shape().num_elements(), arrivals.elem()),
+                (12, u32)
+            );
         }
     }
 
@@ -1501,7 +1504,7 @@ mod tests {
     fn lengths_of(lengths: &PlainTensor) -> Vec<u32> {
         let client: Client = cubecl::test_device().client();
         let bytes =
-            client.read_one_unchecked_tensor(lengths.binding.clone().into_copy_descriptor(4));
+            client.read_one_unchecked_tensor(lengths.binding().clone().into_copy_descriptor(4));
         u32::from_bytes(&bytes).to_vec()
     }
 
@@ -1534,7 +1537,7 @@ mod tests {
     #[test]
     fn a_race_leaves_the_calls_lengths() {
         let client: Client = cubecl::test_device().client();
-        let lengths = PlainTensor::of_u32s(&client, &[1], &[0]);
+        let lengths = PlainTensor::from_u32s(&client, &[1], &[0]);
         let _raced = decode_at_depth_four(lengths.clone()).raced_at_depth();
 
         assert_eq!(lengths_of(&lengths), [0]);

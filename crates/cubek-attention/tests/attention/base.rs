@@ -15,10 +15,10 @@ use cubek_attention::kernels::{
     AttentionCache, AttentionLaunch, AttentionQueries, AttentionScoring, AttentionTensors,
     CacheScales, DirectAttention, KvSource, ScoreScale, SplitKeysAttention,
 };
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
 };
@@ -460,7 +460,7 @@ impl AttentionCase {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
-            PlainTensor::of_handle(
+            PlainTensor::from_handle(
                 TestInput::builder(client.clone(), shape)
                     .dtype(element)
                     .custom(values)
