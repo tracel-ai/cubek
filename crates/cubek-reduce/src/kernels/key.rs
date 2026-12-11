@@ -100,6 +100,33 @@ fn widest_line_within_value_count(value_count: usize) -> usize {
     }
 }
 
+impl ReduceKey {
+    /// The key of `out = operation(input)` along axis `axis`, read off the operands' geometry
+    /// alone: what a caller holding no client or bound tensor, such as a fused reduction keying
+    /// its tune, finds the candidate of a call binding those operands under. It gives no scratch;
+    /// a caller that does sets [`has_workspace`](Self::has_workspace).
+    ///
+    /// # Assumptions
+    ///
+    /// - `axis < input.shape().len()`.
+    /// - `out.shape()` matches `input.shape()` with `axis` equal to `operation.written_per_row()`.
+    ///
+    /// # Panics
+    ///
+    /// Where an Assumption is broken.
+    pub fn stated(
+        input: &Geometry,
+        out: &Geometry,
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+    ) -> Self {
+        Self::from(&ReduceRoutineProblem::stated(
+            input, out, axis, operation, elements,
+        ))
+    }
+}
+
 impl From<&ReduceTensors> for ReduceKey {
     fn from(tensors: &ReduceTensors) -> Self {
         Self::from(tensors.problem())
