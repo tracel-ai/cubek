@@ -1,0 +1,105 @@
+//! Pure data enum identifying any of the 9 matmul routines and its settings.
+
+use crate::kernels::{
+    CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
+};
+
+/// A matmul routine paired with its configuration settings.
+///
+/// Pure data identifying a measured winner or explicit routine configuration; launching lives on
+/// [`Matmul`](crate::Matmul) and [`MatmulCandidate`](crate::kernels::MatmulCandidate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatmulRoutineSettings {
+    UnitRegisters(UnitRegistersMatmulRoutineSettings),
+    UnitWholeK(UnitWholeKMatmulRoutineSettings),
+    PlaneShuffle(PlaneShuffleMatmulRoutineSettings),
+    CubeShuffle(CubeShuffleMatmulRoutineSettings),
+    CubeStaged(CubeStagedMatmulRoutineSettings),
+    CubeStagedFiller(CubeStagedFillerMatmulRoutineSettings),
+    CubeStagedTmaStored(CubeStagedTmaStoredMatmulRoutineSettings),
+    CubeStagedWgmma(CubeStagedWgmmaMatmulRoutineSettings),
+    HypercubeLastArrival(HypercubeLastArrivalMatmulRoutineSettings),
+}
+
+impl MatmulRoutineSettings {
+    /// Fallback settings tried in order when a tuned winner declines: the staged routine at its
+    /// default, then the unit-registers floor that serves any float product on any device.
+    pub const FALLBACK: [Self; 2] = [
+        Self::CubeStaged(CubeStagedMatmulRoutineSettings::DEFAULT),
+        Self::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT),
+    ];
+}
+
+impl core::fmt::Display for MatmulRoutineSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnitRegisters(settings) => settings.fmt(f),
+            Self::UnitWholeK(settings) => settings.fmt(f),
+            Self::PlaneShuffle(settings) => settings.fmt(f),
+            Self::CubeShuffle(settings) => settings.fmt(f),
+            Self::CubeStaged(settings) => settings.fmt(f),
+            Self::CubeStagedFiller(settings) => settings.fmt(f),
+            Self::CubeStagedTmaStored(settings) => settings.fmt(f),
+            Self::CubeStagedWgmma(settings) => settings.fmt(f),
+            Self::HypercubeLastArrival(settings) => settings.fmt(f),
+        }
+    }
+}
+
+impl From<UnitRegistersMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: UnitRegistersMatmulRoutineSettings) -> Self {
+        Self::UnitRegisters(settings)
+    }
+}
+
+impl From<UnitWholeKMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: UnitWholeKMatmulRoutineSettings) -> Self {
+        Self::UnitWholeK(settings)
+    }
+}
+
+impl From<PlaneShuffleMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: PlaneShuffleMatmulRoutineSettings) -> Self {
+        Self::PlaneShuffle(settings)
+    }
+}
+
+impl From<CubeShuffleMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeShuffleMatmulRoutineSettings) -> Self {
+        Self::CubeShuffle(settings)
+    }
+}
+
+impl From<CubeStagedMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedMatmulRoutineSettings) -> Self {
+        Self::CubeStaged(settings)
+    }
+}
+
+impl From<CubeStagedFillerMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedFillerMatmulRoutineSettings) -> Self {
+        Self::CubeStagedFiller(settings)
+    }
+}
+
+impl From<CubeStagedTmaStoredMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedTmaStoredMatmulRoutineSettings) -> Self {
+        Self::CubeStagedTmaStored(settings)
+    }
+}
+
+impl From<CubeStagedWgmmaMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedWgmmaMatmulRoutineSettings) -> Self {
+        Self::CubeStagedWgmma(settings)
+    }
+}
+
+impl From<HypercubeLastArrivalMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: HypercubeLastArrivalMatmulRoutineSettings) -> Self {
+        Self::HypercubeLastArrival(settings)
+    }
+}

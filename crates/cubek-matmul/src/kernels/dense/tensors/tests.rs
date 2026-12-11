@@ -1,7 +1,6 @@
 //! Unit tests for [`MatmulTensors`] admission, problem derivation, and binding invariants.
 
 use super::*;
-use crate::kernels::select::packed::nvfp4_scheme;
 use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
 use crate::kernels::{MatmulIndexTable, MatmulRoutineProblem, RowGroups};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
@@ -13,6 +12,7 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulRowsKind};
 use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_test_utils::client;

@@ -1,4 +1,4 @@
-//! `Strategy::Auto`, the root's own dispatch, whichever architecture is compiled behind it: it
+//! `Strategy::Heuristic`, the root's own dispatch, whichever architecture is compiled behind it: it
 //! serves every product, so it may decline none.
 
 use cubecl::features::TypeUsage;
@@ -11,7 +11,7 @@ use crate::matmul::{Broadcast, ByStrategy, Declines, F16, F32, F64, Product};
 
 #[test]
 fn auto_matches_the_host_on_a_small_product() {
-    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     auto.check([Product::of(F16).m(16).n(16).k(16)]);
 }
 
@@ -20,7 +20,7 @@ fn auto_matches_the_host_on_a_small_product() {
 #[cfg(feature = "heavy")]
 #[test]
 fn auto_matches_the_host_on_medium_products() {
-    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     auto.check([
         Product::of(F16).m(256).n(256).k(256),
         Product::of(F32).m(256).n(256).k(256),
@@ -41,7 +41,7 @@ fn auto_matches_the_host_in_f64() {
         .enforce();
         return;
     }
-    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     auto.check([Product::of(F64).m(256).n(256).k(256)]);
 }
 
@@ -51,7 +51,7 @@ fn auto_matches_the_host_in_f64() {
 #[cfg(feature = "extended")]
 #[test]
 fn auto_reads_through_a_stride_of_zero() {
-    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     let batched = Product::of(F32)
         .m(64)
         .n(64)
@@ -81,7 +81,7 @@ fn auto_sends_a_weight_stored_in_tiles_to_the_tiled_cmma() {
     if crate::matmul::skip_unless_matrix_instruction() {
         return;
     }
-    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     auto.check([Product::of(F32).m(64).n(512).k(256).rhs_in(RhsTiles {
         n: 64,
         k: 32,

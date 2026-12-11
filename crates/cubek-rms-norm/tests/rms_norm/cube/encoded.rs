@@ -6,13 +6,13 @@
 use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
-use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_rms_norm::kernels::{
     CubeGroupsRmsNormRoutine, CubeRmsNormRoutine, RmsNormCall, RmsNormRoutine,
     RmsNormRoutineCandidate,
 };
 use cubek_std::Hardware;
+use cubek_std::layout::tile_order::nvfp4_row_scheme;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{
@@ -107,10 +107,10 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> EncodedRmsNorm<R, M> {
 /// `out` as the encoded output a launch takes.
 fn stored(out: &Nvfp4Out) -> StoredTensor {
     StoredTensor::new(
-        PlainTensor::of_handle(out.words.clone()),
-        PlainTensor::of_handle(out.scales.clone()),
-        Some(PlainTensor::of_handle(out.tensor_scale.clone())),
-        nvfp4_scheme(),
+        PlainTensor::from_handle(out.words.clone()),
+        PlainTensor::from_handle(out.scales.clone()),
+        Some(PlainTensor::from_handle(out.tensor_scale.clone())),
+        nvfp4_row_scheme(),
         K,
         None,
         [(M, out.rows), (K, out.dim)],

@@ -144,10 +144,10 @@ const WIDEST_PIECE: usize = 64;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::tensor::PlainTensor;
     use cubecl::ir::{ElemType, UIntKind};
     use cubecl::std::tensor::TensorHandle;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_test_utils::client;
 
     /// A packed NVFP4 matrix over `dimensions`, sixteen rows of sixty-four values along `K`.

@@ -30,7 +30,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 ///
 /// Every operand is read as dense rows starting on a whole read of the device: the rows as
 /// `[b, r, d]` over the input, read where they lie wherever they come in batch entries
-/// ([`PlainTensor::as_batched_rows`]), and copied into dense ones ([`PlainTensor::into_dense_at`])
+/// ([`PlainTensor::as_batched_rows`]), and copied into dense ones ([`PlainTensor::make_dense_aligned`])
 /// otherwise; the weight as `[d]`, whatever leading dims of one it carries, or as `[r, d]`, a row
 /// for each row of an entry; the output allocated dense in the input's shape and written through
 /// the same `[b, r, d]` view. So every operand
@@ -143,16 +143,16 @@ impl RmsNormInputs {
         weight: &PlainTensor,
         one_entry: bool,
     ) -> Result<RmsNormAdmitted, Decline> {
-        if input.elem != weight.elem {
+        if input.elem() != weight.elem() {
             return Err(RMS_NORM_WEIGHT_ELEMENT_DIFFERS);
         }
-        if !matches!(input.elem, ElemType::Float(_)) {
+        if !matches!(input.elem(), ElemType::Float(_)) {
             return Err(RMS_NORM_ELEMENT_UNVERIFIED);
         }
         if !input.runs_on(client) {
             return Err(ELEMENT_NOT_ON_DEVICE);
         }
-        let shape = &input.binding.shape;
+        let shape = &input.binding().shape;
         let dim = match shape.last() {
             Some(&dim) if dim > 0 => dim,
             _ => return Err(RMS_NORM_INPUT_OF_NO_DIM),
@@ -192,24 +192,24 @@ impl RmsNormInputs {
     ) -> Self {
         let dim = admitted.dim;
         let read_bytes = hw.properties.io_width() as u64 / 8;
-        let shape = input.binding.shape.to_vec();
+        let shape = input.binding().shape.to_vec();
         let starts_on_a_read = input.start_bytes().is_multiple_of(read_bytes.max(1));
         let input = match input.as_batched_rows(dim) {
             Some(rows)
-                if starts_on_a_read && !(admitted.one_entry && rows.binding.shape[0] > 1) =>
+                if starts_on_a_read && !(admitted.one_entry && rows.binding().shape[0] > 1) =>
             {
                 rows
             }
             _ => input
-                .into_dense_at(client, read_bytes)
+                .make_dense_aligned(client, read_bytes)
                 .as_batched_rows(dim)
                 .expect("dense rows are one batch entry"),
         };
-        let weight = RmsNormWeight::new(weight.into_dense_at(client, read_bytes), dim);
+        let weight = RmsNormWeight::new(weight.make_dense_aligned(client, read_bytes), dim);
         let input = match weight.rows() {
-            Some(each) if input.binding.shape[1] != each => {
-                let dense = input.into_dense_at(client, read_bytes);
-                let rows = dense.binding.shape.iter().product::<usize>() / dim;
+            Some(each) if input.binding().shape[1] != each => {
+                let dense = input.make_dense_aligned(client, read_bytes);
+                let rows = dense.binding().shape.iter().product::<usize>() / dim;
                 dense.viewed(Metadata::new(
                     [rows / each, each, dim],
                     [each * dim, dim, 1],
@@ -217,7 +217,7 @@ impl RmsNormInputs {
             }
             _ => input,
         };
-        let [batch, rows, _] = input.binding.shape[..] else {
+        let [batch, rows, _] = input.binding().shape[..] else {
             unreachable!("batched rows have three dims")
         };
         Self {
@@ -239,7 +239,7 @@ impl RmsNormInputs {
     /// `out` takes the input's shape and element.
     fn into_contiguous(self, out: TensorHandle) -> RmsNormTensors {
         let (batch, rows, dim) = (self.batch, self.rows, self.dim);
-        let rows = PlainTensor::of_handle(out.clone())
+        let rows = PlainTensor::from_handle(out.clone())
             .viewed(Metadata::new([batch, rows, dim], [rows * dim, dim, 1]));
         let placement = Placement::from(&rows);
         self.with_out(
@@ -270,7 +270,7 @@ impl RmsNormInputs {
             batch: self.batch,
             rows: self.rows,
             dim: self.dim,
-            element: self.input.elem,
+            element: self.input.elem(),
             elem_alignments: RmsNormOperands {
                 input: input.elem_alignment(),
                 weight: weight.elem_alignment(),
@@ -308,7 +308,7 @@ impl RmsNormTensors {
         let (out, _) = PlainTensor::empty_contiguous(
             client,
             operands.shape.clone().into(),
-            operands.input.elem,
+            operands.input.elem(),
         );
         Ok(operands.into_contiguous(out))
     }
@@ -331,7 +331,7 @@ impl RmsNormTensors {
     ) -> Result<RmsNormBinding<Bound>, Decline> {
         let (launcher, [input, weight]) = self.bind_operands(blueprint, grid)?;
         let out = launcher
-            .arg(self.out.rows.binding.clone(), self.problem.element)
+            .arg(self.out.rows.binding().clone(), self.problem.element)
             .dimensions(&[B, R, D])
             .vectorize(blueprint.width)
             .build()
@@ -361,7 +361,10 @@ impl RmsNormTensors {
     ) -> Result<Self, Decline> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, false)?;
         let dense = is_dense(out.shape(), out.strides());
-        if !out.shape().iter().eq(input.binding.shape.iter()) || out.dtype != input.elem || !dense {
+        if !out.shape().iter().eq(input.binding().shape.iter())
+            || out.dtype != input.elem()
+            || !dense
+        {
             return Err(RMS_NORM_OUTPUT_UNREAD);
         }
         Ok(RmsNormInputs::new(client, hw, input, weight, admitted).into_contiguous(out))
@@ -385,7 +388,7 @@ impl RmsNormTensors<Geometry> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, false)?;
         let operands = RmsNormInputs::new(client, hw, input, weight, admitted);
         let out = Geometry::row_major(&[operands.batch, operands.rows, operands.dim]);
-        let placement = Placement::dense_rows(operands.dim);
+        let placement = Placement::dense_rows_of_value_count(operands.dim);
         Ok(operands.with_out(out, placement, RowStore::Plain))
     }
 
@@ -448,7 +451,10 @@ impl RmsNormTensors<EncodedRows> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, true)?;
         let out = EncodedRows::new(out, admitted.rows, admitted.dim)?;
         let operands = RmsNormInputs::new(client, hw, input, weight, admitted);
-        let (placement, store) = (Placement::dense_rows(operands.dim), out.store());
+        let (placement, store) = (
+            Placement::dense_rows_of_value_count(operands.dim),
+            out.store(),
+        );
         Ok(operands.with_out(out, placement, store))
     }
 
@@ -491,7 +497,7 @@ impl RmsNormTensors<TiledRows> {
         out: PlainTensor,
     ) -> Result<Self, Decline> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, true)?;
-        let out = TiledRows::new(out, admitted.rows, admitted.dim, input.elem)?;
+        let out = TiledRows::new(out, admitted.rows, admitted.dim, input.elem())?;
         let operands = RmsNormInputs::new(client, hw, input, weight, admitted);
         let placement = Placement::from(&out);
         Ok(operands.with_out(out, placement, RowStore::Plain))
@@ -582,7 +588,7 @@ impl RmsNormWeight {
     ///
     /// `weight` is whole rows of `dim` ([`rows_of`](Self::rows_of)).
     fn new(weight: PlainTensor, dim: usize) -> Self {
-        let rows = weight.binding.shape.iter().product::<usize>() / dim;
+        let rows = weight.binding().shape.iter().product::<usize>() / dim;
         match rows {
             1 => Self::Shared(weight.viewed(Metadata::new([dim], [1]))),
             rows => Self::PerRow(weight.viewed(Metadata::new([rows, dim], [dim, 1]))),
@@ -595,7 +601,7 @@ impl RmsNormWeight {
     ///
     /// [`RMS_NORM_WEIGHT_NOT_ROWS`].
     fn rows_of(weight: &PlainTensor, dim: usize) -> Result<usize, Decline> {
-        let elements = weight.binding.shape.iter().product::<usize>();
+        let elements = weight.binding().shape.iter().product::<usize>();
         match elements > 0 && dim > 0 && elements.is_multiple_of(dim) {
             true => Ok(elements / dim),
             false => Err(RMS_NORM_WEIGHT_NOT_ROWS),
@@ -606,7 +612,7 @@ impl RmsNormWeight {
     fn rows(&self) -> Option<usize> {
         match self {
             Self::Shared(_) => None,
-            Self::PerRow(weight) => Some(weight.binding.shape[0]),
+            Self::PerRow(weight) => Some(weight.binding().shape[0]),
         }
     }
 
@@ -657,7 +663,7 @@ mod tests {
 
     /// Zeros of `shape` and `element`.
     fn zeros(shape: &[usize], element: ElemType) -> PlainTensor {
-        PlainTensor::of_handle(TensorHandle::zeros(&client(), shape.to_vec(), element))
+        PlainTensor::from_handle(TensorHandle::zeros(&client(), shape.to_vec(), element))
     }
 
     /// What the norm of `input` under `weight`, both `f32` but where `weight_element` says,

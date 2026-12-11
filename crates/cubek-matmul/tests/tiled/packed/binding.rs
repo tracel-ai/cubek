@@ -3,10 +3,10 @@
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PACKED_STACK_UNREAD, PlainTensor, StoredTensor};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::layout::stored::Operand;
+use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::matmul_dimensions::{K, N};
 
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec, block_of};

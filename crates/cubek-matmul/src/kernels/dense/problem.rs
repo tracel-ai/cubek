@@ -918,7 +918,7 @@ pub const MATMUL_HYPERCUBE_PACKED_LHS: Decline = Decline::Unserved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+    use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
     use cubecl::ir::FloatKind;
     use cubecl::zspace::metadata::Metadata;
     use cubek_std::matmul_dimensions::{K, N};
@@ -928,20 +928,21 @@ mod tests {
     #[test]
     fn a_key_states_the_layout_of_its_tensors() {
         let (m, k, n) = (128, 64, 48);
-        let shape = |rhs| MatmulShape {
-            m,
-            n,
-            k,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(rhs, MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
+        let key = |rhs| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                m,
+                n,
+                k,
+                1,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(rhs, MatmulBatching::Shared),
+            )
         };
         let cases: [(Option<Dimension>, [usize; 2]); 3] =
             [(Some(K), [1, k]), (Some(N), [n, 1]), (None, [2, 2 * k])];
         for (dimension, strides) in cases {
-            let problem = MatmulRoutineProblem::from(&shape(dimension));
+            let problem = key(dimension).to_float_problem();
             assert_eq!(
                 problem.layouts.rhs,
                 MatmulLayout::new(&Metadata::new([k, n], strides), MatmulOperand::Rhs),
@@ -959,18 +960,19 @@ mod tests {
     /// Only the rhs's count moves.
     #[test]
     fn a_shared_rhs_is_held_once() {
-        let shape = |batching| MatmulShape {
-            m: 16,
-            n: 48,
-            k: 64,
-            batch: 4,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(N), batching),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
+        let key = |batching| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                16,
+                48,
+                64,
+                4,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(Some(N), batching),
+            )
         };
-        let shared = MatmulRoutineProblem::from(&shape(MatmulBatching::Shared));
-        let batched = MatmulRoutineProblem::from(&shape(MatmulBatching::Batched));
+        let shared = key(MatmulBatching::Shared).to_float_problem();
+        let batched = key(MatmulBatching::Batched).to_float_problem();
         assert_eq!(shared.batches_held.rhs, 1);
         assert_eq!(batched.batches_held.rhs, 4);
         assert_eq!(

@@ -324,13 +324,13 @@ mod cube_staged {
 
 mod packed_lhs {
     use super::*;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::{
         CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, PlaneDequantizeMatmulRoutine,
         PlaneShuffleMatmulRoutine,
     };
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::routine::Routine;
 
     /// `m` rows of an `[m, k]` input packed in NVFP4 along `k`, against a float `[k, n]` one.
@@ -354,7 +354,7 @@ mod packed_lhs {
 
     /// A packed `[m, k]` input against a float `[k, n]` one is declined by the routines that
     /// stream the `[k, n]` input, and served by the decode of the packed input then a float
-    /// routine ([`Decoded`](crate::kernels::plan::Decoded)): the default a product with nothing
+    /// routine ([`PlaneDequantizeMatmulRoutine`](crate::kernels::PlaneDequantizeMatmulRoutine)): the default a product with nothing
     /// chosen falls back to.
     #[test]
     fn a_packed_lhs_is_decoded_where_the_streaming_routines_decline_it() {
@@ -421,12 +421,12 @@ mod packed_lhs {
 
 mod hypercube_last_arrival {
     use super::*;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::{
         HypercubeLastArrivalMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS, MatmulRoutine, MatmulView,
     };
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::microkernel::{GlobalStream, KernelEstimate};
     use cubek_std::routine::{Grid, Routine};
 

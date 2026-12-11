@@ -1009,13 +1009,13 @@ fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usiz
 mod tests {
     use super::*;
     use crate::kernels::CubeStagedTmaStoredMatmulRoutine;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use cubecl::ir::{FloatKind, UIntKind};
     use cubecl::quant::scheme::QuantScheme;
     use cubecl::tile::Dimension;
     use cubek_microkernel::matmul::MatmulStoredTile;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
     use cubek_std::matmul_dimensions::M;
     use cubek_std::routine::Routine;

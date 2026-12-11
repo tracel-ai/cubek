@@ -223,17 +223,18 @@ mod base {
     /// tile cut short is where its fragments bounce through a window.
     #[test]
     fn a_setting_settles_alike_at_the_rows_a_key_anchors() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
         let hw = offering(devices::strix_halo());
-        let shape = |m, n, k, rhs| MatmulShape {
-            m,
-            n,
-            k,
-            batch: 1,
-            elem: F16,
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
+        let key = |m, n, k, rhs| {
+            MatmulKey::dense(
+                F16,
+                m,
+                n,
+                k,
+                1,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(Some(rhs), MatmulBatching::Shared),
+            )
         };
         let ranked = |problem: &MatmulRoutineProblem,
                       settings: &CubeStagedMatmulRoutineSettings| {
@@ -250,8 +251,8 @@ mod base {
                 .map_err(|decline| format!("{decline:?}"))
         };
         for (n, k, rhs) in [(4096, 1024, N), (1024, 3072, K)] {
-            let anchored = MatmulRoutineProblem::from(&shape(256, n, k, rhs));
-            let short = MatmulRoutineProblem::from(&shape(244, n, k, rhs));
+            let anchored = key(256, n, k, rhs).to_float_problem();
+            let short = key(244, n, k, rhs).to_float_problem();
             let default = CubeStagedMatmulRoutineSettings::DEFAULT;
             assert!(
                 ranked(&short, &default).is_ok(),
@@ -539,17 +540,17 @@ mod base {
     /// An `f16` product of `m × n × k` whose rhs lies col-major, `K` its rows: what one TMA box
     /// lands whole under a matrix instruction.
     fn col_rhs_of(m: usize, n: usize, k: usize) -> MatmulRoutineProblem {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
-        MatmulRoutineProblem::from(&MatmulShape {
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
+        MatmulKey::dense(
+            F16,
             m,
             n,
             k,
-            batch: 1,
-            elem: F16,
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
-        })
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_float_problem()
     }
 
     /// Both matrix transports load their `B` col-major, so a col rhs is bound in its buffer's
@@ -1096,8 +1097,8 @@ mod base {
         k: usize,
         tiled: bool,
     ) -> MatmulRoutineProblem {
-        use crate::kernels::select::packed::nvfp4_scheme;
         use cubek_std::layout::ColumnRoles;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
         let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
             .expect("NVFP4 lays a 128 x 8 tile");
@@ -1800,10 +1801,10 @@ mod base {
     /// never holds.
     #[test]
     fn an_nvfp4_product_read_as_stored_is_estimated() {
-        use crate::kernels::select::packed::nvfp4_scheme;
         use cubek_microkernel::matmul::cube::CubeStagedDepth;
         use cubek_std::layout::stored::{Operand, Packing};
         use cubek_std::layout::tile_order;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::microkernel::KernelEstimate;
 
         let hw = devices::offering_nvfp4(devices::h100());
@@ -2247,8 +2248,8 @@ mod base {
     /// `16 × 8 × 256` instruction no device offers, which on an RTX PRO 6000 failed to expand.
     #[test]
     fn a_w4a4_product_contracts_block_scaled_fragments_one_step_deep() {
-        use crate::kernels::select::packed::nvfp4_scheme;
         use cubek_microkernel::matmul::MatmulDim;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
@@ -2326,7 +2327,7 @@ mod base {
     /// its bytes, past the stage, as it did on an RTX PRO 6000 from the third stage of the walk.
     #[test]
     fn a_w4a4_product_lands_by_tma_at_most_one_tile_deep() {
-        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::matmul_dimensions::{KB, KI};
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
@@ -2416,7 +2417,7 @@ mod base {
     /// 64-byte rows the 128-byte swizzle would pad.
     #[test]
     fn a_w4a4_product_with_both_inputs_in_tile_order_lands_by_tma() {
-        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
         let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
@@ -2496,7 +2497,7 @@ mod base {
     /// stated, refused to bind and the model did not load.
     #[test]
     fn a_float_weight_beside_a_packed_activation_binds_past_its_columns_at_a_dividing_width() {
-        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::matmul_dimensions::NI;
 
         let bf16 = ElemType::Float(FloatKind::BF16);

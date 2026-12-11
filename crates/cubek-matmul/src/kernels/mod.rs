@@ -1,34 +1,25 @@
-//! Matmul kernels built on the microkernels in [`microkernel`](cubek_microkernel::matmul): the dense
-//! product's routines ([`MatmulRoutine`]) and which kernel runs a product ([`select`]). A routine
-//! reads each operand as it is stored ([`tensor`]).
-//!
-//! There is one product. A product whose inputs read a table, one entry a batch ([`MatmulIndex`]),
-//! is the dense product over those batches.
-//!
-//! cubek measures nothing. A caller that does races the settings of the routines it lists, float
-//! ([`MatmulRoutineCandidate`]) and packed ([`MatmulPackedCandidate`]), on a call keyed by
-//! [`MatmulTuneKey`], names a winner by its [`MatmulRoutineSettings`], and hands [`select`] the
-//! plan of the race a product goes to ([`MatmulAutotune`](select::MatmulAutotune)).
+//! Matmul kernels built on the tile-DSL microkernels in [`cubek_microkernel::matmul`].
 
-pub mod plan;
-pub mod select;
 pub mod tensor;
 
 mod candidate;
 mod dense;
+mod dequantizer;
+mod executor;
 mod key;
-mod listing;
-mod packed_candidate;
-mod routine_prepared;
-mod routine_settings;
+mod prepared;
+mod race;
+mod region;
+mod settings;
+mod workspace;
 
 pub use candidate::*;
 pub use dense::*;
+pub use dequantizer::*;
+pub use executor::BLOCK_SCALED_TENSOR_CORES_UNSERVED;
+pub(crate) use executor::MatmulExecutor;
 pub use key::*;
-pub use listing::{
-    FLOAT_SETTING_PACKED_INPUT, ListedFor, Listing, PACKED_SETTING_FLOAT_INPUTS, Product,
-};
-pub use packed_candidate::*;
-pub use routine_prepared::*;
-pub use routine_settings::*;
-pub use select::{MatmulKernel, MatmulKernelHeuristic, MatmulOpStrategy};
+pub use prepared::{MatmulPrepared, MatmulSink};
+pub use race::*;
+pub use region::*;
+pub use settings::*;

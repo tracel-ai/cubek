@@ -195,9 +195,9 @@ impl MatmulPartitioning {
     /// Output block and `K` run covered by one cube across both plain and block-split spaces.
     pub fn cube_block(&self) -> CubeBlock {
         CubeBlock {
-            m: self.rows() as usize,
-            n: self.columns() as usize,
-            k: self.k_run() as usize,
+            m_count: self.rows() as usize,
+            n_count: self.columns() as usize,
+            k_count: self.k_run() as usize,
         }
     }
 

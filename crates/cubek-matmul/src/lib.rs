@@ -1,20 +1,40 @@
-//! Matrix multiplication kernels.
+//! Matrix multiplication kernels on CubeCL.
 //!
-//! Two architectures live here, and the crate branches between them at its root:
-//! `kernels` holds routines written on the tile DSL, with `tiled` holding their launch strategy,
-//! the storage relayout and their benchmarks; `multi_level` holds routines written on the
-//! batch/global/stage/tile levels, with `routine` the contract they implement. Each is behind a feature of its own
-//! name, both on by default, and either compiles without the other.
+//! The public entry point is [`Matmul`], configured with a [`MatmulStrategy`].
+//! For external autotuners and fused consumers (with the `tiled` feature), the crate also exposes
+//! [`MatmulKey`], [`MatmulRace`], [`MatmulCandidate`], [`MatmulPrepared`], [`MatmulSink`],
+//! [`MatmulRegion`], [`MatmulWorkspace`], [`MatmulTensors`], [`PlainTensor`], [`StoredTensor`],
+//! and [`Relayout`].
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use cubecl::client::Client;
+//! use cubek_matmul::{Matmul, MatmulStrategy, PlainTensor, StoredTensor};
+//!
+//! fn run(client: &Client, lhs: PlainTensor, rhs: PlainTensor, out: PlainTensor) {
+//!     Matmul::new(MatmulStrategy::Heuristic)
+//!         .execute(client, StoredTensor::plain(lhs), StoredTensor::plain(rhs), out)
+//!         .expect("matmul launch");
+//! }
+//! ```
 
 /// The problem, its element types, and the errors either architecture can raise.
 pub mod definition;
-/// The public launch entry point.
+/// Operand element types descriptor ([`MatmulElements`]).
+pub mod elements;
+/// Unified error type ([`MatmulError`]).
+pub mod error;
+/// Public launch entry points (`launch_ref`, `launch_c32_ref`).
 pub mod launch;
-/// The contract a routine implements, and what it reads about the device.
+/// Top-level [`Matmul`] operation facade.
+pub mod operation;
+/// The contract a multi-level routine implements.
 pub mod routine;
-/// The user-facing [`Strategy`](strategy::Strategy) enum: the branch point.
+/// Strategy and kernel selection types ([`MatmulStrategy`], [`MatmulKernel`]).
 pub mod strategy;
-/// Autotune key.
+/// Autotune key for the multi-level architecture.
+#[cfg(feature = "multi-level")]
 pub mod tune_key;
 
 #[cfg(feature = "tiled")]
@@ -29,3 +49,34 @@ compile_error!("cubek-matmul needs at least one of the `tiled` and `multi-level`
 
 #[cfg(any(feature = "cpu-reference", feature = "benchmarks"))]
 pub mod eval;
+
+// Flat public root re-exports.
+pub use elements::MatmulElements;
+pub use error::MatmulError;
+pub use launch::ComplexMatmulOptions;
+pub use operation::Matmul;
+pub use strategy::{MatmulStrategy, Strategy};
+
+#[cfg(feature = "tiled")]
+pub use cubek_std::storage::{Relayout, RelayoutStrategy, StoredLayout};
+#[cfg(feature = "tiled")]
+pub use kernels::tensor::{
+    EncodedRows, Placement, PlainTensor, StoredRead, StoredTensor, StoredTiles, TiledRows,
+};
+#[cfg(feature = "tiled")]
+pub use kernels::{
+    CandidateGroup, CubeBlock, CubeShuffleMatmulRoutineSettings,
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegionMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, GridCoverage, HypercubeLastArrivalMatmulRoutineSettings,
+    MatmulBatching, MatmulCandidate, MatmulIndexKey, MatmulIndexTable, MatmulKey,
+    MatmulOutputBuffer, MatmulPrepared, MatmulRace, MatmulReading, MatmulRegion,
+    MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared, MatmulRegionSpec,
+    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulTensors, MatmulWorkspace,
+    MatmulWorkspaceBytes, MatmulWorkspaceCapacity, NoDequantizer, OperandKey, OperandKind,
+    OperandLayout, PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    RowGroups, StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
+};
+#[cfg(feature = "tiled")]
+pub use strategy::MatmulKernel;

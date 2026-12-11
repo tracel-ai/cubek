@@ -55,7 +55,7 @@ fn auto_preserves_f32_precision_when_tf32_is_disabled() {
 
     let mut elems = MatmulElems::from_single_dtype(ty);
     launch_ref(
-        &Strategy::Auto,
+        &Strategy::Heuristic,
         &client,
         InputBinding::Normal(lhs, ty),
         InputBinding::Normal(rhs, ty),

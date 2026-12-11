@@ -6,11 +6,10 @@ use crate::kernels::{
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane};
 use cubecl::ir::{ElemType, Type, UIntKind};
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_matmul::kernels::{
-    CubeStagedMatmulRoutineBlueprint, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutineSettings, MatmulPartitioning,
+    CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
+    MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
 };
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
@@ -55,18 +54,18 @@ const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedGatedProductRoutine;
 
-/// The knobs of the matmul it runs: the gating has none, its units being the cube's and its
-/// width the half's.
+/// The knobs of the region-handoff matmul it runs: the gating has none, its units being the
+/// cube's and its width the half's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedGatedProductRoutineSettings {
-    pub product: CubeStagedTmaStoredMatmulRoutineSettings,
+    pub product: CubeStagedRegionMatmulRoutineSettings,
 }
 
-/// Every decision of one launch: the matmul's, the output width the half's, the gating, and
-/// whether the sink records `amax`.
+/// Every decision of one launch: the prepared region matmul, the gating microkernel, and whether
+/// the sink records `amax`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeStagedGatedProductRoutineBlueprint {
-    pub product: CubeStagedMatmulRoutineBlueprint,
+    pub product: MatmulRegionPrepared,
     pub sink: CubeRegionSwigluMicrokernel,
     pub mode: GatedSink,
 }
@@ -104,15 +103,15 @@ impl CubeStagedGatedProductRoutine {
         &self,
         call: &GatedProductCall,
         blueprint: CubeStagedGatedProductRoutineBlueprint,
-        grid: Grid,
+        _grid: Grid,
     ) -> Result<(), Decline> {
         if call.sink() != blueprint.mode {
             return Result::broken(GATED_CALL_PREPARED);
         }
         let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
         let microkernel = blueprint.sink;
-        let box_rows = blueprint.product.partitioning.rows() as usize;
-        let box_cols = blueprint.product.partitioning.columns() as usize;
+        let box_rows = blueprint.product.cube_box_row_count();
+        let box_cols = blueprint.product.cube_box_col_count();
         let half_rows = call.half.shape()[0] as u32;
         let half_cols = call.half.shape()[1] as u32;
         let amax = call.amax.as_ref().map(|handle| {
@@ -120,11 +119,9 @@ impl CubeStagedGatedProductRoutine {
             // aligned and holds at least one 32-bit word (`f32`/`u32`).
             unsafe { cubecl::prelude::BufferArg::from_raw_parts(handle.handle.clone(), 1) }
         });
-        CubeStagedTmaStoredMatmulRoutine.dispatch_into_region::<GatedSwigluDestination>(
-            &tensors,
-            blueprint.product,
-            grid,
-            |region| GatedSwigluOperand {
+        blueprint
+            .product
+            .dispatch::<GatedSwigluDestination>(&tensors, |region| GatedSwigluOperand {
                 half: region.half,
                 amax,
                 half_rows,
@@ -133,39 +130,23 @@ impl CubeStagedGatedProductRoutine {
                 microkernel,
                 box_rows,
                 box_cols,
-            },
-        )
+            })
     }
 }
 
 impl CubeStagedGatedProductRoutine {
-    /// The width the half is written at: the widest line the device loads at once that the half's
-    /// alignment and start admit, dividing the columns of one role a cube's Region holds, so no
-    /// line of the half crosses into another cube's.
-    fn half_width(
-        hw: &Hardware,
-        problem: &GatedProductProblem,
-        product: &CubeStagedMatmulRoutineBlueprint,
-    ) -> usize {
-        let out = MatmulOperand::Out;
-        let element = problem.product.elements.out;
-        let start = ElemAlignment::at_start(problem.half_start_bytes, element.size());
-        let mut vectorization = Vectorization::new();
-        for alignment in [problem.half_alignment, start] {
-            vectorization.require(VectorRequirement::Aligned {
-                operand: out,
-                alignment,
-            });
+    /// Region specification passed into [`MatmulRegion::prepare`] so output alignment and any
+    /// extra shared memory for `amax` are validated during preparation with zero post-prepare
+    /// mutation.
+    fn region_spec(problem: &GatedProductProblem) -> MatmulRegionSpec {
+        MatmulRegionSpec {
+            output_alignment: problem.half_alignment,
+            output_start_bytes: problem.half_start_bytes,
+            extra_shared_memory_bytes: match problem.sink {
+                GatedSink::Swiglu => 0,
+                GatedSink::SwigluAmax => AMAX_SHARED_BYTES,
+            },
         }
-        vectorization.require(VectorRequirement::Access {
-            operand: out,
-            elements: product.partitioning.columns() as usize,
-        });
-        vectorization.require(VectorRequirement::Access {
-            operand: out,
-            elements: problem.product.n,
-        });
-        vectorization.width(out, |_| hw.load_values(element))
     }
 
     /// Checks hardware support required by `GatedSink::SwigluAmax`.
@@ -199,27 +180,6 @@ impl CubeStagedGatedProductRoutine {
         }
         Ok(())
     }
-
-    /// Reserves shared memory for `GatedSink::SwigluAmax`'s cube-local `Atomic<u32>` reduction.
-    fn reserve_amax_shared_memory(
-        hw: &Hardware,
-        sink: GatedSink,
-        grid: &mut Grid,
-    ) -> Result<(), Decline> {
-        if sink != GatedSink::SwigluAmax {
-            return Ok(());
-        }
-        let needed = grid.shared_memory.saturating_add(AMAX_SHARED_BYTES);
-        let available = hw.shared_memory_budget();
-        if needed > available {
-            return Err(Decline::SharedMemoryPastDevice {
-                bytes: needed,
-                most: available,
-            });
-        }
-        grid.shared_memory = needed;
-        Ok(())
-    }
 }
 
 impl Routine for CubeStagedGatedProductRoutine {
@@ -229,12 +189,11 @@ impl Routine for CubeStagedGatedProductRoutine {
     type Blueprint = CubeStagedGatedProductRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// The TMA-stored matmul's settings, then the ones it races on a block-scaled product read as
-    /// stored: each declines the other kind of product before compiling anything.
+    /// The region-handoff matmul's settings (float and block-scaled): each declines the other
+    /// kind of product before compiling anything.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        <CubeStagedTmaStoredMatmulRoutine as Routine>::settings(hw)
+        MatmulRegion::settings(hw)
             .into_iter()
-            .chain(CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(hw))
             .map(|product| CubeStagedGatedProductRoutineSettings { product })
             .collect()
     }
@@ -244,33 +203,28 @@ impl Routine for CubeStagedGatedProductRoutine {
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        <CubeStagedTmaStoredMatmulRoutine as Routine>::vectorize(
+        <CubeStagedRegionMatmulRoutine as Routine>::vectorize(
             microkernel,
             partitioning,
             vectorization,
         );
     }
 
-    /// The matmul with its box taken by the gating
-    /// ([`prepare_for_region`](CubeStagedTmaStoredMatmulRoutine::prepare_for_region)), its output
-    /// written at the width the half admits, and the gating in the product's element.
+    /// Prepares the region-handoff matmul with the half's alignment and any `amax` shared-memory
+    /// reservation validated upfront inside [`MatmulRegion::prepare`].
     fn prepare(
         hw: &Hardware,
         problem: &GatedProductProblem,
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
         Self::check_amax_support(hw, problem.sink)?;
-        let (mut product, mut grid) = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
-            hw,
-            &problem.product,
-            &settings.product,
-        )?;
-        Self::reserve_amax_shared_memory(hw, problem.sink, &mut grid)?;
-        product.widths.out = Self::half_width(hw, problem, &product);
+        let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings.product));
+        let prepared = region.prepare(hw, &problem.product, Self::region_spec(problem))?;
+        let grid = prepared.grid().clone();
         let sink = CubeRegionSwigluMicrokernel::new(problem.product.elements.out);
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
-                product,
+                product: prepared,
                 sink,
                 mode: problem.sink,
             },
@@ -287,9 +241,13 @@ impl Routine for CubeStagedGatedProductRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        <CubeStagedTmaStoredMatmulRoutine as Routine>::estimate(
-            &problem.product,
-            &blueprint.product,
+        let region_problem = CubeStagedRegionProblem {
+            product: problem.product.clone(),
+            spec: Self::region_spec(problem),
+        };
+        <CubeStagedRegionMatmulRoutine as Routine>::estimate(
+            &region_problem,
+            blueprint.product.blueprint(),
             grid,
             estimate,
         );
@@ -297,8 +255,8 @@ impl Routine for CubeStagedGatedProductRoutine {
             return;
         };
         let roles = problem.product.roles.count();
-        let partitioning = &blueprint.product.partitioning;
-        let (rows, columns) = (partitioning.rows(), partitioning.columns() as usize);
+        let rows = blueprint.product.cube_box_row_count() as u64;
+        let columns = blueprint.product.cube_box_col_count();
         let size = problem.product.elements.out.size();
         staging.operations *= roles as f64;
         // The matmul's reads are the lhs's, then the rhs's.
@@ -316,6 +274,7 @@ impl Routine for CubeStagedGatedProductRoutine {
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
     use cubek_matmul::kernels::MatmulRoutineProblem;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
@@ -345,7 +304,6 @@ mod tests {
 
     fn gated_problem(hw: &Hardware, sink: GatedSink) -> GatedProductProblem {
         use cubecl::tile::Dimension;
-        use cubek_matmul::kernels::select::packed::nvfp4_scheme;
         use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
         use cubek_std::layout::stored::{Operand, Packing};
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
@@ -385,7 +343,7 @@ mod tests {
                 512,
                 f16,
                 MatmulOperands {
-                    lhs: Some(packing(nvfp4_scheme(), [M, K], order, M)),
+                    lhs: Some(packing(tile_order::nvfp4_row_scheme(), [M, K], order, M)),
                     rhs: Some(packing(
                         tile_order::nvfp4_scheme(),
                         [K, N],
@@ -520,11 +478,8 @@ mod tests {
     /// `launch` declines with `Broken` when `call.sink()` does not match `blueprint.mode`.
     #[test]
     fn launch_declines_sink_mismatch_as_broken() {
-        use cubecl::CubeTuneId;
         use cubecl::std::tensor::TensorHandle;
-        use cubecl::zspace::metadata::Metadata;
         use cubecl::zspace::{Shape, Strides};
-        use cubek_matmul::kernels::plan::{MatmulCall, MatmulCallInput};
         use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 
         let hw = rtx_pro_6000_for_amax();
@@ -548,23 +503,11 @@ mod tests {
         let rhs_handle = dummy([256, 192]);
         let half_handle = dummy([37, 96]);
         let call = GatedProductCall {
-            product: MatmulCall {
-                hw: Hardware::from_client(&client),
-                client: client.clone(),
-                tune_id: CubeTuneId::new(&client, &cubecl::test_device()),
-                lhs: MatmulCallInput {
-                    tensor: StoredTensor::plain(PlainTensor::of_handle(lhs_handle)),
-                    meta: Metadata::new(Shape::from([37, 256]), Strides::from([256, 1])),
-                    framework_dequantize: None,
-                },
-                rhs: MatmulCallInput {
-                    tensor: StoredTensor::plain(PlainTensor::of_handle(rhs_handle)),
-                    meta: Metadata::new(Shape::from([256, 192]), Strides::from([192, 1])),
-                    framework_dequantize: None,
-                },
-                out: ElemType::Float(FloatKind::F16),
-                destination: None,
-            },
+            hw: Hardware::from_client(&client),
+            client: client.clone(),
+            lhs: StoredTensor::plain(PlainTensor::from_handle(lhs_handle)),
+            rhs: StoredTensor::plain(PlainTensor::from_handle(rhs_handle)),
+            out: ElemType::Float(FloatKind::F16),
             half: half_handle,
             amax: None, // Swiglu call vs SwigluAmax blueprint!
         };

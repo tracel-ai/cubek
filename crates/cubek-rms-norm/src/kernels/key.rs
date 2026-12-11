@@ -24,10 +24,10 @@ pub struct RmsNormKey {
 /// The key of the norm of `x`'s rows: what tells it apart is the rows' element, width and count.
 impl From<&PlainTensor> for RmsNormKey {
     fn from(x: &PlainTensor) -> Self {
-        let shape = &x.binding.shape;
+        let shape = &x.binding().shape;
         let d = shape[shape.len() - 1];
         let rows = shape.iter().product::<usize>() / d;
-        Self::new(x.elem, d, rows)
+        Self::new(x.elem(), d, rows)
     }
 }
 

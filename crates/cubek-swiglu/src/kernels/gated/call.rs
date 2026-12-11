@@ -1,19 +1,25 @@
 //! One gated product as its launches read it ([`GatedProductCall`]).
 
 use crate::kernels::{GatedProductKey, GatedProductProblem, GatedSink};
+use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubek_matmul::kernels::plan::MatmulCall;
-use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_matmul::kernels::{MatmulRegionOutput, MatmulTensors};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+use cubek_matmul::kernels::{
+    MatmulKey, MatmulReading, MatmulRegionOutput, MatmulTensors, OperandLayout, OperandMetadata,
+};
+use cubek_microkernel::matmul::MatmulDestination;
+use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
+use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::tune_key::LineAlignment;
 
 /// What should hold of a gated call, and every launch of it is [`Broken`](Decline::Broken)
 /// without.
 pub const GATED_CALL_MISSTATED: Decline = Decline::Broken {
-    condition: "a gated call's product names no destination of its own, and its output element is its half's",
+    condition: "a gated call's output element is its half's",
     cause: None,
 };
 
@@ -23,9 +29,8 @@ pub const GATED_AMAX_MISSTATED: Decline = Decline::Broken {
     cause: None,
 };
 
-/// One gated product as a launch reads it: the plain product's call, whose `destination` is
-/// `None`, over a weight whose columns hold a gate and an up in pairs, and the half it writes,
-/// `[rows, n / 2]` in the call's output element.
+/// One gated product as a launch reads it: the activation (`lhs`) and paired gate/up weight
+/// (`rhs`), the product's output element, and the half it writes, `[rows, n / 2]` in `out`.
 ///
 /// # Assumptions
 ///
@@ -36,7 +41,11 @@ pub const GATED_AMAX_MISSTATED: Decline = Decline::Broken {
 ///   if they read it afterwards, because each launch atomically raises `amax[0]`.
 #[derive(Clone)]
 pub struct GatedProductCall {
-    pub product: MatmulCall,
+    pub client: Client,
+    pub hw: Hardware,
+    pub lhs: StoredTensor,
+    pub rhs: StoredTensor,
+    pub out: ElemType,
     pub half: TensorHandle,
     pub amax: Option<TensorHandle>,
 }
@@ -52,8 +61,37 @@ impl GatedProductCall {
 
     /// The key a caller measures the gated product under.
     pub fn key(&self) -> GatedProductKey {
+        let lhs_meta = self.lhs.logical_meta([M, K]);
+        let rhs_meta = self.rhs.logical_meta([K, N]);
+        let half = self.half();
+        let half_align = LineAlignment::of(
+            half.elem_alignment(),
+            ElemAlignment::at_start(half.start_bytes(), half.elem().size()),
+        );
+        let product = MatmulKey::from_metadata(
+            self.out,
+            OperandMetadata {
+                meta: &lhs_meta,
+                kind: self.lhs.kind(),
+                elem: self.lhs.values().elem(),
+                start_bytes: self.lhs.values().start_bytes(),
+            },
+            OperandMetadata {
+                meta: &rhs_meta,
+                kind: self.rhs.kind(),
+                elem: self.rhs.values().elem(),
+                start_bytes: self.rhs.values().start_bytes(),
+            },
+            OperandLayout::Along(N),
+            Some(half_align),
+            half.start_bytes(),
+            MatmulDestination::Buffer,
+            MatmulReading::AsStored,
+            false,
+            None,
+        );
         GatedProductKey {
-            product: self.product.key(),
+            product,
             sink: self.sink(),
         }
     }
@@ -63,19 +101,18 @@ impl GatedProductCall {
     ///
     /// # Errors
     ///
-    /// [`GATED_CALL_MISSTATED`] where the product names a destination or another output element
-    /// than the half's; [`GATED_AMAX_MISSTATED`] where `amax` is invalid; as
-    /// [`MatmulTensors::for_region`].
+    /// [`GATED_CALL_MISSTATED`] where the call's output element differs from the half's;
+    /// [`GATED_AMAX_MISSTATED`] where `amax` is invalid; as [`MatmulTensors::for_region`].
     pub fn tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
         self.validate_amax()?;
         let half = self.half();
-        if self.product.destination.is_some() || self.product.out != half.elem {
+        if self.out != half.elem() {
             return Err(GATED_CALL_MISSTATED);
         }
         MatmulTensors::for_region(
-            &self.product.client,
-            self.product.lhs.tensor.clone(),
-            self.product.rhs.tensor.clone(),
+            &self.client,
+            self.lhs.clone(),
+            self.rhs.clone(),
             ColumnRoles::Pairs,
             half,
         )
@@ -90,7 +127,7 @@ impl GatedProductCall {
         let half = self.half();
         Ok(GatedProductProblem {
             product: self.tensors()?.problem(),
-            half_alignment: ElemAlignment::from(&half.binding),
+            half_alignment: half.elem_alignment(),
             half_start_bytes: half.start_bytes(),
             sink: self.sink(),
         })
@@ -132,7 +169,7 @@ impl GatedProductCall {
     }
 
     fn half(&self) -> PlainTensor {
-        PlainTensor::of_handle(self.half.clone())
+        PlainTensor::from_handle(self.half.clone())
     }
 }
 

@@ -31,7 +31,6 @@ use cubecl::quant::scheme::ScaleDtype;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Field;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule, MatmulRoutine,
@@ -40,6 +39,7 @@ use cubek_matmul::kernels::{
 use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Operand;
+use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
 use half::f16;

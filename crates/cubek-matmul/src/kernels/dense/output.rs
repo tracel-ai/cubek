@@ -18,6 +18,18 @@ pub struct MatmulOutputBuffer {
     pub(super) bound: PlainTensor,
 }
 
+impl MatmulOutputBuffer {
+    /// Element type of the output buffer.
+    pub fn elem(&self) -> ElemType {
+        self.bound.elem()
+    }
+
+    /// The bound output [`PlainTensor`].
+    pub fn plain(&self) -> &PlainTensor {
+        &self.bound
+    }
+}
+
 /// Where a product lands, as the problem it states reads it: a buffer, a sink, or a destination
 /// taking whole Regions ([`MatmulRegionOutput`]). A routine's dispatch writes only into an output
 /// ([`MatmulOutput`]).
@@ -113,7 +125,7 @@ impl MatmulLanding for Geometry {
 /// to a destination: the product over its rows, the roles of the weight's columns and one role's
 /// columns, held by no buffer, and the half the destination writes, one role's columns wide. It is
 /// no [`MatmulOutput`], so no routine's dispatch takes it: only a launch taking whole Regions does
-/// ([`dispatch_into_region`](crate::kernels::CubeStagedTmaStoredMatmulRoutine::dispatch_into_region)).
+/// ([`CubeStagedRegionMatmulRoutine::dispatch`](crate::kernels::CubeStagedRegionMatmulRoutine::dispatch)).
 #[derive(Debug, Clone)]
 pub struct MatmulRegionOutput {
     /// What the destination writes: the product's rows by one role's columns.

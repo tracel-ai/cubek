@@ -8,10 +8,11 @@ use crate::kernels::{
 use cubecl::client::Client;
 use cubecl::prelude::BufferArg;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Bound, Decline};
+use cubecl::tile::{Dimension, Geometry};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
 use cubek_microkernel::matmul::{MatmulBlocks, MatmulRowsKind, MatmulWorkItem};
+use std::borrow::Cow;
 
 /// What a launch writing into its caller's output declines: an output of another shape than the
 /// product's, of an element the routines do not write, stored in tiles, overlapping, or, read for
@@ -144,6 +145,110 @@ impl MatmulTensors<MatmulOutputBuffer> {
     pub fn into_out(self) -> Option<TensorHandle> {
         self.out.tensor
     }
+
+    /// Returns a view of these tensors read for `rows_kind`, borrowing `self` when already
+    /// compatible and re-validating with the same `reading` and `workspace` otherwise.
+    pub(crate) fn as_rows_kind(&self, rows_kind: MatmulRowsKind) -> Result<Cow<'_, Self>, Decline> {
+        if self.is_read_for(rows_kind) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                self.lhs.values().clone(),
+                self.rhs.clone(),
+                table.clone(),
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                self.lhs.clone(),
+                self.rhs.clone(),
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.tensor = self.out.tensor.clone();
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(Cow::Owned(rebuilt))
+    }
+
+    /// Replaces `lhs` with `new_lhs`, preserving `rhs`, output, `table`, `reading`, and
+    /// `workspace`, re-validated for `rows_kind`.
+    pub(crate) fn with_lhs(
+        &self,
+        new_lhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                new_lhs.values().clone(),
+                self.rhs.clone(),
+                table.clone(),
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                new_lhs,
+                self.rhs.clone(),
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.tensor = self.out.tensor.clone();
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(rebuilt)
+    }
+
+    /// Replaces both `lhs` and `rhs`, preserving output, `table`, `reading`, and `workspace`,
+    /// re-validated for `rows_kind`.
+    pub(crate) fn with_inputs(
+        &self,
+        new_lhs: StoredTensor,
+        new_rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                new_lhs.values().clone(),
+                new_rhs,
+                table.clone(),
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                new_lhs,
+                new_rhs,
+                self.out.bound.clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.tensor = self.out.tensor.clone();
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(rebuilt)
+    }
+}
+
+impl MatmulTensors<Geometry> {
+    /// Returns these sink tensors read for `rows_kind`, returning `self` unchanged when already
+    /// compatible.
+    pub(crate) fn into_rows_kind(self, rows_kind: MatmulRowsKind) -> Result<Self, Decline> {
+        if self.is_read_for(rows_kind) {
+            return Ok(self);
+        }
+        let mut rebuilt = Self::sink(&self.client, self.lhs, self.rhs, rows_kind)?;
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace;
+        Ok(rebuilt)
+    }
 }
 
 impl<Out> MatmulTensors<Out> {
@@ -195,6 +300,16 @@ impl<Out> MatmulTensors<Out> {
     /// The client the operands live on.
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// The attached index table, if any.
+    pub fn table(&self) -> Option<&MatmulIndexTable> {
+        self.table.as_ref()
+    }
+
+    /// How these tensors currently organize their rows.
+    pub fn rows_kind(&self) -> MatmulRowsKind {
+        self.rows_kind
     }
 }
 

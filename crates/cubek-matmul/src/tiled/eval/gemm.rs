@@ -4,22 +4,22 @@
 use cubek_test_utils::CatalogEntry;
 
 use crate::{
+    MatmulRoutineSettings, MatmulStrategy,
     kernels::{CubeStagedMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings},
-    strategy::Strategy,
-    tiled::Strategy as Tiled,
 };
 
-pub fn strategies() -> Vec<CatalogEntry<Strategy>> {
+pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
     vec![
         CatalogEntry::new(
             "cpu_gemm",
             "CpuGemm (tile-DSL CPU)",
-            Tiled::CpuGemm(UnitRegistersMatmulRoutineSettings::DEFAULT).into(),
+            MatmulRoutineSettings::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT)
+                .into(),
         ),
         CatalogEntry::new(
             "cmma",
             "Cmma (tile-DSL)",
-            Tiled::Cmma(CubeStagedMatmulRoutineSettings::DEFAULT).into(),
+            MatmulRoutineSettings::CubeStaged(CubeStagedMatmulRoutineSettings::DEFAULT).into(),
         ),
     ]
 }

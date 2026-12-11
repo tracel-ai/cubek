@@ -2,6 +2,7 @@
 //! NVFP4 activation against an NVFP4 weight whose columns hold a gate and an up laid in pairs.
 
 use cubecl::client::Client;
+use cubecl::e4m3;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantValue, ScaleDtype};
@@ -11,11 +12,10 @@ use cubecl::tile::layout::Stagger;
 use cubecl::tile::{Dimension, kind::Field};
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
-use cubecl::{CubeTuneId, e4m3};
-use cubek_matmul::kernels::plan::{MatmulCall, MatmulCallInput};
-use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{CubeStagedTmaStoredMatmulRoutine, MatmulRoutine};
+use cubek_matmul::kernels::{
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+};
 use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
@@ -76,21 +76,23 @@ fn the_gated_product_matches_the_product_then_swiglu() {
                 }
                 Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
             };
-            let expected = match product_then_swiglu(
-                &hw,
-                &client,
-                &activation,
-                &alone,
-                rows,
-                &settings.product,
-            ) {
-                Ok(expected) => expected,
-                Err(decline) if !decline.is_broken() => {
-                    println!("skipped {settings} at {rows} rows, no plain product: {decline}");
-                    continue;
-                }
-                Err(decline) => panic!("the plain product at {settings} is broken: {decline:?}"),
+            let plain_settings = CubeStagedTmaStoredMatmulRoutineSettings {
+                microkernel: settings.product.microkernel,
+                filling_planes: settings.product.filling_planes,
+                cube_order: settings.product.cube_order,
             };
+            let expected =
+                match product_then_swiglu(&hw, &client, &activation, &alone, rows, &plain_settings)
+                {
+                    Ok(expected) => expected,
+                    Err(decline) if !decline.is_broken() => {
+                        println!("skipped {settings} at {rows} rows, no plain product: {decline}");
+                        continue;
+                    }
+                    Err(decline) => {
+                        panic!("the plain product at {settings} is broken: {decline:?}")
+                    }
+                };
             CubeStagedGatedProductRoutine
                 .launch(&call, blueprint, grid)
                 .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
@@ -188,29 +190,16 @@ fn gated_call(
     rows: usize,
     half: usize,
 ) -> GatedProductCall {
-    let input = |tensor: &StoredTensor, meta: Metadata| MatmulCallInput {
-        tensor: tensor.clone(),
-        meta,
-        framework_dequantize: None,
-    };
-    let product = MatmulCall {
-        hw: Hardware::from_client(client),
-        client: client.clone(),
-        tune_id: CubeTuneId::new(client, &cubecl::test_device()),
-        lhs: input(
-            activation,
-            Metadata::new(shape![rows, K_EXTENT], Strides::from(vec![K_EXTENT, 1])),
-        ),
-        rhs: input(weight, weight.values().meta()),
-        out: F16,
-        destination: None,
-    };
     let half = TestInput::builder(client.clone(), shape![rows, half])
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
     GatedProductCall {
-        product,
+        client: client.clone(),
+        hw: Hardware::from_client(client),
+        lhs: activation.clone(),
+        rhs: weight.clone(),
+        out: F16,
         half,
         amax: None,
     }
@@ -224,18 +213,18 @@ fn product_then_swiglu(
     activation: &StoredTensor,
     weight: &StoredTensor,
     rows: usize,
-    settings: &<CubeStagedTmaStoredMatmulRoutine as Routine>::Settings,
+    settings: &CubeStagedTmaStoredMatmulRoutineSettings,
 ) -> Result<TensorHandle, Decline> {
     let both = TestInput::builder(client.clone(), shape![rows, 2 * ROLE])
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
-    CubeStagedTmaStoredMatmulRoutine.launch_into(
+    CubeStagedTmaStoredMatmulRoutine::launch_into(
         hw,
         client,
         activation.clone(),
         weight.clone(),
-        PlainTensor::of_handle(both.clone()),
+        PlainTensor::from_handle(both.clone()),
         settings,
     )?;
     let swiglu = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
@@ -244,7 +233,7 @@ fn product_then_swiglu(
         .expect("the cube SwiGLU lists a setting");
     swiglu.launch(&SwigluCall {
         client: client.clone(),
-        both: PlainTensor::of_handle(both),
+        both: PlainTensor::from_handle(both),
     })
 }
 
@@ -285,7 +274,7 @@ fn weight_in(client: &Client, k: usize, n: usize, roles: ColumnRoles) -> StoredT
         }),
     };
     let packed = stored.values();
-    let row_words = packed.binding.strides[0];
+    let row_words = packed.binding().strides[0];
     let values = packed.bound_as(Metadata::new(
         Shape::from(vec![n, blocks, order.block()]),
         Strides::from(vec![row_words * scheme.num_quants(), order.block(), 1]),
@@ -333,11 +322,11 @@ fn weight_in(client: &Client, k: usize, n: usize, roles: ColumnRoles) -> StoredT
             *scales.metadata = order
                 .kernel_scales_read(k, (N, n), rows_a_read)
                 .expect("scales in tiles of their own");
-            PlainTensor::of_handle(scales)
+            PlainTensor::from_handle(scales)
         }
     };
-    let words =
-        PlainTensor::of_handle(values.clone()).viewed(tile_order::matrix_values(&values.metadata));
+    let words = PlainTensor::from_handle(values.clone())
+        .viewed(tile_order::matrix_values(&values.metadata));
     let sized = [(K, k), (N, n)];
     let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 blocks k");
     let tiles = StoredTensor::read_in_tiles(&hw, sized, operand, &words.meta())
@@ -368,7 +357,7 @@ fn nvfp4_matrix(
     across: Dimension,
     row_of: impl Fn(usize) -> usize,
 ) -> StoredTensor {
-    let scheme = nvfp4_scheme();
+    let scheme = tile_order::nvfp4_row_scheme();
     let block = 16;
     let quantized = TestInput::builder(client.clone(), Shape::from(vec![rows, k]))
         .dtype(InputDataType::Quantized(
@@ -400,9 +389,9 @@ fn nvfp4_matrix(
         ElemType::Float(FloatKind::F32),
     );
     StoredTensor::new(
-        PlainTensor::of_handle(quantized.handle),
-        PlainTensor::of_handle(scales),
-        Some(PlainTensor::of_handle(global)),
+        PlainTensor::from_handle(quantized.handle),
+        PlainTensor::from_handle(scales),
+        Some(PlainTensor::from_handle(global)),
         scheme,
         K,
         None,

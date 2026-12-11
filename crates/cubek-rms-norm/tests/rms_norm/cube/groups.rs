@@ -22,7 +22,7 @@ fn no_rows_launch_nothing() {
     let client = cubecl::test_device().client();
     let candidate = RmsNormRoutineCandidate::floor(&Hardware::from_client(&client));
     let tensor = |values: Vec<f32>, shape| {
-        PlainTensor::of_handle(
+        PlainTensor::from_handle(
             TestInput::builder(client.clone(), shape)
                 .dtype(F32)
                 .custom(values)

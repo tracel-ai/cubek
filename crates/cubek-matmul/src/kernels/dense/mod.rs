@@ -1,7 +1,6 @@
 //! The float product's seam: the one problem every matmul routine reads, how a launch reads it,
 //! the tensors, blueprint and routine trait, and the routines by scope in `routines`. A packed
-//! input no routine reads is decoded ahead of one by a plan step
-//! ([`Decoded`](crate::kernels::plan::Decoded)).
+//! input no routine reads is decoded ahead of one by [`PlaneDequantizeMatmulRoutine`].
 
 mod binding;
 mod blueprint;

@@ -1,6 +1,6 @@
 //! Core representation and pure queries for [`StoredTensor`].
 
-use crate::kernels::select::problem::OperandKind;
+use crate::kernels::OperandKind;
 use crate::kernels::tensor::PlainTensor;
 use crate::kernels::tensor::scaled;
 use cubecl::client::Client;
@@ -336,6 +336,40 @@ impl StoredTensor {
     /// How each of [`buffers`](Self::buffers) lies, in its order.
     pub fn layouts(&self) -> impl Iterator<Item = Metadata> + '_ {
         self.tensors().map(PlainTensor::meta)
+    }
+
+    /// Logical metadata in `expected` matrix order (`[M, K]` for LHS, `[K, N]` for RHS), suitable
+    /// for keying via [`MatmulKey::from_metadata`](crate::kernels::MatmulKey::from_metadata).
+    ///
+    /// Plain float, 8-bit scaled, and storage-tiled packed tensors already carry logical metadata
+    /// on their values tensor. Untiled packed tensors unpack their word shape and row stride by
+    /// `scheme.num_quants()` along `lined` and reorder into `expected`.
+    pub fn logical_meta(&self, expected: [Dimension; 2]) -> Metadata {
+        match &self.repr {
+            StoredRepr::Float(plain) => plain.meta(),
+            StoredRepr::Scaled(scaled) => scaled.values.meta(),
+            StoredRepr::Packed(packed) => {
+                if packed.tiles.is_some() {
+                    return packed.words.meta();
+                }
+                let [d0, d1] = expected;
+                let ext0 = self.matrix_extent(d0);
+                let ext1 = self.matrix_extent(d1);
+                let num_quants = packed.scheme.num_quants();
+                let row_words = packed.words.binding().strides[0];
+                let row_stride = row_words * num_quants;
+                let (s0, s1) = match packed.lined == d1 {
+                    true => (row_stride, 1),
+                    false => (1, row_stride),
+                };
+                match packed.stack {
+                    Some(PackedStack::Batch { batches, pitch, .. }) => {
+                        Metadata::new([batches, ext0, ext1], [pitch * row_stride, s0, s1])
+                    }
+                    _ => Metadata::new([ext0, ext1], [s0, s1]),
+                }
+            }
+        }
     }
 
     /// The matrix's two dimensions, in the order its caller stated them.

@@ -358,17 +358,17 @@ mod tests {
     /// the output is written a value at a time.
     #[test]
     fn a_col_rhs_contracts_with_the_lhs_into_one_value_cells() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
-        let col_weight = MatmulRoutineProblem::from(&MatmulShape {
-            m: 256,
-            n: 512,
-            k: 64,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
-        });
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
+        let col_weight = MatmulKey::dense(
+            ElemType::Float(FloatKind::F16),
+            256,
+            512,
+            64,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_float_problem();
         for hw in fixtures() {
             let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(
                 &hw,
@@ -414,23 +414,23 @@ mod tests {
     /// described, those whose plane width no memory-bound routine can merge across included.
     #[test]
     fn the_default_prepares_every_decode_projection_on_every_device() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
         let f16 = ElemType::Float(FloatKind::F16);
         let settings = UnitRegistersMatmulRoutineSettings::DEFAULT;
         for hw in fixtures() {
             for m in 1..=8 {
                 for (n, k) in [(4096, 2048), (2048, 2048), (6144, 2048), (2048, 6144)] {
                     for rhs in [K, N] {
-                        let problem = MatmulRoutineProblem::from(&MatmulShape {
+                        let problem = MatmulKey::dense(
+                            f16,
                             m,
                             n,
                             k,
-                            batch: 1,
-                            elem: f16,
-                            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-                            rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
-                            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
-                        });
+                            1,
+                            OperandKey::float(Some(K), MatmulBatching::Batched),
+                            OperandKey::float(Some(rhs), MatmulBatching::Shared),
+                        )
+                        .to_float_problem();
                         let prepared =
                             UnitRegistersMatmulRoutine::prepare(&hw, &problem, &settings);
                         assert!(
@@ -490,18 +490,18 @@ mod tests {
     /// so `prepare` fits them to 24, and the col rhs stays vectorized along `K`.
     #[test]
     fn the_cpu_settings_fit_their_planes_to_an_n_their_count_overhangs() {
-        use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+        use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
         let hw = devices::cpu_12();
-        let col_weight = MatmulRoutineProblem::from(&MatmulShape {
-            m: 2304,
-            n: 1632,
-            k: 272,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F32),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
-        });
+        let col_weight = MatmulKey::dense(
+            ElemType::Float(FloatKind::F32),
+            2304,
+            1632,
+            272,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_float_problem();
         let settings = UnitRegistersMatmulRoutineSettings::cpu_col_rhs(&hw);
         let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(&hw, &col_weight, &settings)
             .expect("the cpu settings prepare on a cpu");

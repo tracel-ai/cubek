@@ -1,7 +1,10 @@
+//! Launch entry points delegating to [`Matmul`](crate::Matmul) and complex matmul execution.
+
 use cubecl::{client::Client, prelude::TensorBinding};
 use cubek_std::InputBinding;
 
 use crate::{
+    Matmul,
     definition::{MatmulElems, MatmulSetupError},
     strategy::Strategy,
 };
@@ -9,14 +12,8 @@ use crate::{
 mod complex;
 pub use complex::{ComplexMatmulOptions, launch_c32_ref};
 
+/// Launches a matrix multiplication kernel via [`Matmul::execute_bindings`].
 #[allow(clippy::result_large_err)]
-/// Launches a matrix multiplication kernel..
-///
-/// # Notes
-///
-/// The matmul elements may get changed during selection for improved performance when
-/// the hardware supports it.
-/// Only the inner element types may change such as the stage or register element types.
 pub fn launch_ref(
     strategy: &Strategy,
     client: &Client,
@@ -25,5 +22,5 @@ pub fn launch_ref(
     out: TensorBinding,
     dtypes: &mut MatmulElems,
 ) -> Result<(), MatmulSetupError> {
-    strategy.launch_ref(client, lhs, rhs, out, dtypes)
+    Matmul::new(strategy.clone()).execute_bindings_setup(client, lhs, rhs, out, dtypes)
 }
