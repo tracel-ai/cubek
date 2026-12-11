@@ -33,7 +33,10 @@ pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
 pub use roles::ConvFlatten;
-pub use routines::{ConvRoutineKind, CubeStagedConvSettings, PlaneWindowConvSettings, UnitBlock};
+pub use routines::{
+    ConvRoutineKind, ConvSpanTensors, ConvSpans, CubeStagedConvSettings, PlaneWindowConvSettings,
+    UnitBlock, launch_spans,
+};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
 

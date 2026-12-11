@@ -71,6 +71,14 @@ pub enum ConvDecline {
     NothingAcross,
     /// A setting whose stages are not cut into tiles of the instruction.
     StageNotInTiles,
+    /// Packed spans whose operands are not a dense `[1, rows, channels]` input and output, a
+    /// `[slots, columns, channels]` ring at the input's element and a `u32` table of four entries
+    /// a sequence.
+    SpanOperands,
+    /// A ring shorter than the positions the taps read back.
+    RingShorterThanPast,
+    /// A span setting whose unit block leaves the ring's readers in more than one unit.
+    SpanBlockRows,
 }
 
 impl ConvDecline {
@@ -144,6 +152,15 @@ impl ConvDecline {
             }
             Self::StageNotInTiles => {
                 "the tiled convolution's stages lie in tiles of the instruction"
+            }
+            Self::SpanOperands => {
+                "packed spans take a dense [1, rows, channels] input and output, a [slots, columns, channels] ring and a u32 [sequences, 4] table"
+            }
+            Self::RingShorterThanPast => {
+                "the ring holds at least the positions the taps read back"
+            }
+            Self::SpanBlockRows => {
+                "a span setting's unit block holds every row that reads the ring"
             }
         }
     }
