@@ -5,6 +5,7 @@ use cubecl::{
     zspace::{Shape, Strides},
 };
 use cubecl_common::quant::scheme::QuantScheme;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::test_tensor::{
     TestInputBuilder,
@@ -240,4 +241,125 @@ pub enum Distribution {
     Bernoulli(f32),
     /// Normal (Gaussian) random with the given `mean` and `std`.
     Normal { mean: f32, std: f32 },
+}
+
+impl Distribution {
+    /// `count` values of the distribution, drawn by a generator seeded with `seed`.
+    ///
+    /// # Guarantees
+    ///
+    /// The same `seed` and `count` give the same values on every call, each one a value its
+    /// variant describes.
+    pub fn sample(self, seed: u64, count: usize) -> Vec<f32> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        // Each value takes the generator's next draw, or its next two for a normal one.
+        (0..count)
+            .map(|_| match self {
+                Distribution::Uniform(lo, hi) => lo + (hi - lo) * rng.random::<f32>(),
+                Distribution::Bernoulli(p) => f32::from(rng.random::<f32>() < p),
+                Distribution::Normal { mean, std } => normal(&mut rng, mean, std),
+            })
+            .collect()
+    }
+}
+
+/// One value of the normal of `mean` and `std` by the Box–Muller transform, from two of `rng`'s
+/// draws, which keeps `rand_distr` out of the dependencies.
+fn normal(rng: &mut StdRng, mean: f32, std: f32) -> f32 {
+    let u1 = rng.random::<f32>().max(f32::MIN_POSITIVE);
+    let u2 = rng.random::<f32>();
+    mean + std * (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: u64 = 42;
+    const OTHER_SEED: u64 = 43;
+
+    const N: usize = 100_000;
+
+    fn mean(data: &[f32]) -> f32 {
+        data.iter().sum::<f32>() / data.len() as f32
+    }
+
+    fn std_dev(data: &[f32], mean: f32) -> f32 {
+        let var = data.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / data.len() as f32;
+        var.sqrt()
+    }
+
+    #[test]
+    fn same_seed_is_deterministic() {
+        let dist = Distribution::Normal {
+            mean: 1.0,
+            std: 2.0,
+        };
+        assert_eq!(
+            dist.sample(SEED, N),
+            dist.sample(SEED, N),
+            "same seed must reproduce data"
+        );
+    }
+
+    #[test]
+    fn different_seed_differs() {
+        let dist = Distribution::Uniform(0.0, 1.0);
+        assert_ne!(
+            dist.sample(SEED, N),
+            dist.sample(OTHER_SEED, N),
+            "different seeds should differ"
+        );
+    }
+
+    #[test]
+    fn uniform_stays_in_range_with_expected_mean() {
+        let (lo, hi) = (-3.0_f32, 5.0_f32);
+        let data = Distribution::Uniform(lo, hi).sample(SEED, N);
+
+        assert!(
+            data.iter().all(|&x| x >= lo && x <= hi),
+            "uniform values must land in [{lo}, {hi}]",
+        );
+        // Expected mean of U[lo, hi] is the midpoint.
+        let expected = (lo + hi) / 2.0;
+        assert!(
+            (mean(&data) - expected).abs() < 0.05,
+            "uniform mean {} too far from {expected}",
+            mean(&data),
+        );
+    }
+
+    #[test]
+    fn bernoulli_is_binary_with_expected_rate() {
+        let p = 0.3_f32;
+        let data = Distribution::Bernoulli(p).sample(SEED, N);
+
+        assert!(
+            data.iter().all(|&x| x == 0.0 || x == 1.0),
+            "bernoulli values must be 0 or 1",
+        );
+        assert!(
+            (mean(&data) - p).abs() < 0.01,
+            "bernoulli rate {} too far from {p}",
+            mean(&data),
+        );
+    }
+
+    #[test]
+    fn normal_matches_mean_and_std() {
+        let (m, s) = (1.5_f32, 0.5_f32);
+        let data = Distribution::Normal { mean: m, std: s }.sample(SEED, N);
+
+        let got_mean = mean(&data);
+        let got_std = std_dev(&data, got_mean);
+        assert!(
+            (got_mean - m).abs() < 0.02,
+            "normal mean {got_mean} too far from {m}",
+        );
+        assert!(
+            (got_std - s).abs() < 0.02,
+            "normal std {got_std} too far from {s}",
+        );
+    }
 }

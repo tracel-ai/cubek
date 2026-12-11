@@ -480,11 +480,61 @@ impl MatmulTensors<MatmulRegionOutput> {
         if half.shape().as_slice() != [rows, columns] {
             return Err(GATED_HALF_MISSHAPEN);
         }
+        let elem = half.elem;
         Ok(Self {
             client: client.clone(),
             lhs,
             rhs,
-            out: MatmulRegionOutput { half, roles },
+            out: MatmulRegionOutput {
+                half: Some(half),
+                shape: [rows, columns],
+                elem,
+                roles,
+            },
+            rows_kind: MatmulRowsKind::Whole,
+            table: None,
+            stated: StatedProblem::default(),
+        })
+    }
+
+    /// Like [`for_region`](Self::for_region), without binding an intermediate float `half` buffer:
+    /// each cube drains its Region in `elem` into shared memory, and the destination writes its
+    /// own output buffers directly.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_REGION_ROLES_UNLAID`] where `rhs` is not laid in `roles` or its columns do not
+    /// divide evenly into `roles`; otherwise what [`stored_inputs`](MatmulTensors::stored_inputs)
+    /// declines.
+    pub fn for_region_unbound(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+        elem: ElemType,
+    ) -> Result<Self, Decline> {
+        let laid = rhs
+            .packing()
+            .and_then(|packing| packing.operand.tile_order())
+            .map(TileOrder::roles);
+        if laid != Some(roles) {
+            return Err(MATMUL_REGION_ROLES_UNLAID);
+        }
+        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
+        let rows = MatmulTensors::rows_of(&lhs, k);
+        let columns = roles
+            .role_width(rhs.extent([K, N], N))
+            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        Ok(Self {
+            client: client.clone(),
+            lhs,
+            rhs,
+            out: MatmulRegionOutput {
+                half: None,
+                shape: [rows, columns],
+                elem,
+                roles,
+            },
             rows_kind: MatmulRowsKind::Whole,
             table: None,
             stated: StatedProblem::default(),
@@ -493,8 +543,8 @@ impl MatmulTensors<MatmulRegionOutput> {
 
     /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
     /// launcher its inputs bind under: the product over its rows, its roles and one role's
-    /// columns, which no store writes; and the half under the same partitioning; both served at
-    /// the blueprint's output width.
+    /// columns, which no store writes; and the half under the same partitioning when bound; both
+    /// served at the blueprint's output width.
     ///
     /// # Errors
     ///
@@ -508,14 +558,21 @@ impl MatmulTensors<MatmulRegionOutput> {
         let blocks = self.blocks();
         let roles = self.out.roles.count();
         let columns = blocks.n;
-        let (half, half_dimensions) = self.out.half.restated(&blocks, M, N, &[]);
-        let half = launcher
-            .arg(half.binding, half.elem)
-            .dimensions(&half_dimensions)
-            .vectorize(blueprint.widths.out)
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)?
-            .arg();
+        let half = match &self.out.half {
+            Some(half) => {
+                let (half, half_dimensions) = half.restated(&blocks, M, N, &[]);
+                Some(
+                    launcher
+                        .arg(half.binding, half.elem)
+                        .dimensions(&half_dimensions)
+                        .vectorize(blueprint.widths.out)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)?
+                        .arg(),
+                )
+            }
+            None => None,
+        };
         // The product's rows step over every role of them, and its roles lie between the rows and
         // a role's columns.
         let mut product_dims = blocks.restated_dims(M, N, roles * columns);
@@ -1274,10 +1331,19 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                     rhs: alignment(rhs, packed.elem_alignments.rhs),
                     out: packed.elem_alignments.out,
                 };
+                let start = |operand: &StoredTensor| match operand.packing().is_none() {
+                    true => operand.values().start_bytes(),
+                    false => 0,
+                };
                 let problem = MatmulRoutineProblem {
                     destination: Out::DESTINATION,
                     elem_alignments: alignments,
                     buffer_alignments: alignments,
+                    start_bytes: MatmulOperands {
+                        lhs: start(lhs),
+                        rhs: start(rhs),
+                        out: self.out.start_bytes(),
+                    },
                     stored_tiles: MatmulOperands {
                         lhs: lhs.stored_tile(),
                         rhs: rhs.stored_tile(),
@@ -1482,12 +1548,16 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
             // A launch the TMA engine fills binds its packed inputs again through descriptors
             // (`tma_packed_operands`), scales and all, so the launcher states their scales as a
             // reader of fields takes them, which reads them where they lie, in tiles or in
-            // rows.
+            // rows. A non-TMA launch over an operand whose block scales lie in tiles of their own
+            // also binds them as fields so copy-engine / unit stages (including `planes_along_k > 1`)
+            // can stage the compact packed words directly from tile order.
             StoredRead::Blocks(planned) => operand.bind(
                 &launcher,
                 planned,
                 width,
-                match blueprint.microkernel.fills_by_tma() {
+                match blueprint.microkernel.fills_by_tma()
+                    || planned.tile_order().is_some_and(TileOrder::scales_in_tiles)
+                {
                     true => BlockScales::Fields,
                     false => blueprint.microkernel.block_scales(),
                 },
@@ -2503,6 +2573,7 @@ mod tests {
         let (m, k) = (4, 64);
         StoredTensor::of_quantized(
             &client(),
+            &cubek_std::Hardware::from_client(&client()),
             zeros(&[m, k], ElemType::Float(FloatKind::E4M3)).binding,
             QuantScheme::fp8_per_row().with_store(QuantStore::Native),
             zeros(&[m, 1], F32),

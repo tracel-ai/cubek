@@ -356,6 +356,29 @@ impl MatmulRoutineProblem {
         )
     }
 
+    /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
+    /// memory for a destination writing its own output of `shape`, with no intermediate float
+    /// buffer.
+    pub fn region_unbound(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        shape: [usize; 2],
+        element: ElemType,
+    ) -> Self {
+        let strides = [shape[1], 1];
+        Self::with_output(
+            lhs,
+            rhs,
+            OutputLayout {
+                shape: &shape,
+                strides: &strides,
+                element,
+                start_bytes: 0,
+                destination: MatmulDestination::Buffer,
+            },
+        )
+    }
+
     fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
         let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
         let rank = lhs_shape.num_dims();
@@ -858,6 +881,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(rhs, MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let cases: [(Option<Dimension>, [usize; 2]); 3] =
             [(Some(K), [1, k]), (Some(N), [n, 1]), (None, [2, 2 * k])];
@@ -888,6 +912,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(N), batching),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let shared = MatmulRoutineProblem::from(&shape(MatmulBatching::Shared));
         let batched = MatmulRoutineProblem::from(&shape(MatmulBatching::Batched));

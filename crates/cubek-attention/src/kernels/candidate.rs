@@ -9,7 +9,7 @@ use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{PreparedLaunches, Routine};
+use cubek_std::routine::{EstimatedProblem, PreparedLaunches, Routine};
 use std::sync::Arc;
 
 /// A routine of the attention family at one of its settings, prepared for the device it was listed
@@ -80,10 +80,16 @@ where
     /// declines the problem on the device the candidate was listed for.
     pub fn estimates_split_keys(&self, key: &AttentionKey) -> Option<[KernelEstimate; 2]> {
         let problem = AttentionRoutineProblem::try_from(key).ok()?;
+        let (blueprint, grid) = self
+            .prepared
+            .prepare(&self.hw, &problem, &self.settings)
+            .ok()?;
         let split = SplitKeysAttention {
             partial: self.routine,
         };
-        split.estimates(&self.hw, &problem, &self.settings).ok()
+        split
+            .estimates_prepared(&self.hw, &problem, &blueprint, &grid)
+            .ok()
     }
 
     /// The attention `inputs` state, written into their output by this candidate's partial
@@ -121,9 +127,25 @@ where
     /// routine declines it on the device it was listed for.
     pub fn prepared(&self, key: &AttentionKey) -> Option<AttentionRoutinePrepared<M, SM>> {
         let problem = AttentionRoutineProblem::try_from(key).ok()?;
-        R::prepare(&self.hw, &problem, &self.settings)
+        self.prepared
+            .prepare(&self.hw, &problem, &self.settings)
             .ok()
             .map(|(blueprint, grid)| AttentionRoutinePrepared::new(blueprint, grid))
+    }
+
+    /// The estimate of the launch this candidate prepares for the problem `key` describes, its
+    /// demand the problem's, or `None` where the routine declines it on the device it was listed
+    /// for.
+    pub fn estimate(&self, key: &AttentionKey) -> Option<KernelEstimate> {
+        let problem = AttentionRoutineProblem::try_from(key).ok()?;
+        let (blueprint, grid) = self
+            .prepared
+            .prepare(&self.hw, &problem, &self.settings)
+            .ok()?;
+        let mut estimate = KernelEstimate::from(&grid);
+        R::estimate(&problem, &blueprint, &grid, &mut estimate);
+        estimate.demand = Some(problem.demand());
+        Some(estimate)
     }
 }
 

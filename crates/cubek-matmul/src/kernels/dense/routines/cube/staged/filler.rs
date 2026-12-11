@@ -164,6 +164,7 @@ impl Routine for CubeStagedFillerMatmulRoutine {
             &settings.microkernel,
             settings.cube_order,
             fill,
+            None,
         )
     }
 }

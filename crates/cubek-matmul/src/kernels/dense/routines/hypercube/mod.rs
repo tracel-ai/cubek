@@ -5,4 +5,8 @@
 mod blueprint;
 mod last_arrival;
 
-pub use last_arrival::*;
+pub(crate) use last_arrival::hypercube_last_arrival_matmul_kernel;
+pub use last_arrival::{
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineBlueprint,
+    HypercubeLastArrivalMatmulRoutineSettings,
+};

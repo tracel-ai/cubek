@@ -64,6 +64,40 @@ impl AttentionRead {
             value: element,
         }
     }
+
+    /// The power of two an online softmax stores the probabilities times before they are cast to
+    /// the values' element, summed against the values in `sum`
+    /// ([`OnlineSoftmax::with_probability_scale`](cubecl::tile::ops::softmax::OnlineSoftmax::with_probability_scale)):
+    /// the largest power of two below the values' element's largest value, as far as the sums
+    /// leave room for it. It keeps the smallest probabilities above the element's least value, so
+    /// a narrow element loses fewer of a long row's.
+    ///
+    /// # Assumptions
+    ///
+    /// - A row sums fewer than `2^32` keys: a key count is a `u32`.
+    /// - The value's matrix instruction forms each product of a probability and a value in `sum`'s
+    ///   range.
+    /// - `sum` is the element the softmax computes in, which holds a score and its kept max to at
+    ///   least `f32`'s precision where the exponent is above 0.
+    ///
+    /// # Guarantees
+    ///
+    /// - `2^e` is below the values' element's largest finite value, so the largest probability, a
+    ///   rounding above `2^e`, casts finite.
+    /// - Where `e` is above 0, `2^32` keys of values as large as their element holds, under `2^e`,
+    ///   sum finite in `sum`, so a row's running sum and its sum against the values stay finite.
+    ///   At 0 they are the plain softmax's sums.
+    /// - It is 0, the plain softmax, where either element is not a float, and where the sums
+    ///   leave no room, as beside values as wide as `f32`.
+    pub fn probability_scale_exponent(&self, sum: ElemType) -> u32 {
+        let (Some(value), Some(sum)) = (self.value.as_float(), sum.as_float()) else {
+            return 0;
+        };
+        let largest = value.largest_finite();
+        let held = largest.log2().ceil() - 1.0;
+        let summable = (sum.largest_finite() / largest).log2().floor() - u32::BITS as f64;
+        held.min(summable).max(0.0) as u32
+    }
 }
 
 impl AttentionWorkItem {
@@ -262,5 +296,63 @@ impl AttentionWorkItem {
             ]),
             D,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn values_in(kind: FloatKind) -> AttentionRead {
+        AttentionRead::all(ElemType::Float(kind))
+    }
+
+    #[test]
+    fn a_narrow_reading_scales_by_the_largest_power_of_two_its_element_holds() {
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(F32),
+            8
+        );
+        assert_eq!(
+            values_in(FloatKind::E5M2).probability_scale_exponent(F32),
+            15
+        );
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(F32),
+            15
+        );
+    }
+
+    #[test]
+    fn a_wide_reading_keeps_its_probabilities_unscaled() {
+        for kind in [FloatKind::BF16, FloatKind::TF32, FloatKind::F32] {
+            assert_eq!(
+                values_in(kind).probability_scale_exponent(F32),
+                0,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// `2^32` keys of `e4m3` values summed in `f16` already pass `f16`'s largest value.
+    #[test]
+    fn a_narrow_sum_keeps_the_probabilities_unscaled() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        assert_eq!(
+            values_in(FloatKind::E4M3).probability_scale_exponent(f16),
+            0
+        );
+    }
+
+    #[test]
+    fn an_element_with_no_range_keeps_the_probabilities_unscaled() {
+        let word = ElemType::UInt(cubecl::ir::UIntKind::U32);
+        assert_eq!(AttentionRead::all(word).probability_scale_exponent(F32), 0);
+        assert_eq!(
+            values_in(FloatKind::F16).probability_scale_exponent(word),
+            0
+        );
     }
 }

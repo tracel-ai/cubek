@@ -21,6 +21,10 @@ impl ViewDim {
     }
 
     /// The extent of this dim in `shape`, the shape of its operand's view.
+    ///
+    /// # Assumptions
+    ///
+    /// `shape` has this dim.
     pub fn read_shape(self, shape: &[usize]) -> usize {
         shape[self.dim]
     }
@@ -31,13 +35,17 @@ impl ViewDim {
 pub struct ViewRun {
     pub operand: MatmulOperand,
     pub first: usize,
-    pub len: usize,
+    pub dim_count: usize,
 }
 
 impl ViewRun {
     /// The extents of the run in `views`, one per spatial dim.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand's view holds the whole run.
     pub fn read(self, views: &MatmulOperands<Vec<usize>>) -> &[usize] {
-        &views.get_ref(self.operand)[self.first..self.first + self.len]
+        &views.get_ref(self.operand)[self.first..self.first + self.dim_count]
     }
 }
 
