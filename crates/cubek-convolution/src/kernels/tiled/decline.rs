@@ -79,6 +79,14 @@ pub enum ConvDecline {
     RingShorterThanPast,
     /// A span setting whose unit block leaves the ring's readers in more than one unit.
     SpanBlockRows,
+    /// An epilogue whose bias is not a dense vector of the channels or whose gate is not of the
+    /// output's shape and strides.
+    EpilogueOperands,
+    /// An epilogue on a convolution other than a dense causal per-channel forward over one spatial
+    /// dim at stride 1, with a residual only where the output has the input's rows.
+    EpilogueProblem,
+    /// An epilogue on a routine that has none.
+    EpilogueRoutine,
 }
 
 impl ConvDecline {
@@ -162,6 +170,13 @@ impl ConvDecline {
             Self::SpanBlockRows => {
                 "a span setting's unit block holds every row that reads the ring"
             }
+            Self::EpilogueOperands => {
+                "an epilogue's bias is a dense vector of the channels and its gate has the output's shape and strides"
+            }
+            Self::EpilogueProblem => {
+                "an epilogue follows a dense per-channel forward over one spatial dim at stride 1, its residual one whose output has the input's rows"
+            }
+            Self::EpilogueRoutine => "only the plane window routines apply an epilogue",
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::kernels::tiled::ConvEpilogueTensors;
 use cubecl::client::Client;
 use cubecl::prelude::TensorBinding;
 
@@ -9,6 +10,7 @@ pub struct ConvOperands {
     pub rhs: TensorBinding,
     pub out: TensorBinding,
     pub bias: Option<TensorBinding>,
+    pub epilogue: Option<ConvEpilogueTensors>,
 }
 
 impl ConvOperands {

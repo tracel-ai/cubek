@@ -1,5 +1,5 @@
 use crate::kernels::tiled::problem::OUT;
-use crate::kernels::tiled::{B, G};
+use crate::kernels::tiled::{B, ConvEpilogue, G, plane_epilogue, plane_inside};
 use cubecl::tile::{Dimension, Partitioning, Region, SoftwareMatmul, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::plane::plane_window_microkernel;
@@ -28,13 +28,15 @@ const ROWS: Dimension = OUT[0];
 /// - `out`: the packed output rows.
 /// - `input_lines`, `ring_lines`: the same input and ring as lines, for the ring's advance.
 /// - `table`: four `u32` a sequence: its slot, the positions it held, its first row, its rows.
+/// - `out_lines`, `epilogue_input`, `bias`, `gate`: the output, the input, the bias and the gate as
+///   lines of `M` channels, read by the `epilogue` where there is one.
 #[allow(
     clippy::extra_unused_type_parameters,
     clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn plane_span_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, N: Size>(
+pub fn plane_span_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, N: Size, M: Size>(
     input: &TileTensor<'_>,
     ring: &TileTensor<'_>,
     rhs: &TileTensor<'_>,
@@ -42,6 +44,11 @@ pub fn plane_span_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, N: Size>(
     input_lines: &Tensor<Vector<EL, N>>,
     ring_lines: &mut Tensor<Vector<EL, N>>,
     table: &Tensor<u32>,
+    out_lines: &mut Tensor<Vector<EO, M>>,
+    epilogue_input: &Tensor<Vector<EL, M>>,
+    bias: ComptimeOption<&Tensor<Vector<EO, M>>>,
+    gate: ComptimeOption<&Tensor<Vector<EO, M>>>,
+    scale: f32,
     columns: usize,
     channels: usize,
     partitioning: Partitioning,
@@ -49,6 +56,9 @@ pub fn plane_span_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, N: Size>(
     #[comptime] bounded: Vec<Dimension>,
     #[comptime] past_rows: usize,
     #[comptime] unit_lines: usize,
+    #[comptime] epilogue: Option<ConvEpilogue>,
+    #[comptime] unit_rows: usize,
+    #[comptime] epilogue_lines: usize,
     extents: Sequence<usize>,
     #[define(EA, EL, EO)] _elements: [ElemType; 3],
 ) {
@@ -84,6 +94,22 @@ pub fn plane_span_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, N: Size>(
                     past_rows,
                     unit_lines,
                 );
+                if comptime!(epilogue.is_some()) {
+                    plane_epilogue::<EL, EO, M>(
+                        &plane,
+                        out_lines,
+                        epilogue_input,
+                        &bias,
+                        &gate,
+                        scale,
+                        span.first,
+                        span.rows,
+                        channels,
+                        comptime!(epilogue.unwrap_or_default()),
+                        unit_rows,
+                        epilogue_lines,
+                    );
+                }
             }
         }
     }
@@ -96,26 +122,6 @@ pub struct SpanEntry {
     pub held: usize,
     pub first: usize,
     pub rows: usize,
-}
-
-/// Whether `plane`'s box starts inside each `bounded` dimension's extent.
-#[allow(
-    clippy::needless_range_loop,
-    reason = "the index also reads the extents, a runtime sequence"
-)]
-#[cube]
-fn plane_inside(
-    plane: &Region,
-    #[comptime] bounded: Vec<Dimension>,
-    extents: &Sequence<usize>,
-) -> bool {
-    let mut inside = true;
-    #[unroll]
-    for i in 0..bounded.len() {
-        let dimension = comptime!(bounded[i]);
-        inside = inside && plane.origin(dimension) < *extents.index(i);
-    }
-    inside
 }
 
 /// One plane's box of `sequence`'s span: the input and the output placed at the span's rows, the

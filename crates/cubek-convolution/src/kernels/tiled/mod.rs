@@ -12,6 +12,7 @@ mod candidate;
 #[cfg(test)]
 mod component_support;
 mod decline;
+mod epilogue;
 mod key;
 mod launch;
 mod launcher;
@@ -28,6 +29,7 @@ mod tensors;
 
 pub use candidate::CubeStagedConvCandidate;
 pub use decline::ConvDecline;
+pub use epilogue::{ConvActivation, ConvEpilogue, ConvEpilogueTensors};
 pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
@@ -42,12 +44,13 @@ pub use tensors::ConvTensors;
 
 pub(crate) use bias::{bias_tile, cube_bias_add, plane_bias_add_inside, wait_for_plane};
 pub(crate) use binding::{ConvBinding, ConvLaunch};
+pub(crate) use epilogue::{epilogue_width, plane_epilogue, plane_inside};
 pub(crate) use launch::ConvRoutine;
 pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
 pub(crate) use placement::ConvPlacement;
 pub(crate) use preparer::CubeStagedConvPreparer;
-pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
+pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, OUT, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };

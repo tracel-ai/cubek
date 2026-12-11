@@ -1,5 +1,5 @@
 use crate::kernels::tiled::{
-    ConvRoutine, ConvRoutineKind, ConvTensors, CubeStagedConvRoutine,
+    ConvDecline, ConvRoutine, ConvRoutineKind, ConvTensors, CubeStagedConvRoutine,
     routines::PlaneWindowConvRoutine,
 };
 use cubecl::tile::launch::Decline;
@@ -29,6 +29,10 @@ impl ConvLauncher {
     pub fn launch(&self, hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
         if tensors.is_empty() {
             return Ok(());
+        }
+        let staged = matches!(self.strategy, ConvRoutineKind::CubeStaged(_));
+        if staged && tensors.epilogue().is_some() {
+            return Err(ConvDecline::EpilogueRoutine.into());
         }
         match self.strategy {
             ConvRoutineKind::CubeStaged(Some(pinned)) => {

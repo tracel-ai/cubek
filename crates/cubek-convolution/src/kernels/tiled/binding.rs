@@ -1,5 +1,6 @@
 use super::tensors::ConvOperands;
-use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
+use super::{ConvEpilogue, ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
+use cubecl::prelude::{TensorArg, TensorBinding};
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline};
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -12,6 +13,21 @@ pub struct ConvBinding {
     pub rhs: TileTensorLaunch,
     pub out: TileTensorLaunch,
     pub bias: Option<TileTensorLaunch>,
+    /// The output and the input as lines, which only an epilogue reads.
+    pub out_lines: TensorArg,
+    pub input_lines: TensorArg,
+    pub epilogue: Option<ConvEpilogueBinding>,
+}
+
+/// An epilogue's operands as lines of channels, read back by the plane after its sums: the bias
+/// and the gate, and the extents it walks.
+pub struct ConvEpilogueBinding {
+    pub epilogue: ConvEpilogue,
+    pub bias: Option<TensorArg>,
+    pub gate: Option<TensorArg>,
+    pub scale: f32,
+    pub rows: usize,
+    pub channels: usize,
 }
 
 /// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
@@ -82,6 +98,16 @@ impl ConvBinding {
         let partitioning = &placement.partitioning;
         let roles = problem.roles();
         let widths = placement.widths;
+        let out_lines = operands.out.clone().into_tensor_arg();
+        let input_lines = operands.input.clone().into_tensor_arg();
+        let epilogue = operands.epilogue.map(|epilogue| ConvEpilogueBinding {
+            epilogue: epilogue.epilogue(),
+            bias: epilogue.bias.map(TensorBinding::into_tensor_arg),
+            gate: epilogue.gate.map(TensorBinding::into_tensor_arg),
+            scale: epilogue.scale,
+            rows: problem.spatial[0].out_cells,
+            channels: problem.group_count,
+        });
         let input = launcher
             .arg(operands.input, problem.elements.lhs)
             .gathered(problem.input_projection())
@@ -141,6 +167,9 @@ impl ConvBinding {
                 .runtime_map(problem.phased_tap_strides().collect(), Vec::new()),
             out: out.arg(),
             bias: bias.map(|bias| bias.arg()),
+            out_lines,
+            input_lines,
+            epilogue,
         })
     }
 }

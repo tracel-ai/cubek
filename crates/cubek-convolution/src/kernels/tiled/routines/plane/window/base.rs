@@ -4,7 +4,7 @@ use super::deal::{AcrossCounts, PlaneDeal};
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
-    ConvBinding, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem,
+    epilogue_width, ConvBinding, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem,
     ConvRoutine, ConvStaging,
 };
 use core::num::NonZeroUsize;
@@ -278,9 +278,27 @@ impl ConvRoutine for PlaneWindowConvRoutine {
             rhs,
             out,
             bias,
+            out_lines,
+            input_lines,
+            epilogue,
         } = binding;
         let placement = &blueprint.placement;
         let space = placement.partitioning.space();
+        let block_columns = blueprint.microkernel.settings.columns.get();
+        // The epilogue reads lines no wider than a unit's block, so no two units touch one line.
+        let epilogue_width =
+            epilogue_width(block_columns, placement.widths.lhs, epilogue.is_some());
+        let flags = epilogue.as_ref().map(|epilogue| epilogue.epilogue);
+        let (epilogue_bias, gate, scale, rows, channels) = match epilogue {
+            Some(epilogue) => (
+                epilogue.bias,
+                epilogue.gate,
+                epilogue.scale,
+                epilogue.rows,
+                epilogue.channels,
+            ),
+            None => (None, None, 1.0, 0, 0),
+        };
         let mut extents = SequenceArg::new();
         for &dimension in &blueprint.bounded {
             extents.push(space.extent(dimension));
@@ -293,14 +311,25 @@ impl ConvRoutine for PlaneWindowConvRoutine {
                 launcher.client(),
                 launcher.cube_count(),
                 launcher.cube_dim(),
+                epilogue_width,
                 input,
                 rhs,
                 out,
                 bias.into(),
+                out_lines,
+                input_lines,
+                epilogue_bias.into(),
+                gate.into(),
+                scale,
+                rows,
+                channels,
                 launcher.partitioning_arg(),
                 blueprint.microkernel.software_matmul().split_edge(),
                 blueprint.bounded.clone(),
                 placement.bias.clone(),
+                flags,
+                blueprint.microkernel.rows,
+                block_columns / epilogue_width,
                 extents,
                 placement.elements,
             );

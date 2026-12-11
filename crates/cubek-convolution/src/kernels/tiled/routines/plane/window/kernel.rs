@@ -1,4 +1,7 @@
-use crate::kernels::tiled::{bias_tile, plane_bias_add_inside, wait_for_plane};
+use crate::kernels::tiled::{
+    B, ConvEpilogue, bias_tile, plane_bias_add_inside, plane_epilogue, plane_inside,
+    wait_for_plane,
+};
 use cubecl::tile::{Dimension, Partitioning, Region, SoftwareMatmul, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::plane::plane_window_microkernel;
@@ -17,20 +20,34 @@ use cubek_microkernel::matmul::plane::plane_window_microkernel;
 /// - `bias`: one value for each output channel, where the convolution has one.
 /// - `partitioning`: how the planes and units lay over the output.
 /// - `extents`: the extent of each `bounded` dimension.
+/// - `out_lines`, `epilogue_input`, `epilogue_bias`, `gate`: the output, the input, the bias and
+///   the gate as lines of `M` channels, read by the `epilogue` where there is one, over `rows`
+///   output rows a batch and `channels` channels.
 #[allow(
     clippy::extra_unused_type_parameters,
+    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
+pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float, M: Size>(
     input: &TileTensor<'_>,
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     bias: ComptimeOption<&TileTensor<'static>>,
+    out_lines: &mut Tensor<Vector<EO, M>>,
+    epilogue_input: &Tensor<Vector<EL, M>>,
+    epilogue_bias: ComptimeOption<&Tensor<Vector<EO, M>>>,
+    gate: ComptimeOption<&Tensor<Vector<EO, M>>>,
+    scale: f32,
+    rows: usize,
+    channels: usize,
     partitioning: Partitioning,
     #[comptime] block: SoftwareMatmul,
     #[comptime] bounded: Vec<Dimension>,
     #[comptime] bias_dimensions: Vec<Dimension>,
+    #[comptime] epilogue: Option<ConvEpilogue>,
+    #[comptime] unit_rows: usize,
+    #[comptime] epilogue_lines: usize,
     extents: Sequence<usize>,
     #[define(EA, EL, EO)] _elements: [ElemType; 3],
 ) {
@@ -50,6 +67,24 @@ pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
             bounded.clone(),
             &extents,
         );
+        if comptime!(epilogue.is_some()) {
+            if plane_inside(&plane, bounded.clone(), &extents) {
+                plane_epilogue::<EL, EO, M>(
+                    &plane,
+                    out_lines,
+                    epilogue_input,
+                    &epilogue_bias,
+                    &gate,
+                    scale,
+                    plane.origin(B) * rows,
+                    rows,
+                    channels,
+                    comptime!(epilogue.unwrap_or_default()),
+                    unit_rows,
+                    epilogue_lines,
+                );
+            }
+        }
     }
 }
 

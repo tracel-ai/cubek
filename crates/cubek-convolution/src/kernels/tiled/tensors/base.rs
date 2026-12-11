@@ -2,7 +2,8 @@ use super::ConvOperands;
 use super::axes;
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{
-    B, CO, ChannelAxis, ConvChannelOperands, ConvDecline, ConvGrouping, ConvProblem, ConvRoles,
+    B, CO, ChannelAxis, ConvActivation, ConvChannelOperands, ConvDecline, ConvEpilogueTensors,
+    ConvGrouping, ConvProblem, ConvRoles,
 };
 use crate::launch::{ConvolutionInputs, SpatialWindow};
 use cubecl::client::Client;
@@ -230,6 +231,7 @@ impl ConvTensors {
                 rhs,
                 out,
                 bias: None,
+                epilogue: None,
             },
             window: window.to_vec(),
             dtypes,
@@ -248,10 +250,24 @@ impl ConvTensors {
         let InputBinding::Normal(bias, element) = bias else {
             return Err(ConvDecline::Quantized.into());
         };
-        // The bias add reads its values along the output channels, which a depthwise forward
-        // does not have: its channels are the groups.
+        // A depthwise forward's channels are its groups, which the plane bias add does not read
+        // along: its bias joins the epilogue.
         if self.grouping.is_depthwise() {
-            return Err(ConvDecline::Depthwise.into());
+            if element != self.dtypes.acc_global {
+                return Err(ConvDecline::BiasElement.into());
+            }
+            let epilogue = self.operands.epilogue.clone().unwrap_or(ConvEpilogueTensors {
+                bias: None,
+                gate: None,
+                activation: ConvActivation::Identity,
+                residual: false,
+                scale: 1.0,
+                round_to_element: false,
+            });
+            return self.with_epilogue(ConvEpilogueTensors {
+                bias: Some(bias),
+                ..epilogue
+            });
         }
         let problem = self.problem();
         if bias.shape.len() != 1 || bias.shape[0] != problem.group_count * problem.out_channel_count
@@ -269,5 +285,61 @@ impl ConvTensors {
             },
             ..self
         })
+    }
+}
+
+impl ConvTensors {
+    /// These tensors with `epilogue` applied to each cell of the output after its sum.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvDecline::EpilogueProblem`] for a convolution other than a dense per-channel forward
+    /// over one spatial dim at stride 1 (a residual also needs the output to have the input's
+    /// rows), [`ConvDecline::EpilogueOperands`] for a bias or a gate of another shape.
+    pub fn with_epilogue(self, epilogue: ConvEpilogueTensors) -> Result<Self, Decline> {
+        let problem = self.problem();
+        let one_dim = self.window.len() == 1 && self.window[0].stride == 1;
+        let dense = |binding: &TensorBinding| {
+            let mut stride = 1;
+            (binding.shape.iter().zip(binding.strides.iter()).rev()).all(|(&extent, &step)| {
+                let fits = extent == 1 || step == stride;
+                stride *= extent;
+                fits
+            })
+        };
+        let spatial = problem.spatial.first();
+        let same_rows = spatial.is_some_and(|dim| dim.gathered_cells == dim.out_cells);
+        let fits = self.operation == ConvolutionOperation::Forward
+            && self.grouping.is_depthwise()
+            && one_dim
+            && dense(&self.operands.input)
+            && dense(&self.operands.out)
+            && (!epilogue.residual || same_rows);
+        if !fits {
+            return Err(ConvDecline::EpilogueProblem.into());
+        }
+        let channels = problem.group_count;
+        let bias_fits = (epilogue.bias.as_ref())
+            .is_none_or(|bias| bias.shape[..] == [channels] && bias.strides[..] == [1]);
+        let out = &self.operands.out;
+        let gate_fits = (epilogue.gate.as_ref()).is_none_or(|gate| {
+            gate.shape.iter().product::<usize>() == out.shape.iter().product::<usize>()
+                && dense(gate)
+        });
+        if !bias_fits || !gate_fits {
+            return Err(ConvDecline::EpilogueOperands.into());
+        }
+        Ok(Self {
+            operands: ConvOperands {
+                epilogue: Some(epilogue),
+                ..self.operands
+            },
+            ..self
+        })
+    }
+
+    /// The epilogue these tensors carry, where they carry one.
+    pub fn epilogue(&self) -> Option<&ConvEpilogueTensors> {
+        self.operands.epilogue.as_ref()
     }
 }
