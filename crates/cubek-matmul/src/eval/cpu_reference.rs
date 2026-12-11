@@ -94,13 +94,15 @@ where
 impl From<MatmulSetupError> for KernelResultError {
     fn from(error: MatmulSetupError) -> Self {
         match error {
-            #[cfg(feature = "tiled")]
             MatmulSetupError::Broken(decline) => Self::Refused(decline),
             MatmulSetupError::Unavailable(_) => Self::Refused(Decline::Unserved {
                 why: "matmul strategy unavailable on this device",
             }),
             MatmulSetupError::InvalidConfig(_) => Self::Refused(Decline::Unserved {
                 why: "matmul configuration declined for this problem",
+            }),
+            MatmulSetupError::Vectorization(_) => Self::Refused(Decline::Unserved {
+                why: "matmul vectorization declined for this problem",
             }),
             other => Self::NotRun(format!("Test did not run: {other}")),
         }

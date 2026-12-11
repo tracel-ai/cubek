@@ -7,16 +7,12 @@ mod layout;
 mod operation;
 mod routine;
 
+pub use crate::layout::stored::StoredValues;
 pub use cubecl::tile::{
     Dimension,
     layout::{StorageLevels, StoragePartitioning},
 };
-pub use cubek_std_reexports::StoredValues;
 pub use error::StorageError;
 pub use layout::StoredLayout;
 pub use operation::{Relayout, RelayoutStrategy};
 pub use routine::CubeRelayoutRoutineSettings;
-
-mod cubek_std_reexports {
-    pub use crate::layout::stored::StoredValues;
-}

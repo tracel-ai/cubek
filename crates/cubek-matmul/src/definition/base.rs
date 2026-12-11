@@ -94,16 +94,11 @@ impl MatmulProblem {
 
         lhs_padded
             .zip(rhs_padded)
-            .map(|(l, r)| {
-                if l == r {
-                    Some(l)
-                } else if l == 1 {
-                    Some(r)
-                } else if r == 1 {
-                    Some(l)
-                } else {
-                    None
-                }
+            .map(|(l, r)| match (l, r) {
+                (l, r) if l == r => Some(l),
+                (1, r) => Some(r),
+                (l, 1) => Some(l),
+                _ => None,
             })
             .collect()
     }

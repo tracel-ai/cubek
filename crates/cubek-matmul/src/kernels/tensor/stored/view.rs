@@ -3,7 +3,7 @@
 use super::super::PlainTensor;
 use super::base::{
     PACKED_BATCH_UNREAD, PACKED_STACK_UNREAD, PackedStack, RowWindow, StoredRead, StoredRepr,
-    StoredTensor, StoredTiles,
+    StoredTensor, StoredTiles, matrix_of, packed_ref,
 };
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::Dimension;
@@ -17,12 +17,7 @@ use cubek_std::matmul_dimensions::{EXPERT, K};
 
 /// No slab splits a read, a scale block or a word of block scales; in tile order each slab is whole
 /// strips (rows of tiles).
-pub(super) fn slabs_are_whole(
-    operand: &Operand,
-    along: Dimension,
-    extent: usize,
-    slabs: usize,
-) -> bool {
+pub fn slabs_are_whole(operand: &Operand, along: Dimension, extent: usize, slabs: usize) -> bool {
     if slabs == 0 || !extent.is_multiple_of(slabs) {
         return false;
     }
@@ -53,293 +48,276 @@ fn stated_by_slab(
     }
 }
 
-impl StoredTensor {
-    /// This matrix read as `slabs` matrices laid end to end along `along`, each its extent there
-    /// divided by `slabs`.
-    ///
-    /// # Errors
-    ///
-    /// [`PACKED_STACK_UNREAD`].
-    pub fn stacked(self, slabs: usize, along: Dimension) -> Result<Self, Decline> {
-        let StoredRead::Blocks(operand) = self.read() else {
-            return Err(PACKED_STACK_UNREAD);
-        };
-        let extent = self.matrix_extent(along);
-        if !slabs_are_whole(&operand, along, extent, slabs) {
-            return Err(PACKED_STACK_UNREAD);
-        }
-        let slab = extent / slabs;
-        let StoredRepr::Packed(mut packed) = self.repr else {
-            return Err(PACKED_STACK_UNREAD);
-        };
-        packed.matrix = packed
-            .matrix
-            .map(|(dimension, extent)| (dimension, if dimension == along { slab } else { extent }));
-        packed.stack = Some(PackedStack::Slabs { slabs, along });
-        Ok(Self {
-            repr: StoredRepr::Packed(packed),
-        })
+/// Reads `tensor` as `slabs` matrices laid end to end along `along`.
+pub fn stacked(
+    tensor: StoredTensor,
+    slabs: usize,
+    along: Dimension,
+) -> Result<StoredTensor, Decline> {
+    let StoredRead::Blocks(operand) = tensor.read() else {
+        return Err(PACKED_STACK_UNREAD);
+    };
+    let extent = tensor.matrix_extent(along);
+    if !slabs_are_whole(&operand, along, extent, slabs) {
+        return Err(PACKED_STACK_UNREAD);
     }
+    let slab = extent / slabs;
+    let StoredRepr::Packed(mut packed) = tensor.repr else {
+        return Err(PACKED_STACK_UNREAD);
+    };
+    packed.matrix = packed
+        .matrix
+        .map(|(dimension, extent)| (dimension, if dimension == along { slab } else { extent }));
+    packed.stack = Some(PackedStack::Slabs { slabs, along });
+    Ok(StoredTensor {
+        repr: StoredRepr::Packed(packed),
+    })
+}
 
-    /// This matrix read as `batches` matrices laid end to end along its rows, each its rows divided
-    /// by `batches`.
-    ///
-    /// # Errors
-    ///
-    /// [`PACKED_BATCH_UNREAD`].
-    pub fn batched(self, batches: usize, dimension: Dimension) -> Result<Self, Decline> {
-        let StoredRepr::Packed(mut packed) = self.repr else {
-            return Err(PACKED_BATCH_UNREAD);
-        };
-        let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
-        let rows = extent_of(packed.matrix, rows_dimension);
-        let unread = packed.tiles.is_some()
-            || packed.outer_scales.is_some()
-            || packed.stack.is_some()
-            || packed.window.is_some()
-            || batches == 0
-            || !rows.is_multiple_of(batches);
-        if unread {
-            return Err(PACKED_BATCH_UNREAD);
-        }
-        let pitch = rows / batches;
-        packed.matrix = packed
-            .matrix
-            .map(|(own, extent)| (own, if own == rows_dimension { pitch } else { extent }));
-        packed.stack = Some(PackedStack::Batch {
-            batches,
-            pitch,
-            dimension,
-        });
-        Ok(Self {
-            repr: StoredRepr::Packed(packed),
-        })
+/// Reads `tensor` as `batches` matrices laid end to end along its rows.
+pub fn batched(
+    tensor: StoredTensor,
+    batches: usize,
+    dimension: Dimension,
+) -> Result<StoredTensor, Decline> {
+    let StoredRepr::Packed(mut packed) = tensor.repr else {
+        return Err(PACKED_BATCH_UNREAD);
+    };
+    let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
+    let rows = extent_of(packed.matrix, rows_dimension);
+    let unread = packed.tiles.is_some()
+        || packed.outer_scales.is_some()
+        || packed.stack.is_some()
+        || packed.window.is_some()
+        || batches == 0
+        || !rows.is_multiple_of(batches);
+    if unread {
+        return Err(PACKED_BATCH_UNREAD);
     }
+    let pitch = rows / batches;
+    packed.matrix = packed
+        .matrix
+        .map(|(own, extent)| (own, if own == rows_dimension { pitch } else { extent }));
+    packed.stack = Some(PackedStack::Batch {
+        batches,
+        pitch,
+        dimension,
+    });
+    Ok(StoredTensor {
+        repr: StoredRepr::Packed(packed),
+    })
+}
 
-    /// This matrix's rows `at..at + count` read where they lie, of the dimension its words do not
-    /// run along.
-    ///
-    /// # Errors
-    ///
-    /// [`PACKED_BATCH_UNREAD`].
-    pub fn window(self, at: usize, count: usize) -> Result<Self, Decline> {
-        let StoredRepr::Packed(mut packed) = self.repr else {
-            return Err(PACKED_BATCH_UNREAD);
-        };
-        let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
-        let stored = extent_of(packed.matrix, rows_dimension);
-        let unread = packed.tiles.is_some()
-            || packed.outer_scales.is_some()
-            || matches!(packed.stack, Some(PackedStack::Slabs { .. }))
-            || packed.window.is_some()
-            || at.checked_add(count).is_none_or(|end| end > stored)
-            || i32::try_from(at).is_err();
-        if unread {
-            return Err(PACKED_BATCH_UNREAD);
-        }
-        packed.matrix = packed.matrix.map(|(dimension, extent)| {
-            (
-                dimension,
-                if dimension == rows_dimension {
-                    count
-                } else {
-                    extent
-                },
-            )
-        });
-        packed.window = Some(RowWindow { at, stored });
-        Ok(Self {
-            repr: StoredRepr::Packed(packed),
-        })
+/// Restricts `tensor` to rows `at..at + count` read where they lie.
+pub fn window(tensor: StoredTensor, at: usize, count: usize) -> Result<StoredTensor, Decline> {
+    let StoredRepr::Packed(mut packed) = tensor.repr else {
+        return Err(PACKED_BATCH_UNREAD);
+    };
+    let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
+    let stored = extent_of(packed.matrix, rows_dimension);
+    let unread = packed.tiles.is_some()
+        || packed.outer_scales.is_some()
+        || matches!(packed.stack, Some(PackedStack::Slabs { .. }))
+        || packed.window.is_some()
+        || at.checked_add(count).is_none_or(|end| end > stored)
+        || i32::try_from(at).is_err();
+    if unread {
+        return Err(PACKED_BATCH_UNREAD);
     }
-
-    /// This matrix with its dimension `from` named `to`: the same bytes, read by a kernel that
-    /// names the matrix's dimensions otherwise.
-    pub fn renamed(self, from: Dimension, to: Dimension) -> Self {
-        let rename = |dimension: Dimension| if dimension == from { to } else { dimension };
-        let repr = match self.repr {
-            StoredRepr::Float(values) => StoredRepr::Float(values),
-            StoredRepr::Scaled(mut scaled) => {
-                scaled.matrix = scaled
-                    .matrix
-                    .map(|(dimension, extent)| (rename(dimension), extent));
-                scaled.scaled_along = scaled.scaled_along.map(rename);
-                StoredRepr::Scaled(scaled)
-            }
-            StoredRepr::Packed(mut packed) => {
-                packed.lined = rename(packed.lined);
-                packed.tiles = packed.tiles.map(|tiles| StoredTiles {
-                    across: rename(tiles.across),
-                    ..tiles
-                });
-                packed.matrix = packed
-                    .matrix
-                    .map(|(dimension, extent)| (rename(dimension), extent));
-                packed.stack = packed.stack.map(|stack| match stack {
-                    PackedStack::Slabs { slabs, along } => PackedStack::Slabs {
-                        slabs,
-                        along: rename(along),
-                    },
-                    PackedStack::Batch {
-                        batches,
-                        pitch,
-                        dimension,
-                    } => PackedStack::Batch {
-                        batches,
-                        pitch,
-                        dimension: rename(dimension),
-                    },
-                });
-                StoredRepr::Packed(packed)
-            }
-        };
-        Self { repr }
-    }
-
-    /// The dims [`restated`](Self::restated) states dense rows of `rows` by `columns`, each with
-    /// its extent, `step` apart, in: one for each dimension of the block-split space, `(dimension,
-    /// extent, stride)`, coarsest first.
-    pub fn restated_dims(
-        &self,
-        rows: (Dimension, usize),
-        columns: (Dimension, usize),
-        step: usize,
-    ) -> Vec<(Dimension, usize, usize)> {
-        let mut dims = Vec::new();
-        for ((dimension, extent), dimension_step) in [(rows, step), (columns, 1)] {
-            let [(blocks, block_count), (inside, inside_count)] =
-                self.operand().dimensions(dimension, extent);
-            if block_count > 1 {
-                dims.push((blocks, block_count, inside_count * dimension_step));
-            }
-            dims.push((inside, inside_count, dimension_step));
-        }
-        dims
-    }
-
-    /// `tensor`, dense rows of `rows` by `columns`, restated over the dimensions each is in the
-    /// block-split space.
-    pub fn restated(
-        &self,
-        tensor: &PlainTensor,
-        rows: (Dimension, usize),
-        columns: (Dimension, usize),
-    ) -> (PlainTensor, Vec<Dimension>) {
-        let dense = tensor.as_rows(rows.1, columns.1);
-        let dims = self.restated_dims(rows, columns, dense.binding().strides[0]);
-        let meta = Metadata::new(
-            dims.iter()
-                .map(|&(_, extent, _)| extent)
-                .collect::<Vec<_>>(),
-            dims.iter()
-                .map(|&(_, _, stride)| stride)
-                .collect::<Vec<_>>(),
-        );
+    packed.matrix = packed.matrix.map(|(dimension, extent)| {
         (
-            dense.viewed(meta),
-            dims.iter().map(|&(dimension, _, _)| dimension).collect(),
+            dimension,
+            if dimension == rows_dimension {
+                count
+            } else {
+                extent
+            },
         )
+    });
+    packed.window = Some(RowWindow { at, stored });
+    Ok(StoredTensor {
+        repr: StoredRepr::Packed(packed),
+    })
+}
+
+/// Renames dimension `from` to `to` across `tensor`'s stored layout metadata.
+pub fn renamed(tensor: StoredTensor, from: Dimension, to: Dimension) -> StoredTensor {
+    let rename = |dimension: Dimension| if dimension == from { to } else { dimension };
+    let repr = match tensor.repr {
+        StoredRepr::Float(values) => StoredRepr::Float(values),
+        StoredRepr::Scaled(mut scaled) => {
+            scaled.matrix = scaled
+                .matrix
+                .map(|(dimension, extent)| (rename(dimension), extent));
+            scaled.scaled_along = scaled.scaled_along.map(rename);
+            StoredRepr::Scaled(scaled)
+        }
+        StoredRepr::Packed(mut packed) => {
+            packed.lined = rename(packed.lined);
+            packed.tiles = packed.tiles.map(|tiles| StoredTiles {
+                across: rename(tiles.across),
+                ..tiles
+            });
+            packed.matrix = packed
+                .matrix
+                .map(|(dimension, extent)| (rename(dimension), extent));
+            packed.stack = packed.stack.map(|stack| match stack {
+                PackedStack::Slabs { slabs, along } => PackedStack::Slabs {
+                    slabs,
+                    along: rename(along),
+                },
+                PackedStack::Batch {
+                    batches,
+                    pitch,
+                    dimension,
+                } => PackedStack::Batch {
+                    batches,
+                    pitch,
+                    dimension: rename(dimension),
+                },
+            });
+            StoredRepr::Packed(packed)
+        }
+    };
+    StoredTensor { repr }
+}
+
+/// Restates dense row-major dimensions in the block-split space of `tensor`.
+pub fn restated_dims(
+    tensor: &StoredTensor,
+    rows: (Dimension, usize),
+    columns: (Dimension, usize),
+    step: usize,
+) -> Vec<(Dimension, usize, usize)> {
+    let mut dims = Vec::new();
+    for ((dimension, extent), dimension_step) in [(rows, step), (columns, 1)] {
+        let [(blocks, block_count), (inside, inside_count)] =
+            tensor.operand().dimensions(dimension, extent);
+        if block_count > 1 {
+            dims.push((blocks, block_count, inside_count * dimension_step));
+        }
+        dims.push((inside, inside_count, dimension_step));
+    }
+    dims
+}
+
+/// Restates a dense `plain` tensor over the block-split dimensions of `tensor`.
+pub fn restated(
+    tensor: &StoredTensor,
+    plain: &PlainTensor,
+    rows: (Dimension, usize),
+    columns: (Dimension, usize),
+) -> (PlainTensor, Vec<Dimension>) {
+    let dense = plain.as_rows(rows.1, columns.1);
+    let dims = restated_dims(tensor, rows, columns, dense.binding().strides[0]);
+    let meta = Metadata::new(
+        dims.iter()
+            .map(|&(_, extent, _)| extent)
+            .collect::<Vec<_>>(),
+        dims.iter()
+            .map(|&(_, _, stride)| stride)
+            .collect::<Vec<_>>(),
+    );
+    (
+        dense.viewed(meta),
+        dims.iter().map(|&(dimension, _, _)| dimension).collect(),
+    )
+}
+
+pub fn stack_dimension(tensor: &StoredTensor) -> Option<Dimension> {
+    match packed_ref(tensor).stack {
+        Some(PackedStack::Slabs { .. }) => Some(EXPERT),
+        Some(PackedStack::Batch { dimension, .. }) => Some(dimension),
+        None => None,
     }
 }
 
-impl StoredTensor {
-    pub(super) fn stack_dimension(&self) -> Option<Dimension> {
-        match self.packed_ref().stack {
-            Some(PackedStack::Slabs { .. }) => Some(EXPERT),
-            Some(PackedStack::Batch { dimension, .. }) => Some(dimension),
-            None => None,
+pub fn stack_dim(tensor: &StoredTensor) -> AxesBuilder {
+    match stack_dimension(tensor) {
+        Some(dimension) => Projection::axes().axis(PhysicalAxisMap::of(dimension)),
+        None => Projection::axes(),
+    }
+}
+
+pub fn stacked_dimensions(
+    tensor: &StoredTensor,
+    dimensions: &[Dimension],
+) -> impl Iterator<Item = Dimension> {
+    stack_dimension(tensor)
+        .into_iter()
+        .chain(dimensions.iter().copied())
+}
+
+pub fn values_in_tiles(tensor: &StoredTensor, order: TileOrder, words_per_load: usize) -> Metadata {
+    let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
+    stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
+        Some(order.kernel_values_read(k, (across, rows), words_per_load))
+    })
+    .expect("tile order states the values of any matrix it stores")
+}
+
+pub fn scales_in_tiles(tensor: &StoredTensor, rows_a_read: usize) -> Option<Metadata> {
+    let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
+    let order = packed_ref(tensor).tiles?.order;
+    stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
+        order.kernel_scales_read(k, (across, rows), rows_a_read)
+    })
+}
+
+pub fn per_slab(tensor: &StoredTensor, binding: TensorBinding) -> TensorBinding {
+    let packed = packed_ref(tensor);
+    let (count, step) = match packed.stack {
+        None => return binding,
+        Some(PackedStack::Slabs { slabs, along }) => {
+            let dim = usize::from(along == packed.lined);
+            (slabs, binding.shape[dim] * binding.strides[dim])
         }
+        Some(PackedStack::Batch { batches, pitch, .. }) => (batches, pitch * binding.strides[0]),
+    };
+    let lead = |first: usize, dims: &[usize]| [&[first][..], dims].concat();
+    TensorBinding {
+        shape: lead(count, &binding.shape).into(),
+        strides: lead(step, &binding.strides).into(),
+        ..binding
     }
+}
 
-    pub(super) fn stack_dim(&self) -> AxesBuilder {
-        match self.stack_dimension() {
-            Some(dimension) => Projection::axes().axis(PhysicalAxisMap::of(dimension)),
-            None => Projection::axes(),
-        }
-    }
+pub fn rows_dimension(tensor: &StoredTensor) -> Dimension {
+    other_dimension(tensor, packed_ref(tensor).lined)
+}
 
-    pub(super) fn stacked_dimensions(
-        &self,
-        dimensions: &[Dimension],
-    ) -> impl Iterator<Item = Dimension> {
-        self.stack_dimension()
-            .into_iter()
-            .chain(dimensions.iter().copied())
-    }
-
-    pub(super) fn values_in_tiles(&self, order: TileOrder, words_per_load: usize) -> Metadata {
-        let (k, across) = (self.matrix_extent(K), self.other_dimension(K));
-        stated_by_slab(self.slabs(), self.matrix_extent(across), |rows| {
-            Some(order.kernel_values_read(k, (across, rows), words_per_load))
+pub fn stored_rows(tensor: &StoredTensor) -> usize {
+    packed_ref(tensor)
+        .window
+        .map_or(tensor.matrix_extent(rows_dimension(tensor)), |window| {
+            window.stored
         })
-        .expect("tile order states the values of any matrix it stores")
-    }
+}
 
-    pub(super) fn scales_in_tiles(&self, rows_a_read: usize) -> Option<Metadata> {
-        let (k, across) = (self.matrix_extent(K), self.other_dimension(K));
-        let order = self.packed_ref().tiles?.order;
-        stated_by_slab(self.slabs(), self.matrix_extent(across), |rows| {
-            order.kernel_scales_read(k, (across, rows), rows_a_read)
-        })
+pub fn rows_dim(tensor: &StoredTensor, rows_along: Dimension) -> PhysicalAxisMap {
+    match packed_ref(tensor).window {
+        Some(_) => dim(tensor, rows_along).shifted(Offset::Dynamic),
+        None => dim(tensor, rows_along),
     }
+}
 
-    pub(super) fn per_slab(&self, binding: TensorBinding) -> TensorBinding {
-        let packed = self.packed_ref();
-        let (count, step) = match packed.stack {
-            None => return binding,
-            Some(PackedStack::Slabs { slabs, along }) => {
-                let dim = usize::from(along == packed.lined);
-                (slabs, binding.shape[dim] * binding.strides[dim])
-            }
-            Some(PackedStack::Batch { batches, pitch, .. }) => {
-                (batches, pitch * binding.strides[0])
-            }
-        };
-        let lead = |first: usize, dims: &[usize]| [&[first][..], dims].concat();
-        TensorBinding {
-            shape: lead(count, &binding.shape).into(),
-            strides: lead(step, &binding.strides).into(),
-            ..binding
-        }
-    }
+pub fn runtime_offsets(tensor: &StoredTensor) -> Vec<i32> {
+    packed_ref(tensor)
+        .window
+        .map(|window| vec![i32::try_from(window.at).expect("a window's start fits an i32")])
+        .unwrap_or_default()
+}
 
-    pub(super) fn rows_dimension(&self) -> Dimension {
-        self.other_dimension(self.packed_ref().lined)
-    }
+pub fn other_dimension(tensor: &StoredTensor, dimension: Dimension) -> Dimension {
+    other_dimension_of(matrix_of(tensor), dimension)
+}
 
-    pub(super) fn stored_rows(&self) -> usize {
-        self.packed_ref()
-            .window
-            .map_or(self.matrix_extent(self.rows_dimension()), |window| {
-                window.stored
-            })
-    }
-
-    pub(super) fn rows_dim(&self, rows_along: Dimension) -> PhysicalAxisMap {
-        match self.packed_ref().window {
-            Some(_) => self.dim(rows_along).shifted(Offset::Dynamic),
-            None => self.dim(rows_along),
-        }
-    }
-
-    pub(super) fn runtime_offsets(&self) -> Vec<i32> {
-        self.packed_ref()
-            .window
-            .map(|window| vec![i32::try_from(window.at).expect("a window's start fits an i32")])
-            .unwrap_or_default()
-    }
-
-    pub(super) fn other_dimension(&self, dimension: Dimension) -> Dimension {
-        other_dimension_of(self.matrix(), dimension)
-    }
-
-    pub(super) fn dim(&self, dimension: Dimension) -> PhysicalAxisMap {
-        PhysicalAxisMap::split(
-            &self
-                .operand()
-                .dimensions(dimension, self.matrix_extent(dimension)),
-        )
-    }
+pub fn dim(tensor: &StoredTensor, dimension: Dimension) -> PhysicalAxisMap {
+    PhysicalAxisMap::split(
+        &tensor
+            .operand()
+            .dimensions(dimension, tensor.matrix_extent(dimension)),
+    )
 }
 
 fn other_dimension_of(matrix: [(Dimension, usize); 2], dimension: Dimension) -> Dimension {
@@ -470,7 +448,7 @@ mod tests {
         let stack = matrix(Some(tiles())).stacked(3, N).expect("whole strips");
         let whole = order.kernel_values_read(DEPTH, (N, ROWS), 4);
         assert_eq!(
-            Some(stack.values_in_tiles(order, 4)),
+            Some(values_in_tiles(&stack, order, 4)),
             TileOrder::stacked(&whole, 3)
         );
     }
@@ -479,7 +457,7 @@ mod tests {
     fn one_matrix_states_its_values_whole() {
         let order = in_tiles().1;
         assert_eq!(
-            matrix(Some(tiles())).values_in_tiles(order, 4),
+            values_in_tiles(&matrix(Some(tiles())), order, 4),
             order.kernel_values_read(DEPTH, (N, ROWS), 4)
         );
     }
@@ -491,12 +469,12 @@ mod tests {
         let whole = order
             .kernel_scales_read(DEPTH, (N, ROWS), 1)
             .expect("scales in tiles");
-        assert_eq!(stack.scales_in_tiles(1), TileOrder::stacked(&whole, 3));
+        assert_eq!(scales_in_tiles(&stack, 1), TileOrder::stacked(&whole, 3));
     }
 
     #[test]
     fn scales_in_rows_are_stated_in_no_tiles() {
-        assert_eq!(matrix(None).scales_in_tiles(1), None);
+        assert_eq!(scales_in_tiles(&matrix(None), 1), None);
     }
 
     #[test]

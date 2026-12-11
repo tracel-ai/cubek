@@ -1,12 +1,13 @@
 //! Caller-owned scratch workspace and lossy reading descriptors for dense matmul launches.
 
+use cubecl::client::Client;
 use cubecl::server::Handle;
 use serde::{Deserialize, Serialize};
 
 /// Caller-explicit control over lossy input rounding during matmul contraction.
 ///
-/// Replaces process-global TF32 configuration inside routine `prepare` so preparation is pure
-/// and autotune keys distinguish exact vs. TF32-rounded runs.
+/// Carried explicitly on problems and tune keys so preparation is pure and autotune keys
+/// distinguish exact vs. TF32-rounded runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MatmulReading {
     /// Read operand values without lossy rounding.
@@ -62,13 +63,6 @@ impl MatmulWorkspaceCapacity {
         }
     }
 
-    /// Unbounded aligned capacity used internally when probing required workspace sizes.
-    pub(crate) const UNBOUNDED: Self = Self {
-        partials_bytes: u64::MAX,
-        arrivals_bytes: u64::MAX,
-        partials_start_bytes: 0,
-    };
-
     /// Whether this capacity holds at least `required` bytes in both buffers.
     pub const fn fits(self, required: MatmulWorkspaceBytes) -> bool {
         self.partials_bytes >= required.partials_bytes
@@ -76,10 +70,19 @@ impl MatmulWorkspaceCapacity {
     }
 }
 
+impl MatmulWorkspaceCapacity {
+    /// Unbounded aligned capacity used internally when probing required workspace sizes.
+    pub(crate) const UNBOUNDED: Self = Self {
+        partials_bytes: u64::MAX,
+        arrivals_bytes: u64::MAX,
+        partials_start_bytes: 0,
+    };
+}
+
 /// Caller-owned scratch buffers for last-arrival matmul launches.
 ///
-/// Sized up front via `MatmulWorkspace::bytes_for` so the routine performs zero per-launch GPU
-/// allocations.
+/// Sized up front via [`Matmul::workspace_bytes`](crate::Matmul::workspace_bytes) so the routine
+/// performs zero per-launch GPU allocations.
 ///
 /// # Assumptions
 ///
@@ -97,6 +100,23 @@ pub struct MatmulWorkspace {
 }
 
 impl MatmulWorkspace {
+    /// Allocates a [`MatmulWorkspace`] on `client` holding at least `bytes`, with `arrivals`
+    /// initialized to zero.
+    ///
+    /// # Panics
+    ///
+    /// If `bytes.partials_bytes` or `bytes.arrivals_bytes` exceeds `usize::MAX`.
+    pub fn allocate(client: &Client, bytes: MatmulWorkspaceBytes) -> Self {
+        let partials_len = usize::try_from(bytes.partials_bytes.max(4))
+            .expect("workspace partials bytes fit in usize");
+        let arrivals_len = usize::try_from(bytes.arrivals_bytes.max(4))
+            .expect("workspace arrivals bytes fit in usize");
+        let partials = client.empty(partials_len);
+        let zeros = vec![0u8; arrivals_len];
+        let arrivals = client.create_from_slice(&zeros);
+        Self { partials, arrivals }
+    }
+
     /// Capacity facts read by routine preparation.
     pub fn capacity(&self) -> MatmulWorkspaceCapacity {
         let partials_binding = self.partials.clone().binding();

@@ -141,122 +141,233 @@ impl MatmulCandidate {
     /// Lists the candidates competing in `race` on `hw`.
     pub fn list_for(hw: &Hardware, race: MatmulRace) -> Vec<Self> {
         match race {
-            MatmulRace::FewRows => {
-                let mut float = Vec::new();
-                float.extend(
-                    PlaneShuffleMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    CubeShuffleMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    UnitWholeKMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    UnitRegistersMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
+            MatmulRace::FewRows => Self::list_few_rows(hw),
+            MatmulRace::ManyRows => Self::list_many_rows(hw),
+            MatmulRace::BlockScaled => Self::list_block_scaled(hw),
+            MatmulRace::FewRowsBlockScaled => Self::list_few_rows_block_scaled(hw),
+        }
+    }
 
-                let mut packed = Vec::new();
-                packed.extend(
-                    PlaneShuffleMatmulRoutine::packed_settings()
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                packed.extend(
-                    CubeShuffleMatmulRoutine::packed_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                packed.extend(
-                    CubeStagedMatmulRoutine::packed_one_step_settings()
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                Self::merge_groups(hw, float, packed)
-            }
-            MatmulRace::ManyRows => {
-                let mut float = Vec::new();
-                float.extend(
-                    CubeStagedMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    CubeStagedFillerMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    CubeStagedTmaStoredMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    CubeStagedWgmmaMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    HypercubeLastArrivalMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                float.extend(
-                    UnitRegistersMatmulRoutine::settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
+    /// Routine settings this candidate runs.
+    pub fn settings(&self) -> MatmulRoutineSettings {
+        self.settings
+    }
 
-                let mut packed = Vec::new();
-                packed.extend(
-                    CubeStagedMatmulRoutine::packed_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                packed.extend(
-                    CubeStagedFillerMatmulRoutine::packed_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                packed.extend(
-                    HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                Self::merge_groups(hw, float, packed)
-            }
-            MatmulRace::BlockScaled => {
-                let mut packed = Vec::new();
-                packed.extend(
-                    CubeStagedMatmulRoutine::block_scaled_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                packed.extend(
-                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                );
-                Self::merge_groups(hw, Vec::new(), packed)
-            }
-            MatmulRace::FewRowsBlockScaled => {
-                let mut candidates = Self::list_for(hw, MatmulRace::FewRows);
-                for candidate in Self::list_for(hw, MatmulRace::BlockScaled) {
-                    if !candidates.iter().any(|c| c.settings == candidate.settings) {
-                        candidates.push(candidate);
-                    }
-                }
-                candidates
+    /// Input kinds this candidate is listed for.
+    pub fn group(&self) -> CandidateGroup {
+        self.group
+    }
+
+    /// Human-readable candidate name (matches `settings.to_string()`).
+    pub fn name(&self) -> String {
+        self.settings.to_string()
+    }
+
+    /// Pure preparation for `key`, returning `None` if this candidate's group or routine declines.
+    ///
+    /// # Guarantees
+    ///
+    /// - Touches no GPU handle and performs no allocations on the device.
+    pub fn prepare(&self, key: &MatmulKey) -> Option<MatmulPrepared> {
+        self.group.admits(key.is_packed()).ok()?;
+        let problem = key.to_problem(&self.hw)?;
+        MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()
+    }
+
+    /// Cost estimate for `key`, returning `None` if this candidate declines `key`.
+    pub fn estimate(&self, key: &MatmulKey) -> Option<KernelEstimate> {
+        self.group.admits(key.is_packed()).ok()?;
+        let problem = key.to_problem(&self.hw)?;
+        let prepared = MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()?;
+        Some(prepared.estimate(&problem))
+    }
+
+    /// Prepares and launches this candidate on `tensors`, returning structured [`Decline`] errors.
+    ///
+    /// # Assumptions
+    ///
+    /// - `tensors` lives on a client matching this candidate's [`Hardware`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if this candidate's [`CandidateGroup`] does not admit the operands'
+    /// kind or if the underlying routine declines or fails descriptor binding.
+    pub fn launch(&self, tensors: &MatmulTensors) -> Result<(), Decline> {
+        let is_packed =
+            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
+        self.group.admits(is_packed)?;
+        MatmulSettingLauncher::launch(&self.hw, tensors, self.settings)
+    }
+
+    /// Prepares this candidate for a caller-bound sink over `tensors`.
+    ///
+    /// # Errors
+    ///
+    /// As [`launch`](Self::launch).
+    pub fn prepare_sink(&self, tensors: MatmulTensors<Geometry>) -> Result<MatmulSink, Decline> {
+        let is_packed =
+            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
+        self.group.admits(is_packed)?;
+        MatmulSink::prepare(&self.hw, tensors, self.settings)
+    }
+
+    /// Decodes a packed `lhs` first and launches this packed candidate against the remaining
+    /// packed `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Checks both operands before decoding so a non-packed `lhs` or `rhs` (including float or
+    ///   contraction-constant scaled FP8) declines immediately without launching a wasted GPU
+    ///   decode kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if either operand is not packed under block scales, if decoding `lhs`
+    /// fails, or if the underlying packed routine declines the decoded tensors.
+    pub fn launch_activation_decoded(
+        &self,
+        tensors: &MatmulTensors,
+        dequantizer: &dyn TensorDequantizer,
+    ) -> Result<(), Decline> {
+        if !matches!(tensors.lhs().read(), StoredRead::Blocks(_))
+            || !matches!(tensors.rhs().read(), StoredRead::Blocks(_))
+        {
+            return Err(ACTIVATION_DECODE_UNNECESSARY);
+        }
+        self.group.admits(true)?;
+        let out_elem = tensors.out().elem();
+        let decoded_lhs = decode_operand(
+            &self.hw,
+            tensors.client(),
+            tensors.lhs(),
+            out_elem,
+            MatmulOperand::Lhs,
+            dequantizer,
+        )?;
+        let rows_kind = MatmulSettingLauncher::rows_kind(self.settings);
+        let decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
+        MatmulSettingLauncher::launch(&self.hw, &decoded_tensors, self.settings)
+    }
+}
+
+impl MatmulCandidate {
+    fn list_few_rows(hw: &Hardware) -> Vec<Self> {
+        let mut float = Vec::new();
+        float.extend(
+            PlaneShuffleMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            CubeShuffleMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            UnitWholeKMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            UnitRegistersMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+
+        let mut packed = Vec::new();
+        packed.extend(
+            PlaneShuffleMatmulRoutine::packed_settings()
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeShuffleMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedMatmulRoutine::packed_one_step_settings()
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        Self::merge_groups(hw, float, packed)
+    }
+
+    fn list_many_rows(hw: &Hardware) -> Vec<Self> {
+        let mut float = Vec::new();
+        float.extend(
+            CubeStagedMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            CubeStagedFillerMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            CubeStagedTmaStoredMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            CubeStagedWgmmaMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            HypercubeLastArrivalMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
+            UnitRegistersMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+
+        let mut packed = Vec::new();
+        packed.extend(
+            CubeStagedMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedFillerMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        Self::merge_groups(hw, float, packed)
+    }
+
+    fn list_block_scaled(hw: &Hardware) -> Vec<Self> {
+        let mut packed = Vec::new();
+        packed.extend(
+            CubeStagedMatmulRoutine::block_scaled_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        Self::merge_groups(hw, Vec::new(), packed)
+    }
+
+    fn list_few_rows_block_scaled(hw: &Hardware) -> Vec<Self> {
+        let mut candidates = Self::list_few_rows(hw);
+        for candidate in Self::list_block_scaled(hw) {
+            if !candidates.iter().any(|c| c.settings == candidate.settings) {
+                candidates.push(candidate);
             }
         }
+        candidates
     }
 
     fn merge_groups(
@@ -288,80 +399,6 @@ impl MatmulCandidate {
             }
         }
         out
-    }
-
-    /// Routine settings this candidate runs.
-    pub fn settings(&self) -> MatmulRoutineSettings {
-        self.settings
-    }
-
-    /// Input kinds this candidate is listed for.
-    pub fn group(&self) -> CandidateGroup {
-        self.group
-    }
-
-    /// Human-readable candidate name (matches `settings.to_string()`).
-    pub fn name(&self) -> String {
-        self.settings.to_string()
-    }
-
-    /// Pure preparation for `key`, returning `None` if this candidate's group or routine declines.
-    pub fn prepare(&self, key: &MatmulKey) -> Option<MatmulPrepared> {
-        self.group.admits(key.is_packed()).ok()?;
-        let problem = key.to_problem(&self.hw)?;
-        MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()
-    }
-
-    /// Cost estimate for `key`, returning `None` if this candidate declines `key`.
-    pub fn estimate(&self, key: &MatmulKey) -> Option<KernelEstimate> {
-        self.group.admits(key.is_packed()).ok()?;
-        let problem = key.to_problem(&self.hw)?;
-        let prepared = MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()?;
-        Some(prepared.estimate(&problem))
-    }
-
-    /// Prepares and launches this candidate on `tensors`, returning structured [`Decline`] errors.
-    pub fn launch(&self, tensors: &MatmulTensors) -> Result<(), Decline> {
-        let is_packed =
-            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
-        self.group.admits(is_packed)?;
-        MatmulSettingLauncher::launch(&self.hw, tensors, self.settings)
-    }
-
-    /// Prepares this candidate for a caller-bound sink over `tensors`.
-    pub fn prepare_sink(&self, tensors: MatmulTensors<Geometry>) -> Result<MatmulSink, Decline> {
-        let is_packed =
-            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
-        self.group.admits(is_packed)?;
-        MatmulSettingLauncher::prepare_sink(&self.hw, tensors, self.settings)
-    }
-
-    /// Decodes a packed `lhs` first and launches this packed candidate against the remaining
-    /// packed `rhs`.
-    ///
-    /// Checks both operands before decoding so a packed `lhs` beside a float `rhs` declines
-    /// immediately without launching a wasted GPU decode kernel.
-    pub fn launch_activation_decoded(
-        &self,
-        tensors: &MatmulTensors,
-        dequantizer: &dyn TensorDequantizer,
-    ) -> Result<(), Decline> {
-        if tensors.lhs().read() == StoredRead::Float || tensors.rhs().read() == StoredRead::Float {
-            return Err(ACTIVATION_DECODE_UNNECESSARY);
-        }
-        self.group.admits(true)?;
-        let out_elem = tensors.out().elem();
-        let decoded_lhs = decode_operand(
-            &self.hw,
-            tensors.client(),
-            tensors.lhs(),
-            out_elem,
-            MatmulOperand::Lhs,
-            dequantizer,
-        )?;
-        let rows_kind = MatmulSettingLauncher::rows_kind(self.settings);
-        let decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
-        MatmulSettingLauncher::launch(&self.hw, &decoded_tensors, self.settings)
     }
 }
 

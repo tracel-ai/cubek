@@ -65,7 +65,7 @@ pub struct MatmulRoutineProblem {
     /// The matrices the weight's columns hold: one, or two read in pairs, whose roles the space
     /// states along [`S`](cubek_std::matmul_dimensions::S), `n` then being one role's columns.
     pub roles: ColumnRoles,
-    /// Caller-explicit lossy input rounding mode (replaces global TF32 config inside `prepare`).
+    /// Caller-explicit lossy input rounding mode applied during contraction.
     pub reading: MatmulReading,
     /// Capacity of the caller-owned scratch workspace, when provided.
     pub workspace: Option<MatmulWorkspaceCapacity>,

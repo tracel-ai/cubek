@@ -88,7 +88,7 @@ impl MatmulRace {
         }
         let few = key
             .streamed_rows()
-            .is_some_and(|rows| rows <= QUANTIZED_FEW_ROWS);
+            .is_some_and(|rows| (1..=QUANTIZED_FEW_ROWS).contains(&rows));
         let block_scaled = Self::block_scaled_supported(hw, key);
         Some(match (few, block_scaled) {
             (true, true) => Self::FewRowsBlockScaled,

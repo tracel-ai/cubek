@@ -13,6 +13,11 @@ mod complex;
 pub use complex::{ComplexMatmulOptions, launch_c32_ref};
 
 /// Launches a matrix multiplication kernel via [`Matmul::execute_bindings`].
+///
+/// # Errors
+///
+/// Returns [`MatmulSetupError`] if the strategy declines or cannot configure the problem on
+/// `client`'s device.
 #[allow(clippy::result_large_err)]
 pub fn launch_ref(
     strategy: &Strategy,

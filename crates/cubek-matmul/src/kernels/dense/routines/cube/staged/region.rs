@@ -195,7 +195,9 @@ impl CubeStagedRegionMatmulRoutine {
         base::launch_through::<O, _>(tensors, binding, blueprint, grid);
         Ok(())
     }
+}
 
+impl CubeStagedRegionMatmulRoutine {
     /// Computes the output vector width for the region consumer's destination buffer: the widest
     /// device load admitted by `spec.output_alignment`, `spec.output_start_bytes`, one role's
     /// columns per cube box, and the total per-role column count `product.n`.

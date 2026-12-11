@@ -441,6 +441,27 @@ fn tiled_operands_whose_batches_do_not_broadcast_decline() {
 }
 
 #[test]
+fn tiled_zero_against_one_batch_broadcasts_to_zero() {
+    let tensors = MatmulTensors::new(
+        &client(),
+        StoredTensor::plain(zeros(&[0, 4, 8], F32)),
+        StoredTensor::plain(zeros(&[1, 8, 4], F32)),
+        MatmulRowsKind::Tiled,
+    )
+    .expect("zero batch broadcasts against singleton batch to zero");
+    assert_eq!(tensors.problem().batches, vec![0]);
+
+    let symmetric = MatmulTensors::new(
+        &client(),
+        StoredTensor::plain(zeros(&[1, 4, 8], F32)),
+        StoredTensor::plain(zeros(&[0, 8, 4], F32)),
+        MatmulRowsKind::Tiled,
+    )
+    .expect("singleton batch broadcasts against zero batch to zero");
+    assert_eq!(symmetric.problem().batches, vec![0]);
+}
+
+#[test]
 fn an_output_of_rows_that_do_not_merge_declines_for_every_row_whole() {
     let out = zeros(&[2, 4, 16], F32).viewed(Metadata::new(vec![2, 4, 16], vec![128, 16, 1]));
     let declined = MatmulTensors::writing_into(

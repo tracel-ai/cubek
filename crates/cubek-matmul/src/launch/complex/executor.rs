@@ -30,13 +30,13 @@ pub struct ComplexMatmulOptions {
 }
 
 /// Executes a `C32` complex matrix multiplication via four real `f32` matrix multiplications.
-pub(crate) struct ComplexMatmulExecutor;
+pub struct ComplexMatmulExecutor;
 
 impl ComplexMatmulExecutor {
     /// Validates `lhs`, `rhs`, and `out`, lowers the complex product to four real `f32` matmuls
     /// under `strategy`, and composes the result into `out`.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn execute(
+    pub fn execute(
         strategy: &Strategy,
         client: &Client,
         lhs: InputBinding,
@@ -187,6 +187,13 @@ impl ComplexMatmulExecutor {
 ///
 /// The output matrix shape must match the product, with NumPy-style batch
 /// broadcasting; output reshaping is not supported by this C32 entry point.
+///
+/// # Errors
+///
+/// Returns [`MatmulSetupError::InvalidConfig`] when any operand is quantized, storage-tiled,
+/// not `C32`, has rank below 2, has mismatched contraction/batch/output shapes, has out-of-bounds
+/// or overlapping output strides, or overflows element/stride arithmetic; returns a setup error
+/// from the underlying real `f32` matmul or complex extract/compose routine if preparation fails.
 #[allow(clippy::result_large_err)]
 pub fn launch_c32_ref(
     strategy: &Strategy,

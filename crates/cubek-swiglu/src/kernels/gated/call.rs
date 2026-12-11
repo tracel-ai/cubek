@@ -73,13 +73,13 @@ impl GatedProductCall {
             OperandMetadata {
                 meta: &lhs_meta,
                 kind: self.lhs.kind(),
-                elem: self.lhs.values().elem(),
+                elem: self.lhs.logical_elem(),
                 start_bytes: self.lhs.values().start_bytes(),
             },
             OperandMetadata {
                 meta: &rhs_meta,
                 kind: self.rhs.kind(),
-                elem: self.rhs.values().elem(),
+                elem: self.rhs.logical_elem(),
                 start_bytes: self.rhs.values().start_bytes(),
             },
             OperandLayout::Along(N),

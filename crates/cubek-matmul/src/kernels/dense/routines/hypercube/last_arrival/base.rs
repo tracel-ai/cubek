@@ -97,86 +97,6 @@ impl HypercubeLastArrivalMatmulRoutine {
         why: "the last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 
-    /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
-    /// that does not say how many workers it has.
-    fn cubes(
-        hw: &Hardware,
-        settings: &HypercubeLastArrivalMatmulRoutineSettings,
-    ) -> Result<NonZeroUsize, Decline> {
-        let workers = hw
-            .workers()
-            .and_then(|workers| NonZeroUsize::new(workers as usize))
-            .ok_or(Self::UNSIZED)?;
-        Ok(workers.saturating_mul(settings.cubes_per_worker))
-    }
-
-    /// `partitioning` with one cube's box stretched to its run of the line: the tiles' steps of
-    /// the walk, end to end, shared between `cubes`, the longest run as one tile's contraction.
-    /// The walk steps `K`, or its blocks in a block-split space, whose blocks a cube holds whole.
-    pub(crate) fn one_run(partitioning: &MatmulPartitioning, cubes: usize) -> MatmulPartitioning {
-        let space = partitioning.as_tile().space();
-        let (boxes_m, boxes_n) = partitioning.cubes();
-        let batches: usize = partitioning
-            .batch_dimensions()
-            .iter()
-            .map(|&dimension| space.extent(dimension))
-            .product();
-        let tiles = boxes_m * boxes_n * batches;
-        let walked = partitioning.dimensions_kind().walked();
-        let cube = partitioning.cube_space().space;
-        let depth = partitioning.stage().extent(walked);
-        let line = tiles * cube.extent(walked).div_ceil(depth);
-        let run = line.div_ceil(cubes) * depth;
-        let extents: Vec<(Dimension, usize)> = cube
-            .extents()
-            .map(|(dimension, extent)| match dimension == walked {
-                true => (dimension, run),
-                false => (dimension, extent),
-            })
-            .collect();
-        MatmulPartitioning::new(
-            partitioning.as_tile().clone(),
-            Space::new(&extents),
-            partitioning.batch_dimensions().to_vec(),
-            partitioning.rows_kind(),
-        )
-    }
-
-    /// Required scratch buffer sizes for `partitioning` over `problem` (and its optional block
-    /// split `blocks`).
-    fn required_workspace_bytes(
-        problem: &MatmulRoutineProblem,
-        blocks: Option<&MatmulBlocks>,
-        partitioning: &MatmulPartitioning,
-    ) -> MatmulWorkspaceBytes {
-        let output: Vec<Dimension> = match blocks {
-            None => vec![M, N],
-            Some(blocks) => blocks
-                .restated_dims(M, N, 1)
-                .into_iter()
-                .map(|(dimension, _, _)| dimension)
-                .collect(),
-        };
-        let dimensions: Vec<Dimension> = partitioning
-            .batch_dimensions()
-            .iter()
-            .copied()
-            .chain(output)
-            .collect();
-        let tile_part = partitioning.as_tile();
-        let slots_elems: u64 = tile_part
-            .arrival_slots(&dimensions)
-            .iter()
-            .fold(1u64, |acc, &extent| acc.saturating_mul(extent as u64));
-        let partials_bytes = slots_elems.saturating_mul(problem.sum().size() as u64);
-        let arrivals_bytes =
-            (tile_part.arrival_counters() as u64).saturating_mul(size_of::<u32>() as u64);
-        MatmulWorkspaceBytes {
-            partials_bytes,
-            arrivals_bytes,
-        }
-    }
-
     /// Workspace bytes required by `settings` on `hw` for `problem`, or `None` if `settings` does
     /// not admit `problem` (even with an unbounded workspace).
     pub fn workspace_bytes(
@@ -216,6 +136,117 @@ impl HypercubeLastArrivalMatmulRoutine {
         max
     }
 
+    /// The settings a product against a packed input races on `hw`: each box the units' cube
+    /// staged routine races against one ([`CubeStagedMatmulRoutine::packed_settings`]) whose
+    /// planes each drain their own tile, which is what a hypercube's cubes run, at one, two and
+    /// four cubes a worker. None where the routine's own list is empty: on a
+    /// device whose cubes do not meet within a launch, or that reports no workers.
+    pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+        if HypercubeLastArrivalMatmulRoutine::settings(hw).is_empty() {
+            return Vec::new();
+        }
+        CubeStagedMatmulRoutine::packed_settings(hw)
+            .into_iter()
+            .map(|settings| settings.microkernel)
+            .filter(|cube| cube.planes_along_k == NonZeroUsize::MIN)
+            .flat_map(|cube| {
+                Self::PACKED_CUBES_PER_WORKER.map(|cubes| {
+                    HypercubeLastArrivalMatmulRoutineSettings {
+                        microkernel: HypercubeStagedMicrokernelSettings { cube },
+                        cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+impl HypercubeLastArrivalMatmulRoutine {
+    /// `partitioning` with one cube's box stretched to its run of the line: the tiles' steps of
+    /// the walk, end to end, shared between `cubes`, the longest run as one tile's contraction.
+    /// The walk steps `K`, or its blocks in a block-split space, whose blocks a cube holds whole.
+    pub(crate) fn one_run(partitioning: &MatmulPartitioning, cubes: usize) -> MatmulPartitioning {
+        let space = partitioning.as_tile().space();
+        let (boxes_m, boxes_n) = partitioning.cubes();
+        let batches: usize = partitioning
+            .batch_dimensions()
+            .iter()
+            .map(|&dimension| space.extent(dimension))
+            .product();
+        let tiles = boxes_m * boxes_n * batches;
+        let walked = partitioning.dimensions_kind().walked();
+        let cube = partitioning.cube_space().space;
+        let depth = partitioning.stage().extent(walked);
+        let line = tiles * cube.extent(walked).div_ceil(depth);
+        let run = line.div_ceil(cubes) * depth;
+        let extents: Vec<(Dimension, usize)> = cube
+            .extents()
+            .map(|(dimension, extent)| match dimension == walked {
+                true => (dimension, run),
+                false => (dimension, extent),
+            })
+            .collect();
+        MatmulPartitioning::new(
+            partitioning.as_tile().clone(),
+            Space::new(&extents),
+            partitioning.batch_dimensions().to_vec(),
+            partitioning.rows_kind(),
+        )
+    }
+}
+
+impl HypercubeLastArrivalMatmulRoutine {
+    /// Cubes a worker the settings against a packed input race.
+    const PACKED_CUBES_PER_WORKER: [usize; 3] = [1, 2, 4];
+
+    /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
+    /// that does not say how many workers it has.
+    fn cubes(
+        hw: &Hardware,
+        settings: &HypercubeLastArrivalMatmulRoutineSettings,
+    ) -> Result<NonZeroUsize, Decline> {
+        let workers = hw
+            .workers()
+            .and_then(|workers| NonZeroUsize::new(workers as usize))
+            .ok_or(Self::UNSIZED)?;
+        Ok(workers.saturating_mul(settings.cubes_per_worker))
+    }
+
+    /// Required scratch buffer sizes for `partitioning` over `problem` (and its optional block
+    /// split `blocks`).
+    fn required_workspace_bytes(
+        problem: &MatmulRoutineProblem,
+        blocks: Option<&MatmulBlocks>,
+        partitioning: &MatmulPartitioning,
+    ) -> MatmulWorkspaceBytes {
+        let output: Vec<Dimension> = match blocks {
+            None => vec![M, N],
+            Some(blocks) => blocks
+                .restated_dims(M, N, 1)
+                .into_iter()
+                .map(|(dimension, _, _)| dimension)
+                .collect(),
+        };
+        let dimensions: Vec<Dimension> = partitioning
+            .batch_dimensions()
+            .iter()
+            .copied()
+            .chain(output)
+            .collect();
+        let tile_part = partitioning.as_tile();
+        let slots_elems: u64 = tile_part
+            .arrival_slots(&dimensions)
+            .iter()
+            .fold(1u64, |acc, &extent| acc.saturating_mul(extent as u64));
+        let partials_bytes = slots_elems.saturating_mul(problem.sum().size() as u64);
+        let arrivals_bytes =
+            (tile_part.arrival_counters() as u64).saturating_mul(size_of::<u32>() as u64);
+        MatmulWorkspaceBytes {
+            partials_bytes,
+            arrivals_bytes,
+        }
+    }
+
     /// Core preparation returning `(blueprint, grid, required_workspace_bytes)`.
     fn prepare_core(
         hw: &Hardware,
@@ -231,7 +262,11 @@ impl HypercubeLastArrivalMatmulRoutine {
     > {
         problem.check_unindexed()?;
         problem.check_single_role()?;
-        if problem.stated_rows == 0 || problem.n == 0 || problem.k == 0 {
+        if problem.stated_rows == 0
+            || problem.n == 0
+            || problem.k == 0
+            || problem.batches.contains(&0)
+        {
             return Err(MATMUL_ZERO_EXTENT_UNSUPPORTED);
         }
         let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
@@ -456,35 +491,6 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let (blueprint, grid, _) = Self::prepare_core(hw, problem, settings)?;
         Ok((blueprint, grid))
-    }
-}
-
-impl HypercubeLastArrivalMatmulRoutine {
-    /// Cubes a worker the settings against a packed input race.
-    const PACKED_CUBES_PER_WORKER: [usize; 3] = [1, 2, 4];
-
-    /// The settings a product against a packed input races on `hw`: each box the units' cube
-    /// staged routine races against one ([`CubeStagedMatmulRoutine::packed_settings`]) whose
-    /// planes each drain their own tile, which is what a hypercube's cubes run, at one, two and
-    /// four cubes a worker. None where the routine's own list is empty: on a
-    /// device whose cubes do not meet within a launch, or that reports no workers.
-    pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
-        if HypercubeLastArrivalMatmulRoutine::settings(hw).is_empty() {
-            return Vec::new();
-        }
-        CubeStagedMatmulRoutine::packed_settings(hw)
-            .into_iter()
-            .map(|settings| settings.microkernel)
-            .filter(|cube| cube.planes_along_k == NonZeroUsize::MIN)
-            .flat_map(|cube| {
-                Self::PACKED_CUBES_PER_WORKER.map(|cubes| {
-                    HypercubeLastArrivalMatmulRoutineSettings {
-                        microkernel: HypercubeStagedMicrokernelSettings { cube },
-                        cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
-                    }
-                })
-            })
-            .collect()
     }
 }
 

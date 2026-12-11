@@ -12,6 +12,7 @@ use cubecl::prelude::{CubeElement, Scalar};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
     MatmulRoutine, MatmulTensors, MatmulWorkspace,
     tensor::{PlainTensor, StoredTensor},
@@ -82,7 +83,7 @@ impl RoutineProduct for Product {
             R::ROWS_KIND,
         )?;
         let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
-            match MatmulWorkspace::bytes_for_problem(hw, &tensors.problem()) {
+            match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
                 Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
                 None => tensors,
             }

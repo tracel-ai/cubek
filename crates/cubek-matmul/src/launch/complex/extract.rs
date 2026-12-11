@@ -7,14 +7,14 @@ type C32Parts = Vector<f32, Const<2>>;
 
 /// Which component of a `C32` tensor [`UnitComplexExtractRoutine`] extracts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum C32Part {
+pub enum C32Part {
     Real,
     Imag,
 }
 
 /// Problem geometry for [`UnitComplexExtractRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ComplexExtractProblem {
+pub struct ComplexExtractProblem {
     pub element_count: usize,
     pub rank: usize,
     pub part: C32Part,
@@ -22,7 +22,7 @@ pub(crate) struct ComplexExtractProblem {
 
 /// Settings for [`UnitComplexExtractRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnitComplexExtractRoutineSettings {
+pub struct UnitComplexExtractRoutineSettings {
     pub cube_unit_count: u32,
 }
 
@@ -36,7 +36,7 @@ impl Default for UnitComplexExtractRoutineSettings {
 
 /// Prepared launch geometry for [`UnitComplexExtractRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnitComplexExtractRoutineBlueprint {
+pub struct UnitComplexExtractRoutineBlueprint {
     pub cube_count: (u32, u32, u32),
     pub cube_dim: CubeDim,
     pub part: u32,
@@ -45,11 +45,11 @@ pub(crate) struct UnitComplexExtractRoutineBlueprint {
 
 /// Extracts one scalar `f32` component (real or imaginary) from a strided `C32` tensor into a
 /// dense `f32` buffer, one unit per logical element.
-pub(crate) struct UnitComplexExtractRoutine;
+pub struct UnitComplexExtractRoutine;
 
 impl UnitComplexExtractRoutine {
     /// Validates device limits and builds the launch grid for `problem`.
-    pub(crate) fn prepare(
+    pub fn prepare(
         hw: &Hardware,
         problem: &ComplexExtractProblem,
         settings: &UnitComplexExtractRoutineSettings,
@@ -99,7 +99,7 @@ impl UnitComplexExtractRoutine {
     /// - `input` is a valid untiled `C32` binding whose strided elements lie within its handle.
     /// - `out` is a dense `f32` binding with the same logical shape as `input`, non-overlapping
     ///   with `input`.
-    pub(crate) fn launch(
+    pub fn launch(
         client: &Client,
         blueprint: &UnitComplexExtractRoutineBlueprint,
         input: &TensorBinding,
@@ -128,10 +128,7 @@ impl UnitComplexExtractRoutine {
 }
 
 /// Splits a 1D count of cubes across `(x, y, z)` within `hw`'s `max_cube_count`.
-pub(crate) fn grid_1d_for_hardware(
-    hw: &Hardware,
-    total_cubes: u32,
-) -> Result<(u32, u32, u32), Decline> {
+pub fn grid_1d_for_hardware(hw: &Hardware, total_cubes: u32) -> Result<(u32, u32, u32), Decline> {
     let (max_x, max_y, max_z) = hw.properties.hardware.max_cube_count;
     if total_cubes <= max_x {
         return Ok((total_cubes, 1, 1));

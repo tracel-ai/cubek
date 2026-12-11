@@ -1,8 +1,4 @@
-//! Storing a tensor in storage tiles, and laying it back out.
-//!
-//! Pure tile-DSL storage relayout lives in [`cubek_std::storage`]; this module delegates the
-//! relayout entry points there and adds the matmul-specific tile queries ([`tile_words`],
-//! [`tile_order_on`], [`stored_tile`], [`matrix_storage`]).
+//! Matmul-specific tile queries and storage relayout wrappers delegating to [`cubek_std::storage`].
 
 use cubecl::{
     client::Client,
@@ -22,15 +18,14 @@ use cubek_std::{
         tile_order::{TileOrder, TileWords},
     },
     matmul_dimensions::K,
-    storage::{Relayout, RelayoutStrategy, StoredLayout},
+    storage::{
+        Dimension, Relayout, RelayoutStrategy, StorageLevels, StoragePartitioning, StoredLayout,
+        StoredValues,
+    },
     value_element,
 };
 
 use crate::definition::MatmulSetupError;
-
-/// What [`tile`] is told: how the matrix is laid down in memory, stated leaf-up over dimensions the
-/// caller names.
-pub use cubek_std::storage::{Dimension, StorageLevels, StoragePartitioning, StoredValues};
 
 /// The order a packed matrix's tiles lie in on `hw` ([`TileWords`]), which its writer stores and
 /// every reader binds: row by row where a reader takes a row's run whole, the TMA engine filling

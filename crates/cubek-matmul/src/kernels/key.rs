@@ -1,10 +1,10 @@
 //! Unified, idempotent autotune key ([`MatmulKey`]) and operand descriptors for tiled matmul.
 
 use crate::elements::MatmulElements;
-use crate::kernels::tensor::StoredTensor;
+use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
-    MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem, MatmulTensors,
-    MatmulWorkspaceCapacity,
+    GroupedLhs, MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem, MatmulTensors,
+    MatmulWorkspaceCapacity, SlabRows,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::quant::scheme::QuantScheme;
@@ -144,6 +144,16 @@ impl OperandLayout {
         Self::in_order(meta, tile_order_of(meta, kind), dimensions)
     }
 
+    /// Logical dimension the operand is contiguous along, or `None` for [`Strided`](Self::Strided).
+    pub fn dimension(self) -> Option<Dimension> {
+        match self {
+            Self::Along(dimension) | Self::Tiles(dimension, ..) => Some(dimension),
+            Self::Strided => None,
+        }
+    }
+}
+
+impl OperandLayout {
     fn in_order(meta: &Metadata, order: Option<TileOrder>, dimensions: [Dimension; 2]) -> Self {
         let words = order.map_or(TileWords::RowByRow, TileOrder::words);
         let strips = order.map_or(TileStrips::BackToBack, TileStrips::of);
@@ -151,14 +161,6 @@ impl OperandLayout {
             (None, _) => Self::Strided,
             (Some(dimension), (1, 1)) => Self::Along(dimension),
             (Some(dimension), tile) => Self::Tiles(dimension, tile, words, strips),
-        }
-    }
-
-    /// Logical dimension the operand is contiguous along, or `None` for [`Strided`](Self::Strided).
-    pub fn dimension(self) -> Option<Dimension> {
-        match self {
-            Self::Along(dimension) | Self::Tiles(dimension, ..) => Some(dimension),
-            Self::Strided => None,
         }
     }
 }
@@ -386,7 +388,9 @@ impl OperandKey {
             start_alignment: StartAlignment::MAX,
         }
     }
+}
 
+impl OperandKey {
     fn is_single(roles: &ColumnRoles) -> bool {
         *roles == ColumnRoles::Single
     }
@@ -598,29 +602,37 @@ pub struct OperandMetadata<'a> {
 }
 
 impl MatmulKey {
-    const MAX_M_BUCKET_COUNT: usize = 8192;
-    const MAX_BATCH_BUCKET_COUNT: usize = 64;
-    const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
-    const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
-    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so few-rows
-    /// admission boundaries (`8` and `16`) never cross when anchoring `m` and `batches`.
-    const EXACT_STREAMED_PRODUCT_CEILING: usize = 16;
-
     /// Constructs a [`MatmulKey`] directly from validated [`MatmulTensors`].
     pub fn from_tensors<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> Self {
         let problem = tensors.problem();
-        let lhs_meta = tensors.lhs().logical_meta([M, K]);
-        let rhs_meta = tensors.rhs().logical_meta([K, N]);
+        let lhs_meta = match problem.index {
+            Some(MatmulIndex::Slab { rows, .. }) if !matches!(rows, SlabRows::PerBatch) => {
+                let base = tensors.lhs().logical_meta([M, K]);
+                let groups = problem.batches.first().copied().unwrap_or(1);
+                let row_stride = base.strides.first().copied().unwrap_or(problem.k);
+                Metadata::new(
+                    [groups, problem.stated_rows, problem.k],
+                    [problem.stated_rows * row_stride, row_stride, 1],
+                )
+            }
+            _ => tensors.lhs().logical_meta([M, K]),
+        };
+        let rhs_meta = match problem.index {
+            Some(MatmulIndex::Slab { .. }) if tensors.rhs().read() == StoredRead::Float => {
+                strip_leading_slab(&tensors.rhs().logical_meta([K, N]))
+            }
+            _ => tensors.rhs().logical_meta([K, N]),
+        };
         let lhs_input = OperandMetadata {
             meta: &lhs_meta,
             kind: tensors.lhs().kind(),
-            elem: problem.elements.lhs,
+            elem: tensors.lhs().logical_elem(),
             start_bytes: problem.start_bytes.lhs,
         };
         let rhs_input = OperandMetadata {
             meta: &rhs_meta,
             kind: tensors.rhs().kind(),
-            elem: problem.elements.rhs,
+            elem: tensors.rhs().logical_elem(),
             start_bytes: problem.start_bytes.rhs,
         };
         let out_layout = match problem.layouts.out {
@@ -635,7 +647,7 @@ impl MatmulKey {
         let index = problem.index.map(|idx| match idx {
             MatmulIndex::Slab { slabs, rows } => MatmulIndexKey::Slab {
                 slab_count: slabs,
-                grouped: !matches!(rows, crate::kernels::SlabRows::PerBatch),
+                grouped: !matches!(rows, SlabRows::PerBatch),
             },
             MatmulIndex::RunOfK => MatmulIndexKey::RunOfK,
         });
@@ -655,6 +667,14 @@ impl MatmulKey {
 
     /// Constructs the logarithmic, idempotent, admission-preserving [`MatmulKey`] from operand
     /// metadata and launch options.
+    ///
+    /// # Assumptions
+    ///
+    /// - Both `lhs_in.meta` and `rhs_in.meta` have logical rank `>= 2` and valid storage tiling.
+    ///
+    /// # Panics
+    ///
+    /// If either operand has logical rank `< 2` or invalid tiling metadata.
     #[expect(
         clippy::too_many_arguments,
         reason = "pure key constructor capturing every independent launch fact"
@@ -904,6 +924,35 @@ impl MatmulKey {
         if self.has_workspace {
             problem.workspace = Some(MatmulWorkspaceCapacity::UNBOUNDED);
         }
+        if let Some(index_key) = self.index {
+            problem.index = Some(match index_key {
+                MatmulIndexKey::Slab {
+                    slab_count,
+                    grouped: false,
+                } => MatmulIndex::Slab {
+                    slabs: slab_count,
+                    rows: SlabRows::PerBatch,
+                },
+                MatmulIndexKey::Slab {
+                    slab_count,
+                    grouped: true,
+                } => MatmulIndex::Slab {
+                    slabs: slab_count,
+                    rows: SlabRows::Grouped {
+                        lhs: GroupedLhs::Runs,
+                    },
+                },
+                MatmulIndexKey::RunOfK => MatmulIndex::RunOfK,
+            });
+            if problem.batches.is_empty() {
+                problem.batches = vec![self.batch_count];
+                problem.batches_held = MatmulOperands {
+                    lhs: self.batch_count,
+                    rhs: 1,
+                    out: self.batch_count,
+                };
+            }
+        }
         Some(problem)
     }
 
@@ -922,6 +971,16 @@ impl MatmulKey {
             ..problem
         })
     }
+}
+
+impl MatmulKey {
+    const MAX_M_BUCKET_COUNT: usize = 8192;
+    const MAX_BATCH_BUCKET_COUNT: usize = 64;
+    const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
+    const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
+    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so few-rows
+    /// admission boundaries (`8` and `16`) never cross when anchoring `m` and `batches`.
+    const EXACT_STREAMED_PRODUCT_CEILING: usize = 16;
 
     pub(crate) fn to_float_problem(&self) -> MatmulRoutineProblem {
         let held = |batching| match batching {
@@ -1117,6 +1176,13 @@ fn operand_line_alignment(
         }
         OperandLayout::Strided => LineAlignment::MAX,
     }
+}
+
+fn strip_leading_slab(meta: &Metadata) -> Metadata {
+    if meta.shape().len() <= 2 || meta.tiling.is_tiled() {
+        return meta.clone();
+    }
+    Metadata::new(meta.shape()[1..].to_vec(), meta.strides()[1..].to_vec())
 }
 
 fn extent_along(layout: OperandLayout, m: usize, n: usize, k: usize) -> Option<usize> {
@@ -1387,5 +1453,48 @@ mod tests {
             .to_problem(&devices::rtx_pro_6000())
             .expect("packed key converts to problem");
         assert_eq!(problem.start_bytes.rhs, 4);
+    }
+
+    #[test]
+    fn indexed_key_reconstructs_index_and_rejects_unindexed_routines() {
+        use crate::kernels::{
+            CandidateGroup, MatmulCandidate, MatmulRoutineSettings,
+            UnitRegistersMatmulRoutineSettings,
+        };
+        let hw = devices::rtx_pro_6000();
+        let indexed = MatmulKey {
+            index: Some(MatmulIndexKey::Slab {
+                slab_count: 4,
+                grouped: true,
+            }),
+            ..MatmulKey::dense(
+                F16,
+                4,
+                96,
+                128,
+                6,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(Some(N), MatmulBatching::Shared),
+            )
+        };
+        let problem = indexed
+            .to_problem(&hw)
+            .expect("indexed key converts to problem");
+        assert!(matches!(
+            problem.index,
+            Some(MatmulIndex::Slab {
+                slabs: 4,
+                rows: SlabRows::Grouped { .. }
+            })
+        ));
+        let unit = MatmulCandidate::from_settings(
+            hw,
+            MatmulRoutineSettings::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT),
+            CandidateGroup::Float,
+        );
+        assert!(
+            unit.prepare(&indexed).is_none(),
+            "unindexed UnitRegisters must decline an indexed MatmulKey"
+        );
     }
 }

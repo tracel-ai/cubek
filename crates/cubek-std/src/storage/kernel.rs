@@ -13,7 +13,7 @@ use cubecl::tile::{Level, Partitioning, TileTensor};
 /// - `src`: logical tensor read at `level` (storage-tiled when untiling, row-major when tiling).
 /// - `dst`: logical tensor written at `level` (storage-tiled when tiling, row-major when untiling).
 #[cube(launch)]
-pub(super) fn cube_relayout_kernel<E: Numeric, V: Size>(
+pub fn cube_relayout_kernel<E: Numeric, V: Size>(
     src: &TileTensor<'_>,
     dst: &mut TileTensor<'_>,
     space: Partitioning,

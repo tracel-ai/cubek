@@ -1,28 +1,31 @@
 //! Core representation and pure queries for [`StoredTensor`].
 
+use super::{bind, ingest, tma, view};
 use crate::kernels::OperandKind;
 use crate::kernels::tensor::PlainTensor;
 use crate::kernels::tensor::scaled;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
+use cubecl::prelude::{TensorBinding, TensorMapSwizzle};
 use cubecl::quant::scheme::{BlockScale, QuantScheme};
 use cubecl::server::BufferBinding;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::Stagger;
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Launcher, Space, TileTensorLaunch};
 use cubecl::zspace::SmallVec;
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulStoredTile};
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperand, MatmulStoredTile};
 use cubek_std::Hardware;
-use cubek_std::layout::stored::{Operand, Packing};
+use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
 use cubek_std::layout::tile_order::{TileOrder, TileWords};
 use cubek_std::matmul_dimensions::K;
 use cubek_std::storage::{StorageLevels, StoragePartitioning, StoredValues};
 use cubek_std::value_element;
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
-pub(super) const WORD: ElemType = ElemType::UInt(UIntKind::U32);
+pub const WORD: ElemType = ElemType::UInt(UIntKind::U32);
 
 /// What [`StoredTensor::of_quantized`] declines: a scheme with no block scales along the dimension
 /// its words run along, or with a coarser level of more than one scale.
@@ -102,7 +105,7 @@ pub struct StoredTiles {
 /// split into shifted by `at`, a dynamic offset, so one compiled launch reads every run of its
 /// length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RowWindow {
+pub struct RowWindow {
     pub at: usize,
     pub stored: usize,
 }
@@ -110,7 +113,7 @@ pub(super) struct RowWindow {
 /// The matrices a packed tensor holds past its first, bound as a leading dim of its words and
 /// scales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PackedStack {
+pub enum PackedStack {
     /// `slabs` matrices end to end along one of its dimensions, `along`: bound as a leading
     /// [`EXPERT`](cubek_std::matmul_dimensions::EXPERT) dim a table's entry picks one of.
     Slabs { slabs: usize, along: Dimension },
@@ -125,7 +128,7 @@ pub(super) enum PackedStack {
 
 /// 8-bit floats under one level of scales constant along the contraction.
 #[derive(Debug, Clone)]
-pub(super) struct ScaledMatrix {
+pub struct ScaledMatrix {
     pub values: PlainTensor,
     pub scheme: QuantScheme,
     pub scales: PlainTensor,
@@ -135,7 +138,7 @@ pub(super) struct ScaledMatrix {
 
 /// Packed words under block scales and an optional outer per-tensor/per-row scale.
 #[derive(Debug, Clone)]
-pub(super) struct PackedMatrix {
+pub struct PackedMatrix {
     pub words: PlainTensor,
     pub scheme: QuantScheme,
     pub block_scales: PlainTensor,
@@ -150,7 +153,7 @@ pub(super) struct PackedMatrix {
 /// Explicit internal representation of a [`StoredTensor`], enforcing per-variant invariants at
 /// compile time instead of coupled `Option` fields.
 #[derive(Debug, Clone)]
-pub(super) enum StoredRepr {
+pub enum StoredRepr {
     Float(PlainTensor),
     Scaled(Box<ScaledMatrix>),
     Packed(Box<PackedMatrix>),
@@ -165,6 +168,228 @@ pub struct StoredTensor {
 }
 
 impl StoredTensor {
+    /// A packed matrix over `dimensions`, each with its extent, its words running along `lined`
+    /// under `scheme`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `outer_scales` is given where `scheme` has two levels, and only there.
+    /// - `scheme` reads words along `lined` over `dimensions` ([`Operand::of_scheme`]), and, in
+    ///   `tiles`, in their order ([`Operand::in_tile_order`]).
+    ///
+    /// # Panics
+    ///
+    /// Outer scales given for a one-level scheme, or none for a two-level one.
+    pub fn new(
+        words: PlainTensor,
+        block_scales: PlainTensor,
+        outer_scales: Option<PlainTensor>,
+        scheme: QuantScheme,
+        lined: Dimension,
+        tiles: Option<StoredTiles>,
+        dimensions: [(Dimension, usize); 2],
+    ) -> Self {
+        ingest::new_packed(
+            words,
+            block_scales,
+            outer_scales,
+            scheme,
+            lined,
+            tiles,
+            dimensions,
+        )
+    }
+
+    /// A plain unscaled operand: `values` as they are, carrying no quantization scheme.
+    pub fn plain(values: PlainTensor) -> Self {
+        ingest::new_plain(values)
+    }
+
+    /// A quantized matrix over `dimensions`, in the order its shape states them, as a framework
+    /// stores one: 8-bit floats under contraction-constant scales, or packed words in rows or tile
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::kernels::tensor::SCALES_WITHIN_CONTRACTION`], [`SCALES_NOT_ALONG_WORDS`],
+    /// [`PACKED_NOT_ONE_MATRIX_IN_ROWS`], and [`STORED_TILES_UNREAD`].
+    pub fn of_quantized(
+        client: &Client,
+        hw: &Hardware,
+        values: TensorBinding,
+        scheme: QuantScheme,
+        block_scales: PlainTensor,
+        outer_scales: Option<PlainTensor>,
+        dimensions: [Dimension; 2],
+    ) -> Result<Self, Decline> {
+        ingest::of_quantized(
+            client,
+            hw,
+            values,
+            scheme,
+            block_scales,
+            outer_scales,
+            dimensions,
+        )
+    }
+
+    /// Where the words of a matrix `sized` so, read as `operand` in rows, lie in the tile order
+    /// `matrix` states ([`TileOrder::of_operand`]), and what one load of `hw` takes of them.
+    ///
+    /// # Errors
+    ///
+    /// [`STORED_TILES_UNREAD`].
+    pub fn read_in_tiles(
+        hw: &Hardware,
+        sized: [(Dimension, usize); 2],
+        operand: Operand,
+        matrix: &Metadata,
+    ) -> Result<StoredTiles, Decline> {
+        ingest::read_in_tiles(hw, sized, operand, matrix)
+    }
+
+    /// This matrix read as `slabs` matrices laid end to end along `along`, each its extent there
+    /// divided by `slabs`.
+    ///
+    /// # Errors
+    ///
+    /// [`PACKED_STACK_UNREAD`].
+    pub fn stacked(self, slabs: usize, along: Dimension) -> Result<Self, Decline> {
+        view::stacked(self, slabs, along)
+    }
+
+    /// This matrix read as `batches` matrices laid end to end along its rows, each its rows divided
+    /// by `batches`.
+    ///
+    /// # Errors
+    ///
+    /// [`PACKED_BATCH_UNREAD`].
+    pub fn batched(self, batches: usize, dimension: Dimension) -> Result<Self, Decline> {
+        view::batched(self, batches, dimension)
+    }
+
+    /// This matrix's rows `at..at + count` read where they lie, of the dimension its words do not
+    /// run along.
+    ///
+    /// # Errors
+    ///
+    /// [`PACKED_BATCH_UNREAD`].
+    pub fn window(self, at: usize, count: usize) -> Result<Self, Decline> {
+        view::window(self, at, count)
+    }
+
+    /// This matrix with its dimension `from` named `to`: the same bytes, read by a kernel that
+    /// names the matrix's dimensions otherwise.
+    pub fn renamed(self, from: Dimension, to: Dimension) -> Self {
+        view::renamed(self, from, to)
+    }
+
+    /// The dims [`restated`](Self::restated) states dense rows of `rows` by `columns`, each with
+    /// its extent, `step` apart, in: one for each dimension of the block-split space, `(dimension,
+    /// extent, stride)`, coarsest first.
+    pub fn restated_dims(
+        &self,
+        rows: (Dimension, usize),
+        columns: (Dimension, usize),
+        step: usize,
+    ) -> Vec<(Dimension, usize, usize)> {
+        view::restated_dims(self, rows, columns, step)
+    }
+
+    /// `tensor`, dense rows of `rows` by `columns`, restated over the dimensions each is in the
+    /// block-split space.
+    pub fn restated(
+        &self,
+        tensor: &PlainTensor,
+        rows: (Dimension, usize),
+        columns: (Dimension, usize),
+    ) -> (PlainTensor, Vec<Dimension>) {
+        view::restated(self, tensor, rows, columns)
+    }
+
+    /// The matrix as one tile under `launcher`, its words `width` values wide: the words under
+    /// their block scales, read as `scales` says, under the per-tensor scale where the scheme has
+    /// one, multiplied in as `outer` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, on block
+    /// scales read as words that lie in tiles or under a window of rows, or on a non-4B-aligned
+    /// scale row pitch.
+    pub fn bind(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        scales: BlockScales,
+        outer: OuterScale,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind(self, launcher, operand, width, scales, outer)
+    }
+
+    /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
+    /// out of.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses the scales as the routine prepared them.
+    pub fn bind_scales_along(
+        &self,
+        launcher: &Launcher,
+        blocks: &MatmulBlocks,
+        values: TileTensorLaunch,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_scales_along(self, launcher, blocks, values)
+    }
+
+    /// `values`, a producer's rows of 8-bit floats bound over
+    /// [`MI`](cubek_std::matmul_dimensions::MI) and the row span, under this matrix's one scale a
+    /// row, which the producer writes.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses to gather the scales.
+    pub fn bind_scales_of_rows(
+        &self,
+        launcher: &Launcher,
+        values: TileTensorLaunch,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_scales_of_rows(self, launcher, values)
+    }
+
+    /// The matrix as one tile under `launcher`, its words moved by the TMA engine through a
+    /// descriptor over rows or row-by-row tiles.
+    ///
+    /// # Errors
+    ///
+    /// As [`bind`](Self::bind), plus [`Decline::Broken`] on mismatched roles, block-by-block tiles,
+    /// stacks, dynamic row windows, or stages that do not align with tile or swizzle spans.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a descriptor's stage is its rows, its depth and its swizzle, beside the reads"
+    )]
+    pub fn bind_by_tma(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        (stage_rows, roles): (usize, ColumnRoles),
+        stage_k: usize,
+        swizzle: TensorMapSwizzle,
+        scales: BlockScales,
+    ) -> Result<TileTensorLaunch, Decline> {
+        tma::bind_by_tma(
+            self,
+            launcher,
+            operand,
+            width,
+            (stage_rows, roles),
+            stage_k,
+            swizzle,
+            scales,
+        )
+    }
+
     /// The matrices it holds where it is read as a batch ([`batched`](Self::batched)).
     pub fn batches(&self) -> Option<usize> {
         match &self.repr {
@@ -247,7 +472,7 @@ impl StoredTensor {
     ///
     /// Where its values are not packed words, against its Assumption.
     pub fn operand(&self) -> Operand {
-        let packed = self.packed_ref();
+        let packed = packed_ref(self);
         let rows = Operand::of_scheme(&packed.scheme, packed.lined, self.dimensions())
             .expect("a packed tensor's scheme should read its words along `lined`, as it assumes");
         match packed.tiles {
@@ -338,25 +563,52 @@ impl StoredTensor {
         self.tensors().map(PlainTensor::meta)
     }
 
+    /// Logical element type of this operand as stated in a [`MatmulRoutineProblem`] and
+    /// [`MatmulKey`](crate::kernels::MatmulKey): the stored value element for float and 8-bit
+    /// scaled operands, or [`MatmulRoutineProblem::PACKED`](crate::kernels::MatmulRoutineProblem::PACKED)
+    /// for packed word operands.
+    pub fn logical_elem(&self) -> ElemType {
+        match self.read().sums_values() {
+            true => self.values().elem(),
+            false => crate::kernels::MatmulRoutineProblem::PACKED,
+        }
+    }
+
     /// Logical metadata in `expected` matrix order (`[M, K]` for LHS, `[K, N]` for RHS), suitable
     /// for keying via [`MatmulKey::from_metadata`](crate::kernels::MatmulKey::from_metadata).
     ///
     /// Plain float, 8-bit scaled, and storage-tiled packed tensors already carry logical metadata
-    /// on their values tensor. Untiled packed tensors unpack their word shape and row stride by
-    /// `scheme.num_quants()` along `lined` and reorder into `expected`.
+    /// on their values tensor (with single-slab extents restored when stacked in slabs). Untiled
+    /// packed tensors unpack their word shape and row stride by `scheme.num_quants()` along
+    /// `lined` and reorder into `expected`.
     pub fn logical_meta(&self, expected: [Dimension; 2]) -> Metadata {
         match &self.repr {
             StoredRepr::Float(plain) => plain.meta(),
             StoredRepr::Scaled(scaled) => scaled.values.meta(),
             StoredRepr::Packed(packed) => {
-                if packed.tiles.is_some() {
-                    return packed.words.meta();
+                if let Some(tiles) = packed.tiles {
+                    let mut meta = packed.words.meta();
+                    if let Some(PackedStack::Slabs { slabs, along }) = packed.stack
+                        && slabs > 1
+                        && let Some(pos) = expected.iter().position(|&d| d == along)
+                    {
+                        let dims = meta.tiling.physical_dims(2);
+                        let coarse = dims[pos][0];
+                        let total = meta.shape[coarse];
+                        let _ = tiles;
+                        meta.shape[coarse] = total / slabs;
+                    }
+                    return meta;
                 }
                 let [d0, d1] = expected;
                 let ext0 = self.matrix_extent(d0);
                 let ext1 = self.matrix_extent(d1);
                 let num_quants = packed.scheme.num_quants();
-                let row_words = packed.words.binding().strides[0];
+                let words_binding = packed.words.binding();
+                let row_words = match words_binding.shape[0] <= 1 {
+                    true => words_binding.shape[1],
+                    false => words_binding.strides[0],
+                };
                 let row_stride = row_words * num_quants;
                 let (s0, s1) = match packed.lined == d1 {
                     true => (row_stride, 1),
@@ -378,7 +630,7 @@ impl StoredTensor {
     ///
     /// On float values, which state no matrix of their own.
     pub fn dimensions(&self) -> [Dimension; 2] {
-        self.matrix().map(|(dimension, _)| dimension)
+        matrix_of(self).map(|(dimension, _)| dimension)
     }
 
     /// The tile its words are stored in, which a descriptor lands a stage of whole tiles of row
@@ -398,7 +650,7 @@ impl StoredTensor {
     ///
     /// On a dimension the matrix does not have, and on float values.
     pub fn matrix_extent(&self, dimension: Dimension) -> usize {
-        self.matrix()
+        matrix_of(self)
             .iter()
             .find(|&&(own, _)| own == dimension)
             .map(|&(_, extent)| extent)
@@ -512,51 +764,53 @@ impl StoredTensor {
         };
         Self { repr }
     }
+}
 
-    pub(super) fn packed_ref(&self) -> &PackedMatrix {
-        match &self.repr {
-            StoredRepr::Packed(packed) => packed,
-            StoredRepr::Float(_) | StoredRepr::Scaled(_) => {
-                panic!("expected a packed stored tensor")
-            }
-        }
-    }
-
-    pub(super) fn matrix(&self) -> [(Dimension, usize); 2] {
-        match &self.repr {
-            StoredRepr::Float(_) => {
-                panic!("a quantized operand should state the matrix it forms")
-            }
-            StoredRepr::Scaled(scaled) => scaled.matrix,
-            StoredRepr::Packed(packed) => packed.matrix,
-        }
-    }
-
-    pub(super) fn block_scale_tensor(&self) -> &PlainTensor {
-        match &self.repr {
-            StoredRepr::Float(_) => {
-                panic!("a quantized operand should hold its innermost level's scales")
-            }
-            StoredRepr::Scaled(scaled) => &scaled.scales,
-            StoredRepr::Packed(packed) => &packed.block_scales,
-        }
-    }
-
-    pub(super) fn block_scales_meta(packed: &PackedMatrix) -> BlockScale {
-        packed
-            .scheme
-            .levels()
-            .next()
-            .expect("a packed tensor's scheme should state its block scales")
-    }
-
+impl StoredTensor {
     fn tensors(&self) -> impl Iterator<Item = &PlainTensor> {
         core::iter::once(self.values()).chain(self.scales())
     }
 }
 
+pub fn packed_ref(tensor: &StoredTensor) -> &PackedMatrix {
+    match &tensor.repr {
+        StoredRepr::Packed(packed) => packed,
+        StoredRepr::Float(_) | StoredRepr::Scaled(_) => {
+            panic!("expected a packed stored tensor")
+        }
+    }
+}
+
+pub fn matrix_of(tensor: &StoredTensor) -> [(Dimension, usize); 2] {
+    match &tensor.repr {
+        StoredRepr::Float(_) => {
+            panic!("a quantized operand should state the matrix it forms")
+        }
+        StoredRepr::Scaled(scaled) => scaled.matrix,
+        StoredRepr::Packed(packed) => packed.matrix,
+    }
+}
+
+pub fn block_scale_tensor(tensor: &StoredTensor) -> &PlainTensor {
+    match &tensor.repr {
+        StoredRepr::Float(_) => {
+            panic!("a quantized operand should hold its innermost level's scales")
+        }
+        StoredRepr::Scaled(scaled) => &scaled.scales,
+        StoredRepr::Packed(packed) => &packed.block_scales,
+    }
+}
+
+pub fn block_scales_meta(packed: &PackedMatrix) -> BlockScale {
+    packed
+        .scheme
+        .levels()
+        .next()
+        .expect("a packed tensor's scheme should state its block scales")
+}
+
 /// Bytes the union of `ranges` covers, each `(allocation, start, end)`.
-pub(super) fn union_bytes<Allocation: Ord + Copy>(
+pub fn union_bytes<Allocation: Ord + Copy>(
     ranges: impl IntoIterator<Item = (Allocation, u64, u64)>,
 ) -> u64 {
     let mut ranges: SmallVec<[(Allocation, u64, u64); 4]> = ranges.into_iter().collect();

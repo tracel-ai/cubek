@@ -117,8 +117,10 @@ impl MatmulElems {
         self.acc_stage = self.acc_global;
         self
     }
+}
 
-    #[cfg(feature = "multi-level")]
+#[cfg(feature = "multi-level")]
+impl MatmulElems {
     pub(crate) fn adjust_stage_dtypes(&mut self) {
         *self = self.clone().with_adjusted_stage_dtypes();
     }

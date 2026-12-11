@@ -9,8 +9,9 @@ mod scaled;
 mod stored;
 mod tiled_rows;
 
+pub use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, Placement, PlainTensor};
 pub use encoded_rows::*;
-pub use plain::*;
+pub(crate) use plain::PlainTensorMatmulExt;
 pub use scaled::SCALES_WITHIN_CONTRACTION;
 pub use stored::*;
 pub use tiled_rows::*;

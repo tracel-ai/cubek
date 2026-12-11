@@ -24,13 +24,3 @@ pub trait TensorDequantizer {
         out_elem: ElemType,
     ) -> Result<PlainTensor, Decline>;
 }
-
-/// Default [`TensorDequantizer`] that declines every framework dequantization request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoDequantizer;
-
-impl TensorDequantizer for NoDequantizer {
-    fn dequantize(&self, _: MatmulOperand, _: ElemType) -> Result<PlainTensor, Decline> {
-        Err(NO_FRAMEWORK_DEQUANTIZE)
-    }
-}

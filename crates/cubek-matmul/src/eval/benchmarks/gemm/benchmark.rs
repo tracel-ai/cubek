@@ -10,7 +10,7 @@ use cubek_std::{InputBinding, MatrixLayout};
 use cubek_test_utils::{RunSamples, TestInput};
 
 use crate::{
-    definition::MatmulElems,
+    definition::{MatmulElems, MatmulGlobalElems},
     eval::benchmarks::gemm::problem::{GemmProblem, Precision},
     launch::launch_ref,
     strategy::Strategy,
@@ -36,7 +36,11 @@ fn bench_with_dtype(
 ) -> Result<RunSamples, String> {
     let device = cubecl::test_device();
     let client = device.client();
-    let elems = MatmulElems::from_single_dtype(dtype);
+    let elems = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: dtype,
+        rhs: dtype,
+        out: dtype,
+    });
 
     let bench = GemmBench {
         b: problem.b,

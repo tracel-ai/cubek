@@ -1,5 +1,4 @@
-//! Re-exports [`PlainTensor`], [`Placement`], and [`ELEMENT_NOT_ON_DEVICE`] from [`cubek_std`],
-//! alongside matmul-specific block-split layout extensions ([`PlainTensorMatmulExt`]).
+//! Matmul-specific block-split layout extensions ([`PlainTensorMatmulExt`]) on [`PlainTensor`].
 
 use cubecl::client::Client;
 use cubecl::tile::Dimension;
@@ -8,11 +7,10 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::{MatmulBlocks, MatmulLayout};
 use cubek_std::layout::{Fragments, fragments_of};
-
-pub use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, Placement, PlainTensor};
+use cubek_std::tensor::PlainTensor;
 
 /// Matmul-specific layout and block-split view operations on [`PlainTensor`].
-pub(crate) trait PlainTensorMatmulExt: Sized {
+pub trait PlainTensorMatmulExt: Sized {
     /// Alignment as a matmul product reads this tensor laid as `layout`: in tiles, the stored
     /// piece; otherwise the layout's buffer alignment.
     fn buffer_alignment(&self, layout: MatmulLayout) -> ElemAlignment;

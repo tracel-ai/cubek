@@ -90,7 +90,10 @@ impl<M> MatmulBlueprint<M> {
                         problem.elements.lhs.size(),
                     ),
                 });
-                let ceiling = along(K).min(hw.vector_ceiling(problem.elements.lhs));
+                // Packed shuffle/dequantize microkernels require `lhs` to serve the full
+                // contracted step `along(K)` matching `rhs`, constrained by buffer alignment and
+                // start offset rather than `max_vector_size`.
+                let ceiling = along(K);
                 vec.width(MatmulOperand::Lhs, |_| ceiling)
             }
         };

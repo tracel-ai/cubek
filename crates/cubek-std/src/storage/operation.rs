@@ -63,15 +63,7 @@ impl Relayout {
         packed: Option<Field>,
         storage: StoragePartitioning,
     ) -> Result<TensorHandle, StorageError> {
-        let stored = StoredLayout::new(shape, dimensions, dtype, packed, storage)?;
-        let byte_count = stored
-            .element_count
-            .checked_mul(dtype.size())
-            .ok_or_else(|| {
-                StorageError::InvalidLayout("storage allocation size overflows usize".to_string())
-            })?;
-        let handle = client.empty(byte_count);
-        Ok(TensorHandle::from_metadata(handle, stored.values, dtype))
+        RelayoutExecutor::allocate_empty(client, shape, dimensions, dtype, packed, storage)
     }
 
     /// Stores `src` as `storage` states, its trailing dims named by `dimensions`.
@@ -137,6 +129,25 @@ impl Relayout {
 struct RelayoutExecutor;
 
 impl RelayoutExecutor {
+    fn allocate_empty(
+        client: &Client,
+        shape: &[usize],
+        dimensions: &[Dimension],
+        dtype: ElemType,
+        packed: Option<Field>,
+        storage: StoragePartitioning,
+    ) -> Result<TensorHandle, StorageError> {
+        let stored = StoredLayout::new(shape, dimensions, dtype, packed, storage)?;
+        let byte_count = stored
+            .element_count
+            .checked_mul(dtype.size())
+            .ok_or_else(|| {
+                StorageError::InvalidLayout("storage allocation size overflows usize".to_string())
+            })?;
+        let handle = client.empty(byte_count);
+        Ok(TensorHandle::from_metadata(handle, stored.values, dtype))
+    }
+
     fn tile(
         strategy: RelayoutStrategy,
         client: &Client,
@@ -266,15 +277,16 @@ fn packed_source_words(
         )));
     }
     for (d, stride) in src.strides.iter_mut().enumerate() {
-        if d + 1 < rank {
-            if !(*stride).is_multiple_of(per_word) {
-                return Err(StorageError::InvalidLayout(format!(
-                    "tile: packed stride {} on axis {d} is not a multiple of {per_word} values per word",
-                    *stride
-                )));
-            }
-            *stride /= per_word;
+        if d + 1 == rank {
+            continue;
         }
+        if !(*stride).is_multiple_of(per_word) {
+            return Err(StorageError::InvalidLayout(format!(
+                "tile: packed stride {} on axis {d} is not a multiple of {per_word} values per word",
+                *stride
+            )));
+        }
+        *stride /= per_word;
     }
     src.shape[rank - 1] /= per_word;
     Ok(src)

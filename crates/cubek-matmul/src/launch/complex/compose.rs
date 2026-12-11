@@ -9,7 +9,7 @@ type C32Parts = Vector<f32, Const<2>>;
 
 /// Problem geometry for [`UnitComplexComposeRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ComplexComposeProblem {
+pub struct ComplexComposeProblem {
     pub element_count: usize,
     pub rank: usize,
     pub lhs_conj: bool,
@@ -18,7 +18,7 @@ pub(crate) struct ComplexComposeProblem {
 
 /// Settings for [`UnitComplexComposeRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnitComplexComposeRoutineSettings {
+pub struct UnitComplexComposeRoutineSettings {
     pub cube_unit_count: u32,
 }
 
@@ -32,7 +32,7 @@ impl Default for UnitComplexComposeRoutineSettings {
 
 /// Prepared launch geometry for [`UnitComplexComposeRoutine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnitComplexComposeRoutineBlueprint {
+pub struct UnitComplexComposeRoutineBlueprint {
     pub cube_count: (u32, u32, u32),
     pub cube_dim: CubeDim,
     pub lhs_imag_sign: i32,
@@ -42,11 +42,11 @@ pub(crate) struct UnitComplexComposeRoutineBlueprint {
 
 /// Combines four real `f32` partial products into a strided `C32` output tensor, applying
 /// optional operand conjugation, one unit per logical output element.
-pub(crate) struct UnitComplexComposeRoutine;
+pub struct UnitComplexComposeRoutine;
 
 impl UnitComplexComposeRoutine {
     /// Validates device limits and builds the launch grid for `problem`.
-    pub(crate) fn prepare(
+    pub fn prepare(
         hw: &Hardware,
         problem: &ComplexComposeProblem,
         settings: &UnitComplexComposeRoutineSettings,
@@ -95,7 +95,7 @@ impl UnitComplexComposeRoutine {
     /// - `real_pos`, `real_neg`, `imag_left`, and `imag_right` are dense `f32` bindings with the
     ///   same logical shape as `out`, none aliasing `out`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn launch(
+    pub fn launch(
         client: &Client,
         blueprint: &UnitComplexComposeRoutineBlueprint,
         out: &TensorBinding,

@@ -2,7 +2,6 @@
 
 use core::fmt::{self, Display};
 use cubecl::client::Client;
-use cubecl::features::TypeUsage;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::launch::{
@@ -26,14 +25,14 @@ use super::layout::RelayoutGeometry;
 
 /// Operand identity for [`CubeRelayoutRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum RelayoutOperand {
+pub enum RelayoutOperand {
     Src,
     Dst,
 }
 
 /// Unit settings for [`CubeRelayoutMicrokernel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(super) struct CubeRelayoutMicrokernelSettings;
+pub struct CubeRelayoutMicrokernelSettings;
 
 impl Display for CubeRelayoutMicrokernelSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,7 +43,7 @@ impl Display for CubeRelayoutMicrokernelSettings {
 /// Marker microkernel for [`CubeRelayoutRoutine`]: one cube copies one storage tile across its
 /// units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(super) struct CubeRelayoutMicrokernel;
+pub struct CubeRelayoutMicrokernel;
 
 impl Microkernel for CubeRelayoutMicrokernel {
     type WorkItem = ();
@@ -107,17 +106,17 @@ impl Display for CubeRelayoutRoutineSettings {
 
 /// Host problem description for one storage relayout launch.
 #[derive(Debug, Clone)]
-pub(super) struct RelayoutProblem {
-    pub(super) dtype: ElemType,
-    pub(super) src_geometry: Geometry,
-    pub(super) dst_geometry: Geometry,
-    pub(super) src_start_bytes: u64,
-    pub(super) dst_start_bytes: u64,
-    pub(super) geometry: RelayoutGeometry,
+pub struct RelayoutProblem {
+    pub dtype: ElemType,
+    pub src_geometry: Geometry,
+    pub dst_geometry: Geometry,
+    pub src_start_bytes: u64,
+    pub dst_start_bytes: u64,
+    pub geometry: RelayoutGeometry,
 }
 
 impl RelayoutProblem {
-    pub(super) fn total_element_count(&self) -> usize {
+    pub fn total_element_count(&self) -> usize {
         let batch_product: usize = self.geometry.batches.iter().product();
         let extent_product: usize = self.geometry.extents.iter().map(|&(_, e)| e).product();
         batch_product.saturating_mul(extent_product)
@@ -136,25 +135,24 @@ impl EstimatedProblem for RelayoutProblem {
 
 /// Compiled launch decisions for [`CubeRelayoutRoutine`].
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct CubeRelayoutRoutineBlueprint {
-    pub(super) partitioning: Partitioning,
-    pub(super) level: Level,
-    pub(super) named: Vec<Dimension>,
-    pub(super) batch_dimensions: Vec<Dimension>,
-    pub(super) vector_size: usize,
+pub struct CubeRelayoutRoutineBlueprint {
+    pub partitioning: Partitioning,
+    pub level: Level,
+    /// Trailing named dimensions in logical order, iterated and indexed at launch to bind `src`
+    /// and `dst` and compute tile element counts in `estimate`.
+    pub named: Vec<Dimension>,
+    /// Leading batch dimensions outside `named`, passed to `Arg::batches` at launch.
+    pub batch_dimensions: Vec<Dimension>,
+    pub vector_size: usize,
 }
 
 const TILE_PAST_32_BITS: Decline = Decline::Unserved {
     why: "relayout tile element count exceeds u32::MAX",
 };
 
-const UNSUPPORTED_ELEMENT: Decline = Decline::Unserved {
-    why: "the device does not support this element in buffers",
-};
-
 /// Copies a storage-tiled tensor to or from row-major layout, one cube per outermost tile.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct CubeRelayoutRoutine;
+pub struct CubeRelayoutRoutine;
 
 impl Routine for CubeRelayoutRoutine {
     type Problem = RelayoutProblem;
@@ -180,14 +178,6 @@ impl Routine for CubeRelayoutRoutine {
         problem: &Self::Problem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        if !hw
-            .properties
-            .features
-            .type_usage(problem.dtype)
-            .contains(TypeUsage::Buffer)
-        {
-            return Err(UNSUPPORTED_ELEMENT);
-        }
         let RelayoutGeometry {
             batches,
             extents,
@@ -250,7 +240,7 @@ impl Routine for CubeRelayoutRoutine {
                 shared_memory: 0,
             },
         )?;
-        let vector_size = settle_vector_size(hw, problem, &named)?;
+        let vector_size = settle_vector_size(hw, problem, &partitioning, &named)?;
         Ok((
             CubeRelayoutRoutineBlueprint {
                 partitioning,
@@ -296,7 +286,7 @@ impl Routine for CubeRelayoutRoutine {
 
 impl CubeRelayoutRoutine {
     /// Launches `dst = src` using a prepared `blueprint` and `grid`.
-    pub(super) fn launch(
+    pub fn launch(
         client: &Client,
         src: TensorBinding,
         dst: TensorBinding,
@@ -344,6 +334,7 @@ impl CubeRelayoutRoutine {
 fn settle_vector_size(
     hw: &Hardware,
     problem: &RelayoutProblem,
+    partitioning: &Partitioning,
     named: &[Dimension],
 ) -> Result<usize, Decline> {
     let innermost = *named.last().expect("named dimensions checked non-empty");
@@ -353,7 +344,7 @@ fn settle_vector_size(
         return Ok(1);
     }
     let elem_size = problem.dtype.size();
-    let ceiling = hw.vector_ceiling(problem.dtype);
+    let ceiling = hw.load_values(problem.dtype);
     let mut vectorization = Vectorization::new();
     CubeRelayoutRoutine::vectorize(&CubeRelayoutMicrokernel, &(), &mut vectorization);
     vectorization.require(VectorRequirement::Aligned {
@@ -372,9 +363,26 @@ fn settle_vector_size(
         operand: RelayoutOperand::Dst,
         alignment: ElemAlignment::at_start(problem.dst_start_bytes, elem_size),
     });
-    Ok(vectorization
+    let leaf_innermost = partitioning.box_of(ComputeScope::Cube).extent(innermost);
+    let mut width = vectorization
         .width(RelayoutOperand::Src, |_| ceiling)
-        .max(1))
+        .max(1);
+    while width > 1 {
+        if leaf_innermost.is_multiple_of(width)
+            && problem
+                .src_geometry
+                .serves(&[(innermost, width)], &src_labels)
+                .is_ok()
+            && problem
+                .dst_geometry
+                .serves(&[(innermost, width)], &dst_labels)
+                .is_ok()
+        {
+            break;
+        }
+        width /= 2;
+    }
+    Ok(width)
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors, MatmulWorkspace};
 use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
@@ -302,7 +303,7 @@ impl RoutineProduct for PackedProduct {
             R::ROWS_KIND,
         )?;
         let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
-            match MatmulWorkspace::bytes_for_problem(hw, &tensors.problem()) {
+            match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
                 Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
                 None => tensors,
             }

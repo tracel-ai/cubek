@@ -1,15 +1,13 @@
-//! Public region-handoff matmul facade ([`MatmulRegion`], [`MatmulRegionStrategy`],
-//! [`MatmulRegionPrepared`]) for fused consumers such as `cubek-swiglu`.
+//! Public region-handoff matmul facade ([`MatmulRegion`], [`MatmulRegionStrategy`]) for fused
+//! consumers such as `cubek-swiglu`.
 
 use crate::kernels::{
-    CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineBlueprint,
-    CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem, MatmulRegionBinding,
-    MatmulRegionOutput, MatmulRegionSpec, MatmulRoutineProblem, MatmulTensors,
+    CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
+    MatmulRegionPrepared, MatmulRegionSpec, MatmulRoutineProblem,
 };
-use cubecl::tile::launch::{Decline, DestinationLaunch};
+use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::Routine;
 
 /// Strategy for region-handoff matmul launches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -22,11 +20,18 @@ pub enum MatmulRegionStrategy {
 }
 
 /// Entry point for matmuls that drain each cube's tile box whole into shared memory and hand the
-/// region to a caller-supplied [`DestinationLaunch`] (e.g., fused gated SwiGLU).
+/// region to a caller-supplied [`DestinationLaunch`](cubecl::tile::launch::DestinationLaunch).
 ///
-/// Output vectorization and extra shared-memory reservations are passed via [`MatmulRegionSpec`]
-/// into [`prepare`](Self::prepare), so all validation happens before launch with zero post-prepare
-/// mutation.
+/// # Assumptions
+///
+/// - `product.roles` matches the column-role layout of the weight tensor bound at dispatch.
+/// - `spec` accurately states the destination buffer's alignment, byte start offset, and any
+///   additional cube shared memory reserved by the consumer.
+///
+/// # Guarantees
+///
+/// - All output vectorization and extra shared-memory checks run inside [`prepare`](Self::prepare)
+///   with zero post-prepare mutation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MatmulRegion {
     strategy: MatmulRegionStrategy,
@@ -46,6 +51,12 @@ impl MatmulRegion {
     }
 
     /// Prepares a region-handoff matmul for `product` and `spec` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if `hw` lacks TMA support, shared memory (including
+    /// `spec.extra_shared_memory_bytes`) exceeds the device budget, or the configured setting
+    /// declines `product`.
     pub fn prepare(
         &self,
         hw: &Hardware,
@@ -64,76 +75,6 @@ impl MatmulRegion {
                 CubeStagedRegionMatmulRoutine::prepare(hw, &problem, &settings)?
             }
         };
-        Ok(MatmulRegionPrepared { blueprint, grid })
-    }
-}
-
-/// Prepared region-handoff matmul launch.
-///
-/// Two prepared region launches compare equal when their compiled blueprint and cube dimensions
-/// match.
-#[derive(Debug, Clone)]
-pub struct MatmulRegionPrepared {
-    blueprint: CubeStagedRegionMatmulRoutineBlueprint,
-    grid: Grid,
-}
-
-impl PartialEq for MatmulRegionPrepared {
-    fn eq(&self, other: &Self) -> bool {
-        self.blueprint == other.blueprint && self.grid.launch.cube_dim == other.grid.launch.cube_dim
-    }
-}
-
-impl Eq for MatmulRegionPrepared {}
-
-impl MatmulRegionPrepared {
-    /// Prepared blueprint.
-    pub fn blueprint(&self) -> &CubeStagedRegionMatmulRoutineBlueprint {
-        &self.blueprint
-    }
-
-    /// Prepared launch grid (including any `extra_shared_memory_bytes` requested in
-    /// [`MatmulRegionSpec`]).
-    pub fn grid(&self) -> &Grid {
-        &self.grid
-    }
-
-    /// Rows covered by one cube's drained shared-memory box.
-    pub fn cube_box_row_count(&self) -> usize {
-        self.blueprint.partitioning.rows() as usize
-    }
-
-    /// Columns per role covered by one cube's drained shared-memory box.
-    pub fn cube_box_col_count(&self) -> usize {
-        self.blueprint.partitioning.columns() as usize
-    }
-
-    /// Cost estimate of this prepared region launch on `product` and `spec`.
-    pub fn estimate(
-        &self,
-        product: &MatmulRoutineProblem,
-        spec: MatmulRegionSpec,
-    ) -> KernelEstimate {
-        let problem = CubeStagedRegionProblem {
-            product: product.clone(),
-            spec,
-        };
-        let mut estimate = KernelEstimate::from(&self.grid);
-        CubeStagedRegionMatmulRoutine::estimate(
-            &problem,
-            &self.blueprint,
-            &self.grid,
-            &mut estimate,
-        );
-        estimate
-    }
-
-    /// Launches this prepared region matmul, constructing the destination operand via `sink`.
-    pub fn dispatch<O: DestinationLaunch>(
-        self,
-        tensors: &MatmulTensors<MatmulRegionOutput>,
-        sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
-    ) -> Result<(), Decline> {
-        CubeStagedRegionMatmulRoutine::dispatch::<O>(tensors, self.blueprint, self.grid, sink)
+        Ok(MatmulRegionPrepared::new(blueprint, grid))
     }
 }

@@ -9,6 +9,7 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::{Partitioning, Region, Tile};
 use cubecl::zspace::shape;
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors,
@@ -120,7 +121,7 @@ where
     .expect("dense float operands bind");
     let hw = Hardware::from_client(&client);
     let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
-        match MatmulWorkspace::bytes_for_problem(&hw, &tensors.problem()) {
+        match Matmul::workspace_bytes_for_problem(&hw, &tensors.problem()) {
             Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(&client, bytes)),
             None => tensors,
         }

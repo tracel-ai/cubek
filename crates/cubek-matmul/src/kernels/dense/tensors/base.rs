@@ -1,17 +1,25 @@
 //! Core [`MatmulTensors`] struct, decline constants, and shared accessors.
 
+use super::{admit, bind, problem, tma};
 use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspace};
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
-    MatmulIndexTable, MatmulLanding, MatmulOutputBuffer, MatmulRoutineProblem, MatmulView,
+    MatmulBinding, MatmulBlueprint, MatmulIndexTable, MatmulLanding, MatmulOutput,
+    MatmulOutputBuffer, MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem, MatmulView,
 };
 use cubecl::client::Client;
+use cubecl::ir::ElemType;
 use cubecl::prelude::BufferArg;
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::launch::{Bound, Decline};
-use cubecl::tile::{Dimension, Geometry};
+use cubecl::tile::launch::{Bound, Decline, Unbound};
+use cubecl::tile::{Dimension, Geometry, Launcher, StageStorage, TileTensorLaunch};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulRowsKind, MatmulWorkItem};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulMicrokernel, MatmulOperands, MatmulRowsKind, MatmulStage, MatmulWorkItem,
+};
+use cubek_std::layout::stored::BlockScales;
+use cubek_std::layout::{BindingOrder, ColumnRoles};
+use cubek_std::routine::Grid;
 use std::borrow::Cow;
 
 /// What a launch writing into its caller's output declines: an output of another shape than the
@@ -123,7 +131,7 @@ pub struct MatmulTensors<Out = MatmulOutputBuffer> {
 
 /// A problem read once off the tensors it is stated by, shared by their clones.
 #[derive(Clone, Default)]
-pub(super) struct StatedProblem(pub(super) Arc<SyncOnceCell<MatmulRoutineProblem>>);
+pub struct StatedProblem(pub Arc<SyncOnceCell<MatmulRoutineProblem>>);
 
 impl<Out: core::fmt::Debug> core::fmt::Debug for MatmulTensors<Out> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -140,10 +148,82 @@ impl<Out: core::fmt::Debug> core::fmt::Debug for MatmulTensors<Out> {
 }
 
 impl MatmulTensors<MatmulOutputBuffer> {
+    /// The product of `lhs` and `rhs`, both on `client`'s device, its output allocated in a float
+    /// input's element.
+    pub fn new(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        admit::new(client, lhs, rhs, rows_kind)
+    }
+
+    /// [`new`](Self::new) into an output of `out`: what a product whose lhs is packed, and
+    /// so names no float element, is written in.
+    pub fn written_in(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+    ) -> Result<Self, Decline> {
+        admit::written_in(client, lhs, rhs, out)
+    }
+
+    /// The product of `lhs` and `rhs`, both on `client`'s device, written into `out`.
+    pub fn writing_into(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: PlainTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        admit::writing_into(client, lhs, rhs, out, rows_kind)
+    }
+
+    /// The float `lhs` against `rhs`, every batch reading its entry of `table`, written into
+    /// `out`.
+    pub fn indexed(
+        client: &Client,
+        lhs: PlainTensor,
+        rhs: StoredTensor,
+        table: MatmulIndexTable,
+        out: PlainTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        admit::indexed(client, lhs, rhs, table, out, rows_kind)
+    }
+
+    /// `tensor`, a float operand over `dimensions`, as a product beside a packed input reads it.
+    pub fn beside_packed(
+        client: &Client,
+        tensor: PlainTensor,
+        dimensions: [Dimension; 2],
+        k: usize,
+    ) -> Result<PlainTensor, Decline> {
+        admit::beside_packed(client, tensor, dimensions, k)
+    }
+
+    /// The three operands bound as `blueprint` states them, on `grid`: under its partitioning, at
+    /// its widths, the output its buffer.
+    pub fn bind<Mk: MatmulMicrokernel, SM>(
+        &self,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        grid: &Grid,
+    ) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        bind::bind_buffer(self, blueprint, grid)
+    }
+
     /// The output as a launch wrote it where the launch allocated it; `None` where the caller
     /// handed its own ([`writing_into`](Self::writing_into)).
     pub fn into_out(self) -> Option<TensorHandle> {
         self.out.tensor
+    }
+}
+
+impl MatmulTensors<MatmulOutputBuffer> {
+    pub(crate) fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
+        admit::packed_output(lhs, rhs)
     }
 
     /// Returns a view of these tensors read for `rows_kind`, borrowing `self` when already
@@ -238,6 +318,28 @@ impl MatmulTensors<MatmulOutputBuffer> {
 }
 
 impl MatmulTensors<Geometry> {
+    /// The product of `lhs` and `rhs`, handed to a sink the caller binds.
+    pub fn sink(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        admit::sink(client, lhs, rhs, rows_kind)
+    }
+
+    /// The three operands bound as `blueprint` states them, on `grid`, the output derived over the
+    /// sink's layout rather than a buffer.
+    pub fn bind<Mk: MatmulMicrokernel, SM>(
+        &self,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        grid: &Grid,
+    ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        bind::bind_sink(self, blueprint, grid)
+    }
+}
+
+impl MatmulTensors<Geometry> {
     /// Returns these sink tensors read for `rows_kind`, returning `self` unchanged when already
     /// compatible.
     pub(crate) fn into_rows_kind(self, rows_kind: MatmulRowsKind) -> Result<Self, Decline> {
@@ -248,6 +350,32 @@ impl MatmulTensors<Geometry> {
         rebuilt.reading = self.reading;
         rebuilt.workspace = self.workspace;
         Ok(rebuilt)
+    }
+}
+
+impl MatmulTensors<MatmulRegionOutput> {
+    /// The product of `lhs` and the packed weight `rhs`, whose columns hold `roles`, each cube's
+    /// Region of it handed whole to a destination writing `half`.
+    pub fn for_region(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+        half: PlainTensor,
+    ) -> Result<Self, Decline> {
+        admit::for_region(client, lhs, rhs, roles, half)
+    }
+}
+
+impl MatmulTensors<MatmulRegionOutput> {
+    /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
+    /// launcher its inputs bind under.
+    pub(crate) fn bind_region<Mk: MatmulMicrokernel, SM>(
+        &self,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        grid: &Grid,
+    ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
+        bind::bind_region(self, blueprint, grid)
     }
 }
 
@@ -316,50 +444,105 @@ impl<Out> MatmulTensors<Out> {
 impl<Out: MatmulLanding> MatmulTensors<Out> {
     /// The problem the three tensors state.
     pub fn problem(&self) -> MatmulRoutineProblem {
-        self.stated.0.get_or_init(|| self.state_problem()).clone()
+        self.stated
+            .0
+            .get_or_init(|| problem::state_problem(self))
+            .clone()
     }
 
     /// The work item the launch they were read for hands its microkernel.
     pub fn work_item(&self) -> MatmulWorkItem {
-        self.read(|view| view.work_item())
+        read(self, |view| view.work_item())
+    }
+}
+
+impl<Out: MatmulOutput> MatmulTensors<Out> {
+    /// The output's tensor map, its descriptor moving `stage`'s box of the output, dense.
+    pub(crate) fn tma_output(&self, stage: &MatmulStage) -> Result<TileTensorLaunch, Decline> {
+        tma::tma_output(self, stage)
+    }
+}
+
+impl<Out: MatmulLanding> MatmulTensors<Out> {
+    /// Binds last-arrival partial slots and arrival counters from the caller-owned
+    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
+    pub(crate) fn bind_last_arrival<Mk: MatmulMicrokernel, SM>(
+        &self,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        launcher: &Launcher,
+    ) -> Result<MatmulLastArrivalBinding, Decline>
+    where
+        Out: MatmulOutput,
+    {
+        bind::bind_last_arrival(self, blueprint, launcher)
     }
 
-    pub(super) fn plain(&self) -> [&PlainTensor; 2] {
-        [&self.lhs, &self.rhs].map(|operand| match operand.read() {
-            StoredRead::Float => operand.values(),
-            StoredRead::ScalesAlong(_) | StoredRead::Blocks(_) => panic!("both inputs are float"),
-        })
+    /// The lhs's and the rhs's tensor maps for float inputs.
+    pub(crate) fn tma_operands(
+        &self,
+        stage: &MatmulStage,
+        storage: &StageStorage,
+        orders: MatmulOperands<BindingOrder>,
+    ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
+        tma::tma_operands(self, stage, storage, orders)
     }
 
-    pub(super) fn batch_dimensions(&self) -> Vec<Dimension> {
-        let dims = match &self.table {
-            Some(table) => table.entries().shape().rank(),
-            None => self.lhs.values().shape().rank() - 2,
-        };
-        MatmulRoutineProblem::batch_dimensions_of(dims)
+    /// A packed product's inputs for stages the TMA engine fills.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tma_packed_operands(
+        &self,
+        launcher: &Launcher,
+        stage: &MatmulStage,
+        storage: &StageStorage,
+        orders: MatmulOperands<BindingOrder>,
+        widths: MatmulOperands<usize>,
+        scales: BlockScales,
+        planned: Option<MatmulBlocks>,
+    ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
+        tma::tma_packed_operands(
+            self, launcher, stage, storage, orders, widths, scales, planned,
+        )
     }
+}
 
-    pub(super) fn table_batches(&self) -> Vec<Dimension> {
-        self.table.as_ref().map_or_else(Vec::new, |table| {
-            MatmulRoutineProblem::batch_dimensions_of(table.entries().shape().rank())
-        })
-    }
+pub fn plain<Out>(tensors: &MatmulTensors<Out>) -> [&PlainTensor; 2] {
+    [&tensors.lhs, &tensors.rhs].map(|operand| match operand.read() {
+        StoredRead::Float => operand.values(),
+        StoredRead::ScalesAlong(_) | StoredRead::Blocks(_) => panic!("both inputs are float"),
+    })
+}
 
-    pub(super) fn rows(&self) -> usize {
-        self.read(|view| view.rows())
-    }
+pub fn batch_dimensions<Out>(tensors: &MatmulTensors<Out>) -> Vec<Dimension> {
+    let dims = match &tensors.table {
+        Some(table) => table.entries().shape().rank(),
+        None => tensors.lhs.values().shape().rank() - 2,
+    };
+    MatmulRoutineProblem::batch_dimensions_of(dims)
+}
 
-    pub(super) fn read<T>(&self, f: impl FnOnce(MatmulView<'_>) -> T) -> T {
-        let problem = self.problem();
-        let view = MatmulView::new(&problem, self.rows_kind)
-            .expect("tensors read for a rows' kind hold their rows as it reads them");
-        f(view)
-    }
+pub fn table_batches<Out>(tensors: &MatmulTensors<Out>) -> Vec<Dimension> {
+    tensors.table.as_ref().map_or_else(Vec::new, |table| {
+        MatmulRoutineProblem::batch_dimensions_of(table.entries().shape().rank())
+    })
+}
 
-    pub(super) fn blocks(&self) -> MatmulBlocks {
-        self.read(|view| view.blocks())
-            .expect("a packed input puts the product in a block-split space")
-    }
+pub fn rows<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> usize {
+    read(tensors, |view| view.rows())
+}
+
+pub fn read<Out: MatmulLanding, T>(
+    tensors: &MatmulTensors<Out>,
+    f: impl FnOnce(MatmulView<'_>) -> T,
+) -> T {
+    let problem = tensors.problem();
+    let view = MatmulView::new(&problem, tensors.rows_kind)
+        .expect("tensors read for a rows' kind hold their rows as it reads them");
+    f(view)
+}
+
+pub fn blocks<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> MatmulBlocks {
+    read(tensors, |view| view.blocks())
+        .expect("a packed input puts the product in a block-split space")
 }
 
 /// What a launch whose cubes share its boxes' `K` binds beside its operands.

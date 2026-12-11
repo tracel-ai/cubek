@@ -47,27 +47,27 @@ impl StoredLayout {
 
 /// Complete host-side description of a storage-tiled tensor and the relayout geometry needed to
 /// populate or unpack it.
-pub(super) struct StoredLayoutSpec {
-    pub(super) values: Metadata,
-    pub(super) words: Metadata,
-    pub(super) geometry: RelayoutGeometry,
-    pub(super) word_count: usize,
-    pub(super) per_word: usize,
+pub struct StoredLayoutSpec {
+    pub values: Metadata,
+    pub words: Metadata,
+    pub geometry: RelayoutGeometry,
+    pub word_count: usize,
+    pub per_word: usize,
 }
 
 /// Dimensions and outermost tile sizes shared by both tiling and untiling launches.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RelayoutGeometry {
-    /// Leading batch dims ahead of the named dimensions (Arrival Usage).
-    pub(super) batches: Vec<usize>,
-    /// Named dimensions and their extents, walked in order (Arrival Usage).
-    pub(super) extents: Vec<(Dimension, usize)>,
-    /// Outermost stored tile extent along each named dimension, walked in order (Arrival Usage).
-    pub(super) tiles: Vec<(Dimension, usize)>,
+pub struct RelayoutGeometry {
+    /// Leading batch dims ahead of the named dimensions, walked in order.
+    pub batches: Vec<usize>,
+    /// Named dimensions and their extents, walked in order.
+    pub extents: Vec<(Dimension, usize)>,
+    /// Outermost stored tile extent along each named dimension, walked in order.
+    pub tiles: Vec<(Dimension, usize)>,
 }
 
 impl StoredLayoutSpec {
-    pub(super) fn new(
+    pub fn new(
         shape: &[usize],
         dimensions: &[Dimension],
         dtype: ElemType,
@@ -134,7 +134,7 @@ impl StoredLayoutSpec {
 
 impl RelayoutGeometry {
     /// Derives the logical shape and relayout geometry for untiling a plain storage-tiled source.
-    pub(super) fn untiling(
+    pub fn untiling(
         src: &TensorBinding,
         dtype: ElemType,
     ) -> Result<(Vec<usize>, Self), StorageError> {
