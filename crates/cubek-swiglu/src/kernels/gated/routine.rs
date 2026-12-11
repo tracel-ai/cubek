@@ -66,12 +66,10 @@ pub struct CubeStagedGatedProductRoutineSettings {
     pub product: CubeStagedTmaStoredMatmulRoutineSettings,
 }
 
-/// Every decision of one launch: the matmul's, the shared-memory read width, the gating
-/// microkernels, and the sink mode.
+/// Every decision of one launch: the matmul's, the gating microkernels, and the sink mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeStagedGatedProductRoutineBlueprint {
     pub product: CubeStagedMatmulRoutineBlueprint,
-    pub read_width: usize,
     pub sink: CubeRegionSwigluMicrokernel,
     pub nvfp4_sink: CubeRegionSwigluNvfp4Microkernel,
     pub mode: GatedSink,
@@ -116,7 +114,6 @@ impl CubeStagedGatedProductRoutine {
             return Result::broken(GATED_CALL_PREPARED);
         }
         let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
-        let read_width = blueprint.read_width;
         let microkernel = blueprint.sink;
         let nvfp4_microkernel = blueprint.nvfp4_sink;
         let box_rows = blueprint.product.partitioning.rows() as usize;
@@ -152,7 +149,6 @@ impl CubeStagedGatedProductRoutine {
                     half_rows,
                     half_cols,
                     product: region.product,
-                    read_width,
                     microkernel,
                     nvfp4_microkernel,
                     box_rows,
@@ -279,18 +275,6 @@ impl CubeStagedGatedProductRoutine {
     }
 }
 
-/// Widest power-of-two vector width (up to 8 and within `hw.register_values(element)`) dividing
-/// `box_n_role`, used to revectorize dense shared-memory box reads (e.g. 8 for 16-bit floats on
-/// 128-bit load hardware).
-fn smem_read_width(hw: &Hardware, element: ElemType, box_n_role: usize) -> usize {
-    let target = hw.register_values(element).min(8);
-    let mut width = 1usize;
-    while width * 2 <= target && box_n_role.is_multiple_of(width * 2) {
-        width *= 2;
-    }
-    width
-}
-
 impl Routine for CubeStagedGatedProductRoutine {
     type Problem = GatedProductProblem;
     type Microkernel = CubeStagedMicrokernel;
@@ -321,8 +305,8 @@ impl Routine for CubeStagedGatedProductRoutine {
     }
 
     /// The matmul with its box taken by the gating
-    /// ([`prepare_for_region`](CubeStagedTmaStoredMatmulRoutine::prepare_for_region)), its SMEM
-    /// read width chosen for widened loads, and its sink prepared for `problem.sink`.
+    /// ([`prepare_for_region`](CubeStagedTmaStoredMatmulRoutine::prepare_for_region)) and its sink
+    /// prepared for `problem.sink`.
     fn prepare(
         hw: &Hardware,
         problem: &GatedProductProblem,
@@ -345,13 +329,11 @@ impl Routine for CubeStagedGatedProductRoutine {
             Self::half_width(hw, problem, &product)
         };
         let element = problem.product.elements.out;
-        let read_width = smem_read_width(hw, element, box_n_role);
         let sink = CubeRegionSwigluMicrokernel::new(element);
         let nvfp4_sink = CubeRegionSwigluNvfp4Microkernel::new(element);
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
                 product,
-                read_width,
                 sink,
                 nvfp4_sink,
                 mode: problem.sink,
