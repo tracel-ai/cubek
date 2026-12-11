@@ -42,7 +42,7 @@ impl AxisLayout {
             return Self::Plain;
         }
         let single_block =
-            space.contains(block) && !space.is_dynamic(block) && space.extent(block) <= 1;
+            !space.contains(block) || (!space.is_dynamic(block) && space.extent(block) <= 1);
         if space.is_dynamic(inner) || single_block {
             Self::InnerOnly
         } else {
@@ -56,15 +56,18 @@ impl AxisLayout {
 /// reduction) or directly into packed NVFP4 buffers.
 pub struct GatedSwigluDestination;
 
-/// Float-half sink launch arguments: the half tensor and an optional 1-word `Atomic<u32>` `amax`.
+/// Float-half sink launch arguments: the half tensor, optional 1-word `Atomic<u32>` `amax`, and
+/// the cube's float-half gating microkernel.
 #[derive(CubeType, CubeLaunch)]
 pub struct GatedHalfSinkArg {
     pub half: TileTensor<'static>,
     pub amax: ComptimeOption<&'static [Atomic<u32>]>,
+    #[cube(comptime)]
+    pub microkernel: CubeRegionSwigluMicrokernel,
 }
 
 /// Packed NVFP4 sink launch arguments: packed `e2m1` words, packed `ue4m3` block scales, `f32`
-/// per-tensor scale, calibration bound, and output layout.
+/// per-tensor scale, calibration bound, output layout, and the cube's NVFP4 gating microkernel.
 #[derive(CubeType, CubeLaunch, Clone)]
 #[expand(derive(Clone))]
 pub struct GatedNvfp4SinkArg {
@@ -73,14 +76,16 @@ pub struct GatedNvfp4SinkArg {
     pub out_global_scale: Box<[f32]>,
     pub bound: BoundScalar,
     pub layout: Nvfp4OutputLayout,
+    #[cube(comptime)]
+    pub microkernel: CubeRegionSwigluNvfp4Microkernel,
 }
 
 /// Output sink selected at launch time for [`GatedSwigluDestination`].
-#[derive(CubeType, CubeLaunch)]
 #[allow(
     dead_code,
-    reason = "constructed through CubeLaunch/CubeType expansion"
+    reason = "variants are constructed via CubeLaunch Args and matched inside #[cube] expansion"
 )]
+#[derive(CubeType, CubeLaunch)]
 pub enum GatedSwigluSinkArg {
     Half(GatedHalfSinkArg),
     Nvfp4(GatedNvfp4SinkArg),
@@ -111,12 +116,6 @@ pub struct GatedSwigluArg {
     /// The product's spec, which the launch derived for its own output.
     #[cube(comptime)]
     pub spec: TileSpec,
-    /// The cube's float-half gating microkernel.
-    #[cube(comptime)]
-    pub microkernel: CubeRegionSwigluMicrokernel,
-    /// The cube's NVFP4 gating microkernel.
-    #[cube(comptime)]
-    pub nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
     /// Rows of the gated output one cube's box covers.
     #[cube(comptime)]
     pub box_rows: usize,
@@ -129,37 +128,37 @@ pub struct GatedSwigluArg {
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct GatedHalfServed {
-    half: Tile,
-    amax: ComptimeOption<&'static [Atomic<u32>]>,
+    pub half: Tile,
+    pub amax: ComptimeOption<&'static [Atomic<u32>]>,
+    #[cube(comptime)]
+    pub microkernel: CubeRegionSwigluMicrokernel,
 }
 
 /// Served output sink held inside [`GatedSwigluServedDestination`] and
 /// [`GatedSwigluOpenedDestination`].
-#[derive(CubeType, Clone)]
-#[expand(derive(Clone))]
 #[allow(
     dead_code,
-    clippy::large_enum_variant,
-    reason = "constructed through CubeType expansion; CubeType enums cannot box variants"
+    reason = "variants are constructed via CubeType generated constructors inside #[cube] expansion"
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-local served destination argument; boxing would add a heap allocation per launch"
+)]
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
 pub enum GatedSwigluServedSink {
     Half(GatedHalfServed),
     Nvfp4(GatedNvfp4SinkArg),
 }
 
-/// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes, the
-/// selected sink, and the gating microkernels. `E` is the product's element, the one its box is
-/// drained in.
+/// What [`GatedSwigluDestination`] serves a kernel: the product's tile no store writes and the
+/// selected sink. `E` is the product's element, the one its box is drained in.
 #[derive(CubeType)]
 pub struct GatedSwigluServedDestination<E: Numeric> {
     product: Tile,
     sink: GatedSwigluServedSink,
     half_rows: u32,
     half_cols: u32,
-    #[cube(comptime)]
-    microkernel: CubeRegionSwigluMicrokernel,
-    #[cube(comptime)]
-    nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
     #[cube(comptime)]
     box_rows: usize,
     #[cube(comptime)]
@@ -178,10 +177,6 @@ pub struct GatedSwigluOpenedDestination<E: Numeric> {
     sink: GatedSwigluServedSink,
     half_rows: u32,
     half_cols: u32,
-    #[cube(comptime)]
-    microkernel: CubeRegionSwigluMicrokernel,
-    #[cube(comptime)]
-    nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
     #[cube(comptime)]
     box_rows: usize,
     #[cube(comptime)]
@@ -231,6 +226,7 @@ impl Destination for GatedSwigluDestination {
                 GatedSwigluServedSink::new_Half(GatedHalfServed {
                     half: half_arg.half.tile_mut(partitioning),
                     amax: half_arg.amax.clone(),
+                    microkernel: comptime!(half_arg.microkernel),
                 })
             }
             GatedSwigluSinkArg::Nvfp4(nvfp4_arg) => {
@@ -242,8 +238,6 @@ impl Destination for GatedSwigluDestination {
             sink,
             half_rows: arg.half_rows,
             half_cols: arg.half_cols,
-            microkernel: comptime!(arg.microkernel),
-            nvfp4_microkernel: comptime!(arg.nvfp4_microkernel),
             box_rows: comptime!(arg.box_rows),
             box_cols: comptime!(arg.box_cols),
             row_layout,
@@ -270,8 +264,6 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
             sink: self.sink.clone(),
             half_rows: self.half_rows,
             half_cols: self.half_cols,
-            microkernel: comptime!(self.microkernel),
-            nvfp4_microkernel: comptime!(self.nvfp4_microkernel),
             box_rows: comptime!(self.box_rows),
             box_cols: comptime!(self.box_cols),
             row_layout: comptime!(self.row_layout),
@@ -280,8 +272,22 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
         }
     }
 
-    /// Nothing: each cube met after its last box ([`OpenedDestination::close`]).
-    fn finish(&self) {}
+    /// Publishes the NVFP4 per-tensor scale once from cube 0 unit 0; no-op for float-half sinks.
+    fn finish(&self) {
+        let mut sink = self.sink.clone();
+        match &mut sink {
+            GatedSwigluServedSink::Half(_) => (),
+            GatedSwigluServedSink::Nvfp4(nvfp4_sink) => publish_nvfp4_global_scale(nvfp4_sink),
+        }
+    }
+}
+
+/// Writes the floored per-tensor NVFP4 coarse scale once per launch from cube 0, unit 0.
+#[cube]
+fn publish_nvfp4_global_scale(nvfp4_sink: &mut GatedNvfp4SinkArg) {
+    if CUBE_POS == 0usize && UNIT_POS == 0u32 {
+        nvfp4_sink.out_global_scale[0usize] = nvfp4_sink.bound.nvfp4_coarse_scale();
+    }
 }
 
 #[cube]
@@ -309,15 +315,13 @@ impl<E: Numeric> GatedSwigluOpenedDestination<E> {
         bounds: SwigluBoxBounds,
         half_sink: &mut GatedHalfServed,
     ) {
-        let microkernel = comptime!(self.microkernel);
+        let microkernel = comptime!(half_sink.microkernel);
         let out = half_sink.half.at(at);
         #[comptime]
         match half_sink.amax.clone() {
-            ComptimeOption::Some(amax) => {
-                microkernel
-                    .runtime()
-                    .swiglu_with_amax(gate, up, &out, amax, bounds);
-            }
+            ComptimeOption::Some(amax) => microkernel
+                .runtime()
+                .swiglu_with_amax(gate, up, &out, amax, bounds),
             ComptimeOption::None => microkernel.runtime().swiglu(gate, up, &out),
         }
     }
@@ -329,7 +333,7 @@ impl<E: Numeric> GatedSwigluOpenedDestination<E> {
         bounds: SwigluBoxBounds,
         nvfp4_sink: &mut GatedNvfp4SinkArg,
     ) {
-        let microkernel = comptime!(self.nvfp4_microkernel);
+        let microkernel = comptime!(nvfp4_sink.microkernel);
         microkernel.runtime().swiglu_nvfp4(
             gate,
             up,
@@ -338,7 +342,6 @@ impl<E: Numeric> GatedSwigluOpenedDestination<E> {
             &nvfp4_sink.layout,
             &mut nvfp4_sink.out_words,
             &mut nvfp4_sink.out_scales,
-            &mut nvfp4_sink.out_global_scale,
         );
     }
 }
@@ -361,9 +364,9 @@ fn axis_origin(
 
 #[cube]
 impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
-    /// `sum`, the box its cube drained whole into shared memory, its gate's role and its up's
-    /// widened for wide shared-memory reads and gated into the selected sink. The cube meets
-    /// first, so every plane's drain is visible to every unit that reads it.
+    /// `sum`, the box its cube drained whole into shared memory, widened via [`Tile::widened`]
+    /// for wide shared-memory reads and gated into the selected sink. The cube meets first, so
+    /// every plane's drain is visible to every unit that reads it.
     fn consume(&mut self, at: &Region, sum: &Tile) {
         sync_cube();
         let wide = sum.widened();
@@ -373,10 +376,10 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
         let mut sink = self.sink.clone();
         match &mut sink {
             GatedSwigluServedSink::Half(half_sink) => {
-                self.consume_half(at, &gate, &up, bounds, half_sink);
+                self.consume_half(at, &gate, &up, bounds, half_sink)
             }
             GatedSwigluServedSink::Nvfp4(nvfp4_sink) => {
-                self.consume_nvfp4(&gate, &up, bounds, nvfp4_sink);
+                self.consume_nvfp4(&gate, &up, bounds, nvfp4_sink)
             }
         }
     }
@@ -392,19 +395,21 @@ pub enum GatedSwigluSinkOperand {
     Half {
         half: TileTensorLaunch,
         amax: Option<BufferArg>,
+        microkernel: CubeRegionSwigluMicrokernel,
     },
-    Nvfp4(GatedNvfp4Output),
+    Nvfp4 {
+        output: GatedNvfp4Output,
+        microkernel: CubeRegionSwigluNvfp4Microkernel,
+    },
 }
 
 /// What [`GatedSwigluDestination`] launches from: the selected sink, the logical output extents,
-/// what the product derived for its own output, and the cube's gating.
+/// what the product derived for its own output, and the cube's box dimensions.
 pub struct GatedSwigluOperand {
     pub sink: GatedSwigluSinkOperand,
     pub half_rows: u32,
     pub half_cols: u32,
     pub product: Unbound,
-    pub microkernel: CubeRegionSwigluMicrokernel,
-    pub nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
     pub box_rows: usize,
     pub box_cols: usize,
 }
@@ -420,49 +425,71 @@ impl DestinationLaunch for GatedSwigluDestination {
         } = operand.product;
         let elements = geometry.shape().iter().product::<usize>();
         let sink = match operand.sink {
-            GatedSwigluSinkOperand::Half { half, amax } => {
-                GatedSwigluSinkArgArgs::Half(GatedHalfSinkArgLaunch::new(half, amax.into()))
-            }
-            GatedSwigluSinkOperand::Nvfp4(nvfp4) => {
-                let bound = match nvfp4.bound_elem {
-                    ElemType::Float(FloatKind::F32) => {
-                        BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
-                    }
-                    ElemType::Float(FloatKind::F16) => {
-                        BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
-                    }
-                    ElemType::Float(FloatKind::BF16) => {
-                        BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
-                    }
-                    other => {
-                        panic!("GatedSwigluDestination: unsupported bound element {other:?}")
-                    }
-                };
-                GatedSwigluSinkArgArgs::Nvfp4(GatedNvfp4SinkArgLaunch::new(
-                    unsafe { BufferArg::from_raw_parts(nvfp4.out_words, nvfp4.out_words_len) },
-                    unsafe { BufferArg::from_raw_parts(nvfp4.out_scales, nvfp4.out_scales_len) },
-                    unsafe { BufferArg::from_raw_parts(nvfp4.out_global_scale, 1) },
-                    bound,
-                    nvfp4.layout.into_launch_args(),
-                ))
-            }
+            GatedSwigluSinkOperand::Half {
+                half,
+                amax,
+                microkernel,
+            } => GatedSwigluSinkArgArgs::Half(GatedHalfSinkArgLaunch::new(
+                half,
+                amax.into(),
+                microkernel,
+            )),
+            GatedSwigluSinkOperand::Nvfp4 {
+                output: nvfp4,
+                microkernel,
+            } => nvfp4_sink_arg(nvfp4, microkernel),
         };
         GatedSwigluArgLaunch::new(
             sink,
             operand.half_rows,
             operand.half_cols,
-            geometry.shape().iter().map(|&e| e as u32).collect(),
-            geometry.strides().iter().map(|&s| s as u32).collect(),
-            elements as u32,
+            geometry
+                .shape()
+                .iter()
+                .map(|&e| u32::try_from(e).expect("gated product shape fits in u32"))
+                .collect(),
+            geometry
+                .strides()
+                .iter()
+                .map(|&s| u32::try_from(s).expect("gated product stride fits in u32"))
+                .collect(),
+            u32::try_from(elements).expect("gated product element count fits in u32"),
             vector_value_count,
             geometry.rank(),
             spec,
-            operand.microkernel,
-            operand.nvfp4_microkernel,
             operand.box_rows,
             operand.box_cols,
         )
     }
+}
+
+/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`].
+fn nvfp4_sink_arg(
+    nvfp4: GatedNvfp4Output,
+    microkernel: CubeRegionSwigluNvfp4Microkernel,
+) -> GatedSwigluSinkArgArgs {
+    // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
+    // usable byte capacity for `bound`, `out_words`, `out_scales`, and `out_global_scale`.
+    let bound = match nvfp4.bound_elem {
+        ElemType::Float(FloatKind::F32) => {
+            BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+        }
+        ElemType::Float(FloatKind::F16) => {
+            BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+        }
+        ElemType::Float(FloatKind::BF16) => {
+            BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+        }
+        other => panic!("GatedSwigluDestination: unsupported bound element {other:?}"),
+    };
+    GatedSwigluSinkArgArgs::Nvfp4(GatedNvfp4SinkArgLaunch::new(
+        unsafe { BufferArg::from_raw_parts(nvfp4.out_words, nvfp4.out_words_len) },
+        unsafe { BufferArg::from_raw_parts(nvfp4.out_scales, nvfp4.out_scales_len) },
+        unsafe { BufferArg::from_raw_parts(nvfp4.out_global_scale, 1) },
+        bound,
+        nvfp4.layout.into_launch_args(),
+        microkernel,
+    ))
 }
 
 /// The write-only erased tensor behind the product's tile, `elements` long in lines of `N`, which

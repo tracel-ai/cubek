@@ -397,6 +397,10 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                         any_packed,
                         HypercubeLastArrivalMatmulRoutine.packed_settings(hw),
                     ),
+                    packed(
+                        any_packed,
+                        HypercubeLastArrivalMatmulRoutine.block_scaled_settings(hw),
+                    ),
                 ],
             ),
         ),

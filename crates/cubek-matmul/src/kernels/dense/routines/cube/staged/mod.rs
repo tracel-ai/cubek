@@ -16,8 +16,9 @@ mod units;
 mod wgmma;
 
 pub use base::{CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
-pub(crate) use base::{estimate_in_blocks, widths_in_blocks};
+pub(crate) use base::{bind_tma_inputs_for, check_tma_fill, estimate_in_blocks, widths_in_blocks};
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
+pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};
 pub use filler::*;
 pub use tma_stored::*;
 pub use units::*;

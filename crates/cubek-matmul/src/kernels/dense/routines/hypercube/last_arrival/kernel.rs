@@ -53,9 +53,6 @@ pub fn hypercube_last_arrival_matmul_kernel<
             microkernel.cube.walk(),
             storage.clone(),
         );
-        if i + 1 < portion.touched() {
-            sync_cube();
-        }
     }
     dest.finish();
 }

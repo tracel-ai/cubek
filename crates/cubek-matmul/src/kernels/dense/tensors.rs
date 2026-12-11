@@ -470,18 +470,7 @@ impl MatmulTensors<MatmulRegionOutput> {
         roles: ColumnRoles,
         half: PlainTensor,
     ) -> Result<Self, Decline> {
-        let laid = rhs
-            .packing()
-            .and_then(|packing| packing.operand.tile_order())
-            .map(TileOrder::roles);
-        if laid != Some(roles) {
-            return Err(MATMUL_REGION_ROLES_UNLAID);
-        }
-        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
-        let rows = MatmulTensors::rows_of(&lhs, k);
-        let columns = roles
-            .role_width(rhs.extent([K, N], N))
-            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        let (lhs, rhs, [rows, columns]) = Self::region_inputs(client, lhs, rhs, roles)?;
         if half.shape().as_slice() != [rows, columns] {
             return Err(GATED_HALF_MISSHAPEN);
         }
@@ -518,25 +507,14 @@ impl MatmulTensors<MatmulRegionOutput> {
         roles: ColumnRoles,
         elem: ElemType,
     ) -> Result<Self, Decline> {
-        let laid = rhs
-            .packing()
-            .and_then(|packing| packing.operand.tile_order())
-            .map(TileOrder::roles);
-        if laid != Some(roles) {
-            return Err(MATMUL_REGION_ROLES_UNLAID);
-        }
-        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
-        let rows = MatmulTensors::rows_of(&lhs, k);
-        let columns = roles
-            .role_width(rhs.extent([K, N], N))
-            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        let (lhs, rhs, shape) = Self::region_inputs(client, lhs, rhs, roles)?;
         Ok(Self {
             client: client.clone(),
             lhs,
             rhs,
             out: MatmulRegionOutput {
                 half: None,
-                shape: [rows, columns],
+                shape,
                 elem,
                 roles,
             },
@@ -563,21 +541,12 @@ impl MatmulTensors<MatmulRegionOutput> {
         let blocks = self.blocks();
         let roles = self.out.roles.count();
         let columns = blocks.n;
-        let half = match &self.out.half {
-            Some(half) => {
-                let (half, half_dimensions) = half.restated(&blocks, M, N, &[]);
-                Some(
-                    launcher
-                        .arg(half.binding, half.elem)
-                        .dimensions(&half_dimensions)
-                        .vectorize(blueprint.widths.out)
-                        .build()
-                        .or_broken(ADMITTED_PLAN_RUNS)?
-                        .arg(),
-                )
-            }
-            None => None,
-        };
+        let half = self
+            .out
+            .half
+            .as_ref()
+            .map(|half| Self::bind_region_half(&launcher, half, &blocks, blueprint.widths.out))
+            .transpose()?;
         // The product's rows step over every role of them, and its roles lie between the rows and
         // a role's columns.
         let mut product_dims = blocks.restated_dims(M, N, roles * columns);
@@ -602,6 +571,45 @@ impl MatmulTensors<MatmulRegionOutput> {
             .build_spec()
             .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok((launcher, MatmulRegionBinding { product, half }))
+    }
+}
+
+impl MatmulTensors<MatmulRegionOutput> {
+    fn region_inputs(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+    ) -> Result<(StoredTensor, StoredTensor, [usize; 2]), Decline> {
+        let laid = rhs
+            .packing()
+            .and_then(|packing| packing.operand.tile_order())
+            .map(TileOrder::roles);
+        if laid != Some(roles) {
+            return Err(MATMUL_REGION_ROLES_UNLAID);
+        }
+        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
+        let rows = MatmulTensors::rows_of(&lhs, k);
+        let columns = roles
+            .role_width(rhs.extent([K, N], N))
+            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        Ok((lhs, rhs, [rows, columns]))
+    }
+
+    fn bind_region_half(
+        launcher: &Launcher,
+        half: &PlainTensor,
+        blocks: &MatmulBlocks,
+        width: usize,
+    ) -> Result<TileTensorLaunch, Decline> {
+        let (half, half_dimensions) = half.restated(blocks, M, N, &[]);
+        Ok(launcher
+            .arg(half.binding, half.elem)
+            .dimensions(&half_dimensions)
+            .vectorize(width)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?
+            .arg())
     }
 }
 
@@ -1543,22 +1551,12 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                 &blocks,
                 values(which, operand.values(), dimensions, width)?,
             ),
-            // A launch the TMA engine fills binds its packed inputs again through descriptors
-            // (`tma_packed_operands`), scales and all, so the launcher states their scales as a
-            // reader of fields takes them, which reads them where they lie, in tiles or in
-            // rows. A non-TMA launch over an operand whose block scales lie in tiles of their own
-            // also binds them as fields so copy-engine / unit stages (including `planes_along_k > 1`)
-            // can stage the compact packed words directly from tile order.
+            // Block-scale binding mode was settled in kernel selection (`blueprint.block_scales`).
             StoredRead::Blocks(planned) => operand.bind(
                 &launcher,
                 planned,
                 width,
-                match blueprint.microkernel.fills_by_tma()
-                    || planned.tile_order().is_some_and(TileOrder::scales_in_tiles)
-                {
-                    true => BlockScales::Fields,
-                    false => blueprint.microkernel.block_scales(),
-                },
+                blueprint.block_scales.get(which),
                 problem.outer_scale(which, blueprint.microkernel.outer_scale()),
             ),
         };

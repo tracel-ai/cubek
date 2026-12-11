@@ -37,21 +37,76 @@ impl EstimatedProblem for GatedProductProblem {
         let product = &self.product;
         let roles = product.roles.count();
         let one_role = product.demand();
-        let weight_role = product.inputs.rhs.bytes(product.k * product.n);
-        let elements = product.stated_rows * product.n;
-        if self.sink.is_nvfp4() {
-            let out_bytes = elements / 2 + elements / 16;
-            let plain_out_bytes = elements * product.elements.out.size();
-            Work {
-                compute_ops: roles * one_role.compute_ops
-                    + Self::NVFP4_GATING_OPERATIONS * elements,
-                bytes: one_role.bytes - plain_out_bytes + out_bytes + (roles - 1) * weight_role,
-            }
-        } else {
-            Work {
+        let weight_role =
+            product.batches_held.rhs * product.inputs.rhs.bytes(product.k * product.n);
+        let elements = product.batches_held.out * product.stated_rows * product.n;
+        let extra_weight = (roles - 1) * weight_role;
+        match self.sink.is_nvfp4() {
+            true => nvfp4_demand(
+                one_role,
+                roles,
+                elements,
+                extra_weight,
+                product.elements.out.size(),
+            ),
+            false => Work {
                 compute_ops: roles * one_role.compute_ops + Self::GATING_OPERATIONS * elements,
-                bytes: one_role.bytes + (roles - 1) * weight_role,
-            }
+                bytes: one_role.bytes.saturating_add(extra_weight),
+            },
         }
+    }
+}
+
+fn nvfp4_demand(
+    one_role: Work,
+    roles: usize,
+    elements: usize,
+    extra_weight: usize,
+    out_elem_bytes: usize,
+) -> Work {
+    let out_bytes = elements / 2 + elements / 16;
+    let plain_out_bytes = elements * out_elem_bytes;
+    Work {
+        compute_ops: roles * one_role.compute_ops
+            + GatedProductProblem::NVFP4_GATING_OPERATIONS * elements,
+        bytes: one_role
+            .bytes
+            .saturating_sub(plain_out_bytes)
+            .saturating_add(out_bytes)
+            .saturating_add(extra_weight),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::layout::ColumnRoles;
+
+    fn sample_problem(sink: GatedSink) -> GatedProductProblem {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let base = MatmulRoutineProblem::dense(16, 128, 64, f16).in_roles(ColumnRoles::Pairs);
+        GatedProductProblem {
+            product: base,
+            half_alignment: ElemAlignment::dense_rows(64),
+            half_start_bytes: 0,
+            sink,
+        }
+    }
+
+    #[test]
+    fn nvfp4_demand_reduces_output_bytes_and_adds_quantization_ops() {
+        let float_work = sample_problem(GatedSink::Swiglu).demand();
+        let nvfp4_work = sample_problem(GatedSink::SwigluNvfp4Rows).demand();
+        assert!(nvfp4_work.bytes < float_work.bytes);
+        assert!(nvfp4_work.compute_ops > float_work.compute_ops);
+    }
+
+    #[test]
+    fn nvfp4_demand_does_not_underflow_on_zero_output_batches() {
+        let mut zero_batches = sample_problem(GatedSink::SwigluNvfp4Rows);
+        zero_batches.product.batches_held.out = 0;
+        let work = zero_batches.demand();
+        assert!(work.bytes > 0);
     }
 }

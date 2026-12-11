@@ -4,7 +4,6 @@ use crate::kernels::{
     CUBE_STRIPS, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, cube_order_name,
 };
-use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
@@ -38,16 +37,12 @@ pub struct CubeStagedMatmulRoutine;
 pub struct CubeStagedMatmulRoutineSettings {
     pub microkernel: CubeStagedMicrokernelSettings,
     pub cube_order: CubeOrder,
-    /// Cubes per hardware worker when the launch splits `K` across cubes and merges their partial
-    /// sums by last arrival (`Levels::shared_by`). `None` launches one cube per output box.
-    pub cubes_per_worker: Option<NonZeroUsize>,
 }
 
 impl CubeStagedMatmulRoutineSettings {
     pub const DEFAULT: Self = Self {
         microkernel: CubeStagedMicrokernelSettings::DEFAULT,
         cube_order: CubeOrder::RowMajor,
-        cubes_per_worker: None,
     };
 
     /// The lead against a packed input ([`CubeStagedMicrokernelSettings::PACKED`]), its cubes in
@@ -55,7 +50,6 @@ impl CubeStagedMatmulRoutineSettings {
     pub const PACKED: Self = Self {
         microkernel: CubeStagedMicrokernelSettings::PACKED,
         cube_order: CubeOrder::RowMajor,
-        cubes_per_worker: None,
     };
 
     /// One tile a cube, four planes splitting its `K`
@@ -63,7 +57,6 @@ impl CubeStagedMatmulRoutineSettings {
     pub const SPLIT_ALONG_K: Self = Self {
         microkernel: CubeStagedMicrokernelSettings::SPLIT_ALONG_K,
         cube_order: CubeOrder::RowMajor,
-        cubes_per_worker: None,
     };
 
     /// `microkernel`'s settings, its cubes in the grid's order.
@@ -71,24 +64,6 @@ impl CubeStagedMatmulRoutineSettings {
         Self {
             microkernel,
             cube_order: CubeOrder::RowMajor,
-            cubes_per_worker: None,
-        }
-    }
-
-    /// `microkernel`'s settings with `cubes_per_worker` cubes per hardware worker sharing output
-    /// boxes along `K` through last arrival.
-    ///
-    /// # Panics
-    ///
-    /// When `cubes_per_worker` is zero.
-    pub const fn split_k(
-        microkernel: CubeStagedMicrokernelSettings,
-        cubes_per_worker: usize,
-    ) -> Self {
-        Self {
-            microkernel,
-            cube_order: CubeOrder::RowMajor,
-            cubes_per_worker: Some(NonZeroUsize::new(cubes_per_worker).unwrap()),
         }
     }
 }
@@ -334,7 +309,6 @@ impl CubeStagedMatmulRoutine {
                 [CubeOrder::RowMajor, along_m].map(|cube_order| CubeStagedMatmulRoutineSettings {
                     microkernel,
                     cube_order,
-                    cubes_per_worker: None,
                 })
             })
             .filter(|_| hw.contracts_fp8_in_registers());
@@ -390,36 +364,11 @@ impl CubeStagedMatmulRoutine {
             .filter(|_| hw.unit_async_copy())
             .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
             .collect();
-        let mut listed = block_scaled::block_scaled_settings::<Self>(
+        block_scaled::block_scaled_settings::<Self>(
             hw,
             &shapes,
             CubeStagedMatmulRoutineSettings::on_grid,
-        );
-        // Split-K TMA-staged low-M boxes: narrow projections at a decode's rows have fewer output
-        // boxes than the device has workers, so sharing each box's `K` across a worker-sized grid
-        // fills the device while keeping each stage one tile deep for TMA.
-        if hw.bulk_tensor_copy()
-            && hw.properties.features.device_memory_scope
-            && hw.workers().is_some()
-        {
-            let split_shapes = [
-                shape((1, 2, 1), (1, 4), 1, quad),
-                shape((1, 1, 1), (1, 4), 1, quad),
-                shape((1, 4, 1), (1, 4), 1, triple),
-            ];
-            for cubes_per_worker in [4, 2] {
-                for setting in
-                    block_scaled::block_scaled_settings::<Self>(hw, &split_shapes, |microkernel| {
-                        CubeStagedMatmulRoutineSettings::split_k(microkernel, cubes_per_worker)
-                    })
-                {
-                    if !listed.contains(&setting) {
-                        listed.push(setting);
-                    }
-                }
-            }
-        }
-        listed
+        )
     }
 }
 
@@ -430,11 +379,7 @@ impl core::fmt::Display for CubeStagedMatmulRoutineSettings {
             "cube-staged-matmul {}{}",
             self.microkernel,
             cube_order_name(self.cube_order)
-        )?;
-        match self.cubes_per_worker {
-            Some(per) => write!(f, " cubes_per_worker={per}"),
-            None => Ok(()),
-        }
+        )
     }
 }
 
@@ -471,7 +416,6 @@ impl Routine for CubeStagedMatmulRoutine {
             Self::Settings {
                 microkernel: rows_in_order_on_2x2,
                 cube_order: along_m,
-                cubes_per_worker: None,
             },
         ]
         .into_iter()
@@ -520,13 +464,7 @@ impl Routine for CubeStagedMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        base::prepare_on_engine(
-            hw,
-            problem,
-            &settings.microkernel,
-            settings.cube_order,
-            settings.cubes_per_worker,
-        )
+        base::prepare_on_engine(hw, problem, &settings.microkernel, settings.cube_order)
     }
 }
 

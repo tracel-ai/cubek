@@ -3,7 +3,7 @@
 
 use cubek_matmul::kernels::{
     CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -80,6 +80,12 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
     let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
     stored.check(stored.at(
         CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(stored.hw()),
+        products,
+    ));
+
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        HypercubeLastArrivalMatmulRoutine.block_scaled_settings(hypercube.hw()),
         products,
     ));
 }

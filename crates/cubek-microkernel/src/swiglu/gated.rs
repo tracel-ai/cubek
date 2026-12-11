@@ -1,18 +1,21 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// `g · sigmoid(g) · u` per element of the vector, in `f32`, using base-2 exponential (`exp2`,
-/// one `MUFU.EX2` instruction on CUDA). The elements are walked explicitly, as a packed product's
-/// unpack does, so only scalar float intrinsics are needed.
+/// `gate · sigmoid(gate) · up` in `f32`.
+#[cube]
+pub fn silu_mul(gate: f32, up: f32) -> f32 {
+    (gate / (1.0f32 + (-gate).exp())) * up
+}
+
+/// `g · sigmoid(g) · u` per element of the vector, in `f32`. The elements are walked explicitly,
+/// as a packed product's unpack does, so only scalar float intrinsics are needed.
 #[cube(harness)]
 pub(crate) fn gated<E: Float, N: Size>(gate: Vector<E, N>, up: Vector<E, N>) -> Vector<E, N> {
     let mut out = Vector::<E, N>::empty();
-    let neg_log2_e = comptime!(-core::f32::consts::LOG2_E);
     #[unroll]
     for element in 0..N::value() {
         let g = f32::cast_from(gate.extract(element));
         let u = f32::cast_from(up.extract(element));
-        let silu = g / (1.0f32 + (g * neg_log2_e).exp2());
-        out.insert(element, E::cast_from(silu * u));
+        out.insert(element, E::cast_from(silu_mul(g, u)));
     }
     out
 }
