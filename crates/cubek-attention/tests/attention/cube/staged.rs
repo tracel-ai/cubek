@@ -12,9 +12,11 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS,
-    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    AttentionCase, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PER_TENSOR,
 };
+use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
 /// The cube staged routine's lead on every prompt case.
 #[test]
@@ -177,4 +179,89 @@ fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
 fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The lead setting across all three pipeline depths (`SINGLE`, `DOUBLE`, `TRIPLE`).
+fn pipelined_lead_settings() -> [CubeStagedAttentionRoutineSettings; 3] {
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+    [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
+        CubeStagedAttentionRoutineSettings {
+            microkernel: CubeAttentionMicrokernelSettings {
+                pipelining,
+                ..lead.microkernel
+            },
+            ..lead
+        }
+    })
+}
+
+/// Full unmasked attention whose key length is an exact stage multiple runs only the pipelined
+/// unmasked walk with a zero-stage tail across all pipeline depths.
+#[test]
+fn full_exact_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
+        seq_q: 32,
+        seq_kv: 64,
+        visibility: AttentionVisibility::Attended,
+        ..PROMPT
+    };
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Full unmasked attention whose key length overhangs a stage boundary transitions from the
+/// pipelined unmasked prefix to the single-stage bounds-checked tail across all pipeline depths.
+#[test]
+fn full_ragged_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
+        seq_q: 21,
+        seq_kv: 73,
+        visibility: AttentionVisibility::Attended,
+        ..PROMPT
+    };
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Causal attention whose leading query box has zero unmasked steps runs the masked tail loop
+/// directly across all pipeline depths.
+#[test]
+fn causal_short_prefix_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
+        seq_q: 37,
+        seq_kv: 37,
+        ..PROMPT
+    };
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Windowed attention runs a single pipelined masked walk with no unmasked prefix across all
+/// pipeline depths.
+#[test]
+fn windowed_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
+        seq_q: 37,
+        seq_kv: 97,
+        visibility: AttentionVisibility::Windowed {
+            queries: QueryPlacement::Last,
+            window: NonZeroUsize::new(29).unwrap(),
+        },
+        ..PROMPT
+    };
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// Explicit per-cell masked attention runs a single pipelined masked walk with no unmasked prefix
+/// across all pipeline depths.
+#[test]
+fn masked_staged_walk_matches_the_host() {
+    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let case = AttentionCase {
+        seq_q: 37,
+        seq_kv: 97,
+        ..PROMPT_MASKED
+    };
+    forward.check(forward.at(pipelined_lead_settings(), &[case]));
 }

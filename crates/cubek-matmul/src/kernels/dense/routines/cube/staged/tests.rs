@@ -2029,17 +2029,21 @@ mod base {
         let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
         let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
-        let row_order =
-            TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
-                .expect("NVFP4 row-by-row tile order");
+        let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 row-by-row tile order");
         let mut row_rhs = row_inputs.rhs.expect("the weight is packed");
         row_rhs.operand = row_rhs
             .operand
             .in_tile_order(row_order, N, 4)
             .expect("row-by-row tile order is read");
         row_inputs.rhs = Some(row_rhs);
-        let row_problem =
-            MatmulRoutineProblem::packed(8, 5120, 4096, ElemType::Float(FloatKind::BF16), row_inputs);
+        let row_problem = MatmulRoutineProblem::packed(
+            8,
+            5120,
+            4096,
+            ElemType::Float(FloatKind::BF16),
+            row_inputs,
+        );
         let planes_k_prepared: Vec<_> = block_scaled_prepared(&rtx, &row_problem)
             .into_iter()
             .filter(|(_, prepared)| {
@@ -2786,12 +2790,16 @@ mod base {
         };
 
         let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
-        for (m, n, k) in [(2, 5120, 4096), (7, 5120, 32768), (8, 6144, 5120), (16, 5120, 32768)] {
+        for (m, n, k) in [
+            (2, 5120, 4096),
+            (7, 5120, 32768),
+            (8, 6144, 5120),
+            (16, 5120, 32768),
+        ] {
             let problem = problem_for(m, n, k);
             for settings in &split_settings {
-                let (blueprint, grid) =
-                    CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
-                        .unwrap_or_else(|decline| panic!("{settings} at {m}x{n}x{k}: {decline:?}"));
+                let (blueprint, grid) = CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
+                    .unwrap_or_else(|decline| panic!("{settings} at {m}x{n}x{k}: {decline:?}"));
                 assert_eq!(
                     blueprint.microkernel.fill.engine,
                     CopyEngine::Tma,

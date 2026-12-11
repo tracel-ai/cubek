@@ -408,13 +408,11 @@ impl CubeStagedMatmulRoutine {
                 shape((1, 4, 1), (1, 4), 1, triple),
             ];
             for cubes_per_worker in [4, 2] {
-                for setting in block_scaled::block_scaled_settings::<Self>(
-                    hw,
-                    &split_shapes,
-                    |microkernel| {
+                for setting in
+                    block_scaled::block_scaled_settings::<Self>(hw, &split_shapes, |microkernel| {
                         CubeStagedMatmulRoutineSettings::split_k(microkernel, cubes_per_worker)
-                    },
-                ) {
+                    })
+                {
                     if !listed.contains(&setting) {
                         listed.push(setting);
                     }

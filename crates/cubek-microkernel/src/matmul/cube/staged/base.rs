@@ -1110,14 +1110,7 @@ impl CubeStagedMicrokernel {
         let accumulator = self.plane.accumulator_registers(item, planes.width);
         let fragments = work.registers.saturating_sub(accumulator) as usize;
         let ring = self.estimated_ring(item, stage);
-        let held = match ring.held {
-            true => {
-                let waiting = ring.register_buffer_count();
-                fragments + waiting * (fill.fetched + fill.addresses) + fill.decoded
-            }
-            false => fragments + fill.fetched,
-        };
-        work.registers = accumulator + held as u32;
+        work.registers = accumulator + (fragments + fill.in_ring(ring)) as u32;
     }
 }
 
