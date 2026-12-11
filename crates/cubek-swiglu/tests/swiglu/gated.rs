@@ -426,12 +426,16 @@ fn check_gated_nvfp4_case(
         let words_bytes = client.read_one(out_words).expect("read words");
         let scales_bytes = client.read_one(out_scales).expect("read scales");
         let words: Vec<u32> = words_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         let scales: Vec<u32> = scales_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         verify_nvfp4_output(
             &expected_host,

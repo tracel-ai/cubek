@@ -26,6 +26,7 @@ pub const GATED_AMAX_MISSTATED: Decline = Decline::Broken {
 /// Where a gated product writes its output: either a float `half` buffer (optionally recording
 /// its maximum magnitude in `amax`), or packed NVFP4 buffers quantized in registers.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum GatedOutput {
     /// Float `[rows, n / 2]` half, with an optional 1-word `f32`/`u32` `amax` reduction buffer.
     Half {

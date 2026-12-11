@@ -43,7 +43,8 @@ impl EstimatedProblem for GatedProductProblem {
             let out_bytes = elements / 2 + elements / 16;
             let plain_out_bytes = elements * product.elements.out.size();
             Work {
-                compute_ops: roles * one_role.compute_ops + Self::NVFP4_GATING_OPERATIONS * elements,
+                compute_ops: roles * one_role.compute_ops
+                    + Self::NVFP4_GATING_OPERATIONS * elements,
                 bytes: one_role.bytes - plain_out_bytes + out_bytes + (roles - 1) * weight_role,
             }
         } else {
