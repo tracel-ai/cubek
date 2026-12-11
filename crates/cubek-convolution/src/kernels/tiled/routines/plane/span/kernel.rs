@@ -154,9 +154,14 @@ fn plane_span_microkernel<EL: Numeric, N: Size>(
         let kept = span.held.min(columns);
         let slot = ring.rebased_along(SEQUENCE_AXIS, span.slot, to_buffer, 1usize);
         let past = slot.rebased_along(ROW_AXIS, 0usize, i32::cast_from(newest), newest);
+        // An empty run starts at its slot's first column, which a masked read still addresses.
+        let mut wrapped_from = 0usize;
+        if kept > newest {
+            wrapped_from = newest + columns - kept;
+        }
         let wrapped = slot.rebased_along(
             ROW_AXIS,
-            newest + columns - kept,
+            wrapped_from,
             i32::cast_from(kept),
             kept - newest,
         );
