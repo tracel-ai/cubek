@@ -3,7 +3,7 @@
 #![cfg(feature = "benchmarks")]
 
 use cubek_matmul::{
-    eval::benchmarks::gemm::{GemmCorrectness, GemmProblem},
+    eval::benchmarks::gemm::{GemmCorrectness, GemmProblem, Precision},
     strategy::Strategy,
 };
 use cubek_test_utils::{
@@ -12,8 +12,7 @@ use cubek_test_utils::{
 
 const SEEDS: [u64; 2] = [12, 34];
 
-/// Loose epsilon. f16 matmul reductions accumulate noise quickly; tighten if
-/// you ever need this catalogue to gate on precision regressions.
+const F32_EPS: f32 = 1e-2;
 const F16_EPS: f32 = 0.5;
 
 fn lookup<T>(entries: Vec<CatalogEntry<T>>, id: &str) -> T {
@@ -38,7 +37,11 @@ fn run_gemm(strategy_id: &str, problem_id: &str) {
         .reference_result(&problem, &SEEDS, None)
         .unwrap_or_else(|e| panic!("reference failed for {problem_id}: {e}"));
 
-    assert_equals_approx(&actual, &expected, F16_EPS)
+    let eps = match problem.precision {
+        Precision::F32 => F32_EPS,
+        Precision::F16 => F16_EPS,
+    };
+    assert_equals_approx(&actual, &expected, eps)
         .as_test_outcome()
         .enforce();
 }

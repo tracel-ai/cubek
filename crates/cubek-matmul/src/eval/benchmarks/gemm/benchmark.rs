@@ -10,7 +10,7 @@ use cubek_std::{InputBinding, MatrixLayout};
 use cubek_test_utils::{RunSamples, TestInput};
 
 use crate::{
-    definition::{MatmulElems, MatmulPrecision},
+    definition::MatmulElems,
     eval::benchmarks::gemm::problem::{GemmProblem, Precision},
     launch::launch_ref,
     strategy::Strategy,
@@ -21,20 +21,22 @@ pub fn bench(
     problem: &GemmProblem,
     num_samples: usize,
 ) -> Result<RunSamples, String> {
-    match problem.precision {
-        Precision::F32 => bench_with::<f32>(problem, strategy, num_samples),
-        Precision::F16 => bench_with::<half::f16>(problem, strategy, num_samples),
-    }
+    let dtype = match problem.precision {
+        Precision::F32 => f32::elem_type_native(),
+        Precision::F16 => half::f16::elem_type_native(),
+    };
+    bench_with_dtype(dtype, problem, strategy, num_samples)
 }
 
-fn bench_with<MP: MatmulPrecision>(
+fn bench_with_dtype(
+    dtype: ElemType,
     problem: &GemmProblem,
     strategy: &Strategy,
     num_samples: usize,
 ) -> Result<RunSamples, String> {
     let device = cubecl::test_device();
     let client = device.client();
-    let elems = MatmulElems::new_deprecated::<MP>();
+    let elems = MatmulElems::from_single_dtype(dtype);
 
     let bench = GemmBench {
         b: problem.b,
@@ -44,9 +46,9 @@ fn bench_with<MP: MatmulPrecision>(
         lhs_layout: problem.lhs_layout,
         rhs_layout: problem.rhs_layout,
         strategy: strategy.clone(),
-        client: client.clone(),
+        client,
         device,
-        dtypes: elems.clone(),
+        dtypes: elems,
         samples: num_samples,
     };
 
@@ -87,7 +89,7 @@ fn make_uniform(
 }
 
 impl Benchmark for GemmBench {
-    type Input = (TensorHandle, TensorHandle);
+    type Input = (TensorHandle, TensorHandle, TensorHandle);
     type Output = ();
 
     fn prepare(&self) -> Self::Input {
@@ -133,23 +135,22 @@ impl Benchmark for GemmBench {
             rhs.metadata.strides_mut().swap(len - 2, len - 1);
         }
 
-        (lhs, rhs)
-    }
-
-    fn execute(&self, (lhs, rhs): Self::Input) -> Result<Self::Output, String> {
-        let client = self.device.client();
         let out = TensorHandle::empty(
             &client,
             vec![self.b, self.m, self.n],
             self.dtypes.acc_global,
         );
 
+        (lhs, rhs, out)
+    }
+
+    fn execute(&self, (lhs, rhs, out): Self::Input) -> Result<Self::Output, String> {
         launch_ref(
             &self.strategy,
             &self.client,
             InputBinding::Normal(lhs.binding(), self.dtypes.lhs_global),
             InputBinding::Normal(rhs.binding(), self.dtypes.rhs_global),
-            out.clone().binding(),
+            out.binding(),
             &mut self.dtypes.clone(),
         )
         .map_err(|err| format!("{err:?}"))?;

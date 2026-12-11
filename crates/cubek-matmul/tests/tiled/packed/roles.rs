@@ -64,6 +64,9 @@ where
         match catch_unwind(AssertUnwindSafe(|| checker.attempt(&client, case))) {
             Ok(Ok(TestOutcome::Validated(ValidationResult::Pass))) => answers.matched += 1,
             Ok(Ok(outcome)) => answers.wrong.push(format!("{case:?}: {outcome:?}")),
+            Ok(Err(why)) if why.is_broken() => {
+                answers.wrong.push(format!("{case:?} broken: {why:?}"));
+            }
             Ok(Err(why)) => {
                 answers.refused += 1;
                 answers.reasons.insert(why.to_string());

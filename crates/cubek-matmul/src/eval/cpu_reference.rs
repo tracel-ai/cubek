@@ -1,14 +1,13 @@
-//! CPU reference and seeded "produce a HostData" primitives for matmul.
+//! Seeded matmul evaluation helpers delegating host computation to [`HostMatmul`].
 //!
-//! - [`strategy_result`] runs the kernel once and returns its output as a
-//!   [`HostData`].
-//! - [`cpu_reference_result`] runs the naive triple-loop on the same seeded
-//!   inputs and returns its output as a [`HostData`].
+//! - [`strategy_result`] runs a matmul strategy once and returns its output as a [`HostData`].
+//! - [`cpu_reference_result`] generates the same seeded inputs and evaluates the canonical
+//!   [`HostMatmul`] reference.
 
-use cubecl::{prelude::*, std::tensor::TensorHandle};
+use cubecl::{prelude::*, std::tensor::TensorHandle, tile::launch::Decline};
 use cubek_std::{InputBinding, MatrixLayout};
 use cubek_test_utils::{
-    ExecutionOutcome, HostData, HostDataVec, KernelResultError, Progress, StridedLayout, TestInput,
+    ExecutionOutcome, HostData, HostMatmul, KernelResultError, Progress, TestInput,
 };
 
 use crate::{
@@ -17,16 +16,12 @@ use crate::{
     strategy::Strategy,
 };
 
-/// Run `strategy` against `problem` with seeded inputs and return its output as
-/// a [`HostData`].
-///
-/// Inputs are generated via `TestInput::uniform` so the same `(problem, seeds)`
-/// pair produces the same bits on every run.
+/// Runs `strategy` against `problem` with seeded inputs and returns its output as [`HostData`].
 ///
 /// # Errors
 ///
-/// [`KernelResultError::Refused`] with the decline the launch returns, and
-/// [`KernelResultError::NotRun`] where it returns another error or did not run.
+/// [`KernelResultError::Refused`] when the strategy or routine declines the problem on this
+/// device, and [`KernelResultError::NotRun`] if the kernel failed to compile or execute.
 pub fn strategy_result(
     client: Client,
     problem: MatmulProblem,
@@ -43,10 +38,8 @@ pub fn strategy_result(
     )
 }
 
-/// CPU-only counterpart to [`strategy_result`]: generate the same seeded
-/// inputs, run the naive triple-loop, return the result as a [`HostData`].
-///
-/// Slow on bench-scale problems by design: only useful as a ground truth.
+/// CPU-only counterpart to [`strategy_result`]: generates the same seeded inputs and evaluates
+/// [`HostMatmul`].
 pub fn cpu_reference_result(
     client: Client,
     problem: MatmulProblem,
@@ -54,17 +47,15 @@ pub fn cpu_reference_result(
     seed_rhs: u64,
     progress: Option<&Progress>,
 ) -> Result<HostData, String> {
-    let (_lhs, lhs_data, _rhs, rhs_data, _out, problem) =
-        seed_inputs(&client, problem, seed_lhs, seed_rhs);
+    let (lhs_data, rhs_data) = seed_host_inputs(&client, &problem, seed_lhs, seed_rhs);
     Ok(matmul_cpu_reference(
         &lhs_data, &rhs_data, &problem, progress,
     ))
 }
 
-/// Number of output writes [`matmul_cpu_reference`] will produce for `problem`.
-/// Matches the value the function sets on its [`Progress`] handle.
+/// Number of output cells written by [`matmul_cpu_reference`] for `problem`.
 pub fn matmul_cpu_reference_total(problem: &MatmulProblem) -> u64 {
-    (problem.num_batches() * problem.m * problem.n) as u64
+    HostMatmul::total_output_count(&problem.lhs_shape, &problem.rhs_shape)
 }
 
 pub(crate) fn produce_with<F>(
@@ -83,14 +74,13 @@ where
         &mut MatmulElems,
     ) -> Result<(), MatmulSetupError>,
 {
-    let (lhs, _lhs_data, rhs, _rhs_data, out, problem) =
-        seed_inputs(&client, problem, seed_lhs, seed_rhs);
+    let (lhs, rhs, out, problem) = seed_device_inputs(&client, problem, seed_lhs, seed_rhs);
 
     let lhs_handle = InputBinding::Normal(lhs.binding(), problem.global_dtypes.lhs);
     let rhs_handle = InputBinding::Normal(rhs.binding(), problem.global_dtypes.rhs);
     let out_handle = out.clone().binding();
 
-    let mut dtypes = MatmulElems::from_globals(&problem.global_dtypes.clone());
+    let mut dtypes = MatmulElems::from_globals(&problem.global_dtypes);
 
     launch(&client, lhs_handle, rhs_handle, out_handle, &mut dtypes)?;
     ExecutionOutcome::of_outputs(&client, &[&out.handle]).into_kernel_result()?;
@@ -101,40 +91,61 @@ where
     ))
 }
 
-/// The decline a launch returns stays a refusal, which a test skips where the launch is
-/// unsupported and fails on where it is broken; any other error is a kernel that did not run.
-///
-/// Only a broken launch keeps its decline in a [`MatmulSetupError`]: an unsupported one becomes
-/// the availability or configuration error it names, a kernel that did not run.
 impl From<MatmulSetupError> for KernelResultError {
     fn from(error: MatmulSetupError) -> Self {
         match error {
             #[cfg(feature = "tiled")]
             MatmulSetupError::Broken(decline) => Self::Refused(decline),
+            MatmulSetupError::Unavailable(_) => Self::Refused(Decline::Unserved {
+                why: "matmul strategy unavailable on this device",
+            }),
+            MatmulSetupError::InvalidConfig(_) => Self::Refused(Decline::Unserved {
+                why: "matmul configuration declined for this problem",
+            }),
             other => Self::NotRun(format!("Test did not run: {other}")),
         }
     }
 }
 
-type Tensor = TensorHandle;
-
-fn seed_inputs(
+fn seed_host_inputs(
     client: &Client,
-    mut problem: MatmulProblem,
+    problem: &MatmulProblem,
     seed_lhs: u64,
     seed_rhs: u64,
-) -> (Tensor, HostData, Tensor, HostData, Tensor, MatmulProblem) {
-    let (lhs, lhs_data) = TestInput::builder(client.clone(), problem.lhs_shape.clone())
+) -> (HostData, HostData) {
+    let (_, lhs_data) = TestInput::builder(client.clone(), problem.lhs_shape.clone())
         .dtype(problem.global_dtypes.lhs)
         .layout(problem.lhs_layout)
         .uniform(seed_lhs, -1., 1.)
         .generate_with_host_data(problem.global_dtypes.lhs.into());
 
-    let (rhs, rhs_data) = TestInput::builder(client.clone(), problem.rhs_shape.clone())
+    let (_, rhs_data) = TestInput::builder(client.clone(), problem.rhs_shape.clone())
         .dtype(problem.global_dtypes.rhs)
         .layout(problem.rhs_layout)
         .uniform(seed_rhs, -1., 1.)
         .generate_with_host_data(problem.global_dtypes.rhs.into());
+
+    (lhs_data, rhs_data)
+}
+
+fn seed_device_inputs(
+    client: &Client,
+    mut problem: MatmulProblem,
+    seed_lhs: u64,
+    seed_rhs: u64,
+) -> (TensorHandle, TensorHandle, TensorHandle, MatmulProblem) {
+    let lhs = TestInput::builder(client.clone(), problem.lhs_shape.clone())
+        .dtype(problem.global_dtypes.lhs)
+        .layout(problem.lhs_layout)
+        .uniform(seed_lhs, -1., 1.)
+        .generate_without_host_data();
+
+    let rhs = TestInput::builder(client.clone(), problem.rhs_shape.clone())
+        .dtype(problem.global_dtypes.rhs)
+        .layout(problem.rhs_layout)
+        .uniform(seed_rhs, -1., 1.)
+        .generate_without_host_data();
+
     let out = TestInput::builder(client.clone(), problem.out_shape.clone())
         .dtype(problem.global_dtypes.out)
         .layout(MatrixLayout::RowMajor)
@@ -144,10 +155,10 @@ fn seed_inputs(
     problem.lhs_strides = lhs.strides().clone();
     problem.rhs_strides = rhs.strides().clone();
 
-    (lhs, lhs_data, rhs, rhs_data, out, problem)
+    (lhs, rhs, out, problem)
 }
 
-/// Default per-dtype epsilon × safety factor.
+/// Default per-dtype epsilon scaled by `safety_factor`.
 pub fn matmul_epsilon(elems: &MatmulElems, safety_factor: f32) -> f32 {
     let total_eps = elems
         .lhs_global
@@ -164,89 +175,12 @@ pub fn matmul_epsilon(elems: &MatmulElems, safety_factor: f32) -> f32 {
     total_eps as f32 * safety_factor
 }
 
-/// Naive CPU matmul. Slow on large payloads: intended only for testing.
+/// Evaluates `lhs @ rhs` on the host via [`HostMatmul::evaluate`].
 pub fn matmul_cpu_reference(
     lhs: &HostData,
     rhs: &HostData,
     problem: &MatmulProblem,
     progress: Option<&Progress>,
 ) -> HostData {
-    let m = problem.m;
-    let n = problem.n;
-    let k = problem.k;
-
-    let out_shape = problem.out_shape.clone();
-    let rank = out_shape.len();
-    let num_batches = problem.num_batches();
-
-    if let Some(p) = progress {
-        p.set_total((num_batches * m * n) as u64);
-    }
-
-    let mut out = vec![0.0f64; num_batches * m * n];
-
-    let mut batch_index = vec![0usize; rank - 2];
-    let mut lhs_index = vec![0usize; rank];
-    let mut rhs_index = vec![0usize; rank];
-    let mut out_index = vec![0usize; rank];
-
-    let lhs_batches = &problem.lhs_batches;
-    let rhs_batches = &problem.rhs_batches;
-    let out_batches = &problem.out_batches;
-
-    for batch_flat in 0..num_batches {
-        let mut t = batch_flat;
-        for d in (0..rank - 2).rev() {
-            batch_index[d] = t % out_batches[d];
-            t /= out_batches[d];
-        }
-
-        for d in 0..rank - 2 {
-            lhs_index[d] = if d < lhs_batches.len() && lhs_batches[d] != 1 {
-                batch_index[d]
-            } else {
-                0
-            };
-            rhs_index[d] = if d < rhs_batches.len() && rhs_batches[d] != 1 {
-                batch_index[d]
-            } else {
-                0
-            };
-            out_index[d] = batch_index[d];
-        }
-
-        for i in 0..m {
-            lhs_index[rank - 2] = i;
-            out_index[rank - 2] = i;
-
-            for j in 0..n {
-                rhs_index[rank - 1] = j;
-                out_index[rank - 1] = j;
-
-                let mut sum = 0.0f64;
-                for kk in 0..k {
-                    lhs_index[rank - 1] = kk;
-                    rhs_index[rank - 2] = kk;
-
-                    sum += lhs.get_f64(&lhs_index) * rhs.get_f64(&rhs_index);
-                }
-
-                let out_linear = batch_flat * (m * n) + i * n + j;
-                out[out_linear] = sum;
-                if let Some(p) = progress {
-                    p.bump();
-                }
-            }
-        }
-    }
-
-    let strides = StridedLayout::RowMajor.compute_strides(&out_shape);
-
-    let data = HostDataVec::from((out, problem.global_dtypes.out));
-
-    HostData {
-        data,
-        shape: out_shape,
-        strides,
-    }
+    HostMatmul::evaluate(lhs, rhs, problem.global_dtypes.out, progress)
 }

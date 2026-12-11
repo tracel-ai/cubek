@@ -610,4 +610,120 @@ mod tests {
         assert_eq!(tensor.scheme(), None);
         assert_eq!(tensor.kind(), OperandKind::Float);
     }
+
+    #[test]
+    fn a_plain_tensor_binds_its_region_not_the_buffer_it_lies_in() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::zspace::Shape;
+
+        let client = client();
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let (rows, columns) = (2, 4);
+        let bytes = rows * columns * u32_elem.size();
+        let total = 4 * bytes;
+        let handle = client
+            .empty(total)
+            .offset_start(bytes as u64)
+            .offset_end((total - 2 * bytes) as u64);
+        let plain = PlainTensor::from_handle(TensorHandle::new_contiguous(
+            Shape::from(vec![rows, columns]),
+            handle,
+            u32_elem,
+        ));
+
+        assert_eq!(plain.bytes(), bytes);
+    }
+
+    #[test]
+    fn a_packed_tensor_binds_its_parts_not_the_buffer_they_share() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::zspace::Shape;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        use cubek_std::matmul_dimensions::N;
+
+        let client = client();
+        let scheme = nvfp4_row_scheme();
+        let (rows, k) = (16, 64);
+        let word = ElemType::UInt(UIntKind::U32).size();
+        let words = rows * k / scheme.num_quants();
+        let scale_words = rows * k / cubek_std::NVFP4_BLOCK / word;
+        let total = (words + scale_words + 1) * word;
+        let buffer = client.empty(total);
+        let part = |from: usize, count: usize, shape: [usize; 2], elem: ElemType| {
+            let handle = buffer
+                .clone()
+                .offset_start(from as u64)
+                .offset_end((total - from - count * word) as u64);
+            PlainTensor::from_handle(TensorHandle::new_contiguous(
+                Shape::from(shape.to_vec()),
+                handle,
+                elem,
+            ))
+        };
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let packed = StoredTensor::new(
+            part(0, words, [rows, words / rows], u32_elem),
+            part(
+                words * word,
+                scale_words,
+                [rows, scale_words / rows],
+                u32_elem,
+            ),
+            Some(part((words + scale_words) * word, 1, [1, 1], u32_elem)),
+            scheme,
+            K,
+            None,
+            [(N, rows), (K, k)],
+        );
+
+        assert_eq!(packed.bytes(), total);
+    }
+
+    #[test]
+    fn a_packed_stack_whose_slabs_split_a_scale_block_is_refused() {
+        use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        use cubek_std::matmul_dimensions::N;
+
+        let client = client();
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let f32_elem = ElemType::Float(cubecl::ir::FloatKind::F32);
+        let (rows, k) = (8, 128);
+
+        let q8_scheme = QuantScheme::default()
+            .with_value(QuantValue::Q8S)
+            .with_levels([BlockScale::per_block([32], ScaleDtype::F32)])
+            .with_store(QuantStore::PackedU32(0));
+        let q8 = StoredTensor::new(
+            PlainTensor::zeros(&client, &[rows, k / 4], [k / 4, 1], u32_elem),
+            PlainTensor::zeros(&client, &[rows, k / 32], [k / 32, 1], f32_elem),
+            None,
+            q8_scheme,
+            K,
+            None,
+            [(N, rows), (K, k)],
+        );
+        // 32-value blocks: 4 slabs hold whole blocks, 8 hold half of one.
+        assert_eq!(q8.clone().stacked(4, K).err(), None);
+        assert_eq!(q8.stacked(8, K).err(), Some(PACKED_STACK_UNREAD));
+
+        let nvfp4_scheme = nvfp4_row_scheme();
+        let nvfp4 = StoredTensor::new(
+            PlainTensor::zeros(&client, &[rows, k / 8], [k / 8, 1], u32_elem),
+            PlainTensor::zeros(
+                &client,
+                &[rows, k / 16],
+                [k / 16, 1],
+                ElemType::from_scale_dtype(ScaleDtype::UE4M3),
+            ),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], f32_elem)),
+            nvfp4_scheme,
+            K,
+            None,
+            [(N, rows), (K, k)],
+        );
+        // NVFP4: four 16-value blocks per word of scales, so 4 slabs split a word.
+        assert_eq!(nvfp4.clone().stacked(2, K).err(), None);
+        assert_eq!(nvfp4.stacked(4, K).err(), Some(PACKED_STACK_UNREAD));
+    }
 }

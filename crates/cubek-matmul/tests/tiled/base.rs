@@ -13,10 +13,11 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::kernels::{
-    MatmulRoutine,
+    MatmulRoutine, MatmulTensors, MatmulWorkspace,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
 
@@ -73,14 +74,23 @@ impl RoutineProduct for Product {
     {
         let (lhs, rhs, out) = self.tensors(client);
         let _ = routine;
-        R::launch_into(
-            hw,
+        let tensors = MatmulTensors::writing_into(
             client,
             StoredTensor::plain(PlainTensor::from_handle(lhs)),
             StoredTensor::plain(PlainTensor::from_handle(rhs)),
             PlainTensor::from_handle(out.clone()),
-            settings,
+            R::ROWS_KIND,
         )?;
+        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+            match MatmulWorkspace::bytes_for_problem(hw, &tensors.problem()) {
+                Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
+                None => tensors,
+            }
+        } else {
+            tensors
+        };
+        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
+        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(out)
     }
 

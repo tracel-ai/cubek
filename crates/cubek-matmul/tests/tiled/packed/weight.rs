@@ -112,27 +112,19 @@ fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
         ]
     })
     .collect();
-    let client = cubecl::test_device().client();
-    // A device that runs no plane of these settings offers none or declines them, which skips;
-    // one that runs them must launch at least one.
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let cases = staged.at(
         CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         &products,
     );
-    match cases.first().map(|first| staged.outcome(&client, first)) {
-        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => staged.check(cases),
-        Some(_) => staged.check_some(cases),
-    }
+    staged.check(cases);
+
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     let cases = hypercube.at(
         HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
         &products,
     );
-    match cases.first().map(|first| hypercube.outcome(&client, first)) {
-        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => hypercube.check(cases),
-        Some(_) => hypercube.check_some(cases),
-    }
+    hypercube.check(cases);
 }
 
 /// A hypercube box whose stages take most of the device's shared memory, against a packed weight

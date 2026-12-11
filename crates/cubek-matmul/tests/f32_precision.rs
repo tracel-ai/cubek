@@ -2,9 +2,7 @@ use cubecl::{
     prelude::*,
     zspace::{Tiling, shape, strides},
 };
-use cubek_matmul::{
-    definition::MatmulElems, launch::launch_ref, strategy::Strategy, tune_key::MatmulAutotuneKey,
-};
+use cubek_matmul::{definition::MatmulElems, launch::launch_ref, strategy::Strategy};
 use cubek_std::{
     InputBinding,
     config::{CubekConfig, MatmulConfig, RuntimeConfig},
@@ -38,20 +36,23 @@ fn auto_preserves_f32_precision_when_tf32_is_disabled() {
         strides: strides![32, 1],
         tiling: Tiling::UNTILED,
     };
-    let key = MatmulAutotuneKey::from_parts(
-        &lhs.shape,
-        &rhs.shape,
-        &lhs.strides,
-        &rhs.strides,
-        lhs.tiling,
-        rhs.tiling,
-        ty,
-        ty,
-        ty,
-        None,
-        None,
-    );
-    assert!(!key.definition.allow_tf32);
+    #[cfg(feature = "multi-level")]
+    {
+        let key = cubek_matmul::tune_key::MatmulAutotuneKey::from_parts(
+            &lhs.shape,
+            &rhs.shape,
+            &lhs.strides,
+            &rhs.strides,
+            lhs.tiling,
+            rhs.tiling,
+            ty,
+            ty,
+            ty,
+            None,
+            None,
+        );
+        assert!(!key.definition.allow_tf32);
+    }
 
     let mut elems = MatmulElems::from_single_dtype(ty);
     launch_ref(

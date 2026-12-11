@@ -1,1 +1,1 @@
-benchmarks::run_bench!(gemm_cpu);
+benchmarks::run_bench!(gemm_cpu, GemmCpuCategory);

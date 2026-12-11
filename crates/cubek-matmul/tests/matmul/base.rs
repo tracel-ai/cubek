@@ -12,13 +12,14 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::{
     definition::{MatmulElems, MatmulGlobalElems, MatmulProblem},
-    eval::cpu_reference::{matmul_cpu_reference, matmul_epsilon},
     launch::launch_ref,
     strategy::Strategy,
 };
 use cubek_std::config::MatmulConfig;
 use cubek_std::{InputBinding, MatrixLayout};
-use cubek_test_utils::{HostData, HostDataType, ScopeChecker, StridedLayout, TestInput, Written};
+use cubek_test_utils::{
+    HostData, HostDataType, HostMatmul, ScopeChecker, StridedLayout, TestInput, Written,
+};
 
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -323,7 +324,7 @@ impl Product {
         let client = cubecl::test_device().client();
         let (_, lhs) = self.operand(&client, Side::Lhs);
         let (_, rhs) = self.operand(&client, Side::Rhs);
-        matmul_cpu_reference(&lhs, &rhs, &self.problem(), None)
+        HostMatmul::evaluate(&lhs, &rhs, self.elems.out, None)
     }
 
     /// Exact for integers. For floats, the epsilon of every element the product is read and summed
@@ -346,7 +347,18 @@ impl Product {
             read.lhs_register = tf32;
             read.rhs_register = tf32;
         }
-        matmul_epsilon(&read, 500.)
+        let total_eps = read
+            .lhs_global
+            .epsilon()
+            .max(read.rhs_global.epsilon())
+            .max(read.acc_global.epsilon())
+            .max(read.lhs_stage.epsilon())
+            .max(read.rhs_stage.epsilon())
+            .max(read.acc_stage.epsilon())
+            .max(read.lhs_register.epsilon())
+            .max(read.rhs_register.epsilon())
+            .max(read.acc_register.epsilon());
+        total_eps as f32 * 500.
     }
 
     pub(crate) fn written(out: TensorHandle) -> Vec<Written> {

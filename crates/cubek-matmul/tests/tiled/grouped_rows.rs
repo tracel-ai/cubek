@@ -6,6 +6,7 @@
 use core::num::NonZeroUsize;
 use cubecl::{
     client::Client,
+    ir::{ElemType, FloatKind},
     prelude::{CubeElement, Scalar},
     std::tensor::TensorHandle,
     tile::launch::Decline,
@@ -22,7 +23,9 @@ use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
-use cubek_test_utils::{HostData, HostDataVec, ScopeChecker, TestOutcome, ValidationResult};
+use cubek_test_utils::{
+    HostData, HostDataVec, HostMatmul, ScopeChecker, TestOutcome, ValidationResult,
+};
 use half::f16;
 
 use crate::matmul::Declines;
@@ -148,15 +151,30 @@ impl RoutineProduct for GroupedRowsProduct {
         let rows = self.rows();
         let mut out = vec![f32::NAN; rows * N];
         for (start, end, slab) in self.groups() {
-            for (row, j) in (start..end).flat_map(|row| (0..N).map(move |j| (row, j))) {
-                let past_stack = slab as usize >= SLABS;
-                out[row * N + j] = (0..self.k)
-                    .map(|k| match past_stack {
-                        true => 0.,
-                        false => lhs[row * self.k + k] * stack.cell(slab as usize, k, j),
-                    })
-                    .sum();
+            let group_rows = end - start;
+            if group_rows == 0 {
+                continue;
             }
+            if slab as usize >= SLABS {
+                out[start * N..end * N].fill(0.0);
+                continue;
+            }
+            let group_lhs = HostData::row_major(
+                HostDataVec::F32(lhs[start * self.k..end * self.k].to_vec()),
+                Shape::new([group_rows, self.k]),
+            );
+            let stack_ref = &stack;
+            let slab_rhs_vals: Vec<f32> = (0..self.k)
+                .flat_map(|k| (0..N).map(move |j| stack_ref.cell(slab as usize, k, j)))
+                .collect();
+            let slab_rhs =
+                HostData::row_major(HostDataVec::F32(slab_rhs_vals), Shape::new([self.k, N]));
+            let group_out =
+                HostMatmul::evaluate(&group_lhs, &slab_rhs, ElemType::Float(FloatKind::F32), None);
+            let HostDataVec::F32(vals) = group_out.data else {
+                unreachable!("F32 output requested")
+            };
+            out[start * N..end * N].copy_from_slice(&vals);
         }
         HostData::row_major(HostDataVec::F32(out), Shape::from(vec![rows, N]))
     }
@@ -423,12 +441,31 @@ impl RoutineProduct for GatheredRowsProduct {
         let rows = self.rows();
         let mut out = vec![f32::NAN; rows * N];
         for (start, end, slab) in self.groups() {
-            for (row, j) in (start..end).flat_map(|row| (0..N).map(move |j| (row, j))) {
-                let source = self.source_of(row);
-                out[row * N + j] = (0..self.k)
-                    .map(|k| lhs[source * self.k + k] * stack[(slab as usize * self.k + k) * N + j])
-                    .sum();
+            let group_rows = end - start;
+            if group_rows == 0 {
+                continue;
             }
+            let gathered_lhs: Vec<f32> = (start..end)
+                .flat_map(|row| {
+                    let source = self.source_of(row);
+                    lhs[source * self.k..(source + 1) * self.k].iter().copied()
+                })
+                .collect();
+            let group_lhs = HostData::row_major(
+                HostDataVec::F32(gathered_lhs),
+                Shape::new([group_rows, self.k]),
+            );
+            let slab_offset = slab as usize * self.k * N;
+            let slab_rhs = HostData::row_major(
+                HostDataVec::F32(stack[slab_offset..slab_offset + self.k * N].to_vec()),
+                Shape::new([self.k, N]),
+            );
+            let group_out =
+                HostMatmul::evaluate(&group_lhs, &slab_rhs, ElemType::Float(FloatKind::F32), None);
+            let HostDataVec::F32(vals) = group_out.data else {
+                unreachable!("F32 output requested")
+            };
+            out[start * N..end * N].copy_from_slice(&vals);
         }
         HostData::row_major(HostDataVec::F32(out), Shape::from(vec![rows, N]))
     }

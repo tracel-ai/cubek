@@ -13,7 +13,6 @@ use cubecl::{
 };
 use cubek_matmul::{
     definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulProblem},
-    eval::cpu_reference::matmul_cpu_reference,
     multi_level::{
         BatchMatmulRoutine,
         args::{TensorArgs, TensorInputsLaunch, TensorOutputLaunch},
@@ -27,7 +26,8 @@ use cubek_matmul::{
 };
 use cubek_std::MatrixLayout;
 use cubek_test_utils::{
-    HostData, HostDataType, HostDataVec, TestInput, TestOutcome, assert_equals_approx,
+    HostData, HostDataType, HostDataVec, HostMatmul, StridedLayout, TestInput, TestOutcome,
+    assert_equals_approx,
 };
 
 #[test]
@@ -55,13 +55,13 @@ pub fn test_matmul_with_bias_simple_unit_f32() {
 
     let (lhs, lhs_data) = TestInput::builder(client.clone(), problem.lhs_shape.clone())
         .dtype(problem.global_dtypes.lhs)
-        .layout(problem.lhs_layout)
+        .layout(StridedLayout::RowMajor)
         .uniform(1234, -1., 1.)
         .generate_with_f32_host_data();
 
     let (rhs, rhs_data) = TestInput::builder(client.clone(), problem.rhs_shape.clone())
         .dtype(problem.global_dtypes.rhs)
-        .layout(problem.rhs_layout)
+        .layout(StridedLayout::RowMajor)
         .uniform(5678, -1., 1.)
         .generate_with_f32_host_data();
 
@@ -88,7 +88,8 @@ pub fn test_matmul_with_bias_simple_unit_f32() {
 
     match outcome {
         Ok(()) => {
-            let no_bias_reference = matmul_cpu_reference(&lhs_data, &rhs_data, &problem, None);
+            let no_bias_reference =
+                HostMatmul::evaluate(&lhs_data, &rhs_data, problem.global_dtypes.out, None);
             let mut expected = no_bias_reference.clone();
             add_bias_to_reference(&mut expected, &bias_data);
 

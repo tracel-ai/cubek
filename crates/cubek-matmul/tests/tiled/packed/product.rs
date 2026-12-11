@@ -12,13 +12,14 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors, MatmulWorkspace};
 use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::layout::{ColumnRoles, tile_order};
 use cubek_std::matmul_dimensions::{K, N};
-use cubek_test_utils::{HostData, HostDataVec};
+use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::bf16;
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
@@ -293,14 +294,23 @@ impl RoutineProduct for PackedProduct {
             bf16::elem_type_native(),
         );
         let _ = routine;
-        R::launch_into(
-            hw,
+        let tensors = MatmulTensors::writing_into(
             client,
             self.stored(client, MatmulOperand::Lhs, self.lhs),
             self.stored(client, MatmulOperand::Rhs, self.rhs),
             bound,
-            settings,
+            R::ROWS_KIND,
         )?;
+        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+            match MatmulWorkspace::bytes_for_problem(hw, &tensors.problem()) {
+                Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
+                None => tensors,
+            }
+        } else {
+            tensors
+        };
+        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
+        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(out)
     }
 
@@ -310,13 +320,18 @@ impl RoutineProduct for PackedProduct {
                 let (m, n, k) = (self.m, self.n, self.k);
                 let lhs = self.host(MatmulOperand::Lhs, self.lhs);
                 let rhs = self.host(MatmulOperand::Rhs, self.rhs);
-                let out = (0..m * n)
-                    .map(|at| {
-                        let (row, column) = (at / n, at % n);
-                        (0..k).map(|kk| lhs.at(row, kk) * rhs.at(column, kk)).sum()
-                    })
+                let (lhs_ref, rhs_ref) = (&lhs, &rhs);
+                let lhs_values: Vec<f32> = (0..m)
+                    .flat_map(|row| (0..k).map(move |kk| lhs_ref.at(row, kk)))
                     .collect();
-                HostData::row_major(HostDataVec::F32(out), Shape::from(vec![m, n]))
+                let rhs_values: Vec<f32> = (0..k)
+                    .flat_map(|kk| (0..n).map(move |col| rhs_ref.at(col, kk)))
+                    .collect();
+                let lhs_host =
+                    HostData::row_major(HostDataVec::F32(lhs_values), Shape::new([m, k]));
+                let rhs_host =
+                    HostData::row_major(HostDataVec::F32(rhs_values), Shape::new([k, n]));
+                HostMatmul::evaluate(&lhs_host, &rhs_host, ElemType::Float(FloatKind::F32), None)
             })
             .clone()
     }

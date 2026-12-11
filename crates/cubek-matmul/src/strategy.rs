@@ -1,6 +1,7 @@
 //! Unified matmul strategy ([`MatmulStrategy`]) and kernel selector ([`MatmulKernel`]).
 
 use core::fmt::{Display, Formatter};
+#[cfg(feature = "tiled")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "tiled")]

@@ -12,10 +12,12 @@ use cubecl::zspace::shape;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulWorkspace, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::{Hardware, routine::Routine};
 use cubek_test_utils::{StridedLayout, TestInput, TestOutcome, ValidationResult};
 
@@ -117,6 +119,14 @@ where
     )
     .expect("dense float operands bind");
     let hw = Hardware::from_client(&client);
+    let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+        match MatmulWorkspace::bytes_for_problem(&hw, &tensors.problem()) {
+            Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(&client, bytes)),
+            None => tensors,
+        }
+    } else {
+        tensors
+    };
     let (blueprint, grid) =
         R::prepare_first_served(&hw, &tensors.problem()).map_err(|why| format!("{name}: {why}"))?;
     let CubeCount::Static(x, y, z) = grid.launch.cube_count.clone() else {
