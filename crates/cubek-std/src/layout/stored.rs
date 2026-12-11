@@ -725,6 +725,20 @@ impl OuterScale {
     }
 }
 
+/// Where a packed input's outer scales, each over its whole contraction, vary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OuterScaleSpread {
+    /// No outer level, or none a read of its words takes.
+    Absent,
+    /// One scale over the whole input.
+    Whole,
+    /// One scale a row of its words, the same in every slab it may be stacked in.
+    PerRow,
+    /// One scale a row of a stack whose slabs each hold rows of their own: a slab's rows have
+    /// scales of their own, which a sum's cells, naming no slab, cannot look up.
+    PerSlabRow,
+}
+
 /// A matmul input's values as they lie: elements of one type, or codes packed under a
 /// quantization scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -750,6 +764,9 @@ pub struct StoredInput {
     pub element: ElemType,
     /// How a read of its values and of its scales lies.
     pub operand: Operand,
+    /// Where its outer scales vary: as its packing states them for one matrix
+    /// ([`Packing::outer_spread`]), per slab row where its holder states a stack.
+    pub outer_spread: OuterScaleSpread,
 }
 
 impl StoredInput {
@@ -759,6 +776,7 @@ impl StoredInput {
             values: StoredValues::Elements(element),
             element,
             operand: Operand::plain(),
+            outer_spread: OuterScaleSpread::Absent,
         }
     }
 
@@ -768,6 +786,7 @@ impl StoredInput {
             values: StoredValues::Packed(packing.scheme),
             element,
             operand: packing.operand,
+            outer_spread: packing.outer_spread(),
         }
     }
 
@@ -801,6 +820,20 @@ pub struct Packing {
 }
 
 impl Packing {
+    /// Where its outer scales vary, as its scheme's level over the block scales states them: one
+    /// varying along either dimension is one a row of its words, which its reads take constant
+    /// along the words ([`Operand::of_scheme`]). Whether it is a stack's is its holder's to say.
+    pub fn outer_spread(&self) -> OuterScaleSpread {
+        let Some(level) = self.scheme.levels().nth(1) else {
+            return OuterScaleSpread::Absent;
+        };
+        match (0..2).find_map(|whole| Operand::constant_along(&level, whole)) {
+            Some(None) => OuterScaleSpread::Whole,
+            Some(Some(_)) => OuterScaleSpread::PerRow,
+            None => OuterScaleSpread::Absent,
+        }
+    }
+
     /// This packing read a scale block at a time: a unit loads one block of values and its one
     /// scale, which it loads alone (`scales_read_alone`), in rows or in
     /// tile order. `None` where the scheme or the operand reads no block whole.
@@ -966,10 +999,10 @@ pub enum Walked {
 
 #[cfg(test)]
 mod tests {
-    use crate::layout::stored::{Operand, Packing};
+    use crate::layout::stored::{Operand, OuterScaleSpread, Packing};
     use crate::layout::tile_order::{self, TileOrder, TileWords};
     use crate::matmul_dimensions::{K, KB, KI, N, NI};
-    use cubecl::quant::scheme::BlockScale;
+    use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
     use cubecl::tile::layout::Run;
 
     /// Words one 128-bit load holds.
@@ -1252,6 +1285,34 @@ mod tests {
         };
         assert_eq!(reads(Run::Transaction), Some(128 / read_bytes));
         assert_eq!(reads(Run::StoredTile), None);
+    }
+
+    #[test]
+    fn a_scheme_of_block_scales_alone_has_no_outer_scales() {
+        let packing = Packing {
+            scheme: tile_order::nvfp4_scheme()
+                .with_levels([tile_order::nvfp4_scheme().levels[0].expect("block scales")]),
+            ..packing(None)
+        };
+        assert_eq!(packing.outer_spread(), OuterScaleSpread::Absent);
+    }
+
+    #[test]
+    fn one_outer_scale_over_the_matrix_is_whole() {
+        assert_eq!(packing(None).outer_spread(), OuterScaleSpread::Whole);
+    }
+
+    #[test]
+    fn an_outer_scale_a_row_varies_by_row() {
+        let blocks = tile_order::nvfp4_scheme().levels[0].expect("block scales");
+        let packing = Packing {
+            scheme: tile_order::nvfp4_scheme().with_levels([
+                blocks,
+                BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+            ]),
+            ..packing(None)
+        };
+        assert_eq!(packing.outer_spread(), OuterScaleSpread::PerRow);
     }
 
     /// One scale a row of a `[rows, k]` matrix is constant along `k`, position 1, and varies

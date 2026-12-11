@@ -94,6 +94,13 @@ impl CubeStagedMatmulRoutineSettings {
 }
 
 impl CubeStagedMatmulRoutine {
+    /// What a packed rhs stack whose outer scales are one a row of each slab declines where its
+    /// fill stages it into more than one stage in flight, decoded or as packed.
+    pub const ROW_SCALES_IN_A_RING: Decline = Decline::Unserved {
+        why: "a staged cube with more than one stage in flight keeps no outer scales that vary \
+              by slab row beside its values",
+    };
+
     /// Boxes against a packed input several steps of `M` a plane, `(steps, planes)` as
     /// [`in_steps`](CubeStagedMicrokernelSettings::in_steps) takes them. A cube decodes every
     /// block of the rhs it stages once, for all its rows, so the boxes more planes high give that

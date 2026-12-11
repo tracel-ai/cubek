@@ -25,7 +25,7 @@ use cubek_microkernel::matmul::{MatmulBlocks, MatmulStoredTile};
 use cubek_std::Hardware;
 use cubek_std::launch::tma::{swizzle_span_bytes, tma_meta_tiled};
 use cubek_std::layout::ColumnRoles;
-use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, Packing};
+use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, OuterScaleSpread, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{EXPERT, K, M, MI, S, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
@@ -474,6 +474,17 @@ impl StoredTensor {
             stack: Some(PackedStack::Slabs { slabs, along }),
             ..self
         })
+    }
+
+    /// Where its outer scales vary: its packing's, one a row of a stack whose slabs each hold
+    /// rows of their own being per slab.
+    pub(crate) fn outer_spread(&self) -> OuterScaleSpread {
+        match self.packing().map(|packing| packing.outer_spread()) {
+            Some(OuterScaleSpread::PerRow) if self.slabs_hold_rows() => {
+                OuterScaleSpread::PerSlabRow
+            }
+            outer => outer.unwrap_or(OuterScaleSpread::Absent),
+        }
     }
 
     /// Where the words of a matrix `sized` so, read as `operand` in rows, lie in the tile order
@@ -1607,6 +1618,11 @@ impl StoredTensor {
         Ok(Some(outer.arg()))
     }
 
+    /// Whether it is a stack whose slabs lie along its rows, each slab holding rows of its own.
+    fn slabs_hold_rows(&self) -> bool {
+        matches!(self.stack, Some(PackedStack::Slabs { along, .. }) if along != self.lined())
+    }
+
     /// `scales`, one for each row, bound as a dim of them, once per slab where
     /// the slabs lie along the rows; slabs along the other dimension share a row's.
     fn outer_scales_of_rows(&self, scales: &PlainTensor) -> (TensorBinding, Projection) {
@@ -2088,6 +2104,51 @@ mod tests {
             tiles,
             [(K, DEPTH), (N, ROWS)],
         )
+    }
+
+    /// [`matrix`] in rows under one outer scale a row in place of its one over the matrix, its
+    /// dims stated rows first, as a level of one scale a row reads them.
+    fn scaled_by_row() -> StoredTensor {
+        let scheme = crate::kernels::select::packed::nvfp4_row_scaled_scheme();
+        let zeros = matrix(None);
+        let client = client();
+        StoredTensor::new(
+            zeros.values().clone(),
+            zeros.block_scale_tensor().clone(),
+            Some(PlainTensor::zeros(
+                &client,
+                &[ROWS, 1],
+                vec![1, 1],
+                ElemType::Float(FloatKind::F32),
+            )),
+            scheme,
+            K,
+            None,
+            [(N, ROWS), (K, DEPTH)],
+        )
+    }
+
+    #[test]
+    fn a_stack_scaled_by_row_has_outer_scales_per_slab_row() {
+        let stack = scaled_by_row().stacked(3, N).expect("whole slabs");
+        assert_eq!(stack.outer_spread(), OuterScaleSpread::PerSlabRow);
+    }
+
+    #[test]
+    fn one_matrix_scaled_by_row_has_outer_scales_per_row() {
+        assert_eq!(scaled_by_row().outer_spread(), OuterScaleSpread::PerRow);
+    }
+
+    #[test]
+    fn a_stack_under_one_outer_scale_has_it_whole() {
+        let stack = matrix(None).stacked(3, N).expect("whole slabs");
+        assert_eq!(stack.outer_spread(), OuterScaleSpread::Whole);
+    }
+
+    #[test]
+    fn a_stack_along_the_words_shares_its_row_scales() {
+        let stack = scaled_by_row().stacked(4, K).expect("whole slabs");
+        assert_eq!(stack.outer_spread(), OuterScaleSpread::PerRow);
     }
 
     #[test]
