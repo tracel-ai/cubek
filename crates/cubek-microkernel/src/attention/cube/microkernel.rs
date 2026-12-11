@@ -526,7 +526,6 @@ fn open_fragment_planes<EA: Float, EV: Float>(
 
 /// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     stages: &mut Stages<OperandPair>,
     unmasked_walk: Walk,
@@ -617,7 +616,6 @@ fn store_box_rows<EA: Float, EV: Float>(
 
 /// Write this holder's partial, count arrival, and merge every holder's slots when last.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     cube: &Region,
@@ -685,7 +683,6 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
 /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
 /// arrival counter.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn merge_shared_holder_slots<EA: Float, E: Float>(
     cube: &Region,
     out: &Tile,
