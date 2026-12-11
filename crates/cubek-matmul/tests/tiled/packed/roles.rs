@@ -123,7 +123,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                     CubeStagedMatmulRoutine,
                     |hw| {
                         [
-                            CubeStagedMatmulRoutine.block_scaled_settings(hw),
+                            CubeStagedMatmulRoutine::block_scaled_settings(hw),
                             vec![CubeStagedMatmulRoutineSettings::DEFAULT],
                         ]
                         .concat()
@@ -135,7 +135,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                 "cube-staged-tma-stored block-scaled",
                 answered(
                     CubeStagedTmaStoredMatmulRoutine,
-                    |hw| CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(hw),
+                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings,
                     &block_scaled,
                 ),
             ),
@@ -159,7 +159,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                 "cube-staged one step",
                 answered(
                     CubeStagedMatmulRoutine,
-                    |_| CubeStagedMatmulRoutine.packed_one_step_settings(),
+                    |_| CubeStagedMatmulRoutine::packed_one_step_settings(),
                     &few_rows,
                 ),
             ),

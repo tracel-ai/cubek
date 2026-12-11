@@ -186,7 +186,7 @@ fn check_staged(products: &[PackedProduct]) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let client = cubecl::test_device().client();
     let cases = staged.at(
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         products,
     );
     match cases.first().map(|first| staged.outcome(&client, first)) {

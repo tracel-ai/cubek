@@ -29,8 +29,8 @@ fn a_packed_activation_against_a_float_weight_answers_at_every_setting() {
     let products = [projection.clone().n(48), projection.n(44)];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine.packed_one_step_settings(),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_one_step_settings(),
     ]
     .concat();
     staged.check(staged.at(settings, &products));
@@ -64,8 +64,8 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
 
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = [
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
-        CubeStagedMatmulRoutine.block_scaled_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::block_scaled_settings(staged.hw()),
         vec![CubeStagedMatmulRoutineSettings::DEFAULT],
     ]
     .concat();
@@ -73,13 +73,13 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
 
     let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
     filler.check(filler.at(
-        CubeStagedFillerMatmulRoutine.packed_settings(filler.hw()),
+        CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
         products,
     ));
 
     let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
     stored.check(stored.at(
-        CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(stored.hw()),
+        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
         products,
     ));
 }

@@ -100,10 +100,10 @@ impl Strategy {
             Strategy::Cmma(settings) => {
                 matrix_instruction_offered(&hw, dtypes)?;
                 read_rounded(client, dtypes);
-                CubeStagedMatmulRoutine.launch_into(&hw, client, lhs, rhs, out, settings)
+                CubeStagedMatmulRoutine::launch_into(&hw, client, lhs, rhs, out, settings)
             }
             Strategy::CpuGemm(settings) => {
-                UnitRegistersMatmulRoutine.launch_into(&hw, client, lhs, rhs, out, settings)
+                UnitRegistersMatmulRoutine::launch_into(&hw, client, lhs, rhs, out, settings)
             }
         }
         .map_err(MatmulSetupError::from)

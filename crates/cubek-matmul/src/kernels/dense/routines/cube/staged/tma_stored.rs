@@ -1,26 +1,24 @@
-use super::base::CubeStagedTmaBinding;
 use super::base::{
-    self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
+    self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement, CubeStagedTmaBinding,
 };
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
-    CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRegionBinding,
-    MatmulRegionOutput, MatmulRoutine, MatmulRoutineProblem, MatmulTensors,
+    CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    MatmulRoutineProblem, MatmulTensors,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
     MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::{Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 
 /// `out = lhs · rhs` with the TMA engine landing each stage
 /// ([`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)), or planes set
@@ -34,6 +32,9 @@ use cubek_std::routine::{Grid, Routine};
 /// output a sink or one whose rows are one element wide, among others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedTmaStoredMatmulRoutine;
+
+/// Blueprint of [`CubeStagedTmaStoredMatmulRoutine`].
+pub type CubeStagedTmaStoredMatmulRoutineBlueprint = CubeStagedMatmulRoutineBlueprint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedTmaStoredMatmulRoutineSettings {
@@ -51,10 +52,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
     /// four planes, and two by four on four by two or two by four planes, three stages in flight,
     /// which a contraction of a few thousand finishes sooner with; and the first beside two
     /// filling planes, four stages in flight. None without a bulk tensor copy.
-    pub fn block_scaled_settings(
-        &self,
-        hw: &Hardware,
-    ) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
+    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
@@ -76,7 +74,14 @@ impl CubeStagedTmaStoredMatmulRoutine {
                 cube_order: CubeOrder::RowMajor,
             }
         };
-        let mut listed = block_scaled::block_scaled_settings::<Self>(hw, &shapes, settings(0));
+        let mut listed = block_scaled::block_scaled_settings(
+            hw,
+            &shapes,
+            CubeStagedFill::BY_TMA,
+            CubeStagedStore::Tma,
+            settings(0),
+            |problem, setting| Self::prepare(hw, problem, setting),
+        );
         // The `128 × 128` box beside two filling planes: the activation's scale words, which the
         // units copy, are then theirs alone, so the planes that contract never wait for a slot to
         // empty before filling it. The box takes the ring's bytes once the walk is over, which
@@ -87,123 +92,20 @@ impl CubeStagedTmaStoredMatmulRoutine {
             pipelining: Pipelining::QUAD,
             ..shapes[0]
         };
-        listed.extend(block_scaled::block_scaled_settings::<Self>(
+        listed.extend(block_scaled::block_scaled_settings(
             hw,
             &[deep],
+            CubeStagedFill {
+                engine: CopyEngine::Tma,
+                filling_planes: 2,
+            },
+            CubeStagedStore::Tma,
             settings(2),
+            |problem, setting| Self::prepare(hw, problem, setting),
         ));
         listed
     }
-
-    /// As [`prepare`](Routine::prepare), each cube's box taken out of shared memory by the
-    /// destination the kernel is launched through rather than stored by the TMA engine: the
-    /// placement, the fill and the box are checked, and none of what only a descriptor storing the
-    /// box asks.
-    ///
-    /// # Assumptions
-    ///
-    /// `problem` states its weight's roles ([`MatmulRoutineProblem::roles`]), its rhs read as
-    /// stored.
-    ///
-    /// # Guarantees
-    ///
-    /// The blueprint's cube Region holds every role whole and each plane holds one. Its walk drains
-    /// the whole box into shared memory, laid over the rows, the roles and a role's columns in
-    /// that order, once per cube. Every other decision is the one [`prepare`](Routine::prepare)
-    /// makes.
-    ///
-    /// # Errors
-    ///
-    /// Unsupported where the fill declines, the TMA engine among it on a device with no bulk
-    /// tensor copy, where the box does not drain whole
-    /// ([`CubeStagedBoxDecline`](cubek_microkernel::matmul::cube::CubeStagedBoxDecline)), and where
-    /// one box does not land every role of the cube's columns
-    /// ([`CubeStagedTmaDecline::RolesApart`](cubek_microkernel::matmul::cube::CubeStagedTmaDecline::RolesApart)).
-    pub fn prepare_for_region(
-        hw: &Hardware,
-        problem: &MatmulRoutineProblem,
-        settings: &CubeStagedTmaStoredMatmulRoutineSettings,
-    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
-        CopyEngine::Tma.runs_on(&hw.properties)?;
-        let fill = CubeStagedFill {
-            engine: CopyEngine::Tma,
-            filling_planes: settings.filling_planes,
-        };
-        let store = CubeStagedStore::Tma;
-        let (read, picked) =
-            CubeStagedPlacement::planned(hw, problem, &settings.microkernel, fill, store)?;
-        let placement = CubeStagedPlacement::taken_by(
-            hw,
-            &read,
-            &settings.microkernel,
-            settings.cube_order,
-            fill,
-            store,
-            picked,
-            CubeStagedBoxTaker::Destination,
-        )?;
-        placement.check_tma_fill(hw)?;
-        placement.prepare(hw)
-    }
-
-    /// The one launch of a product whose cubes hand each Region of it, drained whole into shared
-    /// memory, to the destination `O`: its inputs bound through the descriptors the TMA engine
-    /// fills the stages from, and the destination built by `sink` from what the launch binds
-    /// for it ([`MatmulRegionBinding`]).
-    ///
-    /// # Assumptions
-    ///
-    /// `blueprint` and `grid` come from [`prepare_for_region`](Self::prepare_for_region) on
-    /// `tensors`' problem.
-    ///
-    /// # Guarantees
-    ///
-    /// It launches once and allocates nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`], before anything launches, where the blueprint was not prepared for the
-    /// tensors' roles or does not fill its stages by the TMA engine, and where a descriptor finds
-    /// false what the preparation claimed.
-    pub fn dispatch_into_region<O: DestinationLaunch>(
-        &self,
-        tensors: &MatmulTensors<MatmulRegionOutput>,
-        blueprint: CubeStagedMatmulRoutineBlueprint,
-        grid: Grid,
-        sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
-    ) -> Result<(), Decline> {
-        let roles = tensors.out().roles.count();
-        if blueprint.partitioning.cube_space().roles() != roles {
-            return Err(MATMUL_REGION_PREPARED_FOR_OTHER_ROLES);
-        }
-        let (launcher, region) = tensors.bind_region(&blueprint, &grid)?;
-        let Some((lhs, rhs)) = base::bind_tma_inputs(tensors, &launcher, &blueprint)? else {
-            return Err(MATMUL_REGION_FILLED_BY_UNITS);
-        };
-        let binding = MatmulBinding {
-            launcher,
-            lhs,
-            rhs,
-            out: sink(region),
-        };
-        base::launch_through::<O, _>(tensors, binding, blueprint, grid);
-        Ok(())
-    }
 }
-
-/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
-/// is [`Broken`](Decline::Broken) without: its cubes hold the tensors' roles.
-const MATMUL_REGION_PREPARED_FOR_OTHER_ROLES: Decline = Decline::Broken {
-    condition: "a launch of whole Regions was prepared for the tensors' roles",
-    cause: None,
-};
-
-/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
-/// is [`Broken`](Decline::Broken) without: the TMA engine fills its stages.
-const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
-    condition: "a launch of whole Regions fills its stages by the TMA engine",
-    cause: None,
-};
 
 impl core::fmt::Display for CubeStagedTmaStoredMatmulRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -221,7 +123,7 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     type Problem = MatmulRoutineProblem;
     type Microkernel = CubeStagedMicrokernel;
     type Settings = CubeStagedTmaStoredMatmulRoutineSettings;
-    type Blueprint = CubeStagedMatmulRoutineBlueprint;
+    type Blueprint = CubeStagedTmaStoredMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
     /// From the same race as [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)'s:
@@ -248,6 +150,22 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
                 cube_order: CubeOrder::RowMajor,
             })
             .into()
+    }
+
+    fn prepare_first_served(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        let settings = match problem.packings() != MatmulOperands::all(None) {
+            true => Self::block_scaled_settings(hw),
+            false => Self::settings(hw),
+        };
+        first_served(
+            settings
+                .iter()
+                .map(|settings| Self::prepare(hw, problem, settings)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
     }
 
     fn vectorize(
@@ -308,20 +226,18 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedTmaStoredM
     type Extras = CubeStagedTmaBinding;
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         launcher: &Launcher,
-        blueprint: &CubeStagedMatmulRoutineBlueprint,
+        blueprint: &CubeStagedTmaStoredMatmulRoutineBlueprint,
     ) -> Result<CubeStagedTmaBinding, Decline> {
         base::bind_extras(tensors, launcher, blueprint)
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         tma: CubeStagedTmaBinding,
-        blueprint: CubeStagedMatmulRoutineBlueprint,
+        blueprint: CubeStagedTmaStoredMatmulRoutineBlueprint,
         grid: Grid,
     ) {
         base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)

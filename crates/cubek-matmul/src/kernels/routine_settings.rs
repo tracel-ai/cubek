@@ -154,7 +154,7 @@ impl From<HypercubeLastArrivalMatmulRoutineSettings> for MatmulRoutineSettings {
 
 /// `routine` at `settings` on `call`'s inputs, written in the element they make.
 fn launch<R, M, SM>(
-    routine: R,
+    _routine: R,
     call: &MatmulCall,
     settings: &R::Settings,
 ) -> Result<TensorHandle, Decline>
@@ -162,7 +162,7 @@ where
     R: MatmulRoutine<M, SM>,
     M: cubek_microkernel::matmul::MatmulMicrokernel,
 {
-    routine.launch_on(
+    R::launch_on(
         &call.hw,
         &call.client,
         call.lhs.tensor.clone(),
@@ -173,7 +173,7 @@ where
 
 /// `routine` at `settings` on `call`'s inputs, prepared for a sink and handed to `visitor`.
 fn sink_launch<R, M, SM, V>(
-    routine: R,
+    _routine: R,
     call: &MatmulCall,
     settings: &R::Settings,
     visitor: V,
@@ -183,7 +183,7 @@ where
     M: cubek_microkernel::matmul::MatmulMicrokernel,
     V: SinkLaunchVisitor,
 {
-    visitor.visit(routine.sink_launch_on(
+    visitor.visit(R::sink_launch_on(
         &call.hw,
         &call.client,
         call.lhs.tensor.clone(),

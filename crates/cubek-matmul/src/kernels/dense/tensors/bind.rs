@@ -1,6 +1,5 @@
 //! Tile-DSL operand and output binding for [`MatmulTensors`].
 
-use super::super::counters::ZeroedCounters;
 use super::base::{MatmulLastArrivalBinding, MatmulTensors};
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{
@@ -214,8 +213,8 @@ impl MatmulTensors<MatmulRegionOutput> {
 }
 
 impl<Out: MatmulLanding> MatmulTensors<Out> {
-    /// Binds last-arrival partial slots and arrival counters, using the caller-owned
-    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace) when attached.
+    /// Binds last-arrival partial slots and arrival counters from the caller-owned
+    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
     pub(crate) fn bind_last_arrival<Mk: MatmulMicrokernel, SM>(
         &self,
         blueprint: &MatmulBlueprint<Mk, SM>,
@@ -224,6 +223,9 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
     where
         Out: MatmulOutput,
     {
+        let Some(workspace) = &self.workspace else {
+            return Result::broken("a last-arrival launch has a caller-owned workspace attached");
+        };
         let partitioning = blueprint.partitioning.as_tile();
         let output: Vec<Dimension> = match self.read(|view| view.blocks()) {
             None => vec![M, N],
@@ -243,30 +245,17 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
         let sum = self.problem().sum();
         let slots_shape = partitioning.arrival_slots(&dimensions);
         let counters = partitioning.arrival_counters();
-        let (slots_binding, arrivals) = match &self.workspace {
-            Some(workspace) => {
-                let strides = row_major_contiguous_strides(&slots_shape);
-                let slots_binding = TensorBinding {
-                    handle: workspace.partials.clone().binding(),
-                    strides,
-                    shape: slots_shape,
-                    tiling: Tiling::UNTILED,
-                };
-                // Safety: `HypercubeLastArrivalMatmulRoutine::prepare` validates that
-                // `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes.
-                let arrivals = unsafe {
-                    BufferArg::from_raw_parts_binding(
-                        workspace.arrivals.clone().binding(),
-                        counters,
-                    )
-                };
-                (slots_binding, arrivals)
-            }
-            None => {
-                let (_, slots) = PlainTensor::empty(&self.client, slots_shape, sum);
-                let arrivals = ZeroedCounters::new(counters, &self.client).into_arg();
-                (slots.into_binding(), arrivals)
-            }
+        let strides = row_major_contiguous_strides(&slots_shape);
+        let slots_binding = TensorBinding {
+            handle: workspace.partials.clone().binding(),
+            strides,
+            shape: slots_shape,
+            tiling: Tiling::UNTILED,
+        };
+        // Safety: `HypercubeLastArrivalMatmulRoutine::prepare` validates that
+        // `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes.
+        let arrivals = unsafe {
+            BufferArg::from_raw_parts_binding(workspace.arrivals.clone().binding(), counters)
         };
         Ok(MatmulLastArrivalBinding {
             slots: launcher

@@ -68,12 +68,12 @@ mod base {
         prepared.extend(prepared_by::<CubeStagedMatmulRoutine>(
             hw,
             problem,
-            CubeStagedMatmulRoutine.block_scaled_settings(hw),
+            CubeStagedMatmulRoutine::block_scaled_settings(hw),
         ));
         prepared.extend(prepared_by::<CubeStagedTmaStoredMatmulRoutine>(
             hw,
             problem,
-            CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(hw),
+            CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw),
         ));
         prepared.extend(prepared_by::<CubeStagedMatmulRoutine>(
             hw,
@@ -90,12 +90,12 @@ mod base {
         prepared.extend(prepared_by::<CubeStagedMatmulRoutine>(
             hw,
             problem,
-            CubeStagedMatmulRoutine.packed_settings(hw),
+            CubeStagedMatmulRoutine::packed_settings(hw),
         ));
         prepared.extend(prepared_by::<CubeStagedFillerMatmulRoutine>(
             hw,
             problem,
-            CubeStagedFillerMatmulRoutine.packed_settings(hw),
+            CubeStagedFillerMatmulRoutine::packed_settings(hw),
         ));
         prepared.extend(block_scaled_prepared(hw, problem));
         prepared
@@ -383,8 +383,8 @@ mod base {
         ] {
             for listed in [
                 CubeStagedMatmulRoutine::settings(&hw),
-                CubeStagedMatmulRoutine.packed_settings(&hw),
-                CubeStagedMatmulRoutine.block_scaled_settings(&hw),
+                CubeStagedMatmulRoutine::packed_settings(&hw),
+                CubeStagedMatmulRoutine::block_scaled_settings(&hw),
             ] {
                 for (index, settings) in listed.iter().enumerate() {
                     assert!(
@@ -728,11 +728,7 @@ mod base {
             CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
 
         let rdna4 = rocm_rdna(AmdWmma::Rdna4);
-        assert!(
-            CubeStagedMatmulRoutine
-                .packed_settings(&rdna4)
-                .contains(&tall)
-        );
+        assert!(CubeStagedMatmulRoutine::packed_settings(&rdna4).contains(&tall));
         CubeStagedMatmulRoutine::prepare(&rdna4, &problem, &tall).expect("RDNA4 runs the tall box");
         let hypercube = HypercubeLastArrivalMatmulRoutineSettings {
             microkernel: HypercubeStagedMicrokernelSettings {
@@ -740,18 +736,17 @@ mod base {
             },
             cubes_per_worker: NonZeroUsize::new(4).unwrap(),
         };
-        assert!(
-            HypercubeLastArrivalMatmulRoutine
-                .packed_settings(&rdna4)
-                .contains(&hypercube)
-        );
-        HypercubeLastArrivalMatmulRoutine::prepare(&rdna4, &problem, &hypercube)
+        assert!(HypercubeLastArrivalMatmulRoutine::packed_settings(&rdna4).contains(&hypercube));
+        let hypercube_problem = problem
+            .clone()
+            .with_workspace(crate::kernels::MatmulWorkspaceCapacity::UNBOUNDED);
+        HypercubeLastArrivalMatmulRoutine::prepare(&rdna4, &hypercube_problem, &hypercube)
             .expect("RDNA4's hypercube runs the tall box");
 
         let rdna3 = rocm_rdna(AmdWmma::Rdna3);
         assert!(PlaneFragmentMicrokernel::decodes_on(&rdna4));
         assert!(!PlaneFragmentMicrokernel::decodes_on(&rdna3));
-        let rdna3 = CubeStagedMatmulRoutine.packed_settings(&rdna3);
+        let rdna3 = CubeStagedMatmulRoutine::packed_settings(&rdna3);
         for settings in stored {
             assert!(
                 !rdna3.contains(&CubeStagedMatmulRoutineSettings::on_grid(settings)),
@@ -931,15 +926,25 @@ mod base {
     #[test]
     fn prepare_for_region_skips_the_descriptor_checks() {
         let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let region_settings =
+            |settings: CubeStagedMatmulRoutineSettings| CubeStagedRegionMatmulRoutineSettings {
+                microkernel: settings.microkernel,
+                filling_planes: 0,
+                cube_order: settings.cube_order,
+            };
         let stored =
             |settings: CubeStagedMatmulRoutineSettings| CubeStagedTmaStoredMatmulRoutineSettings {
                 microkernel: settings.microkernel,
                 filling_planes: 0,
                 cube_order: settings.cube_order,
             };
-        let settings = stored(default_with(|microkernel| {
-            microkernel.pipelining = Pipelining::DOUBLE
-        }));
+        let base_settings = default_with(|microkernel| microkernel.pipelining = Pipelining::DOUBLE);
+        let settings = stored(base_settings);
+        let region_setting = region_settings(base_settings);
+        let region_of = |product: MatmulRoutineProblem| CubeStagedRegionProblem {
+            product,
+            spec: MatmulRegionSpec::default(),
+        };
         // Rows of 60 halves are 120 bytes, which no descriptor addresses.
         let misaligned = col_rhs_of(256, 60, 64);
         assert_eq!(
@@ -947,14 +952,14 @@ mod base {
             Some(CubeStagedTmaStoreDecline::Misaligned.into())
         );
         let (blueprint, _) =
-            CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &misaligned, &settings)
+            CubeStagedRegionMatmulRoutine::prepare(&hw, &region_of(misaligned), &region_setting)
                 .expect("a box a destination takes is not stored by a descriptor");
         assert_eq!(blueprint.microkernel.store, CubeStagedStore::Tma);
 
-        let split = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+        let split = CubeStagedRegionMatmulRoutine::prepare(
             &hw,
-            &col_rhs_of(256, 512, 64),
-            &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
+            &region_of(col_rhs_of(256, 512, 64)),
+            &region_settings(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
         assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
     }
@@ -964,17 +969,17 @@ mod base {
     #[test]
     fn prepare_for_region_without_bulk_tensor_copy_is_unsupported() {
         let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
-        let settings = CubeStagedTmaStoredMatmulRoutineSettings {
+        let settings = CubeStagedRegionMatmulRoutineSettings {
             microkernel: default_with(|_| {}).microkernel,
             filling_planes: 0,
             cube_order: CubeOrder::default(),
         };
-        let decline = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
-            &hw,
-            &col_rhs_of(256, 512, 64),
-            &settings,
-        )
-        .expect_err("no bulk tensor copy fills the stages");
+        let problem = CubeStagedRegionProblem {
+            product: col_rhs_of(256, 512, 64),
+            spec: MatmulRegionSpec::default(),
+        };
+        let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &settings)
+            .expect_err("no bulk tensor copy fills the stages");
         assert!(!decline.is_broken(), "{decline:?}");
     }
 
@@ -984,14 +989,15 @@ mod base {
     #[test]
     fn a_region_apart_from_whole_strips_is_unsupported() {
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
-        let laid = |tiled: bool| paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled);
-        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let laid = |tiled: bool| CubeStagedRegionProblem {
+            product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled),
+            spec: MatmulRegionSpec::default(),
+        };
+        let settings = CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw);
         assert!(!settings.is_empty());
         let in_tiles: Vec<_> = settings
             .iter()
-            .map(|settings| {
-                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(true), settings)
-            })
+            .map(|settings| CubeStagedRegionMatmulRoutine::prepare(&hw, &laid(true), settings))
             .collect();
         assert!(
             in_tiles.iter().any(Result::is_ok),
@@ -999,8 +1005,7 @@ mod base {
         );
         for settings in &settings {
             assert_eq!(
-                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(false), settings)
-                    .err(),
+                CubeStagedRegionMatmulRoutine::prepare(&hw, &laid(false), settings).err(),
                 Some(CubeStagedTmaDecline::RolesApart.into()),
                 "{settings}"
             );
@@ -1015,15 +1020,17 @@ mod base {
         use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
-        let problem = paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true);
-        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let problem = CubeStagedRegionProblem {
+            product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true),
+            spec: MatmulRegionSpec::default(),
+        };
+        let settings = CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw);
         let settings = settings.first().expect("a block-scaled setting");
         for (along_m, along_n) in [(2, 1), (1, 1)] {
             let mut settings = *settings;
             settings.microkernel.planes = MatmulPlaneLayout::new(along_m, along_n);
-            let decline =
-                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &problem, &settings)
-                    .expect_err("one plane would hold both roles");
+            let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &settings)
+                .expect_err("one plane would hold both roles");
             assert_eq!(
                 decline,
                 CubeStagedBoxDecline::RolesInOnePlane.into(),
@@ -1048,7 +1055,7 @@ mod base {
             roles: ColumnRoles::Single,
             ..paired_w4a4(&hw, 512, 2 * role, 5120, true)
         };
-        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let settings = CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw);
         assert!(!settings.is_empty());
         let prepared = |role: usize| -> Vec<_> {
             settings
@@ -1344,7 +1351,7 @@ mod base {
             },
             ..in_rows.clone()
         };
-        let by_tma = CubeStagedFillerMatmulRoutine.packed_settings(&hw);
+        let by_tma = CubeStagedFillerMatmulRoutine::packed_settings(&hw);
         assert!(
             !by_tma.is_empty(),
             "the TMA engine's routine lists no packed setting"
@@ -1816,8 +1823,7 @@ mod base {
                 out: None,
             },
         );
-        let (blueprint, grid) = CubeStagedMatmulRoutine
-            .block_scaled_settings(&hw)
+        let (blueprint, grid) = CubeStagedMatmulRoutine::block_scaled_settings(&hw)
             .iter()
             .find_map(|settings| CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).ok())
             .expect("a block-scaled box prepares an NVFP4 product read as stored");
@@ -1976,7 +1982,7 @@ mod base {
             },
         );
         let mut estimated = 0;
-        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+        for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
             let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
             else {
                 continue;
@@ -2040,7 +2046,7 @@ mod base {
             },
         );
         let mut estimated = 0;
-        for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+        for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
             let Ok((blueprint, grid)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
             else {
                 continue;
@@ -2159,11 +2165,7 @@ mod base {
                 .stage_steps(CubeStagedMatmulRoutine::PACKED_STAGE_STEPS[0]),
         );
         let hw = devices::offering_mma(devices::h100(), [mma]);
-        assert!(
-            CubeStagedMatmulRoutine
-                .packed_settings(&hw)
-                .contains(&settings)
-        );
+        assert!(CubeStagedMatmulRoutine::packed_settings(&hw).contains(&settings));
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares against an NVFP4 weight");
         let fill = blueprint.microkernel.fill;
@@ -2216,7 +2218,7 @@ mod base {
         for k in [256, 8192] {
             for element in [f16, ElemType::Float(FloatKind::F32)] {
                 let problem = MatmulRoutineProblem::packed(1, 64, k, element, packings);
-                for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+                for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                     match CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings) {
                         Ok((blueprint, _)) => {
                             let reaches_past = [KB, KI].into_iter().any(|dimension| {
@@ -2310,8 +2312,7 @@ mod base {
             Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
         );
         assert!(
-            CubeStagedMatmulRoutine
-                .block_scaled_settings(&hw)
+            CubeStagedMatmulRoutine::block_scaled_settings(&hw)
                 .iter()
                 .any(|settings| CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).is_ok())
         );
@@ -2364,8 +2365,7 @@ mod base {
             )
         };
         // The settings whose stage the TMA engine lands, each with the depth of `K` it lands.
-        let landed: Vec<_> = CubeStagedMatmulRoutine
-            .block_scaled_settings(&hw)
+        let landed: Vec<_> = CubeStagedMatmulRoutine::block_scaled_settings(&hw)
             .into_iter()
             .filter_map(|settings| {
                 let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
@@ -2460,7 +2460,7 @@ mod base {
                 },
             )
         };
-        let by_tma = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let by_tma = CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw);
         let landed: Vec<_> = by_tma
             .iter()
             .filter(|settings| {
@@ -2516,7 +2516,6 @@ mod base {
             operand: Operand::of_scheme(&scheme, K, [M, K]).expect("NVFP4 is one block along k"),
             scheme,
         };
-        let routine = CubeStagedMatmulRoutine;
         for n in [48, 44] {
             let problem = MatmulRoutineProblem::packed(
                 512,
@@ -2530,10 +2529,9 @@ mod base {
                 },
             );
             let mut past_columns = 0;
-            for settings in routine
-                .packed_settings(&hw)
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw)
                 .into_iter()
-                .chain(routine.packed_one_step_settings())
+                .chain(CubeStagedMatmulRoutine::packed_one_step_settings())
             {
                 let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
                 else {
@@ -2582,7 +2580,7 @@ mod base {
         let hw = offering(devices::strix_halo());
         let problem = nvfp4_weight(512, 256, 4096);
         let item = work_item_of(&problem);
-        let listed = CubeStagedMatmulRoutine.packed_settings(&hw);
+        let listed = CubeStagedMatmulRoutine::packed_settings(&hw);
         let ring = |steps: usize| {
             let name = format!(
                 "cube-staged-matmul units=4x4x1 planes=2x2 scratch=none stages_in_flight=2 \

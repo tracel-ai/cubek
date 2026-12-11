@@ -13,29 +13,29 @@ use cubek_std::plan::{Declined, Plan, PlanTree};
 /// A packed input is read as it is stored. A routine that does not read packed inputs declines
 /// them while it prepares, and one at a setting is listed for float products only.
 pub struct RoutinePlan<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM = ()> {
-    routine: R,
     name: &'static str,
     settings: Option<R::Settings>,
+    _routine: PhantomData<fn() -> R>,
     _microkernel: PhantomData<fn() -> (M, SM)>,
 }
 
 impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
     /// `routine`, named `name`, at the first of its settings that serves.
-    pub fn first_served(routine: R, name: &'static str) -> Self {
+    pub fn first_served(_routine: R, name: &'static str) -> Self {
         Self {
-            routine,
             name,
             settings: None,
+            _routine: PhantomData,
             _microkernel: PhantomData,
         }
     }
 
     /// `routine`, named `name`, at `settings` alone.
-    pub fn at(routine: R, name: &'static str, settings: R::Settings) -> Self {
+    pub fn at(_routine: R, name: &'static str, settings: R::Settings) -> Self {
         Self {
-            routine,
             name,
             settings: Some(settings),
+            _routine: PhantomData,
             _microkernel: PhantomData,
         }
     }
@@ -48,11 +48,9 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
         let (lhs, rhs) = (call.lhs.tensor.clone(), call.rhs.tensor.clone());
         let float = lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float;
         match (&self.settings, float) {
-            (None, true) => self.routine.launch_first_served_on(hw, client, lhs, rhs),
-            (None, false) => self
-                .routine
-                .launch_first_served_in_on(hw, client, lhs, rhs, call.out),
-            (Some(settings), _) => self.routine.launch_on(hw, client, lhs, rhs, settings),
+            (None, true) => R::launch_first_served_on(hw, client, lhs, rhs),
+            (None, false) => R::launch_first_served_in_on(hw, client, lhs, rhs, call.out),
+            (Some(settings), _) => R::launch_on(hw, client, lhs, rhs, settings),
         }
     }
 
@@ -74,8 +72,7 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
             None => R::prepare_first_served(hw, &tensors.problem())?,
             Some(settings) => R::prepare(hw, &tensors.problem(), settings)?,
         };
-        self.routine
-            .dispatch_into_buffer(&tensors, blueprint, grid)?;
+        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
         Ok(destination.clone())
     }
 }

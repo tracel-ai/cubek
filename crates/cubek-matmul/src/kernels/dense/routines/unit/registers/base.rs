@@ -274,6 +274,7 @@ impl Routine for UnitRegistersMatmulRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.check_plain()?;
+        problem.check_single_role()?;
         if problem.grouped_rows().is_some() {
             return Err(MATMUL_GROUPED_ROWS_UNREAD);
         }
@@ -310,7 +311,6 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitRegistersMatmulRoutine {
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &UnitRegistersMatmulRoutineBlueprint,
@@ -319,7 +319,6 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitRegistersMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),

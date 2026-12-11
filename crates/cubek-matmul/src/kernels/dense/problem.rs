@@ -275,6 +275,18 @@ impl MatmulRoutineProblem {
         }
     }
 
+    /// Checks that the weight holds a single column role (not paired roles along `S`).
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_ROLES_UNSUPPORTED`] for multi-role weights.
+    pub fn check_single_role(&self) -> Result<(), Decline> {
+        match self.roles {
+            ColumnRoles::Single => Ok(()),
+            ColumnRoles::Pairs => Err(MATMUL_ROLES_UNSUPPORTED),
+        }
+    }
+
     /// Checks no input reads a table: what a routine whose kernel walks no indexed input
     /// declines first.
     ///
@@ -579,6 +591,18 @@ impl MatmulRoutineProblem {
         }
     }
 
+    /// `self` with caller-owned scratch `workspace` capacity attached.
+    pub fn with_workspace(mut self, workspace: MatmulWorkspaceCapacity) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    /// `self` with caller-explicit lossy input rounding `reading`.
+    pub fn with_reading(mut self, reading: MatmulReading) -> Self {
+        self.reading = reading;
+        self
+    }
+
     /// `operand`'s alignment bound in `order`: over its buffer's order, or as the product names
     /// it. Which order a launch binds it in is its microkernel's choice
     /// ([`MatmulMicrokernel::orders`](cubek_microkernel::matmul::MatmulMicrokernel::orders)).
@@ -824,6 +848,33 @@ pub const MATMUL_INDEX_UNREAD: Decline = Decline::Unserved {
 /// tensor map, addressing its tensor whole, does not.
 pub const MATMUL_INDEX_UNREAD_BY_TMA: Decline = Decline::Unserved {
     why: "a tensor map reads no table; an indexed input is staged by the cube's units",
+};
+
+/// What a routine reading a single matrix along `N` declines for a weight holding paired column
+/// roles (`ColumnRoles::Pairs`).
+pub const MATMUL_ROLES_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "this routine reads a single column role; paired column roles run on the region-handoff routine",
+};
+
+/// What a last-arrival routine declines when no caller-owned scratch workspace is supplied.
+pub const MATMUL_WORKSPACE_REQUIRED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires a caller-owned MatmulWorkspace sized via MatmulWorkspace::bytes_for",
+};
+
+/// What a last-arrival routine declines when the supplied scratch workspace is too small for the
+/// launch's arrival slots or counters.
+pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
+    why: "the supplied MatmulWorkspace is smaller than the launch requires",
+};
+
+/// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
+pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
+};
+
+/// What a fixed-grid routine declines on empty (`0`-extent) products.
+pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "a fixed-grid last-arrival launch declines zero-extent products",
 };
 
 /// What a launch taking its block scales as words copied by the units declines: scales kept in

@@ -4,6 +4,8 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
+use cubecl::features::AtomicUsage;
+use cubecl::ir::{ElemType, Type};
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -17,7 +19,7 @@ use cubek_std::Hardware;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
+use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use std::borrow::Cow;
 
 /// `out = lhs · rhs` with every cube owning every row of a run of the output's columns, and its
@@ -100,6 +102,12 @@ impl CubeShuffleMatmulRoutine {
         why: "a cube shuffle's capped launch walks one dimension of boxes, not batches beside them",
     };
 
+    /// What a device that does not report compute units declines a capped launch with.
+    pub const PERSISTENT_UNSIZED: Decline = Decline::Unserved {
+        why: "a cube shuffle's launch is capped at cubes a compute unit, and the device does \
+              not say how many compute units it has",
+    };
+
     /// [`Routine::estimate`] against a float rhs: each group of units, across the cube's
     /// planes, reads the lhs's rows along the whole of `K` and the rhs's columns it owns,
     /// straight from global memory, once; a step's planes read neighbouring slices, so a column is
@@ -143,7 +151,10 @@ impl CubeShuffleMatmulRoutine {
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
             fill: cubecl::tile::launch::MoveFill::AsStored,
-            drain_atomics: planes_along_k * rows * columns,
+            drain_atomics: match microkernel.meet {
+                CubeMeet::Atomic => planes_along_k * rows * columns,
+                CubeMeet::InSlots => 0,
+            },
         });
         microkernel.estimate(&item, &(), grid.planes(), estimate);
     }
@@ -170,11 +181,12 @@ impl CubeShuffleMatmulRoutine {
         let cubes = grid.cubes().expect("a static grid").max(1);
         // A cube's columns, averaged over the launch: a capped launch's cube walks a run of boxes,
         // `walks` of them, one after the other, each down the whole of `K`.
-        let columns = problem.n as u64 / cubes;
+        let columns = (problem.n as u64).div_ceil(cubes);
         let box_columns = blueprint.partitioning.columns().max(1);
         let walks = (problem.n as u64).div_ceil(box_columns).div_ceil(cubes);
-        let groups = columns / microkernel.plane.columns() as u64;
+        let groups = columns.div_ceil(microkernel.plane.columns() as u64);
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
+        let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
@@ -182,8 +194,8 @@ impl CubeShuffleMatmulRoutine {
             operations: 2.0 * (rows * columns * k) as f64,
             reads: vec![
                 GlobalStream {
-                    bytes: groups * rows * k * size(MatmulOperand::Lhs),
-                    run_bytes: (k * size(MatmulOperand::Lhs)) as usize,
+                    bytes: groups * rows * lhs_row_bytes,
+                    run_bytes: lhs_row_bytes as usize,
                 },
                 GlobalStream {
                     bytes: rhs,
@@ -219,7 +231,16 @@ impl CubeShuffleMatmulRoutine {
         }
         let view = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
-        let microkernel = CubeShuffleMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let mut microkernel = CubeShuffleMicrokernel::best(hw, &item, &settings.microkernel)?;
+        if matches!(problem.sum(), ElemType::Int(_))
+            && microkernel.meet == CubeMeet::Atomic
+            && !hw
+                .properties
+                .shared_atomic_type_usage(Type::atomic(problem.sum()))
+                .contains(AtomicUsage::Add)
+        {
+            microkernel.meet = CubeMeet::InSlots;
+        }
         let partitioning = view.partitioning(
             microkernel.tiling(),
             &[M, N],
@@ -264,6 +285,7 @@ impl CubeShuffleMatmulRoutine {
             (Some(_), _) if !view.distributed_batch_dimensions().is_empty() => {
                 return Err(Self::CAPPED_BATCHED);
             }
+            (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (Some(per), Some(workers)) => {
                 // A cube reuses its accumulator box after box, which only the slots, opened and
                 // synchronized afresh each box, do.
@@ -276,7 +298,7 @@ impl CubeShuffleMatmulRoutine {
                     NonZeroUsize::new(cubes).expect("at least one box"),
                 )
             }
-            _ => view.partitioning(
+            (None, _) => view.partitioning(
                 microkernel.tiling(),
                 &[columns],
                 CubeOrder::RowMajor,
@@ -287,7 +309,7 @@ impl CubeShuffleMatmulRoutine {
             plane_width: microkernel.plane.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
         };
-        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
+        let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -327,14 +349,12 @@ impl Routine for CubeShuffleMatmulRoutine {
             Some(_) => Self::packed_settings(hw),
             None => Self::settings(hw),
         };
-        let mut declined = ROUTINE_LISTS_NO_SETTING;
-        for settings in settings {
-            match Self::prepare(hw, problem, &settings) {
-                Ok(prepared) => return Ok(prepared),
-                Err(why) => declined = why,
-            }
-        }
-        Err(declined)
+        first_served(
+            settings
+                .iter()
+                .map(|settings| Self::prepare(hw, problem, settings)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
     }
 
     /// Nothing of its own: it only walks the cubes, and its microkernel makes every access.
@@ -368,6 +388,7 @@ impl Routine for CubeShuffleMatmulRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.check_unindexed()?;
+        problem.check_single_role()?;
         match &problem.inputs.rhs.packing() {
             Some(packing) => Self::prepare_packed(hw, problem, packing, settings),
             None => Self::prepare_float(hw, problem, settings),
@@ -382,7 +403,6 @@ impl MatmulRoutine<CubeShuffleMicrokernel> for CubeShuffleMatmulRoutine {
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &CubeShuffleMatmulRoutineBlueprint,
@@ -391,7 +411,6 @@ impl MatmulRoutine<CubeShuffleMicrokernel> for CubeShuffleMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),

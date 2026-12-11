@@ -218,6 +218,7 @@ impl Routine for UnitWholeKMatmulRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.check_plain()?;
+        problem.check_single_role()?;
         problem.check_unindexed()?;
         let view = MatmulView::new(problem, Self::ROWS_KIND)?;
         let item = view.work_item();
@@ -254,7 +255,6 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitWholeKMatmulRoutine {
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &UnitWholeKMatmulRoutineBlueprint,
@@ -263,7 +263,6 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitWholeKMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),

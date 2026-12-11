@@ -233,7 +233,7 @@ mod cube_staged {
         );
         let mut tile_order_prepared = 0;
         for (name, problem) in problems(512) {
-            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let prepared = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings);
                 let blueprint = match prepared {
                     Ok((blueprint, _)) => blueprint,
@@ -291,7 +291,7 @@ mod cube_staged {
             .expect("the problems hold tile order");
         let mut laid = Vec::new();
         for hw in [both, mma_alone] {
-            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
                 else {
                     continue;
@@ -505,12 +505,14 @@ mod hypercube_last_arrival {
         <HypercubeLastArrivalMatmulRoutine as Routine>::Blueprint,
         Grid,
     )> {
-        HypercubeLastArrivalMatmulRoutine
-            .packed_settings(hw)
+        let problem = problem
+            .clone()
+            .with_workspace(crate::kernels::MatmulWorkspaceCapacity::UNBOUNDED);
+        HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
             .into_iter()
             .filter_map(|settings| {
                 let (blueprint, grid) =
-                    HypercubeLastArrivalMatmulRoutine::prepare(hw, problem, &settings).ok()?;
+                    HypercubeLastArrivalMatmulRoutine::prepare(hw, &problem, &settings).ok()?;
                 Some((settings, blueprint, grid))
             })
             .collect()
@@ -525,9 +527,7 @@ mod hypercube_last_arrival {
     fn cubes_sharing_a_box_walk_whole_blocks() {
         let hw = meeting_device();
         assert!(
-            !HypercubeLastArrivalMatmulRoutine
-                .packed_settings(&hw)
-                .is_empty(),
+            !HypercubeLastArrivalMatmulRoutine::packed_settings(&hw).is_empty(),
             "a device whose cubes meet lists packed settings"
         );
         let (kb, ki) = blocked(K);

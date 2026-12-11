@@ -292,7 +292,8 @@ impl RoutineProduct for PackedProduct {
             Shape::from(vec![self.m, self.n]),
             bf16::elem_type_native(),
         );
-        routine.launch_into(
+        let _ = routine;
+        R::launch_into(
             hw,
             client,
             self.stored(client, MatmulOperand::Lhs, self.lhs),

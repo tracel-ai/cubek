@@ -72,7 +72,8 @@ impl RoutineProduct for Product {
         M: MatmulMicrokernel,
     {
         let (lhs, rhs, out) = self.tensors(client);
-        routine.launch_into(
+        let _ = routine;
+        R::launch_into(
             hw,
             client,
             StoredTensor::plain(PlainTensor::from_handle(lhs)),

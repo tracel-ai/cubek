@@ -157,8 +157,7 @@ impl<R: Routine + Copy> MatmulPackedCandidate<R> {
         };
         let launched = tensors.and_then(|tensors| {
             let (blueprint, grid) = self.candidate.prepare(&tensors.problem())?;
-            self.routine()
-                .dispatch_into_buffer(&tensors, blueprint, grid)?;
+            R::dispatch_into_buffer(&tensors, blueprint, grid)?;
             Ok(match destination {
                 Some(destination) => destination,
                 None => tensors
@@ -353,14 +352,14 @@ mod tests {
                         "{dev_name} ({m},{k},{n}) cube-shuffle {settings}"
                     );
                 }
-                for settings in CubeStagedMatmulRoutine.packed_settings(hw) {
+                for settings in CubeStagedMatmulRoutine::packed_settings(hw) {
                     assert_eq!(
                         CubeStagedMatmulRoutine::prepare(hw, &key_problem, &settings).is_ok(),
                         CubeStagedMatmulRoutine::prepare(hw, &actual, &settings).is_ok(),
                         "{dev_name} ({m},{k},{n}) cube-staged {settings}"
                     );
                 }
-                for settings in HypercubeLastArrivalMatmulRoutine.packed_settings(hw) {
+                for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(hw) {
                     assert_eq!(
                         HypercubeLastArrivalMatmulRoutine::prepare(hw, &key_problem, &settings)
                             .is_ok(),

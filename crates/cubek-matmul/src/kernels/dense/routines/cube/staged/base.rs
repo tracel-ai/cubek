@@ -11,6 +11,7 @@ use crate::kernels::{
     MatmulLanding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
     MatmulTensors, MatmulView,
 };
+use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{
     CopyEngine, Decline, DestinationLaunch, MemoryKind, MoveDestination, MoveFill, MoveSource,
@@ -35,6 +36,12 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microker
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use std::borrow::Cow;
+
+/// What a cube staged launch decoding a packed input into a swizzled stage declines where the
+/// stage's chunk holds fewer decoded values than one packed word.
+pub const MATMUL_DECODED_LINE_NARROWER_THAN_WORD: Decline = Decline::Unserved {
+    why: "a swizzled stage's decoded line holds fewer values than one packed word",
+};
 
 /// The cube routines' blueprint: how a stage its microkernel walks holds its cells is the one
 /// layout of shared memory that depends on the problem; the rest is the microkernel's.
@@ -128,6 +135,7 @@ impl<'a> CubeStagedPlacement<'a> {
         store: CubeStagedStore,
         picked: Option<CubeStagedMicrokernel>,
     ) -> Result<Self, Decline> {
+        problem.check_single_role()?;
         let taker = CubeStagedBoxTaker::Engine;
         Self::taken_by(
             hw, problem, settings, cube_order, fill, store, picked, taker,
@@ -383,6 +391,16 @@ impl<'a> CubeStagedPlacement<'a> {
         self,
         hw: &Hardware,
     ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
+        self.prepare_with_extra_smem(hw, 0)
+    }
+
+    /// As [`prepare`](Self::prepare), reserving `extra_shared_memory_bytes` of cube shared memory
+    /// beside the microkernel's stages and drain box before validating against the device budget.
+    pub(crate) fn prepare_with_extra_smem(
+        self,
+        hw: &Hardware,
+        extra_shared_memory_bytes: usize,
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
         let Self {
             problem,
             view,
@@ -415,12 +433,15 @@ impl<'a> CubeStagedPlacement<'a> {
         if item.blocks.is_some() && past_k() {
             return Err(MATMUL_PACKED_WALK_PAST_K);
         }
+        let storage = resolved.storage;
+        check_decoded_widths(&microkernel, problem, &item, &storage)?;
         let cube = CubeResources {
             plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory_bytes,
+            shared_memory: resolved
+                .shared_memory_bytes
+                .saturating_add(extra_shared_memory_bytes),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let storage = resolved.storage;
         let blueprint = match item.blocks {
             None => float_blueprint(hw, problem, microkernel, partitioning, storage),
             Some(_) => blueprint_in_blocks(hw, problem, &item, microkernel, partitioning, storage),
@@ -770,6 +791,33 @@ fn float_blueprint(
     )
 }
 
+/// Checks that every packed input decoded into a stage has a [`decoded_width`] of at least one
+/// packed word. Under swizzled storage, wide decoded elements (such as `f32`) can cap the line
+/// below a 4-bit word's value count, which would fail at bind time.
+pub(crate) fn check_decoded_widths(
+    microkernel: &CubeStagedMicrokernel,
+    problem: &MatmulRoutineProblem,
+    item: &MatmulWorkItem,
+    storage: &StageStorage,
+) -> Result<(), Decline> {
+    let contracted = microkernel.contracted(item);
+    for operand in MatmulOperand::INPUTS {
+        if microkernel.reads.get(operand).staged().is_some()
+            && let Some(packing) = problem.inputs.get(operand).packing()
+        {
+            let width = decoded_width(
+                microkernel.plane.leaf_extent(MatmulDim::K),
+                storage,
+                contracted.elements.get(operand),
+            );
+            if width < packing.scheme.num_quants() {
+                return Err(MATMUL_DECODED_LINE_NARROWER_THAN_WORD);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The blueprint of a product over a block-split space, its operands at the widths
 /// [`widths_in_blocks`] settles.
 fn blueprint_in_blocks(
@@ -780,7 +828,15 @@ fn blueprint_in_blocks(
     partitioning: MatmulPartitioning,
     storage: StageStorage,
 ) -> CubeStagedMatmulRoutineBlueprint {
-    let widths = widths_in_blocks(hw, problem, item, &microkernel, &partitioning, &storage);
+    let widths = widths_in_blocks(
+        hw,
+        problem,
+        item,
+        &microkernel,
+        &partitioning,
+        &storage,
+        |_| {},
+    );
     MatmulBlueprint {
         widths,
         microkernel,
@@ -796,7 +852,8 @@ fn blueprint_in_blocks(
 /// run that microkernel over such a space. A packed input its fill decodes binds at
 /// [`decoded_width`]; every other input at a device's load of the element
 /// its planes contract it at, at most a block, a float one narrowed as its dimensions require
-/// ([`float_width_in_blocks`]); the output one value wide.
+/// ([`float_width_in_blocks`]); the output at the widest vector store its microkernel, alignments
+/// and `out_extra` requirements admit ([`out_width_in_blocks`]).
 pub(crate) fn widths_in_blocks(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
@@ -804,6 +861,7 @@ pub(crate) fn widths_in_blocks(
     microkernel: &CubeStagedMicrokernel,
     partitioning: &MatmulPartitioning,
     storage: &StageStorage,
+    out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
 ) -> MatmulOperands<usize> {
     let block = partitioning.cube_space().extent(KI);
     let blocks = item
@@ -836,8 +894,57 @@ pub(crate) fn widths_in_blocks(
     MatmulOperands {
         lhs: width(MatmulOperand::Lhs),
         rhs: width(MatmulOperand::Rhs),
-        out: 1,
+        out: out_width_in_blocks(hw, problem, &blocks, microkernel, partitioning, out_extra),
     }
+}
+
+/// The output vector width over a block-split space: honors `store.vectorize`, the fragment leaf
+/// extent along `N`, the inner `NI` block extent, the plane store line requirement, the output's
+/// buffer and start alignments, overhang masking on `NI`, and any caller-specific `extra`
+/// constraints (such as last-arrival sum-element and partials-start alignment).
+fn out_width_in_blocks(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    blocks: &MatmulBlocks,
+    microkernel: &CubeStagedMicrokernel,
+    partitioning: &MatmulPartitioning,
+    extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
+) -> usize {
+    let operand = MatmulOperand::Out;
+    let [_, (inside, inside_extent)] = blocks.dimensions(N);
+    let mut vectorization = Vectorization::new();
+    microkernel.store.vectorize(&mut vectorization);
+    vectorization.require(VectorRequirement::Access {
+        operand,
+        elements: microkernel.plane.leaf_extent(MatmulDim::N),
+    });
+    vectorization.require(VectorRequirement::Access {
+        operand,
+        elements: inside_extent,
+    });
+    vectorization.require(
+        microkernel
+            .plane
+            .cost
+            .line_requirement(operand, MatrixLayout::RowMajor),
+    );
+    vectorization.require(VectorRequirement::Aligned {
+        operand,
+        alignment: problem.alignment(operand, BindingOrder::Stated),
+    });
+    vectorization.require(VectorRequirement::Aligned {
+        operand,
+        alignment: ElemAlignment::at_start(problem.start_bytes.out, problem.elements.out.size()),
+    });
+    if partitioning.overhangs(inside) {
+        vectorization.require(VectorRequirement::masked(
+            operand,
+            partitioning.space(),
+            inside,
+        ));
+    }
+    extra(&mut vectorization);
+    vectorization.width(operand, |_| hw.vector_ceiling(problem.elements.out))
 }
 
 /// The width float `operand` of `problem` binds at over its block-split space `blocks`, at most
@@ -958,8 +1065,7 @@ mod tests {
             )
         };
 
-        let prepared: Vec<_> = CubeStagedTmaStoredMatmulRoutine
-            .block_scaled_settings(&hw)
+        let prepared: Vec<_> = CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw)
             .iter()
             .map(|settings| CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, settings))
             .collect();

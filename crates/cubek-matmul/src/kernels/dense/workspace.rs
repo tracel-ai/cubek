@@ -52,6 +52,30 @@ pub struct MatmulWorkspaceCapacity {
     pub partials_start_bytes: u64,
 }
 
+impl MatmulWorkspaceCapacity {
+    /// Capacity matching an aligned allocation of `bytes`.
+    pub const fn from_bytes(bytes: MatmulWorkspaceBytes) -> Self {
+        Self {
+            partials_bytes: bytes.partials_bytes,
+            arrivals_bytes: bytes.arrivals_bytes,
+            partials_start_bytes: 0,
+        }
+    }
+
+    /// Unbounded aligned capacity used internally when probing required workspace sizes.
+    pub(crate) const UNBOUNDED: Self = Self {
+        partials_bytes: u64::MAX,
+        arrivals_bytes: u64::MAX,
+        partials_start_bytes: 0,
+    };
+
+    /// Whether this capacity holds at least `required` bytes in both buffers.
+    pub const fn fits(self, required: MatmulWorkspaceBytes) -> bool {
+        self.partials_bytes >= required.partials_bytes
+            && self.arrivals_bytes >= required.arrivals_bytes
+    }
+}
+
 /// Caller-owned scratch buffers for last-arrival matmul launches.
 ///
 /// Sized up front via `MatmulWorkspace::bytes_for` so the routine performs zero per-launch GPU

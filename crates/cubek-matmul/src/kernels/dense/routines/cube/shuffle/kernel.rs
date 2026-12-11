@@ -7,6 +7,13 @@ use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 /// Every cube, running its run of the output, its units reading each operand as `reads` says, under
 /// the scales it carries, none where it is plain. `O` is how the output is reached: a buffer, or a
 /// sink. A `persistent` launch's cubes each walk a run of the boxes rather than take one.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float, scaled 8-bit, or packed block-scaled tile tensor bound through `partitioning`.
+/// - `rhs`: float or packed block-scaled tile tensor bound through `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias `lhs` or
+///   `rhs`.
 #[cube(launch_unchecked)]
 pub fn cube_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destination>(
     lhs: &TileTensor<'_>,

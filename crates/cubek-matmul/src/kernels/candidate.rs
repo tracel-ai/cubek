@@ -76,8 +76,7 @@ impl<R: Routine + Copy> MatmulRoutineCandidate<R> {
         };
         let launched = tensors.and_then(|tensors| {
             let (blueprint, grid) = self.candidate.prepare(&tensors.problem())?;
-            self.routine()
-                .dispatch_into_buffer(&tensors, blueprint, grid)?;
+            R::dispatch_into_buffer(&tensors, blueprint, grid)?;
             Ok(match destination {
                 Some(destination) => destination,
                 None => tensors

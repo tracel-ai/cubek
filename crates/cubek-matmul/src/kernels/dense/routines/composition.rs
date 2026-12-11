@@ -12,8 +12,9 @@
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, PlaneDequantizeMatmulRoutine,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulWorkspaceCapacity,
+    PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
 };
 use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
@@ -223,7 +224,8 @@ fn product(
                 out: None,
             },
         ),
-    };
+    }
+    .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
     match tiled {
         Some((_, tile)) => (
             MatmulRoutineProblem {
@@ -338,14 +340,14 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                 problem,
                 [
                     CubeStagedMatmulRoutine::settings(hw),
-                    packed(any_packed, CubeStagedMatmulRoutine.packed_settings(hw)),
+                    packed(any_packed, CubeStagedMatmulRoutine::packed_settings(hw)),
                     packed(
                         any_packed,
-                        CubeStagedMatmulRoutine.packed_one_step_settings(),
+                        CubeStagedMatmulRoutine::packed_one_step_settings(),
                     ),
                     packed(
                         any_packed,
-                        CubeStagedMatmulRoutine.block_scaled_settings(hw),
+                        CubeStagedMatmulRoutine::block_scaled_settings(hw),
                     ),
                 ],
             ),
@@ -359,7 +361,7 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                     CubeStagedFillerMatmulRoutine::settings(hw),
                     packed(
                         any_packed,
-                        CubeStagedFillerMatmulRoutine.packed_settings(hw),
+                        CubeStagedFillerMatmulRoutine::packed_settings(hw),
                     ),
                 ],
             ),
@@ -373,7 +375,7 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                     CubeStagedTmaStoredMatmulRoutine::settings(hw),
                     packed(
                         any_packed,
-                        CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(hw),
+                        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw),
                     ),
                 ],
             ),
@@ -395,7 +397,7 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                     HypercubeLastArrivalMatmulRoutine::settings(hw),
                     packed(
                         any_packed,
-                        HypercubeLastArrivalMatmulRoutine.packed_settings(hw),
+                        HypercubeLastArrivalMatmulRoutine::packed_settings(hw),
                     ),
                 ],
             ),

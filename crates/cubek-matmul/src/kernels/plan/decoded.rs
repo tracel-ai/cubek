@@ -113,7 +113,7 @@ fn decoded(
 fn decode(call: &MatmulCall, packed: &StoredTensor) -> Result<MatmulCallInput, Decline> {
     let matrix = packed.clone().renamed(M, N);
     let laid_along_k = matrix.dimensions()[0] == K;
-    let handle = PlaneDequantizeMatmulRoutine.launch_on(
+    let handle = PlaneDequantizeMatmulRoutine::launch_on(
         &call.hw,
         &call.client,
         matrix,

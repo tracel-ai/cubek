@@ -323,16 +323,15 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     };
     for settings in plane_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            PlaneShuffleMatmulRoutine
-                .launch_into(
-                    hw,
-                    client,
-                    StoredTensor::plain(d.x.clone()),
-                    d.weight.clone(),
-                    d.out(),
-                    &settings,
-                )
-                .map_err(|e| format!("{e:?}"))
+            PlaneShuffleMatmulRoutine::launch_into(
+                hw,
+                client,
+                StoredTensor::plain(d.x.clone()),
+                d.weight.clone(),
+                d.out(),
+                &settings,
+            )
+            .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }
@@ -342,16 +341,15 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     };
     for settings in cube_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            CubeShuffleMatmulRoutine
-                .launch_into(
-                    hw,
-                    client,
-                    StoredTensor::plain(d.x.clone()),
-                    d.weight.clone(),
-                    d.out(),
-                    &settings,
-                )
-                .map_err(|e| format!("{e:?}"))
+            CubeShuffleMatmulRoutine::launch_into(
+                hw,
+                client,
+                StoredTensor::plain(d.x.clone()),
+                d.weight.clone(),
+                d.out(),
+                &settings,
+            )
+            .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }

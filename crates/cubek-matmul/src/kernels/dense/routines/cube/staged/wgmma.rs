@@ -28,6 +28,15 @@ use cubek_std::routine::{Grid, Routine};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedWgmmaMatmulRoutine;
 
+/// Blueprint of [`CubeStagedWgmmaMatmulRoutine`].
+pub type CubeStagedWgmmaMatmulRoutineBlueprint = CubeStagedMatmulRoutineBlueprint;
+
+/// Declined when [`CubeStagedWgmmaMatmulRoutine`] is given settings whose plane holder is not
+/// [`ComputeScope::MMA_PLANE_GROUP`].
+const MATMUL_WGMMA_REQUIRES_PLANE_GROUP: Decline = Decline::Unserved {
+    why: "cube-staged-wgmma requires a plane-group MMA holder",
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedWgmmaMatmulRoutineSettings {
     pub microkernel: CubeStagedMicrokernelSettings,
@@ -58,7 +67,7 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
     type Problem = MatmulRoutineProblem;
     type Microkernel = CubeStagedMicrokernel;
     type Settings = CubeStagedWgmmaMatmulRoutineSettings;
-    type Blueprint = CubeStagedMatmulRoutineBlueprint;
+    type Blueprint = CubeStagedWgmmaMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
     /// Two plane groups along `m`, each one `64 × 128` instruction four steps of `K` a stage (a
@@ -104,6 +113,9 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        if settings.microkernel.plane.holder != ComputeScope::MMA_PLANE_GROUP {
+            return Err(MATMUL_WGMMA_REQUIRES_PLANE_GROUP);
+        }
         // The problem its microkernel plans on, every packed input read as it reads it.
         let (read, picked) = CubeStagedPlacement::planned(
             hw,
@@ -133,20 +145,18 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedWgmmaMatmu
     type Extras = CubeStagedTmaBinding;
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         launcher: &Launcher,
-        blueprint: &CubeStagedMatmulRoutineBlueprint,
+        blueprint: &CubeStagedWgmmaMatmulRoutineBlueprint,
     ) -> Result<CubeStagedTmaBinding, Decline> {
         base::bind_extras(tensors, launcher, blueprint)
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         tma: CubeStagedTmaBinding,
-        blueprint: CubeStagedMatmulRoutineBlueprint,
+        blueprint: CubeStagedWgmmaMatmulRoutineBlueprint,
         grid: Grid,
     ) {
         base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)

@@ -117,7 +117,7 @@ fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
     // one that runs them must launch at least one.
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let cases = staged.at(
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         &products,
     );
     match cases.first().map(|first| staged.outcome(&client, first)) {
@@ -126,7 +126,7 @@ fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
     }
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     let cases = hypercube.at(
-        HypercubeLastArrivalMatmulRoutine.packed_settings(hypercube.hw()),
+        HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
         &products,
     );
     match cases.first().map(|first| hypercube.outcome(&client, first)) {
@@ -196,8 +196,7 @@ fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() 
         })
         .collect();
     let hw = staged.hw();
-    let prefetching: Vec<_> = CubeStagedMatmulRoutine
-        .packed_settings(hw)
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine::packed_settings(hw)
         .into_iter()
         .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
         .collect();
@@ -241,8 +240,7 @@ fn a_q4_weight_whose_scales_are_not_held_in_registers_declines_or_answers() {
     );
     let products = [weight.m(33).n(96).k(1024)];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let prefetching: Vec<_> = CubeStagedMatmulRoutine
-        .packed_settings(staged.hw())
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine::packed_settings(staged.hw())
         .into_iter()
         .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
         .collect();

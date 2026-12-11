@@ -16,7 +16,7 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine};
+use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use cubek_std::selector::divisor_at_most;
 
 /// `out = lhs · rhs` with every plane of the launch owning every row of a run of the output's
@@ -287,6 +287,7 @@ impl PlaneShuffleMatmulRoutine {
         let columns = box_columns * walks;
         let groups = columns / microkernel.columns() as u64;
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
+        let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
@@ -294,8 +295,8 @@ impl PlaneShuffleMatmulRoutine {
             operations: 2.0 * (rows * columns * k) as f64,
             reads: vec![
                 GlobalStream {
-                    bytes: groups * rows * k * size(MatmulOperand::Lhs),
-                    run_bytes: (k * size(MatmulOperand::Lhs)) as usize,
+                    bytes: groups * rows * lhs_row_bytes,
+                    run_bytes: lhs_row_bytes as usize,
                 },
                 GlobalStream {
                     bytes: rhs,
@@ -380,7 +381,7 @@ impl PlaneShuffleMatmulRoutine {
             microkernel,
             columns,
             planes,
-        } = PlaneShufflePackedPlacement::new(hw, problem, settings)?;
+        } = PlaneShufflePackedPlacement::new(hw, problem, &settings.microkernel, settings.planes)?;
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         if settings.planes_per_worker.is_some() && !view.distributed_batch_dimensions().is_empty() {
             return Err(Self::PERSISTENT_BATCHED);
@@ -398,7 +399,7 @@ impl PlaneShuffleMatmulRoutine {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
+        let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -424,7 +425,8 @@ impl PlaneShufflePackedPlacement {
     pub fn new(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
-        settings: &PlaneShuffleMatmulRoutineSettings,
+        microkernel_settings: &PlaneShuffleMicrokernelSettings,
+        planes_target: NonZeroUsize,
     ) -> Result<Self, Decline> {
         if problem.inputs.rhs.packing().is_none() {
             return Err(MATMUL_STREAMED_INPUT_FLOAT);
@@ -432,13 +434,12 @@ impl PlaneShufflePackedPlacement {
         let view = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?;
         view.check_reads(hw)?;
         let microkernel =
-            PlaneShuffleMicrokernel::best(hw, &view.work_item(), &settings.microkernel)?;
+            PlaneShuffleMicrokernel::best(hw, &view.work_item(), microkernel_settings)?;
         let (columns, _) = microkernel.column_cut();
         let runs = problem.n / (microkernel.columns() * microkernel.groups_along_n);
         let planes = divisor_at_most(
             runs,
-            settings
-                .planes
+            planes_target
                 .get()
                 .min(hw.strip_budget(microkernel.plane_width())),
         );
@@ -512,14 +513,12 @@ impl Routine for PlaneShuffleMatmulRoutine {
             Some(_) => Self::packed_settings(),
             None => Self::settings(hw),
         };
-        let mut declined = ROUTINE_LISTS_NO_SETTING;
-        for settings in settings {
-            match Self::prepare(hw, problem, &settings) {
-                Ok(prepared) => return Ok(prepared),
-                Err(why) => declined = why,
-            }
-        }
-        Err(declined)
+        first_served(
+            settings
+                .iter()
+                .map(|settings| Self::prepare(hw, problem, settings)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
     }
 
     /// Nothing of its own: it walks the launch's planes, and its microkernel makes every access.
@@ -554,6 +553,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.check_single_role()?;
         match &problem.inputs.rhs.packing() {
             Some(packing) => Self::prepare_packed(hw, problem, packing, settings),
             None => Self::prepare_float(hw, problem, settings),
@@ -568,7 +568,6 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         _: &MatmulTensors<Out>,
         _: &Launcher,
         _: &PlaneShuffleMatmulRoutineBlueprint,
@@ -577,7 +576,6 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         _: (),

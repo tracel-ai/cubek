@@ -8,16 +8,15 @@ use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
-use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::{Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 
 /// `out = lhs · rhs` with the TMA engine landing each stage, as
 /// [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine) does where it lands them,
@@ -31,6 +30,9 @@ use cubek_std::routine::{Grid, Routine};
 /// ([`CubeStagedFillingDecline`](cubek_microkernel::matmul::cube::CubeStagedFillingDecline)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedFillerMatmulRoutine;
+
+/// Blueprint of [`CubeStagedFillerMatmulRoutine`].
+pub type CubeStagedFillerMatmulRoutineBlueprint = CubeStagedMatmulRoutineBlueprint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedFillerMatmulRoutineSettings {
@@ -67,7 +69,7 @@ impl CubeStagedFillerMatmulRoutine {
 
     /// The settings a product against a packed input races on `hw`: the boxes staged as stored
     /// (`STORED`), one plane filling. None without a bulk tensor copy.
-    pub fn packed_settings(&self, hw: &Hardware) -> Vec<CubeStagedFillerMatmulRoutineSettings> {
+    pub fn packed_settings(hw: &Hardware) -> Vec<CubeStagedFillerMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
@@ -98,10 +100,10 @@ impl Routine for CubeStagedFillerMatmulRoutine {
     type Problem = MatmulRoutineProblem;
     type Microkernel = CubeStagedMicrokernel;
     type Settings = CubeStagedFillerMatmulRoutineSettings;
-    type Blueprint = CubeStagedMatmulRoutineBlueprint;
+    type Blueprint = CubeStagedFillerMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// As [`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)'s boxes, from
+    /// As [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)'s boxes, from
     /// the same race: the `64 × 128` box beside a filling plane, which puts twice the cubes on a
     /// narrow projection a prompt's chunk of rows would leave cores idle under; and the `128 ×
     /// 128` box on two by four planes, each four by four fragments four steps deep, which the long
@@ -128,6 +130,22 @@ impl Routine for CubeStagedFillerMatmulRoutine {
             cube_order: CubeOrder::RowMajor,
         })
         .into()
+    }
+
+    fn prepare_first_served(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+    ) -> Result<(Self::Blueprint, Grid), Decline> {
+        let settings = match problem.packings() != MatmulOperands::all(None) {
+            true => Self::packed_settings(hw),
+            false => Self::settings(hw),
+        };
+        first_served(
+            settings
+                .iter()
+                .map(|settings| Self::prepare(hw, problem, settings)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
     }
 
     fn vectorize(
@@ -175,20 +193,18 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedFillerMatm
     type Extras = CubeStagedTmaBinding;
 
     fn bind_extras<Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         launcher: &Launcher,
-        blueprint: &CubeStagedMatmulRoutineBlueprint,
+        blueprint: &CubeStagedFillerMatmulRoutineBlueprint,
     ) -> Result<CubeStagedTmaBinding, Decline> {
         base::bind_extras(tensors, launcher, blueprint)
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
-        &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
         tma: CubeStagedTmaBinding,
-        blueprint: CubeStagedMatmulRoutineBlueprint,
+        blueprint: CubeStagedFillerMatmulRoutineBlueprint,
         grid: Grid,
     ) {
         base::dispatch::<O, Out>(tensors, binding, tma, blueprint, grid)

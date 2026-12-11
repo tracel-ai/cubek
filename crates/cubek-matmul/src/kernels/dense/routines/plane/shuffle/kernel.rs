@@ -10,6 +10,14 @@ use cubek_microkernel::matmul::plane::plane_shuffle_microkernel;
 ///
 /// The walk is within the `[k, n]` input: where it reads a table, a batch whose entry names no
 /// slab holds nothing, so its plane takes no step and writes zeros; a plain one is walked whole.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float, scaled 8-bit, or packed block-scaled tile tensor bound through `partitioning`.
+/// - `rhs`: float or packed block-scaled tile tensor (plain or slab-stacked) bound through
+///   `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias `lhs` or
+///   `rhs`, with overhanging and out-of-group writes masked by its spec.
 #[cube(launch_unchecked)]
 pub fn plane_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destination>(
     lhs: &TileTensor<'_>,
