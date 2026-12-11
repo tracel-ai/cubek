@@ -34,6 +34,15 @@ const GLOBAL_SCALE: f32 = 2.;
 /// The scales of a format with one for each row, dealt over the rows in turn.
 const ROW_SCALES: [f32; 5] = [2., 0.25, 1., 4., 0.5];
 
+/// [`ROW_SCALES`] spread from `2^-6` to `2^6`, the span of a checkpoint's per-row scales against
+/// block scales this test does not shrink to match: the product of a block scale and its row's
+/// stays a normal `f16`.
+const WIDE_ROW_SCALES: [f32; 5] = [64., 0.015_625, 1., 8., 0.125];
+
+/// Scales a row that no power of two is among, so the product of a block scale and its row's
+/// scale, kept in the values, rounds in the element they are decoded in.
+const ODD_ROW_SCALES: [f32; 5] = [1.7, 0.3, 2.9, 0.65, 1.1];
+
 /// Block scales with one or two mantissa bits, which the quantizer and a `ue4m3` byte hold exactly;
 /// a `ue8m0` byte holds only the first.
 const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
@@ -47,10 +56,24 @@ pub(crate) enum PackedFormat {
     Mxfp4,
     /// MXFP4 under one more scale a row, its block scales at most one.
     Mxfp4RowFactored,
+    /// NVFP4 under one more scale a row in place of its one over the matrix.
+    Nvfp4RowFactored,
+    /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`WIDE_ROW_SCALES`].
+    Nvfp4RowFactoredWide,
+    /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
+    Nvfp4RowFactoredOdd,
     Mxfp8,
 }
 
 impl PackedFormat {
+    /// Whether its outer level holds one scale a row.
+    pub(crate) fn scaled_by_row(self) -> bool {
+        self.scheme()
+            .levels()
+            .nth(1)
+            .is_some_and(|outer| outer.size != BlockSize::TENSOR)
+    }
+
     pub(crate) fn scheme(self) -> QuantScheme {
         let blocks_of_32 = |value| {
             QuantScheme::default()
@@ -67,6 +90,12 @@ impl PackedFormat {
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
+            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide | Self::Nvfp4RowFactoredOdd => {
+                nvfp4_scheme().with_levels([
+                    block_scales(&nvfp4_scheme()),
+                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+                ])
+            }
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -134,8 +163,8 @@ impl PackedSlabs {
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
         );
-        let outer_scales =
-            outer_scales(&scheme, rows).map(|scales| upload(client, &[scales.len(), 1], &scales));
+        let outer_scales = outer_scales(spec.format, rows)
+            .map(|scales| upload(client, &[scales.len(), 1], &scales));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::of_handle(quantized.handle),
@@ -328,7 +357,7 @@ impl PackedSlabsSpec {
     pub(crate) fn dequantized(&self) -> HostSlabs {
         let scheme = self.format.scheme();
         let exact = self.exact_values(&scheme);
-        let values = match outer_scales(&scheme, self.slabs * self.rows) {
+        let values = match outer_scales(self.format, self.slabs * self.rows) {
             Some(scales) => exact
                 .chunks(self.k)
                 .enumerate()
@@ -425,12 +454,17 @@ pub(crate) fn block_of(scheme: &QuantScheme) -> usize {
 
 /// The scales of `scheme`'s outer level for a matrix of `rows` rows, where it has one: one over all
 /// of it, or one for each row.
-fn outer_scales(scheme: &QuantScheme, rows: usize) -> Option<Vec<f32>> {
-    let outer = scheme.levels().nth(1)?;
-    Some(match outer.size {
-        BlockSize::TENSOR => vec![GLOBAL_SCALE],
-        _ => (0..rows)
-            .map(|row| ROW_SCALES[row % ROW_SCALES.len()])
+fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
+    format.scheme().levels().nth(1)?;
+    let row_scales = match format {
+        PackedFormat::Nvfp4RowFactoredWide => WIDE_ROW_SCALES,
+        PackedFormat::Nvfp4RowFactoredOdd => ODD_ROW_SCALES,
+        _ => ROW_SCALES,
+    };
+    Some(match format.scaled_by_row() {
+        false => vec![GLOBAL_SCALE],
+        true => (0..rows)
+            .map(|row| row_scales[row % row_scales.len()])
             .collect(),
     })
 }

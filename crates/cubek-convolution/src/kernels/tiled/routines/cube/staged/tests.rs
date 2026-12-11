@@ -223,6 +223,20 @@ fn a_stage_not_in_tiles_is_declined() {
     }
 }
 
+/// A depthwise forward contracts its taps alone, with its channels a dimension of every operand:
+/// no matrix instruction computes that.
+#[test]
+fn a_depthwise_forward_is_declined() {
+    let problem = ConvProblem {
+        group_count: 64,
+        in_channel_count: 1,
+        out_channel_count: 1,
+        ..ConvProblem::from(&dense())
+    };
+    let refusal = CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings::F2X2_P2X2_T16);
+    assert_eq!(refusal.err(), Some(ConvDecline::Depthwise.into()));
+}
+
 /// The refusals the routine states for a setting its device lists: an instruction the device
 /// lacks, output positions with nothing to flatten, and a stage past the device's shared memory.
 fn named(refusal: &Decline) -> bool {

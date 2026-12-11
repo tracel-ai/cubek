@@ -4,8 +4,8 @@ use super::deal::{AcrossCounts, PlaneDeal};
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
-    ConvBinding, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement, ConvProblem,
-    ConvRoutine, ConvStaging,
+    ConvBias, ConvBinding, ConvDecline, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement,
+    ConvProblem, ConvRoutine, ConvStaging,
 };
 use core::num::NonZeroUsize;
 use cubecl::prelude::SequenceArg;
@@ -123,10 +123,18 @@ impl PlaneWindowConvRoutine {
                 with: MatmulOperand::Lhs,
             },
         );
+        // A depthwise input runs along the columns: the leaf reads one vector of it as a cell.
+        let lhs_with_out = (runs_along(roles.inner.lhs) == Some(MatmulDim::N)).then_some(
+            VectorRequirement::Together {
+                operand: MatmulOperand::Lhs,
+                with: MatmulOperand::Out,
+            },
+        );
         for requirement in lhs_access
             .into_iter()
             .chain(out_requirements)
             .chain(rhs_with_lhs)
+            .chain(lhs_with_out)
         {
             vectorization.require(requirement);
         }
@@ -197,6 +205,9 @@ impl Routine for PlaneWindowConvRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let roles = problem.roles();
+        if roles.grouping.is_depthwise() && problem.bias == ConvBias::PerChannel {
+            return Err(ConvDecline::Depthwise.into());
+        }
         let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
         let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
         let block = UnitRegistersMatmulRoutineSettings {
@@ -341,6 +352,17 @@ mod tests {
         })
     }
 
+    /// The `f32` forward of 64 channels over a 9 wide map, each channel under a filter of its own.
+    fn depthwise(bias: ConvBias) -> ConvProblem {
+        ConvProblem {
+            group_count: 64,
+            in_channel_count: 1,
+            out_channel_count: 1,
+            bias,
+            ..layer(ConvolutionOperation::Forward, 64)
+        }
+    }
+
     /// Every operation prepares at each block setting, at the block its form gives that setting.
     #[test]
     fn every_operation_prepares_at_each_block_setting_on_a_cpu_runtime() {
@@ -364,6 +386,25 @@ mod tests {
                 assert_eq!(block, expected, "{operation:?} at {settings}");
             }
         }
+    }
+
+    #[test]
+    fn a_depthwise_forward_prepares_at_each_block_setting_on_a_cpu_runtime() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let problem = depthwise(ConvBias::Absent);
+        for settings in PlaneWindowConvRoutine::settings(&hw) {
+            let prepared = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings);
+            assert!(prepared.is_ok(), "{settings}: {:?}", prepared.err());
+        }
+    }
+
+    /// A bias has no output channel of a depthwise forward to read along.
+    #[test]
+    fn a_depthwise_forward_with_a_bias_is_declined() {
+        let problem = depthwise(ConvBias::PerChannel);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let refusal = PlaneWindowConvRoutine::prepare_first_served(&hw, &problem).err();
+        assert_eq!(refusal, Some(ConvDecline::Depthwise.into()));
     }
 
     /// The block's depth is one vector register of the sums: four `f32` on 128-bit registers, eight
@@ -564,6 +605,13 @@ mod tests {
             PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &ConvProblem::from(&problem))
                 .is_ok()
         );
+    }
+
+    /// A depthwise forward needs no matrix instruction either.
+    #[test]
+    fn the_plane_window_routine_serves_a_depthwise_forward_without_f32_instructions() {
+        let problem = depthwise(ConvBias::Absent);
+        assert!(PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &problem).is_ok());
     }
 
     /// The planes are bounded on the rows, the columns, the dimension across and the outer ones, in

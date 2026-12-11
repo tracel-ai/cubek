@@ -137,6 +137,7 @@ refusals! {
     forward_output_of_other_channels: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 16]], SAME => ConvDecline::OutChannels;
     forward_output_of_another_batch: Forward, false, [[2, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::Batch;
     forward_output_of_another_extent: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 5, 6, 32]], SAME => ConvDecline::ForwardExtent;
+    forward_depthwise_output_of_other_channels: Forward, false, [[1, 6, 6, 16], [16, 3, 3, 1], [1, 6, 6, 32]], SAME => ConvDecline::OutChannels;
     forward_weight_of_no_taps: Forward, false, [[1, 6, 6, 64], [32, 0, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::KernelEmpty;
     forward_input_of_no_channels: Forward, false, [[1, 6, 6, 0], [32, 3, 3, 0], [1, 6, 6, 32]], SAME => ConvDecline::ContractionEmpty;
     forward_stride_of_zero: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], [window(0, 1, 1), window(1, 1, 1)] => ConvDecline::WindowStepZero;
@@ -264,6 +265,31 @@ fn forward_with_bias(shape: [usize; 1], element: Option<ElemType>) -> Decline {
 #[test]
 fn a_bias_of_fewer_values_than_the_output_channels_is_refused() {
     assert_eq!(forward_with_bias([31], None), ConvDecline::BiasShape.into());
+}
+
+/// A depthwise forward has no output channel for the bias add to read along.
+#[test]
+fn a_bias_on_a_depthwise_forward_is_refused() {
+    let client = cubecl::test_device().client();
+    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: F16,
+        rhs: F16,
+        out: F16,
+    });
+    let dense = |shape: &[usize]| -> TensorBinding {
+        TensorHandle::empty(&client, shape.to_vec(), F16).binding()
+    };
+    let refusal = ConvTensors::forward(
+        &client,
+        InputBinding::new(dense(&[1, 6, 6, 16]), F16),
+        InputBinding::new(dense(&[16, 3, 3, 1]), F16),
+        Some(InputBinding::new(dense(&[16]), dtypes.acc_global)),
+        dense(&[1, 6, 6, 16]),
+        &SAME,
+        dtypes,
+    )
+    .expect_err("the tensors were accepted");
+    assert_eq!(refusal, ConvDecline::Depthwise.into());
 }
 
 /// A bias is of the output's element.

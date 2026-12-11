@@ -87,6 +87,9 @@ impl Routine for CubeStagedConvRoutine {
         if problem.flatten == ConvFlatten::Flattened && !problem.flattenable() {
             return Err(ConvDecline::Unflattenable.into());
         }
+        if problem.roles().grouping.is_depthwise() {
+            return Err(ConvDecline::Depthwise.into());
+        }
         if settings.across.get() > 1 && problem.roles().free.across.is_none() {
             return Err(ConvDecline::NothingAcross.into());
         }

@@ -237,6 +237,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.check_outer_scales()?;
         let alone = Self::alone(problem);
         let PlaneShufflePackedPlacement {
             microkernel,

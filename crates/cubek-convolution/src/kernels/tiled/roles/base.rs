@@ -6,7 +6,7 @@ use super::groups::{ConvChannelOperands, ConvGrouping};
 use super::phases::ConvPhasing;
 use super::views::ViewOrder;
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, P, SpatialDimCount};
+use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, G, P, SpatialDimCount};
 use crate::launch::SpatialWindow;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
@@ -20,7 +20,8 @@ pub struct ConvRoles {
     pub operation: ConvolutionOperation,
     /// The spatial dims of the convolution.
     pub spatial_dims: SpatialDimCount,
-    /// Whether the channels are split by group: the group is then the first free dimension.
+    /// Whether the channels are split by group: the group is then the first free dimension, or
+    /// the last where each group is one channel.
     pub grouping: ConvGrouping,
     /// Whether the strided dims are split into phases: each phase is then a free dimension, after
     /// the group, that the rhs and the output are bound over and the gathered input is not.
@@ -62,8 +63,9 @@ impl ConvRoles {
     /// # Errors
     ///
     /// [`ConvDecline::NoSpatialDim`], for no spatial dim, [`ConvDecline::TooManySpatialDims`], for
-    /// more than [`ConvDimension::MAX_SPATIAL_DIM_COUNT`], and [`ConvDecline::Transposed`], for a
-    /// transposed forward.
+    /// more than [`ConvDimension::MAX_SPATIAL_DIM_COUNT`], [`ConvDecline::Transposed`], for a
+    /// transposed forward, and [`ConvDecline::Depthwise`], for a depthwise grouping of any
+    /// operation but the forward.
     pub fn of(
         operation: ConvolutionOperation,
         grouping: ConvGrouping,
@@ -77,9 +79,13 @@ impl ConvRoles {
             return Err(ConvDecline::TooManySpatialDims.into());
         }
         let channels = ConvChannelOperands::of(operation)?;
+        if grouping.is_depthwise() && operation != ConvolutionOperation::Forward {
+            return Err(ConvDecline::Depthwise.into());
+        }
         let phasing = ConvPhasing::of(operation, windows.iter().copied());
         let spatial = SpatialDimensions::new(spatial_dims, grouping, phasing);
         let build = match operation {
+            ConvolutionOperation::Forward if grouping.is_depthwise() => Self::depthwise_forward,
             ConvolutionOperation::Forward => Self::forward,
             ConvolutionOperation::BackwardWeight => Self::backward_weight,
             ConvolutionOperation::BackwardData | ConvolutionOperation::ForwardTransposed => {
@@ -329,6 +335,48 @@ impl ConvRoles {
         }
     }
 
+    /// A forward of one input and one output channel a group: the channels are the columns of
+    /// every operand and the taps alone are contracted. The weight `[c, taps.., 1]` is read as
+    /// `[taps.., c]`.
+    fn depthwise_forward(spatial: &SpatialDimensions, channels: ConvChannelOperands) -> Self {
+        use MatmulOperand::{Lhs, Out, Rhs};
+        let free = [&[B][..], &spatial.outs, &[G]].concat();
+        let contracted = spatial.taps.clone();
+        let channels_dim = ViewDim::at(Lhs, spatial.spatial_dims.0 + 1);
+        Self {
+            operation: ConvolutionOperation::Forward,
+            spatial_dims: spatial.spatial_dims,
+            grouping: spatial.grouping,
+            phasing: ConvPhasing::Whole,
+            flatten: ConvFlatten::Unflattened,
+            channels,
+            space: [&free[..], &contracted].concat(),
+            free: ConvFreeDimensions::split(&free),
+            contracted: ConvContractedDimensions::split(&contracted),
+            lhs: [&[B][..], &spatial.outs, &spatial.taps, &[G]].concat(),
+            rhs: [&spatial.taps[..], &[G]].concat(),
+            rhs_order: ViewOrder::FiltersLast,
+            out_order: ViewOrder::Stored,
+            inner: MatmulOperands {
+                lhs: G,
+                rhs: G,
+                out: G,
+            },
+            gather: ConvGather::Window,
+            extents: ConvExtents {
+                batch: ViewDim::at(Lhs, 0),
+                groups: Some(channels_dim),
+                gathered: spatial.run(Lhs, 1),
+                // One channel a group: `ConvProblem::from_views` reads neither.
+                channels_in: channels_dim,
+                channels_out: channels_dim,
+                kernel: spatial.run(Rhs, 0),
+                out: spatial.run(Out, 1),
+            },
+            extent_mismatch: ConvDecline::ForwardExtent,
+        }
+    }
+
     fn backward_weight(spatial: &SpatialDimensions, channels: ConvChannelOperands) -> Self {
         use MatmulOperand::{Lhs, Out, Rhs};
         let groups = spatial.grouping.dimensions();
@@ -442,6 +490,30 @@ mod tests {
     /// `count` spatial dims at stride 1.
     fn unit_windows(count: usize) -> Vec<SpatialWindow> {
         windows(&vec![1; count])
+    }
+
+    /// Only a forward is computed channel by channel.
+    #[test]
+    fn a_depthwise_backward_is_refused_by_name() {
+        for operation in [BackwardWeight, BackwardData] {
+            assert_eq!(
+                ConvRoles::of(operation, ConvGrouping::Depthwise, &unit_windows(2)),
+                Err(ConvDecline::Depthwise.into())
+            );
+        }
+    }
+
+    /// The channels of a depthwise forward are the columns of every operand, and its taps the
+    /// whole contraction.
+    #[test]
+    fn a_depthwise_forward_contracts_its_taps_alone() {
+        let roles = ConvRoles::of(Forward, ConvGrouping::Depthwise, &unit_windows(2))
+            .expect("a forward is served");
+        let taps = [0, 1].map(|dim| ConvDimension::Tap(dim).as_dimension());
+        assert_eq!(roles.rhs, [taps[0], taps[1], G]);
+        assert_eq!(roles.space[roles.space.len() - 2..], taps);
+        assert_eq!(roles.inner.lhs, G);
+        assert_eq!(roles.inner.out, G);
     }
 
     /// A transposed forward is no operation of the tiled convolution, which states it as the data

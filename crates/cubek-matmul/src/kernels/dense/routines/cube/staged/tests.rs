@@ -31,7 +31,7 @@ mod base {
         MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
         MatmulWorkItem,
     };
-    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread, Packing};
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
     use cubek_std::layout::{BindingOrder, tile_order};
     use cubek_std::matmul_dimensions::{K, M, N};
@@ -214,6 +214,47 @@ mod base {
         );
         assert!(small_grid.shared_memory < 2 * stage, "{small_grid:?}");
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
+    }
+
+    /// Over a stack whose outer scales are one a row of each slab, every packed setting that
+    /// prepares more than one stage in flight under per-row scales declines, and every other
+    /// prepares or declines as it does there.
+    #[test]
+    fn a_ring_declines_a_stack_scaled_by_slab_row() {
+        let hw = offering(devices::strix_halo());
+        let settings = [
+            CubeStagedMatmulRoutine.packed_settings(&hw),
+            CubeStagedMatmulRoutine.packed_group_settings(),
+        ]
+        .concat();
+        let prepared = |spread| {
+            prepared_by::<CubeStagedMatmulRoutine>(
+                &hw,
+                &MatmulRoutineProblem::routed_over_row_scaled_stack(spread),
+                settings.clone(),
+            )
+        };
+        let by_slab_row = prepared(OuterScaleSpread::PerSlabRow);
+        let by_row = prepared(OuterScaleSpread::PerRow);
+        let ring = |row: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>| {
+            row.as_ref()
+                .is_ok_and(|(blueprint, _)| blueprint.microkernel.pipelining.stage_count() > 1)
+        };
+        for ((name, slab_row), (_, row)) in by_slab_row.iter().zip(&by_row) {
+            let expected = match ring(row) {
+                true => Some(&CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING),
+                false => row.as_ref().err(),
+            };
+            assert_eq!(slab_row.as_ref().err(), expected, "{name}");
+        }
+        assert!(
+            by_row.iter().any(|(_, row)| ring(row)),
+            "no ring among the packed settings"
+        );
+        assert!(
+            by_slab_row.iter().any(|(_, slab_row)| slab_row.is_ok()),
+            "no packed setting serves a stack scaled by slab row"
+        );
     }
 
     /// A setting settles to one launch at an anchored row count and at a row count the key

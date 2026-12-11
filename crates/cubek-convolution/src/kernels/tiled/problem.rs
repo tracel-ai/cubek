@@ -159,11 +159,12 @@ pub enum ConvBias {
 pub struct ConvProblem {
     pub operation: ConvolutionOperation,
     pub batch_count: usize,
-    /// The blocks of channels, one for an ungrouped convolution.
+    /// The blocks of channels, one for an ungrouped convolution and the channels themselves for a
+    /// depthwise one.
     pub group_count: usize,
-    /// The input channels of one group.
+    /// The input channels of one group, one for a depthwise convolution.
     pub in_channel_count: usize,
-    /// The output channels of one group.
+    /// The output channels of one group, one for a depthwise convolution.
     pub out_channel_count: usize,
     /// The extents and the window of each spatial dim.
     pub spatial: Vec<SpatialDim>,
@@ -208,12 +209,20 @@ impl ConvProblem {
         let extents = &roles.extents;
         let (kernel, out) = (extents.kernel.read(&views), extents.out.read(&views));
         let gathered = extents.gathered.read(&views);
+        // A depthwise forward's channels are its groups, one channel each.
+        let [in_channel_count, out_channel_count] = match roles.grouping.is_depthwise() {
+            true => [1, 1],
+            false => [
+                extents.channels_in.read(&views),
+                extents.channels_out.read(&views),
+            ],
+        };
         Self {
             operation: roles.operation,
             batch_count: extents.batch.read(&views),
             group_count: extents.groups.map_or(1, |groups| groups.read(&views)),
-            in_channel_count: extents.channels_in.read(&views),
-            out_channel_count: extents.channels_out.read(&views),
+            in_channel_count,
+            out_channel_count,
             spatial: (0..window.len())
                 .map(|dim| SpatialDim {
                     gathered_cells: gathered[dim],
@@ -349,12 +358,8 @@ impl ConvProblem {
     /// assumption.
     pub fn roles(&self) -> ConvRoles {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
-        let roles = ConvRoles::of(
-            self.operation,
-            ConvGrouping::from_group_count(self.group_count),
-            &windows,
-        )
-        .expect("a problem is stated by tensors that were checked");
+        let roles = ConvRoles::of(self.operation, self.grouping(), &windows)
+            .expect("a problem is stated by tensors that were checked");
         match self.flatten {
             ConvFlatten::Unflattened => roles,
             ConvFlatten::Flattened => roles.flattened(),
@@ -568,6 +573,19 @@ impl ConvProblem {
 }
 
 impl ConvProblem {
+    /// How the channels are grouped: per channel for a forward of one input and one output
+    /// channel a group, the one operation computed that way.
+    fn grouping(&self) -> ConvGrouping {
+        match self.operation {
+            ConvolutionOperation::Forward => ConvGrouping::of_counts(
+                self.group_count,
+                self.in_channel_count,
+                self.out_channel_count,
+            ),
+            _ => ConvGrouping::from_group_count(self.group_count),
+        }
+    }
+
     /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows
     /// are not contiguous or do not step evenly.
     fn layouts(&self) -> MatmulOperands<MatmulLayout> {
