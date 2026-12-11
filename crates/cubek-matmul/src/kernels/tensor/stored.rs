@@ -2140,6 +2140,12 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_under_one_outer_scale_has_it_whole() {
+        let stack = matrix(None).stacked(3, N).expect("whole slabs");
+        assert_eq!(stack.outer_spread(), OuterScaleSpread::Whole);
+    }
+
+    #[test]
     fn a_stack_along_the_words_shares_its_row_scales() {
         let stack = scaled_by_row().stacked(4, K).expect("whole slabs");
         assert_eq!(stack.outer_spread(), OuterScaleSpread::PerRow);

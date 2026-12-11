@@ -455,15 +455,15 @@ pub(crate) fn block_of(scheme: &QuantScheme) -> usize {
 /// The scales of `scheme`'s outer level for a matrix of `rows` rows, where it has one: one over all
 /// of it, or one for each row.
 fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
-    let outer = format.scheme().levels().nth(1)?;
+    format.scheme().levels().nth(1)?;
     let row_scales = match format {
         PackedFormat::Nvfp4RowFactoredWide => WIDE_ROW_SCALES,
         PackedFormat::Nvfp4RowFactoredOdd => ODD_ROW_SCALES,
         _ => ROW_SCALES,
     };
-    Some(match outer.size {
-        BlockSize::TENSOR => vec![GLOBAL_SCALE],
-        _ => (0..rows)
+    Some(match format.scaled_by_row() {
+        false => vec![GLOBAL_SCALE],
+        true => (0..rows)
             .map(|row| row_scales[row % row_scales.len()])
             .collect(),
     })

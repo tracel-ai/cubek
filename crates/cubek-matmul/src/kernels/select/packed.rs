@@ -76,10 +76,10 @@ pub fn nvfp4_scheme() -> QuantScheme {
 
 /// [`nvfp4_scheme`] under one `f32` a row in place of its one over the whole.
 #[cfg(test)]
-pub(crate) fn nvfp4_row_scaled_scheme() -> QuantScheme {
+pub fn nvfp4_row_scaled_scheme() -> QuantScheme {
     use cubecl::quant::scheme::BlockSize;
     nvfp4_scheme().with_levels([
-        BlockScale::per_block([NVFP4_BLOCK as u8], ScaleDtype::UE4M3),
+        nvfp4_scheme().levels[0].expect("block scales"),
         BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
     ])
 }

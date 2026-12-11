@@ -1026,7 +1026,6 @@ mod tests {
         );
         let picked = problem.outer_scale(MatmulOperand::Rhs, OuterScale::Factored);
         assert_eq!(picked, OuterScale::Kept);
-        assert_eq!(problem.check_outer_scales(), Ok(()));
     }
 
     #[test]

@@ -492,9 +492,6 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
-        if problem.has_slab_row_scales() && microkernel.pipelining.stage_count() > 1 {
-            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
-        }
         let inside = microkernel.launch_tiling_in(cube_space.roles());
         let partitioning = match shared_cubes {
             Some(cubes) => view.shared_partitioning(
@@ -527,6 +524,9 @@ impl<'a> CubeStagedPlacement<'a> {
             shared_memory: resolved.shared_memory_bytes,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        if problem.has_slab_row_scales() && microkernel.pipelining.stage_count() > 1 {
+            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
+        }
         let storage = resolved.storage;
         let blueprint = match item.blocks {
             None => float_blueprint(

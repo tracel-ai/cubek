@@ -245,7 +245,7 @@ fn cube_staged_row_groups_read_their_slabs_row_scales() {
         &staged,
         staged.at(settings, &products),
         |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-        staged_row_group_declines_under_row_scales,
+        over_stack_of(PackedFormat::Nvfp4RowFactoredWide, staged_row_group_declines),
     );
 }
 
@@ -395,14 +395,15 @@ fn staged_routed_declines(why: &Decline) -> bool {
     *why == MATMUL_READS_UNCLOSED || *why == MATMUL_PACKED_WALK_PAST_K
 }
 
-/// [`staged_row_group_declines`], and a ring over a stack whose slabs' rows each have a scale.
-fn staged_row_group_declines_under_row_scales(why: &Decline) -> bool {
-    staged_row_group_declines(why) || *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING
-}
-
-/// [`staged_routed_declines`], and a ring over a stack whose slabs' rows each have a scale.
-fn staged_routed_declines_under_row_scales(why: &Decline) -> bool {
-    staged_routed_declines(why) || *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING
+/// `declines`, and over a stack of a `format` scaled by row, a ring's refusal of it.
+fn over_stack_of(
+    format: PackedFormat,
+    declines: fn(&Decline) -> bool,
+) -> impl Fn(&Decline) -> bool {
+    move |why| {
+        declines(why)
+            || (format.scaled_by_row() && *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING)
+    }
 }
 
 /// [`plane_shuffle_routed_batches_read_their_slabs_scales`] for the staged cube, at its packed
@@ -411,15 +412,11 @@ fn staged_routed_declines_under_row_scales(why: &Decline) -> bool {
 fn cube_staged_routed_batches_read_their_slabs_scales() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     for format in ROUTED_FORMATS {
-        let expected: fn(&Decline) -> bool = match format.scaled_by_row() {
-            true => staged_routed_declines_under_row_scales,
-            false => staged_routed_declines,
-        };
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &routed_products(format)),
             |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-            expected,
+            over_stack_of(format, staged_routed_declines),
         );
     }
 }
@@ -764,15 +761,11 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
             max_rows,
             padding: SourcePadding::InRange,
         });
-        let expected: fn(&Decline) -> bool = match format.scaled_by_row() {
-            true => staged_row_group_declines_under_row_scales,
-            false => staged_row_group_declines,
-        };
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &products),
             |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-            expected,
+            over_stack_of(format, staged_row_group_declines),
         );
     }
 }
@@ -783,7 +776,7 @@ fn attempt_and_settle<S: ScopeChecker>(
     scope: &S,
     cases: impl IntoIterator<Item = S::Case>,
     lacking: fn(&Decline) -> bool,
-    expected: fn(&Decline) -> bool,
+    expected: impl Fn(&Decline) -> bool,
 ) {
     let (launched, refused) = scope.attempt_all(cases);
     settle(launched, &refused, lacking, expected);
@@ -795,7 +788,7 @@ fn settle(
     launched: usize,
     refused: &[Decline],
     lacking: fn(&Decline) -> bool,
-    expected: fn(&Decline) -> bool,
+    expected: impl Fn(&Decline) -> bool,
 ) {
     assert!(
         refused
