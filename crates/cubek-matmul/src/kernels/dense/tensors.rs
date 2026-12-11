@@ -1513,7 +1513,9 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
     ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
         let blocks = self.blocks();
         let problem = self.problem();
-        problem.check_outer_scales().or_broken(OUTER_SCALES_CHECKED)?;
+        problem
+            .check_outer_scales()
+            .or_broken(OUTER_SCALES_CHECKED)?;
         let values = |operand: MatmulOperand,
                       tensor: &PlainTensor,
                       [rows, columns]: [Dimension; 2],
