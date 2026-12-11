@@ -1,5 +1,8 @@
-use cubecl::{CubeCount, CubeDim, VectorizationError, ir::ElemType, server::LaunchError};
-use cubek_std::{InvalidConfigError, MatrixLayout};
+use cubecl::{
+    CubeCount, CubeDim, VectorizationError, ir::ElemType, server::LaunchError,
+    tile::launch::Decline,
+};
+use cubek_std::{InvalidConfigError, storage::StorageError};
 use std::fmt::{Debug, Display};
 
 /// Errors that can occur during the setup phase of a matmul operation.
@@ -19,8 +22,7 @@ pub enum MatmulSetupError {
 
     /// A launch found false what its routine prepared: a bug in the routine, never a feature the
     /// device lacks nor a problem the routine refuses.
-    #[cfg(feature = "tiled")]
-    Broken(cubecl::tile::launch::Decline),
+    Broken(Decline),
 }
 
 impl From<LaunchError> for MatmulSetupError {
@@ -59,25 +61,10 @@ pub enum MatmulAvailabilityError {
     /// Impossible to find a supported tile size for the problem.
     TileSizeNotFound,
 
-    /// The layout of the matmul is unsupported
-    LayoutUnsupported {
-        lhs: MatrixLayout,
-        rhs: MatrixLayout,
-    },
-
-    /// Barrier synchronization is not available in the runtime.
-    BarrierUnavailable,
-
     /// TMA (Tensor Memory Access) is not available in the runtime.
     TmaUnavailable,
 
-    /// Async copy (`cp.async`) is not available in the runtime.
-    AsyncCopyUnavailable,
-
-    /// Reinterpreting memory is unsupported in the current runtime.
-    ReinterpretMemoryUnavailable,
-
-    /// Plane operations like plane_sum are unavailable
+    /// Plane operations like plane_sum are unavailable.
     PlaneOpsUnavailable,
 
     /// The kernel's shared-memory footprint exceeds the device's per-cube limit.
@@ -102,13 +89,11 @@ impl From<VectorizationError> for MatmulSetupError {
 }
 
 /// A launch the tile engine refused past what the device holds is a feature the device lacks, so
-/// a caller falls back as it would without the feature; a [`Broken`](cubecl::tile::launch::Decline::Broken) decline is
+/// a caller falls back as it would without the feature; a [`Broken`](Decline::Broken) decline is
 /// [`MatmulSetupError::Broken`], kept as it is; any other decline is a configuration the routine
 /// cannot run.
-#[cfg(feature = "tiled")]
-impl From<cubecl::tile::launch::Decline> for MatmulSetupError {
-    fn from(decline: cubecl::tile::launch::Decline) -> Self {
-        use cubecl::tile::launch::Decline;
+impl From<Decline> for MatmulSetupError {
+    fn from(decline: Decline) -> Self {
         match decline {
             Decline::CubePastDevice { units, .. } => {
                 MatmulAvailabilityError::CubeDimTooBig(CubeDim::new_1d(units)).into()
@@ -133,40 +118,58 @@ impl From<cubecl::tile::launch::Decline> for MatmulSetupError {
     }
 }
 
+impl From<StorageError> for MatmulSetupError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Declined(decline) => Self::from(decline),
+            other => Self::InvalidConfig(Box::new(other)),
+        }
+    }
+}
+
 impl Display for MatmulSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
+impl std::error::Error for MatmulSetupError {}
+
+impl Display for MatmulAvailabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for MatmulAvailabilityError {}
+
 impl Debug for MatmulSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MatmulSetupError::Unavailable(err) => {
-                writeln!(
+                write!(
                     f,
                     "Unable to launch matmul because a required feature is unavailable: {err:?}"
                 )
             }
             MatmulSetupError::InvalidConfig(err) => {
-                writeln!(
+                write!(
                     f,
                     "Unable to launch matmul because the config is invalid: {:?}",
                     err.to_string()
                 )
             }
             MatmulSetupError::Vectorization(err) => {
-                writeln!(
+                write!(
                     f,
                     "Unable to launch matmul because could not find supported vector size: {err:?}"
                 )
             }
             MatmulSetupError::Launch(err) => {
-                writeln!(f, "Unable to launch matmul with err: {err:?}")
+                write!(f, "Unable to launch matmul with err: {err:?}")
             }
-            #[cfg(feature = "tiled")]
             MatmulSetupError::Broken(decline) => {
-                writeln!(f, "Unable to launch matmul because a routine is {decline}")
+                write!(f, "Unable to launch matmul because a routine is {decline}")
             }
         }
     }
@@ -176,19 +179,19 @@ impl Debug for MatmulAvailabilityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MatmulAvailabilityError::CubeCountTooBig(count) => {
-                writeln!(f, "Cube count too big {count:?}")
+                write!(f, "Cube count too big {count:?}")
             }
             MatmulAvailabilityError::CubeDimTooBig(dim) => {
-                writeln!(f, "Cube dim too big {dim:?}")
+                write!(f, "Cube dim too big {dim:?}")
             }
             MatmulAvailabilityError::PlaneDimUnsupported { plane_dim } => {
-                writeln!(
+                write!(
                     f,
                     "Plane dimension unsupported: {plane_dim}. Only 32 & 64 are supported."
                 )
             }
             MatmulAvailabilityError::TypesUnavailable { lhs, rhs, output } => {
-                writeln!(
+                write!(
                     f,
                     "Types lhs={lhs:?}, rhs={rhs:?} and/or output={output:?} not supported.",
                 )
@@ -198,47 +201,32 @@ impl Debug for MatmulAvailabilityError {
                 rhs,
                 output,
                 size: Some((m, n, k)),
-            } => writeln!(
+            } => write!(
                 f,
                 "Cmma on lhs {lhs:?} rhs {rhs:?} and output {output:?} with shape m={m:?}, n={n:?}, k={k:?} not supported.",
             ),
-            MatmulAvailabilityError::LayoutUnsupported { lhs, rhs } => {
-                writeln!(
-                    f,
-                    "Cmma with layouts lhs {lhs:?} and rhs {rhs:?} not supported."
-                )
-            }
             MatmulAvailabilityError::CmmaInstructionUnavailable {
                 lhs,
                 rhs,
                 output,
                 size: None,
-            } => writeln!(
+            } => write!(
                 f,
                 "Cmma on inputs lhs {lhs:?} rhs {rhs:?} and output {output:?} not supported.",
             ),
-            MatmulAvailabilityError::BarrierUnavailable => {
-                writeln!(f, "Barrier is not available.")
-            }
             MatmulAvailabilityError::TmaUnavailable => {
-                writeln!(f, "TMA is not available.")
-            }
-            MatmulAvailabilityError::AsyncCopyUnavailable => {
-                writeln!(f, "Async copy is not available.")
-            }
-            MatmulAvailabilityError::ReinterpretMemoryUnavailable => {
-                writeln!(f, "Memory reinterpretation is not available.")
+                write!(f, "TMA is not available.")
             }
             MatmulAvailabilityError::PlaneOpsUnavailable => {
-                writeln!(f, "Plane-wide operations like plane_sum are not available.")
+                write!(f, "Plane-wide operations like plane_sum are not available.")
             }
             MatmulAvailabilityError::TileSizeNotFound => {
-                writeln!(f, "No tile size is available for the problem.")
+                write!(f, "No tile size is available for the problem.")
             }
             MatmulAvailabilityError::SharedMemoryTooBig {
                 requested,
                 available,
-            } => writeln!(
+            } => write!(
                 f,
                 "Shared memory budget exceeded: kernel requests {requested} bytes, hardware allows {available} bytes per cube."
             ),

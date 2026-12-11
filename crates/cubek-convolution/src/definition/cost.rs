@@ -98,7 +98,7 @@ impl ConvCost {
             m: self.batch * self.positions(|dim| dim.out),
             n: self.channels_out,
             k: self.channels_in * self.positions(|dim| dim.kernel),
-            elems: self.elems.clone(),
+            elems: self.elems,
             inputs: MatmulInputBytes::Dense,
         }
     }

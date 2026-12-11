@@ -9,25 +9,6 @@ use cubecl::{
 use cubek_std::{MatmulProblemSize, MatrixLayout, StageIdent, config::MatmulConfig};
 use serde::{Deserialize, Serialize};
 
-/// Numpy-style batch broadcast: left-pad the shorter shape with 1s, then take the
-/// per-axis max. `None` if any axis pair conflicts (neither is 1 nor equal).
-pub fn broadcast_batches(lhs: &[usize], rhs: &[usize]) -> Option<Shape> {
-    let max_len = max(lhs.len(), rhs.len());
-    let lhs_padded = std::iter::repeat_n(1, max_len - lhs.len()).chain(lhs.iter().cloned());
-    let rhs_padded = std::iter::repeat_n(1, max_len - rhs.len()).chain(rhs.iter().cloned());
-
-    lhs_padded
-        .zip(rhs_padded)
-        .map(|(l, r)| {
-            if l != r && l != 1 && r != 1 {
-                None
-            } else {
-                Some(max(l, r))
-            }
-        })
-        .collect()
-}
-
 /// Whether the launch feeds an accumulator operand alongside lhs and rhs.
 ///
 /// A present accumulator is read into the registers before the k-loop, through
@@ -103,6 +84,30 @@ pub struct MatmulProblem {
 }
 
 impl MatmulProblem {
+    /// Broadcasts two batch shapes under right-aligned NumPy rules.
+    ///
+    /// Returns `None` if any axis pair is neither equal nor `1`.
+    pub fn broadcast_batches(lhs: &[usize], rhs: &[usize]) -> Option<Shape> {
+        let max_len = max(lhs.len(), rhs.len());
+        let lhs_padded = std::iter::repeat_n(1, max_len - lhs.len()).chain(lhs.iter().copied());
+        let rhs_padded = std::iter::repeat_n(1, max_len - rhs.len()).chain(rhs.iter().copied());
+
+        lhs_padded
+            .zip(rhs_padded)
+            .map(|(l, r)| {
+                if l == r {
+                    Some(l)
+                } else if l == 1 {
+                    Some(r)
+                } else if r == 1 {
+                    Some(l)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_shapes_and_strides(
         lhs_shape: Shape,
@@ -209,7 +214,7 @@ impl MatmulProblem {
         config: MatmulConfig,
     ) -> Self {
         let out_batches =
-            broadcast_batches(&lhs_batches, &rhs_batches).expect("Batches should match");
+            Self::broadcast_batches(&lhs_batches, &rhs_batches).expect("Batches should match");
 
         let lhs_shape: Shape = lhs_batches.iter().cloned().chain([m, k]).collect();
         let rhs_shape: Shape = rhs_batches.iter().cloned().chain([k, n]).collect();
@@ -365,5 +370,40 @@ impl From<StageIdent> for MatmulIdent {
             StageIdent::Acc => MatmulIdent::Out,
             StageIdent::Out => MatmulIdent::Out,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_batches_preserves_zero_against_one() {
+        assert_eq!(
+            MatmulProblem::broadcast_batches(&[0], &[1]),
+            Some(Shape::from([0]))
+        );
+        assert_eq!(
+            MatmulProblem::broadcast_batches(&[1], &[0]),
+            Some(Shape::from([0]))
+        );
+        assert_eq!(
+            MatmulProblem::broadcast_batches(&[0], &[0]),
+            Some(Shape::from([0]))
+        );
+        assert_eq!(MatmulProblem::broadcast_batches(&[0], &[2]), None);
+    }
+
+    #[test]
+    fn broadcast_batches_right_aligns_ranks() {
+        assert_eq!(
+            MatmulProblem::broadcast_batches(&[2, 1], &[3]),
+            Some(Shape::from([2, 3]))
+        );
+        assert_eq!(
+            MatmulProblem::broadcast_batches(&[4], &[2, 1]),
+            Some(Shape::from([2, 4]))
+        );
+        assert_eq!(MatmulProblem::broadcast_batches(&[2, 3], &[2, 4]), None);
     }
 }

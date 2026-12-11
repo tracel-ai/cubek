@@ -1,4 +1,5 @@
-mod base;
-mod kernel;
+mod compose;
+mod executor;
+mod extract;
 
-pub use base::*;
+pub use executor::{ComplexMatmulOptions, launch_c32_ref};

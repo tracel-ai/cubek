@@ -3,7 +3,7 @@
 
 use cubecl::prelude::*;
 
-use crate::definition::MatmulIdent;
+use crate::definition::{MatmulIdent, MatmulPrecision, MatrixPrecision};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct MatmulElems {
@@ -18,7 +18,7 @@ pub struct MatmulElems {
     pub acc_register: ElemType,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MatmulGlobalElems {
     pub lhs: ElemType,
     pub rhs: ElemType,
@@ -26,6 +26,20 @@ pub struct MatmulGlobalElems {
 }
 
 impl MatmulElems {
+    /// Builds concrete element types from a [`MatmulPrecision`] type parameter.
+    pub fn new_deprecated<MP: MatmulPrecision>() -> Self {
+        Self {
+            lhs_global: <MP::Lhs as MatrixPrecision>::Global::elem_type_native(),
+            rhs_global: <MP::Rhs as MatrixPrecision>::Global::elem_type_native(),
+            acc_global: <MP::Acc as MatrixPrecision>::Global::elem_type_native(),
+            lhs_stage: <MP::Lhs as MatrixPrecision>::Stage::elem_type_native(),
+            rhs_stage: <MP::Rhs as MatrixPrecision>::Stage::elem_type_native(),
+            acc_stage: <MP::Acc as MatrixPrecision>::Stage::elem_type_native(),
+            lhs_register: <MP::Lhs as MatrixPrecision>::Register::elem_type_native(),
+            rhs_register: <MP::Rhs as MatrixPrecision>::Register::elem_type_native(),
+            acc_register: <MP::Acc as MatrixPrecision>::Register::elem_type_native(),
+        }
+    }
     pub fn from_globals(global_elems: &MatmulGlobalElems) -> Self {
         let acc_type = if global_elems.out == half::f16::elem_type_native()
             || global_elems.out == half::bf16::elem_type_native()
@@ -94,12 +108,18 @@ impl MatmulElems {
         }
     }
 
-    /// Prefer output type for stage because it's the same size at best, but often smaller.
-    /// Having stage == global also enables things like TMA, and an f16 stage for output enables
-    /// using `stmatrix` on the registers after casting.
-    pub fn adjust_stage_dtypes(&mut self) {
+    /// Returns a copy whose stage element types match the global element types.
+    ///
+    /// Keeping stage equal to global enables direct TMA transfers and narrower output stages.
+    pub fn with_adjusted_stage_dtypes(mut self) -> Self {
         self.lhs_stage = self.lhs_global;
         self.rhs_stage = self.rhs_global;
         self.acc_stage = self.acc_global;
+        self
+    }
+
+    #[cfg(feature = "multi-level")]
+    pub(crate) fn adjust_stage_dtypes(&mut self) {
+        *self = self.clone().with_adjusted_stage_dtypes();
     }
 }

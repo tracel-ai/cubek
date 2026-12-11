@@ -231,7 +231,7 @@ impl Product {
             MatrixLayout::RowMajor,
             None,
             None,
-            self.elems.clone(),
+            self.elems,
             AddressType::U32,
         );
         // Strides `[batch, row, column]`.

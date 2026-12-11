@@ -110,27 +110,23 @@ pub struct MatmulAutotuneAnalysis {
 
 impl MatmulGlobalScale {
     pub fn from_size(m: usize, n: usize, k: usize) -> Self {
-        if m < 512 && k < 512 && n < 512 {
-            MatmulGlobalScale::Small
-        } else if m < 2048 && k < 2048 && n < 2048 {
-            MatmulGlobalScale::Medium
-        } else {
-            MatmulGlobalScale::Large
+        match m.max(n).max(k) {
+            0..512 => MatmulGlobalScale::Small,
+            512..2048 => MatmulGlobalScale::Medium,
+            _ => MatmulGlobalScale::Large,
         }
     }
 }
 
-/// Whether it's a good idea to try and run double-buffered matmul.
-pub fn should_tune_double_buffering(fused: bool, key: &MatmulAutotuneKey) -> bool {
-    matches!(key.analysis.kind, MatmulKind::General)
-        && match key.analysis.scale_global {
-            MatmulGlobalScale::Large => true,
-            MatmulGlobalScale::Medium => true,
-            MatmulGlobalScale::Small => fused,
-        }
-}
-
 impl MatmulAutotuneKey {
+    /// Returns whether double-buffered matmul routines are worth tuning for this key.
+    pub fn should_tune_double_buffering(&self, fused: bool) -> bool {
+        matches!(self.analysis.kind, MatmulKind::General)
+            && match self.analysis.scale_global {
+                MatmulGlobalScale::Large | MatmulGlobalScale::Medium => true,
+                MatmulGlobalScale::Small => fused,
+            }
+    }
     /// Create the autotune key based on the shape of both lhs and rhs as well as the element type
     /// used for the calculation.
     #[allow(clippy::too_many_arguments)]
@@ -190,10 +186,11 @@ impl MatmulAutotuneKey {
         };
         let lhs_logical = logical(lhs_shape, lhs_strides, lhs_tiling);
         let rhs_logical = logical(rhs_shape, rhs_strides, rhs_tiling);
-        let ndims = lhs_logical.len();
-        let m = lhs_logical[ndims - 2];
-        let k = lhs_logical[ndims - 1];
-        let n = rhs_logical[ndims - 1];
+        let lhs_ndims = lhs_logical.len();
+        let rhs_ndims = rhs_logical.len();
+        let m = lhs_logical[lhs_ndims - 2];
+        let k = lhs_logical[lhs_ndims - 1];
+        let n = rhs_logical[rhs_ndims - 1];
         let lhs_storage = StorageTileKey::of(lhs_shape, lhs_strides, lhs_tiling);
         let rhs_storage = StorageTileKey::of(rhs_shape, rhs_strides, rhs_tiling);
 
@@ -542,5 +539,42 @@ mod tests {
             stride_align_bits(&padded_strides, &MatrixLayout::RowMajor, &F32)
         );
         assert_ne!(aligned, padded);
+    }
+
+    #[test]
+    fn handles_mismatched_operand_ranks_without_panicking() {
+        let batched_lhs = MatmulAutotuneKey::from_parts(
+            &Shape::new([2, 64, 128]),
+            &Shape::new([128, 32]),
+            &Strides::new(&[64 * 128, 128, 1]),
+            &Strides::new(&[32, 1]),
+            Tiling::UNTILED,
+            Tiling::UNTILED,
+            F32,
+            F32,
+            F32,
+            None,
+            None,
+        );
+        assert_eq!(batched_lhs.definition.m, 64);
+        assert_eq!(batched_lhs.definition.k, 128);
+        assert_eq!(batched_lhs.definition.n, 32);
+
+        let batched_rhs = MatmulAutotuneKey::from_parts(
+            &Shape::new([64, 128]),
+            &Shape::new([2, 128, 32]),
+            &Strides::new(&[128, 1]),
+            &Strides::new(&[128 * 32, 32, 1]),
+            Tiling::UNTILED,
+            Tiling::UNTILED,
+            F32,
+            F32,
+            F32,
+            None,
+            None,
+        );
+        assert_eq!(batched_rhs.definition.m, 64);
+        assert_eq!(batched_rhs.definition.k, 128);
+        assert_eq!(batched_rhs.definition.n, 32);
     }
 }
