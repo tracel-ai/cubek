@@ -245,7 +245,10 @@ fn cube_staged_row_groups_read_their_slabs_row_scales() {
         &staged,
         staged.at(settings, &products),
         |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-        over_stack_of(PackedFormat::Nvfp4RowFactoredWide, staged_row_group_declines),
+        over_stack_of(
+            PackedFormat::Nvfp4RowFactoredWide,
+            staged_row_group_declines,
+        ),
     );
 }
 
