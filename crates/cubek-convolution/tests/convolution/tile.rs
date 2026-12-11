@@ -104,7 +104,7 @@ fn pinned(settings: CubeStagedConvSettings) -> Strategy {
 
 /// The plane window routine, which reads every operand from global memory.
 fn plane_window() -> Strategy {
-    Strategy::Tile(ConvRoutineKind::PlaneWindow)
+    Strategy::Tile(ConvRoutineKind::PlaneWindow(None))
 }
 
 /// The first setting the device lists that serves.
@@ -545,6 +545,14 @@ mod plane_window {
         forward_groups, Forward;
         groups_32_of_4: conv32(2, (128, 128), [9, 9], [3, 3], SAME).groups(32);
         groups_narrower_than_vector: conv32(2, (12, 12), [9, 9], [3, 3], SAME).groups(4);
+    }
+
+    window! {
+        forward_depthwise, Forward;
+        same_3x3: conv32(2, (64, 64), [9, 9], [3, 3], SAME).groups(64);
+        odd_channels_1d: conv32(2, (301, 301), [57], [3], SAME_1D).groups(301);
+        causal_1d_k4: conv32(1, (128, 128), [64], [4], VALID_1D).padding([(3, 0)]).groups(128);
+        causal_1d_k3_odd: conv32(2, (37, 37), [41], [3], VALID_1D).padding([(2, 0)]).groups(37);
     }
 
     window! {

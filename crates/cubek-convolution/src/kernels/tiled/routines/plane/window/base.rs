@@ -123,10 +123,18 @@ impl PlaneWindowConvRoutine {
                 with: MatmulOperand::Lhs,
             },
         );
+        // A depthwise input runs along the columns: the leaf reads one vector of it as a cell.
+        let lhs_with_out = (runs_along(roles.inner.lhs) == Some(MatmulDim::N)).then_some(
+            VectorRequirement::Together {
+                operand: MatmulOperand::Lhs,
+                with: MatmulOperand::Out,
+            },
+        );
         for requirement in lhs_access
             .into_iter()
             .chain(out_requirements)
             .chain(rhs_with_lhs)
+            .chain(lhs_with_out)
         {
             vectorization.require(requirement);
         }

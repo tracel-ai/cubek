@@ -6,7 +6,7 @@ use super::groups::{ConvChannelOperands, ConvGrouping};
 use super::phases::ConvPhasing;
 use super::views::ViewOrder;
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, P, SpatialDimCount};
+use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, G, P, SpatialDimCount};
 use crate::launch::SpatialWindow;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
@@ -80,6 +80,8 @@ impl ConvRoles {
         let phasing = ConvPhasing::of(operation, windows.iter().copied());
         let spatial = SpatialDimensions::new(spatial_dims, grouping, phasing);
         let build = match operation {
+            ConvolutionOperation::Forward if grouping.is_depthwise() => Self::depthwise_forward,
+            _ if grouping.is_depthwise() => return Err(ConvDecline::Depthwise.into()),
             ConvolutionOperation::Forward => Self::forward,
             ConvolutionOperation::BackwardWeight => Self::backward_weight,
             ConvolutionOperation::BackwardData | ConvolutionOperation::ForwardTransposed => {
@@ -92,7 +94,10 @@ impl ConvRoles {
     /// The dimensions a forward's bias is bound by: one value for each output channel of each
     /// group.
     pub fn bias_dimensions(&self) -> Vec<Dimension> {
-        [self.grouping.dimensions(), &[CO]].concat()
+        match self.grouping {
+            ConvGrouping::Depthwise(_) => vec![G],
+            _ => [self.grouping.dimensions(), &[CO]].concat(),
+        }
     }
 
     /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, [`P`] once
@@ -324,6 +329,49 @@ impl ConvRoles {
                 channels_out: ViewDim::at(Rhs, split),
                 kernel: spatial.run(Rhs, 1 + split),
                 out: spatial.run(Out, 1 + split),
+            },
+            extent_mismatch: ConvDecline::ForwardExtent,
+        }
+    }
+
+    /// A forward of one input and one output channel a group: the channels are a dimension of
+    /// every operand, so they are the columns and contract nothing; the taps alone are contracted.
+    /// The input `[b, spatial.., c]` and the output are read as stored, the weight
+    /// `[c, taps.., 1]` as `[taps.., c]`.
+    fn depthwise_forward(spatial: &SpatialDimensions, channels: ConvChannelOperands) -> Self {
+        use MatmulOperand::{Lhs, Out, Rhs};
+        let free = [&[B][..], &spatial.outs, &[G]].concat();
+        let contracted = spatial.taps.clone();
+        let channels_dim = ViewDim::at(Lhs, spatial.spatial_dims.0 + 1);
+        Self {
+            operation: ConvolutionOperation::Forward,
+            spatial_dims: spatial.spatial_dims,
+            grouping: spatial.grouping,
+            phasing: ConvPhasing::Whole,
+            flatten: ConvFlatten::Unflattened,
+            channels,
+            space: [&free[..], &contracted].concat(),
+            free: ConvFreeDimensions::split(&free),
+            contracted: ConvContractedDimensions::split(&contracted),
+            lhs: [&[B][..], &spatial.outs, &spatial.taps, &[G]].concat(),
+            rhs: [&spatial.taps[..], &[G]].concat(),
+            rhs_order: ViewOrder::FiltersLast,
+            out_order: ViewOrder::Stored,
+            inner: MatmulOperands {
+                lhs: G,
+                rhs: G,
+                out: G,
+            },
+            gather: ConvGather::Window,
+            extents: ConvExtents {
+                batch: ViewDim::at(Lhs, 0),
+                groups: Some(channels_dim),
+                gathered: spatial.run(Lhs, 1),
+                // One channel a group: `ConvProblem::from_views` reads neither.
+                channels_in: channels_dim,
+                channels_out: channels_dim,
+                kernel: spatial.run(Rhs, 0),
+                out: spatial.run(Out, 1),
             },
             extent_mismatch: ConvDecline::ForwardExtent,
         }

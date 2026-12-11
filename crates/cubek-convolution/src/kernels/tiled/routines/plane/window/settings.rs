@@ -12,6 +12,8 @@ pub enum UnitBlock {
     Largest,
     /// One cell.
     OneCell,
+    /// `rows` by `columns` cells, whatever the form.
+    Fixed { rows: usize, columns: usize },
 }
 
 impl core::fmt::Display for UnitBlock {
@@ -19,6 +21,7 @@ impl core::fmt::Display for UnitBlock {
         match self {
             Self::Largest => write!(f, "largest"),
             Self::OneCell => write!(f, "one-cell"),
+            Self::Fixed { rows, columns } => write!(f, "{rows}x{columns}"),
         }
     }
 }

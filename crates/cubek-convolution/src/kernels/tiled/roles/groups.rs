@@ -9,6 +9,9 @@ pub enum ConvGrouping {
     Whole,
     /// More than one group, as many as the count holds.
     Grouped(usize),
+    /// One input and one output channel a group: [`G`] is then the channel dimension of every
+    /// operand rather than a dimension ahead of the free ones.
+    Depthwise(usize),
 }
 
 impl ConvGrouping {
@@ -22,10 +25,23 @@ impl ConvGrouping {
         }
     }
 
+    /// The grouping of a problem of `group_count` groups of `in_channel_count` input and
+    /// `out_channel_count` output channels each.
+    pub fn of_counts(group_count: usize, in_channel_count: usize, out_channel_count: usize) -> Self {
+        match (group_count, in_channel_count, out_channel_count) {
+            (groups, 1, 1) if groups > 1 => Self::Depthwise(groups),
+            _ => Self::from_group_count(group_count),
+        }
+    }
+
+    pub fn is_depthwise(self) -> bool {
+        matches!(self, Self::Depthwise(_))
+    }
+
     /// The dimensions this grouping adds ahead of the free ones: the group, where there is one.
     pub fn dimensions(self) -> &'static [Dimension] {
         match self {
-            Self::Whole => &[],
+            Self::Whole | Self::Depthwise(_) => &[],
             Self::Grouped(_) => &[G],
         }
     }
@@ -165,7 +181,24 @@ impl ConvChannelOperands {
     /// # Panics
     ///
     /// On a shape with no dim, against the assumption.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn groups(&self, shapes: &MatmulOperands<&[usize]>) -> Result<usize, ConvDecline> {
+        match self.grouping(shapes)? {
+            ConvGrouping::Whole => Ok(1),
+            ConvGrouping::Grouped(groups) => Ok(groups),
+            ConvGrouping::Depthwise(_) => Err(ConvDecline::Depthwise),
+        }
+    }
+
+    /// The grouping `shapes` state, as [`Self::groups`], a depthwise one included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::groups`], but for a depthwise convolution.
+    pub fn grouping(
+        &self,
+        shapes: &MatmulOperands<&[usize]>,
+    ) -> Result<ConvGrouping, ConvDecline> {
         let channels = |operand| {
             shapes
                 .get_ref(operand)
@@ -180,11 +213,11 @@ impl ConvChannelOperands {
             per_group_count: channels(self.weight),
         };
         match GroupSplit::of(&counts) {
-            GroupSplit::Empty => Ok(1),
+            GroupSplit::Empty => Ok(ConvGrouping::Whole),
             GroupSplit::Indivisible | GroupSplit::FiltersIndivisible => Err(ConvDecline::Groups),
             GroupSplit::OutputIndivisible => Err(ConvDecline::OutChannels),
-            GroupSplit::Depthwise => Err(ConvDecline::Depthwise),
-            GroupSplit::Grouped(groups) => Ok(groups),
+            GroupSplit::Depthwise => Ok(ConvGrouping::Depthwise(counts.input_count)),
+            GroupSplit::Grouped(groups) => Ok(ConvGrouping::from_group_count(groups)),
         }
     }
 }

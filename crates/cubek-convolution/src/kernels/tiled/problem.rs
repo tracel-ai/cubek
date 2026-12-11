@@ -208,12 +208,19 @@ impl ConvProblem {
         let extents = &roles.extents;
         let (kernel, out) = (extents.kernel.read(&views), extents.out.read(&views));
         let gathered = extents.gathered.read(&views);
+        let depthwise = roles.grouping.is_depthwise();
         Self {
             operation: roles.operation,
             batch_count: extents.batch.read(&views),
             group_count: extents.groups.map_or(1, |groups| groups.read(&views)),
-            in_channel_count: extents.channels_in.read(&views),
-            out_channel_count: extents.channels_out.read(&views),
+            in_channel_count: match depthwise {
+                true => 1,
+                false => extents.channels_in.read(&views),
+            },
+            out_channel_count: match depthwise {
+                true => 1,
+                false => extents.channels_out.read(&views),
+            },
             spatial: (0..window.len())
                 .map(|dim| SpatialDim {
                     gathered_cells: gathered[dim],
@@ -300,12 +307,23 @@ impl ConvProblem {
             return Some(ConvDecline::WindowStepZero);
         }
         let roles = self.roles();
+        // A forward's padding is at the start; its end padding is the output's extent, from
+        // none (begin padding only, as a causal conv) to as much as the start's.
+        let begin_only = roles.operation == ConvolutionOperation::Forward;
         let states_output = |spatial_dim: &SpatialDim| {
             let (input, output) = roles.gather.window_ends(spatial_dim);
-            spatial_dim
-                .window
-                .output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
-                == output
+            let window = spatial_dim.window;
+            let taps = TapCount(spatial_dim.tap_count);
+            let symmetric = window.output(SpatialExtent(input), taps);
+            let shortest = SpatialWindow {
+                padding: 0,
+                ..window
+            }
+            .output(SpatialExtent(input + window.padding), taps);
+            match begin_only {
+                true => (shortest..=symmetric).contains(&output),
+                false => symmetric == output,
+            }
         };
         (!self.spatial.iter().all(states_output)).then_some(roles.extent_mismatch)
     }
@@ -351,7 +369,11 @@ impl ConvProblem {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
         let roles = ConvRoles::of(
             self.operation,
-            ConvGrouping::from_group_count(self.group_count),
+            ConvGrouping::of_counts(
+                self.group_count,
+                self.in_channel_count,
+                self.out_channel_count,
+            ),
             &windows,
         )
         .expect("a problem is stated by tensors that were checked");

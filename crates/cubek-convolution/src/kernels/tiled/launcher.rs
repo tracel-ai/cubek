@@ -37,7 +37,10 @@ impl ConvLauncher {
             ConvRoutineKind::CubeStaged(None) => {
                 CubeStagedConvRoutine::launch_first_served(hw, tensors)
             }
-            ConvRoutineKind::PlaneWindow => {
+            ConvRoutineKind::PlaneWindow(Some(pinned)) => {
+                PlaneWindowConvRoutine::launch_on(hw, tensors, &pinned)
+            }
+            ConvRoutineKind::PlaneWindow(None) => {
                 PlaneWindowConvRoutine::launch_first_served(hw, tensors)
             }
         }

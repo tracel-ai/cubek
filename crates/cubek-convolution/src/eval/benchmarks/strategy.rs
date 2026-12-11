@@ -43,7 +43,7 @@ fn cube_staged(settings: Option<CubeStagedConvSettings>) -> CatalogEntry<Strateg
 
 /// The plane window routine of the tile convolution at the settings it derives from the device.
 fn plane_window() -> CatalogEntry<Strategy> {
-    let strategy = Strategy::Tile(ConvRoutineKind::PlaneWindow);
+    let strategy = Strategy::Tile(ConvRoutineKind::PlaneWindow(None));
     CatalogEntry::new(strategy.to_string(), PLANE_WINDOW_LABEL, strategy)
 }
 

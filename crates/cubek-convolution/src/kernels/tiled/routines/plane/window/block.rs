@@ -35,6 +35,7 @@ impl BlockForm {
         match block {
             UnitBlock::Largest => self.largest_block(hw, sum),
             UnitBlock::OneCell => (1, 1),
+            UnitBlock::Fixed { rows, columns } => (rows, columns),
         }
     }
 

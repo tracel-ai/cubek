@@ -1,4 +1,6 @@
-use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
+use crate::kernels::tiled::{
+    ConvLauncher, ConvTensors, CubeStagedConvSettings, routines::PlaneWindowConvSettings,
+};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 
@@ -11,8 +13,9 @@ pub enum ConvRoutineKind {
     /// that serves the convolution where none is: a flattened setting declines
     /// `FlattenElsewhere` there, so it is never chosen.
     CubeStaged(Option<CubeStagedConvSettings>),
-    /// `PlaneWindowConvRoutine` at the first of its settings that serves the convolution.
-    PlaneWindow,
+    /// `PlaneWindowConvRoutine` at the setting named, or at the first of its settings that serves
+    /// the convolution where none is.
+    PlaneWindow(Option<PlaneWindowConvSettings>),
 }
 
 impl core::fmt::Display for ConvRoutineKind {
@@ -20,7 +23,8 @@ impl core::fmt::Display for ConvRoutineKind {
         match self {
             Self::CubeStaged(None) => write!(f, "cube_staged"),
             Self::CubeStaged(Some(settings)) => write!(f, "cube_staged_{settings}"),
-            Self::PlaneWindow => write!(f, "plane_window"),
+            Self::PlaneWindow(None) => write!(f, "plane_window"),
+            Self::PlaneWindow(Some(settings)) => write!(f, "plane_window_{settings}"),
         }
     }
 }
