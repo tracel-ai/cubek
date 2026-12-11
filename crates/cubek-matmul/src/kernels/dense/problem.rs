@@ -251,18 +251,12 @@ impl MatmulRoutineProblem {
         preferred: OuterScale,
     ) -> Result<MatmulOperands<OuterScale>, Decline> {
         let decoded = self.decoded_element();
-        let pick = |scales: OuterScaleSpread| {
-            let outer = match scales {
-                OuterScaleSpread::PerSlabRow => OuterScale::Kept,
-                _ => preferred,
-            }
-            .read_in(decoded);
-            match (scales, outer) {
-                (OuterScaleSpread::PerSlabRow, OuterScale::Factored) => {
-                    Err(MATMUL_STACK_OUTER_SCALES_FACTORED)
-                }
-                _ => Ok(outer),
-            }
+        let pick = |spread: OuterScaleSpread| match spread {
+            OuterScaleSpread::PerSlabRow => match OuterScale::Kept.read_in(decoded) {
+                OuterScale::Kept => Ok(OuterScale::Kept),
+                OuterScale::Factored => Err(MATMUL_STACK_OUTER_SCALES_FACTORED),
+            },
+            _ => Ok(preferred.read_in(decoded)),
         };
         Ok(MatmulOperands {
             lhs: pick(self.inputs.lhs.outer_spread)?,
@@ -775,6 +769,57 @@ impl MatmulRoutineProblem {
     /// The dimensions `dims` batch dims are labelled with, outermost first: past `M`, `N` and `K`.
     pub fn batch_dimensions_of(dims: usize) -> Vec<Dimension> {
         (0..dims).map(batch_dimension).collect()
+    }
+}
+
+#[cfg(test)]
+impl MatmulRoutineProblem {
+    /// One `f16` token routed to 3 of 4 slabs of an NVFP4 stack `2048 × 2048` under one outer
+    /// scale a row, spread as `spread` says.
+    pub(crate) fn routed_over_row_scaled_stack(spread: OuterScaleSpread) -> Self {
+        use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+        use cubek_std::layout::stored::Operand;
+        use cubek_std::matmul_dimensions::N;
+        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
+            BlockScale::per_block([16], ScaleDtype::UE4M3),
+            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+        ]);
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
+            scheme,
+        };
+        let (rows, columns, depth) = (1, 2048, 2048);
+        let problem = Self::packed(
+            rows,
+            columns,
+            depth,
+            ElemType::Float(FloatKind::F16),
+            MatmulOperands {
+                rhs: Some(packing),
+                ..MatmulOperands::all(None)
+            },
+        );
+        let rhs = StoredInput {
+            outer_spread: spread,
+            ..problem.inputs.rhs
+        };
+        Self {
+            batches: vec![1, 3],
+            batches_held: MatmulOperands {
+                lhs: 1,
+                rhs: 1,
+                out: 3,
+            },
+            inputs: MatmulOperands {
+                rhs,
+                ..problem.inputs
+            },
+            index: Some(MatmulIndex::Slab {
+                slabs: 4,
+                rows: SlabRows::PerBatch,
+            }),
+            ..problem
+        }
     }
 }
 

@@ -216,58 +216,9 @@ mod base {
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
     }
 
-    /// One token routed to 3 of 4 slabs of an NVFP4 stack `2048 × 2048` whose outer scales are
-    /// one a row, spread as `spread` says.
-    fn routed_over(spread: OuterScaleSpread) -> MatmulRoutineProblem {
-        use crate::kernels::{MatmulIndex, SlabRows};
-        use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
-        use cubek_std::layout::stored::StoredInput;
-        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
-            BlockScale::per_block([16], ScaleDtype::UE4M3),
-            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-        ]);
-        let packing = Packing {
-            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
-            scheme,
-        };
-        let (rows, columns, depth) = (1, 2048, 2048);
-        let problem = MatmulRoutineProblem::packed(
-            rows,
-            columns,
-            depth,
-            F16,
-            MatmulOperands {
-                rhs: Some(packing),
-                ..MatmulOperands::all(None)
-            },
-        );
-        let rhs = StoredInput {
-            outer_spread: spread,
-            ..problem.inputs.rhs
-        };
-        MatmulRoutineProblem {
-            batches: vec![1, 3],
-            batches_held: MatmulOperands {
-                lhs: 1,
-                rhs: 1,
-                out: 3,
-            },
-            inputs: MatmulOperands {
-                rhs,
-                ..problem.inputs
-            },
-            index: Some(MatmulIndex::Slab {
-                slabs: 4,
-                rows: SlabRows::PerBatch,
-            }),
-            ..problem
-        }
-    }
-
-    /// Over a stack whose outer scales are one a row of each slab, every packed setting whose fill
-    /// stages into more than one stage in flight declines, decoded or as packed (this device
-    /// prepares no packed ring at this shape), and each prepares
-    /// over a stack under per-row scales alone; every other setting prepares alike over both.
+    /// Over a stack whose outer scales are one a row of each slab, every packed setting that
+    /// prepares more than one stage in flight under per-row scales declines, and every other
+    /// prepares or declines as it does there.
     #[test]
     fn a_ring_declines_a_stack_scaled_by_slab_row() {
         let hw = offering(devices::strix_halo());
@@ -276,32 +227,30 @@ mod base {
             CubeStagedMatmulRoutine.packed_group_settings(),
         ]
         .concat();
-        let by_slab_row = prepared_by::<CubeStagedMatmulRoutine>(
-            &hw,
-            &routed_over(OuterScaleSpread::PerSlabRow),
-            settings.clone(),
-        );
-        let by_row = prepared_by::<CubeStagedMatmulRoutine>(
-            &hw,
-            &routed_over(OuterScaleSpread::PerRow),
-            settings,
-        );
-        let ring = |prepared: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
-                    decoded: bool| {
-            prepared.as_ref().is_ok_and(|(blueprint, _)| {
-                blueprint.microkernel.decoded_stage().is_some() == decoded
-                    && blueprint.microkernel.pipelining.stage_count() > 1
-            })
+        let prepared = |spread| {
+            prepared_by::<CubeStagedMatmulRoutine>(
+                &hw,
+                &MatmulRoutineProblem::routed_over_row_scaled_stack(spread),
+                settings.clone(),
+            )
+        };
+        let by_slab_row = prepared(OuterScaleSpread::PerSlabRow);
+        let by_row = prepared(OuterScaleSpread::PerRow);
+        let ring = |row: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>| {
+            row.as_ref()
+                .is_ok_and(|(blueprint, _)| blueprint.microkernel.pipelining.stage_count() > 1)
         };
         for ((name, slab_row), (_, row)) in by_slab_row.iter().zip(&by_row) {
-            let expected = match ring(row, true) || ring(row, false) {
+            let expected = match ring(row) {
                 true => Some(&CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING),
                 false => row.as_ref().err(),
             };
             assert_eq!(slab_row.as_ref().err(), expected, "{name}");
         }
-        let declined = by_row.iter().filter(|(_, row)| ring(row, true)).count();
-        assert!(declined > 0, "no decoded ring among the packed settings");
+        assert!(
+            by_row.iter().any(|(_, row)| ring(row)),
+            "no ring among the packed settings"
+        );
         assert!(
             by_slab_row.iter().any(|(_, slab_row)| slab_row.is_ok()),
             "no packed setting serves a stack scaled by slab row"

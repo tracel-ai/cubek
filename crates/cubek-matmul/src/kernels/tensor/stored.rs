@@ -1602,14 +1602,15 @@ impl StoredTensor {
         tiled_along: Dimension,
         outer: OuterScale,
     ) -> Result<Option<TileTensorLaunch>, Decline> {
-        if outer == OuterScale::Factored && self.outer_spread() == OuterScaleSpread::PerSlabRow {
+        let spread = self.outer_spread();
+        if outer == OuterScale::Factored && spread == OuterScaleSpread::PerSlabRow {
             return Breakable::broken(SLAB_OUTER_SCALES_KEPT);
         }
         let (Some(level), Some(scales)) = (self.scheme.levels().nth(1), self.outer_scale_tensor())
         else {
             return Ok(None);
         };
-        let (binding, projection) = match self.outer_spread() {
+        let (binding, projection) = match spread {
             OuterScaleSpread::None => return Ok(None),
             OuterScaleSpread::Whole => (
                 scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),

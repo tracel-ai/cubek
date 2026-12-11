@@ -601,15 +601,13 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulIndex, SlabRows};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::BlockSize;
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::layout::Run;
     use cubek_microkernel::matmul::plane::PlaneShuffleKSplit;
     use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, OuterScale, OuterScaleSpread, StoredInput};
+    use cubek_std::layout::stored::{Operand, OuterScale, OuterScaleSpread};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -629,57 +627,13 @@ mod tests {
         MatmulRoutineProblem::dense(m, 2048, 2048, F16).laid(MatmulOperand::Rhs, rhs_layout)
     }
 
-    /// One token routed to 3 of 4 slabs of an NVFP4 stack whose outer scales are one a row of
-    /// each slab.
-    fn routed_over_row_scaled_slabs() -> MatmulRoutineProblem {
-        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
-            BlockScale::per_block([16], ScaleDtype::UE4M3),
-            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-        ]);
-        let packing = Packing {
-            operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
-            scheme,
-        };
-        let (rows, columns, depth) = (1, 2048, 2048);
-        let problem = MatmulRoutineProblem::packed(
-            rows,
-            columns,
-            depth,
-            F16,
-            MatmulOperands {
-                rhs: Some(packing),
-                ..MatmulOperands::all(None)
-            },
-        );
-        let rhs = StoredInput {
-            outer_spread: OuterScaleSpread::PerSlabRow,
-            ..problem.inputs.rhs
-        };
-        MatmulRoutineProblem {
-            batches: vec![1, 3],
-            batches_held: MatmulOperands {
-                lhs: 1,
-                rhs: 1,
-                out: 3,
-            },
-            inputs: MatmulOperands {
-                rhs,
-                ..problem.inputs
-            },
-            index: Some(MatmulIndex::Slab {
-                slabs: 4,
-                rows: SlabRows::PerBatch,
-            }),
-            ..problem
-        }
-    }
-
     /// Scales of each slab's rows go into the values as they are read, by a unit decoding one
     /// row a step and by one decoding two.
     #[test]
     fn row_scales_of_slabs_are_kept_at_every_step() {
         let hw = devices::strix_halo();
-        let problem = routed_over_row_scaled_slabs();
+        let problem =
+            MatmulRoutineProblem::routed_over_row_scaled_stack(OuterScaleSpread::PerSlabRow);
         let two_columns = PlaneShuffleMatmulRoutineSettings {
             microkernel: PlaneShuffleMicrokernelSettings::stepping(2, None),
             ..PlaneShuffleMatmulRoutineSettings::PACKED
