@@ -1,7 +1,6 @@
 use super::kernel::unit_direct_reduce_kernel;
 use crate::kernels::{
-    ReduceBinding, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem, each_microkernel_with,
-    estimated_work, unit_launch,
+    ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
@@ -17,9 +16,10 @@ use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
 
 /// Every owner a unit of the launch, which reduces its rows alone: many short rows, a unit each.
-/// The launch groups its units in cubes of `plane_count` planes as wide as the device dispatches one.
+/// The launch groups its units in cubes of `plane_count` planes as wide as the device dispatches
+/// one.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct UnitDirectReduceRoutine;
+pub struct UnitDirectReduceRoutine;
 
 /// Its microkernel's settings, and how many planes of units a cube holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +50,7 @@ impl Routine for UnitDirectReduceRoutine {
 
     /// Four planes of units a cube by default, then one and eight.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        each_microkernel_with(
+        ReducePlanner::each_microkernel_with(
             UnitDirectReduceMicrokernel::settings(hw),
             UnitDirectReduceSettings::PLANE_COUNTS,
             |microkernel, plane_count| UnitDirectReduceSettings {
@@ -73,9 +73,11 @@ impl Routine for UnitDirectReduceRoutine {
         problem: &ReduceRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
         let (microkernel, lane_count) =
             best_microkernel!(UnitDirectReduceMicrokernel, hw, problem, settings);
-        let (partitioning, grid) = unit_launch(hw, problem, lane_count, settings.plane_count)?;
+        let (partitioning, grid) =
+            ReducePlanner::plan_unit_launch(hw, problem, lane_count, settings.plane_count)?;
         Ok((
             ReduceBlueprint {
                 microkernel,
@@ -92,12 +94,24 @@ impl Routine for UnitDirectReduceRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let (item, planes) = estimated_work(problem, grid);
+        let (item, planes) = ReducePlanner::estimated_work(problem, grid);
         blueprint.microkernel.estimate(&item, &(), planes, estimate);
+        let cube_boxes = (grid.launch.units_per_cube() as usize)
+            .min(problem.row_box_count_at_lane_count(blueprint.lane_count))
+            .max(1);
+        let cube_rows = (cube_boxes * problem.box_row_count_at_lane_count(blueprint.lane_count))
+            .min(problem.row_count())
+            .max(1);
+        estimate.staging = Some(ReducePlanner::plan_whole_row_staging(
+            problem,
+            cube_rows,
+            blueprint.lane_count,
+            0,
+        ));
     }
 }
 
-impl ReduceRoutine<UnitDirectReduceMicrokernel> for UnitDirectReduceRoutine {
+impl ReduceRoutine for UnitDirectReduceRoutine {
     const NAME: &'static str = "unit-direct-reduce";
 
     type Out = TileTensorLaunch;
@@ -114,24 +128,15 @@ impl ReduceRoutine<UnitDirectReduceMicrokernel> for UnitDirectReduceRoutine {
         blueprint: UnitDirectReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
-        // its tiles; it holds no shared memory.
-        unsafe {
-            unit_direct_reduce_kernel::launch_unchecked::<F, I>(
-                client,
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.lane_count,
-                problem.operation.written_per_row(),
-                binding.input,
-                binding.out,
-                binding.indices.map(Bound::arg).into(),
-                launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.compiled_elements(),
-            )
-        }
+        launch_reduce_kernel!(
+            unit_direct_reduce_kernel::<F, I>,
+            problem,
+            client,
+            launcher,
+            binding,
+            blueprint,
+            grid,
+        );
         Ok(())
     }
 }
@@ -139,30 +144,37 @@ impl ReduceRoutine<UnitDirectReduceMicrokernel> for UnitDirectReduceRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::launch_first_served;
+    use crate::kernels::ReduceExecutor;
     use crate::kernels::testing::{BufferLaunch, UnboundLaunch, launch_unbound, swept_problems};
     use cubek_microkernel::reduce::ReduceOperation;
     use cubek_std::devices;
+    use std::sync::Arc;
 
     prepares_more_row_axes_than_the_grid_holds!(UnitDirectReduceRoutine);
     prepares_lacking_every_feature!(UnitDirectReduceRoutine);
     names_its_setting!(UnitDirectReduceRoutine, "lane_slots=32 planes=4");
     estimates_its_microkernel!(UnitDirectReduceRoutine, ReduceRoutineProblem::work_item);
 
-    /// Checks that the routine, which runs where every other declines, prepares every problem on
-    /// `hw`.
     fn prepares_every_problem(hw: &Hardware) {
         for problem in swept_problems() {
             let prepared = UnitDirectReduceRoutine::prepare_first_served(hw, &problem);
-            assert!(prepared.is_ok(), "{problem:?}");
+            assert!(prepared.is_ok(), "{problem:?}: {prepared:?}");
         }
     }
 
     on_each_device!(the_unit_routine, prepares_every_problem);
 
-    /// Checks that an argmax of `shape` along `axis` compiles on an M2 Pro the microkernel, lanes
-    /// and kernel of `other`, a shape of its rank and layout: the rows and the row length are the
-    /// launch's.
+    #[test]
+    fn prepares_on_a_narrow_cube_device() {
+        let mut hw = devices::wgpu_no_subgroups();
+        Arc::make_mut(&mut hw.properties)
+            .hardware
+            .max_units_per_cube = 64;
+        Arc::make_mut(&mut hw.properties).hardware.max_cube_dim.0 = 64;
+        let problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        assert!(UnitDirectReduceRoutine::prepare_first_served(&hw, &problem).is_ok());
+    }
+
     fn compiles_what_another_shape_compiles(shape: &[usize], other: &[usize], axis: usize) {
         const LANE_COUNT: usize = 4;
         let hw = devices::m2_pro();
@@ -172,8 +184,9 @@ mod tests {
         let microkernel =
             UnitDirectReduceMicrokernel::best(&hw, &other.work_item(), &settings.microkernel)
                 .expect("the unit microkernel runs everywhere");
-        let (partitioning, _) = unit_launch(&hw, &other, LANE_COUNT, settings.plane_count)
-            .expect("the unit launch fits an M2 Pro");
+        let (partitioning, _) =
+            ReducePlanner::plan_unit_launch(&hw, &other, LANE_COUNT, settings.plane_count)
+                .expect("the unit launch fits an M2 Pro");
         let (blueprint, _) = UnitDirectReduceRoutine::prepare(&hw, &problem, &settings)
             .expect("the unit routine runs everywhere");
         assert_eq!(
@@ -186,7 +199,6 @@ mod tests {
         );
     }
 
-    /// A sequence that grows by a token recompiles nothing.
     #[test]
     fn rows_along_the_contiguous_dim_compile_one_kernel_for_every_shape() {
         compiles_what_another_shape_compiles(&[2, 5, 300], &[3, 7, 308], 2);
@@ -197,8 +209,8 @@ mod tests {
         compiles_what_another_shape_compiles(&[2, 5, 300], &[4, 9, 308], 1);
     }
 
-    const LAUNCH: BufferLaunch = launch_first_served::<UnitDirectReduceRoutine, _>;
-    const UNBOUND: UnboundLaunch = launch_unbound::<UnitDirectReduceRoutine, _>;
+    const LAUNCH: BufferLaunch = ReduceExecutor::execute_first_served::<UnitDirectReduceRoutine>;
+    const UNBOUND: UnboundLaunch = launch_unbound::<UnitDirectReduceRoutine>;
 
     reduces_each_dim!(LAUNCH, UNBOUND);
     reduces_more_row_axes_than_the_grid_has!(LAUNCH);

@@ -14,7 +14,7 @@ use cubek_matmul::{
     definition::MatmulSetupError,
     tiled::storage::{
         StorageLevels, StoragePartitioning, StoredValues, empty, matrix_storage, stored_tile, tile,
-        untile,
+        untile, untile_into,
     },
 };
 use cubek_microkernel::matmul::MatmulOperand;
@@ -471,7 +471,7 @@ fn transactions_of(element_bits: usize) -> Stagger {
 fn tiling_round_trips_a_staggered_tensor() {
     let storage = StorageLevels::new(&[(COLS, 16), (ROWS, 8)])
         .grid(&[COLS, ROWS])
-        .staggered(transactions_of(32));
+        .staggered(transactions_of(32), None);
     round_trip_as(&[2], 32, 64, (8, 16), storage);
 }
 
@@ -481,7 +481,7 @@ fn tiling_round_trips_a_staggered_tensor() {
 fn a_staggered_tensor_pads_every_batch_whole() {
     let storage = StorageLevels::new(&[(COLS, 16), (ROWS, 8)])
         .grid(&[COLS, ROWS])
-        .staggered(transactions_of(32));
+        .staggered(transactions_of(32), None);
     let client = client();
     let dtype: ElemType = f32::elem_type_native();
     let tiled = empty(&client, &[2, 32, 64], &[ROWS, COLS], dtype, None, storage).unwrap();
@@ -499,7 +499,7 @@ fn tiling_staggers_packed_values_and_scales_alike() {
         .tile(&[(KI, 2), (N, 2)])
         .tile(&[(KB, 4), (N, 2)])
         .grid(&[KI, KB, N])
-        .staggered(transactions_of(4));
+        .staggered(transactions_of(4), None);
     let extents = [(N, 8), (KB, 8), (KI, 16)];
     let strip = values
         .physical(&extents)
@@ -519,7 +519,7 @@ fn tiling_staggers_packed_values_and_scales_alike() {
         .tile(&[(KB, 4)])
         .tile(&[(N, 4), (KB, 2)])
         .grid(&[KB, N])
-        .staggered(transactions_of(8));
+        .staggered(transactions_of(8), None);
     packs_and_lands(Field::Quant(QuantValue::Q8S), &[(N, 8), (KB, 64)], scales);
 }
 
@@ -794,4 +794,37 @@ fn codes_tile_order_does_not_store_take_no_tile() {
         stored_tile(&hw, MatmulOperand::Rhs, StoredValues::Packed(along_n), f16),
         None
     );
+}
+
+/// One-byte values, as an e4m3 activation is stored, tiled sixteen rows by eight over an extent no
+/// power of two covers, are laid back in rows into a destination the caller allocated.
+#[test]
+fn untile_into_writes_one_byte_values_into_the_callers_destination() {
+    let client = client();
+    let (rows, cols) = (48, 2816);
+    let dtype: ElemType = u8::elem_type_native();
+    let data: Vec<u8> = (0..rows * cols).map(|i| (i * 7 % 251) as u8).collect();
+    let dense = |bytes: Vec<u8>| {
+        TensorHandle::new(
+            client.create(Bytes::from_elems(bytes)),
+            vec![rows, cols],
+            vec![cols, 1],
+            dtype,
+        )
+    };
+    let storage = StorageLevels::new(&[(COLS, 8), (ROWS, 16)]).grid(&[ROWS, COLS]);
+    let tiled = tile(
+        &client,
+        dense(data.clone()).binding(),
+        &[ROWS, COLS],
+        dtype,
+        None,
+        storage,
+    )
+    .unwrap();
+    let dst = dense(vec![0; rows * cols]);
+
+    untile_into(&client, tiled.binding(), dst.clone().binding(), dtype).unwrap();
+
+    assert_eq!(client.read_one_unchecked(dst.handle).to_vec(), data);
 }

@@ -1,9 +1,11 @@
 use super::base::CubeStagedTmaBinding;
-use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
+use super::base::{
+    self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
+};
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
-    MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, cube_order_name,
+    MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRegionBinding, MatmulRegionOutput,
+    MatmulRoutine, MatmulRoutineProblem, MatmulTensors, cube_order_name,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
@@ -92,7 +94,116 @@ impl CubeStagedTmaStoredMatmulRoutine {
         ));
         listed
     }
+
+    /// As [`prepare`](Routine::prepare), each cube's box taken out of shared memory by the
+    /// destination the kernel is launched through rather than stored by the TMA engine: the
+    /// placement, the fill and the box are checked, and none of what only a descriptor storing the
+    /// box asks.
+    ///
+    /// # Assumptions
+    ///
+    /// `problem` states its weight's roles ([`MatmulRoutineProblem::roles`]), its rhs read as
+    /// stored.
+    ///
+    /// # Guarantees
+    ///
+    /// The blueprint's cube Region holds every role whole and each plane holds one. Its walk drains
+    /// the whole box into shared memory, laid over the rows, the roles and a role's columns in
+    /// that order, once per cube. Every other decision is the one [`prepare`](Routine::prepare)
+    /// makes.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported where the fill declines, the TMA engine among it on a device with no bulk
+    /// tensor copy, where the box does not drain whole
+    /// ([`CubeStagedBoxDecline`](cubek_microkernel::matmul::cube::CubeStagedBoxDecline)), and where
+    /// one box does not land every role of the cube's columns
+    /// ([`CubeStagedTmaDecline::RolesApart`](cubek_microkernel::matmul::cube::CubeStagedTmaDecline::RolesApart)).
+    pub fn prepare_for_region(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        settings: &CubeStagedTmaStoredMatmulRoutineSettings,
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
+        CopyEngine::Tma.runs_on(&hw.properties)?;
+        let fill = CubeStagedFill {
+            engine: CopyEngine::Tma,
+            filling_planes: settings.filling_planes,
+        };
+        let store = CubeStagedStore::Tma;
+        let (read, picked) =
+            CubeStagedPlacement::planned(hw, problem, &settings.microkernel, fill, store)?;
+        let placement = CubeStagedPlacement::taken_by(
+            hw,
+            &read,
+            &settings.microkernel,
+            settings.cube_order,
+            fill,
+            store,
+            picked,
+            CubeStagedBoxTaker::Destination,
+        )?;
+        placement.check_tma_fill(hw)?;
+        placement.prepare(hw)
+    }
+
+    /// The one launch of a product whose cubes hand each Region of it, drained whole into shared
+    /// memory, to the destination `O`: its inputs bound through the descriptors the TMA engine
+    /// fills the stages from, and the destination built by `sink` from what the launch binds
+    /// for it ([`MatmulRegionBinding`]).
+    ///
+    /// # Assumptions
+    ///
+    /// `blueprint` and `grid` come from [`prepare_for_region`](Self::prepare_for_region) on
+    /// `tensors`' problem.
+    ///
+    /// # Guarantees
+    ///
+    /// It launches once and allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`], before anything launches, where the blueprint was not prepared for the
+    /// tensors' roles or does not fill its stages by the TMA engine, and where a descriptor finds
+    /// false what the preparation claimed.
+    pub fn dispatch_into_region<O: DestinationLaunch>(
+        &self,
+        tensors: &MatmulTensors<MatmulRegionOutput>,
+        blueprint: CubeStagedMatmulRoutineBlueprint,
+        grid: Grid,
+        sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
+    ) -> Result<(), Decline> {
+        let roles = tensors.out().roles.count();
+        if blueprint.partitioning.cube_space().roles() != roles {
+            return Err(MATMUL_REGION_PREPARED_FOR_OTHER_ROLES);
+        }
+        let (launcher, region) = tensors.bind_region(&blueprint, &grid)?;
+        let Some((lhs, rhs)) = base::bind_tma_inputs(tensors, &launcher, &blueprint)? else {
+            return Err(MATMUL_REGION_FILLED_BY_UNITS);
+        };
+        let binding = MatmulBinding {
+            launcher,
+            lhs,
+            rhs,
+            out: sink(region),
+        };
+        base::launch_through::<O, _>(tensors, binding, blueprint, grid);
+        Ok(())
+    }
 }
+
+/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
+/// is [`Broken`](Decline::Broken) without: its cubes hold the tensors' roles.
+const MATMUL_REGION_PREPARED_FOR_OTHER_ROLES: Decline = Decline::Broken {
+    condition: "a launch of whole Regions was prepared for the tensors' roles",
+    cause: None,
+};
+
+/// What should hold of the blueprint of a launch handing whole Regions to a destination, and it
+/// is [`Broken`](Decline::Broken) without: the TMA engine fills its stages.
+const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
+    condition: "a launch of whole Regions fills its stages by the TMA engine",
+    cause: None,
+};
 
 impl core::fmt::Display for CubeStagedTmaStoredMatmulRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

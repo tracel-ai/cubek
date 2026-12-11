@@ -8,7 +8,7 @@ mod int_mean;
 mod logical;
 mod matrix;
 mod nan_extrema;
-mod plane_reduction;
+mod offset_slice;
 mod rows_one_value_long;
 mod strided_output;
 mod topk_negative_infinity;

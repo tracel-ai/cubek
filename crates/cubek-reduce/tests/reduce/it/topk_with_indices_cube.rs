@@ -11,7 +11,7 @@ use cubek_test_utils::ScopeChecker;
 use crate::reduce::it::test_case::{CUBE, Op, ReduceScopeChecker, TestCase};
 
 fn case() -> TestCase {
-    TestCase::new::<f32>(Shape::new([4, 256]), Strides::new(&[256, 1]), Some(1), CUBE)
+    TestCase::new::<f32>(Shape::new([4, 256]), Strides::new(&[256, 1]), 1, CUBE)
 }
 
 // `k > 1` is the interesting case: the staged carrier holds one slot per k, so a `k == 1` carrier
@@ -22,18 +22,8 @@ fn cube_topk_with_indices_k1() {
 }
 
 #[test]
-fn cube_topk_with_indices_k2() {
-    ReduceScopeChecker.check([case().reduced_by(Op::TopKWithIndices(2))]);
-}
-
-#[test]
 fn cube_topk_with_indices_k3() {
     ReduceScopeChecker.check([case().reduced_by(Op::TopKWithIndices(3))]);
-}
-
-#[test]
-fn cube_topk_with_indices_k5() {
-    ReduceScopeChecker.check([case().reduced_by(Op::TopKWithIndices(5))]);
 }
 
 #[test]

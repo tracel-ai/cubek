@@ -78,9 +78,9 @@ impl MatmulLaunch for UnitRegistersLaunch {
         out: TensorArg,
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, 1)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; it holds no shared memory.
         unsafe {

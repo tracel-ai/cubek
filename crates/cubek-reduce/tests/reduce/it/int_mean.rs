@@ -2,8 +2,7 @@
 //! does. The `reduce_dim` matrix reduces values an `f32` holds.
 
 use cubecl::{prelude::*, std::tensor::TensorHandle};
-use cubek_reduce::ReduceOperation;
-use cubek_reduce::kernels::{Reduce, ReduceElements};
+use cubek_reduce::{Reduce, ReduceElements, ReduceOperation};
 
 use crate::reduce::it::test_case::{UNIT, ran};
 

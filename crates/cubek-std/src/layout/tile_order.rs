@@ -26,11 +26,18 @@
 //! Both are tilings of the same bytes, and a reader takes the order off the strides, so a
 //! restatement moves nothing.
 //!
+//! A weight whose columns hold two matrices end to end, a gated product's gate then its up, may be
+//! laid in pairs ([`ColumnRoles::Pairs`], [`TileOrder::in_roles`]): strip `jt` of the first
+//! matrix, then strip `jt` of the second, so one run of strips holds a column tile of both. The
+//! strips are those the single order lays, permuted whole. A plain reader still reads the matrix's
+//! own `[k, n]`, its columns' fragments led by the roles' ([`TileOrder::kernel_values`]); a reader
+//! of the roles names them [`S`] ([`TileOrder::kernel_values_by_role`]).
+//!
 
 use crate::NVFP4_BLOCK;
 use crate::layout::stored::Operand;
-use crate::layout::{Fragments, assemble, fragments, fragments_of};
-use crate::matmul_dimensions::{K, KB, KI, blocked};
+use crate::layout::{ColumnRoles, Fragments, assemble, fragments, fragments_of};
+use crate::matmul_dimensions::{K, KB, KI, S, blocked};
 use cubecl::ir::ElemType;
 use cubecl::quant::scheme::{
     BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
@@ -82,6 +89,8 @@ pub struct TileOrder {
     /// The transactions its strips of tiles, values and scales each, start an odd number of
     /// apart, stated over its values ([`Stagger`]); back to back where `None`.
     stagger: Option<Stagger>,
+    /// The roles its columns are read in, which order its strips ([`in_roles`](Self::in_roles)).
+    roles: ColumnRoles,
 }
 
 impl TileOrder {
@@ -161,6 +170,45 @@ impl TileOrder {
         self.stagger
     }
 
+    /// This order with its columns read as `roles` says. Under pairs, the matrix's columns are two
+    /// matrices end to end, and their strips lie role by role inside each strip index: the stored
+    /// strip `2·jt + s` is strip `jt` of role `s`, each where the single order lays a strip, so
+    /// its values, its scales and their stagger are the single order's strips, permuted whole.
+    ///
+    /// # Assumptions
+    ///
+    /// Under pairs, the matrix's columns are twice a whole number of its tile's rows, so each role
+    /// is whole strips ([`ColumnRoles::role_width`], [`holds_whole_strips`](Self::holds_whole_strips)).
+    pub fn in_roles(self, roles: ColumnRoles) -> Self {
+        Self { roles, ..self }
+    }
+
+    /// The roles its columns are read in: what a reader restates the columns by.
+    pub fn roles(self) -> ColumnRoles {
+        self.roles
+    }
+
+    /// The dimensions the kernel names the values of a matrix `across` a dimension by, as its roles
+    /// read them: [`values_dimensions`], under pairs led by [`S`], `[S, NI, KB, KI]`.
+    pub fn values_dimensions(self, across: Dimension) -> Vec<Dimension> {
+        dimensions_in(self.roles, &values_dimensions(across))
+    }
+
+    /// The dimensions the kernel names the block scales of a matrix `across` a dimension by, as
+    /// its roles read them: [`scales_dimensions`], under pairs led by [`S`], `[S, NI, KB]`.
+    pub fn scales_dimensions(self, across: Dimension) -> Vec<Dimension> {
+        dimensions_in(self.roles, &scales_dimensions(across))
+    }
+
+    /// The kernel's statement of a matrix's values by role, over
+    /// [`values_dimensions`](Self::values_dimensions): as [`kernel_values`](Self::kernel_values)
+    /// states them, its columns' fragments of the roles named [`S`] under pairs. The same bytes,
+    /// for a reader that takes the roles apart. `None` where [`kernel_values`](Self::kernel_values)
+    /// is.
+    pub fn kernel_values_by_role(self, matrix: &Metadata) -> Option<Metadata> {
+        stated_values(self.block, matrix, self.roles, RoleStatement::AsDimension)
+    }
+
     /// This order with its strips of tiles, of values and of scales alike, starting an odd number
     /// of `stagger`'s transactions apart: what a writer lays a matrix in on a device whose memory
     /// picks its channel from low address bits, where strips a power of two bytes apart, as they
@@ -211,7 +259,8 @@ impl TileOrder {
             Some(stagger) => storage.staggered(
                 stagger
                     .over(element_bits)
-                    .expect("a value, a byte scale and a word each divide a transaction"),
+                    .expect("a value, a byte scale and a word should each divide a transaction"),
+                self.roles.dimension(),
             ),
             None => storage,
         }
@@ -272,6 +321,7 @@ impl TileOrder {
             tile: (tile_k, tile_rows),
             words,
             stagger: None,
+            roles: ColumnRoles::Single,
         })
     }
 
@@ -280,10 +330,13 @@ impl TileOrder {
     /// block by block where a block's words of one row are followed by the next row's, row by row
     /// where by that row's next block. A tile one block deep or one row wide lies the same either
     /// way, and a tile too shallow for whole words of block scales is never laid block by block:
-    /// both read as row by row. Its stagger is read off its coarsest stride ([`strips_of`]). `None`
-    /// where a dim's fragments are not each inside the coarser ones, as none laid in tile order is.
+    /// both read as row by row. Its stagger is read off its coarsest stride ([`StripLayout`]), and
+    /// its roles off a fragment of two inside the strips ([`stored_strips`]). `None` where a dim's
+    /// fragments are not each inside the coarser ones, but for those roles, as none laid in tile
+    /// order is.
     fn read_off(block: usize, values_per_word: usize, matrix: &Metadata) -> Option<Self> {
-        let [k, rows] = matrix_fragments(matrix)?;
+        let [k, columns] = matrix_fragments(matrix)?;
+        let (roles, rows) = stored_strips(&columns)?;
         if !is_nested(&k) || !is_nested(&rows) {
             return None;
         }
@@ -300,7 +353,8 @@ impl TileOrder {
             (Some(row), Some(block)) if row < block => TileWords::BlockByBlock,
             _ => TileWords::RowByRow,
         };
-        let order = Self::in_tile(block, values_per_word, (inside(&k), inside(&rows)), stated)?;
+        let order = Self::in_tile(block, values_per_word, (inside(&k), inside(&rows)), stated)?
+            .in_roles(roles);
         match StripLayout::of(&[k, rows], order.value_bits()) {
             StripLayout::Dense => Some(order),
             StripLayout::Staggered(stagger) => Some(order.staggered(stagger)),
@@ -315,10 +369,13 @@ impl TileOrder {
     /// ordered `KB` within the rows.
     ///
     /// The read is a level of its own because a reader takes a stated tile whole or not at all:
-    /// stated as one level, the same bytes are read a word a load.
+    /// stated as one level, the same bytes are read a word a load. Under pairs it is stated over
+    /// [`values_dimensions`](Self::values_dimensions), [`S`] between the tiles along `k` and the
+    /// strips ([`in_roles`](Self::in_roles)).
     pub fn values_storage(self, across: Dimension, words_per_load: usize) -> StoragePartitioning {
         let rows = blocked(across).1;
         let storage = stored_in_levels(
+            self.roles,
             (KI, self.values_per_word),
             &self.values_pieces(across),
             words_per_load,
@@ -364,7 +421,8 @@ impl TileOrder {
     /// ([`scale_words_in_tiles`](Self::scale_words_in_tiles)). Every read stores the same bytes.
     ///
     /// `None` where a tile's `k` is not whole words of block scales, or the tile is one row: its
-    /// scales stay in the rows they are packed in.
+    /// scales stay in the rows they are packed in. Under pairs it is stated over
+    /// [`scales_dimensions`](Self::scales_dimensions), as the values are.
     pub fn scales_storage(
         self,
         across: Dimension,
@@ -382,6 +440,7 @@ impl TileOrder {
             TileWords::RowByRow => [words, rows],
         };
         let storage = stored_in_levels(
+            self.roles,
             (KB, Self::SCALES_PER_WORD),
             &pieces,
             rows_a_read,
@@ -433,8 +492,14 @@ impl TileOrder {
 
     /// The kernel's statement of the block scales of a matrix `k` deep and `across` a dimension of
     /// some extent, over [`scales_dimensions`], read `rows_a_read` rows a read
-    /// ([`scales_storage`](Self::scales_storage)), counted in scales. `None` where they are not
-    /// stored in tiles of their own.
+    /// ([`scales_storage`](Self::scales_storage)), counted in scales: under pairs, the rows are the
+    /// matrix's own columns, led by the roles. `None` where they are not stored in tiles of their
+    /// own.
+    ///
+    /// # Panics
+    ///
+    /// Where the roles do not split `rows` evenly ([`ColumnRoles::role_width`]), or the extents
+    /// do not close whole tiles.
     pub fn kernel_scales_read(
         self,
         k: usize,
@@ -444,6 +509,7 @@ impl TileOrder {
         let storage = self.scales_storage(across, rows_a_read)?;
         Some(stated(
             &storage,
+            self.roles,
             &[(blocked(across).1, rows), (KB, k / self.block)],
         ))
     }
@@ -451,7 +517,14 @@ impl TileOrder {
     /// The kernel's statement of the values of a matrix `k` deep and `across` a dimension of some
     /// extent, over [`values_dimensions`], read `words_per_load` words a load
     /// ([`values_storage`](Self::values_storage)). The bytes are the same at every read, so a
-    /// reader states the one it takes over a matrix stored for another.
+    /// reader states the one it takes over a matrix stored for another. Under pairs, the rows are
+    /// the matrix's own columns, led by the roles, as [`kernel_values`](Self::kernel_values) states
+    /// them.
+    ///
+    /// # Panics
+    ///
+    /// Where the roles do not split `rows` evenly ([`ColumnRoles::role_width`]), or the extents
+    /// do not close whole tiles.
     pub fn kernel_values_read(
         self,
         k: usize,
@@ -460,6 +533,7 @@ impl TileOrder {
     ) -> Metadata {
         stated(
             &self.values_storage(across, words_per_load),
+            self.roles,
             &[
                 (blocked(across).1, rows),
                 (KB, k / self.block),
@@ -507,12 +581,93 @@ impl TileOrder {
     /// The kernel's statement of a matrix's values over [`values_dimensions`]: `k`'s finest
     /// fragments, as many as make a block, become `KI`, and the rest `KB`. The statement the tile
     /// DSL wrote, exactly: a reader matches the tiles it is stored in, not only the addresses.
-    /// `None` for a matrix in rows, or one whose `k` fragments do not close a block.
+    /// Under pairs, the rows are the matrix's own columns, the roles' fragment leading them, so a
+    /// plain reader reads the matrix's logical columns. `None` for a matrix in rows, one whose `k`
+    /// fragments do not close a block, or one whose columns are not in this order's roles.
     pub fn kernel_values(self, matrix: &Metadata) -> Option<Metadata> {
-        let [k, n] = matrix_fragments(matrix)?;
-        let (kb, ki) = k.split_at(block_split(self.block, &k)?);
-        Some(assemble(&[&n, kb, ki]))
+        stated_values(self.block, matrix, self.roles, RoleStatement::InColumns)
     }
+}
+
+/// How a statement of a matrix's values names the roles of its columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoleStatement {
+    /// Folded into the rows' fragments, leading them: the matrix's own columns, as a plain reader
+    /// reads them.
+    InColumns,
+    /// As the dimension [`S`] before the rows, as a reader of the roles reads them.
+    AsDimension,
+}
+
+/// `dimensions`, the kernel's names of a matrix's values or scales, led by [`S`] under pairs: the
+/// one place the roles are named before the rows.
+fn dimensions_in(roles: ColumnRoles, dimensions: &[Dimension]) -> Vec<Dimension> {
+    roles
+        .dimension()
+        .into_iter()
+        .chain(dimensions.iter().copied())
+        .collect()
+}
+
+/// `grid`, the order the rest of each dimension of a tile-order statement follows, finest first,
+/// its last the strips, with the roles between the strips and what is finer under pairs: the one
+/// place the roles' level is stated, so stored strip `2·jt + s` is strip `jt` of role `s`.
+fn role_grid(roles: ColumnRoles, grid: &[Dimension]) -> Vec<Dimension> {
+    let (strips, finer) = grid
+        .split_last()
+        .expect("a tile order's grid should end with its strips");
+    finer
+        .iter()
+        .copied()
+        .chain(roles.dimension())
+        .chain(core::iter::once(*strips))
+        .collect()
+}
+
+/// `columns`, a matrix's fragments across `K`, coarsest first, as the roles its columns are read
+/// in and the fragments its strips are stored as. Under pairs the coarsest fragment, of two, lies
+/// inside the next, the strips of one role, at half its step ([`TileOrder::in_roles`]): the two
+/// are one fragment, the stored strips. `None` where a fragment of two lies inside the strips at
+/// another step, which no order lays.
+fn stored_strips(columns: &[(usize, usize)]) -> Option<(ColumnRoles, Fragments)> {
+    let roles = ColumnRoles::of_fragments(columns)?;
+    let stored = match (roles, columns) {
+        (ColumnRoles::Pairs, [(_, role), (strips, _), finer @ ..]) => {
+            core::iter::once((2 * strips, *role))
+                .chain(finer.iter().copied())
+                .collect()
+        }
+        _ => columns.iter().copied().collect(),
+    };
+    Some((roles, stored))
+}
+
+/// The kernel's statement of `matrix`'s values over `[rows, KB, KI]`, the rows its columns, `k`'s
+/// finest fragments, as many as make a block, `KI` and the rest `KB`; its columns' roles named as
+/// `statement` says. `None` for a matrix in rows, one whose `k` fragments do not close a block of
+/// `block`, or one whose columns are not read in `roles`.
+fn stated_values(
+    block: usize,
+    matrix: &Metadata,
+    roles: ColumnRoles,
+    statement: RoleStatement,
+) -> Option<Metadata> {
+    let [k, columns] = matrix_fragments(matrix)?;
+    let (read, _) = stored_strips(&columns)?;
+    if read != roles {
+        return None;
+    }
+    let (kb, ki) = k.split_at(block_split(block, &k)?);
+    // Under pairs the roles are the coarsest fragment of the columns, and one fragment.
+    let (role, rows) = columns.split_at(roles.count() - 1);
+    let dims: Vec<&[(usize, usize)]> = match statement {
+        RoleStatement::InColumns => vec![&columns, kb, ki],
+        RoleStatement::AsDimension => [role, rows, kb, ki]
+            .into_iter()
+            .filter(|dim| !dim.is_empty())
+            .collect(),
+    };
+    Some(assemble(&dims))
 }
 
 /// Whether each of a dim's fragments, coarsest first, lies inside the coarser ones.
@@ -555,9 +710,11 @@ pub fn nvfp4_scheme() -> QuantScheme {
 type Pieces = Vec<(Dimension, usize)>;
 
 /// A tile of `pieces` above the word `word`, read `words` words a load, the tiles in `grid`'s
-/// order: the read a level of its own, because a reader takes a stated tile whole or not at all,
-/// and stated as one level the same bytes are read a word a load.
+/// order, the roles' level among them as `roles` lays it ([`role_grid`]): the read a level of its
+/// own, because a reader takes a stated tile whole or not at all, and stated as one level the same
+/// bytes are read a word a load.
 fn stored_in_levels(
+    roles: ColumnRoles,
     word: (Dimension, usize),
     pieces: &[(Dimension, usize)],
     words: usize,
@@ -574,7 +731,7 @@ fn stored_in_levels(
         .fold(StorageLevels::new(&[word]), |storage, level| {
             storage.tile(level)
         })
-        .grid(grid)
+        .grid(&role_grid(roles, grid))
 }
 
 /// How a matrix's strips of tiles lie, as its values' fragments, `[k, rows]` each finest first,
@@ -619,17 +776,58 @@ impl StripLayout {
     }
 }
 
-/// The kernel's statement of a matrix of `extents` stored as `storage` states.
-fn stated(storage: &StoragePartitioning, extents: &[(Dimension, usize)]) -> Metadata {
+/// The kernel's statement of a matrix of `extents`, the rows first, stored as `storage` states,
+/// its columns read in `roles`: under pairs, stored over the roles and each role's half of the
+/// rows, then stated over the rows again, the roles' fragment leading them.
+fn stated(
+    storage: &StoragePartitioning,
+    roles: ColumnRoles,
+    extents: &[(Dimension, usize)],
+) -> Metadata {
+    let ((rows, extent), finer) = extents
+        .split_first()
+        .expect("tile order should state its rows first");
+    let width = roles
+        .role_width(*extent)
+        .expect("tile order's roles should split its rows evenly");
+    let by_role: Vec<(Dimension, usize)> = dimensions_in(roles, &[*rows])
+        .into_iter()
+        .map(|dimension| match dimension == S {
+            true => (S, roles.count()),
+            false => (dimension, width),
+        })
+        .chain(finer.iter().copied())
+        .collect();
     let stored = storage
-        .physical(extents)
-        .expect("tile order's extents close whole tiles");
-    Metadata::new(
+        .physical(&by_role)
+        .expect("tile order's extents should close whole tiles");
+    let stated = Metadata::new(
         Shape::from(stored.shape().to_vec()),
         Strides::from(stored.strides().to_vec()),
     )
     .with_tiling(stored.tiling())
-    .expect("cubek states its own tiling")
+    .expect("cubek should state its own tiling");
+    match roles {
+        ColumnRoles::Single => stated,
+        ColumnRoles::Pairs => roles_in_rows(&stated),
+    }
+}
+
+/// `by_role`, a statement over `[S, rows, ...]`, over `[rows, ...]`: the roles' fragments leading
+/// the rows', as the matrix's own columns run.
+fn roles_in_rows(by_role: &Metadata) -> Metadata {
+    let dims = fragments(by_role);
+    let (role, rest) = dims
+        .split_first()
+        .expect("a statement by role should lead with the roles");
+    let (rows, finer) = rest
+        .split_first()
+        .expect("a statement by role should state its rows");
+    let columns = [role.as_slice(), rows.as_slice()].concat();
+    let stated: Vec<&[(usize, usize)]> = core::iter::once(columns.as_slice())
+        .chain(finer.iter().map(|dim| dim.as_slice()))
+        .collect();
+    assemble(&stated)
 }
 
 /// `pieces`, finest first, split where they fill `words` words: the pieces a load takes whole,
@@ -653,28 +851,41 @@ fn split_at_load(pieces: &[(Dimension, usize)], words: usize) -> (Pieces, Pieces
     (read, rest)
 }
 
-/// The matrix's `[k, rows]` statement of values the kernel states over [`values_dimensions`]: `k`
-/// is a block's index then its offset inside it, so `KB`'s fragments come before `KI`'s, coarsest
-/// first.
+/// The matrix's `[k, rows]` statement of values the kernel states over [`values_dimensions`], or
+/// over [`TileOrder::values_dimensions`] under pairs: `k` is a block's index then its offset
+/// inside it, so `KB`'s fragments come before `KI`'s, coarsest first, and the roles' fragment, where
+/// the kernel names [`S`], leads the rows'.
 ///
 /// # Panics
 ///
-/// When `kernel` is not a statement of three logical dims.
+/// When `kernel` is not a statement of three logical dims, or four led by the roles.
 pub fn matrix_values(kernel: &Metadata) -> Metadata {
-    let [rows, kb, ki] = fragments_of::<3>(kernel)
-        .unwrap_or_else(|rank| panic!("tile order states values over three dims, not {rank}"));
+    let kernel = match kernel.logical_rank() {
+        Ok(4) => roles_in_rows(kernel),
+        _ => kernel.clone(),
+    };
+    let [rows, kb, ki] = fragments_of::<3>(&kernel).unwrap_or_else(|rank| {
+        panic!("tile order states values over three dims, or four by role, not {rank}")
+    });
     assemble(&[&[kb.as_slice(), ki.as_slice()].concat(), &rows])
 }
 
 /// The matrix's `[k/block, rows]` statement of the block scales the kernel states over
-/// [`scales_dimensions`]: the blocks, then the rows, each dim's fragments coarsest first.
+/// [`scales_dimensions`], or over [`TileOrder::scales_dimensions`] under pairs: the blocks, then
+/// the rows, each dim's fragments coarsest first, the roles' leading the rows' where the kernel
+/// names [`S`].
 ///
 /// # Panics
 ///
-/// When `kernel` is not a statement of two logical dims.
+/// When `kernel` is not a statement of two logical dims, or three led by the roles.
 pub fn matrix_scales(kernel: &Metadata) -> Metadata {
-    let [rows, kb] = fragments_of::<2>(kernel)
-        .unwrap_or_else(|rank| panic!("tile order states scales over two dims, not {rank}"));
+    let kernel = match kernel.logical_rank() {
+        Ok(3) => roles_in_rows(kernel),
+        _ => kernel.clone(),
+    };
+    let [rows, kb] = fragments_of::<2>(&kernel).unwrap_or_else(|rank| {
+        panic!("tile order states scales over two dims, or three by role, not {rank}")
+    });
     assemble(&[kb.as_slice(), rows.as_slice()])
 }
 
@@ -1371,6 +1582,120 @@ mod tests {
             let matrix = matrix_values(&kernel);
             assert_eq!(mxfp8.kernel_values(&matrix).as_ref(), Some(&kernel));
             assert_eq!(TileOrder::of_matrix(&scheme, &matrix), Some(mxfp8));
+        }
+    }
+
+    /// Laid in pairs, at every tile, load width and stagger, a matrix reads back as the paired
+    /// order that laid it; laid alone, it never reads as paired.
+    #[test]
+    fn a_paired_order_reads_back_paired() {
+        let k = STACK_K;
+        for (order, words_per_load) in reads() {
+            let (_, tile_rows) = order.tile();
+            let n = 2 * 3 * tile_rows;
+            for laid in [order, order.staggered(transaction())] {
+                let laid = laid.for_matrix(k, n);
+                for roles in [ColumnRoles::Single, ColumnRoles::Pairs] {
+                    let order = laid.in_roles(roles);
+                    let kernel = order.kernel_values_read(k, (N, n), words_per_load);
+                    let weight = matrix_values(&kernel);
+                    assert_eq!(
+                        TileOrder::of_matrix(&nvfp4_scheme(), &weight),
+                        Some(order),
+                        "{order:?}, {words_per_load} words a load"
+                    );
+                    assert_eq!(layout::tile(&weight), order.tile(), "{order:?}");
+                }
+            }
+        }
+    }
+
+    /// A pair of columns inside strips at half their step leads them as their roles; at another
+    /// step it lays no strips an order stores.
+    #[test]
+    fn a_pair_apart_from_half_its_strips_step_stores_no_strips() {
+        let stored = |columns: &[(usize, usize)]| {
+            stored_strips(columns).map(|(roles, stored)| (roles, stored.to_vec()))
+        };
+        assert_eq!(
+            stored(&[(2, 8), (3, 16), (8, 1)]),
+            Some((ColumnRoles::Pairs, vec![(6, 8), (8, 1)]))
+        );
+        assert_eq!(stored(&[(2, 8), (3, 24), (8, 1)]), None);
+    }
+
+    /// An order reads no matrix laid in other roles than its own: a plain reader of a weight laid
+    /// in pairs, or a reader of pairs of one laid as one matrix, would read other columns than the
+    /// ones it names.
+    #[test]
+    fn an_order_reads_no_matrix_laid_in_other_roles() {
+        let k = STACK_K;
+        let (order, words_per_load) = reads().next().expect("a tile order is read");
+        let (_, tile_rows) = order.tile();
+        let n = 2 * 3 * tile_rows;
+        let alone = order.for_matrix(k, n);
+        for (laid, read) in [
+            (ColumnRoles::Pairs, ColumnRoles::Single),
+            (ColumnRoles::Single, ColumnRoles::Pairs),
+        ] {
+            let laid = alone.in_roles(laid);
+            let weight = matrix_values(&laid.kernel_values_read(k, (N, n), words_per_load));
+            assert!(laid.kernel_values(&weight).is_some(), "{laid:?}");
+            assert_eq!(
+                alone.in_roles(read).kernel_values(&weight),
+                None,
+                "{laid:?} read in {read:?}"
+            );
+        }
+    }
+
+    /// In pairs, column `s·n/2 + jt·rows + row` lies where the order alone lays the row `row` of
+    /// stored strip `2·jt + s`, its values and its scales, three strips a role, staggered: whole
+    /// strips permuted, read by a plain reader as the matrix's own columns and by a reader of the
+    /// roles as role `s`'s.
+    #[test]
+    fn a_paired_statement_permutes_whole_strips() {
+        const STRIPS: usize = 3;
+        let k = STACK_K;
+        for (order, words_per_load) in reads() {
+            let (_, tile_rows) = order.tile();
+            let half = STRIPS * tile_rows;
+            let n = 2 * half;
+            let alone = order.staggered(transaction()).for_matrix(k, n);
+            let pairs = alone.in_roles(ColumnRoles::Pairs);
+            let values = alone.kernel_values_read(k, (N, n), words_per_load);
+            let paired = pairs.kernel_values_read(k, (N, n), words_per_load);
+            let by_role = pairs
+                .kernel_values_by_role(&matrix_values(&paired))
+                .expect("a paired matrix states its roles");
+            let rows_a_read = alone.rows_a_load(N, words_per_load);
+            let scales = alone.kernel_scales_read(k, (N, n), rows_a_read);
+            let paired_scales = pairs.kernel_scales_read(k, (N, n), rows_a_read);
+            assert_eq!(scales.is_some(), paired_scales.is_some(), "{pairs:?}");
+            let cells = (0..2)
+                .flat_map(|s| (0..STRIPS).map(move |jt| (s, jt)))
+                .flat_map(|(s, jt)| (0..tile_rows).map(move |row| (s, jt, row)));
+            for (s, jt, row) in cells {
+                let column = s * half + jt * tile_rows + row;
+                let stored = (2 * jt + s) * tile_rows + row;
+                for (kb, ki) in [(0, 0), (1, 5), (k / BLOCK - 1, BLOCK - 1)] {
+                    let at = offset(&values, &[stored, kb, ki]);
+                    assert_eq!(
+                        offset(&paired, &[column, kb, ki]),
+                        at,
+                        "{pairs:?}, ({s}, {jt})"
+                    );
+                    let in_role = [s, jt * tile_rows + row, kb, ki];
+                    assert_eq!(offset(&by_role, &in_role), at, "{pairs:?}, ({s}, {jt})");
+                    if let (Some(scales), Some(paired_scales)) = (&scales, &paired_scales) {
+                        assert_eq!(
+                            offset(paired_scales, &[column, kb]),
+                            offset(scales, &[stored, kb]),
+                            "{pairs:?}, scales of ({s}, {jt})"
+                        );
+                    }
+                }
+            }
         }
     }
 }

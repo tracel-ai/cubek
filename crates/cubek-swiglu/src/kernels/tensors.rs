@@ -84,16 +84,17 @@ pub struct SwigluBinding<Out> {
 }
 
 impl SwigluTensors {
-    /// The gate of `both`, `(..., 2 · d)` laid out `[gate | up]`, its output allocated.
+    /// The gate of `both`, `(..., 2 · d)` laid out `[gate | up]`, its output allocated, read at
+    /// `hw`'s I/O width.
     ///
     /// # Errors
     ///
     /// [`SWIGLU_ELEMENT_UNVERIFIED`] and [`SWIGLU_ROW_NOT_TWO_HALVES`], what the routines decline
     /// whatever the device, and [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does
     /// not run.
-    pub fn new(client: &Client, both: PlainTensor) -> Result<Self, Decline> {
+    pub fn new(client: &Client, hw: &Hardware, both: PlainTensor) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
-        let input = SwigluInput::new(client, both, shape);
+        let input = SwigluInput::new(client, hw, both, shape);
         let (out, _) =
             PlainTensor::empty_contiguous(client, input.shape.clone().into(), input.fused.elem);
         Ok(input.into_contiguous(out))
@@ -150,6 +151,7 @@ impl SwigluTensors {
     /// As [`SwigluTensors::new`], and [`SWIGLU_OUTPUT_UNREAD`].
     pub(crate) fn contiguous(
         client: &Client,
+        hw: &Hardware,
         both: PlainTensor,
         out: TensorHandle,
     ) -> Result<Self, Decline> {
@@ -158,7 +160,7 @@ impl SwigluTensors {
         if !out.shape().iter().eq(shape.iter()) || out.dtype != both.elem || !dense {
             return Err(SWIGLU_OUTPUT_UNREAD);
         }
-        Ok(SwigluInput::new(client, both, shape).into_contiguous(out))
+        Ok(SwigluInput::new(client, hw, both, shape).into_contiguous(out))
     }
 }
 
@@ -177,11 +179,16 @@ impl SwigluTensors<EncodedRows> {
     /// # Errors
     ///
     /// As [`SwigluTensors::new`], and what [`EncodedRows::new`] declines of `out`.
-    pub fn encoded(client: &Client, both: PlainTensor, out: StoredTensor) -> Result<Self, Decline> {
+    pub fn encoded(
+        client: &Client,
+        hw: &Hardware,
+        both: PlainTensor,
+        out: StoredTensor,
+    ) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
         let [rows, dim] = rows_and_dim(&shape);
         let out = EncodedRows::new(out, rows, dim)?;
-        let input = SwigluInput::new(client, both, shape);
+        let input = SwigluInput::new(client, hw, both, shape);
         let (placement, store) = (Placement::dense_rows(input.dim), out.store());
         Ok(input.with_out(out, placement, store))
     }
@@ -215,11 +222,16 @@ impl SwigluTensors<TiledRows> {
     /// # Errors
     ///
     /// As [`SwigluTensors::new`], and what [`TiledRows::new`] declines of `out`.
-    pub fn tiled(client: &Client, both: PlainTensor, out: PlainTensor) -> Result<Self, Decline> {
+    pub fn tiled(
+        client: &Client,
+        hw: &Hardware,
+        both: PlainTensor,
+        out: PlainTensor,
+    ) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
         let [rows, dim] = rows_and_dim(&shape);
         let out = TiledRows::new(out, rows, dim, both.elem)?;
-        let input = SwigluInput::new(client, both, shape);
+        let input = SwigluInput::new(client, hw, both, shape);
         let placement = Placement::from(&out);
         Ok(input.with_out(out, placement, RowStore::Plain))
     }
@@ -335,9 +347,9 @@ impl SwigluInput {
     /// # Assumptions
     ///
     /// `shape` is what [`admit`](Self::admit) returned for `both`.
-    fn new(client: &Client, both: PlainTensor, shape: Vec<usize>) -> Self {
+    fn new(client: &Client, hw: &Hardware, both: PlainTensor, shape: Vec<usize>) -> Self {
         let [rows, dim] = rows_and_dim(&shape);
-        let read_bytes = Hardware::from_client(client).properties.io_width() as u64 / 8;
+        let read_bytes = hw.properties.io_width() as u64 / 8;
         let both = both.into_dense_at(client, read_bytes);
         let fused = both.viewed(Metadata::new([rows, 2, dim], [2 * dim, dim, 1]));
         Self {
@@ -429,7 +441,8 @@ mod tests {
 
     #[test]
     fn an_odd_fused_row_declines() {
-        let declined = SwigluTensors::new(&client(), zeros(&[4, 7])).err();
+        let declined =
+            SwigluTensors::new(&client(), &Hardware::from_client(&client()), zeros(&[4, 7])).err();
 
         assert_eq!(declined, Some(SWIGLU_ROW_NOT_TWO_HALVES));
     }
@@ -439,7 +452,12 @@ mod tests {
         let mut out = TensorHandle::zeros(&client(), vec![1, 4, 4], F32);
         out.metadata = Box::new(Metadata::new(vec![1, 4, 4], vec![4, 4, 1]));
 
-        let served = SwigluTensors::contiguous(&client(), zeros(&[1, 4, 8]), out);
+        let served = SwigluTensors::contiguous(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[1, 4, 8]),
+            out,
+        );
 
         assert!(served.is_ok());
     }
@@ -449,7 +467,13 @@ mod tests {
         let mut out = TensorHandle::zeros(&client(), vec![4, 4], F32);
         out.metadata = Box::new(Metadata::new(vec![4, 4], vec![1, 4]));
 
-        let declined = SwigluTensors::contiguous(&client(), zeros(&[4, 8]), out).err();
+        let declined = SwigluTensors::contiguous(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[4, 8]),
+            out,
+        )
+        .err();
 
         assert_eq!(declined, Some(SWIGLU_OUTPUT_UNREAD));
     }
@@ -458,7 +482,13 @@ mod tests {
     fn an_output_of_another_shape_declines() {
         let out = TensorHandle::zeros(&client(), vec![4, 8], F32);
 
-        let declined = SwigluTensors::contiguous(&client(), zeros(&[4, 8]), out).err();
+        let declined = SwigluTensors::contiguous(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[4, 8]),
+            out,
+        )
+        .err();
 
         assert_eq!(declined, Some(SWIGLU_OUTPUT_UNREAD));
     }

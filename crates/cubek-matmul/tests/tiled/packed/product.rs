@@ -5,15 +5,18 @@
 use std::sync::{Arc, OnceLock};
 
 use cubecl::client::Client;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::Scalar;
 use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::MatmulRoutine;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
+use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
+use cubek_std::layout::{ColumnRoles, tile_order};
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataVec};
 use half::bf16;
@@ -38,6 +41,13 @@ pub(crate) enum Stored {
     PackedViewedTransposed { format: PackedFormat, seed: usize },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
+    /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
+    /// lays, its columns read as `roles` says.
+    PackedInTiles {
+        format: PackedFormat,
+        seed: usize,
+        roles: ColumnRoles,
+    },
 }
 
 /// `m × n`, `k` deep, of two operands stored as stated, written in `bf16`.
@@ -134,6 +144,22 @@ impl PackedProduct {
             .collect()
     }
 
+    /// The tensors a routine reading rows as `rows_kind` says binds this product from on
+    /// `client`'s device, the output left to the routine.
+    ///
+    /// # Errors
+    ///
+    /// What [`MatmulTensors::new`] declines.
+    pub fn tensors(
+        &self,
+        client: &Client,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        let lhs = self.stored(client, MatmulOperand::Lhs, self.lhs);
+        let rhs = self.stored(client, MatmulOperand::Rhs, self.rhs);
+        MatmulTensors::new(client, lhs, rhs, rows_kind)
+    }
+
     /// The packed slabs of `operand` in `format`, `rows` rows of `k`, seeded by `seed`.
     fn spec(&self, operand: MatmulOperand, format: PackedFormat, seed: usize) -> PackedSlabsSpec {
         PackedSlabsSpec {
@@ -167,6 +193,27 @@ impl PackedProduct {
                 Self::viewed_transposed(client, matrix, self.k)
             }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
+            Stored::PackedInTiles {
+                format,
+                seed,
+                roles,
+            } => {
+                let hw = Hardware::from_client(client);
+                let tile = stored_tile(
+                    &hw,
+                    operand,
+                    StoredValues::Packed(tile_order::nvfp4_scheme()),
+                    ElemType::Float(FloatKind::F16),
+                )
+                .expect("the device stores an NVFP4 weight in tiles");
+                let tile = (tile.extent(K), tile.extent(N));
+                PackedSlabs::new(client, self.spec(operand, format, seed)).in_tile_order_as(
+                    client,
+                    tile_words(&hw),
+                    tile,
+                    roles,
+                )
+            }
         }
     }
 
@@ -180,8 +227,16 @@ impl PackedProduct {
         values.shape[0] = k;
         let mut scales = matrix.scales().cloned();
         let block_scales = scales.next().expect("block scales").transposed();
-        StoredTensor::of_quantized(client, values, scheme, block_scales, scales.next(), [K, N])
-            .expect("a transposed view of a packed matrix reads as stored")
+        StoredTensor::of_quantized(
+            client,
+            &Hardware::from_client(client),
+            values,
+            scheme,
+            block_scales,
+            scales.next(),
+            [K, N],
+        )
+        .expect("a transposed view of a packed matrix reads as stored")
     }
 
     /// The operand's values on the host.
@@ -203,7 +258,9 @@ impl PackedProduct {
                 k_stride: self.n,
             },
             (
-                Stored::Packed { format, seed } | Stored::PackedViewedTransposed { format, seed },
+                Stored::Packed { format, seed }
+                | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedInTiles { format, seed, .. },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
         }

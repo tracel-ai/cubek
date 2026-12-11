@@ -28,7 +28,7 @@ use crate::{
     components::ConvSetupError,
     kernels::{
         backward_data, backward_weight, forward,
-        tiled::{ConvRoutineKind, ConvTensors},
+        tiled::{ConvLauncher, ConvRoutineKind, ConvTensors},
     },
     launch::{
         ConvAlgorithm, ConvolutionArgs, ConvolutionInputs, Strategy, strategy::AcceleratedTileKind,
@@ -63,27 +63,9 @@ fn launch_tile<const N_SPATIAL: usize>(
     args: ConvolutionArgs<N_SPATIAL>,
     dtypes: MatmulElems,
 ) -> Result<(), ConvSetupError> {
-    let window = &args.windows();
-    let tensors = match inputs {
-        ConvolutionInputs::Forward {
-            input,
-            weight,
-            bias,
-            out,
-        } => ConvTensors::forward(client, input, weight, bias, out, window, dtypes)?,
-        ConvolutionInputs::BackwardWeight {
-            input,
-            out_grad,
-            weight_grad,
-        } => ConvTensors::backward_weight(client, input, out_grad, weight_grad, window, dtypes)?,
-        ConvolutionInputs::BackwardData {
-            out_grad,
-            weights,
-            in_grad,
-        } => ConvTensors::backward_data(client, out_grad, weights, in_grad, window, dtypes)?,
-    };
+    let tensors = ConvTensors::of(client, inputs, &args.windows(), dtypes)?;
     let hw = Hardware::from_client(client);
-    Ok(routine.launch_on(&hw, tensors)?)
+    Ok(ConvLauncher::new(*routine).launch(&hw, tensors)?)
 }
 
 /// The single public convolution entry point.

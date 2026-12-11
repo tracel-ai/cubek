@@ -6,20 +6,20 @@
 //! and planes.
 
 use cubecl::zspace::{Shape, Strides};
-use cubek_reduce::kernels::ReduceOpStrategy;
+use cubek_reduce::ReduceStrategy;
 use cubek_test_utils::ScopeChecker;
 
 use super::test_case::{CUBE, Op, PLANE, ReduceScopeChecker, TestCase, UNIT, values_by_place};
 
 const KEPT_COUNT: usize = 4;
 
-fn case(shape: Shape, strides: Strides, axis: usize, strategy: ReduceOpStrategy) -> TestCase {
-    TestCase::new::<f32>(shape, strides, Some(axis), strategy)
+fn case(shape: Shape, strides: Strides, axis: usize, strategy: ReduceStrategy) -> TestCase {
+    TestCase::new::<f32>(shape, strides, axis, strategy)
 }
 
 /// `case` holding [`sparse_finite_data`] for a top-[`KEPT_COUNT`].
 fn sparse(case: TestCase) -> TestCase {
-    let data = sparse_finite_data(&case.shape, case.axis.unwrap(), KEPT_COUNT);
+    let data = sparse_finite_data(&case.shape, case.axis, KEPT_COUNT);
     case.with_data(data)
 }
 
@@ -127,14 +127,14 @@ mod cube_f32 {
 
 mod unit_parallel_f16 {
     top_k_tests!(
-        TestCase::new::<half::f16>(Shape::new([9, 12]), Strides::new(&[12, 1]), Some(1), UNIT),
+        TestCase::new::<half::f16>(Shape::new([9, 12]), Strides::new(&[12, 1]), 1, UNIT),
         sparse
     );
 }
 
 mod plane_parallel_f16 {
     top_k_tests!(
-        TestCase::new::<half::f16>(Shape::new([9, 50]), Strides::new(&[50, 1]), Some(1), PLANE),
+        TestCase::new::<half::f16>(Shape::new([9, 50]), Strides::new(&[50, 1]), 1, PLANE),
         sparse
     );
 }
@@ -151,14 +151,14 @@ mod lowest_integer_rows_i32 {
 
     mod unit {
         top_k_tests!(
-            TestCase::new::<i32>(Shape::new([9, 50]), Strides::new(&[50, 1]), Some(1), UNIT),
+            TestCase::new::<i32>(Shape::new([9, 50]), Strides::new(&[50, 1]), 1, UNIT),
             lowest_integers
         );
     }
 
     mod plane {
         top_k_tests!(
-            TestCase::new::<i32>(Shape::new([9, 50]), Strides::new(&[50, 1]), Some(1), PLANE),
+            TestCase::new::<i32>(Shape::new([9, 50]), Strides::new(&[50, 1]), 1, PLANE),
             lowest_integers
         );
     }

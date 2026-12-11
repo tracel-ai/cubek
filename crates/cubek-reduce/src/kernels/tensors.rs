@@ -1,17 +1,15 @@
-//! How a reduce launch reads its operands and binds them.
+//! The operands of a reduction ([`ReduceTensors`]) and their bound form ([`ReduceBinding`]).
 
 use crate::ReduceError;
 use crate::kernels::{
-    REDUCED, ReduceBlueprint, ReduceElements, ReduceRoutineProblem, ReduceWorkspace, SLOTS,
-    indexed, validate_axis, validate_indices, validate_shape,
+    ReduceDomainValidator, ReduceElements, ReduceRoutineProblem, ReduceWorkspace,
 };
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
-use cubecl::tile::launch::{Bound, Decline, Unbound};
-use cubecl::tile::{Dimension, Geometry, Launcher};
+use cubecl::tile::Geometry;
+use cubecl::tile::launch::{Bound, Decline};
 use cubek_microkernel::reduce::ReduceOperation;
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
 
 #[cfg(test)]
 use crate::kernels::testing::zeros;
@@ -24,7 +22,7 @@ pub const UNBOUND_LINES_NARROWER: Decline = Decline::Unserved {
 
 /// The input and the output of one reduction, and the problem they state: the input a buffer
 /// ([`TensorBinding`]) or the geometry of an input the caller binds once the launch is prepared
-/// ([`Geometry`], [`ReduceCandidate::launch_unbound`](crate::kernels::ReduceCandidate::launch_unbound)),
+/// ([`Geometry`], [`ReduceCandidate::launch_unbound`](crate::ReduceCandidate::launch_unbound)),
 /// the output a buffer.
 ///
 /// Both are read where they lie, at their own strides: each binds its axes onto the problem's
@@ -44,25 +42,14 @@ pub struct ReduceTensors<In = TensorBinding> {
 
 impl<In> core::fmt::Debug for ReduceTensors<In> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        fmt_problem(&self.problem, f)
+        f.debug_struct("ReduceTensors")
+            .field("problem", &self.problem)
+            .finish_non_exhaustive()
     }
-}
-
-/// `problem` written as the tensors that state it, whose buffers it names none of.
-fn fmt_problem(
-    problem: &ReduceRoutineProblem,
-    f: &mut core::fmt::Formatter<'_>,
-) -> core::fmt::Result {
-    f.debug_struct("ReduceTensors")
-        .field("problem", problem)
-        .finish_non_exhaustive()
 }
 
 impl<In> ReduceTensors<In> {
-    pub fn problem(&self) -> &ReduceRoutineProblem {
-        &self.problem
-    }
-
+    /// The runtime client these tensors live on.
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -70,22 +57,7 @@ impl<In> ReduceTensors<In> {
     /// Whether the output holds no element, so a launch would have nothing to write and an empty
     /// input nothing to read.
     pub fn is_empty(&self) -> bool {
-        self.out.shape.iter().product::<usize>() == 0
-    }
-}
-
-impl<In> ReduceTensors<In> {
-    /// The launcher `blueprint` launches on `grid` through, and the output bound as it states it.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub(crate) fn bind_out<M>(
-        &self,
-        blueprint: &ReduceBlueprint<M>,
-        grid: &Grid,
-    ) -> Result<(Launcher, Bound), Decline> {
-        bound_out(self, blueprint, grid)
+        self.problem.is_empty()
     }
 }
 
@@ -99,7 +71,7 @@ impl<In: Clone> ReduceTensors<In> {
     pub fn with_workspace(&self, workspace: ReduceWorkspace) -> Self {
         Self {
             problem: ReduceRoutineProblem {
-                partials: Some(workspace.partials_in(self.problem.elements.accumulator)),
+                workspace_capacity: Some(workspace.capacity_in(self.problem.elements.accumulator)),
                 ..self.problem.clone()
             },
             workspace: Some(workspace),
@@ -109,18 +81,12 @@ impl<In: Clone> ReduceTensors<In> {
 }
 
 impl ReduceTensors<TensorBinding> {
-    /// `out = operation(input)` along axis `axis`.
+    /// `out = operation(input)` along axis `axis`, checked against the reduction's Domain.
     ///
-    /// # Assumptions
+    /// # Errors
     ///
-    /// - `axis` is an axis of `input`, which has one at least.
-    /// - `out` has `input`'s shape, `axis` one wide, or `k` wide for a top-k.
-    /// - `elements.out`, for an `ArgMax`, `ArgMin` or `ArgTopK`, counts every position of the
-    ///   reduced axis.
-    ///
-    /// # Panics
-    ///
-    /// Where `axis` is not an axis of `input` or `out` has not the shape above.
+    /// [`ReduceError::InvalidAxis`], [`ReduceError::EmptyTopK`],
+    /// [`ReduceError::ReduceAxisTooSmall`], or [`ReduceError::MismatchOutputShape`].
     pub fn new(
         client: &Client,
         input: TensorBinding,
@@ -128,33 +94,34 @@ impl ReduceTensors<TensorBinding> {
         axis: usize,
         operation: ReduceOperation,
         elements: ReduceElements,
-    ) -> Self {
+    ) -> Result<Self, ReduceError> {
+        ReduceDomainValidator::validate_axis(input.shape.len(), axis)?;
+        ReduceDomainValidator::validate_shape(
+            &input.shape,
+            &out.shape,
+            axis,
+            operation.written_per_row(),
+        )?;
         let problem = ReduceRoutineProblem::of_buffers(&input, &out, axis, operation, elements);
-        Self {
+        Ok(Self {
             client: client.clone(),
             input,
             out,
             indices: None,
             workspace: None,
             problem,
-        }
+        })
     }
 
-    /// `values = operation(input)` along axis `axis`, and the indices of those values to
-    /// `indices`, in `index_element`, from one launch, each written at its own strides.
+    /// `values = operation(input)` along axis `axis`, and the indices of those values written to
+    /// `indices` in `index_element` from one launch, each at its own strides. `Max`, `Min`, and
+    /// `TopK` map to `ArgMax`, `ArgMin`, and `ArgTopK` with both halves written.
     ///
-    /// # Assumptions
+    /// # Errors
     ///
-    /// - Those of [`new`](Self::new), `values` its `out`.
-    /// - The operation's carrier keeps indices: not a sum's, nor a max's, whose pair an argmax
-    ///   writes.
-    /// - `indices` has `values`' shape.
-    /// - `index_element` counts every position of the reduced axis.
-    ///
-    /// # Panics
-    ///
-    /// Where [`new`](Self::new) does, the carrier keeps no indices, or `indices` does not have
-    /// `values`' shape.
+    /// [`ReduceError::IndicesUnsupported`], [`ReduceError::InvalidAxis`],
+    /// [`ReduceError::EmptyTopK`], [`ReduceError::ReduceAxisTooSmall`],
+    /// [`ReduceError::MismatchOutputShape`], or [`ReduceError::MismatchIndicesShape`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the operands and what the reduction computes, as a caller states them"
@@ -167,110 +134,44 @@ impl ReduceTensors<TensorBinding> {
         axis: usize,
         operation: ReduceOperation,
         elements: ReduceElements,
-        index_element: cubecl::ir::ElemType,
-    ) -> Self {
-        assert!(
-            operation.carrier().carries_indices(),
-            "{operation:?} accumulates values without their indices"
-        );
-        assert!(
-            indices.shape == values.shape,
-            "the indices have the values' shape"
-        );
-        let mut tensors = Self::new(client, input, values, axis, operation, elements);
-        tensors.problem = tensors.problem.writing_indices(index_element, &indices);
-        tensors.indices = Some(indices);
-        tensors
-    }
-
-    /// [`new`](Self::new), the call first checked to lie in the reduction's Domain: what
-    /// [`Reduce::execute`](crate::kernels::Reduce::execute) launches on, for a caller that picks the
-    /// kernel itself.
-    ///
-    /// # Assumptions
-    ///
-    /// - That of [`new`](Self::new) its checks leave: `elements.out`, for an `ArgMax`, `ArgMin` or
-    ///   `ArgTopK`, counts every position of the reduced axis.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reduce::execute`](crate::kernels::Reduce::execute), but for a kernel's decline.
-    pub fn checked(
-        client: &Client,
-        input: TensorBinding,
-        out: TensorBinding,
-        axis: usize,
-        operation: ReduceOperation,
-        elements: ReduceElements,
-    ) -> Result<Self, ReduceError> {
-        validate_axis(input.shape.len(), axis)?;
-        validate_shape(&input.shape, &out.shape, axis, operation.written_per_row())?;
-        Ok(Self::new(client, input, out, axis, operation, elements))
-    }
-
-    /// [`with_indices`](Self::with_indices), the call first checked to lie in the reduction's
-    /// Domain, `Max`, `Min` and `TopK` writing the same pair as `ArgMax`, `ArgMin` and `ArgTopK`:
-    /// what [`Reduce::execute_with_indices`](crate::kernels::Reduce::execute_with_indices)
-    /// launches on.
-    ///
-    /// # Assumptions
-    ///
-    /// - That of [`with_indices`](Self::with_indices) its checks leave: `index_element` counts
-    ///   every position of the reduced axis.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reduce::execute_with_indices`](crate::kernels::Reduce::execute_with_indices), but for a
-    /// kernel's decline.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the operands and what the reduction computes, as a caller states them"
-    )]
-    pub fn checked_with_indices(
-        client: &Client,
-        input: TensorBinding,
-        values: TensorBinding,
-        indices: TensorBinding,
-        axis: usize,
-        operation: ReduceOperation,
-        elements: ReduceElements,
         index_element: ElemType,
     ) -> Result<Self, ReduceError> {
-        let operation = indexed(operation)?;
-        validate_axis(input.shape.len(), axis)?;
-        validate_shape(
+        let operation = ReduceDomainValidator::indexed_operation(operation)?;
+        ReduceDomainValidator::validate_axis(input.shape.len(), axis)?;
+        ReduceDomainValidator::validate_shape(
             &input.shape,
             &values.shape,
             axis,
             operation.written_per_row(),
         )?;
-        validate_indices(&values.shape, &indices.shape)?;
-        Ok(Self::with_indices(
-            client,
+        ReduceDomainValidator::validate_indices_shape(&values.shape, &indices.shape)?;
+        let problem = ReduceRoutineProblem::of_buffers(&input, &values, axis, operation, elements)
+            .writing_indices(index_element, &indices);
+        Ok(Self {
+            client: client.clone(),
             input,
-            values,
-            indices,
-            axis,
-            operation,
-            elements,
-            index_element,
-        ))
+            out: values,
+            indices: Some(indices),
+            workspace: None,
+            problem,
+        })
     }
 }
 
 impl ReduceTensors<Geometry> {
     /// `out = operation(input)` along dim `axis`, the input laid out as `input` but bound by the
-    /// caller once the launch is prepared and read at exactly `lane_count`: what a fused read stands
-    /// for, whose lines the caller's code computes whole.
+    /// caller once the launch is prepared and read at exactly `lane_count`: what a fused read
+    /// stands for, whose lines the caller's code computes whole.
     ///
     /// # Assumptions
     ///
-    /// - Those of [`new`](ReduceTensors::new), of `input`'s geometry.
     /// - The caller binds an input laid out as `input`, read at exactly `lane_count`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Where [`new`](ReduceTensors::new) does, of `input`'s geometry.
+    /// [`ReduceError::InvalidAxis`], [`ReduceError::EmptyTopK`],
+    /// [`ReduceError::ReduceAxisTooSmall`], [`ReduceError::MismatchOutputShape`], or
+    /// [`ReduceError::InvalidUnboundLaneCount`].
     pub fn unbound(
         client: &Client,
         input: Geometry,
@@ -279,61 +180,61 @@ impl ReduceTensors<Geometry> {
         axis: usize,
         operation: ReduceOperation,
         elements: ReduceElements,
-    ) -> Self {
+    ) -> Result<Self, ReduceError> {
+        ReduceDomainValidator::validate_unbound_lane_count(lane_count)?;
+        ReduceDomainValidator::validate_axis(input.shape().len(), axis)?;
+        ReduceDomainValidator::validate_shape(
+            input.shape(),
+            &out.shape,
+            axis,
+            operation.written_per_row(),
+        )?;
         let problem =
             ReduceRoutineProblem::of_unbound(&input, lane_count, &out, axis, operation, elements);
-        Self {
+        Ok(Self {
             client: client.clone(),
             input,
             out,
             indices: None,
             workspace: None,
             problem,
-        }
+        })
     }
 }
 
-impl ReduceTensors<TensorBinding> {
-    /// Both operands bound as `blueprint` states them, on `grid`, and the launcher they were bound
-    /// through.
-    ///
-    /// # Errors
-    ///
-    /// As [`bind_out`](Self::bind_out).
-    pub(crate) fn bind<M>(
-        &self,
-        blueprint: &ReduceBlueprint<M>,
-        grid: &Grid,
-    ) -> Result<(Launcher, ReduceBinding), Decline> {
-        ReduceBinding::bound(self, blueprint, grid)
+impl<In> ReduceTensors<In> {
+    pub(crate) fn problem(&self) -> &ReduceRoutineProblem {
+        &self.problem
+    }
+
+    pub(crate) fn input(&self) -> &In {
+        &self.input
+    }
+
+    pub(crate) fn out(&self) -> &TensorBinding {
+        &self.out
+    }
+
+    pub(crate) fn indices(&self) -> Option<&TensorBinding> {
+        self.indices.as_ref()
+    }
+
+    pub(crate) fn workspace(&self) -> Option<&ReduceWorkspace> {
+        self.workspace.as_ref()
     }
 }
 
 impl ReduceTensors<Geometry> {
-    /// The problem as the input's own geometry states it, its alignment the geometry's rather than
+    /// The problem as the input's own geometry states it, its layout the geometry's rather than
     /// the lanes the caller binds it at.
     pub(crate) fn stated_problem(&self) -> ReduceRoutineProblem {
-        self.problem.with_input_aligned_as(&self.input)
-    }
-
-    /// The input's spec and geometry as `blueprint` states them, on `grid`, for the caller to bind,
-    /// the output bound, and the launcher it was bound through.
-    ///
-    /// # Errors
-    ///
-    /// Where binding both operands errs.
-    pub(crate) fn bind<M>(
-        &self,
-        blueprint: &ReduceBlueprint<M>,
-        grid: &Grid,
-    ) -> Result<(Launcher, ReduceBinding<Unbound, Bound>), Decline> {
-        ReduceBinding::unbound(self, blueprint, grid)
+        self.problem.with_input_layout(&self.input)
     }
 }
 
-/// The operands of one launch: each a [`Bound`] buffer, an [`Unbound`] spec the caller binds, or
-/// the launch argument either became.
-pub(crate) struct ReduceBinding<In = Bound, Out = In> {
+/// The operands of one launch: each a [`Bound`] buffer, an [`Unbound`](cubecl::tile::launch::Unbound)
+/// spec the caller binds, or the launch argument either became.
+pub struct ReduceBinding<In = Bound, Out = In> {
     pub input: In,
     pub out: Out,
     /// The indices beside the values, where the launch writes both.
@@ -341,159 +242,21 @@ pub(crate) struct ReduceBinding<In = Bound, Out = In> {
     pub workspace: Option<ReduceWorkspace>,
 }
 
-/// `binding`, its input and output made into what `input` and `out` make of them.
-pub(crate) fn bound_as<In, Out, I, O>(
-    binding: ReduceBinding<In, Out>,
-    input: impl FnOnce(In) -> I,
-    out: impl FnOnce(Out) -> O,
-) -> ReduceBinding<I, O> {
-    ReduceBinding {
-        input: input(binding.input),
-        out: out(binding.out),
-        indices: binding.indices,
-        workspace: binding.workspace,
+impl<In, Out> ReduceBinding<In, Out> {
+    /// Transforms the input and output operands of this binding while preserving indices and
+    /// workspace.
+    pub fn map_operands<I, O>(
+        self,
+        input: impl FnOnce(In) -> I,
+        out: impl FnOnce(Out) -> O,
+    ) -> ReduceBinding<I, O> {
+        ReduceBinding {
+            input: input(self.input),
+            out: out(self.out),
+            indices: self.indices,
+            workspace: self.workspace,
+        }
     }
-}
-
-/// The launcher and the output [`ReduceTensors::bind_out`] answers.
-fn bound_out<In, M>(
-    tensors: &ReduceTensors<In>,
-    blueprint: &ReduceBlueprint<M>,
-    grid: &Grid,
-) -> Result<(Launcher, Bound), Decline> {
-    let problem = &tensors.problem;
-    let launcher = launcher_of(&tensors.client, problem, blueprint, grid)?;
-    let out = output_bound(
-        &launcher,
-        &tensors.out,
-        problem.elements.out,
-        problem,
-        blueprint,
-    )?;
-    Ok((launcher, out))
-}
-
-impl ReduceBinding {
-    /// The operands of `tensors`, and their indices where they have any, bound as `blueprint` states
-    /// them, on `grid`, and the launcher they were bound through.
-    fn bound<M>(
-        tensors: &ReduceTensors,
-        blueprint: &ReduceBlueprint<M>,
-        grid: &Grid,
-    ) -> Result<(Launcher, Self), Decline> {
-        let problem = &tensors.problem;
-        let (launcher, out) = bound_out(tensors, blueprint, grid)?;
-        let (input, dimensions) = problem.labelled(tensors.input.clone(), REDUCED);
-        let input = launcher
-            .arg(input, problem.elements.input)
-            .dimensions(&dimensions)
-            .boundary(problem.input_boundary())
-            .vectorize(blueprint.lane_count)
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
-        let indices = tensors
-            .indices
-            .as_ref()
-            .zip(problem.indices)
-            .map(|(indices, stated)| {
-                output_bound(&launcher, indices, stated.element, problem, blueprint)
-            })
-            .transpose()?;
-        let binding = ReduceBinding {
-            input,
-            out,
-            indices,
-            workspace: tensors.workspace.clone(),
-        };
-        Ok((launcher, binding))
-    }
-}
-
-impl ReduceBinding<Unbound, Bound> {
-    /// The spec and geometry of the input of `tensors`, which the caller binds, as `blueprint`
-    /// states them, on `grid`, their output bound, and the launcher it was bound through.
-    fn unbound<M>(
-        tensors: &ReduceTensors<Geometry>,
-        blueprint: &ReduceBlueprint<M>,
-        grid: &Grid,
-    ) -> Result<(Launcher, Self), Decline> {
-        let problem = &tensors.problem;
-        let (launcher, out) = bound_out(tensors, blueprint, grid)?;
-        let (input, dimensions) = problem.labelled_geometry(&tensors.input, REDUCED);
-        let input = launcher
-            .unbound(&input)
-            .dimensions(&dimensions)
-            .boundary(problem.input_boundary())
-            .vectorize(blueprint.lane_count)
-            .build_spec()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
-        let binding = ReduceBinding {
-            input,
-            out,
-            indices: None,
-            workspace: tensors.workspace.clone(),
-        };
-        Ok((launcher, binding))
-    }
-}
-
-/// The launcher `grid` builds for `problem` placed by `blueprint`, over the extents its partitioning
-/// states, which the kernel leaves to the launch.
-fn launcher_of<M>(
-    client: &Client,
-    problem: &ReduceRoutineProblem,
-    blueprint: &ReduceBlueprint<M>,
-    grid: &Grid,
-) -> Result<Launcher, Decline> {
-    grid.launcher(client, || {
-        (
-            problem.kernel(&blueprint.partitioning),
-            blueprint.partitioning.space().clone(),
-        )
-    })
-}
-
-/// `buffer`, an output of `problem` or the indices beside it, bound in `element` at the output's
-/// lanes.
-fn output_bound<M>(
-    launcher: &Launcher,
-    buffer: &TensorBinding,
-    element: ElemType,
-    problem: &ReduceRoutineProblem,
-    blueprint: &ReduceBlueprint<M>,
-) -> Result<Bound, Decline> {
-    bound_at(
-        launcher,
-        problem,
-        buffer.clone(),
-        SLOTS,
-        element,
-        problem.box_row_count_at_lane_count(blueprint.lane_count),
-    )
-}
-
-/// `buffer`, one a launch of `problem` writes holding `along` in place of the reduced axis, bound
-/// in `element` at `lane_count` ([`ReduceRoutineProblem::labelled`]).
-///
-/// # Errors
-///
-/// [`Decline::Broken`] where the launch the launcher was prepared for cannot bind it, which its
-/// routine's prepare rules out.
-pub(crate) fn bound_at(
-    launcher: &Launcher,
-    problem: &ReduceRoutineProblem,
-    buffer: TensorBinding,
-    along: Dimension,
-    element: ElemType,
-    lane_count: usize,
-) -> Result<Bound, Decline> {
-    let (buffer, dimensions) = problem.labelled(buffer, along);
-    launcher
-        .arg(buffer, element)
-        .dimensions(&dimensions)
-        .vectorize(lane_count)
-        .build()
-        .or_broken(ADMITTED_PLAN_RUNS)
 }
 
 #[cfg(test)]
@@ -512,6 +275,7 @@ impl ReduceTensors {
             operation,
             problem.elements,
         )
+        .expect("test helper constructs valid tensors")
     }
 }
 
@@ -529,26 +293,24 @@ impl ReduceTensors<Geometry> {
             operation,
             bound.problem.elements,
         )
+        .expect("test helper constructs valid unbound tensors")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::UnitDirectReduceRoutine;
     use cubecl::ir::{FloatKind, IntKind};
     use cubecl::tile::layout::ElemAlignment;
-    use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
-    use cubek_std::Hardware;
-    use cubek_std::routine::Routine;
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
     const INPUT_SHAPE: [usize; 2] = [4, 8];
     const VALUES_SHAPE: [usize; 2] = [4, 1];
 
-    /// `ReduceTensors::with_indices` for `operation` along the last axis of an [`INPUT_SHAPE`]
-    /// input, the values of [`VALUES_SHAPE`] and the indices of `indices_shape`.
-    fn tensors_with_indices(operation: ReduceOperation, indices_shape: &[usize]) -> ReduceTensors {
+    fn tensors_with_indices(
+        operation: ReduceOperation,
+        indices_shape: &[usize],
+    ) -> Result<ReduceTensors, ReduceError> {
         let client = cubecl::test_device().client();
         ReduceTensors::with_indices(
             &client,
@@ -567,18 +329,38 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "accumulates values without their indices")]
-    fn indices_beside_a_sum_panic() {
-        tensors_with_indices(ReduceOperation::Sum, &VALUES_SHAPE);
+    fn indices_beside_a_sum_return_domain_error() {
+        let result = tensors_with_indices(ReduceOperation::Sum, &VALUES_SHAPE);
+        assert!(matches!(
+            result,
+            Err(ReduceError::IndicesUnsupported { operation: "Sum" })
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "the indices have the values' shape")]
-    fn indices_of_another_shape_panic() {
-        tensors_with_indices(ReduceOperation::ArgMax, &[1, 4]);
+    fn indices_of_another_shape_return_domain_error() {
+        let result = tensors_with_indices(ReduceOperation::ArgMax, &[1, 4]);
+        assert!(matches!(
+            result,
+            Err(ReduceError::MismatchIndicesShape { .. })
+        ));
     }
 
-    /// The bytes of a workspace's buffers that no test here launches with.
+    #[test]
+    fn zero_unbound_lanes_return_domain_error() {
+        let client = cubecl::test_device().client();
+        let result = ReduceTensors::unbound(
+            &client,
+            Geometry::row_major(&INPUT_SHAPE),
+            0,
+            zeros(&client, &VALUES_SHAPE),
+            1,
+            ReduceOperation::Sum,
+            ReduceElements::for_operation(ReduceOperation::Sum, F32, None),
+        );
+        assert!(matches!(result, Err(ReduceError::InvalidUnboundLaneCount)));
+    }
+
     fn workspace() -> ReduceWorkspace {
         let client = cubecl::test_device().client();
         ReduceWorkspace {
@@ -589,17 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn tensors_given_a_workspace_write_partials_to_it() {
+    fn tensors_given_a_workspace_record_capacity() {
         let tensors = ReduceTensors::zeros(&INPUT_SHAPE, 1, ReduceOperation::Sum);
         let given = tensors.with_workspace(workspace());
-        assert_eq!(given.problem().partials, Some(workspace().partials_in(F32)));
+        assert_eq!(
+            given.problem().workspace_capacity,
+            Some(workspace().capacity_in(F32))
+        );
     }
 
     #[test]
     fn an_unbound_input_states_its_own_alignment() {
         let tensors = ReduceTensors::unbound_zeros(&INPUT_SHAPE, 1, ReduceOperation::Sum);
         assert_eq!(
-            tensors.stated_problem().elem_alignments[0],
+            tensors.stated_problem().input_layout.elem_alignment,
             ElemAlignment::dense_rows(INPUT_SHAPE[1])
         );
     }
@@ -614,74 +399,9 @@ mod tests {
         );
     }
 
-    /// Why a launch the unit routine prepared binds its operands.
-    const BINDS: &str = "a routine's launch binds what it prepared";
-
-    /// A sum of rows across the contiguous axis, and what the unit routine prepares for it.
-    fn across() -> (
-        ReduceTensors,
-        ReduceBlueprint<UnitDirectReduceMicrokernel>,
-        Grid,
-    ) {
-        let tensors = ReduceTensors::zeros(&[300, 64], 0, ReduceOperation::Sum);
-        let hw = Hardware::from_client(tensors.client());
-        let (blueprint, grid) =
-            UnitDirectReduceRoutine::prepare_first_served(&hw, tensors.problem())
-                .expect("the unit routine serves every problem");
-        (tensors, blueprint, grid)
-    }
-
     #[test]
-    fn buffers_are_bound_at_the_blueprints_lanes() {
-        let (tensors, blueprint, grid) = across();
-        let (_, binding) = tensors.bind(&blueprint, &grid).expect(BINDS);
-        assert_eq!(
-            [binding.input.vector_size(), binding.out.vector_size()],
-            [blueprint.lane_count; 2]
-        );
-    }
-
-    #[test]
-    fn an_output_alone_is_bound_at_the_blueprints_lanes() {
-        let (tensors, blueprint, grid) = across();
-        let (_, out) = tensors.bind_out(&blueprint, &grid).expect(BINDS);
-        assert_eq!(out.vector_size(), blueprint.lane_count);
-    }
-
-    #[test]
-    fn a_binding_is_made_into_what_its_operands_are() {
-        let (tensors, blueprint, grid) = across();
-        let lanes = |operand: Bound| operand.vector_size();
-        let (_, binding) = tensors.bind(&blueprint, &grid).expect(BINDS);
-        let made = bound_as(binding, lanes, lanes);
-        assert_eq!([made.input, made.out], [blueprint.lane_count; 2]);
-    }
-
-    /// A buffer of the output's shape bound at one lane, whatever the output's are.
-    #[test]
-    fn a_buffer_is_bound_at_the_lanes_it_is_given() {
-        let (tensors, blueprint, grid) = across();
-        let (launcher, _) = tensors.bind(&blueprint, &grid).expect(BINDS);
-        let bound = bound_at(
-            &launcher,
-            tensors.problem(),
-            tensors.out.clone(),
-            SLOTS,
-            F32,
-            1,
-        )
-        .expect(BINDS);
-        assert_eq!(bound.vector_size(), 1);
-    }
-
-    #[test]
-    fn an_unbound_input_is_handed_its_geometry() {
-        let tensors = ReduceTensors::unbound_zeros(&INPUT_SHAPE, 1, ReduceOperation::Sum);
-        let hw = Hardware::from_client(tensors.client());
-        let (blueprint, grid) =
-            UnitDirectReduceRoutine::prepare_first_served(&hw, tensors.problem())
-                .expect("the unit routine serves every problem");
-        let (_, binding) = tensors.bind(&blueprint, &grid).expect(BINDS);
-        assert_eq!(binding.input.geometry.shape(), INPUT_SHAPE);
+    fn empty_output_is_reported() {
+        let tensors = ReduceTensors::zeros(&[0, 8], 1, ReduceOperation::Sum);
+        assert!(tensors.is_empty());
     }
 }

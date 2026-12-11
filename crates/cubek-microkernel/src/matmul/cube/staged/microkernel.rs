@@ -9,8 +9,8 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::ops::matmul::Side;
 use cubecl::tile::stage::{
-    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, Role, StagedOperands, StepContractor,
-    StepContractorExpand,
+    AsyncStage, AsyncStageExpand, OperandPair, Pipelining, RingRoom, Role, StagedOperands,
+    StepContractor, StepContractorExpand,
 };
 use cubecl::tile::{
     Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
@@ -36,6 +36,9 @@ pub struct CubeStagedWalk {
     pub rows_along: PlaneFragmentRowsAlong,
     /// The dimension the contraction sums its inputs along, which their stages are laid out by.
     pub contracted: Dimension,
+    /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
+    /// in it ([`CubeStagedMicrokernel::room`](super::CubeStagedMicrokernel::room)).
+    pub room: RingRoom,
 }
 
 impl CubeStagedWalk {
@@ -177,6 +180,7 @@ impl CubeStagedWalk {
             walk.contracted,
             storage,
             walk.pipelining,
+            comptime!(Some(walk.room)),
             walk.decoded(),
         );
 
@@ -366,6 +370,9 @@ impl CubeStagedWalk {
 ///
 /// # Assumptions
 ///
+/// - `walk.room` counts each slot at no fewer bytes than its stages declare and gives the ring no
+///   more shared memory than the cube leaves it beside what it holds while the stages are live.
+///
 /// Under [`CubeStagedDrain::Merged`]:
 /// - no plane is set aside to fill (`walk.filling_planes` is 0), and the store is
 ///   [`CubeStagedStore::Fragments`];
@@ -409,6 +416,11 @@ pub fn cube_staged_microkernel<EA: Numeric, D: ServedDestination>(
 /// `sum += a · b` over `run`, a run of `K` of the box `over`, whose sum is already open: every
 /// plane fills the stages a step of `K` at a time and contracts its tile out of each with the plane
 /// microkernel, and nothing drains.
+///
+/// # Assumptions
+///
+/// - `walk.room` counts each slot at no fewer bytes than its stages declare and gives the ring no
+///   more shared memory than the cube leaves it beside what it holds while the stages are live.
 #[cube]
 pub fn cube_staged_sum_microkernel(
     run: Walk,
@@ -426,6 +438,7 @@ pub fn cube_staged_sum_microkernel(
         walk.contracted,
         storage,
         walk.pipelining,
+        comptime!(Some(walk.room)),
         walk.decoded(),
     );
 

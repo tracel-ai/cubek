@@ -14,7 +14,7 @@ use cubek_microkernel::swiglu::{D, H, R, SwigluPartitioning, SwigluWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-use super::RowBatch;
+use crate::launch::RowBatch;
 
 /// A SwiGLU microkernel ready to launch over `rows` fused rows.
 #[derive(Debug, Clone, Copy)]

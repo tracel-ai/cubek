@@ -246,6 +246,7 @@ impl CubeShuffleMatmulRoutine {
         packing: &Packing,
         settings: &CubeShuffleMatmulRoutineSettings,
     ) -> Result<(CubeShuffleMatmulRoutineBlueprint, Grid), Decline> {
+        problem.check_outer_scales()?;
         // The problem its microkernel plans on, every packed input read as it reads it.
         let stated = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?.work_item();
         let planning = CubeShuffleMicrokernel::best(hw, &stated, &settings.microkernel)?;

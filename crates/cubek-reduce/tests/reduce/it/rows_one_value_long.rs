@@ -14,7 +14,7 @@ pub fn a_mean_over_rows_one_value_long() {
     ReduceScopeChecker.check([TestCase::new::<f32>(
         Shape::new([128, 1, 1]),
         Strides::new(&[1, 1, 1]),
-        Some(2),
+        2,
         RULE,
     )
     .reduced_by(Op::Mean)]);

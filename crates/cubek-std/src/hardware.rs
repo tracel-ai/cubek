@@ -686,6 +686,7 @@ mod tests {
             min_tensor_cores_dim: None,
             max_vector_size: 4,
             cube_mma_reserved_shared_memory: 0,
+            max_unit_register_count: None,
         };
         let identity = DeviceIdentity {
             name: "fixture".into(),

@@ -39,8 +39,10 @@ pub struct CubeStagedConvSettings {
     /// Rows of the instruction: the largest the device offers of exactly this many.
     pub rows: NonZeroUsize,
     /// Planes a cube holds along the across dimension, each a row group of its own over the one
-    /// stage of the rhs the cube's planes share. The across dimension is the last free dimension
-    /// before the rows and columns, so in a 1D forward it is the batch.
+    /// stage of the rhs the cube's planes share, or over a stage of its own where the rhs lies
+    /// along that dimension too (the groups of a flattened grouped convolution). The across
+    /// dimension is the last free dimension before the rows and columns, so in a 1D forward it is
+    /// the batch.
     pub across: NonZeroUsize,
     /// Instruction steps of the contraction one stage holds at most: fewer where the problem has
     /// fewer, no divisor of its walk reaches this far, or the shared memory a cube holds is short.
@@ -56,9 +58,13 @@ impl CubeStagedConvSettings {
     /// An instruction of `rows` rows over the grid of `fragments` a plane and `planes`
     /// planes a cube, reading vectors.
     ///
+    /// # Assumptions
+    ///
+    /// `rows` is at least 1, and so is every count of `fragments` and `planes`.
+    ///
     /// # Panics
     ///
-    /// On a count of zero.
+    /// On a count of zero, against the assumption.
     pub const fn new(
         rows: usize,
         fragments: PlaneFragmentMicrokernelSettings,
@@ -83,9 +89,13 @@ impl CubeStagedConvSettings {
     /// These settings with `planes` planes along the across dimension, a cube then covering that
     /// many of its positions with each weight stage.
     ///
+    /// # Assumptions
+    ///
+    /// `planes` is at least 1.
+    ///
     /// # Panics
     ///
-    /// On a count of zero.
+    /// On a count of zero, against the assumption.
     pub const fn across(mut self, planes: usize) -> Self {
         self.across = NonZeroUsize::new(planes).expect("a cube holds a plane across");
         self
@@ -114,7 +124,9 @@ impl CubeStagedConvSettings {
     pub fn planes(&self) -> usize {
         self.microkernel.planes.count() * self.across.get()
     }
+}
 
+impl CubeStagedConvSettings {
     /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
     /// plane holds.
     ///
@@ -122,7 +134,7 @@ impl CubeStagedConvSettings {
     ///
     /// [`ConvDecline::WgmmaUnserved`], [`ConvDecline::InstructionUnoffered`] and
     /// [`ConvDecline::RowsNotPicked`].
-    pub fn plane(
+    pub(crate) fn plane(
         &self,
         hw: &Hardware,
         problem: &ConvProblem,

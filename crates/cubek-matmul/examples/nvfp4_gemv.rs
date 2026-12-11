@@ -319,7 +319,7 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     let mut out: Vec<(String, Launch<'a>)> = Vec::new();
     let plane_settings = match std::env::var("NVFP4_EXPLORE").as_deref() {
         Ok("planes") => explored_planes(),
-        _ => PlaneShuffleMatmulRoutine::packed_settings(),
+        _ => PlaneShuffleMatmulRoutine::packed_settings(hw),
     };
     for settings in plane_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {

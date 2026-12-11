@@ -20,8 +20,9 @@ mod base {
     use cubecl::tile::{Scratch, StageStorage};
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
-        CubeStagedFill, CubeStagedFillingDecline, CubeStagedMicrokernelSettings, CubeStagedStore,
-        CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+        CubeStagedBoxDecline, CubeStagedFill, CubeStagedFillingDecline,
+        CubeStagedMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
+        CubeStagedTmaStoreDecline,
     };
     use cubek_microkernel::matmul::plane::{
         PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
@@ -30,11 +31,11 @@ mod base {
         MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
         MatmulWorkItem,
     };
-    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread, Packing};
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
     use cubek_std::layout::{BindingOrder, tile_order};
     use cubek_std::matmul_dimensions::{K, M, N};
-    use cubek_std::microkernel::{Microkernel, StageLayout};
+    use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
     use cubek_std::routine::{Grid, Routine};
     use cubek_std::{Hardware, devices};
 
@@ -207,10 +208,53 @@ mod base {
             &work_item_of(&col_rhs()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert!(small_grid.shared_memory < 2 * stage, "{small_grid:?}");
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
+    }
+
+    /// Over a stack whose outer scales are one a row of each slab, every packed setting that
+    /// prepares more than one stage in flight under per-row scales declines, and every other
+    /// prepares or declines as it does there.
+    #[test]
+    fn a_ring_declines_a_stack_scaled_by_slab_row() {
+        let hw = offering(devices::strix_halo());
+        let settings = [
+            CubeStagedMatmulRoutine.packed_settings(&hw),
+            CubeStagedMatmulRoutine.packed_group_settings(),
+        ]
+        .concat();
+        let prepared = |spread| {
+            prepared_by::<CubeStagedMatmulRoutine>(
+                &hw,
+                &MatmulRoutineProblem::routed_over_row_scaled_stack(spread),
+                settings.clone(),
+            )
+        };
+        let by_slab_row = prepared(OuterScaleSpread::PerSlabRow);
+        let by_row = prepared(OuterScaleSpread::PerRow);
+        let ring = |row: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>| {
+            row.as_ref()
+                .is_ok_and(|(blueprint, _)| blueprint.microkernel.pipelining.stage_count() > 1)
+        };
+        for ((name, slab_row), (_, row)) in by_slab_row.iter().zip(&by_row) {
+            let expected = match ring(row) {
+                true => Some(&CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING),
+                false => row.as_ref().err(),
+            };
+            assert_eq!(slab_row.as_ref().err(), expected, "{name}");
+        }
+        assert!(
+            by_row.iter().any(|(_, row)| ring(row)),
+            "no ring among the packed settings"
+        );
+        assert!(
+            by_slab_row.iter().any(|(_, slab_row)| slab_row.is_ok()),
+            "no packed setting serves a stack scaled by slab row"
+        );
     }
 
     /// A setting settles to one launch at an anchored row count and at a row count the key
@@ -230,6 +274,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let ranked = |problem: &MatmulRoutineProblem,
                       settings: &CubeStagedMatmulRoutineSettings| {
@@ -544,6 +589,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         })
     }
 
@@ -642,7 +688,9 @@ mod base {
             &work_item_of(&problem),
             &single.shared_memory,
             single.microkernel.plane.orders,
-            single.microkernel.fill.engine,
+            single.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| single.microkernel.fill.engine_of(fill),
         );
         assert_eq!(double_grid.shared_memory - single_grid.shared_memory, stage);
         assert_eq!(double.microkernel.pipelining, Pipelining::DOUBLE);
@@ -677,6 +725,27 @@ mod base {
         Hardware::new(hw.properties.clone(), &TargetProperties { mma })
     }
 
+    /// An `f16` activation of 200 rows against an NVFP4 weight of 288 columns, over 512 of `K`:
+    /// rows and columns no box divides.
+    fn against_an_nvfp4_weight() -> MatmulRoutineProblem {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        MatmulRoutineProblem::packed(
+            200,
+            288,
+            512,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        )
+    }
+
     /// The boxes staging a packed rhs as it is stored, its planes decoding it as each fragment
     /// loads, are listed where a plane decodes each code once: on RDNA4, whose lane map holds each
     /// cell of a fragment in one unit, the cube staged routine and the hypercube both prepare the
@@ -689,29 +758,10 @@ mod base {
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
         };
         use cubecl::ir::amd::AmdWmma;
-        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
 
-        let scheme = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1)).with_levels([
-            BlockScale::per_block(vec![16, 1], ScaleDtype::UE4M3),
-            BlockScale::per_tensor(ScaleDtype::F32),
-        ]);
-        let weight = Packing {
-            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
-            scheme,
-        };
-        let problem = MatmulRoutineProblem::packed(
-            200,
-            288,
-            512,
-            F16,
-            MatmulOperands {
-                lhs: None,
-                rhs: Some(weight),
-                out: None,
-            },
-        );
+        let problem = against_an_nvfp4_weight();
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
             .into_iter()
             .chain(CubeStagedMatmulRoutine::STORED_TALL);
@@ -749,6 +799,93 @@ mod base {
                 "{settings}"
             );
         }
+    }
+
+    /// The tall box's blueprint against [`against_an_nvfp4_weight`] on RDNA4, which stages the
+    /// weight as it is stored and decodes it as each fragment loads, and its estimate.
+    fn tall_box_decoding_at_its_fragments() -> (
+        MatmulRoutineProblem,
+        CubeStagedMatmulRoutineBlueprint,
+        KernelEstimate,
+    ) {
+        use cubecl::ir::amd::AmdWmma;
+
+        let problem = against_an_nvfp4_weight();
+        let tall =
+            CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
+        let (blueprint, grid) =
+            CubeStagedMatmulRoutine::prepare(&rocm_rdna(AmdWmma::Rdna4), &problem, &tall)
+                .expect("RDNA4 runs the tall box");
+        let mut estimate = KernelEstimate::from(&grid);
+        CubeStagedMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+        (problem, blueprint, estimate)
+    }
+
+    /// Bytes of the lhs `blueprint`'s cube stages over `k`, at the activation's two bytes a value:
+    /// none where its planes read it where it lies.
+    fn staged_lhs_bytes(blueprint: &CubeStagedMatmulRoutineBlueprint, k: u64) -> u64 {
+        match blueprint.microkernel.stages(MatmulOperand::Lhs) {
+            true => blueprint.partitioning.rows() * k * F16.size() as u64,
+            false => 0,
+        }
+    }
+
+    /// A packed rhs staged as it is stored, its planes decoding each fragment as it loads, is
+    /// estimated as the units decoding it: its staging states the decode as what they compute
+    /// before contracting.
+    #[test]
+    fn a_packed_rhs_its_planes_decode_is_estimated_as_decoded() {
+        let (_, _, estimate) = tall_box_decoding_at_its_fragments();
+        let staging = estimate.staging.expect("a staged estimate");
+        assert_eq!(staging.fill, MoveFill::Decoded { value_bits: 4 });
+    }
+
+    /// In a walk the units fill, every plane along `M` reads a packed rhs it decodes as each
+    /// fragment loads at the activation's two bytes a value, though the stage holds its words.
+    #[test]
+    fn a_packed_rhs_its_planes_decode_is_read_at_the_element_it_decodes_into() {
+        let (problem, blueprint, estimate) = tall_box_decoding_at_its_fragments();
+        let staging = estimate.staging.expect("a staged estimate");
+        let microkernel = &blueprint.microkernel;
+        let k = problem.k as u64;
+        let lhs = staged_lhs_bytes(&blueprint, k);
+        let rhs_decoded = blueprint.partitioning.columns() * k * F16.size() as u64;
+        let along_m = microkernel.planes.along_m.get() as u64;
+        let along_n = microkernel.planes.along_n.get() as u64;
+        assert!(staging.filled_by_units());
+        assert_eq!(staging.shared_reads, along_n * lhs + along_m * rhs_decoded);
+        assert!(
+            staging.shared_writes < lhs + rhs_decoded,
+            "the stage holds the words"
+        );
+    }
+
+    /// A walk an engine fills reads a packed rhs its planes decode as its stages hold it, its
+    /// words, whatever they decode: the decoded reads are measured where the units fill alone.
+    #[test]
+    fn an_engine_filled_walk_reads_a_packed_rhs_as_its_stages_hold_it() {
+        let (problem, blueprint, mut estimate) = tall_box_decoding_at_its_fragments();
+        let k = problem.k as u64;
+        let (rows, columns) = (
+            blueprint.partitioning.rows(),
+            blueprint.partitioning.columns(),
+        );
+        let boxes = MatmulOperands {
+            lhs: rows * k,
+            rhs: columns * k,
+            out: rows * columns,
+        };
+        estimate.staging.as_mut().expect("a staged estimate").engine = CopyEngine::Tma;
+        blueprint
+            .microkernel
+            .count_shared(&work_item_of(&problem), boxes, &mut estimate);
+        let staging = estimate.staging.expect("a staged estimate");
+        let microkernel = &blueprint.microkernel;
+        let lhs = staged_lhs_bytes(&blueprint, k);
+        let rhs_words = staging.shared_writes - lhs;
+        let along_m = microkernel.planes.along_m.get() as u64;
+        let along_n = microkernel.planes.along_n.get() as u64;
+        assert_eq!(staging.shared_reads, along_n * lhs + along_m * rhs_words);
     }
 
     /// The TMA engine stores a box wherever a descriptor addresses the output, each cube writing
@@ -826,10 +963,221 @@ mod base {
             &aligned,
             &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
+        assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
+    }
+
+    /// A box a destination takes out of shared memory is checked as a box that drains whole and
+    /// never as one a descriptor stores: an output whose rows no descriptor addresses prepares,
+    /// where the TMA store refuses it, and planes splitting `K` still decline.
+    #[test]
+    fn prepare_for_region_skips_the_descriptor_checks() {
+        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let stored =
+            |settings: CubeStagedMatmulRoutineSettings| CubeStagedTmaStoredMatmulRoutineSettings {
+                microkernel: settings.microkernel,
+                filling_planes: 0,
+                cube_order: settings.cube_order,
+            };
+        let settings = stored(default_with(|microkernel| {
+            microkernel.pipelining = Pipelining::DOUBLE
+        }));
+        // Rows of 60 halves are 120 bytes, which no descriptor addresses.
+        let misaligned = col_rhs_of(256, 60, 64);
         assert_eq!(
-            split.err(),
-            Some(CubeStagedTmaStoreDecline::SplitAlongK.into())
+            CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &misaligned, &settings).err(),
+            Some(CubeStagedTmaStoreDecline::Misaligned.into())
         );
+        let (blueprint, _) =
+            CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &misaligned, &settings)
+                .expect("a box a destination takes is not stored by a descriptor");
+        assert_eq!(blueprint.microkernel.store, CubeStagedStore::Tma);
+
+        let split = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+            &hw,
+            &col_rhs_of(256, 512, 64),
+            &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
+        );
+        assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
+    }
+
+    /// On a device with no bulk tensor copy the region path, which the TMA engine fills, is
+    /// Unsupported, never Broken.
+    #[test]
+    fn prepare_for_region_without_bulk_tensor_copy_is_unsupported() {
+        let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let settings = CubeStagedTmaStoredMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 0,
+            cube_order: CubeOrder::default(),
+        };
+        let decline = CubeStagedTmaStoredMatmulRoutine::prepare_for_region(
+            &hw,
+            &col_rhs_of(256, 512, 64),
+            &settings,
+        )
+        .expect_err("no bulk tensor copy fills the stages");
+        assert!(!decline.is_broken(), "{decline:?}");
+    }
+
+    /// A weight whose roles lie in pairs, its strips of every role side by side, lands both roles
+    /// of a box's columns in one box where the weight is stored in tiles; stored in rows, its
+    /// roles lie apart, a gate then an up, and no setting lands them.
+    #[test]
+    fn a_region_apart_from_whole_strips_is_unsupported() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let laid = |tiled: bool| paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled);
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+        let in_tiles: Vec<_> = settings
+            .iter()
+            .map(|settings| {
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(true), settings)
+            })
+            .collect();
+        assert!(
+            in_tiles.iter().any(Result::is_ok),
+            "no setting lands a weight in pairs stored in tiles: {in_tiles:?}"
+        );
+        for settings in &settings {
+            assert_eq!(
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &laid(false), settings)
+                    .err(),
+                Some(CubeStagedTmaDecline::RolesApart.into()),
+                "{settings}"
+            );
+        }
+    }
+
+    /// Planes along the columns that are not a whole number of the roles would put both roles in
+    /// one plane: a region of a weight in pairs over planes laid `(2, 1)` or `(1, 1)` is
+    /// Unsupported, naming it, before any plane is counted in the roles.
+    #[test]
+    fn a_region_over_planes_holding_both_roles_is_unsupported() {
+        use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let problem = paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true);
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        let settings = settings.first().expect("a block-scaled setting");
+        for (along_m, along_n) in [(2, 1), (1, 1)] {
+            let mut settings = *settings;
+            settings.microkernel.planes = MatmulPlaneLayout::new(along_m, along_n);
+            let decline =
+                CubeStagedTmaStoredMatmulRoutine::prepare_for_region(&hw, &problem, &settings)
+                    .expect_err("one plane would hold both roles");
+            assert_eq!(
+                decline,
+                CubeStagedBoxDecline::RolesInOnePlane.into(),
+                "({along_m}, {along_n})"
+            );
+        }
+    }
+
+    /// The plain product over a weight laid in pairs reads one role's columns a stage, a box
+    /// landing them from inside the role they lie in: some setting lands a role of 512 columns,
+    /// each cube's columns dividing it, and a role of 24, whose columns most cubes' straddle, is
+    /// landed only by a cube whose columns divide it and refused by every other rather than
+    /// misread.
+    #[test]
+    fn a_plain_product_over_a_weight_in_pairs_lands_inside_one_role() {
+        use cubek_std::layout::ColumnRoles;
+        use cubek_std::matmul_dimensions::N;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let plain = |role: usize| MatmulRoutineProblem {
+            n: 2 * role,
+            roles: ColumnRoles::Single,
+            ..paired_w4a4(&hw, 512, 2 * role, 5120, true)
+        };
+        let settings = CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+        let prepared = |role: usize| -> Vec<_> {
+            settings
+                .iter()
+                .map(|settings| {
+                    CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &plain(role), settings)
+                })
+                .collect()
+        };
+        let whole = prepared(512);
+        assert!(
+            whole.iter().any(Result::is_ok),
+            "no setting lands a role of 512 columns: {whole:?}"
+        );
+        let straddled = prepared(24);
+        for (settings, prepared) in settings.iter().zip(&straddled) {
+            match prepared {
+                Ok((blueprint, _)) => assert!(
+                    24usize.is_multiple_of(blueprint.partitioning.cube_space().extent(N)),
+                    "{settings} lands a stage straddling two roles"
+                ),
+                Err(decline) => assert!(!decline.is_broken(), "{settings}: {decline:?}"),
+            }
+        }
+        assert!(
+            straddled.iter().any(|prepared| prepared.as_ref().err()
+                == Some(&CubeStagedTmaDecline::RolesApart.into())),
+            "no setting refuses a stage straddling two roles: {straddled:?}"
+        );
+    }
+
+    /// A W4A4 product of `rows` against an NVFP4 weight of `columns` in pairs over `k`, both
+    /// inputs in tile order, `128 x 8` tiles, the weight stated stored in them where `tiled`.
+    fn paired_w4a4(
+        hw: &Hardware,
+        rows: usize,
+        columns: usize,
+        k: usize,
+        tiled: bool,
+    ) -> MatmulRoutineProblem {
+        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_std::layout::ColumnRoles;
+
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let packing = |scheme: cubecl::quant::scheme::QuantScheme,
+                       dimensions: [cubecl::tile::Dimension; 2],
+                       order: TileOrder,
+                       across| Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions)
+                .and_then(|operand| {
+                    operand.in_tile_order(
+                        order,
+                        across,
+                        hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32)),
+                    )
+                })
+                .expect("NVFP4 reads in tile order"),
+            scheme,
+        };
+        let tile = Some(MatmulStoredTile {
+            rows: 8,
+            columns: 128,
+        });
+        MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: tile,
+                rhs: tile.filter(|_| tiled),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                rows,
+                columns,
+                k,
+                ElemType::Float(FloatKind::F16),
+                MatmulOperands {
+                    lhs: Some(packing(nvfp4_scheme(), [M, K], order, M)),
+                    rhs: Some(packing(
+                        tile_order::nvfp4_scheme(),
+                        [K, N],
+                        order.in_roles(ColumnRoles::Pairs),
+                        N,
+                    )),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs)
     }
 
     /// A dense `[k, 1]` rhs, a projection to one output, steps from each one-element row to the
@@ -1343,7 +1691,9 @@ mod base {
                     &work_item_of(&problem),
                     storage,
                     blueprint.microkernel.plane.orders,
-                    blueprint.microkernel.fill.engine,
+                    blueprint.microkernel.reads,
+                    MatmulOperands::all(None),
+                    |fill| blueprint.microkernel.fill.engine_of(fill),
                 )
             };
             assert_eq!(bytes(&tiled(RowChunks::Padded)), 12288 + (128 + 256) * 16);
@@ -1387,7 +1737,9 @@ mod base {
             &work_item_of(&problem()),
             &blueprint.shared_memory,
             blueprint.microkernel.plane.orders,
-            blueprint.microkernel.fill.engine,
+            blueprint.microkernel.reads,
+            MatmulOperands::all(None),
+            |fill| blueprint.microkernel.fill.engine_of(fill),
         );
         assert_eq!(bytes, 12288);
     }
@@ -1573,12 +1925,10 @@ mod base {
         }
     }
 
-    /// NVFP4 laid block by block keeps its scales in tiles across its rows, which the units copying
-    /// the block-scaled instruction's scale words do not bind them from: every setting that would
-    /// have them copy words declines it, rather than read another row's scales. Only the TMA engine
-    /// lands words in tiles, and it lands no tile laid block by block.
+    /// `MatmulRoutineProblem::block_scales_for` declines multi-row tiled scales (`BlockByBlock`)
+    /// off TMA so copy-engine / unit staging never corrupts scales.
     #[test]
-    fn scale_words_are_declined_over_scales_in_tiles() {
+    fn scale_words_are_declined_over_block_by_block_scales_in_tiles() {
         use crate::kernels::MATMUL_SCALE_WORDS_IN_TILES;
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
@@ -1603,24 +1953,71 @@ mod base {
         let problem =
             MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
         assert_eq!(
-            problem.check_block_scales(BlockScales::Words, false),
+            problem.block_scales_for(BlockScales::Words, false),
             Err(MATMUL_SCALE_WORDS_IN_TILES)
         );
-        assert_eq!(problem.check_block_scales(BlockScales::Words, true), Ok(()));
-        assert_eq!(
-            problem.check_block_scales(BlockScales::Fields, false),
-            Ok(())
-        );
-        let declines: Vec<_> = block_scaled_prepared(&hw, &problem)
-            .into_iter()
-            .map(|(_, prepared)| prepared)
-            .collect();
-        assert!(declines.iter().all(Result::is_err));
+        assert!(problem.block_scales_for(BlockScales::Fields, false).is_ok());
+        assert!(problem.block_scales_for(BlockScales::Words, true).is_ok());
+        let mut no_tma = hw.clone();
+        std::sync::Arc::make_mut(&mut no_tma.properties)
+            .features
+            .tma
+            .clear();
         assert!(
-            declines
-                .iter()
-                .any(|decline| decline.as_ref().err() == Some(&MATMUL_SCALE_WORDS_IN_TILES)),
-            "a setting taking scale words declines them in tiles"
+            CubeStagedMatmulRoutine
+                .block_scaled_settings(&hw)
+                .into_iter()
+                .all(|settings| {
+                    CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err()
+                        == Some(MATMUL_SCALE_WORDS_IN_TILES)
+                }),
+            "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
+        );
+    }
+
+    /// Single-row tiled scales (`RowByRow`) bind as `BlockScales::Fields` off TMA so
+    /// `planes_along_k > 1` settings prepare cleanly.
+    #[test]
+    fn row_by_row_tiled_scales_prepare_off_tma_as_fields() {
+        use cubek_std::NVFP4_FORM;
+        use cubek_std::layout::stored::BlockScales;
+        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+        let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 row-by-row tile order");
+        let mut row_rhs = row_inputs.rhs.expect("the weight is packed");
+        row_rhs.operand = row_rhs
+            .operand
+            .in_tile_order(row_order, N, 4)
+            .expect("row-by-row tile order is read");
+        row_inputs.rhs = Some(row_rhs);
+        let row_problem = MatmulRoutineProblem::packed(
+            8,
+            5120,
+            4096,
+            ElemType::Float(FloatKind::BF16),
+            row_inputs,
+        );
+        assert_eq!(
+            row_problem
+                .block_scales_for(BlockScales::Words, false)
+                .map(|s| (s.lhs, s.rhs)),
+            Ok((BlockScales::Words, BlockScales::Fields))
+        );
+        let planes_k_prepared: Vec<_> = block_scaled_prepared(&rtx, &row_problem)
+            .into_iter()
+            .filter(|(_, prepared)| {
+                prepared
+                    .as_ref()
+                    .is_ok_and(|(bp, _)| bp.microkernel.planes_along_k.get() > 1)
+            })
+            .collect();
+        assert!(
+            !planes_k_prepared.is_empty(),
+            "RowByRow tiled NVFP4 should prepare planes_along_k > 1 settings via copy-engine fields"
         );
     }
 
@@ -2239,5 +2636,63 @@ mod base {
             }
             assert!(past_columns > 0, "no box reaches past {n} columns");
         }
+    }
+
+    /// An NVFP4 weight of `n` columns and `k` rows against an `f16` activation of `m` rows.
+    fn nvfp4_weight(m: usize, n: usize, k: usize) -> MatmulRoutineProblem {
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        MatmulRoutineProblem::packed(
+            m,
+            n,
+            k,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        )
+    }
+
+    /// Against an NVFP4 weight it decodes into its stages, the four by four box on two by two
+    /// planes, two stages in flight on a device of 64 KiB, waits in two slots of 24 KiB at two
+    /// steps a stage, and in registers behind one slot of 48 KiB at four, whose two slots do not
+    /// fit: the ring its estimate counts, laid out in the room its prepare counted the cube's
+    /// shared memory in, which is every byte of it.
+    #[test]
+    fn a_decoding_ring_waits_in_slots_where_they_fit_and_in_registers_where_not() {
+        let hw = offering(devices::strix_halo());
+        let problem = nvfp4_weight(512, 256, 4096);
+        let item = work_item_of(&problem);
+        let listed = CubeStagedMatmulRoutine.packed_settings(&hw);
+        let ring = |steps: usize| {
+            let name = format!(
+                "cube-staged-matmul units=4x4x1 planes=2x2 scratch=none stages_in_flight=2 \
+                 stage_steps={steps}"
+            );
+            let settings = listed
+                .iter()
+                .find(|settings| settings.to_string() == name)
+                .unwrap_or_else(|| panic!("{name} should be listed"));
+            let (blueprint, grid) = CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
+                .unwrap_or_else(|decline| panic!("{name} should prepare: {decline:?}"));
+            let microkernel = &blueprint.microkernel;
+            let room = microkernel
+                .room
+                .expect("a prepared microkernel is resolved");
+            let ring = microkernel.estimated_ring(&item, &blueprint.partitioning.stage());
+            assert_eq!(
+                grid.shared_memory,
+                ring.slot_count * room.stage_bytes,
+                "{name}"
+            );
+            (ring.slot_count, ring.held, room.stage_bytes)
+        };
+        assert_eq!(ring(2), (2, false, 24 * 1024));
+        assert_eq!(ring(4), (1, true, 48 * 1024));
     }
 }

@@ -308,7 +308,7 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                 problem,
                 [
                     PlaneShuffleMatmulRoutine::settings(hw),
-                    packed(any_packed, PlaneShuffleMatmulRoutine::packed_settings()),
+                    packed(any_packed, PlaneShuffleMatmulRoutine::packed_settings(hw)),
                 ],
             ),
         ),
@@ -396,6 +396,10 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
                     packed(
                         any_packed,
                         HypercubeLastArrivalMatmulRoutine.packed_settings(hw),
+                    ),
+                    packed(
+                        any_packed,
+                        HypercubeLastArrivalMatmulRoutine.block_scaled_settings(hw),
                     ),
                 ],
             ),

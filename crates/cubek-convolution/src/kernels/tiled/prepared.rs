@@ -1,6 +1,5 @@
-use crate::kernels::tiled::{ConvCoverage, ConvProblem, TileConvBlueprint};
+use crate::kernels::tiled::{ConvCoverage, ConvProblem, CubeStagedConvBlueprint};
 use cubecl::CubeDim;
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
 
 /// The launch a [`CubeStagedConvCandidate`](crate::kernels::tiled::CubeStagedConvCandidate)
 /// prepares for a key: how its boxes lie over the problem, the cube it launches, and what it
@@ -8,13 +7,14 @@ use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
 ///
 /// # Guarantees
 ///
-/// Two prepared launches are equal exactly where they compile one kernel and launch it in one
-/// cube, however their boxes lie over the problem.
+/// Two launches prepared for one key are equal exactly where they compile one kernel and launch it
+/// in one cube, however their boxes lie over the problem. Launches prepared for keys that differ
+/// only in the bias compare equal, though they compile with and without the bias operand.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvPrepared {
     /// The blueprint and the cube: the cube is kept out of a blueprint, and two settings preparing
     /// one blueprint can still launch different cubes.
-    compiled: (TileConvBlueprint<CubeStagedMicrokernel>, CubeDim),
+    compiled: (CubeStagedConvBlueprint, CubeDim),
     coverage: ConvCoverage,
 }
 
@@ -34,11 +34,11 @@ impl CubeStagedConvPrepared {
     /// The launch of `blueprint` in cubes of `cube_dim` over `problem`.
     pub(crate) fn new(
         problem: &ConvProblem,
-        blueprint: TileConvBlueprint<CubeStagedMicrokernel>,
+        blueprint: CubeStagedConvBlueprint,
         cube_dim: CubeDim,
     ) -> Self {
         Self {
-            coverage: blueprint.partitioning.coverage(problem),
+            coverage: blueprint.placement.partitioning.coverage(problem),
             compiled: (blueprint, cube_dim),
         }
     }

@@ -368,6 +368,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F16),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         });
         for hw in fixtures() {
             let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(
@@ -429,6 +430,7 @@ mod tests {
                             elem: f16,
                             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
                             rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
+                            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
                         });
                         let prepared =
                             UnitRegistersMatmulRoutine::prepare(&hw, &problem, &settings);
@@ -499,6 +501,7 @@ mod tests {
             elem: ElemType::Float(FloatKind::F32),
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         });
         let settings = UnitRegistersMatmulRoutineSettings::cpu_col_rhs(&hw);
         let (blueprint, _) = UnitRegistersMatmulRoutine::prepare(&hw, &col_weight, &settings)

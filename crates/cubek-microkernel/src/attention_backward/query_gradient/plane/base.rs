@@ -118,7 +118,7 @@ impl PlaneQueryGradientMicrokernel {
     }
 
     /// The score's grid below the walker's level of planes, `planes` its counts
-    /// ([`tile_levels`](PlaneFragmentMicrokernel::tile_levels)).
+    /// (`tile_levels`).
     pub fn score_levels(&self, planes: &[(Dimension, usize)]) -> Vec<Level> {
         self.score.tile_levels(planes)
     }

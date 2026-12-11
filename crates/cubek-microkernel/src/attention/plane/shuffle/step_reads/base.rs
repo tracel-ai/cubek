@@ -19,18 +19,32 @@ pub struct StepWalk {
 }
 
 /// The lines a step's teams load from one operand, keys or values: the unit's lines of each of
-/// its team's keys of `step`, every load issued before any is used. A key past the attended ones
-/// reads nothing, and neither does a line past `lines`.
+/// its team's keys of `step`, every load issued before any is used. Lines past `lines` always read
+/// zero; keys past `walk.attended` read zero when `checked`.
 #[cube]
 pub trait StepReads<N: Size>: CubeType + Sized {
     /// The element its lines arrive in: the operand's own, or what a packed one decodes to.
     type Element: Float;
 
+    /// Load this unit's lines for each key its team owns in `step`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `walk.team < walk.teams` and `walk.lane < walk.units_per_key`.
+    /// - When `!checked`, every key `step.origin(S) + c * walk.teams + walk.team` for
+    ///   `c in 0..walk.keys_in_flight` satisfies `< walk.attended` and lies in bounds of the
+    ///   underlying storage.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `walk.keys_in_flight * lines.div_ceil(walk.units_per_key)` vectors.
+    /// - Every line `>= lines` reads zero; when `checked`, every key `>= walk.attended` reads zero.
     fn load(
         &self,
         step: &Region,
         walk: &StepWalk,
         #[comptime] lines: usize,
+        #[comptime] checked: bool,
     ) -> Array<Vector<Self::Element, N>>;
 
     /// The one scale every line [`load`](Self::load) returns is multiplied by: the per-tensor

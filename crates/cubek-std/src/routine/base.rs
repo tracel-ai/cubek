@@ -17,12 +17,13 @@ pub const ROUTINE_LISTS_NO_SETTING: Decline = Decline::Unserved {
     why: "the routine lists no setting on this device",
 };
 
-/// The first of `attempts` that is `Ok`, the rest never run; where none is, the last decline, or
-/// `none` where there are no attempts.
+/// The first of `attempts` that is `Ok`, the rest never run; where any attempt returns
+/// [`Decline::Broken`], that decline is returned at once without trying later attempts; where none
+/// serves, the last decline, or `none` where there are no attempts.
 ///
 /// # Errors
 ///
-/// The last decline, or `none`.
+/// The first [`Decline::Broken`], else the last decline, or `none`.
 pub fn first_served<T>(
     attempts: impl IntoIterator<Item = Result<T, Decline>>,
     none: Decline,
@@ -39,7 +40,7 @@ pub fn first_served<T>(
 ///
 /// # Errors
 ///
-/// The last decline.
+/// The first [`Decline::Broken`], else the last decline.
 ///
 /// # Panics
 ///
@@ -51,8 +52,8 @@ pub fn first_served_on_floor<T>(
         .map_err(|declined| declined.expect("attempts that hold a floor are never empty"))
 }
 
-/// The one loop of both: the first attempt that serves, else the last decline, `None` where there
-/// were no attempts.
+/// The one loop of both: the first attempt that serves, stopping at once on [`Decline::Broken`],
+/// else the last decline, `None` where there were no attempts.
 fn first_serving<T>(
     attempts: impl IntoIterator<Item = Result<T, Decline>>,
 ) -> Result<T, Option<Decline>> {
@@ -60,6 +61,7 @@ fn first_serving<T>(
     for attempt in attempts {
         match attempt {
             Ok(served) => return Ok(served),
+            Err(broken) if broken.is_broken() => return Err(Some(broken)),
             Err(why) => declined = Some(why),
         }
     }
@@ -157,4 +159,22 @@ pub trait Routine {
 pub trait EstimatedProblem {
     /// What the problem asks for, whichever routine runs it.
     fn demand(&self) -> Work;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_served_propagates_broken_without_falling_back() {
+        let broken = Decline::Broken {
+            condition: "invariant holds",
+            cause: None,
+        };
+        let attempts = [Err(broken.clone()), Ok(42usize)];
+        assert_eq!(
+            first_served(attempts, ROUTINE_LISTS_NO_SETTING),
+            Err(broken)
+        );
+    }
 }

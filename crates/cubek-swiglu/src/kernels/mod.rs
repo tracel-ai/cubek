@@ -27,6 +27,7 @@
 mod blueprint;
 mod call;
 mod candidate;
+mod gated;
 mod key;
 mod launch;
 mod problem;
@@ -37,6 +38,7 @@ mod tensors;
 pub use blueprint::*;
 pub use call::*;
 pub use candidate::*;
+pub use gated::*;
 pub use key::*;
 pub use launch::*;
 pub use problem::*;

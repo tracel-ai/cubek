@@ -3,7 +3,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_unstaged_attention_partial_microkernel;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 use cubek_microkernel::split_keys_merge::hypercube::{
     HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
 };
@@ -69,6 +69,17 @@ pub fn hypercube_attention_arrival_kernel<
         &mask,
         visibility,
     );
+    let active_cubes = visible.active_cubes(
+        &first_step,
+        microkernel.cube.seq_q(),
+        microkernel.cube.region_keys(),
+        merge.cubes,
+    );
+    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
+    if cube_slot >= active_cubes {
+        terminate!();
+    }
+
     let steps = visible.steps(
         &first_step,
         microkernel.cube.seq_q(),
@@ -100,7 +111,15 @@ pub fn hypercube_attention_arrival_kernel<
     );
 
     hypercube_split_keys_merge_microkernel::<EA, EO, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, merge,
+        &slot_box,
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        arrivals,
+        active_cubes,
+        merge,
     );
 }
 
@@ -157,6 +176,17 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         &mask,
         visibility,
     );
+    let active_cubes = visible.active_cubes(
+        &first_step,
+        microkernel.cube.seq_q(),
+        microkernel.cube.region_keys(),
+        merge.cubes,
+    );
+    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
+    if cube_slot >= active_cubes {
+        terminate!();
+    }
+
     let steps = visible.steps(
         &first_step,
         microkernel.cube.seq_q(),
@@ -191,6 +221,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         out,
         ComptimeOption::new_None(),
         arrivals,
+        active_cubes,
         merge,
     );
 }

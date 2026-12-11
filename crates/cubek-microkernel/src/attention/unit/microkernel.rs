@@ -91,7 +91,7 @@ pub(crate) fn unit_attention_step<EA: Float>(
     }
 
     let correction = softmax.step(&score.mul(&key_scale), bias, scale);
-    sum.along(DV).rescale(&correction);
+    sum.along(DV).mul(&correction);
 
     // A tile's clone is a handle to the same cells: the shared microkernel adds into the sum
     // through it.

@@ -1,7 +1,6 @@
 use super::kernel::plane_shuffle_reduce_kernel;
 use crate::kernels::{
-    BATCH, ReduceBinding, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem,
-    each_microkernel_with, estimated_work, placed,
+    BATCH, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
@@ -20,7 +19,7 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 /// Every owner a plane of the launch, which reduces its rows with the plane microkernel; the
 /// launch groups `plane_count` of them in a cube along the innermost row dimension.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PlaneShuffleReduceRoutine;
+pub struct PlaneShuffleReduceRoutine;
 
 /// Its microkernel's settings, and how many of the launch's planes a cube holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,7 +50,7 @@ impl Routine for PlaneShuffleReduceRoutine {
 
     /// Four planes a cube by default, then one and eight.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        each_microkernel_with(
+        ReducePlanner::each_microkernel_with(
             PlaneShuffleReduceMicrokernel::settings(hw),
             PlaneShuffleReduceSettings::PLANE_COUNTS,
             |microkernel, plane_count| PlaneShuffleReduceSettings {
@@ -74,6 +73,7 @@ impl Routine for PlaneShuffleReduceRoutine {
         problem: &ReduceRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
         let (microkernel, lane_count) =
             best_microkernel!(PlaneShuffleReduceMicrokernel, hw, problem, settings);
         let microkernel = microkernel.across_rows(hw, lane_count, problem.row_count());
@@ -88,7 +88,7 @@ impl Routine for PlaneShuffleReduceRoutine {
             plane_width: microkernel.lanes() as u32,
             shared_memory: 0,
         };
-        let (partitioning, grid) = placed(hw, problem.space(), levels, cube)?;
+        let (partitioning, grid) = ReducePlanner::place(hw, problem.space(), levels, cube)?;
         Ok((
             ReduceBlueprint {
                 microkernel,
@@ -105,12 +105,26 @@ impl Routine for PlaneShuffleReduceRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let (item, planes) = estimated_work(problem, grid);
+        let (item, planes) = ReducePlanner::estimated_work(problem, grid);
         blueprint.microkernel.estimate(&item, &(), planes, estimate);
+        let cube_boxes = (planes.count * blueprint.microkernel.lines_across())
+            .min(problem.row_box_count_at_lane_count(blueprint.lane_count))
+            .max(1);
+        let cube_rows = (cube_boxes * problem.box_row_count_at_lane_count(blueprint.lane_count))
+            .min(problem.row_count())
+            .max(1);
+        let run_elements = (blueprint.microkernel.lanes() * blueprint.lane_count)
+            .min(problem.line_stays_in().max(1));
+        estimate.staging = Some(ReducePlanner::plan_whole_row_staging(
+            problem,
+            cube_rows,
+            run_elements,
+            0,
+        ));
     }
 }
 
-impl ReduceRoutine<PlaneShuffleReduceMicrokernel> for PlaneShuffleReduceRoutine {
+impl ReduceRoutine for PlaneShuffleReduceRoutine {
     const NAME: &'static str = "plane-shuffle-reduce";
 
     type Out = TileTensorLaunch;
@@ -127,24 +141,15 @@ impl ReduceRoutine<PlaneShuffleReduceMicrokernel> for PlaneShuffleReduceRoutine 
         blueprint: PlaneShuffleReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
-        // its tiles; it holds no shared memory.
-        unsafe {
-            plane_shuffle_reduce_kernel::launch_unchecked::<F, I>(
-                client,
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.lane_count,
-                problem.operation.written_per_row(),
-                binding.input,
-                binding.out,
-                binding.indices.map(Bound::arg).into(),
-                launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.compiled_elements(),
-            )
-        }
+        launch_reduce_kernel!(
+            plane_shuffle_reduce_kernel::<F, I>,
+            problem,
+            client,
+            launcher,
+            binding,
+            blueprint,
+            grid,
+        );
         Ok(())
     }
 }
@@ -152,7 +157,7 @@ impl ReduceRoutine<PlaneShuffleReduceMicrokernel> for PlaneShuffleReduceRoutine 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::launch_first_served;
+    use crate::kernels::ReduceExecutor;
     use crate::kernels::testing::{BufferLaunch, UnboundLaunch, launch_unbound};
 
     prepares_more_row_axes_than_the_grid_holds!(PlaneShuffleReduceRoutine);
@@ -160,8 +165,8 @@ mod tests {
     names_its_setting!(PlaneShuffleReduceRoutine, "lane_slots=32 planes=4");
     estimates_its_microkernel!(PlaneShuffleReduceRoutine, ReduceRoutineProblem::work_item);
 
-    const LAUNCH: BufferLaunch = launch_first_served::<PlaneShuffleReduceRoutine, _>;
-    const UNBOUND: UnboundLaunch = launch_unbound::<PlaneShuffleReduceRoutine, _>;
+    const LAUNCH: BufferLaunch = ReduceExecutor::execute_first_served::<PlaneShuffleReduceRoutine>;
+    const UNBOUND: UnboundLaunch = launch_unbound::<PlaneShuffleReduceRoutine>;
 
     reduces_each_dim!(LAUNCH, UNBOUND);
     reduces_more_row_axes_than_the_grid_has!(LAUNCH);

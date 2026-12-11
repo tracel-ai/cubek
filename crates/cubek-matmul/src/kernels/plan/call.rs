@@ -1,13 +1,15 @@
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
-use crate::kernels::{MatmulTuneKey, Product, create_key};
+use crate::kernels::{MatmulTuneKey, Product};
 use cubecl::CubeTuneId;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::zspace::metadata::Metadata;
 use cubek_std::Hardware;
 use cubek_std::plan::BoxedPlan;
+use cubek_std::tune_key::LineAlignment;
 use std::sync::Arc;
 
 /// A plan of the matmul family: what a product's launch tries, on one [`MatmulCall`].
@@ -32,18 +34,32 @@ pub struct MatmulCall {
 
 impl MatmulCall {
     /// The key a caller measures the product under: its extents, the element it is written in,
-    /// and each input as it lies.
+    /// each input as it lies with its buffer start offset, and the destination's alignment where
+    /// the caller supplied one.
     pub fn key(&self) -> MatmulTuneKey {
-        create_key(
+        let out_alignment = self.destination.as_ref().map(|destination| {
+            let plain = PlainTensor::of_handle(destination.clone());
+            LineAlignment::of(
+                plain.elem_alignment(),
+                ElemAlignment::at_start(plain.start_bytes(), plain.elem.size()),
+            )
+        });
+        MatmulTuneKey::of(
             self.out,
-            (&self.lhs.meta, self.lhs.tensor.kind()),
-            (&self.rhs.meta, self.rhs.tensor.kind()),
+            (
+                &self.lhs.meta,
+                self.lhs.tensor.kind(),
+                self.lhs.tensor.values().elem,
+                self.lhs.tensor.values().start_bytes(),
+            ),
+            (
+                &self.rhs.meta,
+                self.rhs.tensor.kind(),
+                self.rhs.tensor.values().elem,
+                self.rhs.tensor.values().start_bytes(),
+            ),
+            out_alignment,
         )
-    }
-
-    /// The kind of product its inputs make: what a candidate listed for the other kind declines.
-    pub(crate) fn product(&self) -> Product {
-        Product::of([self.lhs.tensor.kind(), self.rhs.tensor.kind()])
     }
 
     /// This call writing into its destination, allocated here at the product's shape where the
@@ -65,23 +81,32 @@ impl MatmulCall {
         self.destination = Some(handle);
         self
     }
+}
+
+impl MatmulCall {
+    /// The kind of product its inputs make: what a candidate listed for the other kind declines.
+    pub(crate) fn product(&self) -> Product {
+        Product::of([self.lhs.tensor.kind(), self.rhs.tensor.kind()])
+    }
 
     /// The product's shape: the inputs' broadcast batch dimensions, then the lhs's rows and the
     /// rhs's columns, read off their logical shapes.
     fn product_shape(&self) -> Vec<usize> {
-        let logical = |input: &MatmulCallInput| {
-            input
-                .meta
-                .logical_shape()
-                .expect("a tensor's tiling describes its own rank")
-        };
-        let (lhs, rhs) = (logical(&self.lhs), logical(&self.rhs));
+        let (lhs, rhs) = (logical_shape(&self.lhs), logical_shape(&self.rhs));
         let rank = lhs.rank();
         (0..rank - 2)
             .map(|dim| lhs[dim].max(rhs[dim]))
             .chain([lhs[rank - 2], rhs[rank - 1]])
             .collect()
     }
+}
+
+/// Logical shape of `input` read from its metadata.
+fn logical_shape(input: &MatmulCallInput) -> cubecl::zspace::Shape {
+    input
+        .meta
+        .logical_shape()
+        .expect("a tensor's tiling describes its own rank")
 }
 
 /// One input of a [`MatmulCall`]: the tensor as it is stored, how it lies as its caller states it,

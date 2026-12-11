@@ -14,7 +14,7 @@ fn case() -> TestCase {
     TestCase::new::<f32>(
         Shape::new([3, 70001]),
         Strides::new(&[70001, 1]),
-        Some(1),
+        1,
         HYPERCUBE,
     )
 }

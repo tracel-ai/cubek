@@ -9,7 +9,7 @@ use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 /// - `input`: the rows, as every reduce kernel reads them.
 /// - `out`: one tensor of a cell a row, at zero before the launch, which only receives atomic adds.
 #[cube(launch_unchecked)]
-pub(crate) fn hypercube_atomic_reduce_kernel<
+pub fn hypercube_atomic_reduce_kernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,

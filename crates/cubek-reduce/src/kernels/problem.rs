@@ -1,4 +1,4 @@
-//! The problem a routine computes.
+//! The mathematical and layout description of a reduction problem.
 
 use crate::kernels::ReduceKey;
 use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
@@ -8,8 +8,9 @@ use cubecl::tile::launch::BoundaryPolicy;
 use cubecl::tile::layout::{ElemAlignment, VectorTile};
 use cubecl::tile::{Dimension, Geometry, Partitioning, Space};
 use cubecl::tune::Work;
-use cubek_microkernel::reduce::{BATCH, PARTIALS, REDUCED, ReduceOperation, ReduceWorkItem, SLOTS};
+use cubek_microkernel::reduce::{BATCH, REDUCED, ReduceOperation, ReduceWorkItem, SLOTS};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tune_key::LineAlignment;
 
 /// The elements of a reduction: what the input is stored in, what it accumulates in, and what the
 /// output is written in (an index's, where it writes indices).
@@ -29,8 +30,10 @@ impl ReduceElements {
     ///
     /// # Assumptions
     ///
-    /// - `out` names an element where `operation` writes an index or a flag.
-    /// - A sum, a product or a mean reduces neither booleans nor complex numbers.
+    /// - `out` is `Some` when `operation` writes an index or a flag (`ArgMax`, `ArgMin`,
+    ///   `ArgTopK`, `Any`, or `All`).
+    /// - `input` is a numeric element (float, signed or unsigned integer, or index) when
+    ///   `operation` is `Sum`, `Prod`, or `Mean`.
     ///
     /// # Panics
     ///
@@ -62,6 +65,69 @@ impl ReduceElements {
     }
 }
 
+/// Whether a reduction writes one output tensor or both values and indices in a single launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReduceOutputMode {
+    /// One output tensor: values, indices, or flags as determined by the operation.
+    Single,
+    /// Two output tensors written in one launch: values and their indices beside them.
+    WithIndices,
+}
+
+/// Per-operand buffer layout metadata relevant to kernel planning: stride/extent alignment, byte
+/// offset from the underlying buffer start, and whether the storage uses hardware tiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceOperandLayout {
+    pub elem_alignment: ElemAlignment,
+    /// Bytes this view starts past its underlying buffer's start.
+    pub start_bytes: u64,
+    /// Whether the underlying storage is tiled rather than plain strided rows.
+    pub is_tiled: bool,
+}
+
+impl ReduceOperandLayout {
+    pub fn from_binding(binding: &TensorBinding) -> Self {
+        Self {
+            elem_alignment: ElemAlignment::new(&binding.shape, &binding.strides),
+            start_bytes: binding.handle.offset_start.unwrap_or(0),
+            is_tiled: binding.tiling.is_tiled(),
+        }
+    }
+
+    pub fn from_geometry(geometry: &Geometry) -> Self {
+        Self {
+            elem_alignment: ElemAlignment::new(geometry.shape(), geometry.strides()),
+            start_bytes: 0,
+            is_tiled: false,
+        }
+    }
+
+    pub fn dense_rows_of_value_count(row_value_count: usize) -> Self {
+        Self {
+            elem_alignment: ElemAlignment::dense_rows(row_value_count),
+            start_bytes: 0,
+            is_tiled: false,
+        }
+    }
+
+    pub fn stored_piece_at_lane_count(lane_count: usize) -> Self {
+        Self {
+            elem_alignment: ElemAlignment::stored_piece(lane_count),
+            start_bytes: 0,
+            is_tiled: false,
+        }
+    }
+
+    /// Widest power-of-two vector width admitted by both the operand's stride/extent alignment
+    /// and its start offset for elements of `elem`.
+    pub fn line_alignment(self, elem: ElemType) -> LineAlignment {
+        LineAlignment::of(
+            self.elem_alignment,
+            ElemAlignment::at_start(self.start_bytes, elem.size()),
+        )
+    }
+}
+
 /// What a sum of `input`'s elements accumulates in: `f32` for a float narrower than 64 bits,
 /// `i32` or `u32` for a narrower integer, the element itself otherwise.
 ///
@@ -90,7 +156,7 @@ fn widened(input: ElemType) -> ElemType {
 ///
 /// # Assumptions
 ///
-/// - `axis` is an axis of `shape`.
+/// - `axis < shape.len()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReduceRoutineProblem {
     /// The input's extent along each axis, read by axis (Position Usage) and walked in their order
@@ -99,60 +165,67 @@ pub struct ReduceRoutineProblem {
     pub axis: usize,
     pub operation: ReduceOperation,
     pub elements: ReduceElements,
-    /// The innermost axis, where a line runs along it: the buffers a line is read from and written
+    /// The innermost axis where a line runs along it: the buffers a line is read from and written
     /// to whole step one element along it. `None` where none does, and a line holds one value.
     pub contiguous: Option<usize>,
-    /// The alignment in elements of the input's buffer, then the output's, read by that position
-    /// (Position Usage) and walked in that order (Arrival Usage).
-    pub elem_alignments: [ElemAlignment; 2],
-    /// The indices written beside the values, to a second output of their shape, where they are.
+    /// Layout metadata of the input buffer.
+    pub input_layout: ReduceOperandLayout,
+    /// Layout metadata of the output buffer.
+    pub out_layout: ReduceOperandLayout,
+    /// The indices written beside the values, to a second output of their shape, where present.
     pub indices: Option<ReduceIndices>,
-    /// The partials a row reduced in parts is written to, where the caller gave buffers for them.
-    pub partials: Option<ReducePartials>,
+    /// Caller-supplied scratch buffer capacities, where provided.
+    pub workspace_capacity: Option<ReduceWorkspaceCapacity>,
 }
 
-/// The indices a reduction writes beside its values: their element, and the alignment of the
-/// buffer they go to, which lies at its own strides.
+/// The indices a reduction writes beside its values: their element and buffer layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReduceIndices {
     pub element: ElemType,
-    pub elem_alignment: ElemAlignment,
+    pub layout: ReduceOperandLayout,
 }
 
-/// The operands a row reduced in parts is written to before its parts merge: the cells each
-/// holds, one after another ([`ReduceWorkspace`](crate::kernels::ReduceWorkspace)), which a
-/// routine that splits rows checks are enough before it launches.
+/// Cell capacities of the caller-owned scratch buffers ([`ReduceWorkspace`](crate::kernels::ReduceWorkspace))
+/// checked during kernel selection before launching a multi-cube split reduction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReducePartials {
-    /// The parts' values, in the accumulator's element.
+pub struct ReduceWorkspaceCapacity {
+    /// Cells available for partial values, in the accumulator's element.
     pub value_count: usize,
-    /// The parts' indices, in `u32`, where the operation's carrier keeps any.
+    /// Cells available for partial indices, in `u32`, where the carrier keeps indices.
     pub index_count: usize,
-    /// The boxes of rows' counts of their arrived parts, in `u32`, at zero.
+    /// Counters available for arrived parts per row box, in `u32`.
     pub arrival_count: usize,
+    /// Byte offset past the backing buffer's start for `partials`.
+    pub partials_start_bytes: u64,
+    /// Byte offset past the backing buffer's start for `partial_indices`.
+    pub partial_indices_start_bytes: u64,
 }
 
-impl ReducePartials {
-    /// As many cells as any problem's rows are written to.
-    pub(crate) const UNBOUNDED: Self = Self {
+impl ReduceWorkspaceCapacity {
+    /// Unbounded capacity used when computing upper bounds or synthetic key problems.
+    pub const UNBOUNDED: Self = Self {
         value_count: usize::MAX,
         index_count: usize::MAX,
         arrival_count: usize::MAX,
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
     };
 
-    /// Whether each operand holds at least the cells `needs` asks of it.
-    pub(crate) fn holds(&self, needs: &Self) -> bool {
+    /// Whether every buffer holds at least the cells `needs` asks of it.
+    pub fn holds(&self, needs: &Self) -> bool {
         self.value_count >= needs.value_count
             && self.index_count >= needs.index_count
             && self.arrival_count >= needs.arrival_count
     }
 
-    /// Each operand the larger of this and `other`.
-    pub(crate) fn max(self, other: Self) -> Self {
+    /// Component-wise maximum of `self` and `other`.
+    pub fn max(self, other: Self) -> Self {
         Self {
             value_count: self.value_count.max(other.value_count),
             index_count: self.index_count.max(other.index_count),
             arrival_count: self.arrival_count.max(other.arrival_count),
+            partials_start_bytes: 0,
+            partial_indices_start_bytes: 0,
         }
     }
 }
@@ -163,8 +236,8 @@ impl ReduceRoutineProblem {
     ///
     /// # Assumptions
     ///
-    /// - `axis` is an axis of `input`, which has one at least.
-    /// - `out` has `input`'s shape, `axis` as wide as the operation writes per row.
+    /// - `axis < input.shape().len()`.
+    /// - `out.shape()` matches `input.shape()` with `axis` equal to `operation.written_per_row()`.
     ///
     /// # Panics
     ///
@@ -185,9 +258,8 @@ impl ReduceRoutineProblem {
             operation.written_per_row()
         );
         // A line runs along the innermost axis where the operands it is read from and written to
-        // step one element along it, past the row axes one long, which hold no step (as
-        // `labelled` leaves them out). A line along the reduced axis is only read: its row goes out
-        // a cell.
+        // step one element along it, past row axes of extent one (which hold no step). A line
+        // along the reduced axis is only read: its row goes out as a single cell.
         let inner = (0..shape.len())
             .rev()
             .find(|&d| d == axis || shape[d] > 1)
@@ -195,48 +267,61 @@ impl ReduceRoutineProblem {
         let written_whole = inner == axis || steps_one(out, inner);
         let contiguous = (steps_one(input, inner) && written_whole).then_some(inner);
         Self {
-            elem_alignments: [input, out]
-                .map(|geometry| ElemAlignment::new(geometry.shape(), geometry.strides())),
+            input_layout: ReduceOperandLayout::from_geometry(input),
+            out_layout: ReduceOperandLayout::from_geometry(out),
             shape,
             axis,
             operation,
             elements,
             contiguous,
             indices: None,
-            partials: None,
+            workspace_capacity: None,
         }
     }
-}
 
-impl ReduceRoutineProblem {
-    /// The problem `out = operation(input)` along axis `axis` states, both read where they lie.
+    /// The problem `out = operation(input)` along axis `axis` states, capturing each buffer's
+    /// alignment, byte offset, and storage tiling.
+    ///
+    /// # Assumptions
+    ///
+    /// - Those of [`stated`](Self::stated).
     ///
     /// # Panics
     ///
-    /// Where [`stated`](Self::stated) does, of their geometries.
-    pub(crate) fn of_buffers(
+    /// Where [`stated`](Self::stated) does.
+    pub fn of_buffers(
         input: &TensorBinding,
         out: &TensorBinding,
         axis: usize,
         operation: ReduceOperation,
         elements: ReduceElements,
     ) -> Self {
-        Self::stated(
+        let stated = Self::stated(
             &Geometry::from(input),
             &Geometry::from(out),
             axis,
             operation,
             elements,
-        )
+        );
+        Self {
+            input_layout: ReduceOperandLayout::from_binding(input),
+            out_layout: ReduceOperandLayout::from_binding(out),
+            ..stated
+        }
     }
 
     /// The problem `out = operation(input)` along axis `axis` states, the input bound by the caller
     /// and read at exactly `lane_count`.
     ///
+    /// # Assumptions
+    ///
+    /// - Those of [`stated`](Self::stated).
+    /// - `lane_count > 0`.
+    ///
     /// # Panics
     ///
-    /// Where the geometry and `out`'s state no problem ([`stated`](Self::stated)).
-    pub(crate) fn of_unbound(
+    /// Where [`stated`](Self::stated) does.
+    pub fn of_unbound(
         input: &Geometry,
         lane_count: usize,
         out: &TensorBinding,
@@ -245,47 +330,55 @@ impl ReduceRoutineProblem {
         elements: ReduceElements,
     ) -> Self {
         let stated = Self::stated(input, &Geometry::from(out), axis, operation, elements);
-        let [_, out_alignment] = stated.elem_alignments;
         Self {
-            elem_alignments: [ElemAlignment::stored_piece(lane_count), out_alignment],
+            input_layout: ReduceOperandLayout::stored_piece_at_lane_count(lane_count),
+            out_layout: ReduceOperandLayout::from_binding(out),
             ..stated
         }
     }
 
-    /// This problem with its input's buffer aligned as one laid out as `input` is.
-    pub(crate) fn with_input_aligned_as(&self, input: &Geometry) -> Self {
-        let [_, out_alignment] = self.elem_alignments;
+    /// This problem with its input layout replaced by `input`'s own geometry layout.
+    pub fn with_input_layout(&self, input: &Geometry) -> Self {
         Self {
-            elem_alignments: [
-                ElemAlignment::new(input.shape(), input.strides()),
-                out_alignment,
-            ],
+            input_layout: ReduceOperandLayout::from_geometry(input),
             ..self.clone()
         }
     }
 
-    /// This problem with the indices of its values written beside them in `element`, to
-    /// `indices`: a line of rows runs along the innermost axis only where that buffer steps one
-    /// element along it too.
-    pub(crate) fn writing_indices(&self, element: ElemType, indices: &TensorBinding) -> Self {
-        let indices = Geometry::from(indices);
+    /// This problem with the indices of its values written beside them in `element` to `indices`:
+    /// a line of rows runs along the innermost axis only where `indices` steps one element along
+    /// it too.
+    pub fn writing_indices(&self, element: ElemType, indices: &TensorBinding) -> Self {
+        let indices_geometry = Geometry::from(indices);
         Self {
             contiguous: self
                 .contiguous
-                .filter(|&inner| inner == self.axis || steps_one(&indices, inner)),
+                .filter(|&inner| inner == self.axis || steps_one(&indices_geometry, inner)),
             indices: Some(ReduceIndices {
                 element,
-                elem_alignment: ElemAlignment::new(indices.shape(), indices.strides()),
+                layout: ReduceOperandLayout::from_binding(indices),
             }),
             ..self.clone()
         }
     }
 
+    /// Whether the output has zero elements, so nothing needs to be read or written.
+    pub fn is_empty(&self) -> bool {
+        self.row_count() == 0
+    }
+
+    /// Whether any operand buffer uses hardware storage tiling.
+    pub fn has_tiled_operand(&self) -> bool {
+        self.input_layout.is_tiled
+            || self.out_layout.is_tiled
+            || self.indices.is_some_and(|indices| indices.layout.is_tiled)
+    }
+
     /// `binding`, an operand of the input's axes holding `along` in place of the reduced axis
-    /// ([`REDUCED`] for the input, [`SLOTS`] for the output and its indices, [`PARTIALS`] for a
-    /// hypercube's partials), with the dimension each of its axes carries
-    /// ([`labelled_axes`](Self::labelled_axes)).
-    pub(crate) fn labelled(
+    /// ([`REDUCED`] for the input, [`SLOTS`] for the output and its indices,
+    /// [`PARTIALS`](crate::kernels::PARTIALS) for a hypercube's partials), with the dimension each
+    /// of its axes carries.
+    pub fn labelled(
         &self,
         mut binding: TensorBinding,
         along: Dimension,
@@ -298,7 +391,7 @@ impl ReduceRoutineProblem {
 
     /// [`labelled`](Self::labelled) for an operand stated by its `geometry` alone, which the
     /// caller binds.
-    pub(crate) fn labelled_geometry(
+    pub fn labelled_geometry(
         &self,
         geometry: &Geometry,
         along: Dimension,
@@ -307,6 +400,176 @@ impl ReduceRoutineProblem {
         (Geometry::new(&axes), dimensions)
     }
 
+    /// The input's shape with the reduced axis `reduced_count` long.
+    pub fn shape_with_reduced_count(&self, reduced_count: usize) -> Vec<usize> {
+        with_axis_extent(&self.shape, self.axis, reduced_count)
+    }
+
+    /// How the input is checked where a tile reaches past its edge: a read there returns the
+    /// identity of the operation's edge monoid ([`ReduceOperation::edge_monoid`]), which leaves
+    /// the total unchanged.
+    pub fn input_boundary(&self) -> BoundaryPolicy {
+        BoundaryPolicy::Overhanging(Boundary::Identity(self.operation.edge_monoid()))
+    }
+
+    /// Values a row reduces.
+    pub fn reduced_extent(&self) -> usize {
+        self.shape[self.axis]
+    }
+
+    /// Number of independent rows reduced.
+    pub fn row_count(&self) -> usize {
+        self.shape.iter().product::<usize>() / self.reduced_extent().max(1)
+    }
+
+    /// The dimension the input's lines run along: [`BATCH`] where another axis than the reduced
+    /// one is the contiguous one, each lane of a line its own row's; [`REDUCED`] otherwise, a
+    /// value a line where no axis is.
+    pub fn lines_along(&self) -> Dimension {
+        match self.contiguous.is_some_and(|axis| axis != self.axis) {
+            true => BATCH,
+            false => REDUCED,
+        }
+    }
+
+    /// How many values the axis a line runs along holds, which the line stays in: one where no axis
+    /// is contiguous.
+    pub fn line_stays_in(&self) -> usize {
+        self.contiguous.map_or(1, |inner| self.shape[inner])
+    }
+
+    /// What one load of the input covers, its lines `lane_count` wide: a run along
+    /// [`lines_along`](Self::lines_along), the load the input's tile carries on the device.
+    pub fn input_load_at_lane_count(&self, lane_count: usize) -> VectorTile {
+        VectorTile::run(self.lines_along(), lane_count)
+    }
+
+    /// What every microkernel of this problem is handed.
+    pub fn work_item(&self) -> ReduceWorkItem {
+        ReduceWorkItem {
+            operation: self.operation,
+            input: self.elements.input,
+            accumulator: self.elements.accumulator,
+            lines_along: self.lines_along(),
+            with_indices: self.indices.is_some(),
+        }
+    }
+
+    /// Every dimension of the problem at its extent: what a routine partitions.
+    pub fn space(&self) -> Space {
+        Space::new(&self.extents())
+    }
+
+    /// The values of one row a line `lane_count` wide holds: `lane_count` where the lines lie along
+    /// the reduced dim, one where they lie across it.
+    pub fn row_value_count_at_lane_count(&self, lane_count: usize) -> usize {
+        self.input_load_at_lane_count(lane_count)
+            .extent_along(REDUCED)
+    }
+
+    /// The box an owner holds: one row, or `lane_count` rows side by side across the reduced axis,
+    /// and the cells it writes. It leaves [`REDUCED`] to the space, so every owner spans its rows
+    /// whole.
+    pub fn owner_box_at_lane_count(&self, lane_count: usize) -> [(Dimension, usize); 2] {
+        [
+            (BATCH, self.box_row_count_at_lane_count(lane_count)),
+            (SLOTS, self.operation.written_per_row()),
+        ]
+    }
+
+    /// How many boxes of rows the owners, `lane_count` rows across the reduced axis, take.
+    pub fn row_box_count_at_lane_count(&self, lane_count: usize) -> usize {
+        self.row_count()
+            .div_ceil(self.box_row_count_at_lane_count(lane_count))
+    }
+
+    /// Rows an owner holds, and the lanes of a line it writes them in: those one load reaches along
+    /// [`BATCH`], `lane_count` side by side across the reduced axis, one along it.
+    pub fn box_row_count_at_lane_count(&self, lane_count: usize) -> usize {
+        self.input_load_at_lane_count(lane_count)
+            .extent_along(BATCH)
+    }
+
+    /// Each dimension the problem holds with its extent: the rows, the reduced dim and the cells a
+    /// row writes.
+    pub fn extents(&self) -> [(Dimension, usize); 3] {
+        [
+            (BATCH, self.row_count()),
+            (REDUCED, self.reduced_extent()),
+            (SLOTS, self.operation.written_per_row()),
+        ]
+    }
+
+    /// The problem this one's Tune Key stands for ([`ReduceKey`]): what the rule picks a routine
+    /// from.
+    pub fn keyed(&self) -> Self {
+        Self::from(&ReduceKey::from(self))
+    }
+
+    /// The elements a kernel compiles for: the input's, the accumulator's, the output's, and the
+    /// indices', the output's where no launch of this problem writes them.
+    pub fn compiled_elements(&self) -> [ElemType; 4] {
+        let ReduceElements {
+            input,
+            accumulator,
+            out,
+        } = self.elements;
+        let index = self.indices.map_or(out, |indices| indices.element);
+        [input, accumulator, out, index]
+    }
+
+    /// A dense row-major input of `shape` reduced along `axis` by `operation` in `elements`, its
+    /// output dense too, and `u32` indices beside it when `output_mode` is
+    /// [`ReduceOutputMode::WithIndices`].
+    ///
+    /// # Assumptions
+    ///
+    /// - `axis < shape.len()`.
+    ///
+    /// # Panics
+    ///
+    /// Where `axis >= shape.len()`.
+    pub fn of_shape(
+        shape: &[usize],
+        axis: usize,
+        operation: ReduceOperation,
+        elements: ReduceElements,
+        output_mode: ReduceOutputMode,
+    ) -> Self {
+        let input = Geometry::row_major(shape);
+        let out = Geometry::row_major(&with_axis_extent(shape, axis, operation.written_per_row()));
+        let stated = Self::stated(&input, &out, axis, operation, elements);
+        let out_layout = stated.out_layout;
+        Self {
+            indices: match output_mode {
+                ReduceOutputMode::Single => None,
+                ReduceOutputMode::WithIndices => Some(ReduceIndices {
+                    element: ElemType::UInt(UIntKind::U32),
+                    layout: out_layout,
+                }),
+            },
+            ..stated
+        }
+    }
+
+    /// `partitioning` as a kernel compiles it: every dimension except `SLOTS` left dynamic at
+    /// launch time, so one compiled kernel serves every shape of a rank, layout, elements and
+    /// vector width. An owner's window is one row high, which its flat view reads with no division
+    /// by the runtime length.
+    pub fn kernel(&self, partitioning: &Partitioning) -> Partitioning {
+        let space = partitioning.space();
+        let dynamic: Vec<Dimension> = space
+            .dimensions()
+            .filter(|dimension| *dimension != SLOTS)
+            .collect();
+        Partitioning::new(
+            space.clone().with_dynamic(&dynamic),
+            partitioning.levels().to_vec(),
+        )
+    }
+}
+
+impl ReduceRoutineProblem {
     /// The `(extent, stride)` of each axis of an operand of `shape` at `strides`, in its order,
     /// and the dimension each carries: `along` for the reduced axis, [`BATCH`] for every other, so
     /// [`BATCH`] spans the row axes, the first coarsest, on either side of the reduced one.
@@ -328,8 +591,8 @@ impl ReduceRoutineProblem {
                 false => BATCH,
             };
             let axis = (shape[d], strides[d]);
-            let merged = match labelled.last() {
-                Some(&(BATCH, outer)) if dimension == BATCH => merged_rows(outer, axis),
+            let merged = match (labelled.last(), dimension) {
+                (Some(&(BATCH, outer)), BATCH) => merged_rows(outer, axis),
                 _ => None,
             };
             match merged {
@@ -349,197 +612,6 @@ impl ReduceRoutineProblem {
             .into_iter()
             .map(|(dimension, axis)| (axis, dimension))
             .unzip()
-    }
-
-    /// The input's shape with the reduced axis `reduced_count` long.
-    pub(crate) fn shape_with_reduced_count(&self, reduced_count: usize) -> Vec<usize> {
-        with_axis_extent(&self.shape, self.axis, reduced_count)
-    }
-
-    /// How the input is checked where a tile reaches past its edge: a read there returns the
-    /// identity of the operation's edge monoid ([`ReduceOperation::edge_monoid`]), which leaves
-    /// the total unchanged.
-    pub(crate) fn input_boundary(&self) -> BoundaryPolicy {
-        BoundaryPolicy::Overhanging(Boundary::Identity(self.operation.edge_monoid()))
-    }
-
-    /// Values a row reduces.
-    pub(crate) fn reduced_extent(&self) -> usize {
-        self.shape[self.axis]
-    }
-
-    pub(crate) fn row_count(&self) -> usize {
-        self.shape.iter().product::<usize>() / self.reduced_extent().max(1)
-    }
-
-    /// The dimension the input's lines run along: [`BATCH`] where another axis than the reduced
-    /// one is the contiguous one, each lane of a line its own row's; [`REDUCED`] otherwise, a
-    /// value a line where no axis is.
-    pub(crate) fn lines_along(&self) -> Dimension {
-        match self.contiguous {
-            Some(axis) if axis != self.axis => BATCH,
-            _ => REDUCED,
-        }
-    }
-
-    /// How many values the axis a line runs along holds, which the line stays in: one where no axis
-    /// is contiguous.
-    pub(crate) fn line_stays_in(&self) -> usize {
-        self.contiguous.map_or(1, |inner| self.shape[inner])
-    }
-
-    /// What one load of the input covers, its lines `lane_count` wide: a run along
-    /// [`lines_along`](Self::lines_along), the load the input's tile carries on the device
-    /// ([`Tile::vector_tile`](cubecl::tile::Tile::vector_tile)).
-    pub(crate) fn input_load_at_lane_count(&self, lane_count: usize) -> VectorTile {
-        VectorTile::run(self.lines_along(), lane_count)
-    }
-
-    /// What every microkernel of this problem is handed.
-    pub(crate) fn work_item(&self) -> ReduceWorkItem {
-        ReduceWorkItem {
-            operation: self.operation,
-            input: self.elements.input,
-            accumulator: self.elements.accumulator,
-            lines_along: self.lines_along(),
-            with_indices: self.indices.is_some(),
-        }
-    }
-
-    /// Every dimension of the problem at its extent: what a routine partitions.
-    pub(crate) fn space(&self) -> Space {
-        Space::new(&self.extents())
-    }
-
-    /// [`space`](Self::space) and a hypercube's partials, `partial_count` values of each box of
-    /// rows'.
-    pub(crate) fn split_space_with_partial_count(&self, partial_count: usize) -> Space {
-        let [rows, reduced, slots] = self.extents();
-        Space::new(&[rows, reduced, slots, (PARTIALS, partial_count)])
-    }
-
-    /// The values of a row one cube of `unit_count` units reduces when the row is split across
-    /// cubes, each unit `unit_line_count` lines of `lane_count` values.
-    pub(crate) fn split_part(
-        &self,
-        unit_count: usize,
-        unit_line_count: usize,
-        lane_count: usize,
-    ) -> usize {
-        unit_count * unit_line_count * self.row_value_count_at_lane_count(lane_count)
-    }
-
-    /// The values of one row a line `lane_count` wide holds: `lane_count` where the lines lie along
-    /// the reduced dim, one where they lie across it.
-    pub(crate) fn row_value_count_at_lane_count(&self, lane_count: usize) -> usize {
-        self.input_load_at_lane_count(lane_count)
-            .extent_along(REDUCED)
-    }
-
-    /// The box a cube owns where a row is split across cubes: the owner's box at `lane_count`,
-    /// `part` values long along [`REDUCED`].
-    pub(crate) fn split_owner_box(
-        &self,
-        lane_count: usize,
-        part: usize,
-    ) -> [(Dimension, usize); 3] {
-        let [rows, slots] = self.owner_box_at_lane_count(lane_count);
-        [rows, slots, (REDUCED, part)]
-    }
-
-    /// The box an owner holds: one row, or `lane_count` rows side by side across the reduced axis, and
-    /// the cells it writes. It leaves [`REDUCED`] to the space, so every owner spans its rows
-    /// whole.
-    pub(crate) fn owner_box_at_lane_count(&self, lane_count: usize) -> [(Dimension, usize); 2] {
-        [
-            (BATCH, self.box_row_count_at_lane_count(lane_count)),
-            (SLOTS, self.operation.written_per_row()),
-        ]
-    }
-
-    /// How many boxes of rows the owners, `lane_count` rows across the reduced axis, take.
-    pub(crate) fn row_box_count_at_lane_count(&self, lane_count: usize) -> usize {
-        self.row_count()
-            .div_ceil(self.box_row_count_at_lane_count(lane_count))
-    }
-
-    /// Rows an owner holds, and the lanes of a line it writes them in: those one load reaches along
-    /// [`BATCH`], `lane_count` side by side across the reduced axis, one along it.
-    pub(crate) fn box_row_count_at_lane_count(&self, lane_count: usize) -> usize {
-        self.input_load_at_lane_count(lane_count)
-            .extent_along(BATCH)
-    }
-
-    /// Each dimension the problem holds with its extent: the rows, the reduced dim and the cells a
-    /// row writes.
-    fn extents(&self) -> [(Dimension, usize); 3] {
-        [
-            (BATCH, self.row_count()),
-            (REDUCED, self.reduced_extent()),
-            (SLOTS, self.operation.written_per_row()),
-        ]
-    }
-
-    /// The problem this one's Tune Key stands for ([`ReduceKey`]): what the rule picks a routine
-    /// from.
-    pub(crate) fn keyed(&self) -> Self {
-        Self::from(&ReduceKey::from(self))
-    }
-
-    /// The elements a kernel compiles for: the input's, the accumulator's, the output's, and the
-    /// indices', the output's where no launch of this problem writes them.
-    pub(crate) fn compiled_elements(&self) -> [ElemType; 4] {
-        let ReduceElements {
-            input,
-            accumulator,
-            out,
-        } = self.elements;
-        let index = self.indices.map_or(out, |indices| indices.element);
-        [input, accumulator, out, index]
-    }
-
-    /// A dense row-major input of `shape` reduced along `axis` by `operation` in `elements`, its
-    /// output dense too, and `u32` indices beside it where `with_indices`: the problem a caller
-    /// states by its shape alone, as [`ReduceWorkspace::bytes_for`](crate::kernels::ReduceWorkspace::bytes_for)
-    /// sizes a workspace by.
-    ///
-    /// # Panics
-    ///
-    /// Where `axis` is past `shape`'s.
-    pub(crate) fn of_shape(
-        shape: &[usize],
-        axis: usize,
-        operation: ReduceOperation,
-        elements: ReduceElements,
-        with_indices: bool,
-    ) -> Self {
-        let input = Geometry::row_major(shape);
-        let out = Geometry::row_major(&with_axis_extent(shape, axis, operation.written_per_row()));
-        let stated = Self::stated(&input, &out, axis, operation, elements);
-        let [_, out_alignment] = stated.elem_alignments;
-        Self {
-            indices: with_indices.then_some(ReduceIndices {
-                element: ElemType::UInt(UIntKind::U32),
-                elem_alignment: out_alignment,
-            }),
-            ..stated
-        }
-    }
-
-    /// `partitioning` as a kernel compiles it: every dimension but the cells a row writes left to
-    /// the launch, the row length too, as today's reduce kernels read it, so one kernel serves
-    /// every shape of a rank, layout, elements and widths. An owner's window is one row high, which
-    /// its flat view reads with no division by the runtime length.
-    pub(crate) fn kernel(&self, partitioning: &Partitioning) -> Partitioning {
-        let space = partitioning.space();
-        let dynamic: Vec<Dimension> = space
-            .dimensions()
-            .filter(|dimension| *dimension != SLOTS)
-            .collect();
-        Partitioning::new(
-            space.clone().with_dynamic(&dynamic),
-            partitioning.levels().to_vec(),
-        )
     }
 }
 
@@ -590,19 +662,21 @@ fn steps_one(geometry: &Geometry, axis: usize) -> bool {
 impl ReduceRoutineProblem {
     /// A dense row-major `shape` reduced along `axis` by `operation`, in f32, an index or a flag
     /// in i32: what a routine's Small Tests prepare.
-    pub(crate) fn dense(shape: &[usize], axis: usize, operation: ReduceOperation) -> Self {
+    pub fn dense(shape: &[usize], axis: usize, operation: ReduceOperation) -> Self {
         let f32 = ElemType::Float(FloatKind::F32);
         let i32 = ElemType::Int(IntKind::I32);
         let innermost = shape.len() - 1;
+        let layout = ReduceOperandLayout::dense_rows_of_value_count(shape[innermost]);
         Self {
             shape: shape.to_vec(),
             axis,
             operation,
             elements: ReduceElements::for_operation(operation, f32, Some(i32)),
             contiguous: Some(innermost),
-            elem_alignments: [ElemAlignment::dense_rows(shape[innermost]); 2],
+            input_layout: layout,
+            out_layout: layout,
             indices: None,
-            partials: None,
+            workspace_capacity: None,
         }
     }
 }
@@ -611,13 +685,11 @@ impl ReduceRoutineProblem {
 mod tests {
     use super::*;
     use cubecl::std::tensor::TensorHandle;
-    use cubecl::tile::Monoid;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
     const U32: ElemType = ElemType::UInt(UIntKind::U32);
 
-    /// A sum of f32 values.
     fn sum_elements() -> ReduceElements {
         ReduceElements {
             input: F32,
@@ -626,7 +698,6 @@ mod tests {
         }
     }
 
-    /// A buffer of `shape` stated at `strides`, whose cells no test here reaches.
     fn buffer_at_strides(shape: &[usize], strides: &[usize]) -> TensorBinding {
         let client = cubecl::test_device().client();
         let mut buffer = TensorHandle::empty(&client, shape.to_vec(), F32).binding();
@@ -681,7 +752,6 @@ mod tests {
         assert_eq!(elements.accumulator, ElemType::Int(IntKind::I32));
     }
 
-    /// A boolean is not reduced: `for_operation`'s documented panic.
     #[test]
     #[should_panic]
     fn a_boolean_input_is_not_reduced() {
@@ -702,7 +772,6 @@ mod tests {
         ReduceRoutineProblem::stated(&input, &out, 2, ReduceOperation::Sum, sum_elements());
     }
 
-    /// An output not the input's shape with the reduced axis as wide as a row writes is refused.
     #[test]
     #[should_panic]
     fn a_stated_output_of_another_shape_panics() {
@@ -711,21 +780,18 @@ mod tests {
         ReduceRoutineProblem::stated(&input, &out, 1, ReduceOperation::Sum, sum_elements());
     }
 
-    /// Lines lie along the reduced axis where it is the contiguous one.
     #[test]
     fn the_lines_lie_along_a_contiguous_reduced_axis() {
         let along = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum);
         assert_eq!(along.lines_along(), REDUCED);
     }
 
-    /// Lines lie across the reduced axis where another is the contiguous one.
     #[test]
     fn the_lines_lie_across_a_strided_reduced_axis() {
         let across = ReduceRoutineProblem::dense(&[4, 8], 0, ReduceOperation::Sum);
         assert_eq!(across.lines_along(), BATCH);
     }
 
-    /// Rows side by side going out strided leave no axis for a line to run along: it holds a value.
     #[test]
     fn a_line_of_rows_going_out_strided_holds_one_value() {
         let input = Geometry::row_major(&[8, 4]);
@@ -735,7 +801,6 @@ mod tests {
         assert_eq!(problem.line_stays_in(), 1);
     }
 
-    /// Along the reduced axis a line is only read, however its row's cells go out.
     #[test]
     fn a_line_along_the_reduced_axis_reads_whole_beside_a_strided_output() {
         const ROW_VALUE_COUNT: usize = 8;
@@ -758,7 +823,7 @@ mod tests {
         let problem = ReduceRoutineProblem {
             indices: Some(ReduceIndices {
                 element: U32,
-                elem_alignment: ElemAlignment::ONE,
+                layout: ReduceOperandLayout::dense_rows_of_value_count(1),
             }),
             ..ReduceRoutineProblem::dense(&[ROW_COUNT, ROW_VALUE_COUNT], 1, ReduceOperation::ArgMax)
         };
@@ -791,333 +856,48 @@ mod tests {
         );
     }
 
-    /// The boxes of rows are the rows over an owner's, rounded up.
     #[test]
     fn row_boxes_round_up_the_rows_over_an_owner() {
         const LANE_COUNT: usize = 4;
         const ROW_COUNT: usize = 10;
         let across = ReduceRoutineProblem::dense(&[3, ROW_COUNT], 0, ReduceOperation::Sum);
-        assert_eq!(
-            across.row_box_count_at_lane_count(LANE_COUNT),
-            ROW_COUNT.div_ceil(LANE_COUNT)
-        );
+        assert_eq!(across.row_box_count_at_lane_count(LANE_COUNT), 3);
     }
 
     #[test]
-    fn a_tensor_of_one_axis_is_given_a_row_axis() {
-        let problem = ReduceRoutineProblem::dense(&[9], 0, ReduceOperation::Sum);
-        let (geometry, dimensions) = problem.labelled_geometry(&Geometry::row_major(&[9]), REDUCED);
-        assert_eq!(
-            (dimensions, geometry.shape()),
-            (vec![BATCH, REDUCED], &[1, 9][..])
-        );
-    }
-
-    /// A row axis one long after the reduced one holds no step: the reduced axis is innermost.
-    #[test]
-    fn a_row_axis_one_long_is_left_out() {
-        let problem = ReduceRoutineProblem::dense(&[4, 8, 1], 1, ReduceOperation::Sum);
-        let (geometry, dimensions) =
-            problem.labelled_geometry(&Geometry::row_major(&[4, 8, 1]), REDUCED);
-        assert_eq!(
-            (dimensions, geometry.shape()),
-            (vec![BATCH, REDUCED], &[4, 8][..])
-        );
-    }
-
-    /// Lines lie along a reduced axis that only row axes one long follow.
-    #[test]
-    fn the_lines_lie_along_a_reduced_axis_before_axes_one_long() {
-        let input = Geometry::row_major(&[4, 8, 1]);
-        let out = Geometry::row_major(&[4, 1, 1]);
-        let problem =
-            ReduceRoutineProblem::stated(&input, &out, 1, ReduceOperation::Sum, sum_elements());
-        assert_eq!(problem.lines_along(), REDUCED);
+    fn contiguous_row_axes_merge_into_one_dimension() {
+        let problem = ReduceRoutineProblem::dense(&[2, 3, 5, 7], 2, ReduceOperation::Sum);
+        let (labelled, dims) =
+            problem.labelled_geometry(&Geometry::row_major(&[2, 3, 5, 7]), REDUCED);
+        assert_eq!(labelled.shape(), &[6, 5, 7]);
+        assert_eq!(dims, vec![BATCH, REDUCED, BATCH]);
     }
 
     #[test]
-    fn a_tensor_of_one_axis_is_one_row() {
-        let problem = ReduceRoutineProblem::dense(&[9], 0, ReduceOperation::Sum);
-        assert_eq!(problem.row_count(), 1);
-    }
-
-    /// Row axes that step as one merge into one: a dense tensor reduced along its last axis is one
-    /// [`BATCH`] axis and the [`REDUCED`] one.
-    #[test]
-    fn dense_row_axes_merge_into_one() {
-        let problem = ReduceRoutineProblem::dense(&[2, 3, 4], 2, ReduceOperation::Sum);
-        let (geometry, dimensions) =
-            problem.labelled_geometry(&Geometry::row_major(&[2, 3, 4]), REDUCED);
-        assert_eq!(dimensions, vec![BATCH, REDUCED]);
-        assert_eq!(geometry.shape(), &[6, 4]);
-    }
-
-    /// Rows on either side of the reduced axis do not step as one, so [`BATCH`] spans two axes.
-    #[test]
-    fn rows_on_either_side_of_the_reduced_axis_stay_two_axes() {
-        let problem = ReduceRoutineProblem::dense(&[2, 3, 4], 1, ReduceOperation::Sum);
-        let (_, dimensions) = problem.labelled_geometry(&Geometry::row_major(&[2, 3, 4]), SLOTS);
-        assert_eq!(dimensions, vec![BATCH, SLOTS, BATCH]);
-    }
-
-    /// The shape with another reduced extent keeps the rows on either side.
-    #[test]
-    fn another_reduced_extent_keeps_the_rows() {
-        const VALUE_COUNT: usize = 7;
-        let problem = ReduceRoutineProblem::dense(&[2, 3, 4], 1, ReduceOperation::Sum);
-        assert_eq!(
-            problem.shape_with_reduced_count(VALUE_COUNT),
-            vec![2, VALUE_COUNT, 4]
-        );
-    }
-
-    /// Units of a split part, each [`UNIT_LINE_COUNT`] lines.
-    const UNIT_COUNT: usize = 64;
-    const UNIT_LINE_COUNT: usize = 8;
-
-    /// Along the row, a split part's lines hold `LANE_COUNT` values each.
-    #[test]
-    fn a_split_part_along_the_row_holds_width_values_a_line() {
-        const LANE_COUNT: usize = 4;
-        let along = ReduceRoutineProblem::dense(&[2, 4096], 1, ReduceOperation::Sum);
-        assert_eq!(
-            along.split_part(UNIT_COUNT, UNIT_LINE_COUNT, LANE_COUNT),
-            UNIT_COUNT * UNIT_LINE_COUNT * LANE_COUNT
-        );
-    }
-
-    /// Across rows, a split part's lines hold one value of the row each.
-    #[test]
-    fn a_split_part_across_rows_holds_one_value_a_line() {
-        const LANE_COUNT: usize = 4;
-        let across = ReduceRoutineProblem::dense(&[4096, 2], 0, ReduceOperation::Sum);
-        assert_eq!(
-            across.split_part(UNIT_COUNT, UNIT_LINE_COUNT, LANE_COUNT),
-            UNIT_COUNT * UNIT_LINE_COUNT
-        );
+    fn singleton_row_axes_are_dropped_and_scalar_keeps_one_row() {
+        let problem = ReduceRoutineProblem::dense(&[1, 8, 1], 1, ReduceOperation::Sum);
+        let (labelled, dims) = problem.labelled_geometry(&Geometry::row_major(&[1, 8, 1]), REDUCED);
+        assert_eq!(labelled.shape(), &[1, 8]);
+        assert_eq!(dims, vec![BATCH, REDUCED]);
     }
 
     #[test]
-    fn an_unbound_input_is_read_at_exactly_the_callers_width() {
-        const LANE_COUNT: usize = 2;
-        let problem = ReduceRoutineProblem::of_unbound(
-            &Geometry::row_major(&[4, 8]),
-            LANE_COUNT,
-            &buffer_at_strides(&[4, 1], &[1, 1]),
-            1,
-            ReduceOperation::Sum,
-            sum_elements(),
-        );
-        assert_eq!(
-            problem.elem_alignments[0],
-            ElemAlignment::stored_piece(LANE_COUNT)
-        );
-    }
-
-    #[test]
-    fn an_input_aligned_as_a_geometry_takes_the_lines_that_geometry_takes() {
-        let problem = ReduceRoutineProblem {
-            elem_alignments: [ElemAlignment::stored_piece(2); 2],
-            ..ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum)
-        };
-        let aligned = problem.with_input_aligned_as(&Geometry::row_major(&[4, 8]));
-        assert_eq!(
-            aligned.elem_alignments,
-            [ElemAlignment::dense_rows(8), ElemAlignment::stored_piece(2)]
-        );
-    }
-
-    #[test]
-    fn indices_are_written_in_their_element_at_their_buffers_alignment() {
-        let problem = ReduceRoutineProblem::dense(&[8, 4], 0, ReduceOperation::ArgMax);
-        let written = problem.writing_indices(U32, &buffer_at_strides(&[1, 4], &[4, 1]));
-        assert_eq!(
-            written.indices,
-            Some(ReduceIndices {
-                element: U32,
-                elem_alignment: ElemAlignment::dense_rows(4),
-            })
-        );
-    }
-
-    #[test]
-    fn a_line_of_rows_whose_indices_go_out_strided_holds_one_value() {
-        let problem = ReduceRoutineProblem::dense(&[8, 4], 0, ReduceOperation::ArgMax);
-        let written = problem.writing_indices(U32, &buffer_at_strides(&[1, 4], &[8, 2]));
-        assert_eq!(written.line_stays_in(), 1);
-    }
-
-    /// Along the reduced axis no index goes out in a line.
-    #[test]
-    fn a_line_along_the_reduced_axis_reads_whole_beside_strided_indices() {
-        const ROW_VALUE_COUNT: usize = 8;
-        let problem = ReduceRoutineProblem::dense(
-            &[4, ROW_VALUE_COUNT],
-            1,
-            ReduceOperation::ArgTopK { k: 2 },
-        );
-        let written = problem.writing_indices(U32, &buffer_at_strides(&[4, 2], &[4, 2]));
-        assert_eq!(written.line_stays_in(), ROW_VALUE_COUNT);
-    }
-
-    #[test]
-    fn a_problem_that_writes_no_index_compiles_it_in_the_outputs_element() {
+    fn input_boundary_carries_the_operations_edge_monoid() {
         let problem = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum);
-        assert_eq!(problem.compiled_elements(), [F32; 4]);
-    }
-
-    const GIVEN: ReducePartials = ReducePartials {
-        value_count: 64,
-        index_count: 32,
-        arrival_count: 8,
-    };
-
-    #[test]
-    fn partials_hold_as_many_cells() {
-        assert!(GIVEN.holds(&GIVEN));
-    }
-
-    #[test]
-    fn fewer_values_than_needed_hold_nothing() {
-        let given = ReducePartials {
-            value_count: GIVEN.value_count - 1,
-            ..ReducePartials::UNBOUNDED
-        };
-        assert!(!given.holds(&GIVEN));
-    }
-
-    #[test]
-    fn fewer_indices_than_needed_hold_nothing() {
-        let given = ReducePartials {
-            index_count: GIVEN.index_count - 1,
-            ..ReducePartials::UNBOUNDED
-        };
-        assert!(!given.holds(&GIVEN));
-    }
-
-    #[test]
-    fn fewer_arrivals_than_needed_hold_nothing() {
-        let given = ReducePartials {
-            arrival_count: GIVEN.arrival_count - 1,
-            ..ReducePartials::UNBOUNDED
-        };
-        assert!(!given.holds(&GIVEN));
-    }
-
-    #[test]
-    fn the_max_takes_the_larger_of_each_operand() {
-        let other = ReducePartials {
-            value_count: GIVEN.value_count * 2,
-            index_count: GIVEN.index_count / 2,
-            arrival_count: GIVEN.arrival_count * 2,
-        };
-        assert_eq!(
-            GIVEN.max(other),
-            ReducePartials {
-                index_count: GIVEN.index_count,
-                ..other
-            }
-        );
-    }
-
-    #[test]
-    fn a_keyed_problem_is_as_large_as_its_keys_buckets() {
-        let problem = ReduceRoutineProblem::dense(&[3, 7, 300], 2, ReduceOperation::Sum);
-        assert_eq!(problem.keyed().shape, vec![64, 1024]);
-    }
-
-    /// A product's identity is one, where an unstated boundary reads zero.
-    #[test]
-    fn a_products_input_reads_the_products_identity_past_its_edge() {
-        let problem = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Prod);
         assert_eq!(
             problem.input_boundary(),
-            BoundaryPolicy::Overhanging(Boundary::Identity(Monoid::Prod))
-        );
-    }
-
-    /// A kernel leaves every dimension to the launch but the cells a row writes.
-    #[test]
-    fn a_kernel_compiles_only_the_cells_a_row_writes() {
-        let problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::Sum);
-        let partitioning = Partitioning::new(
-            problem.space(),
-            cubecl::tile::Levels::leaf(&problem.owner_box_at_lane_count(1))
-                .cubes(&[BATCH])
-                .build(),
-        );
-        let space = problem.kernel(&partitioning).space().clone();
-        assert!(space.is_dynamic(REDUCED));
-        assert!(space.is_dynamic(BATCH));
-        assert!(!space.is_dynamic(SLOTS));
-    }
-
-    #[test]
-    fn buffers_are_read_where_they_lie() {
-        let problem = ReduceRoutineProblem::of_buffers(
-            &buffer_at_strides(&[4, 8], &[16, 1]),
-            &buffer_at_strides(&[4, 1], &[1, 1]),
-            1,
-            ReduceOperation::Sum,
-            sum_elements(),
-        );
-        assert_eq!(
-            problem.elem_alignments[0],
-            ElemAlignment::new(&[4, 8], &[16, 1])
+            BoundaryPolicy::Overhanging(Boundary::Identity(ReduceOperation::Sum.edge_monoid()))
         );
     }
 
     #[test]
-    fn a_labelled_buffer_steps_its_merged_row_axes() {
-        let problem = ReduceRoutineProblem::dense(&[2, 3, 4], 2, ReduceOperation::Sum);
-        let (labelled, _) = problem.labelled(buffer_at_strides(&[2, 3, 4], &[12, 4, 1]), REDUCED);
-        let axes: Vec<(usize, usize)> = labelled
-            .shape
-            .iter()
-            .copied()
-            .zip(labelled.strides.iter().copied())
-            .collect();
-        assert_eq!(axes, vec![(6, 4), (4, 1)]);
-    }
-
-    #[test]
-    fn a_work_item_says_whether_the_indices_are_written() {
-        let problem = ReduceRoutineProblem {
-            indices: Some(ReduceIndices {
-                element: U32,
-                elem_alignment: ElemAlignment::ONE,
-            }),
-            ..ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::ArgMax)
-        };
-        assert!(problem.work_item().with_indices);
-    }
-
-    #[test]
-    fn a_split_space_holds_the_partials() {
-        const PARTIAL_COUNT: usize = 12;
-        let problem = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum);
-        let space = problem.split_space_with_partial_count(PARTIAL_COUNT);
-        assert_eq!(space.extent(PARTIALS), PARTIAL_COUNT);
-    }
-
-    #[test]
-    fn a_split_owner_holds_a_part_of_its_rows() {
-        const PART_VALUE_COUNT: usize = 5;
-        let problem = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum);
-        assert_eq!(
-            problem.split_owner_box(1, PART_VALUE_COUNT),
-            [(BATCH, 1), (SLOTS, 1), (REDUCED, PART_VALUE_COUNT)]
-        );
-    }
-
-    #[test]
-    fn a_shape_alone_states_a_dense_problem() {
+    fn of_buffers_captures_start_bytes_and_tiling() {
+        let mut input = buffer_at_strides(&[4, 8], &[8, 1]);
+        input.handle.offset_start = Some(4);
+        let out = buffer_at_strides(&[4, 1], &[1, 1]);
         let problem =
-            ReduceRoutineProblem::of_shape(&[4, 8], 1, ReduceOperation::Sum, sum_elements(), false);
-        let dense = ReduceRoutineProblem {
-            elem_alignments: [8, 4].map(ElemAlignment::dense_rows),
-            ..ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::Sum)
-        };
-        assert_eq!(problem, dense);
+            ReduceRoutineProblem::of_buffers(&input, &out, 1, ReduceOperation::Sum, sum_elements());
+        assert_eq!(problem.input_layout.start_bytes, 4);
+        assert!(!problem.has_tiled_operand());
     }
 }

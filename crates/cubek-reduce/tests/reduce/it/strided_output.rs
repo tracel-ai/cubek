@@ -3,14 +3,13 @@
 //! writes these rows as they lie.
 
 use cubecl::{prelude::*, zspace::Shape};
-use cubek_reduce::ReduceOperation;
-use cubek_reduce::kernels::{Reduce, ReduceElements, ReduceOpStrategy};
+use cubek_reduce::{Reduce, ReduceElements, ReduceOperation, ReduceStrategy};
 use cubek_test_utils::{HostDataType, StridedLayout, TestInput};
 
 use crate::reduce::it::test_case::{RULE, UNIT, is_the_references, ran};
 
 /// A sum along the first dim of `[8, 2, 4]`, its cells column-major.
-fn sums_into_column_major_cells(strategy: ReduceOpStrategy) {
+fn sums_into_column_major_cells(strategy: ReduceStrategy) {
     const VALUE_COUNT: usize = 8;
     const ROW_COUNT: usize = 2;
     const COLUMN_COUNT: usize = 4;

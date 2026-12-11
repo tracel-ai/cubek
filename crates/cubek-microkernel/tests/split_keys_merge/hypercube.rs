@@ -1,5 +1,5 @@
 //! The hypercube split-keys merge alone: the cubes of a box of queries each count themselves in,
-//! and the last to arrive merges the box's slots by one plane.
+//! and the last to arrive merges the box's slots across its planes.
 
 use crate::launch::split_keys_merge::{HypercubeMergeLaunch, HypercubeMergeTensors};
 use cubecl::ir::ElemType;
@@ -23,7 +23,7 @@ struct HypercubeMerge {
 }
 
 /// `queries` queries of `splits` slots `val_dim` wide, in boxes of `box_queries`, each box counted
-/// in by `cubes` cubes, merged into an output of `out`.
+/// in by `cubes` cubes of `planes` planes each, merged into an output of `out`.
 #[derive(Debug, Clone, Copy)]
 struct HypercubeMergeCase {
     out: ElemType,
@@ -32,6 +32,7 @@ struct HypercubeMergeCase {
     val_dim: usize,
     box_queries: usize,
     cubes: usize,
+    planes: usize,
 }
 
 impl ScopeChecker for HypercubeMerge {
@@ -50,6 +51,7 @@ impl ScopeChecker for HypercubeMerge {
             val_dim,
             box_queries,
             cubes,
+            planes,
         } = *case;
         let launch = HypercubeMergeLaunch {
             merge: HypercubeMergeShape {
@@ -62,6 +64,7 @@ impl ScopeChecker for HypercubeMerge {
                 seq_q: box_queries,
             },
             queries,
+            planes,
         };
         let slots = HostSlots::new(queries, splits, val_dim);
         let tensor = |values: Vec<f32>, shape, element| {
@@ -161,32 +164,58 @@ impl ScopeChecker for HypercubeMerge {
 fn the_last_cube_of_a_box_merges_it_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
     let shapes = [
-        // A query a box, three cubes a box.
+        // A query a box, three cubes a box, single plane.
         HypercubeMergeCase {
             out: F32,
             queries: 3,
-            splits: 4,
+            splits: 3,
             val_dim: 8,
             box_queries: 1,
             cubes: 3,
+            planes: 1,
         },
-        // Boxes of two queries, the last holding one, rows wider than the plane.
+        // Boxes of two queries, the last holding one, rows and splits wider than the plane, two
+        // planes a cube (`planes == box_queries`).
         HypercubeMergeCase {
             out: F32,
             queries: 3,
             splits: 48,
             val_dim: 128,
             box_queries: 2,
-            cubes: 3,
+            cubes: 48,
+            planes: 2,
         },
-        // A box one cube counts in and merges alone.
+        // Multi-plane strided merge with more queries than planes (`planes < box_queries`) and a
+        // partial tail box.
         HypercubeMergeCase {
             out: F32,
-            queries: 2,
+            queries: 7,
             splits: 4,
+            val_dim: 128,
+            box_queries: 5,
+            cubes: 4,
+            planes: 2,
+        },
+        // Multi-plane merge with more planes than queries in a box (`planes > box_queries`) so
+        // idle planes skip cleanly.
+        HypercubeMergeCase {
+            out: F32,
+            queries: 3,
+            splits: 2,
+            val_dim: 64,
+            box_queries: 2,
+            cubes: 2,
+            planes: 4,
+        },
+        // A box one cube counts in and merges alone across multiple planes.
+        HypercubeMergeCase {
+            out: F32,
+            queries: 4,
+            splits: 1,
             val_dim: 8,
-            box_queries: 1,
+            box_queries: 4,
             cubes: 1,
+            planes: 2,
         },
     ];
     let cases: Vec<_> = [F16, F32]

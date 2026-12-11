@@ -18,7 +18,7 @@ fn argtopk_k13_on_the_cube_launches() {
     ReduceScopeChecker.check([TestCase::new::<f32>(
         Shape::new([64, 4096]),
         Strides::new(&[4096, 1]),
-        Some(1),
+        1,
         CUBE,
     )
     .reduced_by(Op::ArgTopK(13))]);

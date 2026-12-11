@@ -3,6 +3,16 @@
 //! Every variant but `Specific` is a policy; `Specific` is a pin. Which
 //! kernel one resolves to is [`selector`](super::selector)'s.
 
+use super::MatmulAutotune;
+use super::problem::{MatmulProblem, OperandKind};
+use super::selector::measured_autotune;
+use crate::kernels::tensor::StoredTensor;
+use crate::tiled::storage::stored_tile;
+use cubecl::ir::ElemType;
+use cubek_microkernel::matmul::{MatmulOperand, MatmulStoredTile};
+use cubek_std::layout::stored::StoredValues;
+use cubek_std::matmul_dimensions::{K, M};
+use cubek_std::{Hardware, value_element};
 use serde::{Deserialize, Serialize};
 
 /// How a matmul picks its kernel.
@@ -40,6 +50,46 @@ pub enum MatmulOpStrategy {
     Heuristic(MatmulKernelHeuristic),
     /// Run exactly this kernel, for measuring it or holding it to a reference.
     Specific(MatmulKernel),
+}
+
+impl MatmulOpStrategy {
+    /// The tile, rows by `k`, a product of `problem` under this strategy on `hw` reads its lhs
+    /// stored in, where it reads one: an lhs written in it is read as stored rather than relaid.
+    /// `element` is the lhs's float element; a quantized lhs is stored at its values' element.
+    ///
+    /// # Guarantees
+    ///
+    /// `Some` only where all of these hold: the plan is the measured many-rows race; the lhs is
+    /// float, or quantized under a scheme read with its scales along `K`; `hw` stores an lhs tile
+    /// for that element; and the tile divides `m` and `k`.
+    pub fn lhs_tile(
+        self,
+        problem: &MatmulProblem,
+        element: ElemType,
+        hw: &Hardware,
+    ) -> Option<MatmulStoredTile> {
+        if measured_autotune(self, problem, hw) != Some(MatmulAutotune::ManyRows) {
+            return None;
+        }
+        let stored = match problem.operands.lhs {
+            OperandKind::Float => element,
+            OperandKind::Quantized(scheme) if StoredTensor::reads_scales_along(&scheme, [M, K]) => {
+                value_element(scheme.value)?
+            }
+            OperandKind::Quantized(_) => return None,
+        };
+        let tile = stored_tile(
+            hw,
+            MatmulOperand::Lhs,
+            StoredValues::Elements(stored),
+            stored,
+        )?;
+        let [rows, columns] = MatmulOperand::Lhs
+            .dimensions()
+            .map(|dimension| tile.extent(dimension));
+        let divides = problem.m.is_multiple_of(rows) && problem.k.is_multiple_of(columns);
+        divides.then_some(MatmulStoredTile { rows, columns })
+    }
 }
 
 /// How far from the routines in [`kernels`](crate::kernels) a

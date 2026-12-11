@@ -72,7 +72,11 @@ where
     ///
     /// Why this device cannot run the gate at this setting.
     pub fn launch(&self, call: &SwigluCall) -> Result<TensorHandle, Decline> {
-        self.launch_rows(SwigluTensors::new(&call.client, call.both.clone())?)
+        self.launch_rows(SwigluTensors::new(
+            &call.client,
+            &self.hw,
+            call.both.clone(),
+        )?)
     }
 
     /// The gate of [`launch`](Self::launch), written into `out`, a contiguous buffer the caller
@@ -91,6 +95,7 @@ where
     ) -> Result<TensorHandle, Decline> {
         self.launch_rows(SwigluTensors::contiguous(
             &call.client,
+            &self.hw,
             call.both.clone(),
             out,
         )?)
@@ -104,7 +109,7 @@ where
     ///
     /// Why this device cannot run the gate at this setting, or why `out` cannot hold it.
     pub fn launch_tiled(&self, call: &SwigluCall, out: PlainTensor) -> Result<(), Decline> {
-        let tensors = SwigluTensors::tiled(&call.client, call.both.clone(), out)?;
+        let tensors = SwigluTensors::tiled(&call.client, &self.hw, call.both.clone(), out)?;
         self.launch_on::<Buffered, _>(&tensors, |blueprint, grid| {
             tensors
                 .bind(blueprint, grid)
@@ -127,7 +132,7 @@ where
     ///
     /// Why this device cannot encode the gate at this setting, or why `out` cannot hold it.
     pub fn launch_encoded(&self, call: &SwigluCall, out: StoredTensor) -> Result<(), Decline> {
-        let tensors = SwigluTensors::encoded(&call.client, call.both.clone(), out)?;
+        let tensors = SwigluTensors::encoded(&call.client, &self.hw, call.both.clone(), out)?;
         self.launch_on::<Encoded, _>(&tensors, |blueprint, grid| tensors.bind(blueprint, grid))
     }
 
@@ -146,10 +151,9 @@ where
     }
 
     /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for. Not held: a key's problem places the
-    /// candidate in a round, and may never be launched.
+    /// routine declines it on the device it was listed for.
     pub fn prepared(&self, key: &SwigluKey) -> Option<SwigluRoutinePrepared<M>> {
-        R::prepare(&self.hw, &SwigluRoutineProblem::from(key), &self.settings)
+        self.prepare(&SwigluRoutineProblem::from(key))
             .ok()
             .map(|(blueprint, grid)| SwigluRoutinePrepared::new(blueprint, grid))
     }

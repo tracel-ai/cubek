@@ -1,9 +1,9 @@
 mod base;
 mod block;
+mod blueprint;
+mod deal;
 mod kernel;
 mod settings;
-#[cfg(test)]
-mod tests;
 
 pub use base::*;
 pub use settings::*;

@@ -12,14 +12,15 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::Dimension;
 use cubecl::tile::kind::Field;
 use cubecl::tile::layout::Stagger;
-use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::{Shape, Strides};
 use cubecl_common::{e4m3, ue8m0};
 use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::tiled::storage;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
@@ -32,6 +33,15 @@ const GLOBAL_SCALE: f32 = 2.;
 
 /// The scales of a format with one for each row, dealt over the rows in turn.
 const ROW_SCALES: [f32; 5] = [2., 0.25, 1., 4., 0.5];
+
+/// [`ROW_SCALES`] spread from `2^-6` to `2^6`, the span of a checkpoint's per-row scales against
+/// block scales this test does not shrink to match: the product of a block scale and its row's
+/// stays a normal `f16`.
+const WIDE_ROW_SCALES: [f32; 5] = [64., 0.015_625, 1., 8., 0.125];
+
+/// Scales a row that no power of two is among, so the product of a block scale and its row's
+/// scale, kept in the values, rounds in the element they are decoded in.
+const ODD_ROW_SCALES: [f32; 5] = [1.7, 0.3, 2.9, 0.65, 1.1];
 
 /// Block scales with one or two mantissa bits, which the quantizer and a `ue4m3` byte hold exactly;
 /// a `ue8m0` byte holds only the first.
@@ -46,10 +56,24 @@ pub(crate) enum PackedFormat {
     Mxfp4,
     /// MXFP4 under one more scale a row, its block scales at most one.
     Mxfp4RowFactored,
+    /// NVFP4 under one more scale a row in place of its one over the matrix.
+    Nvfp4RowFactored,
+    /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`WIDE_ROW_SCALES`].
+    Nvfp4RowFactoredWide,
+    /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
+    Nvfp4RowFactoredOdd,
     Mxfp8,
 }
 
 impl PackedFormat {
+    /// Whether its outer level holds one scale a row.
+    pub(crate) fn scaled_by_row(self) -> bool {
+        self.scheme()
+            .levels()
+            .nth(1)
+            .is_some_and(|outer| outer.size != BlockSize::TENSOR)
+    }
+
     pub(crate) fn scheme(self) -> QuantScheme {
         let blocks_of_32 = |value| {
             QuantScheme::default()
@@ -66,6 +90,12 @@ impl PackedFormat {
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
+            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide | Self::Nvfp4RowFactoredOdd => {
+                nvfp4_scheme().with_levels([
+                    block_scales(&nvfp4_scheme()),
+                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+                ])
+            }
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -133,8 +163,8 @@ impl PackedSlabs {
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
         );
-        let outer_scales =
-            outer_scales(&scheme, rows).map(|scales| upload(client, &[scales.len(), 1], &scales));
+        let outer_scales = outer_scales(spec.format, rows)
+            .map(|scales| upload(client, &[scales.len(), 1], &scales));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::of_handle(quantized.handle),
@@ -188,6 +218,24 @@ impl PackedSlabs {
         words: TileWords,
         tile: (usize, usize),
     ) -> StoredTensor {
+        self.in_tile_order_as(client, words, tile, ColumnRoles::Single)
+    }
+
+    /// [`in_tile_order`](Self::in_tile_order), its columns laid as `roles` says: in pairs, the
+    /// first half of its rows and the second stored strip by strip, as a gated product's gate and
+    /// up are.
+    ///
+    /// # Panics
+    ///
+    /// On a format other than NVFP4, an operand other than the rhs, or rows the roles do not split
+    /// into whole strips.
+    pub(crate) fn in_tile_order_as(
+        &self,
+        client: &Client,
+        words: TileWords,
+        tile: (usize, usize),
+        roles: ColumnRoles,
+    ) -> StoredTensor {
         assert!(
             matches!(self.spec.format, PackedFormat::Nvfp4)
                 && self.spec.operand == MatmulOperand::Rhs,
@@ -202,7 +250,8 @@ impl PackedSlabs {
         let order = TileOrder::laid(&scheme, words, tile)
             .expect("NVFP4 is tile order")
             .staggered(transaction)
-            .for_matrix(k, n);
+            .for_matrix(k, n)
+            .in_roles(roles);
         let word = ElemType::UInt(UIntKind::U32);
         let words_per_load = hw.load_values(word);
         let blocks = k / order.block();
@@ -210,16 +259,29 @@ impl PackedSlabs {
             storage::tile(client, source, dimensions, word, Some(field), storage)
                 .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
+        // `[n, ...]` of `strides`, its rows split by role where the columns are read in pairs:
+        // the first half of the rows role `0`, the second role `1`.
+        let by_role = |shape: &[usize], strides: &[usize]| {
+            let (rows, finer) = shape.split_first().expect("a matrix has rows");
+            let (shape, strides) = match roles {
+                ColumnRoles::Single => (shape.to_vec(), strides.to_vec()),
+                ColumnRoles::Pairs => (
+                    [&[2, rows / 2][..], finer].concat(),
+                    [&[rows / 2 * strides[0]][..], strides].concat(),
+                ),
+            };
+            Metadata::new(Shape::from(shape), Strides::from(strides))
+        };
         // The values as the kernel names them, `[n, k/block, block]`, counted in values.
         let packed = self.tensor.values();
         let row_words = packed.binding.strides[0];
-        let values = packed.bound_as(Metadata::new(
-            [n, blocks, order.block()],
-            [row_words * scheme.num_quants(), order.block(), 1],
+        let values = packed.bound_as(by_role(
+            &[n, blocks, order.block()],
+            &[row_words * scheme.num_quants(), order.block(), 1],
         ));
         let values = relayout(
             values,
-            &tile_order::values_dimensions(N),
+            &order.values_dimensions(N),
             Field::from(scheme.value),
             order.values_storage(N, words_per_load),
         );
@@ -234,8 +296,8 @@ impl PackedSlabs {
         let scales = match order.scales_storage(N, order.rows_a_load(N, words_per_load)) {
             None => scales,
             Some(storage) => PlainTensor::of_handle(relayout(
-                scales.bound_as(Metadata::new([n, blocks], [blocks, 1])),
-                &tile_order::scales_dimensions(N),
+                scales.bound_as(by_role(&[n, blocks], &[blocks, 1])),
+                &order.scales_dimensions(N),
                 Field::of_scale(block_scales(&scheme).dtype),
                 storage,
             )),
@@ -263,7 +325,8 @@ impl PackedSlabs {
     }
 
     /// Slabs, rows and the words of a block all hold different values, so a read of the wrong one
-    /// cannot match.
+    /// cannot match. A matrix of one row, a decode step's activation, has no other row to differ
+    /// from.
     fn assert_distinct(&self, scheme: &QuantScheme) {
         let PackedSlabsSpec { rows, k, .. } = self.spec;
         let slabs: Vec<&[f32]> = self.host.values.chunks(rows * k).collect();
@@ -273,7 +336,8 @@ impl PackedSlabs {
             }
         }
         assert!(
-            mostly_differ(&self.host.values[..k], &self.host.values[k..2 * k]),
+            self.host.values.len() < 2 * k
+                || mostly_differ(&self.host.values[..k], &self.host.values[k..2 * k]),
             "two rows hold the same values"
         );
         let words: Vec<&[f32]> = self.host.values[..block_of(scheme)]
@@ -293,7 +357,7 @@ impl PackedSlabsSpec {
     pub(crate) fn dequantized(&self) -> HostSlabs {
         let scheme = self.format.scheme();
         let exact = self.exact_values(&scheme);
-        let values = match outer_scales(&scheme, self.slabs * self.rows) {
+        let values = match outer_scales(self.format, self.slabs * self.rows) {
             Some(scales) => exact
                 .chunks(self.k)
                 .enumerate()
@@ -390,12 +454,17 @@ pub(crate) fn block_of(scheme: &QuantScheme) -> usize {
 
 /// The scales of `scheme`'s outer level for a matrix of `rows` rows, where it has one: one over all
 /// of it, or one for each row.
-fn outer_scales(scheme: &QuantScheme, rows: usize) -> Option<Vec<f32>> {
-    let outer = scheme.levels().nth(1)?;
-    Some(match outer.size {
-        BlockSize::TENSOR => vec![GLOBAL_SCALE],
-        _ => (0..rows)
-            .map(|row| ROW_SCALES[row % ROW_SCALES.len()])
+fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
+    format.scheme().levels().nth(1)?;
+    let row_scales = match format {
+        PackedFormat::Nvfp4RowFactoredWide => WIDE_ROW_SCALES,
+        PackedFormat::Nvfp4RowFactoredOdd => ODD_ROW_SCALES,
+        _ => ROW_SCALES,
+    };
+    Some(match format.scaled_by_row() {
+        false => vec![GLOBAL_SCALE],
+        true => (0..rows)
+            .map(|row| row_scales[row % row_scales.len()])
             .collect(),
     })
 }

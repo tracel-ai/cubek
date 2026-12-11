@@ -1,4 +1,4 @@
-//! The CPU reference of a reduction ([`ReduceReference`]).
+//! Host-side CPU reference evaluator for reductions ([`ReduceReferenceEvaluator`]).
 
 mod base;
 

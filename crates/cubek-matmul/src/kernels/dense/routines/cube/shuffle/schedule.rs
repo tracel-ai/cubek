@@ -69,10 +69,35 @@ impl LoadingSchedule {
         ..Self::SPLIT_K
     };
 
+    /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit — one
+    /// resident wave of 32-plane cubes on RDNA3/3.5 WGPs, avoiding a second wave's launch tail
+    /// while keeping lock-free [`CubeMeet::InSlots`] reduction for epilogue fusion. Measured at
+    /// 105–114% of raw word read across Qwen3-8B NVFP4 tile-order `o`, `qkv`, and `down` on a
+    /// Radeon 8060S.
+    pub const ONE_TRANSACTION_RESIDENT: Self = Self {
+        cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+        ..Self::ONE_TRANSACTION
+    };
+
+    /// One stored tile read per plane with one column per unit and eight planes along `K`: avoids
+    /// saturating a cube at 1024 threads and reaches 110–115% of raw word read on Qwen3-8B NVFP4
+    /// tile-order `qkv` and `down` on a Radeon 8060S.
+    pub const ONE_TILE_COMPACT: Self = Self {
+        columns: NonZeroUsize::MIN,
+        planes: NonZeroUsize::new(8).unwrap(),
+        ..Self::ONE_TILE
+    };
+
     /// The schedules measured fastest somewhere, which the few-rows autotune races against a
     /// packed rhs: the rest of [`space`](Self::space) would multiply every tune for points no
     /// projection has been measured to win on.
-    pub const MEASURED: [Self; 3] = [Self::SPLIT_K, Self::ONE_TRANSACTION, Self::ONE_TILE];
+    pub const MEASURED: [Self; 5] = [
+        Self::SPLIT_K,
+        Self::ONE_TRANSACTION,
+        Self::ONE_TILE,
+        Self::ONE_TRANSACTION_RESIDENT,
+        Self::ONE_TILE_COMPACT,
+    ];
 
     /// Every schedule the cube shuffle can run: each load, each placement of a plane's units,
     /// one to eight columns a unit, four to thirty-two planes, and the cubes
@@ -158,6 +183,9 @@ mod tests {
                 "cube-shuffle-matmul block=1x1 k_split=one-transaction planes_along_k=32 \
                  by_block cubes_per_worker=4",
                 "cube-shuffle-matmul block=2x1 k_split=one-tile planes_along_k=32 by_block",
+                "cube-shuffle-matmul block=1x1 k_split=one-transaction planes_along_k=32 \
+                 by_block cubes_per_worker=2",
+                "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=8 by_block",
             ]
         );
     }

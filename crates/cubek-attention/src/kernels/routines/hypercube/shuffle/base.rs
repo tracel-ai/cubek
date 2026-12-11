@@ -238,20 +238,30 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         microkernel.vectorize(&partitioning.cube_space(), vectorization);
     }
 
-    /// Nothing of its own: its cubes' microkernel walks each cube's run of the keys and counts
-    /// each cube's partial.
+    /// Its cubes' microkernel walks each cube's run of the keys and counts each cube's partial
+    /// write; when the routine merges in the same launch ([`HypercubeMerge::LastArrival`]), also
+    /// counts the merge reading those partials back.
     fn estimate(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        blueprint.microkernel.estimate(
-            &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
-            grid.planes(),
-            estimate,
-        );
+        let item = problem.work_item();
+        let cube_space = blueprint.partitioning.cube_space();
+        blueprint
+            .microkernel
+            .estimate(&item, &cube_space, grid.planes(), estimate);
+        if M::MERGE == HypercubeMerge::LastArrival
+            && let Some(staging) = estimate.staging.as_mut()
+        {
+            staging
+                .reads
+                .push(HypercubeAttentionMicrokernel::partial_stream(
+                    &item,
+                    &cube_space,
+                ));
+        }
     }
 
     /// A cube holds its planes along the keys, and the shared memory its microkernel and its merge

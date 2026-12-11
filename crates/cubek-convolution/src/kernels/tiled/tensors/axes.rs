@@ -15,8 +15,11 @@ fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
 }
 
 /// `tensor` with its channel axis cut into `[groups, channels / groups]` where `grouping` is
-/// grouped, by shape and strides alone. An axis the groups do not divide is the caller's to
-/// have refused.
+/// grouped, by shape and strides alone.
+///
+/// # Assumptions
+///
+/// `tensor` has the axis, and the groups divide it.
 ///
 /// # Errors
 ///

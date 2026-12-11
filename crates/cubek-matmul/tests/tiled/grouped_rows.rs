@@ -1,7 +1,7 @@
 //! Row groups of a flat, unpadded activation against a packed stack: each row group reads and writes
 //! only its own rows, so the poison the output starts as stays where no row group reaches. The
 //! same row groups over a buffer of source rows each group gathers its rows from, against a float
-//! stack.
+//! stack. And batches each reading one slab whole, as a routed product does.
 
 use core::num::NonZeroUsize;
 use cubecl::{
@@ -14,12 +14,12 @@ use cubecl::{
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings, MATMUL_BOX_OTHER_THAN_ROW_GROUP,
-    MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
-    RowGroups,
+    MATMUL_PACKED_WALK_PAST_K, MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine,
+    PlaneShuffleMatmulRoutineSettings, RowGroups,
 };
 use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand};
+use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulMicrokernel, MatmulOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{HostData, HostDataVec, ScopeChecker, TestOutcome, ValidationResult};
@@ -34,9 +34,10 @@ const N: usize = 96;
 /// Rows past the last row group, which none covers.
 const UNCOVERED_ROWS: usize = 7;
 
-/// The row groups over a stack of NVFP4 slabs `k` deep, none longer than `max_rows`.
+/// The row groups over a stack of packed slabs `k` deep, none longer than `max_rows`.
 #[derive(Debug, Clone)]
 struct GroupedRowsProduct {
+    format: PackedFormat,
     k: usize,
     max_rows: usize,
 }
@@ -67,7 +68,7 @@ impl GroupedRowsProduct {
 
     fn stack(&self) -> PackedSlabsSpec {
         PackedSlabsSpec {
-            format: PackedFormat::Nvfp4,
+            format: self.format,
             operand: MatmulOperand::Rhs,
             slabs: SLABS,
             rows: N,
@@ -77,10 +78,17 @@ impl GroupedRowsProduct {
     }
 
     fn activation(&self) -> Vec<f16> {
-        (0..self.rows() * self.k)
-            .map(|i| f16::from_f32(((i * 7919 + 104_729) % 2003) as f32 / 1001.5 - 1.))
-            .collect()
+        activation(self.rows() * self.k, (7919, 104_729, 2003))
     }
+}
+
+/// `len` activations in `[-1, 1)`, the `i`-th `(i · step + start) mod modulus` scaled over the
+/// modulus.
+fn activation(len: usize, (step, start, modulus): (usize, usize, usize)) -> Vec<f16> {
+    let half = modulus as f32 / 2.;
+    (0..len)
+        .map(|i| f16::from_f32(((i * step + start) % modulus) as f32 / half - 1.))
+        .collect()
 }
 
 /// Each row group's `(start, end, slab)`, from its `(rows, slab)`.
@@ -171,8 +179,12 @@ impl RoutineProduct for GroupedRowsProduct {
 #[test]
 fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    let products = [128, 160].map(|k| GroupedRowsProduct { k, max_rows: 4 });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+    let products = [128, 160].map(|k| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4,
+        k,
+        max_rows: 4,
+    });
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
@@ -186,7 +198,11 @@ fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
 #[test]
 fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct { k: 128, max_rows });
+    let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4,
+        k: 128,
+        max_rows,
+    });
     let settings = [CubeStagedMatmulRoutineSettings::PACKED];
     attempt_and_settle(
         &staged,
@@ -194,6 +210,218 @@ fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
         |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
         |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     );
+}
+
+/// A stack under one outer scale a row, each slab's own, which a launch multiplies into the values
+/// as it reads them: each row group reads its slab's scales.
+#[test]
+fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
+    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let products = [128, 160].map(|k| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4RowFactoredWide,
+        k,
+        max_rows: 4,
+    });
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+    attempt_and_settle(
+        &shuffle,
+        shuffle.at(settings, &products),
+        |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+        capped_launch_declines,
+    );
+}
+
+/// [`plane_shuffle_row_groups_read_their_slabs_row_scales`] for the staged cube.
+#[test]
+fn cube_staged_row_groups_read_their_slabs_row_scales() {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4RowFactoredWide,
+        k: 128,
+        max_rows,
+    });
+    let settings = cube_staged_packed_settings();
+    attempt_and_settle(
+        &staged,
+        staged.at(settings, &products),
+        |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+        over_stack_of(
+            PackedFormat::Nvfp4RowFactoredWide,
+            staged_row_group_declines,
+        ),
+    );
+}
+
+/// Batches of a few rows each, every batch reading the slab of a packed stack its entry names, the
+/// last entry past the stack, so its batch sums nothing.
+#[derive(Debug, Clone)]
+struct RoutedProduct {
+    format: PackedFormat,
+    k: usize,
+    rows: usize,
+}
+
+impl RoutedProduct {
+    /// Each batch's slab: every slab, one twice, and one past the stack.
+    const ENTRIES: [u32; 6] = [2, 0, 3, 2, 1, SLABS as u32];
+
+    fn stack(&self) -> PackedSlabsSpec {
+        PackedSlabsSpec {
+            format: self.format,
+            operand: MatmulOperand::Rhs,
+            slabs: SLABS,
+            rows: N,
+            k: self.k,
+            seed: 4,
+        }
+    }
+
+    fn batches(&self) -> usize {
+        Self::ENTRIES.len()
+    }
+
+    fn activation(&self) -> Vec<f16> {
+        activation(self.batches() * self.rows * self.k, (6007, 7919, 1999))
+    }
+}
+
+impl RoutineProduct for RoutedProduct {
+    fn launch<R, M, SM>(
+        &self,
+        routine: &R,
+        hw: &Hardware,
+        client: &Client,
+        settings: &R::Settings,
+    ) -> Result<TensorHandle, Decline>
+    where
+        R: MatmulRoutine<M, SM>,
+        M: MatmulMicrokernel,
+    {
+        let batches = self.batches();
+        let lhs = upload(client, &[batches, self.rows, self.k], &self.activation());
+        let rhs = PackedSlabs::new(client, self.stack()).stack();
+        let table = MatmulIndexTable::Slab {
+            slabs: SLABS,
+            entries: upload(client, &[batches], &Self::ENTRIES),
+            groups: None,
+        };
+        let shape = Shape::from(vec![batches, self.rows, N]);
+        let (out, bound) = Self::poisoned(client, shape, lhs.elem);
+        routine.launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
+        Ok(out)
+    }
+
+    fn reference(&self) -> HostData {
+        let lhs: Vec<f32> = self.activation().iter().map(|half| half.to_f32()).collect();
+        let stack = self.stack().dequantized();
+        let (rows, k) = (self.rows, self.k);
+        let out = Self::ENTRIES
+            .iter()
+            .enumerate()
+            .flat_map(|(batch, &slab)| {
+                (0..rows * N).map(move |at| (batch, slab as usize, at / N, at % N))
+            })
+            .map(|(batch, slab, row, j)| match slab < SLABS {
+                true => (0..k)
+                    .map(|kk| lhs[(batch * rows + row) * k + kk] * stack.cell(slab, kk, j))
+                    .sum(),
+                false => 0.,
+            })
+            .collect();
+        let shape = Shape::from(vec![self.batches(), rows, N]);
+        HostData::row_major(HostDataVec::F32(out), shape)
+    }
+
+    fn tolerance(&self) -> f32 {
+        match self.format {
+            PackedFormat::Nvfp4RowFactoredOdd => ODD_SCALES_TOLERANCE,
+            _ => 1e-2,
+        }
+    }
+}
+
+/// The tolerance of a routed product whose row scales are no power of two: it covers rounding each
+/// value, kept under the product of its block scale and its row's, to the `f16` it is decoded in.
+const ODD_SCALES_TOLERANCE: f32 = 0.1;
+
+/// The formats the stacks of the routed products are built in: NVFP4 under one scale over the stack,
+/// and under one a row spread wide and no power of two.
+const ROUTED_FORMATS: [PackedFormat; 3] = [
+    PackedFormat::Nvfp4,
+    PackedFormat::Nvfp4RowFactoredWide,
+    PackedFormat::Nvfp4RowFactoredOdd,
+];
+
+/// The routed products over a stack of `format`: one row and three, at a depth of whole blocks and
+/// at one past a power of two.
+fn routed_products(format: PackedFormat) -> [RoutedProduct; 2] {
+    [(1, 128), (3, 160)].map(|(rows, k)| RoutedProduct { format, k, rows })
+}
+
+/// Routed batches over each of [`ROUTED_FORMATS`] at every plane shuffle setting that reads a
+/// table: each batch multiplies in its own slab's scales, and each format launches.
+#[test]
+fn plane_shuffle_routed_batches_read_their_slabs_scales() {
+    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    for format in ROUTED_FORMATS {
+        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        attempt_and_settle(
+            &shuffle,
+            shuffle.at(settings, &routed_products(format)),
+            |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+            capped_launch_declines,
+        );
+    }
+}
+
+/// What the plane shuffle declines over a table: a capped launch, which walks no batches.
+fn capped_launch_declines(why: &Decline) -> bool {
+    *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED
+}
+
+/// The settings the staged cube races on the test device against a stack it decodes: its packed
+/// settings, the one-step boxes among them.
+fn cube_staged_packed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    CubeStagedMatmulRoutine.packed_settings(&hw)
+}
+
+/// What the staged cube's packed settings decline over a small stack read in row groups: a box
+/// other than one row group, and a stage deeper than what is left of `K`.
+fn staged_row_group_declines(why: &Decline) -> bool {
+    *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP || *why == MATMUL_PACKED_WALK_PAST_K
+}
+
+/// What the staged cube's packed settings decline over a small routed stack: a box whose step its
+/// `n` or `k` is no whole number of, and a stage deeper than what is left of `K`.
+fn staged_routed_declines(why: &Decline) -> bool {
+    *why == MATMUL_READS_UNCLOSED || *why == MATMUL_PACKED_WALK_PAST_K
+}
+
+/// `declines`, and over a stack of a `format` scaled by row, a ring's refusal of it.
+fn over_stack_of(
+    format: PackedFormat,
+    declines: fn(&Decline) -> bool,
+) -> impl Fn(&Decline) -> bool {
+    move |why| {
+        declines(why)
+            || (format.scaled_by_row() && *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING)
+    }
+}
+
+/// [`plane_shuffle_routed_batches_read_their_slabs_scales`] for the staged cube, at its packed
+/// settings.
+#[test]
+fn cube_staged_routed_batches_read_their_slabs_scales() {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    for format in ROUTED_FORMATS {
+        attempt_and_settle(
+            &staged,
+            staged.at(cube_staged_packed_settings(), &routed_products(format)),
+            |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+            over_stack_of(format, staged_routed_declines),
+        );
+    }
 }
 
 /// The element a gathered product reads and writes.
@@ -493,33 +721,34 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
     );
 }
 
-/// The formats the packed stacks of the gathered products are built in: NVFP4, blocks of 16, and
-/// MXFP4, blocks of 32.
-const GATHERED_FORMATS: [PackedFormat; 2] = [PackedFormat::Nvfp4, PackedFormat::Mxfp4];
+/// The formats the packed stacks of the gathered products are built in: NVFP4, blocks of 16, under
+/// one scale over the stack and under one a row, and MXFP4, blocks of 32.
+const GATHERED_FORMATS: [PackedFormat; 3] = [
+    PackedFormat::Nvfp4,
+    PackedFormat::Mxfp4,
+    PackedFormat::Nvfp4RowFactored,
+];
 
 /// Every plane shuffle setting that serves a packed stack writes the gathered rows of each row
 /// group and nothing else.
 #[test]
 fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    let products = GATHERED_FORMATS
-        .into_iter()
-        .flat_map(|format| {
-            [128, 160].map(|k| GatheredRowsProduct {
-                stack: GatheredStack::Packed(format),
-                k,
-                max_rows: 4,
-                padding: SourcePadding::InRange,
-            })
-        })
-        .collect::<Vec<_>>();
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
-    attempt_and_settle(
-        &shuffle,
-        shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
-        |why| *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED,
-    );
+    for format in GATHERED_FORMATS {
+        let products = [128, 160].map(|k| GatheredRowsProduct {
+            stack: GatheredStack::Packed(format),
+            k,
+            max_rows: 4,
+            padding: SourcePadding::InRange,
+        });
+        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        attempt_and_settle(
+            &shuffle,
+            shuffle.at(settings, &products),
+            |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+            capped_launch_declines,
+        );
+    }
 }
 
 /// A cube holds a row group in one box, so only the products whose `max_rows` is as tall as the
@@ -528,19 +757,20 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
 #[test]
 fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stack() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let products = [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
-        stack: GatheredStack::Packed(PackedFormat::Nvfp4),
-        k: 128,
-        max_rows,
-        padding: SourcePadding::InRange,
-    });
-    let settings = [CubeStagedMatmulRoutineSettings::PACKED];
-    attempt_and_settle(
-        &staged,
-        staged.at(settings, &products),
-        |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-        |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
-    );
+    for format in [PackedFormat::Nvfp4, PackedFormat::Nvfp4RowFactored] {
+        let products = [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
+            stack: GatheredStack::Packed(format),
+            k: 128,
+            max_rows,
+            padding: SourcePadding::InRange,
+        });
+        attempt_and_settle(
+            &staged,
+            staged.at(cube_staged_packed_settings(), &products),
+            |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+            over_stack_of(format, staged_row_group_declines),
+        );
+    }
 }
 
 /// Launches `scope` on every case, enforcing each that launches, and settles the refusals
@@ -549,7 +779,7 @@ fn attempt_and_settle<S: ScopeChecker>(
     scope: &S,
     cases: impl IntoIterator<Item = S::Case>,
     lacking: fn(&Decline) -> bool,
-    expected: fn(&Decline) -> bool,
+    expected: impl Fn(&Decline) -> bool,
 ) {
     let (launched, refused) = scope.attempt_all(cases);
     settle(launched, &refused, lacking, expected);
@@ -561,7 +791,7 @@ fn settle(
     launched: usize,
     refused: &[Decline],
     lacking: fn(&Decline) -> bool,
-    expected: fn(&Decline) -> bool,
+    expected: impl Fn(&Decline) -> bool,
 ) {
     assert!(
         refused

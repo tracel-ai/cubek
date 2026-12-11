@@ -1,6 +1,6 @@
 //! The hypercube split-keys merge on its work item: the slots `splits` workers left for every query
 //! of one head, the queries in boxes of `merge.seq_q`, every box counted in by `merge.cubes` cubes,
-//! the last of which merges it by one plane. Each cube first stores its own share of the slots, the
+//! the last of which merges it across its planes. Each cube first stores its own share of the slots, the
 //! splits it would have walked, so a box's slots are whole only once its last cube has arrived.
 
 use cubecl::prelude::*;
@@ -17,6 +17,7 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 pub struct HypercubeMergeLaunch {
     pub merge: HypercubeMergeShape,
     pub queries: usize,
+    pub planes: usize,
 }
 
 /// What a cube of every box reads and writes, all row-major: the slots' values each cube stores its
@@ -63,7 +64,7 @@ impl HypercubeMergeLaunch {
             hypercube_merge_kernel::launch_unchecked(
                 client,
                 CubeCount::new_3d(1, self.boxes() as u32, 1),
-                CubeDim::new_1d(self.merge.slots.units as u32),
+                CubeDim::new_2d(self.merge.slots.units as u32, self.planes as u32),
                 1,
                 arg(&tensors.out),
                 Some(arg(&tensors.logsumexp)).into(),
@@ -124,6 +125,14 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     }
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, merge.seq_q);
     hypercube_split_keys_merge_microkernel::<EA, E, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, merge,
+        &slot_box,
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        arrivals,
+        merge.cubes,
+        merge,
     );
 }

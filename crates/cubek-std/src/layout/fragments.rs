@@ -4,6 +4,8 @@
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, SmallVec, Strides, Tiling};
 
+use crate::layout::ColumnRoles;
+
 /// One logical dim's fragments, coarsest first: `(extent, stride)` in values.
 pub type Fragments = SmallVec<[(usize, usize); 4]>;
 
@@ -51,13 +53,24 @@ pub fn assemble(dims: &[&[(usize, usize)]]) -> Metadata {
 }
 
 /// The tile the trailing two logical dims of `meta` are stored in, one extent per dim in the order
-/// it states them: every fragment of a dim but its coarsest, which counts the tiles. A buffer of
+/// it states them: every fragment of a dim but its coarsest, which counts the tiles, and but the
+/// roles of a weight whose columns are read in pairs, which lead them at a step finer than the
+/// strips' ([`TileOrder::in_roles`](crate::layout::tile_order::TileOrder::in_roles)). A buffer of
 /// one fragment a dim is stored in tiles of one value, `(1, 1)`. `(k, n)` for a weight's own
 /// statement, `(n, k)` for its rows.
 pub fn tile(meta: &Metadata) -> (usize, usize) {
     let dims = fragments(meta);
-    let inside =
-        |dim: &Fragments| -> usize { dim.iter().skip(1).map(|&(extent, _)| extent).product() };
+    let inside = |dim: &Fragments| -> usize {
+        // The fragments that count tiles: the strips, and the roles that lead them under pairs.
+        let counted = match ColumnRoles::of_fragments(dim) {
+            Some(ColumnRoles::Pairs) => 2,
+            Some(ColumnRoles::Single) | None => 1,
+        };
+        dim.iter()
+            .skip(counted)
+            .map(|&(extent, _)| extent)
+            .product()
+    };
     let [first, second] = [&dims[dims.len() - 2], &dims[dims.len() - 1]];
     (inside(first), inside(second))
 }

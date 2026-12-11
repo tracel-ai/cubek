@@ -14,7 +14,8 @@ mod fragment {
 
     use core::num::NonZeroUsize;
     use cubecl::features::MmaConfig;
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+    use cubecl::ir::{ElemType, FloatKind, TargetProperties};
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
     use cubek_microkernel::attention::cube::{CubeAttentionPlane, CubeAttentionPlaneSettings};
@@ -263,7 +264,10 @@ mod fragment {
         let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
         let mut hw = devices::offering_mma(hw, squares.to_vec());
         devices::topology(&mut hw).max_shared_memory_size = 64 * 1024;
-        hw
+        let target = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
+        Hardware::new(hw.properties, &target)
     }
 
     /// Planes holding their query in registers take its stage's bytes out of the cube's shared

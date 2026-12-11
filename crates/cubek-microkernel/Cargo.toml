@@ -27,7 +27,7 @@ reduce = []
 cpu-reference = ["reduce"]
 zero = []
 rms-norm = ["row-store"]
-swiglu = ["row-store"]
+swiglu = ["row-store", "dep:half"]
 interpolate = []
 pool = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
@@ -37,6 +37,7 @@ row-store = []
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
+half = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]

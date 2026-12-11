@@ -18,9 +18,10 @@ pub struct ConvFreeDimensions {
 
 impl ConvFreeDimensions {
     /// The dimensions in the order the instruction reads them.
-    pub fn in_order(&self) -> Vec<Dimension> {
-        let across = self.across.as_slice();
-        [&self.outer[..], across, &[self.m, self.n]].concat()
+    pub fn in_order(&self) -> impl Iterator<Item = Dimension> + '_ {
+        (self.outer.iter().copied())
+            .chain(self.across)
+            .chain([self.m, self.n])
     }
 
     /// The last two of `dimensions` as the rows and the columns, the one before them across and
@@ -54,8 +55,10 @@ pub struct ConvContractedDimensions {
 
 impl ConvContractedDimensions {
     /// The dimensions in the order a box walks them.
-    pub fn in_order(&self) -> Vec<Dimension> {
-        [&self.outer[..], self.beside.as_slice(), &[self.k]].concat()
+    pub fn in_order(&self) -> impl Iterator<Item = Dimension> + '_ {
+        (self.outer.iter().copied())
+            .chain(self.beside)
+            .chain([self.k])
     }
 
     /// The last of `dimensions` as `k`, the one before it beside `k` and the rest outer.
@@ -124,7 +127,7 @@ impl SpatialDimensions {
         ViewRun {
             operand,
             first,
-            len: self.spatial_dims.0,
+            dim_count: self.spatial_dims.0,
         }
     }
 }

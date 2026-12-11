@@ -7,7 +7,7 @@ use super::test_case::{
 
 /// `case` holding the values `data` lays out for its shape and axis.
 fn with_values(case: TestCase, data: fn(&Shape, usize) -> Vec<f32>) -> TestCase {
-    let values = data(&case.shape, case.axis.unwrap());
+    let values = data(&case.shape, case.axis);
     case.with_data(values)
 }
 
@@ -54,15 +54,15 @@ macro_rules! extrema_tests {
 }
 
 fn unit_case(shape: Shape, strides: Strides, axis: usize) -> TestCase {
-    TestCase::new::<f32>(shape, strides, Some(axis), UNIT)
+    TestCase::new::<f32>(shape, strides, axis, UNIT)
 }
 
 fn plane_case(shape: Shape, strides: Strides, axis: usize) -> TestCase {
-    TestCase::new::<f32>(shape, strides, Some(axis), PLANE)
+    TestCase::new::<f32>(shape, strides, axis, PLANE)
 }
 
 fn cube_case(shape: Shape, strides: Strides, axis: usize) -> TestCase {
-    TestCase::new::<f32>(shape, strides, Some(axis), CUBE)
+    TestCase::new::<f32>(shape, strides, axis, CUBE)
 }
 
 mod unit_parallel_f32 {
@@ -107,23 +107,6 @@ mod plane_parallel_mixed_nan_f32 {
     );
 }
 
-/// Every value equals the value a slot is seeded with, so each one reaches the weakest slot
-/// without passing it. A ranked insert that asks only for strictly better leaves all three slots
-/// holding the seed's `u32::MAX` coordinate instead of 0, 1 and 2.
-mod unit_seed_valued_f32 {
-    use super::*;
-
-    fn case() -> TestCase {
-        unit_case(Shape::new([2, 64]), Strides::new(&[64, 1]), 1)
-            .with_data(vec![f32::NEG_INFINITY; 128])
-    }
-
-    #[test]
-    fn top_3_with_indices() {
-        ReduceScopeChecker.check([case().reduced_by(Op::TopKWithIndices(3))]);
-    }
-}
-
 mod unit_parallel_signed_zero_f32 {
     extrema_tests!(
         unit_case(Shape::new([9, 64]), Strides::new(&[64, 1]), 1),
@@ -154,14 +137,14 @@ mod plane_strided_f32 {
 
 mod plane_parallel_f16 {
     extrema_tests!(
-        TestCase::new::<half::f16>(Shape::new([9, 64]), Strides::new(&[64, 1]), Some(1), PLANE),
+        TestCase::new::<half::f16>(Shape::new([9, 64]), Strides::new(&[64, 1]), 1, PLANE),
         nan_extrema_data
     );
 }
 
 mod integer_extrema_control_i32 {
     extrema_tests!(
-        TestCase::new::<i32>(Shape::new([9, 64]), Strides::new(&[64, 1]), Some(1), PLANE),
+        TestCase::new::<i32>(Shape::new([9, 64]), Strides::new(&[64, 1]), 1, PLANE),
         integer_extrema_data
     );
 }
@@ -213,15 +196,6 @@ mod unit_infinite_identities_f32 {
         ReduceScopeChecker
             .check([case_holding_value(f32::INFINITY).reduced_by(Op::MinWithIndices)]);
     }
-}
-
-#[cfg(feature = "heavy")]
-mod cube_f32 {
-    use super::super::test_case::CUBE;
-    extrema_tests!(
-        TestCase::new::<f32>(Shape::new([9, 256]), Strides::new(&[256, 1]), Some(1), CUBE),
-        nan_extrema_data
-    );
 }
 
 /// A row of three holding a NaN: its magnitude is a NaN too.

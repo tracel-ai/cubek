@@ -11,7 +11,7 @@ pub use strategy::strategies;
 use cubecl::prelude::*;
 use cubek_test_utils::{CatalogEntry, CategoryWork, ComputeWork, RunSamples, client};
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 use crate::strategy::Strategy;
 
 pub struct Category;
@@ -67,6 +67,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
 
         let (bytes_read, bytes_written) = cost.traffic();

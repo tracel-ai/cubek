@@ -160,6 +160,25 @@ impl AttentionTuneInputs {
         self.tensors.logsumexp()
     }
 
+    /// The same call as a race measures it: every sequence attending as many keys as its key's
+    /// depth reaches, on the call's own tensors otherwise. The call's lengths are those its
+    /// cache holds now, a walk's few keys at a bucket's first call, and candidates raced over them
+    /// tie where the bucket's real depth tells them apart.
+    ///
+    /// # Guarantees
+    ///
+    /// Every sequence attends the key's depth, or the keys its cache holds where fewer; the call's own
+    /// lengths are left as they are.
+    pub fn raced_at_depth(&self) -> Self {
+        let depth = self.positions_read() as u32;
+        let lengths = vec![depth; self.sequences()];
+        let lengths = PlainTensor::of_u32s(&self.client, &[lengths.len()], &lengths);
+        Self {
+            tensors: self.tensors.clone().with_lengths(lengths),
+            ..self.clone()
+        }
+    }
+
     /// The key many query positions are tuned under: the call's queries over its depth.
     pub fn many_queries_key(&self) -> AttentionKey {
         self.key_of(self.queries(), self.depth)

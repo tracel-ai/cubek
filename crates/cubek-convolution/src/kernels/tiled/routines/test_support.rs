@@ -107,3 +107,15 @@ pub fn problems() -> [(&'static str, Conv2dProblem); 3] {
         ),
     ]
 }
+
+/// A CPU runtime of `thread_count` hardware threads over `core_count` physical cores.
+pub fn cpu(thread_count: u32, core_count: u32) -> Hardware {
+    let mut hw = devices::cpu_12();
+    let topology = devices::topology(&mut hw);
+    topology.vector_register_count = Some(16);
+    topology.num_cpu_cores = Some(thread_count);
+    topology.num_cpu_physical_cores = Some(core_count);
+    topology.max_units_per_cube = thread_count;
+    topology.max_cube_dim = (thread_count, thread_count, thread_count);
+    hw
+}

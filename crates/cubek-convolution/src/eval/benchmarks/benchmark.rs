@@ -12,14 +12,14 @@ use cubek_matmul::{
     definition::MatmulElems,
     definition::{MatmulPrecision, MatrixPrecision},
 };
-use cubek_std::InputBinding;
+use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{RunSamples, TestInput};
 
 use crate::{
     ConvolutionInputs, Strategy,
     components::ConvolutionOperation,
     eval::benchmarks::problem::{Conv2dElement, Conv2dProblem},
-    kernels::tiled::ConvBias,
+    kernels::tiled::{ConvBias, ConvRoutineKind, ConvTensors, CubeStagedConvCandidate},
     launch_ref,
 };
 
@@ -48,9 +48,16 @@ fn bench_as<MP: MatmulPrecision>(
     let device = cubecl::test_device();
     let client = device.client();
 
+    let candidate = match strategy {
+        Strategy::Tile(ConvRoutineKind::CubeStaged(Some(settings))) => Some(
+            CubeStagedConvCandidate::new(*settings, &Hardware::from_client(&client)),
+        ),
+        _ => None,
+    };
     let bench = Conv2dBench::<MP> {
         problem: problem.clone(),
         strategy: strategy.clone(),
+        candidate,
         device,
         client,
         samples: num_samples,
@@ -68,6 +75,9 @@ fn bench_as<MP: MatmulPrecision>(
 struct Conv2dBench<MP> {
     problem: Conv2dProblem,
     strategy: Strategy,
+    /// A pinned cube staged setting, launched as a caller that raced it does: prepared once for
+    /// the problem, so a sample times the launch and not the preparation.
+    candidate: Option<CubeStagedConvCandidate>,
     device: cubecl::Device,
     client: Client,
     samples: usize,
@@ -79,6 +89,21 @@ fn make_uniform(client: &Client, shape: &[usize], dtype: ElemType, seed: u64) ->
         .dtype(dtype)
         .uniform(seed, 0.0, 1.0)
         .generate_without_host_data()
+}
+
+impl<MP> Conv2dBench<MP> {
+    /// `inputs` launched by `candidate`, which prepared the problem on its first launch.
+    fn launch_candidate(
+        &self,
+        candidate: &CubeStagedConvCandidate,
+        inputs: ConvolutionInputs,
+        elems: MatmulElems,
+    ) -> Result<(), String> {
+        let window = self.problem.args.windows();
+        let tensors = ConvTensors::of(&self.client, inputs, &window, elems)
+            .map_err(|it| format!("{it:?}"))?;
+        candidate.launch(tensors).map_err(|it| format!("{it:?}"))
+    }
 }
 
 const NO_TRANSPOSED_FORWARD: &str = "the benchmark has no transposed forward";
@@ -132,15 +157,17 @@ impl<MP: MatmulPrecision> Benchmark for Conv2dBench<MP> {
             Operation::ForwardTransposed => return Err(NO_TRANSPOSED_FORWARD.to_string()),
         };
 
-        launch_ref::<2>(
-            &self.strategy,
-            &self.client,
-            inputs,
-            self.problem.args,
-            elems,
-        )
-        .map_err(|it| format!("{it:?}"))?;
-        Ok(())
+        match &self.candidate {
+            Some(candidate) => self.launch_candidate(candidate, inputs, elems),
+            None => launch_ref::<2>(
+                &self.strategy,
+                &self.client,
+                inputs,
+                self.problem.args,
+                elems,
+            )
+            .map_err(|it| format!("{it:?}")),
+        }
     }
 
     fn num_samples(&self) -> usize {

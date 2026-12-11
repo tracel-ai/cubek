@@ -6,17 +6,17 @@
 //! spill into the next slot's run.
 
 use cubecl::zspace::{Shape, Strides};
-use cubek_reduce::kernels::ReduceOpStrategy;
+use cubek_reduce::ReduceStrategy;
 use cubek_test_utils::ScopeChecker;
 
 use super::test_case::{CUBE, Op, PLANE, RULE, ReduceScopeChecker, TestCase, UNIT};
 
 /// `rows` rows 64 values long, side by side, reduced by `strategy` across their contiguous dim.
-fn case(strategy: ReduceOpStrategy, rows: usize) -> TestCase {
+fn case(strategy: ReduceStrategy, rows: usize) -> TestCase {
     TestCase::new::<f32>(
         Shape::new([64, rows]),
         Strides::new(&[rows, 1]),
-        Some(0),
+        0,
         strategy,
     )
 }

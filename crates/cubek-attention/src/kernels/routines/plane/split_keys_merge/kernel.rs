@@ -39,6 +39,7 @@ pub fn plane_split_keys_merge_kernel<EA: Float, E: Float, N: Size>(
         out,
         logsumexp,
         &slot_box,
+        merge.slots.splits,
         merge.slots,
         merge.seq_q,
     );

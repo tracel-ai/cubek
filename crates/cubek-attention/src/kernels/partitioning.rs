@@ -128,6 +128,35 @@ impl AttentionPartitioning {
         }
     }
 
+    /// As [`new`](Self::new) with one cube per box, placing `KV` alone on `Z` and walking `B` at
+    /// the outermost level so each compact cube routes its own `(B, Q)` tile while `Partitioning`
+    /// owns `G` and `KV`.
+    pub fn compact_packed_queries(
+        space: Space,
+        step: Levels,
+        page_steps: Option<NonZeroUsize>,
+        queries: QueryOrder,
+    ) -> Self {
+        let walked = match page_steps {
+            Some(steps) => step.walk(&[(S, steps.get())]),
+            None => step,
+        };
+        let cubes = walked.walk_every(&[S]).cubes(&[Q, G]);
+        let cubes = match queries {
+            QueryOrder::InOrder => cubes,
+            QueryOrder::LastFirst => cubes.reversed(Q),
+        };
+        let levels = cubes.cubes(&[KV]).walk_every(&[B]).build();
+        let partitioning = Partitioning::new(space, levels);
+        let cube_space = partitioning.box_of(ComputeScope::Cube);
+        Self {
+            partitioning,
+            key_cubes: KeyCubes::EveryBox(Self::ONE_CUBE_A_BOX),
+            page_steps,
+            cube_space,
+        }
+    }
+
     /// `space`, every dimension of the problem, partitioned with `step` the levels inside one step
     /// of the walk through `S`, every box of queries and heads holding the whole of `S`, and the
     /// steps of each batch and key head's boxes laid end to end and shared by `cubes` cubes, each

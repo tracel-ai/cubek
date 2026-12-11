@@ -45,6 +45,9 @@ pub struct AttentionRoutineProblem {
     /// Whether every sequence's queries lie end to end, each sequence's run placed by its
     /// cumulative count: `seq_q` is then the longest run.
     pub packed_queries: bool,
+    /// Total queries across all sequences when [`packed_queries`](Self::packed_queries) is set
+    /// and the caller's packed query buffer is known; `None` for dense queries or abstract keys.
+    pub packed_query_count: Option<usize>,
 }
 
 /// How an attention's keys and values lie.
@@ -182,6 +185,7 @@ impl AttentionRoutineProblem {
             },
             cache: AttentionCacheLayout::Sequences,
             packed_queries: false,
+            packed_query_count: None,
         }
     }
 

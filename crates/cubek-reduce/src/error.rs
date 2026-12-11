@@ -43,4 +43,7 @@ pub enum ReduceError {
         "The operation {operation} has no index to report; Reduce::execute_with_indices only supports TopK, ArgTopK, Max, ArgMax, Min and ArgMin."
     )]
     IndicesUnsupported { operation: &'static str },
+    /// An unbound input was stated with zero lanes per line.
+    #[error("An unbound input requires at least one lane per line; lane_count is 0.")]
+    InvalidUnboundLaneCount,
 }

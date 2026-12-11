@@ -118,9 +118,9 @@ impl MatmulLaunch for PlaneFragmentLaunch {
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let MatmulElements { input, sum, .. } = self.elements;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles.
         unsafe {
@@ -272,9 +272,9 @@ impl MatmulLaunch for PlaneShuffleLaunch {
         let launcher = self
             .one_cube
             .launcher(client, self.microkernel.plane_width() as u32)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; it holds no shared memory.
         unsafe {
@@ -386,9 +386,12 @@ impl MatmulLaunch for PlaneWindowLaunch {
         out: TensorArg,
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, self.units)?;
-        let [lhs, rhs, out] =
-            self.elements
-                .bound([lhs, rhs, out], self.rhs_layout(), MatmulOperands::all(1));
+        let [lhs, rhs, out] = self.elements.bound(
+            &launcher,
+            [lhs, rhs, out],
+            self.rhs_layout(),
+            MatmulOperands::all(1),
+        );
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; it holds no shared memory.
         unsafe {

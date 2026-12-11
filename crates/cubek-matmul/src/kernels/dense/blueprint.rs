@@ -6,7 +6,7 @@ use cubek_std::Hardware;
 
 use crate::kernels::MatmulRoutineProblem;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
-use cubek_std::layout::stored::Packing;
+use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, N};
 
 /// What a routine's launch compiles: the microkernel, the partitioning that places its
@@ -23,6 +23,8 @@ pub struct MatmulBlueprint<M, SM = ()> {
     pub microkernel: M,
     pub partitioning: MatmulPartitioning,
     pub widths: MatmulOperands<usize>,
+    /// How each packed operand's block scales are bound when stages are filled without TMA.
+    pub block_scales: MatmulOperands<BlockScales>,
     /// How the routine lays out the shared memory its walk holds; `()` for one that holds none.
     pub shared_memory: SM,
 }
@@ -64,6 +66,7 @@ impl<M: MatmulMicrokernel, SM> MatmulBlueprint<M, SM> {
             microkernel,
             partitioning,
             widths,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
             shared_memory,
         }
     }
@@ -91,6 +94,7 @@ impl<M> MatmulBlueprint<M> {
                 rhs: operand.read_values(),
                 out: along(N),
             },
+            block_scales: MatmulOperands::all(BlockScales::Fields),
             shared_memory: (),
         }
     }

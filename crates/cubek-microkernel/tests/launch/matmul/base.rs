@@ -180,9 +180,11 @@ impl OneCube {
 
 impl MatmulElements {
     /// `lhs`, `rhs` and `out` bound over `[m, k]`, `[k, n]` (or `[n, k]`, as `rhs_layout` says)
-    /// and `[m, n]`, each `widths` values a line, the reads and writes past the problem masked.
+    /// and `[m, n]`, each `widths` values a line, the reads and writes past the problem masked,
+    /// carrying `launcher`'s cube unit count so staged rings know each unit's share.
     pub(crate) fn bound(
         &self,
+        launcher: &Launcher,
         [lhs, rhs, out]: [TensorArg; 3],
         rhs_layout: MatmulLayout,
         widths: MatmulOperands<usize>,
@@ -191,12 +193,15 @@ impl MatmulElements {
             MatmulLayout::Col => &[N, K],
             _ => &[K, N],
         };
+        let units = launcher.cube_dim().num_elems() as usize;
         let bound = |arg, element, width, dimensions: &[_]| {
             TileTensorLaunch::new(
                 arg,
                 element,
                 width,
-                TileSpec::direct(dimensions).boundary(BoundaryPolicy::Every(Boundary::Zero)),
+                TileSpec::direct(dimensions)
+                    .boundary(BoundaryPolicy::Every(Boundary::Zero))
+                    .cube_units(units),
             )
         };
         [

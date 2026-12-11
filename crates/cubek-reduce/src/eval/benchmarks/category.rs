@@ -2,20 +2,28 @@ use cubecl::benchmark::TimingMethod;
 use cubecl::prelude::*;
 use cubek_test_utils::{CatalogEntry, CategoryWork, ComputeWork, RunSamples};
 
-use super::benchmark::bench;
+use super::benchmark::ReduceBenchmarker;
 use super::correctness::ReduceVerifier;
 use super::problem::{ReduceBenchKind, ReduceProblem, problems};
 use super::strategy::strategies;
 use crate::eval::benchmarks::results::{accumulation_dtype, output_dtype_for};
-use crate::kernels::ReduceOpStrategy;
+use crate::kernels::ReduceStrategy;
 
-/// The reduce family's entry in the benchmark catalogue: its problems, its strategies, and what
-/// one run reads, writes and computes.
+/// The reduce family's entry in the benchmark catalogue: its problems, its strategies, its
+/// reference verifier, and what one run reads, writes, and computes.
+///
+/// # Assumptions
+///
+/// - Any [`ReduceProblem`] passed to `bench` or `work` satisfies [`ReduceProblem`]'s Assumptions.
+///
+/// # Guarantees
+///
+/// - Every strategy timed by `bench` is verified against the CPU reference before timing.
 pub struct ReduceCategory;
 
 impl cubek_test_utils::Category for ReduceCategory {
     type Problem = ReduceProblem;
-    type Strategy = ReduceOpStrategy;
+    type Strategy = ReduceStrategy;
 
     fn id(&self) -> &'static str {
         "reduce"
@@ -29,7 +37,7 @@ impl cubek_test_utils::Category for ReduceCategory {
         problems()
     }
 
-    fn strategies(&self) -> Vec<CatalogEntry<ReduceOpStrategy>> {
+    fn strategies(&self) -> Vec<CatalogEntry<ReduceStrategy>> {
         strategies()
     }
 
@@ -38,11 +46,11 @@ impl cubek_test_utils::Category for ReduceCategory {
     /// Where an Assumption of [`ReduceProblem`] is broken.
     fn bench(
         &self,
-        strategy: &ReduceOpStrategy,
+        strategy: &ReduceStrategy,
         problem: &ReduceProblem,
         num_samples: usize,
     ) -> Result<RunSamples, String> {
-        bench(strategy, problem, num_samples)
+        ReduceBenchmarker::benchmark(strategy, problem, num_samples)
     }
 
     fn timing_method(&self) -> TimingMethod {
@@ -52,7 +60,7 @@ impl cubek_test_utils::Category for ReduceCategory {
     fn correctness(
         &self,
     ) -> Option<
-        &dyn cubek_test_utils::Correctness<Problem = ReduceProblem, Strategy = ReduceOpStrategy>,
+        &dyn cubek_test_utils::Correctness<Problem = ReduceProblem, Strategy = ReduceStrategy>,
     > {
         Some(&ReduceVerifier)
     }
@@ -65,9 +73,6 @@ impl cubek_test_utils::Category for ReduceCategory {
     }
 }
 
-/// Every value read once and accumulated once and every cell written once a launch, and the index
-/// beside it where the problem writes both halves: a two-launch reduction reads and accumulates
-/// twice, which is the harness's doing.
 fn work_of(problem: &ReduceProblem) -> CategoryWork {
     let value_dtype = problem.precision.to_dtype();
     let values: usize = problem.shape.iter().product();
@@ -98,7 +103,6 @@ mod tests {
     use crate::kernels::ReduceKernel;
     use cubek_test_utils::Category as _;
 
-    /// A sum of four rows of 300 f32 values, launched as `kind` says.
     fn problem(operation: ReduceOperation, kind: ReduceBenchKind) -> ReduceProblem {
         ReduceProblem {
             shape: vec![4, 300],
@@ -126,10 +130,7 @@ mod tests {
 
     #[test]
     fn it_lists_every_strategy() {
-        assert_eq!(
-            ReduceCategory.strategies().len(),
-            ReduceOpStrategy::ALL.len()
-        );
+        assert_eq!(ReduceCategory.strategies().len(), ReduceStrategy::ALL.len());
     }
 
     #[test]
@@ -167,7 +168,7 @@ mod tests {
     #[test]
     fn a_bench_times_each_sample() {
         const SAMPLE_COUNT: usize = 10;
-        let unit = ReduceOpStrategy::Specific(ReduceKernel::Unit);
+        let unit = ReduceStrategy::Specific(ReduceKernel::Unit);
         let problem = problem(ReduceOperation::Sum, ReduceBenchKind::Single);
         let samples = ReduceCategory
             .bench(&unit, &problem, SAMPLE_COUNT)

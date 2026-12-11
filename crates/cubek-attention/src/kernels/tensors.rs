@@ -307,6 +307,17 @@ impl AttentionTensors {
         self
     }
 
+    /// The same attention, each sequence attending `lengths[b]` keys in place of its own.
+    ///
+    /// # Assumptions
+    ///
+    /// `lengths` is `u32`, one per sequence, each no more than the keys the sequence's cache or
+    /// pages hold.
+    pub fn with_lengths(mut self, lengths: PlainTensor) -> Self {
+        self.lengths = lengths;
+        self
+    }
+
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
     /// `mask[b, h, q, s]` is not zero, on top of what its visibility hides. A dim the mask does
     /// not vary along is read at stride zero, so a mask broadcast over the batch or the heads is
@@ -380,12 +391,9 @@ impl AttentionTensors {
 
     /// The problem the tensors state.
     pub fn problem(&self) -> AttentionRoutineProblem {
-        let [batch, queries, heads, value] = match &self.query_runs {
-            None => self.out.shape().dims::<4>(),
-            Some((ends, longest)) => {
-                let [_, heads, value] = self.out.shape().dims::<3>();
-                [ends.shape()[0], *longest, heads, value]
-            }
+        let ([batch, queries, heads, value], packed_query_count) = match &self.query_runs {
+            None => (self.out.shape().dims::<4>(), None),
+            Some((ends, longest)) => self.packed_query_dims(ends, *longest),
         };
         let kv_heads = self.kv.num_kv_heads();
         let (group, queries, visibility) =
@@ -443,6 +451,7 @@ impl AttentionTensors {
             },
             cache: self.kv.layout(),
             packed_queries: self.query_runs.is_some(),
+            packed_query_count,
         }
     }
 
@@ -700,6 +709,14 @@ impl AttentionTensors {
 }
 
 impl AttentionTensors {
+    fn packed_query_dims(&self, ends: &PlainTensor, longest: usize) -> ([usize; 4], Option<usize>) {
+        let [total_queries, heads, value] = self.out.shape().dims::<3>();
+        (
+            [ends.shape()[0], longest, heads, value],
+            Some(total_queries),
+        )
+    }
+
     /// The elements of float operands, where the routines take them and `client`'s device runs
     /// them: the query in an element the device computes in, and the keys and the values each in
     /// one of those or in `e4m3` ([`VERIFIED_CACHE`](Self::VERIFIED_CACHE)), whatever the other
@@ -1478,5 +1495,48 @@ mod tests {
         .indexed(zeros(&[1, 1], u32::elem_type_native()), NonZeroUsize::MIN);
 
         assert_eq!(attend_over(kv).err(), Some(KEY_BLOCKS_UNPLACED));
+    }
+
+    /// What `lengths` holds.
+    fn lengths_of(lengths: &PlainTensor) -> Vec<u32> {
+        let client: Client = cubecl::test_device().client();
+        let bytes =
+            client.read_one_unchecked_tensor(lengths.binding.clone().into_copy_descriptor(4));
+        u32::from_bytes(&bytes).to_vec()
+    }
+
+    /// One query of one sequence, attending the keys `lengths` says of the four its cache holds,
+    /// keyed at a depth of four.
+    fn decode_at_depth_four(lengths: PlainTensor) -> AttentionTuneInputs {
+        let client: Client = cubecl::test_device().client();
+        let f32 = f32::elem_type_native();
+        AttentionTuneInputs::new(
+            &client,
+            zeros(&[1, 4, 1, 8], f32),
+            zeros(&[1, 2, 4, 8], f32),
+            zeros(&VALUE, f32),
+            None,
+            lengths,
+            4,
+            None,
+            AttentionScoring::standard(AttentionVisibility::Attended, 8),
+        )
+        .expect("a float attention of an even group")
+    }
+
+    #[test]
+    fn a_race_attends_its_depth() {
+        let raced = decode_at_depth_four(one_length()).raced_at_depth();
+
+        assert_eq!(lengths_of(&raced.tensors.lengths), [4]);
+    }
+
+    #[test]
+    fn a_race_leaves_the_calls_lengths() {
+        let client: Client = cubecl::test_device().client();
+        let lengths = PlainTensor::of_u32s(&client, &[1], &[0]);
+        let _raced = decode_at_depth_four(lengths.clone()).raced_at_depth();
+
+        assert_eq!(lengths_of(&lengths), [0]);
     }
 }

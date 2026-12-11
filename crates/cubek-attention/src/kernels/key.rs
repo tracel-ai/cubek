@@ -225,6 +225,7 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
                 None => AttentionCacheLayout::Sequences,
             },
             packed_queries: key.packed_queries(),
+            packed_query_count: None,
         })
     }
 }

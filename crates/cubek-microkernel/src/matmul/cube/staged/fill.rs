@@ -12,7 +12,8 @@ use cubecl::tile::launch::{
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
 use cubek_std::launch::tma::swizzle_span_bytes;
-use cubek_std::matmul_dimensions::{K, KB, KI, M, N};
+use cubek_std::layout::ColumnRoles;
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N, S};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
 /// How the cube microkernel's stages are filled: the engine the tile's Lowering moves an operand
@@ -69,6 +70,11 @@ pub enum CubeStagedTmaDecline {
     /// of them: the engine lands values as they lie beside the words of scales a stage keeps,
     /// and keeps no scale alone (the tile DSL's tensor map rides words of scales only).
     ScalesReadAlone(MatmulOperand),
+    /// The weight's columns are laid in several roles and a stage reads them as no box lands
+    /// them: a stage of every role that is not whole strips of the tile the weight is stored in,
+    /// or reads other roles than those it is laid in; or a stage of one role's columns straddling
+    /// two roles, its columns not dividing a role's.
+    RolesApart,
 }
 
 /// Why a cube microkernel cannot set planes aside to only fill its stages.
@@ -91,13 +97,15 @@ impl CubeStagedTmaDecline {
     /// Why the TMA engine cannot deliver the stages `microkernel` walks through the space
     /// `cube_space` of `item`'s product, over buffers as `buffers` states them, its stages held as
     /// its instruction reads a landed one (`PlaneFragmentMicrokernel::landed_stage_storage`);
-    /// `None` where it can. Whether the device has the engine is the engine's own question
+    /// `None` where it can. The weight's columns, `columns` of them, every role's, are laid in
+    /// `laid`. Whether the device has the engine is the engine's own question
     /// ([`CopyEngine::runs_on`]).
     pub fn new(
         item: &MatmulWorkItem,
         buffers: &MatmulBuffers,
         cube_space: &MatmulCubeSpace,
         microkernel: &CubeStagedMicrokernel,
+        (laid, columns): (ColumnRoles, usize),
     ) -> Option<Self> {
         let stage = &microkernel.stage(cube_space);
         let storage = &microkernel.plane.landed_stage_storage(stage);
@@ -140,8 +148,25 @@ impl CubeStagedTmaDecline {
                 .tma_swizzle(&space, cell, element.size_bits())
                 .is_ok()
         };
+        // A box lands every role the weight is laid in, of whole strips of its stored tile, role
+        // after role; or one role's columns, from inside the role they lie in.
+        let stage_columns = stage.extent(stage.dimensions().n);
+        let roles_apart = match cube_space.roles() {
+            1 => laid.role_width(columns).is_none_or(|role| {
+                laid != ColumnRoles::Single && !role.is_multiple_of(stage_columns)
+            }),
+            held => {
+                laid.count() != held
+                    || !buffers
+                        .stored_tiles
+                        .rhs
+                        .is_some_and(|tile| stage_columns.is_multiple_of(tile.rows))
+            }
+        };
         if cube_space.batched {
             Some(Self::Batched)
+        } else if roles_apart {
+            Some(Self::RolesApart)
         } else if let Some(blocks) = &item.blocks {
             Self::of_blocks(item, blocks, buffers, stage, storage, microkernel)
         } else if item.layouts.rhs == MatmulLayout::Strided {
@@ -198,8 +223,15 @@ impl CubeStagedTmaDecline {
                 _ => dimensions.n,
             }
         };
+        // The rhs's roles, where the stage holds several, land before its rows: one box of whole
+        // strips holds every role of them.
         let landed = |operand: MatmulOperand| {
-            stage.landed_space(operand, microkernel.orders, &[rows_of(operand), KB, KI])
+            let roles = (stage.roles_of(operand) > 1).then_some(S);
+            let dimensions: Vec<_> = roles
+                .into_iter()
+                .chain([rows_of(operand), KB, KI])
+                .collect();
+            stage.landed_space(operand, microkernel.orders, &dimensions)
         };
         let (lhs, rhs) = (landed(MatmulOperand::Lhs), landed(MatmulOperand::Rhs));
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits();
@@ -445,6 +477,9 @@ impl From<CubeStagedTmaDecline> for Decline {
             }
             CubeStagedTmaDecline::ScalesDeeperThanATile(_) => {
                 "a stage is deeper than one of an input's tiles, and its block scales lie in tiles a box lands one tile deep"
+            }
+            CubeStagedTmaDecline::RolesApart => {
+                "a stage reads the weight's roles apart from how they are laid: every role but not whole strips of its tile, or one role's columns straddling two"
             }
         };
         Decline::Unserved { why }

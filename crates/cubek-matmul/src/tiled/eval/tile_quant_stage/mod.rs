@@ -14,7 +14,7 @@ pub use benchmark::bench;
 pub use problem::{TileQuantStageProblem, problems};
 pub use strategy::{StageDepth, strategies};
 
-use crate::definition::{MatmulCost, MatmulGlobalElems};
+use crate::definition::{MatmulCost, MatmulGlobalElems, MatmulInputBytes};
 use cubecl::prelude::*;
 use cubek_test_utils::{CatalogEntry, CategoryWork, ComputeWork, RunSamples, client};
 
@@ -74,6 +74,7 @@ impl cubek_test_utils::Category for Category {
                 rhs: dtype,
                 out: dtype,
             },
+            inputs: MatmulInputBytes::Dense,
         };
 
         Some(CategoryWork {

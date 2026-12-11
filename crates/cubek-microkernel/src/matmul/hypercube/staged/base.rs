@@ -170,8 +170,7 @@ impl Microkernel for HypercubeStagedMicrokernel {
         let meets = hw.properties.features.device_memory_scope;
         CubeStagedMicrokernel::candidates(hw, item, &settings.cube)
             .filter(move |cube| {
-                let walk = cube.walk();
-                meets && walk.drain == CubeStagedDrain::EachPlane && walk.filling_planes == 0
+                meets && cube.drain() == CubeStagedDrain::EachPlane && cube.fill.filling_planes == 0
             })
             .map(|cube| Self { cube })
     }
@@ -189,6 +188,14 @@ impl Microkernel for HypercubeStagedMicrokernel {
     /// Its cubes' microkernel's, each walking its run of `K` as a staged cube walks a whole box,
     /// and each also reading its box of the carry the cubes meet at and writing it back, in the
     /// sum's element, in its planes' runs of the output.
+    ///
+    /// # Assumptions
+    ///
+    /// - Its cube microkernel is resolved ([`CubeStagedMicrokernel::resolve`]).
+    ///
+    /// # Panics
+    ///
+    /// Where its cube microkernel is not resolved.
     fn estimate(
         &self,
         item: &MatmulWorkItem,

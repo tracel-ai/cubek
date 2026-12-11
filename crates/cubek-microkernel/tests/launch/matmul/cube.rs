@@ -8,7 +8,7 @@ use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, StageStorage, Tile, 
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
     CubeMeet, CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings, CubeStagedMicrokernel,
-    CubeStagedMicrokernelSettings, CubeStagedWalk, cube_shuffle_microkernel,
+    CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWalk, cube_shuffle_microkernel,
     cube_staged_microkernel,
 };
 use cubek_microkernel::matmul::{
@@ -88,9 +88,9 @@ impl MatmulLaunch for CubeShuffleLaunch {
         let launcher = self
             .one_cube
             .launcher(client, microkernel.plane.plane_width() as u32)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; its shared memory is the cube's one
         // accumulator, which its planes meet in.
@@ -184,7 +184,7 @@ impl CubeStagedLaunch {
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie.
         let microkernel = CubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.walk().decoded().is_none())
+            .find(|candidate| candidate.decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every cube staged candidate decodes its stages, which bind words",
             })?;
@@ -194,9 +194,14 @@ impl CubeStagedLaunch {
             ComputeScope::Cube,
             steps,
         );
-        let resolved =
-            microkernel.resolve(hw, &contracted, item.packings(), &placed.cube_space())?;
-        if resolved.shared_memory > hw.shared_memory_budget() {
+        let resolved = microkernel.resolve(
+            hw,
+            &contracted,
+            item.packings(),
+            &placed.cube_space(),
+            CubeStagedNeighbours::NONE,
+        )?;
+        if resolved.shared_memory_bytes > hw.shared_memory_budget() {
             return Err(Decline::Unserved {
                 why: "the cube's stages hold more shared memory than the device has",
             });
@@ -237,9 +242,9 @@ impl MatmulLaunch for CubeStagedLaunch {
         out: TensorArg,
     ) -> Result<(), Decline> {
         let launcher = self.one_cube.launcher(client, self.plane_width)?;
-        let [lhs, rhs, out] = self
-            .elements
-            .bound([lhs, rhs, out], self.rhs_layout(), self.widths);
+        let [lhs, rhs, out] =
+            self.elements
+                .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
         // SAFETY: every operand is bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; its shared memory is its stages.
         unsafe {
