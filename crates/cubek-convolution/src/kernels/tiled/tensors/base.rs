@@ -194,7 +194,7 @@ impl ConvTensors {
             rhs: &rhs.shape[..],
             out: &out.shape[..],
         };
-        let grouping = ConvGrouping::from_group_count(channels.groups(&shapes)?);
+        let grouping = channels.grouping(&shapes)?;
         let roles = ConvRoles::of(operation, grouping, window)?;
         let input = axes::split(&roles, MatmulOperand::Lhs, input)?;
         let rhs = axes::split(&roles, MatmulOperand::Rhs, rhs)?;
@@ -248,6 +248,11 @@ impl ConvTensors {
         let InputBinding::Normal(bias, element) = bias else {
             return Err(ConvDecline::Quantized.into());
         };
+        // The bias add reads its values along the output channels, which a depthwise forward
+        // does not have: its channels are the groups.
+        if self.grouping.is_depthwise() {
+            return Err(ConvDecline::Depthwise.into());
+        }
         let problem = self.problem();
         if bias.shape.len() != 1 || bias.shape[0] != problem.group_count * problem.out_channel_count
         {
@@ -256,11 +261,7 @@ impl ConvTensors {
         if element != self.dtypes.acc_global {
             return Err(ConvDecline::BiasElement.into());
         }
-        let bias = axes::split_channels(
-            ChannelAxis::First,
-            bias,
-            ConvGrouping::from_group_count(problem.group_count),
-        )?;
+        let bias = axes::split_channels(ChannelAxis::First, bias, self.grouping)?;
         Ok(Self {
             operands: ConvOperands {
                 bias: Some(bias),

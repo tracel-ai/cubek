@@ -1,8 +1,7 @@
 //! Depthwise convolution, as a direct client of the tile DSL.
 //!
-//! Every accelerated convolution routine in this crate refuses `groups != 1`, so a depthwise
-//! layer autotunes against a single surviving candidate and never reaches an accelerated path at
-//! all. This is the missing one, and it is deliberately *not* built on the blueprint/routine
+//! No matrix instruction computes a depthwise layer, which contracts no channels. This routine
+//! does, and it is deliberately *not* built on the blueprint/routine
 //! machinery the rest of `kernels::forward` uses: a depthwise convolution is not a contraction
 //! over channels, so a stage hierarchy sized for one has nothing to size here.
 //!

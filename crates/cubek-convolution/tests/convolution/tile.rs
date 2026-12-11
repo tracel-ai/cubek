@@ -548,6 +548,17 @@ mod plane_window {
     }
 
     window! {
+        forward_depthwise, Forward;
+        same_3x3: conv32(2, (64, 64), [9, 9], [3, 3], SAME).groups(64);
+        stride_2: conv32(2, (64, 64), [12, 15], [3, 3], STRIDE_2).groups(64);
+        dilation_2: conv32(2, (64, 64), [12, 12], [3, 3], DILATION_2).groups(64);
+        channels_narrower_than_vector: conv32(2, (3, 3), [9, 9], [3, 3], SAME).groups(3);
+        channels_first: conv32(2, (64, 64), [6, 7], [3, 3], SAME).groups(64).stored(Storage::ChannelsFirst);
+        conv_1d_odd_channels: conv32(2, (301, 301), [57], [3], SAME_1D).groups(301);
+        conv_3d_asymmetric: conv32(2, (16, 16), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D).groups(16);
+    }
+
+    window! {
         forward_bias, Forward;
         same_3x3: conv32(2, (64, 32), [9, 9], [3, 3], SAME).with_bias();
         overhanging_filters: conv32(2, (64, 10), [9, 9], [3, 3], SAME).with_bias();

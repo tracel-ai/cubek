@@ -7,13 +7,16 @@ use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvGrouping {
     Whole,
-    /// More than one group, as many as the count holds.
+    /// More than one group of more than one input or output channel, as many as the count holds.
     Grouped(usize),
+    /// One input and one output channel a group: [`G`] is then the channel dimension of every
+    /// operand rather than a dimension ahead of the free ones.
+    Depthwise,
 }
 
 impl ConvGrouping {
     /// The grouping of a convolution of `group_count` groups, where none is as good as one: a count of
-    /// zero never comes from [`ConvChannelOperands::groups`], which declines the operands that
+    /// zero never comes from [`ConvChannelOperands::grouping`], which declines the operands that
     /// state one.
     pub fn from_group_count(group_count: usize) -> Self {
         match group_count {
@@ -22,10 +25,29 @@ impl ConvGrouping {
         }
     }
 
-    /// The dimensions this grouping adds ahead of the free ones: the group, where there is one.
+    /// The grouping of a forward of `group_count` groups of `in_channel_count` input and
+    /// `out_channel_count` output channels each.
+    pub fn of_counts(
+        group_count: usize,
+        in_channel_count: usize,
+        out_channel_count: usize,
+    ) -> Self {
+        match (group_count, in_channel_count, out_channel_count) {
+            (groups, 1, 1) if groups > 1 => Self::Depthwise,
+            _ => Self::from_group_count(group_count),
+        }
+    }
+
+    /// Whether every group holds one input and one output channel.
+    pub fn is_depthwise(self) -> bool {
+        self == Self::Depthwise
+    }
+
+    /// The dimensions this grouping adds ahead of the free ones: the group, where the groups are
+    /// not the channels themselves.
     pub fn dimensions(self) -> &'static [Dimension] {
         match self {
-            Self::Whole => &[],
+            Self::Whole | Self::Depthwise => &[],
             Self::Grouped(_) => &[G],
         }
     }
@@ -105,7 +127,7 @@ impl GroupSplit {
         if output_count % groups != 0 {
             return Self::OutputIndivisible;
         }
-        if groups > 1 && per_group_count == 1 && filter_count == groups {
+        if groups > 1 && per_group_count == 1 && filter_count == groups && output_count == groups {
             return Self::Depthwise;
         }
         Self::Grouped(groups)
@@ -148,7 +170,7 @@ impl ConvChannelOperands {
         }
     }
 
-    /// The group count `shapes`, the operands in their own layouts, state: the input channels over
+    /// The grouping `shapes`, the operands in their own layouts, state: the input channels over
     /// the weight's channels per group.
     ///
     /// # Assumptions
@@ -159,13 +181,12 @@ impl ConvChannelOperands {
     ///
     /// [`ConvDecline::Groups`], where the input channels or the weight's filters are not whole
     /// groups of the weight's input channels. [`ConvDecline::OutChannels`], where the output's
-    /// channels do not split into those groups. [`ConvDecline::Depthwise`], for a group of one input
-    /// and one output channel.
+    /// channels do not split into those groups.
     ///
     /// # Panics
     ///
     /// On a shape with no dim, against the assumption.
-    pub fn groups(&self, shapes: &MatmulOperands<&[usize]>) -> Result<usize, ConvDecline> {
+    pub fn grouping(&self, shapes: &MatmulOperands<&[usize]>) -> Result<ConvGrouping, ConvDecline> {
         let channels = |operand| {
             shapes
                 .get_ref(operand)
@@ -180,11 +201,11 @@ impl ConvChannelOperands {
             per_group_count: channels(self.weight),
         };
         match GroupSplit::of(&counts) {
-            GroupSplit::Empty => Ok(1),
+            GroupSplit::Empty => Ok(ConvGrouping::Whole),
             GroupSplit::Indivisible | GroupSplit::FiltersIndivisible => Err(ConvDecline::Groups),
             GroupSplit::OutputIndivisible => Err(ConvDecline::OutChannels),
-            GroupSplit::Depthwise => Err(ConvDecline::Depthwise),
-            GroupSplit::Grouped(groups) => Ok(groups),
+            GroupSplit::Depthwise => Ok(ConvGrouping::Depthwise),
+            GroupSplit::Grouped(groups) => Ok(ConvGrouping::from_group_count(groups)),
         }
     }
 }
@@ -219,6 +240,7 @@ mod tests {
             (counts(8, 9, 8, 4), GroupSplit::OutputIndivisible),
             (counts(8, 8, 8, 1), GroupSplit::Depthwise),
             (counts(8, 16, 16, 1), GroupSplit::Grouped(8)),
+            (counts(8, 16, 8, 1), GroupSplit::Grouped(8)),
             (counts(8, 8, 8, 8), GroupSplit::Grouped(1)),
             (counts(8, 6, 6, 4), GroupSplit::Grouped(2)),
         ];
@@ -232,19 +254,19 @@ mod tests {
         let forward = ConvChannelOperands::of(Forward).expect("a served operation");
         let shapes = |lhs, rhs, out| MatmulOperands { lhs, rhs, out };
         let grouped = shapes(&[1, 6, 6, 64][..], &[32, 3, 3, 16][..], &[1, 6, 6, 32][..]);
-        assert_eq!(forward.groups(&grouped), Ok(4));
+        assert_eq!(forward.grouping(&grouped), Ok(ConvGrouping::Grouped(4)));
         let whole = shapes(&[1, 6, 6, 64][..], &[32, 3, 3, 64][..], &[1, 6, 6, 32][..]);
-        assert_eq!(forward.groups(&whole), Ok(1));
+        assert_eq!(forward.grouping(&whole), Ok(ConvGrouping::Whole));
         let weight = ConvChannelOperands::of(BackwardWeight).expect("a served operation");
         let grad = shapes(&[1, 6, 6, 64][..], &[1, 6, 6, 32][..], &[32, 3, 3, 16][..]);
-        assert_eq!(weight.groups(&grad), Ok(4));
+        assert_eq!(weight.grouping(&grad), Ok(ConvGrouping::Grouped(4)));
     }
 
     #[test]
     fn groups_decline_by_name() {
         let forward = ConvChannelOperands::of(Forward).expect("a served operation");
         let declined = |lhs: &[usize], rhs: &[usize], out: &[usize]| {
-            forward.groups(&MatmulOperands { lhs, rhs, out })
+            forward.grouping(&MatmulOperands { lhs, rhs, out })
         };
         assert_eq!(
             declined(&[1, 6, 6, 64], &[32, 3, 3, 24], &[1, 6, 6, 32]),
@@ -258,10 +280,25 @@ mod tests {
             declined(&[1, 6, 6, 64], &[32, 3, 3, 16], &[1, 6, 6, 30]),
             Err(ConvDecline::OutChannels)
         );
-        assert_eq!(
-            declined(&[1, 6, 6, 16], &[16, 3, 3, 1], &[1, 6, 6, 16]),
-            Err(ConvDecline::Depthwise)
-        );
+    }
+
+    #[test]
+    fn one_channel_a_group_is_depthwise() {
+        let forward = ConvChannelOperands::of(Forward).expect("a served operation");
+        let shapes = MatmulOperands {
+            lhs: &[1, 6, 6, 16][..],
+            rhs: &[16, 3, 3, 1][..],
+            out: &[1, 6, 6, 16][..],
+        };
+        assert_eq!(forward.grouping(&shapes), Ok(ConvGrouping::Depthwise));
+    }
+
+    #[test]
+    fn counts_name_their_grouping() {
+        assert_eq!(ConvGrouping::of_counts(16, 1, 1), ConvGrouping::Depthwise);
+        assert_eq!(ConvGrouping::of_counts(1, 1, 1), ConvGrouping::Whole);
+        assert_eq!(ConvGrouping::of_counts(16, 1, 2), ConvGrouping::Grouped(16));
+        assert_eq!(ConvGrouping::of_counts(16, 2, 1), ConvGrouping::Grouped(16));
     }
 
     #[test]

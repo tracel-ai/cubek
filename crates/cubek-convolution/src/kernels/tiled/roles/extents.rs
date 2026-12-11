@@ -53,7 +53,8 @@ impl ViewRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConvExtents {
     pub batch: ViewDim,
-    /// The group dim of the gathered input, where the channels are split by group.
+    /// The group dim of the gathered input, where the channels are split by group: its channel
+    /// dim where each group is one channel.
     pub groups: Option<ViewDim>,
     /// The spatial extents of the gathered input.
     pub gathered: ViewRun,
