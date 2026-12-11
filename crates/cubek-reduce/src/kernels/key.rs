@@ -1,19 +1,21 @@
 //! What tells one reduction from another for the autotune ([`ReduceKey`]).
 
 use crate::kernels::{
-    ReduceElements, ReduceIndices, ReducePartials, ReduceRoutineProblem, ReduceTensors,
+    ReduceElements, ReduceIndices, ReduceOperandLayout, ReducePlanner, ReduceRoutineProblem,
+    ReduceTensors, ReduceWorkspaceCapacity,
 };
 use cubecl::AutotuneKey;
 use cubecl::ir::ElemType;
-use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Geometry};
 use cubek_microkernel::reduce::{REDUCED, ReduceOperation};
+use cubek_std::tune_key::LineAlignment;
 use serde::{Deserialize, Serialize};
 
 /// What tells one reduction from another for the autotune: its elements, its operation, how its
-/// lines lie, the widest line each buffer takes, how long a row is, how many rows there are and
-/// whether its caller gave scratch. How many axes the rows run along is not: every routine places
-/// its owners along one dimension of rows whatever the rank.
+/// lines lie, the widest line each buffer takes (including start byte offsets), how long a row is,
+/// how many rows there are, whether its caller gave scratch, and whether any operand is tiled.
+/// How many axes the rows run along is not: every routine places its owners along one dimension of
+/// rows whatever the rank.
 ///
 /// **The rows are bucketed in powers of two, whatever the autotune level.** cubecl's anchor scales
 /// its base by the level, so a bucket would be a power of three or five, which no line of a key
@@ -21,21 +23,23 @@ use serde::{Deserialize, Serialize};
 /// at lanes its calls do not run.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct ReduceKey {
-    elements: ReduceElements,
-    indices: Option<ElemType>,
-    operation: ReduceOperation,
-    lines_along: Dimension,
+    pub elements: ReduceElements,
+    pub indices: Option<ElemType>,
+    pub operation: ReduceOperation,
+    pub lines_along: Dimension,
     /// The lanes of the widest line, a power of two, the input's buffer takes.
-    input_lane_count: usize,
+    pub input_lane_count: usize,
     /// The lanes of the widest line, a power of two, the output's buffer takes, and the indices'
     /// beside it.
-    out_lane_count: usize,
-    /// How many values a row holds, at its bucket ([`bucket_of_row_value_count`]).
-    row_value_count: usize,
-    /// How many rows there are, at their bucket ([`bucket_of_row_count`]).
-    row_count: usize,
+    pub out_lane_count: usize,
+    /// How many values a row holds, at its bucket.
+    pub row_value_count: usize,
+    /// How many rows there are, at their bucket.
+    pub row_count: usize,
     /// Whether the caller gave scratch: a call given none cannot run a winner that takes it.
-    scratch: bool,
+    pub has_workspace: bool,
+    /// Whether any operand buffer is storage-tiled.
+    pub is_tiled: bool,
 }
 
 /// The count a key holds for rows of `row_value_count` values: the power of four at or above it,
@@ -54,34 +58,45 @@ fn bucket_of_row_count(row_count: usize) -> usize {
 /// The count past which every call shares a bucket.
 const LARGEST_BUCKET_COUNT: usize = 1 << 20;
 
-/// The power of `base` at or above `count`, one for none.
+/// The power of `base` at or above `count`, one for none, saturating on `usize` overflow.
 fn power_at_or_above(base: usize, count: usize) -> usize {
     let below = base.pow(count.max(1).ilog(base));
     match below < count {
-        true => below * base,
+        true => below.saturating_mul(base),
         false => below,
     }
 }
 
-/// The lanes of the widest line a key tells apart: past every device's vector width.
-const WIDEST_KEYED_LANE_COUNT: usize = 64;
-
-/// The lanes of the widest line, a power of two at most [`WIDEST_KEYED_LANE_COUNT`], that
-/// `alignment` takes.
-fn widest_line_of(alignment: ElemAlignment) -> usize {
-    let mut lane_count = WIDEST_KEYED_LANE_COUNT;
-    while !alignment.admits(lane_count) {
-        lane_count /= 2;
+/// Buckets `problem.reduced_extent()` without crossing its admission limit: an already-out-of-range
+/// extent stays unbucketed so keyed `prepare` declines consistently with `launch`, and a valid
+/// extent is capped to the largest multiple of its line alignment within the limit so bucketing
+/// never falsely declines narrow index outputs or integer means.
+fn keyed_row_value_count(
+    problem: &ReduceRoutineProblem,
+    lines_along: Dimension,
+    input_lane_count: usize,
+) -> usize {
+    let raw = problem.reduced_extent();
+    let bucket = bucket_of_row_value_count(raw);
+    let Some(limit) = ReducePlanner::max_admitted_row_value_count(problem) else {
+        return bucket;
+    };
+    if raw > limit {
+        return raw;
     }
-    lane_count
+    let step = match lines_along == REDUCED {
+        true => input_lane_count.max(1),
+        false => 1,
+    };
+    bucket.min(limit - (limit % step))
 }
 
-/// The lanes of the widest line, a power of two at most [`WIDEST_KEYED_LANE_COUNT`], that divides
-/// `value_count`: the widest that keeps every line within one row of that many values.
+/// The lanes of the widest line, a power of two at most [`LineAlignment::MAX_LANE_COUNT`], that
+/// divides `value_count`: the widest that keeps every line within one row of that many values.
 fn widest_line_within_value_count(value_count: usize) -> usize {
     match value_count {
-        0 => WIDEST_KEYED_LANE_COUNT,
-        value_count => (1 << value_count.trailing_zeros()).min(WIDEST_KEYED_LANE_COUNT),
+        0 => LineAlignment::MAX_LANE_COUNT,
+        value_count => LineAlignment::within_extent_count(value_count).lane_count(),
     }
 }
 
@@ -105,23 +120,32 @@ impl From<&ReduceRoutineProblem> for ReduceKey {
     ///
     /// Where an Assumption of [`ReduceRoutineProblem`] is broken.
     fn from(problem: &ReduceRoutineProblem) -> Self {
-        let [input, out] = problem.elem_alignments;
-        let out_lane_count = problem.indices.map_or(widest_line_of(out), |indices| {
-            widest_line_of(out).min(widest_line_of(indices.elem_alignment))
+        let out_lanes = problem
+            .out_layout
+            .line_alignment(problem.elements.out)
+            .lane_count();
+        let out_lane_count = problem.indices.map_or(out_lanes, |indices| {
+            out_lanes.min(indices.layout.line_alignment(indices.element).lane_count())
         });
         // A line runs within its axis, whatever the buffer's alignment says.
+        let input_lanes = problem
+            .input_layout
+            .line_alignment(problem.elements.input)
+            .lane_count();
         let input_lane_count =
-            widest_line_of(input).min(widest_line_within_value_count(problem.line_stays_in()));
+            input_lanes.min(widest_line_within_value_count(problem.line_stays_in()));
+        let lines_along = problem.lines_along();
         Self::new(
             problem.elements,
             problem.indices.map(|indices| indices.element),
             problem.operation,
-            problem.lines_along(),
+            lines_along,
             input_lane_count,
             out_lane_count,
-            bucket_of_row_value_count(problem.reduced_extent()),
+            keyed_row_value_count(problem, lines_along, input_lane_count),
             bucket_of_row_count(problem.row_count()),
-            problem.partials.is_some(),
+            problem.workspace_capacity.is_some(),
+            problem.has_tiled_operand(),
         )
     }
 }
@@ -135,10 +159,14 @@ impl From<&ReduceKey> for ReduceRoutineProblem {
             true => (vec![key.row_count, key.row_value_count], 1),
             false => (vec![key.row_value_count, key.row_count], 0),
         };
-        let [input_alignment, out_alignment] =
-            [key.input_lane_count, key.out_lane_count].map(ElemAlignment::dense_rows);
+        let input_layout = ReduceOperandLayout {
+            is_tiled: key.is_tiled,
+            ..ReduceOperandLayout::dense_rows_of_value_count(key.input_lane_count)
+        };
+        let out_layout = ReduceOperandLayout::dense_rows_of_value_count(key.out_lane_count);
         Self {
-            elem_alignments: [input_alignment, out_alignment],
+            input_layout,
+            out_layout,
             contiguous: Some(shape.len() - 1),
             shape,
             axis,
@@ -146,9 +174,11 @@ impl From<&ReduceKey> for ReduceRoutineProblem {
             elements: key.elements,
             indices: key.indices.map(|element| ReduceIndices {
                 element,
-                elem_alignment: out_alignment,
+                layout: out_layout,
             }),
-            partials: key.scratch.then_some(ReducePartials::UNBOUNDED),
+            workspace_capacity: key
+                .has_workspace
+                .then_some(ReduceWorkspaceCapacity::UNBOUNDED),
         }
     }
 }
@@ -162,8 +192,6 @@ mod tests {
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// Rows one value long take lines one wide along them, though the buffer is one contiguous
-    /// run of every row.
     #[test]
     fn rows_one_value_long_take_lines_one_wide() {
         let input = Geometry::row_major(&[128, 1, 1]);
@@ -177,7 +205,6 @@ mod tests {
         assert_eq!(ReduceKey::from(&problem).input_lane_count, 1);
     }
 
-    /// A row length's bucket is the power of four at or above it.
     #[test]
     fn a_row_length_is_keyed_by_a_power_of_four() {
         assert_eq!(bucket_of_row_value_count(4097), 16384);
@@ -188,13 +215,11 @@ mod tests {
         assert_eq!(bucket_of_row_value_count(4096), 4096);
     }
 
-    /// A row count's bucket is the power of eight at or above it.
     #[test]
     fn a_row_count_is_keyed_by_a_power_of_eight() {
         assert_eq!(bucket_of_row_count(65), 512);
     }
 
-    /// Past the largest bucket, every row count shares it.
     #[test]
     fn a_row_count_past_the_largest_bucket_is_keyed_by_it() {
         assert_eq!(
@@ -203,27 +228,41 @@ mod tests {
         );
     }
 
-    /// Its winner may be one that takes the scratch.
     #[test]
     fn a_call_given_scratch_is_keyed_by_it() {
         let problem = ReduceRoutineProblem {
-            partials: Some(ReducePartials::UNBOUNDED),
+            workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
             ..ReduceRoutineProblem::dense(&[4, 300], 1, ReduceOperation::Sum)
         };
-        assert!(ReduceKey::from(&problem).scratch);
+        assert!(ReduceKey::from(&problem).has_workspace);
     }
 
     #[test]
     fn a_call_given_no_scratch_is_keyed_by_none() {
         let problem = ReduceRoutineProblem::dense(&[4, 300], 1, ReduceOperation::Sum);
-        assert!(!ReduceKey::from(&problem).scratch);
+        assert!(!ReduceKey::from(&problem).has_workspace);
+    }
+
+    #[test]
+    fn a_start_byte_offset_narrows_the_keyed_lane_count() {
+        let mut problem = ReduceRoutineProblem::dense(&[4, 256], 1, ReduceOperation::Sum);
+        problem.input_layout.start_bytes = 4; // 1 f32 element offset -> lane_count 1
+        assert_eq!(ReduceKey::from(&problem).input_lane_count, 1);
+    }
+
+    #[test]
+    fn a_tiled_operand_is_reflected_in_the_key_and_round_trip() {
+        let mut problem = ReduceRoutineProblem::dense(&[4, 256], 1, ReduceOperation::Sum);
+        problem.input_layout.is_tiled = true;
+        let key = ReduceKey::from(&problem);
+        assert!(key.is_tiled);
+        assert!(ReduceRoutineProblem::from(&key).has_tiled_operand());
     }
 
     const ROW_VALUE_COUNT: usize = 1024;
     const ROW_COUNT: usize = 64;
     const LANE_COUNT: usize = 4;
 
-    /// The key of sums in lines of [`LANE_COUNT`] that lie along `lines_along`.
     fn key_of_lines(lines_along: Dimension) -> ReduceKey {
         ReduceKey {
             elements: ReduceElements {
@@ -238,14 +277,16 @@ mod tests {
             out_lane_count: LANE_COUNT,
             row_value_count: ROW_VALUE_COUNT,
             row_count: ROW_COUNT,
-            scratch: false,
+            has_workspace: false,
+            is_tiled: false,
         }
     }
 
-    /// The problem [`key_of_lines`] stands for: `shape`, reduced along `axis`.
     fn problem_in_lines(shape: &[usize], axis: usize) -> ReduceRoutineProblem {
+        let layout = ReduceOperandLayout::dense_rows_of_value_count(LANE_COUNT);
         ReduceRoutineProblem {
-            elem_alignments: [ElemAlignment::dense_rows(LANE_COUNT); 2],
+            input_layout: layout,
+            out_layout: layout,
             ..ReduceRoutineProblem::dense(shape, axis, ReduceOperation::Sum)
         }
     }
@@ -278,8 +319,6 @@ mod tests {
         assert_eq!(ReduceKey::from(&problem), key_of_lines(BATCH));
     }
 
-    /// A fused reduction finds the candidate its unfused round settled: its key holds the line its
-    /// input's own layout takes, not the two values the caller binds.
     #[test]
     fn an_unbound_call_keys_as_its_bound_call() {
         let client = cubecl::test_device().client();
@@ -294,14 +333,14 @@ mod tests {
             1,
             key.operation,
             key.elements,
-        );
+        )
+        .expect("valid unbound tensors");
         assert_eq!(
             ReduceKey::from(&tensors).input_lane_count,
-            WIDEST_KEYED_LANE_COUNT
+            LineAlignment::MAX_LANE_COUNT
         );
     }
 
-    /// A key holds the widest line its input takes: rows 300 long take lines of 4.
     #[test]
     fn a_key_holds_the_widest_line_its_input_takes() {
         const ROW_VALUE_COUNT: usize = 300;
@@ -316,9 +355,36 @@ mod tests {
     #[test]
     fn a_stored_piece_takes_its_own_lanes() {
         const PIECE_LANE_COUNT: usize = 8;
-        assert_eq!(
-            widest_line_of(ElemAlignment::stored_piece(PIECE_LANE_COUNT)),
-            PIECE_LANE_COUNT
-        );
+        let layout = ReduceOperandLayout::stored_piece_at_lane_count(PIECE_LANE_COUNT);
+        assert_eq!(layout.line_alignment(F32).lane_count(), PIECE_LANE_COUNT);
+    }
+
+    #[test]
+    fn power_at_or_above_saturates_without_overflow_for_extreme_counts() {
+        assert_eq!(bucket_of_row_count(usize::MAX), LARGEST_BUCKET_COUNT);
+        assert_eq!(bucket_of_row_value_count(usize::MAX), LARGEST_BUCKET_COUNT);
+    }
+
+    #[test]
+    fn keying_a_narrow_i8_argmax_preserves_admission_and_idempotence() {
+        use cubecl::ir::IntKind;
+        use cubek_std::devices;
+        let hw = devices::m2_pro();
+        let mut problem = ReduceRoutineProblem::dense(&[2, 100], 1, ReduceOperation::ArgMax);
+        problem.elements.out = ElemType::Int(IntKind::I8);
+        let key = ReduceKey::from(&problem);
+        let keyed_problem = ReduceRoutineProblem::from(&key);
+        assert!(ReducePlanner::plan_admission(&hw, &keyed_problem).is_ok());
+        assert_eq!(ReduceKey::from(&keyed_problem), key);
+    }
+
+    #[test]
+    fn keying_an_indexed_row_past_32_bits_keeps_it_declined() {
+        use cubek_std::devices;
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem::dense(&[1, 1usize << 32], 1, ReduceOperation::ArgMax);
+        let key = ReduceKey::from(&problem);
+        let keyed_problem = ReduceRoutineProblem::from(&key);
+        assert!(ReducePlanner::plan_admission(&hw, &keyed_problem).is_err());
     }
 }

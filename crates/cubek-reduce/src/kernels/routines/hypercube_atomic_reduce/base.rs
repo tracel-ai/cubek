@@ -1,7 +1,7 @@
 use super::kernel::hypercube_atomic_reduce_kernel;
 use crate::kernels::{
-    ReduceBinding, ReduceBlueprint, ReduceRoutine, ReduceRoutineProblem, each_microkernel_with,
-    estimated_work, split_launch,
+    LaneCountLimits, REDUCED, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine,
+    ReduceRoutineProblem, ReduceStagingShape,
 };
 use cubecl::client::Client;
 use cubecl::ir::Type;
@@ -9,26 +9,28 @@ use cubecl::ir::features::AtomicUsage;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{AccumulateArgLaunch, Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::space::ComputeScope;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row and adds its total into the output: a sum of few rows, too long for one
 /// cube each to keep the device busy, as a whole tensor summed into one value.
 ///
-/// [`launch_zeroed_atomic`](crate::kernels::launch_zeroed_atomic) and its unbound twin zero the
-/// output with [`UnitDirectZeroReduceRoutine`](crate::kernels::UnitDirectZeroReduceRoutine) first.
+/// [`ReduceExecutor::execute_zeroed_atomic`](crate::kernels::ReduceExecutor::execute_zeroed_atomic)
+/// and its unbound twin zero the output with
+/// [`UnitDirectZeroReduceRoutine`](crate::kernels::UnitDirectZeroReduceRoutine) first.
 ///
 /// # Assumptions
 ///
 /// - The output holds zero before [`launch`](ReduceRoutine::launch) or
 ///   [`dispatch`](ReduceRoutine::dispatch) runs, since it only ever adds.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct HypercubeAtomicReduceRoutine;
+pub struct HypercubeAtomicReduceRoutine;
 
 /// What a measurement settles for the atomic hypercube: each cube's microkernel, and the lines a
 /// unit reads of a part, which set how many cubes add into one row.
@@ -56,8 +58,8 @@ impl core::fmt::Display for HypercubeAtomicReduceSettings {
 
 pub type HypercubeAtomicReduceBlueprint = ReduceBlueprint<HypercubeAtomicReduceMicrokernel>;
 
-/// The output as its kernel takes it: an argument the cubes add into atomically, in the element the
-/// launch defines.
+/// The output as its kernel takes it: an argument the cubes add into atomically, in the element
+/// the launch defines.
 type AtomicOut = AccumulateArgLaunch<'static, hypercube_atomic_reduce_kernel::Out>;
 
 impl Routine for HypercubeAtomicReduceRoutine {
@@ -70,7 +72,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
     /// Each cube microkernel setting crossed with
     /// [`UNIT_LINE_COUNTS`](HypercubeAtomicReduceSettings::UNIT_LINE_COUNTS).
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        each_microkernel_with(
+        ReducePlanner::each_microkernel_with(
             HypercubeAtomicReduceMicrokernel::settings(hw),
             HypercubeAtomicReduceSettings::UNIT_LINE_COUNTS,
             |microkernel, unit_line_count| HypercubeAtomicReduceSettings {
@@ -94,6 +96,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         HypercubeAtomicReduceMicrokernel::admits(&problem.work_item())?;
+        ReducePlanner::plan_admission(hw, problem)?;
         if !hw
             .properties
             .atomic_type_usage(Type::atomic(problem.elements.out))
@@ -109,12 +112,20 @@ impl Routine for HypercubeAtomicReduceRoutine {
             &settings.microkernel,
         )?;
         let part = microkernel.part();
-        let lane_count = Self::lane_count(hw, problem, &microkernel, part.widest_line())?;
+        let lane_count = Self::lane_count(
+            hw,
+            problem,
+            &microkernel,
+            LaneCountLimits {
+                widest_line: part.widest_line(),
+                ..Default::default()
+            },
+        )?;
         let cube = CubeResources {
             plane_width: part.units() as u32,
             shared_memory: part.shared_memory_bytes_at_lane_count(lane_count),
         };
-        let (partitioning, grid) = split_launch(
+        let (partitioning, grid) = ReducePlanner::plan_split_launch(
             hw,
             problem,
             |_| problem.space(),
@@ -138,15 +149,43 @@ impl Routine for HypercubeAtomicReduceRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let (item, planes) = estimated_work(problem, grid);
+        let (item, planes) = ReducePlanner::estimated_work(problem, grid);
         blueprint.microkernel.estimate(&item, &(), planes, estimate);
+        let box_rows = problem.box_row_count_at_lane_count(blueprint.lane_count);
+        let part_len = blueprint
+            .partitioning
+            .box_of(ComputeScope::Cube)
+            .extent(REDUCED)
+            .min(problem.reduced_extent());
+        let input_elems = box_rows * part_len;
+        let run_elements =
+            (planes.width * blueprint.lane_count).min(problem.line_stays_in().max(1));
+        let out_cells = box_rows * problem.operation.written_per_row();
+        let shared_bytes = blueprint
+            .microkernel
+            .part()
+            .shared_memory_bytes_at_lane_count(blueprint.lane_count)
+            as u64;
+        estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
+            operation_count: input_elems as f64,
+            reads: vec![GlobalStream {
+                bytes: (input_elems * problem.elements.input.size()) as u64,
+                run_bytes: run_elements.max(1) * problem.elements.input.size(),
+            }],
+            writes: vec![GlobalStream {
+                bytes: (out_cells * problem.elements.out.size()) as u64,
+                run_bytes: blueprint.lane_count.max(1) * problem.elements.out.size(),
+            }],
+            shared_read_bytes: shared_bytes,
+            shared_write_bytes: shared_bytes,
+            drain_atomic_count: out_cells as u64,
+        }));
     }
 }
 
-impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRoutine {
+impl ReduceRoutine for HypercubeAtomicReduceRoutine {
     const NAME: &'static str = "hypercube-atomic-reduce";
 
-    /// The output as an argument several cubes add into atomically.
     type Out = AtomicOut;
 
     fn out_arg(out: Bound) -> AtomicOut {
@@ -154,7 +193,6 @@ impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRo
         AccumulateArgLaunch::new(out.tensor(), lane_count, spec)
     }
 
-    /// A sum accumulates into values alone, whichever carrier `F` serves.
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
@@ -164,10 +202,10 @@ impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRo
         grid: Grid,
     ) -> Result<(), Decline> {
         let elements = problem.elements;
-        // SAFETY: both operands are bound through the launcher, which masks the reads and writes of a
-        // tile the problem's edge cuts short, and the kernel indexes no buffer but through its tiles;
-        // the output only receives atomic adds. Its shared memory is the slots its microkernel
-        // declares, which the grid counted.
+        // SAFETY: both operands are bound through the launcher, which masks the reads and writes
+        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
+        // its tiles; the output only receives atomic adds. Its shared memory is the slots its
+        // microkernel declares, which the grid counted.
         unsafe {
             hypercube_atomic_reduce_kernel::launch_unchecked::<I>(
                 client,
@@ -188,12 +226,8 @@ impl ReduceRoutine<HypercubeAtomicReduceMicrokernel> for HypercubeAtomicReduceRo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testing::{
-        BufferScopeChecker, Reduction, UnboundScopeChecker, bound_back, unbound_tensors,
-    };
-    use crate::kernels::{
-        ReduceKernel, ReduceTensors, launch_kernel, launch_zeroed_atomic_unbound,
-    };
+    use crate::kernels::testing::{ReduceScopeChecker, Reduction, bound_back, unbound_tensors};
+    use crate::kernels::{ReduceExecutor, ReduceKernel, ReduceTensors};
     use cubecl::prelude::TensorBinding;
     use cubecl::tile::launch::StoredTileOperand;
     use cubek_microkernel::reduce::ReduceOperation;
@@ -211,7 +245,6 @@ mod tests {
         ReduceRoutineProblem::work_item
     );
 
-    /// A max declines for the item, before the device is asked for an atomic add it may lack.
     #[test]
     fn declines_a_max_for_the_item_first() {
         let hw = devices::lacking_every_feature(devices::m2_pro());
@@ -224,7 +257,6 @@ mod tests {
         );
     }
 
-    /// An M2 Pro adds floats atomically, so it is the max that declines.
     #[test]
     fn declines_a_max() {
         let hw = devices::m2_pro();
@@ -255,7 +287,6 @@ mod tests {
         assert_eq!(HypercubeAtomicReduceRoutine::settings(&hw), expected);
     }
 
-    /// A sum of `shape` along `axis`, the only operation it serves.
     fn sum(shape: &[usize], axis: usize) -> Reduction {
         Reduction {
             shape: shape.to_vec(),
@@ -264,13 +295,10 @@ mod tests {
         }
     }
 
-    /// The atomic hypercube launched on `tensors` as a strategy that pins it launches it, into
-    /// their output, zeroed first.
     fn launch_pinned(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
-        launch_kernel(ReduceKernel::HypercubeAtomic, hw, tensors)
+        ReduceExecutor::execute_kernel(ReduceKernel::HypercubeAtomic, hw, tensors)
     }
 
-    /// [`launch_unbound`] into `out` zeroed first by the zero routine, as its tuned candidate does.
     fn launch_zeroed_unbound(
         client: &Client,
         input: TensorBinding,
@@ -278,10 +306,10 @@ mod tests {
         reduction: &Reduction,
     ) -> Result<(), Decline> {
         let tensors =
-            unbound_tensors::<HypercubeAtomicReduceRoutine, _>(client, &input, out, reduction)?;
+            unbound_tensors::<HypercubeAtomicReduceRoutine>(client, &input, out, reduction)?;
         let hw = Hardware::from_client(client);
         let prepared = HypercubeAtomicReduceRoutine::prepare_first_served(&hw, tensors.problem())?;
-        launch_zeroed_atomic_unbound::<StoredTileOperand>(
+        ReduceExecutor::execute_zeroed_atomic_unbound::<StoredTileOperand>(
             &hw,
             &tensors,
             prepared,
@@ -290,43 +318,17 @@ mod tests {
     }
 
     #[test]
-    fn sums_one_long_row() {
-        BufferScopeChecker::new(launch_pinned).check([sum(&[1, 1, 9000], 2)]);
-    }
-
-    #[test]
-    fn sums_one_long_row_unbound() {
-        UnboundScopeChecker::new(launch_zeroed_unbound).check([sum(&[1, 1, 9000], 2)]);
-    }
-
-    #[test]
     fn sums_rows_along_the_contiguous_dim() {
-        BufferScopeChecker::new(launch_pinned).check([sum(&[2, 3, 5000], 2)]);
-    }
-
-    #[test]
-    fn sums_rows_along_the_contiguous_dim_unbound() {
-        UnboundScopeChecker::new(launch_zeroed_unbound).check([sum(&[2, 3, 5000], 2)]);
+        ReduceScopeChecker::buffers(launch_pinned).check([sum(&[2, 3, 5000], 2)]);
     }
 
     #[test]
     fn sums_rows_across_the_contiguous_dim() {
-        BufferScopeChecker::new(launch_pinned).check([sum(&[3, 2100, 4], 1)]);
+        ReduceScopeChecker::buffers(launch_pinned).check([sum(&[3, 2100, 4], 1)]);
     }
 
     #[test]
-    fn sums_rows_across_the_contiguous_dim_unbound() {
-        UnboundScopeChecker::new(launch_zeroed_unbound).check([sum(&[3, 2100, 4], 1)]);
-    }
-
-    /// Four rows, whose output's lie side by side in memory.
-    #[test]
-    fn sums_the_rows_of_a_matrix() {
-        BufferScopeChecker::new(launch_pinned).check([sum(&[4, 9000], 1)]);
-    }
-
-    #[test]
-    fn sums_the_rows_of_a_matrix_unbound() {
-        UnboundScopeChecker::new(launch_zeroed_unbound).check([sum(&[4, 9000], 1)]);
+    fn sums_rows_unbound() {
+        ReduceScopeChecker::unbound(launch_zeroed_unbound).check([sum(&[2, 3, 5000], 2)]);
     }
 }

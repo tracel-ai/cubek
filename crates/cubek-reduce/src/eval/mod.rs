@@ -1,9 +1,9 @@
-#[cfg(feature = "cpu-reference")]
-pub mod cpu_reference;
+//! Evaluation and benchmark catalogue for `cubek-reduce`.
 
 #[cfg(feature = "benchmarks")]
 pub mod benchmarks;
 
-mod workspace;
+#[cfg(any(test, feature = "cpu-reference"))]
+pub(crate) mod cpu_reference;
 
-pub use workspace::EvalWorkspace;
+pub(crate) mod workspace;

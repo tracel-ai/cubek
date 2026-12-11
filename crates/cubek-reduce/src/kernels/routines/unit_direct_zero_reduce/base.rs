@@ -1,22 +1,30 @@
 use super::kernel::unit_direct_zero_reduce_kernel;
-use crate::kernels::{ReduceBlueprint, ReduceRoutineProblem, ReduceTensors, unit_launch};
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use crate::kernels::{
+    ReduceBinder, ReduceBlueprint, ReducePlanner, ReduceRoutineProblem, ReduceStagingShape,
+    ReduceTensors, TILED_OPERAND_UNSUPPORTED,
+};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_microkernel::zero::unit::{UnitDirectZeroMicrokernel, UnitDirectZeroMicrokernelSettings};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
 
 /// A reduction's output zeroed, a unit per box of rows' cells: what a reduction that adds its
 /// parts into the output starts from ([`HypercubeAtomicReduceRoutine`](crate::kernels::HypercubeAtomicReduceRoutine)).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct UnitDirectZeroReduceRoutine;
+pub struct UnitDirectZeroReduceRoutine;
 
 /// The zero microkernel's setting, and how many planes each cube runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitDirectZeroReduceSettings {
     pub microkernel: UnitDirectZeroMicrokernelSettings,
     pub plane_count: usize,
+}
+
+impl UnitDirectZeroReduceSettings {
+    /// Planes per cube: four by default, falling back to one on narrow devices.
+    pub const PLANE_COUNTS: [usize; 2] = [4, 1];
 }
 
 impl core::fmt::Display for UnitDirectZeroReduceSettings {
@@ -34,15 +42,16 @@ impl Routine for UnitDirectZeroReduceRoutine {
     type Blueprint = UnitDirectZeroReduceBlueprint;
     type Partitioning = ();
 
-    /// Cubes of four planes: a zeroing is one write a unit, which no setting speeds up.
+    /// Four planes per cube by default, then one as fallback for narrow devices.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        UnitDirectZeroMicrokernel::settings(hw)
-            .into_iter()
-            .map(|microkernel| UnitDirectZeroReduceSettings {
+        ReducePlanner::each_microkernel_with(
+            UnitDirectZeroMicrokernel::settings(hw),
+            UnitDirectZeroReduceSettings::PLANE_COUNTS,
+            |microkernel, plane_count| UnitDirectZeroReduceSettings {
                 microkernel,
-                plane_count: 4,
-            })
-            .collect()
+                plane_count,
+            },
+        )
     }
 
     fn vectorize(
@@ -53,28 +62,20 @@ impl Routine for UnitDirectZeroReduceRoutine {
         microkernel.vectorize(&(), vectorization);
     }
 
-    /// Placed as the unit reduce places its owners, its lines laid as a reduction lays them, as wide
-    /// as the output alone takes: each unit zeroes the cells of its rows.
+    /// Placed as the unit reduce places its owners, its lines laid as a reduction lays them, as
+    /// wide as the output alone takes: each unit zeroes the cells of its rows.
     fn prepare(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        check_zero_admission(hw, problem)?;
         let microkernel = UnitDirectZeroMicrokernel::best(hw, &(), &settings.microkernel)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &(), &mut vectorization);
-        let [_, alignment] = problem.elem_alignments;
-        vectorization.require(VectorRequirement::Aligned {
-            operand: ZeroOperand::Out,
-            alignment,
-        });
-        vectorization.require(VectorRequirement::Access {
-            operand: ZeroOperand::Out,
-            elements: problem.box_row_count_at_lane_count(problem.line_stays_in()),
-        });
-        let ceiling = hw.vector_ceiling(problem.elements.out);
-        let lane_count = vectorization.width(ZeroOperand::Out, |_| ceiling);
-        let (partitioning, grid) = unit_launch(hw, problem, lane_count, settings.plane_count)?;
+        let lane_count = ReducePlanner::plan_zero_lane_count(hw, problem, vectorization);
+        let (partitioning, grid) =
+            ReducePlanner::plan_unit_launch(hw, problem, lane_count, settings.plane_count)?;
         Ok((
             ReduceBlueprint {
                 microkernel,
@@ -86,7 +87,7 @@ impl Routine for UnitDirectZeroReduceRoutine {
     }
 
     fn estimate(
-        _problem: &ReduceRoutineProblem,
+        problem: &ReduceRoutineProblem,
         blueprint: &Self::Blueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
@@ -94,24 +95,51 @@ impl Routine for UnitDirectZeroReduceRoutine {
         blueprint
             .microkernel
             .estimate(&(), &(), grid.planes(), estimate);
+        let cube_boxes = (grid.launch.units_per_cube() as usize)
+            .min(problem.row_box_count_at_lane_count(blueprint.lane_count))
+            .max(1);
+        let cube_rows = (cube_boxes * problem.box_row_count_at_lane_count(blueprint.lane_count))
+            .min(problem.row_count())
+            .max(1);
+        let out_cells = cube_rows * problem.operation.written_per_row();
+        let elem_size = problem.elements.out.size();
+        estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
+            operation_count: 0.0,
+            reads: Vec::new(),
+            writes: vec![GlobalStream {
+                bytes: (out_cells * elem_size) as u64,
+                run_bytes: blueprint.lane_count.max(1) * elem_size,
+            }],
+            shared_read_bytes: 0,
+            shared_write_bytes: 0,
+            drain_atomic_count: 0,
+        }));
     }
 }
 
+fn check_zero_admission(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
+    if problem.out_layout.is_tiled {
+        return Err(TILED_OPERAND_UNSUPPORTED);
+    }
+    ReducePlanner::check_numeric_buffer(hw, problem.elements.out)
+}
+
 impl UnitDirectZeroReduceRoutine {
-    /// The output of `tensors` zeroed on `grid`, as `blueprint` states it: their input is never read.
+    /// The output of `tensors` zeroed on `grid`, as `blueprint` states it: their input is never
+    /// read.
     ///
     /// # Errors
     ///
-    /// As [`ReduceTensors::bind_out`].
+    /// As [`ReduceBinder::bind_out`].
     pub fn launch<In>(
         tensors: &ReduceTensors<In>,
         blueprint: UnitDirectZeroReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let (launcher, out) = tensors.bind_out(&blueprint, &grid)?;
+        let (launcher, out) = ReduceBinder::bind_out(tensors, &blueprint, &grid)?;
         // SAFETY: the output is bound through the launcher, which masks the writes of a tile the
-        // problem's edge cuts short, and the kernel indexes no buffer but through its tile; it holds
-        // no shared memory.
+        // problem's edge cuts short, and the kernel indexes no buffer but through its tile; it
+        // holds no shared memory.
         unsafe {
             unit_direct_zero_reduce_kernel::launch_unchecked(
                 tensors.client(),
@@ -134,14 +162,53 @@ mod tests {
     use cubecl::client::Client;
     use cubecl::zspace::Shape;
     use cubek_microkernel::reduce::ReduceOperation;
+    use cubek_std::devices;
     use cubek_test_utils::{HostData, HostDataVec, ScopeChecker, Written};
 
     prepares_lacking_every_feature!(UnitDirectZeroReduceRoutine);
     names_its_setting!(UnitDirectZeroReduceRoutine, "default planes=4");
     estimates_its_microkernel!(UnitDirectZeroReduceRoutine, |_: &ReduceRoutineProblem| ());
 
-    /// Launches the zero routine alone and checks that a reduction's output, which starts away from
-    /// zero, holds only zeros after it.
+    #[test]
+    fn prepares_on_wgpu_no_subgroups() {
+        let hw = devices::wgpu_no_subgroups();
+        let problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        assert!(UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem).is_ok());
+    }
+
+    #[test]
+    fn offset_output_narrows_zero_lane_count() {
+        let hw = devices::m2_pro();
+        let mut problem = ReduceRoutineProblem::dense(&[300, 16], 0, ReduceOperation::Sum);
+        problem.out_layout.start_bytes = 4;
+        let (blueprint, _) = UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem)
+            .expect("zero routine prepares offset output");
+        assert_eq!(blueprint.lane_count, 1);
+    }
+
+    #[test]
+    fn declines_tiled_output() {
+        let hw = devices::m2_pro();
+        let mut problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        problem.out_layout.is_tiled = true;
+        let declined = UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem)
+            .expect_err("tiled output is declined");
+        assert_eq!(declined, TILED_OPERAND_UNSUPPORTED);
+    }
+
+    #[test]
+    fn declines_unsupported_output_element() {
+        let mut hw = devices::m2_pro();
+        let f16 = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
+        devices::features(&mut hw).types.elem.remove(&f16);
+        let mut problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
+        problem.elements.out = f16;
+        assert!(matches!(
+            UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem),
+            Err(Decline::Unserved { .. })
+        ));
+    }
+
     struct ZeroScopeChecker;
 
     impl ScopeChecker for ZeroScopeChecker {
@@ -156,7 +223,8 @@ mod tests {
                 reduction.axis,
                 reduction.operation,
                 reduction.elements(),
-            );
+            )
+            .expect("valid test tensors");
             let hw = Hardware::from_client(client);
             let (blueprint, grid) =
                 UnitDirectZeroReduceRoutine::prepare_first_served(&hw, tensors.problem())?;
@@ -164,7 +232,6 @@ mod tests {
             Ok(vec![written_output(out, reduction)])
         }
 
-        /// Zeros, the output's shape.
         fn reference(&self, reduction: &Reduction) -> Vec<HostData> {
             let out_shape = reduction.out_shape();
             vec![HostData::row_major(
@@ -178,7 +245,6 @@ mod tests {
         }
     }
 
-    /// The output of `[5, 300, 7]` summed along its middle dim, 35 cells, all zeroed.
     #[test]
     fn zeroes_every_cell_of_the_output() {
         ZeroScopeChecker.check([Reduction {

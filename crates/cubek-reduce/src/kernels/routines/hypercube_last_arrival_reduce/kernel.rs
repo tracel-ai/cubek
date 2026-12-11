@@ -9,7 +9,7 @@ use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 
 /// The extents a hypercube launch is handed at run time, which its kernel does not compile.
 #[derive(CubeType, CubeLaunch, Debug, Clone, Copy)]
-pub(crate) struct ReduceSplitExtents {
+pub struct ReduceSplitExtents {
     /// Parts a row is split into, a cube each.
     pub part_count: u32,
     /// Values a row holds, which a mean divides by.
@@ -17,8 +17,8 @@ pub(crate) struct ReduceSplitExtents {
 }
 
 impl ReduceSplitExtents {
-    /// The extents of `problem` split by `partitioning`, as a routine prepared it: prepare declines a
-    /// row of more values than 32 bits count.
+    /// The extents of `problem` split by `partitioning`, as a routine prepared it: prepare declines
+    /// a row of more values than 32 bits count.
     pub fn new(problem: &ReduceRoutineProblem, partitioning: &Partitioning) -> Self {
         let part = partitioning.box_of(ComputeScope::Cube).extent(REDUCED);
         Self {
@@ -92,6 +92,7 @@ reduce_kernel! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::ReducePlanner;
     use cubecl::tile::Levels;
     use cubek_microkernel::reduce::ReduceOperation;
 
@@ -99,9 +100,13 @@ mod tests {
     fn a_row_is_split_into_as_many_parts_as_cover_it() {
         const PART_VALUE_COUNT: usize = 128;
         let problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::Sum);
-        let levels = Levels::leaf(&problem.split_owner_box(1, PART_VALUE_COUNT))
-            .cubes(&[REDUCED, BATCH])
-            .build();
+        let levels = Levels::leaf(&ReducePlanner::split_owner_box(
+            &problem,
+            1,
+            PART_VALUE_COUNT,
+        ))
+        .cubes(&[REDUCED, BATCH])
+        .build();
         let partitioning = Partitioning::new(problem.space(), levels);
         let extents = ReduceSplitExtents::new(&problem, &partitioning);
         assert_eq!((extents.part_count, extents.value_count), (3, 300));
