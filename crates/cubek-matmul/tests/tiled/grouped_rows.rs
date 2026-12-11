@@ -184,7 +184,7 @@ fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
         k,
         max_rows: 4,
     });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
@@ -222,7 +222,7 @@ fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
         k,
         max_rows: 4,
     });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
@@ -364,7 +364,7 @@ fn routed_products(format: PackedFormat) -> [RoutedProduct; 2] {
 fn plane_shuffle_routed_batches_read_their_slabs_scales() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     for format in ROUTED_FORMATS {
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &routed_products(format)),
@@ -741,7 +741,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
             max_rows: 4,
             padding: SourcePadding::InRange,
         });
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings();
+        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &products),

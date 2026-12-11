@@ -143,7 +143,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                 "plane-shuffle packed",
                 answered(
                     PlaneShuffleMatmulRoutine,
-                    |_| PlaneShuffleMatmulRoutine::packed_settings(),
+                    PlaneShuffleMatmulRoutine::packed_settings,
                     &few_rows,
                 ),
             ),

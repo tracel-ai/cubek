@@ -170,7 +170,10 @@ fn fp8_stored_for_the_read_answers_at_every_staged_setting() {
 fn rows_of_fp8_answer_a_decode_step() {
     let products = [projection(Fp8Layout::Rows).m(4).n(96).k(512)];
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    plane.check(plane.at(PlaneShuffleMatmulRoutine::packed_settings(), &products));
+    plane.check(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &products,
+    ));
 }
 
 /// `products` at every packed setting of the staged cube, one of which at least answers on a device

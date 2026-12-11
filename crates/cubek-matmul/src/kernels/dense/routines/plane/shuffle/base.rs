@@ -120,44 +120,90 @@ impl PlaneShuffleMatmulRoutine {
               not say how many compute units it has",
     };
 
-    /// The settings worth racing against a packed rhs: the lead
+    /// The settings worth racing against a packed rhs: on wide-plane devices, the lead
     /// ([`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED)), then the settings measured best, or
     /// within five percent of it, on the Qwen3-4B projections at one, four and eight rows on an
     /// RTX PRO 6000, the rhs in rows and in tile order: each a count of steps and of rows a unit
-    /// ([`PlaneShuffleMicrokernelSettings::stepping`]) on a count of planes a cube. What the
-    /// packed few-rows table races, and what a caller naming the routine and no setting runs
-    /// against a packed rhs, in this order.
-    pub fn packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
-        use PlaneShuffleMicrokernelSettings as Block;
-        let on = |microkernel, planes| PlaneShuffleMatmulRoutineSettings {
+    /// ([`PlaneShuffleMicrokernelSettings::stepping`]) on a count of planes a cube. On
+    /// single-unit-plane hardware, replaces that list with full-cube-planes variants
+    /// ([`Hardware::full_cube_planes`]), including
+    /// [`by_block`](PlaneShuffleMicrokernelSettings::by_block) steps that shrink the per-step
+    /// working set, so every unit in a cube participates. What the packed few-rows table races,
+    /// and what a caller naming the routine and no setting runs against a packed rhs, in this
+    /// order.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a non-empty list with no duplicate settings.
+    /// - On devices whose [`Hardware::plane_size`] is `Ok(1)`, every setting uses
+    ///   [`Hardware::full_cube_planes`] planes, led by one step a unit, and includes
+    ///   [`by_block`](PlaneShuffleMicrokernelSettings::by_block) variants.
+    /// - On all other devices, leads with [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED).
+    pub fn packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        if hw.plane_size() == Ok(1) {
+            Self::single_unit_plane_packed_settings(hw)
+        } else {
+            Self::wide_plane_packed_settings()
+        }
+    }
+
+    /// The settings worth racing against an indexed packed rhs, as in routed and m-grouped
+    /// products, including [`by_block`](PlaneShuffleMicrokernelSettings::by_block) variants that
+    /// close a `K` that is no whole number of words of scales (such as a tensor-parallel slice of
+    /// an expert). On single-unit-plane hardware, [`packed_settings`](Self::packed_settings)
+    /// already includes `by_block` variants at [`Hardware::full_cube_planes`], so this returns the
+    /// same list; on other devices, appends
+    /// [`PACKED_BY_BLOCK`](PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK) and
+    /// [`BY_BLOCK_TWO_COLUMNS`](PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS).
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a non-empty list with no duplicate settings.
+    /// - On devices whose [`Hardware::plane_size`] is `Ok(1)`, equals
+    ///   [`packed_settings`](Self::packed_settings).
+    /// - On all other devices, starts with [`packed_settings`](Self::packed_settings) followed by
+    ///   [`PACKED_BY_BLOCK`](PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK) and
+    ///   [`BY_BLOCK_TWO_COLUMNS`](PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS).
+    pub fn indexed_packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        if hw.plane_size() == Ok(1) {
+            Self::packed_settings(hw)
+        } else {
+            [
+                Self::packed_settings(hw),
+                vec![
+                    PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+                    PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+                ],
+            ]
+            .concat()
+        }
+    }
+
+    /// `microkernel` placed by `partitioning`, its widths settled.
+    ///
+    /// # Errors
+    ///
+    /// Why the microkernel cannot read the widths the problem admits.
+    pub fn blueprint(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        microkernel: PlaneShuffleMicrokernel,
+        partitioning: MatmulPartitioning,
+    ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
+        let mut vectorization = Vectorization::new();
+        PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
+        Ok(MatmulBlueprint::new(
+            hw,
+            problem,
             microkernel,
-            planes: NonZeroUsize::new(planes).unwrap(),
-            planes_per_worker: None,
-        };
-        vec![
-            PlaneShuffleMatmulRoutineSettings::PACKED,
-            PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT,
-            on(Block::stepping(1, None), 1),
-            on(Block::stepping(2, None), 4),
-            on(Block::stepping(2, Some(2)), 1),
-            on(Block::stepping(4, Some(2)), 8),
-            on(Block::ONE_READ_ONE_TRANSACTION, 4),
-            on(Block::stepping(1, None).one_tile(), 4),
-        ]
+            partitioning,
+            vectorization,
+            (),
+        ))
     }
+}
 
-    /// The [packed settings](Self::packed_settings), then those reading the rhs a scale block at a
-    /// time ([`by_block`](PlaneShuffleMicrokernelSettings::by_block)), which close a `K` that is
-    /// no whole number of words of scales, a tensor-parallel slice of an expert. What the routed
-    /// and m-grouped products race, so the dense packed tables never pay the by-block tuning.
-    pub fn indexed_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
-        let by_block = [
-            PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
-            PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
-        ];
-        [Self::packed_settings(), by_block.to_vec()].concat()
-    }
-
+impl PlaneShuffleMatmulRoutine {
     /// Whether `settings` sizes a plane against `problem`'s packed rhs on a device committing to
     /// a plane width: every packed setting does, but one stored tile
     /// ([`Run::StoredTile`](cubecl::tile::layout::Run::StoredTile)) only where the rhs is stored
@@ -192,27 +238,45 @@ impl PlaneShuffleMatmulRoutine {
                     .all(|packing| packing.by_block().is_some()))
     }
 
-    /// `microkernel` placed by `partitioning`, its widths settled.
-    ///
-    /// # Errors
-    ///
-    /// Why the microkernel cannot read the widths the problem admits.
-    pub fn blueprint(
-        hw: &Hardware,
-        problem: &MatmulRoutineProblem,
-        microkernel: PlaneShuffleMicrokernel,
-        partitioning: MatmulPartitioning,
-    ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
-        let mut vectorization = Vectorization::new();
-        PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
-        Ok(MatmulBlueprint::new(
-            hw,
-            problem,
+    /// Packed settings for single-unit-plane hardware: full-cube planes across one, two and four
+    /// steps a unit, both full-word and `by_block`.
+    fn single_unit_plane_packed_settings(hw: &Hardware) -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        use PlaneShuffleMicrokernelSettings as Block;
+        let planes =
+            NonZeroUsize::new(hw.full_cube_planes()).expect("full_cube_planes is at least 1");
+        let on = |microkernel| PlaneShuffleMatmulRoutineSettings {
             microkernel,
-            partitioning,
-            vectorization,
-            (),
-        ))
+            planes,
+            planes_per_worker: None,
+        };
+        vec![
+            on(Block::stepping(1, None)),
+            on(Block::stepping(2, None)),
+            on(Block::stepping(4, None)),
+            on(Block::stepping(1, None).by_block()),
+            on(Block::stepping(2, None).by_block()),
+            on(Block::stepping(4, None).by_block()),
+        ]
+    }
+
+    /// Packed settings for wide-plane hardware.
+    fn wide_plane_packed_settings() -> Vec<PlaneShuffleMatmulRoutineSettings> {
+        use PlaneShuffleMicrokernelSettings as Block;
+        let on = |microkernel, planes| PlaneShuffleMatmulRoutineSettings {
+            microkernel,
+            planes: NonZeroUsize::new(planes).expect("plane count is non-zero"),
+            planes_per_worker: None,
+        };
+        vec![
+            PlaneShuffleMatmulRoutineSettings::PACKED,
+            PlaneShuffleMatmulRoutineSettings::PACKED_PERSISTENT,
+            on(Block::stepping(1, None), 1),
+            on(Block::stepping(2, None), 4),
+            on(Block::stepping(2, Some(2)), 1),
+            on(Block::stepping(4, Some(2)), 8),
+            on(Block::ONE_READ_ONE_TRANSACTION, 4),
+            on(Block::stepping(1, None).one_tile(), 4),
+        ]
     }
 
     /// [`Routine::estimate`] against a float rhs.
@@ -510,7 +574,7 @@ impl Routine for PlaneShuffleMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let settings = match problem.inputs.rhs.packing() {
-            Some(_) => Self::packed_settings(),
+            Some(_) => Self::packed_settings(hw),
             None => Self::settings(hw),
         };
         let mut declined = ROUTINE_LISTS_NO_SETTING;
@@ -893,14 +957,103 @@ mod tests {
         packed(m, 4096, 4096, K, QuantValue::Q4S)
     }
 
-    /// The packed lead leads the packed settings and no setting is listed twice.
+    /// A single-unit-plane device whose cubes hold at most `max_units` units.
+    fn single_unit_plane_with_max_units(max_units: u32) -> Hardware {
+        let mut hw = devices::cpu_12();
+        devices::topology(&mut hw).max_units_per_cube = max_units;
+        hw
+    }
+
+    /// Wide-plane devices lead with `PACKED` and list no packed setting twice.
     #[test]
-    fn the_packed_lead_leads_and_no_packed_setting_repeats() {
-        let settings = PlaneShuffleMatmulRoutine::packed_settings();
-        assert_eq!(settings[0], PlaneShuffleMatmulRoutineSettings::PACKED);
-        let names: std::collections::HashSet<_> =
-            settings.iter().map(ToString::to_string).collect();
-        assert_eq!(names.len(), settings.len());
+    fn wide_plane_packed_settings_lead_with_packed_and_do_not_repeat() {
+        for hw in [
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::m2_pro(),
+            devices::h100(),
+            devices::wgpu_no_subgroups(),
+            devices::rdna_range(),
+        ] {
+            let settings = PlaneShuffleMatmulRoutine::packed_settings(&hw);
+            assert_eq!(
+                settings[0],
+                PlaneShuffleMatmulRoutineSettings::PACKED,
+                "{hw:?}"
+            );
+            let unique: std::collections::HashSet<_> = settings.iter().copied().collect();
+            assert_eq!(unique.len(), settings.len(), "{hw:?}");
+        }
+    }
+
+    /// Single-unit-plane devices lead with full-cube planes, include `by_block` variants, and list
+    /// no packed setting twice.
+    #[test]
+    fn single_unit_plane_packed_settings_use_full_cube_planes_and_do_not_repeat() {
+        for hw in [
+            devices::cpu_12(),
+            single_unit_plane_with_max_units(2),
+            single_unit_plane_with_max_units(4),
+        ] {
+            let settings = PlaneShuffleMatmulRoutine::packed_settings(&hw);
+            assert_eq!(settings[0].planes.get(), hw.full_cube_planes(), "{hw:?}");
+            assert_eq!(
+                settings[0].microkernel,
+                PlaneShuffleMicrokernelSettings::stepping(1, None),
+                "{hw:?}"
+            );
+            assert!(
+                settings
+                    .iter()
+                    .all(|s| s.planes.get() == hw.full_cube_planes()),
+                "{hw:?}"
+            );
+            assert!(settings.iter().any(|s| s.microkernel.by_block), "{hw:?}");
+            let unique: std::collections::HashSet<_> = settings.iter().copied().collect();
+            assert_eq!(unique.len(), settings.len(), "{hw:?}");
+        }
+    }
+
+    /// On single-unit-plane devices, indexed packed settings match packed settings with no
+    /// duplicates and no fixed-plane-count leftovers.
+    #[test]
+    fn indexed_packed_settings_match_packed_settings_on_single_unit_planes() {
+        for hw in [
+            devices::cpu_12(),
+            single_unit_plane_with_max_units(2),
+            single_unit_plane_with_max_units(4),
+        ] {
+            assert_eq!(
+                PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw),
+                PlaneShuffleMatmulRoutine::packed_settings(&hw),
+                "{hw:?}"
+            );
+        }
+    }
+
+    /// On wide-plane devices, indexed packed settings append the `by_block` variants with no
+    /// duplicates.
+    #[test]
+    fn indexed_packed_settings_append_by_block_on_wide_planes() {
+        for hw in [
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::m2_pro(),
+            devices::h100(),
+        ] {
+            let indexed = PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw);
+            let expected = [
+                PlaneShuffleMatmulRoutine::packed_settings(&hw),
+                vec![
+                    PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+                    PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+                ],
+            ]
+            .concat();
+            assert_eq!(indexed, expected, "{hw:?}");
+            let unique: std::collections::HashSet<_> = indexed.iter().copied().collect();
+            assert_eq!(unique.len(), indexed.len(), "{hw:?}");
+        }
     }
 
     /// Every setting prepares wherever the device commits to a plane width, one tile only where
@@ -912,7 +1065,7 @@ mod tests {
             .into_iter()
             .chain([devices::wgpu_no_subgroups(), devices::rdna_range()])
         {
-            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings() {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
                 match (
                     PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings),
                     hw.plane_size().is_ok()
@@ -943,7 +1096,7 @@ mod tests {
         ];
         for hw in committed() {
             for problem in &problems {
-                for settings in PlaneShuffleMatmulRoutine::packed_settings()
+                for settings in PlaneShuffleMatmulRoutine::packed_settings(&hw)
                     .into_iter()
                     .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, problem))
                 {

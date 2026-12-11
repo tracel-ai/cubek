@@ -43,7 +43,7 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     .k(512);
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     plane.check_some(plane.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
         core::slice::from_ref(&head),
     ));
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
@@ -296,7 +296,7 @@ fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
             &client,
             weight,
             ElemType::Float(FloatKind::F32),
-            &PlaneDequantizeMatmulRoutine::SETTINGS,
+            &PlaneDequantizeMatmulRoutine::for_hardware(&hw),
         )
         .unwrap_or_else(|why| panic!("the decode refused a weight it reads: {why:?}"));
     let actual = HostData::from_tensor_handle(&client, decoded, HostDataType::F32);

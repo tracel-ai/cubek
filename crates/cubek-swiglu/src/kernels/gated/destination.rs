@@ -51,15 +51,6 @@ impl AxisLayout {
     }
 }
 
-/// Widest power-of-two width `<= requested` that divides `innermost_extent`.
-fn effective_read_width(requested: usize, innermost_extent: usize) -> usize {
-    let mut width = 1usize;
-    while width * 2 <= requested && innermost_extent.is_multiple_of(width * 2) {
-        width *= 2;
-    }
-    width
-}
-
 /// A product's destination that gates each Region its cubes hand over whole:
 /// `silu` of the gate's role times the up's, either into a float half (with optional `amax`
 /// reduction) or directly into packed NVFP4 buffers.
@@ -120,9 +111,6 @@ pub struct GatedSwigluArg {
     /// The product's spec, which the launch derived for its own output.
     #[cube(comptime)]
     pub spec: TileSpec,
-    /// Target vector width for revectorized shared-memory box reads.
-    #[cube(comptime)]
-    pub read_width: usize,
     /// The cube's float-half gating microkernel.
     #[cube(comptime)]
     pub microkernel: CubeRegionSwigluMicrokernel,
@@ -169,8 +157,6 @@ pub struct GatedSwigluServedDestination<E: Numeric> {
     half_rows: u32,
     half_cols: u32,
     #[cube(comptime)]
-    read_width: usize,
-    #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
     nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
@@ -192,8 +178,6 @@ pub struct GatedSwigluOpenedDestination<E: Numeric> {
     sink: GatedSwigluServedSink,
     half_rows: u32,
     half_cols: u32,
-    #[cube(comptime)]
-    read_width: usize,
     #[cube(comptime)]
     microkernel: CubeRegionSwigluMicrokernel,
     #[cube(comptime)]
@@ -258,7 +242,6 @@ impl Destination for GatedSwigluDestination {
             sink,
             half_rows: arg.half_rows,
             half_cols: arg.half_cols,
-            read_width: comptime!(arg.read_width),
             microkernel: comptime!(arg.microkernel),
             nvfp4_microkernel: comptime!(arg.nvfp4_microkernel),
             box_rows: comptime!(arg.box_rows),
@@ -287,7 +270,6 @@ impl<E: Numeric> ServedDestination for GatedSwigluServedDestination<E> {
             sink: self.sink.clone(),
             half_rows: self.half_rows,
             half_cols: self.half_cols,
-            read_width: comptime!(self.read_width),
             microkernel: comptime!(self.microkernel),
             nvfp4_microkernel: comptime!(self.nvfp4_microkernel),
             box_rows: comptime!(self.box_rows),
@@ -380,19 +362,11 @@ fn axis_origin(
 #[cube]
 impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
     /// `sum`, the box its cube drained whole into shared memory, its gate's role and its up's
-    /// revectored for wide shared-memory reads and gated into the selected sink. The cube meets
+    /// widened for wide shared-memory reads and gated into the selected sink. The cube meets
     /// first, so every plane's drain is visible to every unit that reads it.
     fn consume(&mut self, at: &Region, sum: &Tile) {
         sync_cube();
-        let read_width = comptime!(effective_read_width(
-            self.read_width,
-            sum.space().extent_at(sum.space().rank() - 1),
-        ));
-        let wide = if read_width > 1 {
-            sum.revectored(read_width)
-        } else {
-            sum.clone()
-        };
+        let wide = sum.widened();
         let gate = wide.restricted(S, 0usize);
         let up = wide.restricted(S, 1usize);
         let bounds = self.box_bounds(at);
@@ -423,13 +397,12 @@ pub enum GatedSwigluSinkOperand {
 }
 
 /// What [`GatedSwigluDestination`] launches from: the selected sink, the logical output extents,
-/// what the product derived for its own output, the SMEM read width, and the cube's gating.
+/// what the product derived for its own output, and the cube's gating.
 pub struct GatedSwigluOperand {
     pub sink: GatedSwigluSinkOperand,
     pub half_rows: u32,
     pub half_cols: u32,
     pub product: Unbound,
-    pub read_width: usize,
     pub microkernel: CubeRegionSwigluMicrokernel,
     pub nvfp4_microkernel: CubeRegionSwigluNvfp4Microkernel,
     pub box_rows: usize,
@@ -484,7 +457,6 @@ impl DestinationLaunch for GatedSwigluDestination {
             vector_value_count,
             geometry.rank(),
             spec,
-            operand.read_width,
             operand.microkernel,
             operand.nvfp4_microkernel,
             operand.box_rows,
@@ -586,13 +558,5 @@ mod tests {
             AxisLayout::from_space(&space, NB, NI),
             AxisLayout::Split(64)
         );
-    }
-
-    #[test]
-    fn effective_read_width_clamps_to_innermost_divisor() {
-        assert_eq!(effective_read_width(8, 64), 8);
-        assert_eq!(effective_read_width(8, 12), 4);
-        assert_eq!(effective_read_width(8, 6), 2);
-        assert_eq!(effective_read_width(8, 5), 1);
     }
 }

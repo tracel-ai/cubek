@@ -6,6 +6,7 @@ use crate::kernels::{
     PlaneShufflePackedPlacement,
 };
 use crate::kernels::{MatmulRoutine, PlaneShuffleMatmulRoutine};
+use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
@@ -40,17 +41,35 @@ pub struct PlaneDequantizeMatmulRoutine;
 pub type PlaneDequantizeMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMicrokernel>;
 
 impl PlaneDequantizeMatmulRoutine {
-    /// The settings every decode runs at: the plane shuffle routine's lead. The decode is a copy,
-    /// so nothing about it is worth racing.
+    /// The settings every decode runs at on wide planes: the plane shuffle routine's lead. The
+    /// decode is a copy, so nothing about it is worth racing.
     pub const SETTINGS: PlaneShuffleMatmulRoutineSettings =
         PlaneShuffleMatmulRoutineSettings::PACKED;
 
-    /// `problem`'s packed `[k, n]` input alone: the product of one row against it, which places
-    /// it as any of its rows would.
-    fn alone(problem: &MatmulRoutineProblem) -> MatmulRoutineProblem {
-        MatmulRoutineProblem {
-            stated_rows: 1,
-            ..problem.clone()
+    /// The settings `hw` decodes a packed matrix at, derived from its committed plane width and
+    /// cube limit: at least [`SETTINGS`](Self::SETTINGS)'s plane count and enough planes to reach
+    /// 128 units per cube, capped at [`Hardware::full_cube_planes`], or
+    /// [`SETTINGS`](Self::SETTINGS) where `hw` commits to no plane width.
+    ///
+    /// # Guarantees
+    ///
+    /// - Keeps [`SETTINGS`](Self::SETTINGS)'s microkernel and `planes_per_worker`, varying only
+    ///   `planes`.
+    /// - On a device with a committed plane width, `planes` never exceeds
+    ///   [`Hardware::full_cube_planes`].
+    /// - On a device without a committed plane width, returns [`SETTINGS`](Self::SETTINGS).
+    pub fn for_hardware(hw: &Hardware) -> PlaneShuffleMatmulRoutineSettings {
+        let Ok(plane_size) = hw.plane_size() else {
+            return Self::SETTINGS;
+        };
+        let planes = Self::TARGET_CUBE_UNIT_COUNT
+            .div_ceil(plane_size.max(1) as usize)
+            .max(Self::SETTINGS.planes.get())
+            .min(hw.full_cube_planes())
+            .max(1);
+        PlaneShuffleMatmulRoutineSettings {
+            planes: NonZeroUsize::new(planes).expect("clamped plane count is at least 1"),
+            ..Self::SETTINGS
         }
     }
 
@@ -134,6 +153,20 @@ impl PlaneDequantizeMatmulRoutine {
     }
 }
 
+impl PlaneDequantizeMatmulRoutine {
+    /// Target active units per cube when sizing planes for a committed plane width.
+    const TARGET_CUBE_UNIT_COUNT: usize = 128;
+
+    /// `problem`'s packed `[k, n]` input alone: the product of one row against it, which places
+    /// it as any of its rows would.
+    fn alone(problem: &MatmulRoutineProblem) -> MatmulRoutineProblem {
+        MatmulRoutineProblem {
+            stated_rows: 1,
+            ..problem.clone()
+        }
+    }
+}
+
 impl Routine for PlaneDequantizeMatmulRoutine {
     type Problem = MatmulRoutineProblem;
     type Microkernel = PlaneShuffleMicrokernel;
@@ -141,9 +174,9 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     type Blueprint = PlaneDequantizeMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// [`SETTINGS`](Self::SETTINGS) alone.
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![Self::SETTINGS]
+    /// [`for_hardware`](Self::for_hardware) alone.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        vec![Self::for_hardware(hw)]
     }
 
     /// Nothing of its own: it walks cubes and planes, and its microkernel makes every access.
@@ -226,5 +259,63 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::devices;
+
+    #[test]
+    fn for_hardware_scales_planes_on_single_unit_planes() {
+        let cpu = devices::cpu_12();
+        let settings = PlaneDequantizeMatmulRoutine::for_hardware(&cpu);
+        assert_eq!(settings.planes.get(), cpu.full_cube_planes());
+        assert_eq!(
+            settings.microkernel,
+            PlaneDequantizeMatmulRoutine::SETTINGS.microkernel
+        );
+        assert_eq!(
+            settings.planes_per_worker,
+            PlaneDequantizeMatmulRoutine::SETTINGS.planes_per_worker
+        );
+    }
+
+    #[test]
+    fn for_hardware_keeps_default_planes_on_wide_planes() {
+        for hw in [
+            devices::strix_halo(),
+            devices::cdna_wave64(),
+            devices::m2_pro(),
+            devices::h100(),
+        ] {
+            assert_eq!(
+                PlaneDequantizeMatmulRoutine::for_hardware(&hw),
+                PlaneDequantizeMatmulRoutine::SETTINGS,
+                "{hw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_hardware_keeps_default_planes_without_committed_plane_size() {
+        for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
+            assert_eq!(
+                PlaneDequantizeMatmulRoutine::for_hardware(&hw),
+                PlaneDequantizeMatmulRoutine::SETTINGS,
+                "{hw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_hardware_caps_planes_when_cube_limit_is_below_default() {
+        let mut hw = devices::cpu_12();
+        devices::topology(&mut hw).max_units_per_cube = 2;
+        assert_eq!(
+            PlaneDequantizeMatmulRoutine::for_hardware(&hw).planes.get(),
+            2
+        );
     }
 }
