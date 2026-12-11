@@ -4,7 +4,9 @@
 mod base;
 mod microkernel;
 mod region;
+mod region_nvfp4;
 
 pub use base::*;
 pub use microkernel::*;
 pub use region::*;
+pub use region_nvfp4::*;
