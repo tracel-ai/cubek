@@ -217,9 +217,7 @@ pub(crate) fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
     let box_m = comptime!(bounds.box_rows);
     let box_n_role = comptime!(bounds.box_cols);
     comptime!(assert!(
-        box_n_role > 0
-            && box_n_role.is_multiple_of(64)
-            && box_m * box_n_role == space.cells(),
+        box_n_role > 0 && box_n_role.is_multiple_of(64) && box_m * box_n_role == space.cells(),
         "cube_region_swiglu_nvfp4_microkernel: bounds ({box_m}x{box_n_role}) must match tile cells ({}) with cols divisible by 64",
         space.cells()
     ));

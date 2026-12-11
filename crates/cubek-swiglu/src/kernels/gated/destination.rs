@@ -443,15 +443,15 @@ impl DestinationLaunch for GatedSwigluDestination {
             }
             GatedSwigluSinkOperand::Nvfp4(nvfp4) => {
                 let bound = match nvfp4.bound_elem {
-                    ElemType::Float(FloatKind::F32) => BoundScalarArgs::F32(unsafe {
-                        BufferArg::from_raw_parts(nvfp4.bound, 1)
-                    }),
-                    ElemType::Float(FloatKind::F16) => BoundScalarArgs::F16(unsafe {
-                        BufferArg::from_raw_parts(nvfp4.bound, 1)
-                    }),
-                    ElemType::Float(FloatKind::BF16) => BoundScalarArgs::Bf16(unsafe {
-                        BufferArg::from_raw_parts(nvfp4.bound, 1)
-                    }),
+                    ElemType::Float(FloatKind::F32) => {
+                        BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+                    }
+                    ElemType::Float(FloatKind::F16) => {
+                        BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+                    }
+                    ElemType::Float(FloatKind::BF16) => {
+                        BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
+                    }
                     other => {
                         panic!("GatedSwigluDestination: unsupported bound element {other:?}")
                     }

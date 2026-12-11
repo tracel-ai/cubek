@@ -295,8 +295,7 @@ impl<'a> CubeStagedPlacement<'a> {
             },
             None => CubeStagedNeighbours::NONE,
         };
-        let resolved =
-            microkernel.resolve(hw, &contracted, packings, &cube_space, neighbours)?;
+        let resolved = microkernel.resolve(hw, &contracted, packings, &cube_space, neighbours)?;
         Ok(Self {
             problem,
             view,
