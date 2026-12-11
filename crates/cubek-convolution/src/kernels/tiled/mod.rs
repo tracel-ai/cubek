@@ -1,7 +1,9 @@
 //! A convolution over any number of spatial dims as one tile contraction over a gathered input: the
 //! forward, the weight gradient and the data gradient share one space and one projection of the
 //! input, with the roles of the dimensions moved ([`ConvolutionOperation`]). The data gradient at a
-//! stride splits each strided dim into phases, one stride-1 convolution a residue of the tap.
+//! stride splits each strided dim into phases, one stride-1 convolution a residue of the tap. A
+//! depthwise forward is the same contraction over its taps alone, its channels a dimension of every
+//! operand.
 //!
 //! Activations are channels last and the weight and its gradient `[co, taps.., ci]`. The routines
 //! in `routines` are what runs, one folder per scope.

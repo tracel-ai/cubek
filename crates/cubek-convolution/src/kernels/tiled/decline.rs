@@ -13,7 +13,8 @@ pub enum ConvDecline {
     /// Input channels that are not a whole number of groups of the weight's input channels, or
     /// filters that the same number of groups does not divide.
     Groups,
-    /// A group of one input and one output channel, which the depthwise kernel serves.
+    /// A group of one input and one output channel, whose channels the operation, the bias or the
+    /// routine would have to contract or read along.
     Depthwise,
     /// A convolution over no spatial dim.
     NoSpatialDim,
@@ -85,7 +86,7 @@ impl ConvDecline {
                 "the tiled convolution's input channels are a whole number of groups of the weight's input channels, and its filters split into that same number of groups"
             }
             Self::Depthwise => {
-                "a group of one input and one output channel is a depthwise convolution, which has a kernel of its own"
+                "a group of one input and one output channel is a depthwise convolution, which has no channels to contract and none for a bias to read along"
             }
             Self::NoSpatialDim => "the tiled convolution has at least one spatial dimension",
             Self::TooManySpatialDims => {
