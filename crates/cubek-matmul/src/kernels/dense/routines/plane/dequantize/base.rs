@@ -204,6 +204,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.check_outer_scales()?;
         let alone = Self::alone(problem);
         let PlaneShufflePackedPlacement {
             microkernel,
@@ -222,7 +223,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let blueprint = MatmulBlueprint::packed(problem, packing, microkernel, partitioning)?;
+        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }

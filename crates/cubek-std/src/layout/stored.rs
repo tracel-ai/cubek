@@ -729,7 +729,7 @@ impl OuterScale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OuterScaleSpread {
     /// No outer level, or none a read of its words takes.
-    None,
+    Absent,
     /// One scale over the whole input.
     Whole,
     /// One scale a row of its words, the same in every slab it may be stacked in.
@@ -776,7 +776,7 @@ impl StoredInput {
             values: StoredValues::Elements(element),
             element,
             operand: Operand::plain(),
-            outer_spread: OuterScaleSpread::None,
+            outer_spread: OuterScaleSpread::Absent,
         }
     }
 
@@ -825,12 +825,12 @@ impl Packing {
     /// along the words ([`Operand::of_scheme`]). Whether it is a stack's is its holder's to say.
     pub fn outer_spread(&self) -> OuterScaleSpread {
         let Some(level) = self.scheme.levels().nth(1) else {
-            return OuterScaleSpread::None;
+            return OuterScaleSpread::Absent;
         };
         match (0..2).find_map(|whole| Operand::constant_along(&level, whole)) {
             Some(None) => OuterScaleSpread::Whole,
             Some(Some(_)) => OuterScaleSpread::PerRow,
-            None => OuterScaleSpread::None,
+            None => OuterScaleSpread::Absent,
         }
     }
 
@@ -1294,7 +1294,7 @@ mod tests {
                 .with_levels([tile_order::nvfp4_scheme().levels[0].expect("block scales")]),
             ..packing(None)
         };
-        assert_eq!(packing.outer_spread(), OuterScaleSpread::None);
+        assert_eq!(packing.outer_spread(), OuterScaleSpread::Absent);
     }
 
     #[test]

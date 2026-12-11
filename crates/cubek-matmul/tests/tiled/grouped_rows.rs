@@ -245,7 +245,7 @@ fn cube_staged_row_groups_read_their_slabs_row_scales() {
         &staged,
         staged.at(settings, &products),
         |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-        staged_row_group_declines,
+        staged_row_group_declines_under_row_scales,
     );
 }
 
@@ -337,10 +337,8 @@ impl RoutineProduct for RoutedProduct {
     }
 }
 
-/// The tolerance of a routed product whose row scales are no power of two. Each value is kept under
-/// the product of its block scale and its row's, rounded to the `f16` it is decoded in: a value is
-/// at most 6 · 3 · 2^-5 · 2.9 < 2, so off by at most 2^-11, and against activations under one over
-/// up to 160 terms the sum is off by under 0.08, before the output's own rounding.
+/// The tolerance of a routed product whose row scales are no power of two: it covers rounding each
+/// value, kept under the product of its block scale and its row's, to the `f16` it is decoded in.
 const ODD_SCALES_TOLERANCE: f32 = 0.1;
 
 /// The formats the stacks of the routed products are built in: NVFP4 under one scale over the stack,
@@ -397,17 +395,31 @@ fn staged_routed_declines(why: &Decline) -> bool {
     *why == MATMUL_READS_UNCLOSED || *why == MATMUL_PACKED_WALK_PAST_K
 }
 
+/// [`staged_row_group_declines`], and a ring over a stack whose slabs' rows each have a scale.
+fn staged_row_group_declines_under_row_scales(why: &Decline) -> bool {
+    staged_row_group_declines(why) || *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING
+}
+
+/// [`staged_routed_declines`], and a ring over a stack whose slabs' rows each have a scale.
+fn staged_routed_declines_under_row_scales(why: &Decline) -> bool {
+    staged_routed_declines(why) || *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING
+}
+
 /// [`plane_shuffle_routed_batches_read_their_slabs_scales`] for the staged cube, at its packed
 /// settings.
 #[test]
 fn cube_staged_routed_batches_read_their_slabs_scales() {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     for format in ROUTED_FORMATS {
+        let expected: fn(&Decline) -> bool = match format.scaled_by_row() {
+            true => staged_routed_declines_under_row_scales,
+            false => staged_routed_declines,
+        };
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &routed_products(format)),
             |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-            staged_routed_declines,
+            expected,
         );
     }
 }
@@ -752,11 +764,15 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
             max_rows,
             padding: SourcePadding::InRange,
         });
+        let expected: fn(&Decline) -> bool = match format.scaled_by_row() {
+            true => staged_row_group_declines_under_row_scales,
+            false => staged_row_group_declines,
+        };
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &products),
             |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
-            staged_row_group_declines,
+            expected,
         );
     }
 }

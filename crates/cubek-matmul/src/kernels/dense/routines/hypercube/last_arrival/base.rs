@@ -312,8 +312,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
             cube: resolved.microkernel,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let blueprint =
-            hypercube_blueprint(hw, problem, &item, microkernel, partitioning, storage)?;
+        let blueprint = hypercube_blueprint(hw, problem, &item, microkernel, partitioning, storage);
         Ok((blueprint, grid))
     }
 }

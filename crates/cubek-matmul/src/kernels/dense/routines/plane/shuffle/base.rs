@@ -196,7 +196,7 @@ impl PlaneShuffleMatmulRoutine {
     ///
     /// # Errors
     ///
-    /// As [`MatmulBlueprint::new`].
+    /// Why the microkernel cannot read the widths the problem admits.
     pub fn blueprint(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
@@ -205,7 +205,14 @@ impl PlaneShuffleMatmulRoutine {
     ) -> Result<PlaneShuffleMatmulRoutineBlueprint, Decline> {
         let mut vectorization = Vectorization::new();
         PlaneShuffleMatmulRoutine::vectorize(&microkernel, &partitioning, &mut vectorization);
-        MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())
+        Ok(MatmulBlueprint::new(
+            hw,
+            problem,
+            microkernel,
+            partitioning,
+            vectorization,
+            (),
+        ))
     }
 
     /// [`Routine::estimate`] against a float rhs.
@@ -362,6 +369,7 @@ impl PlaneShuffleMatmulRoutine {
         packing: &Packing,
         settings: &PlaneShuffleMatmulRoutineSettings,
     ) -> Result<(PlaneShuffleMatmulRoutineBlueprint, Grid), Decline> {
+        problem.check_outer_scales()?;
         // The problem its microkernel plans on, every packed input read as it reads it: planned
         // before any step is checked, which is the planned reads'.
         let item = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?.work_item();
@@ -391,7 +399,7 @@ impl PlaneShuffleMatmulRoutine {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let blueprint = MatmulBlueprint::packed(problem, packing, microkernel, partitioning)?;
+        let blueprint = MatmulBlueprint::packed(packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         Ok((blueprint, grid))
     }
@@ -601,13 +609,14 @@ impl MatmulRoutine<PlaneShuffleMicrokernel> for PlaneShuffleMatmulRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::MATMUL_SLAB_ROW_SCALES_IN_8_BITS;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::layout::Run;
     use cubek_microkernel::matmul::plane::PlaneShuffleKSplit;
     use cubek_microkernel::matmul::{MatmulLayout, MatmulOperands};
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, OuterScale, OuterScaleSpread};
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -627,10 +636,9 @@ mod tests {
         MatmulRoutineProblem::dense(m, 2048, 2048, F16).laid(MatmulOperand::Rhs, rhs_layout)
     }
 
-    /// Scales of each slab's rows go into the values as they are read, by a unit decoding one
-    /// row a step and by one decoding two.
+    /// A stack scaled by slab row prepares whether a unit decodes one row a step or two.
     #[test]
-    fn row_scales_of_slabs_are_kept_at_every_step() {
+    fn a_stack_scaled_by_slab_row_prepares_at_every_step() {
         let hw = devices::strix_halo();
         let problem =
             MatmulRoutineProblem::routed_over_row_scaled_stack(OuterScaleSpread::PerSlabRow);
@@ -638,15 +646,25 @@ mod tests {
             microkernel: PlaneShuffleMicrokernelSettings::stepping(2, None),
             ..PlaneShuffleMatmulRoutineSettings::PACKED
         };
-        let prepared = |settings| {
+        let columns = |settings| {
             PlaneShuffleMatmulRoutine::prepare(&hw, &problem, settings)
-                .map(|(blueprint, _)| (blueprint.outer_scales.rhs, blueprint.microkernel.columns()))
+                .map(|(blueprint, _)| blueprint.microkernel.columns())
         };
-        assert_eq!(prepared(&two_columns), Ok((OuterScale::Kept, 2)));
-        assert_eq!(
-            prepared(&PlaneShuffleMatmulRoutineSettings::PACKED),
-            Ok((OuterScale::Kept, 1))
+        assert_eq!(columns(&two_columns), Ok(2));
+        assert_eq!(columns(&PlaneShuffleMatmulRoutineSettings::PACKED), Ok(1));
+    }
+
+    #[test]
+    fn a_stack_scaled_by_slab_row_decoded_in_8_bits_declines() {
+        let problem =
+            MatmulRoutineProblem::routed_over_row_scaled_stack(OuterScaleSpread::PerSlabRow)
+                .with_lhs_in(ElemType::Float(FloatKind::E4M3));
+        let prepared = PlaneShuffleMatmulRoutine::prepare(
+            &devices::strix_halo(),
+            &problem,
+            &PlaneShuffleMatmulRoutineSettings::PACKED,
         );
+        assert_eq!(prepared.err(), Some(MATMUL_SLAB_ROW_SCALES_IN_8_BITS));
     }
 
     /// The default leads the list and no setting is listed twice.

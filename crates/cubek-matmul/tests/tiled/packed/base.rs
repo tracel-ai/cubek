@@ -66,6 +66,14 @@ pub(crate) enum PackedFormat {
 }
 
 impl PackedFormat {
+    /// Whether its outer level holds one scale a row.
+    pub(crate) fn scaled_by_row(self) -> bool {
+        self.scheme()
+            .levels()
+            .nth(1)
+            .is_some_and(|outer| outer.size != BlockSize::TENSOR)
+    }
+
     pub(crate) fn scheme(self) -> QuantScheme {
         let blocks_of_32 = |value| {
             QuantScheme::default()

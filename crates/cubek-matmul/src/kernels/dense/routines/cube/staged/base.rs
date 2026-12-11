@@ -32,7 +32,6 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
-use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
@@ -239,6 +238,7 @@ impl<'a> CubeStagedPlacement<'a> {
         taker: CubeStagedBoxTaker,
         shared_cubes: Option<NonZeroUsize>,
     ) -> Result<Self, Decline> {
+        problem.check_outer_scales()?;
         let view = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
         let microkernel = match picked {
@@ -492,6 +492,9 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
+        if problem.has_slab_row_scales() && microkernel.pipelining.stage_count() > 1 {
+            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
+        }
         let inside = microkernel.launch_tiling_in(cube_space.roles());
         let partitioning = match shared_cubes {
             Some(cubes) => view.shared_partitioning(
@@ -535,11 +538,7 @@ impl<'a> CubeStagedPlacement<'a> {
                 shared_cubes.is_some(),
             ),
             Some(_) => blueprint_in_blocks(hw, problem, &item, microkernel, partitioning, storage),
-        }?;
-        let ring = blueprint.microkernel.pipelining.stage_count() > 1;
-        if problem.inputs.rhs.outer_spread == OuterScaleSpread::PerSlabRow && ring {
-            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
-        }
+        };
         Ok((blueprint, grid))
     }
 }
@@ -937,7 +936,7 @@ fn float_blueprint(
     partitioning: MatmulPartitioning,
     storage: StageStorage,
     shared_out: bool,
-) -> Result<CubeStagedMatmulRoutineBlueprint, Decline> {
+) -> CubeStagedMatmulRoutineBlueprint {
     let mut vectorization = Vectorization::new();
     vectorize(&microkernel, &partitioning, &mut vectorization);
     if shared_out {
@@ -965,15 +964,14 @@ fn blueprint_in_blocks(
     microkernel: CubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
     storage: StageStorage,
-) -> Result<CubeStagedMatmulRoutineBlueprint, Decline> {
+) -> CubeStagedMatmulRoutineBlueprint {
     let widths = widths_in_blocks(hw, problem, item, &microkernel, &partitioning, &storage);
-    Ok(MatmulBlueprint {
+    MatmulBlueprint {
         widths,
-        outer_scales: problem.outer_scales(microkernel.outer_scale())?,
         microkernel,
         partitioning,
         shared_memory: storage,
-    })
+    }
 }
 
 /// The widths a cube staged `microkernel` binds the operands of `problem`, stated as `item`, at

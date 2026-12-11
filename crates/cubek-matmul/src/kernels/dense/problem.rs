@@ -232,37 +232,40 @@ impl MatmulIndex {
 }
 
 impl MatmulRoutineProblem {
-    /// Where each input's outer scales are multiplied in under a microkernel that prefers
-    /// `preferred`: into the values where they are per slab row, whatever it prefers, and into the
-    /// sum where the values are decoded in an 8-bit element.
+    /// Where the outer scales of `input` are multiplied in under a microkernel that prefers
+    /// `preferred`.
     ///
     /// # Guarantees
     ///
-    /// An input whose outer scales are [`OuterScaleSpread::PerSlabRow`] is picked
-    /// [`OuterScale::Kept`]; every other is picked `preferred` read in the decoded element
-    /// ([`OuterScale::read_in`]).
+    /// [`OuterScale::Kept`] where they are [`OuterScaleSpread::PerSlabRow`]; otherwise `preferred`
+    /// read in the decoded element ([`OuterScale::read_in`]).
+    pub fn outer_scale(&self, input: MatmulOperand, preferred: OuterScale) -> OuterScale {
+        match self.inputs.get(input).outer_spread {
+            OuterScaleSpread::PerSlabRow => OuterScale::Kept,
+            _ => preferred.read_in(self.decoded_element()),
+        }
+    }
+
+    /// Whether an input's outer scales are [`OuterScaleSpread::PerSlabRow`].
+    pub fn has_slab_row_scales(&self) -> bool {
+        MatmulOperand::INPUTS
+            .into_iter()
+            .any(|input| self.inputs.get(input).outer_spread == OuterScaleSpread::PerSlabRow)
+    }
+
+    /// Checks the element its packed inputs are decoded in holds every outer scale
+    /// [`outer_scale`](Self::outer_scale) keeps in the values: what a routine reading a packed
+    /// stack declines first.
     ///
     /// # Errors
     ///
-    /// [`MATMUL_STACK_OUTER_SCALES_FACTORED`] where an input's outer scales are per slab row and
-    /// its values are decoded in an 8-bit element, which holds no product with them.
-    pub fn outer_scales(
-        &self,
-        preferred: OuterScale,
-    ) -> Result<MatmulOperands<OuterScale>, Decline> {
-        let decoded = self.decoded_element();
-        let pick = |spread: OuterScaleSpread| match spread {
-            OuterScaleSpread::PerSlabRow => match OuterScale::Kept.read_in(decoded) {
-                OuterScale::Kept => Ok(OuterScale::Kept),
-                OuterScale::Factored => Err(MATMUL_STACK_OUTER_SCALES_FACTORED),
-            },
-            _ => Ok(preferred.read_in(decoded)),
-        };
-        Ok(MatmulOperands {
-            lhs: pick(self.inputs.lhs.outer_spread)?,
-            rhs: pick(self.inputs.rhs.outer_spread)?,
-            out: pick(self.inputs.out.outer_spread)?,
-        })
+    /// [`MATMUL_SLAB_ROW_SCALES_IN_8_BITS`].
+    pub fn check_outer_scales(&self) -> Result<(), Decline> {
+        let kept = OuterScale::Kept.read_in(self.decoded_element()) == OuterScale::Kept;
+        match self.has_slab_row_scales() && !kept {
+            true => Err(MATMUL_SLAB_ROW_SCALES_IN_8_BITS),
+            false => Ok(()),
+        }
     }
 
     /// The element its packed inputs are decoded in: the float input's, the output's where both
@@ -774,16 +777,27 @@ impl MatmulRoutineProblem {
 
 #[cfg(test)]
 impl MatmulRoutineProblem {
+    /// This problem against a float lhs of `element`.
+    pub(crate) fn with_lhs_in(self, element: ElemType) -> Self {
+        Self {
+            elements: MatmulOperands {
+                lhs: element,
+                ..self.elements
+            },
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(element),
+                ..self.inputs
+            },
+            ..self
+        }
+    }
+
     /// One `f16` token routed to 3 of 4 slabs of an NVFP4 stack `2048 × 2048` under one outer
     /// scale a row, spread as `spread` says.
     pub(crate) fn routed_over_row_scaled_stack(spread: OuterScaleSpread) -> Self {
-        use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
         use cubek_std::layout::stored::Operand;
         use cubek_std::matmul_dimensions::N;
-        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
-            BlockScale::per_block([16], ScaleDtype::UE4M3),
-            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-        ]);
+        let scheme = crate::kernels::select::packed::nvfp4_row_scaled_scheme();
         let packing = Packing {
             operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
             scheme,
@@ -863,10 +877,9 @@ pub const MATMUL_PACKED_UNREAD: Decline = Decline::Unserved {
     why: "this routine reads float operands; a packed one runs on the packed routines",
 };
 
-/// What a launch declines for a packed stack whose slabs' rows have outer scales of their own,
-/// where its values are decoded in an 8-bit element: those scales go into the values as they are
-/// read, the sum's cells naming no slab, and an 8-bit element holds no product with them.
-pub const MATMUL_STACK_OUTER_SCALES_FACTORED: Decline = Decline::Unserved {
+/// What a launch declines for a packed stack under [`OuterScaleSpread::PerSlabRow`] scales whose
+/// values are decoded in an 8-bit element, which holds no product with them.
+pub const MATMUL_SLAB_ROW_SCALES_IN_8_BITS: Decline = Decline::Unserved {
     why: "a packed stack's outer scales of each slab's rows are multiplied into its values as \
           they are read, which an 8-bit element holds no product with",
 };
@@ -991,21 +1004,18 @@ mod tests {
                 out: None,
             },
         );
+        let rhs = StoredInput {
+            outer_spread: outer,
+            ..problem.inputs.rhs
+        };
         MatmulRoutineProblem {
-            elements: MatmulOperands {
-                lhs,
-                ..problem.elements
-            },
             inputs: MatmulOperands {
-                lhs: StoredInput::plain(lhs),
-                rhs: StoredInput {
-                    outer_spread: outer,
-                    ..problem.inputs.rhs
-                },
-                out: problem.inputs.out,
+                rhs,
+                ..problem.inputs
             },
             ..problem
         }
+        .with_lhs_in(lhs)
     }
 
     #[test]
@@ -1014,8 +1024,9 @@ mod tests {
             ElemType::Float(FloatKind::F32),
             OuterScaleSpread::PerSlabRow,
         );
-        let picked = problem.outer_scales(OuterScale::Factored).expect("served");
-        assert_eq!(picked.rhs, OuterScale::Kept);
+        let picked = problem.outer_scale(MatmulOperand::Rhs, OuterScale::Factored);
+        assert_eq!(picked, OuterScale::Kept);
+        assert_eq!(problem.check_outer_scales(), Ok(()));
     }
 
     #[test]
@@ -1025,23 +1036,22 @@ mod tests {
             OuterScaleSpread::PerSlabRow,
         );
         assert_eq!(
-            problem.outer_scales(OuterScale::Kept),
-            Err(MATMUL_STACK_OUTER_SCALES_FACTORED)
+            problem.check_outer_scales(),
+            Err(MATMUL_SLAB_ROW_SCALES_IN_8_BITS)
         );
     }
 
     #[test]
-    fn scales_per_row_decoded_in_8_bits_go_into_the_sum() {
+    fn scales_per_row_decoded_in_8_bits_are_admitted() {
         let problem = against_packed(ElemType::Float(FloatKind::E4M3), OuterScaleSpread::PerRow);
-        let picked = problem.outer_scales(OuterScale::Kept).expect("served");
-        assert_eq!(picked.rhs, OuterScale::Factored);
+        assert_eq!(problem.check_outer_scales(), Ok(()));
     }
 
     #[test]
     fn scales_per_row_follow_the_microkernel() {
         let problem = against_packed(ElemType::Float(FloatKind::F32), OuterScaleSpread::PerRow);
-        let picked = problem.outer_scales(OuterScale::Factored).expect("served");
-        assert_eq!(picked.rhs, OuterScale::Factored);
+        let picked = problem.outer_scale(MatmulOperand::Rhs, OuterScale::Factored);
+        assert_eq!(picked, OuterScale::Factored);
     }
 
     /// The problem a key describes states the layout and alignments of the tensors that key was

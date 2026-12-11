@@ -103,11 +103,6 @@ pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
           whole words of block scales, and in tiles whole strips of its rows",
 };
 
-/// What should hold of a stack whose slabs' rows have outer scales of their own
-/// ([`OuterScaleSpread::PerSlabRow`]): the sum's cells name no slab to look one up by.
-const SLAB_OUTER_SCALES_KEPT: &str =
-    "a packed stack's outer scales of each slab's rows are multiplied into its values as read";
-
 /// What reading a packed tensor as a batch of matrices, or a window of its rows, declines: words
 /// stored in tiles, a two-level scheme, whose per-tensor scale is the whole tensor's, a read
 /// already stacked or windowed, rows a batch does not divide, or rows past the matrix's.
@@ -488,7 +483,7 @@ impl StoredTensor {
             Some(OuterScaleSpread::PerRow) if self.slabs_hold_rows() => {
                 OuterScaleSpread::PerSlabRow
             }
-            outer => outer.unwrap_or(OuterScaleSpread::None),
+            outer => outer.unwrap_or(OuterScaleSpread::Absent),
         }
     }
 
@@ -976,8 +971,7 @@ impl StoredTensor {
             None => self.rows_dim(rows_along),
             Some(_) => PhysicalAxisMap::of(blocked(rows_along).1),
         };
-        let outer_scales =
-            self.bound_outer_scales(launcher, &words_dimensions, tiled_along, outer)?;
+        let outer_scales = self.outer_scales(launcher, &words_dimensions, tiled_along)?;
         match scales {
             // A read taking its one scale alone ([`Packing::by_block`]): each bound as the element
             // it is, a `ue4m3` the `e4m3` byte with its sign clear, so a unit loads the scale it
@@ -1110,8 +1104,7 @@ impl StoredTensor {
         let blocks = self.matrix_extent(tiled_along) / launcher.space().extent(inside);
         let scale_rows = PhysicalAxisMap::of(blocked(rows_along).1);
         let scales_dimensions = tile_order::scales_dimensions(across);
-        let outer_scales =
-            self.bound_outer_scales(launcher, &words_dimensions, tiled_along, outer)?;
+        let outer_scales = self.outer_scales(launcher, &words_dimensions, tiled_along)?;
         match scales {
             // Each scale read alone, as `bind` binds it, beside the words the engine lands.
             BlockScales::Fields if self.read_as(operand).reads_scales_alone() => {
@@ -1590,35 +1583,32 @@ impl StoredTensor {
 
     /// Its outer scales under `launcher`, where its scheme has some, over the dimensions the bound
     /// words carry: one for each of its rows, gathered over the rows, or one over all of it.
-    ///
-    /// # Errors
-    ///
-    /// A broken [`SLAB_OUTER_SCALES_KEPT`] where `outer` multiplies scales of each slab's rows
-    /// into the sum.
-    fn bound_outer_scales(
+    fn outer_scales(
         &self,
         launcher: &Launcher,
         words_dimensions: &[Dimension],
         tiled_along: Dimension,
-        outer: OuterScale,
     ) -> Result<Option<TileTensorLaunch>, Decline> {
-        let spread = self.outer_spread();
-        if outer == OuterScale::Factored && spread == OuterScaleSpread::PerSlabRow {
-            return Breakable::broken(SLAB_OUTER_SCALES_KEPT);
-        }
-        let (Some(level), Some(scales)) = (self.scheme.levels().nth(1), self.outer_scale_tensor())
-        else {
+        let lined = self
+            .dimensions()
+            .iter()
+            .position(|&dimension| dimension == self.lined());
+        let (Some(level), Some(scales), Some(lined)) = (
+            self.scheme.levels().nth(1),
+            self.outer_scale_tensor(),
+            lined,
+        ) else {
             return Ok(None);
         };
-        let (binding, projection) = match spread {
-            OuterScaleSpread::None => return Ok(None),
-            OuterScaleSpread::Whole => (
+        let Some(along) = Operand::constant_along(&level, lined) else {
+            return Ok(None);
+        };
+        let (binding, projection) = match along {
+            None => (
                 scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),
                 Self::over_whole_matrix(words_dimensions, tiled_along),
             ),
-            OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow => {
-                self.outer_scales_of_rows(scales)
-            }
+            Some(_) => self.outer_scales_of_rows(scales),
         };
         let outer = launcher
             .arg(binding, ElemType::from_scale_dtype(level.dtype))
@@ -2064,7 +2054,6 @@ fn union_bytes<Allocation: Ord + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::quant::scheme::{BlockSize, ScaleDtype};
     use cubek_std::layout::tile_order::nvfp4_scheme;
     use cubek_std::matmul_dimensions::N;
     use cubek_test_utils::client;
@@ -2120,10 +2109,7 @@ mod tests {
     /// [`matrix`] in rows under one outer scale a row in place of its one over the matrix, its
     /// dims stated rows first, as a level of one scale a row reads them.
     fn scaled_by_row() -> StoredTensor {
-        let scheme = crate::kernels::select::packed::nvfp4_scheme().with_levels([
-            BlockScale::per_block([16], ScaleDtype::UE4M3),
-            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-        ]);
+        let scheme = crate::kernels::select::packed::nvfp4_row_scaled_scheme();
         let zeros = matrix(None);
         let client = client();
         StoredTensor::new(
@@ -2154,9 +2140,9 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_under_one_outer_scale_has_it_whole() {
-        let stack = matrix(None).stacked(3, N).expect("whole slabs");
-        assert_eq!(stack.outer_spread(), OuterScaleSpread::Whole);
+    fn a_stack_along_the_words_shares_its_row_scales() {
+        let stack = scaled_by_row().stacked(4, K).expect("whole slabs");
+        assert_eq!(stack.outer_spread(), OuterScaleSpread::PerRow);
     }
 
     #[test]
