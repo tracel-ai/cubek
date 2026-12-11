@@ -1,8 +1,8 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
-    CUBE_STRIPS, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
-    MatmulRoutineProblem, MatmulTensors, cube_order_name,
+    CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    MatmulRoutineProblem, MatmulTensors,
 };
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
@@ -371,7 +371,7 @@ impl core::fmt::Display for CubeStagedMatmulRoutineSettings {
             f,
             "cube-staged-matmul {}{}",
             self.microkernel,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }

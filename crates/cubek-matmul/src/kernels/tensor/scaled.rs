@@ -10,7 +10,8 @@ use cubecl::tile::launch::Decline;
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::K;
 
-/// What [`StoredTensor::of_quantized`](super::StoredTensor::of_quantized) declines: a scheme it does not read
+/// What [`StoredTensor::of_quantized`](super::StoredTensor::of_quantized) declines: a scheme or
+/// layout it does not read as scaled 8-bit floats.
 pub const SCALES_WITHIN_CONTRACTION: Decline = Decline::Unserved {
     why: "a matrix under scales alone is 8-bit floats a byte each, under one level of scales, \
           each over the whole contraction and over one position or all of the other dimension",
@@ -46,33 +47,56 @@ pub(super) fn scaled_along(
 }
 
 /// `values`, stored as `scheme` says, as the `element` their bytes are. Packed four to a word in
-/// rows, a word counts as four values along the innermost dimension; in tiles, the binding is
-/// stated in values, as every tiled binding is, so the words are read as the bytes they hold.
+/// rows, a word counts as four values along the innermost dimension (requiring contiguous
+/// innermost stride); in tiles, the binding is stated in values, as every tiled binding is, so
+/// the words are read as the bytes they hold.
+///
+/// # Errors
+///
+/// [`SCALES_WITHIN_CONTRACTION`] when packed words are not contiguous along the innermost
+/// dimension (e.g. a transposed view of packed FP8 words).
 pub(super) fn bytes_of(
     values: TensorBinding,
     scheme: &QuantScheme,
     element: ElemType,
-) -> PlainTensor {
+) -> Result<PlainTensor, Decline> {
     match (scheme.store, values.tiling.is_tiled()) {
-        (QuantStore::PackedU32(_), false) => PlainTensor::new(unpacked(values, scheme), element),
-        _ => PlainTensor::new(values, element),
+        (QuantStore::PackedU32(_), false) => {
+            let unpacked = unpacked(values, scheme).ok_or(SCALES_WITHIN_CONTRACTION)?;
+            Ok(PlainTensor::new(unpacked, element))
+        }
+        _ => Ok(PlainTensor::new(values, element)),
     }
 }
 
 /// `values`, words of `scheme`'s values along the innermost dimension, bound in values.
-fn unpacked(mut values: TensorBinding, scheme: &QuantScheme) -> TensorBinding {
-    let innermost = values.shape.rank() - 1;
-    for dim in 0..innermost {
-        values.strides[dim] *= scheme.num_quants();
+/// Returns `None` if `values` has rank `< 2` or is not unit-stride along its innermost axis
+/// (where scaling outer strides by `num_quants` would corrupt transposed/strided packed words).
+fn unpacked(mut values: TensorBinding, scheme: &QuantScheme) -> Option<TensorBinding> {
+    let rank = values.shape.rank();
+    if rank < 2 {
+        return None;
     }
-    values
+    let innermost = rank - 1;
+    if values.shape[innermost] > 1 && values.strides[innermost] != 1 {
+        return None;
+    }
+    let factor = scheme.num_quants();
+    for dim in 0..innermost {
+        values.strides[dim] = values.strides[dim].checked_mul(factor)?;
+    }
+    Some(values)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reads;
+    use super::*;
+    use cubecl::ir::UIntKind;
     use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+    use cubecl::std::tensor::TensorHandle;
+    use cubecl::zspace::metadata::Metadata;
     use cubek_std::matmul_dimensions::{K, M};
+    use cubek_test_utils::client;
 
     #[test]
     fn one_scale_a_row_of_8_bit_floats_is_read() {
@@ -97,5 +121,17 @@ mod tests {
     fn values_other_than_8_bit_floats_are_not_read() {
         let integers = QuantScheme::fp8_per_row().with_value(QuantValue::Q8S);
         assert!(!reads(&integers, [M, K]));
+    }
+
+    #[test]
+    fn transposed_packed_fp8_is_declined() {
+        let scheme = QuantScheme::fp8_per_row().with_store(QuantStore::PackedU32(0));
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let handle = TensorHandle::zeros(&client(), vec![4, 16], u32_elem);
+        let transposed = PlainTensor::from_handle(handle)
+            .viewed(Metadata::new([16, 4], [1, 16]))
+            .into_binding();
+        let err = bytes_of(transposed, &scheme, ElemType::Float(FloatKind::E4M3)).unwrap_err();
+        assert_eq!(err, SCALES_WITHIN_CONTRACTION);
     }
 }

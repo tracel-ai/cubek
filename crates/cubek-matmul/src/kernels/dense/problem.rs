@@ -1,4 +1,5 @@
-use crate::kernels::tensor::PlainTensor;
+use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspaceCapacity};
+use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt};
 use core::num::NonZeroUsize;
 use std::borrow::Cow;
 
@@ -64,6 +65,10 @@ pub struct MatmulRoutineProblem {
     /// The matrices the weight's columns hold: one, or two read in pairs, whose roles the space
     /// states along [`S`](cubek_std::matmul_dimensions::S), `n` then being one role's columns.
     pub roles: ColumnRoles,
+    /// Caller-explicit lossy input rounding mode (replaces global TF32 config inside `prepare`).
+    pub reading: MatmulReading,
+    /// Capacity of the caller-owned scratch workspace, when provided.
+    pub workspace: Option<MatmulWorkspaceCapacity>,
 }
 
 /// What each batch's entry of a product's table says, the table's dims being the batches: one
@@ -315,9 +320,9 @@ impl MatmulRoutineProblem {
             lhs,
             rhs,
             OutputLayout {
-                shape: &out.binding.shape,
-                strides: &out.binding.strides,
-                element: out.elem,
+                shape: &out.binding().shape,
+                strides: &out.binding().strides,
+                element: out.elem(),
                 start_bytes: out.start_bytes(),
                 destination: MatmulDestination::Buffer,
             },
@@ -349,7 +354,7 @@ impl MatmulRoutineProblem {
             OutputLayout {
                 shape: layout.shape(),
                 strides: layout.strides(),
-                element: lhs.elem,
+                element: lhs.elem(),
                 start_bytes: 0,
                 destination: MatmulDestination::Sink,
             },
@@ -372,8 +377,8 @@ impl MatmulRoutineProblem {
             n: rhs_shape[rank - 1],
             k: lhs_shape[rank - 1],
             elements: MatmulOperands {
-                lhs: lhs.elem,
-                rhs: rhs.elem,
+                lhs: lhs.elem(),
+                rhs: rhs.elem(),
                 out: out.element,
             },
             batches_held: MatmulOperands {
@@ -400,12 +405,14 @@ impl MatmulRoutineProblem {
             stored_tiles: MatmulOperands::all(None),
             destination: out.destination,
             inputs: MatmulOperands {
-                lhs: StoredInput::plain(lhs.elem),
-                rhs: StoredInput::plain(rhs.elem),
+                lhs: StoredInput::plain(lhs.elem()),
+                rhs: StoredInput::plain(rhs.elem()),
                 out: StoredInput::plain(out.element),
             },
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -435,6 +442,8 @@ impl MatmulRoutineProblem {
             inputs: MatmulOperands::all(StoredInput::plain(element)),
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -469,13 +478,17 @@ impl MatmulRoutineProblem {
     /// On a view of another rank than three.
     pub fn slab(rows: usize, element: ElemType, slabs: &PlainTensor) -> Self {
         let rhs_layout = MatmulLayout::new(&slabs.meta(), MatmulOperand::Rhs);
-        let [_, k, n] = <[usize; 3]>::try_from(slabs.logical_shape())
+        let [_, k, n] = <[usize; 3]>::try_from(slabs.shape().to_vec())
             .expect("a stack viewed as its slabs is [slabs, k, n]");
         let dense = Self::dense(rows, n, k, element).laid(MatmulOperand::Rhs, rhs_layout);
         Self {
             elements: MatmulOperands {
-                rhs: slabs.elem,
+                rhs: slabs.elem(),
                 ..dense.elements
+            },
+            inputs: MatmulOperands {
+                rhs: StoredInput::plain(slabs.elem()),
+                ..dense.inputs
             },
             elem_alignments: MatmulOperands {
                 rhs: slabs.elem_alignment(),
@@ -547,6 +560,8 @@ impl MatmulRoutineProblem {
             }),
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -723,19 +738,31 @@ impl EstimatedProblem for MatmulRoutineProblem {
     /// so it counts one role's product and one role's output: a caller reading every role counts
     /// the others.
     fn demand(&self) -> Work {
-        let batches = self.batches.iter().product::<usize>();
+        let batches = self
+            .batches
+            .iter()
+            .copied()
+            .fold(1usize, usize::saturating_mul);
         let values = MatmulOperands {
-            lhs: self.stated_rows * self.k,
-            rhs: self.k * self.n,
-            out: self.stated_rows * self.n,
+            lhs: self.stated_rows.saturating_mul(self.k),
+            rhs: self.k.saturating_mul(self.n),
+            out: self.stated_rows.saturating_mul(self.n),
         };
         let bytes = values.map(|operand, values| {
             let held = self.inputs.get(operand).bytes(values);
-            self.batches_held.get(operand) * held
+            self.batches_held.get(operand).saturating_mul(held)
         });
+        let compute_ops = 2usize
+            .saturating_mul(batches)
+            .saturating_mul(self.stated_rows)
+            .saturating_mul(self.n)
+            .saturating_mul(self.k);
         Work {
-            compute_ops: 2 * batches * self.stated_rows * self.n * self.k,
-            bytes: bytes.lhs + bytes.rhs + bytes.out,
+            compute_ops,
+            bytes: bytes
+                .lhs
+                .saturating_add(bytes.rhs)
+                .saturating_add(bytes.out),
         }
     }
 }

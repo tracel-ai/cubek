@@ -1,6 +1,6 @@
 use core::num::NonZeroUsize;
 use cubecl::tile::space::CubeOrder;
-use cubek_matmul::kernels::cube_order_name;
+use cubek_matmul::kernels::CubeOrderLabel;
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 
 /// The block of the output a unit owns in registers, stated apart from the problem: the block of
@@ -44,7 +44,7 @@ impl core::fmt::Display for PlaneWindowConvSettings {
             self.block,
             self.planes,
             self.blocks_per_plane,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }

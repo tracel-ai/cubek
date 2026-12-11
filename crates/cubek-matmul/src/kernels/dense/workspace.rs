@@ -1,0 +1,86 @@
+//! Caller-owned scratch workspace and lossy reading descriptors for dense matmul launches.
+
+use cubecl::server::Handle;
+use serde::{Deserialize, Serialize};
+
+/// Caller-explicit control over lossy input rounding during matmul contraction.
+///
+/// Replaces process-global TF32 configuration inside routine `prepare` so preparation is pure
+/// and autotune keys distinguish exact vs. TF32-rounded runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MatmulReading {
+    /// Read operand values without lossy rounding.
+    #[default]
+    AsStored,
+    /// Permit TF32 rounding of `f32` inputs where the hardware's matrix instructions support it.
+    RoundedTf32,
+}
+
+impl MatmulReading {
+    /// Converts to the microkernel reading flag, suppressing TF32 rounding when a launch uses an
+    /// index table (where packed word bindings cannot be indexed along a line).
+    pub(crate) fn for_microkernel(
+        self,
+        is_indexed: bool,
+    ) -> cubek_microkernel::matmul::MatmulReading {
+        match (self, is_indexed) {
+            (Self::RoundedTf32, false) => cubek_microkernel::matmul::MatmulReading::Rounded,
+            _ => cubek_microkernel::matmul::MatmulReading::AsStored,
+        }
+    }
+}
+
+/// Required scratch buffer byte sizes for a workspace-backed matmul launch
+/// (such as [`HypercubeLastArrivalMatmulRoutine`](crate::kernels::HypercubeLastArrivalMatmulRoutine)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MatmulWorkspaceBytes {
+    /// Minimum bytes required in [`MatmulWorkspace::partials`].
+    pub partials_bytes: u64,
+    /// Minimum bytes required in [`MatmulWorkspace::arrivals`].
+    pub arrivals_bytes: u64,
+}
+
+/// Capacity facts of a caller-owned [`MatmulWorkspace`] inspected during `prepare` without
+/// touching any GPU handle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MatmulWorkspaceCapacity {
+    /// Available bytes in the partials buffer.
+    pub partials_bytes: u64,
+    /// Available bytes in the arrival-counters buffer.
+    pub arrivals_bytes: u64,
+    /// Byte offset where the partials view starts past its allocation's start.
+    pub partials_start_bytes: u64,
+}
+
+/// Caller-owned scratch buffers for last-arrival matmul launches.
+///
+/// Sized up front via `MatmulWorkspace::bytes_for` so the routine performs zero per-launch GPU
+/// allocations.
+///
+/// # Assumptions
+///
+/// - Both handles live on the same device client as the matmul operands and do not alias the
+///   operands or each other.
+/// - `arrivals` holds zeroed `u32` words before every launch (and is reset to zero by the last
+///   arriving cube of each box during execution, or cleared by the caller before reuse after a
+///   failed/aborted launch).
+#[derive(Debug, Clone)]
+pub struct MatmulWorkspace {
+    /// Scratch buffer holding partial cube-box sums in the product's accumulation element.
+    pub partials: Handle,
+    /// Zeroed `u32` arrival counters, one per output box.
+    pub arrivals: Handle,
+}
+
+impl MatmulWorkspace {
+    /// Capacity facts read by routine preparation.
+    pub fn capacity(&self) -> MatmulWorkspaceCapacity {
+        let partials_binding = self.partials.clone().binding();
+        let arrivals_binding = self.arrivals.clone().binding();
+        MatmulWorkspaceCapacity {
+            partials_bytes: partials_binding.size_in_used(),
+            arrivals_bytes: arrivals_binding.size_in_used(),
+            partials_start_bytes: partials_binding.offset_start.unwrap_or(0),
+        }
+    }
+}

@@ -120,7 +120,7 @@ fn decode(call: &MatmulCall, packed: &StoredTensor) -> Result<MatmulCallInput, D
         call.out,
         &PlaneDequantizeMatmulRoutine::SETTINGS,
     )?;
-    let decoded = PlainTensor::of_handle(handle);
+    let decoded = PlainTensor::from_handle(handle);
     Ok(MatmulCallInput::plain(match laid_along_k {
         true => decoded,
         false => decoded.transposed(),

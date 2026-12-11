@@ -1,4 +1,4 @@
-use crate::kernels::{MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED};
+use crate::kernels::{CubeBlock, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{
     Dimension, Levels, Partitioning, Space, TileSpec,
@@ -6,7 +6,7 @@ use cubecl::tile::{
 };
 use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{MatmulDimensionsKind, MatmulRowsKind, MatmulStage};
-use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI};
+use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
 use cubek_std::routine::Breakable;
 
 /// What should hold of a tiled launch's output.
@@ -180,6 +180,25 @@ impl MatmulPartitioning {
             MatmulDimensionsKind::BlockSplit => self.cube.extent(NB) * self.cube.extent(NI),
         };
         columns as u64
+    }
+
+    /// The contraction run along `K` one cube's box covers, over both dimensions `K` is split
+    /// into in a block-split space.
+    pub fn k_run(&self) -> u64 {
+        let k = match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => self.cube.extent(K),
+            MatmulDimensionsKind::BlockSplit => self.cube.extent(KB) * self.cube.extent(KI),
+        };
+        k as u64
+    }
+
+    /// Output block and `K` run covered by one cube across both plain and block-split spaces.
+    pub fn cube_block(&self) -> CubeBlock {
+        CubeBlock {
+            m: self.rows() as usize,
+            n: self.columns() as usize,
+            k: self.k_run() as usize,
+        }
     }
 
     /// Boxes of the output the cubes cover along `m` and along `n`, one batch of it, over both

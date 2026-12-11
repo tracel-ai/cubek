@@ -15,6 +15,7 @@ mod problem;
 mod routines;
 mod tensors;
 mod view;
+mod workspace;
 
 pub use binding::*;
 pub use blueprint::*;
@@ -27,3 +28,4 @@ pub use problem::*;
 pub use routines::*;
 pub use tensors::*;
 pub use view::*;
+pub use workspace::*;

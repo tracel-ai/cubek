@@ -150,7 +150,7 @@ impl<R: Routine + Copy> MatmulPackedCandidate<R> {
                 &call.client,
                 lhs,
                 rhs,
-                PlainTensor::of_handle(destination.clone()),
+                PlainTensor::from_handle(destination.clone()),
                 R::ROWS_KIND,
             ),
             None => MatmulTensors::written_in(&call.client, lhs, rhs, call.out),

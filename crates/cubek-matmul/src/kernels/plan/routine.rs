@@ -67,7 +67,7 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> RoutinePlan<R, M, SM> {
             client,
             call.lhs.tensor.clone(),
             call.rhs.tensor.clone(),
-            PlainTensor::of_handle(destination.clone()),
+            PlainTensor::from_handle(destination.clone()),
             R::ROWS_KIND,
         )?;
         let (blueprint, grid) = match &self.settings {

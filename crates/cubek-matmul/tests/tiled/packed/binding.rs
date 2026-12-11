@@ -24,7 +24,7 @@ fn a_plain_tensor_binds_its_region_not_the_buffer_it_lies_in() {
         .empty(total)
         .offset_start(bytes as u64)
         .offset_end((total - 2 * bytes) as u64);
-    let plain = PlainTensor::of_handle(TensorHandle::new_contiguous(
+    let plain = PlainTensor::from_handle(TensorHandle::new_contiguous(
         Shape::from(vec![rows, columns]),
         handle,
         u32,
@@ -51,7 +51,7 @@ fn a_packed_tensor_binds_its_parts_not_the_buffer_they_share() {
             .clone()
             .offset_start(from as u64)
             .offset_end((total - from - words * word) as u64);
-        PlainTensor::of_handle(TensorHandle::new_contiguous(
+        PlainTensor::from_handle(TensorHandle::new_contiguous(
             Shape::from(shape.to_vec()),
             handle,
             elem,

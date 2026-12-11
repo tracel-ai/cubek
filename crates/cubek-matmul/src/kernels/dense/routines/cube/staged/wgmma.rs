@@ -1,8 +1,8 @@
 use super::base::CubeStagedTmaBinding;
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use crate::kernels::{
-    MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, cube_order_name,
+    CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    MatmulRoutineProblem, MatmulTensors,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder};
@@ -49,7 +49,7 @@ impl core::fmt::Display for CubeStagedWgmmaMatmulRoutineSettings {
             f,
             "cube-staged-wgmma-matmul {}{}",
             self.microkernel,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }

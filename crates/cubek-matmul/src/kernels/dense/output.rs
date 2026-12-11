@@ -4,6 +4,7 @@ use crate::kernels::tensor::{PlainTensor, StoredTensor};
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Unbound;
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Geometry, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulDestination;
 use cubek_std::layout::ColumnRoles;
@@ -35,6 +36,9 @@ pub trait MatmulLanding {
 
     /// Bytes the output view starts past its buffer's own start, or `0` for a sink.
     fn start_bytes(&self) -> u64;
+
+    /// Output element alignment for buffers, or `dense_fallback` for a sink.
+    fn out_alignment(&self, dense_fallback: ElemAlignment) -> ElemAlignment;
 }
 
 /// Where a routine's dispatch writes a product, as a launch that stores its boxes through the TMA
@@ -59,7 +63,7 @@ impl MatmulLanding for MatmulOutputBuffer {
     }
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
-        self.bound.elem
+        self.bound.elem()
     }
 
     fn roles(&self) -> ColumnRoles {
@@ -68,6 +72,10 @@ impl MatmulLanding for MatmulOutputBuffer {
 
     fn start_bytes(&self) -> u64 {
         self.bound.start_bytes()
+    }
+
+    fn out_alignment(&self, _dense_fallback: ElemAlignment) -> ElemAlignment {
+        self.bound.elem_alignment()
     }
 }
 
@@ -95,6 +103,10 @@ impl MatmulLanding for Geometry {
     fn start_bytes(&self) -> u64 {
         0
     }
+
+    fn out_alignment(&self, dense_fallback: ElemAlignment) -> ElemAlignment {
+        dense_fallback
+    }
 }
 
 /// The output of a product whose cubes hand each Region of it, drained whole into shared memory,
@@ -120,7 +132,7 @@ impl MatmulLanding for MatmulRegionOutput {
     }
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
-        self.half.elem
+        self.half.elem()
     }
 
     fn roles(&self) -> ColumnRoles {
@@ -129,6 +141,10 @@ impl MatmulLanding for MatmulRegionOutput {
 
     fn start_bytes(&self) -> u64 {
         self.half.start_bytes()
+    }
+
+    fn out_alignment(&self, _dense_fallback: ElemAlignment) -> ElemAlignment {
+        self.half.elem_alignment()
     }
 }
 

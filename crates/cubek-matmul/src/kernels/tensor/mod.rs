@@ -3,12 +3,14 @@
 //! words under their scales), each buffer bound as [`PlainTensor`]. Beside it, the matrices a
 //! producer of rows writes a product's lhs into ([`EncodedRows`], [`TiledRows`]).
 
-mod lhs_rows;
+mod encoded_rows;
 mod plain;
 mod scaled;
 mod stored;
+mod tiled_rows;
 
-pub use lhs_rows::*;
+pub use encoded_rows::*;
 pub use plain::*;
 pub use scaled::SCALES_WITHIN_CONTRACTION;
 pub use stored::*;
+pub use tiled_rows::*;

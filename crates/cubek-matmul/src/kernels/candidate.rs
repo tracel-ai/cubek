@@ -69,7 +69,7 @@ impl<R: Routine + Copy> MatmulRoutineCandidate<R> {
                 &call.client,
                 lhs,
                 rhs,
-                PlainTensor::of_handle(destination.clone()),
+                PlainTensor::from_handle(destination.clone()),
                 R::ROWS_KIND,
             ),
             None => MatmulTensors::new(&call.client, lhs, rhs, R::ROWS_KIND),

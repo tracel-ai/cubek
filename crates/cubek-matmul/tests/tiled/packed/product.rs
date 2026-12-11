@@ -220,10 +220,10 @@ impl PackedProduct {
     /// `matrix`, `[n, k]` packed along `k`, as a framework's transpose restates it: bound as
     /// `[k, n]` under swapped strides, its blocks and words along its first dimension.
     fn viewed_transposed(client: &Client, matrix: StoredTensor, k: usize) -> StoredTensor {
-        let mut scheme = matrix.scheme();
+        let mut scheme = matrix.scheme().expect("packed matrix has scheme");
         scheme.swap_block_dims(2, 0, 1);
         scheme.store = QuantStore::PackedU32(1);
-        let mut values = matrix.values().transposed().binding;
+        let mut values = matrix.values().transposed().into_binding();
         values.shape[0] = k;
         let mut scales = matrix.scales().cloned();
         let block_scales = scales.next().expect("block scales").transposed();

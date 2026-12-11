@@ -1,5 +1,6 @@
-use crate::kernels::tensor::{Placement, PlainTensor, StoredRead, StoredTensor};
-use cubecl::ir::ElemType;
+//! A `[rows, width]` quantized matrix that a row producer encodes directly into as a matmul LHS.
+
+use crate::kernels::tensor::{StoredRead, StoredTensor};
 use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -8,12 +9,6 @@ use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
-/// What a tiled launch declines before preparing anything: an output that is not a float matrix
-/// of the producer's rows stored in tiles, at the producer's element.
-pub const TILED_ROWS_UNSERVED: Decline = Decline::Unserved {
-    why: "a tiled output is a float matrix of the producer's rows, stored in tiles, at its element",
-};
-
 /// What an encoding launch declines before preparing anything: an output that is not a product's
 /// lhs (`[M, K]`) holding the producer's rows, packed in blocks along each row or as 8-bit floats
 /// under one scale a row.
@@ -21,57 +16,6 @@ pub const ENCODED_ROWS_UNSERVED: Decline = Decline::Unserved {
     why: "an encoded output is a product's [M, K] lhs, the producer's rows by their width, packed \
           in blocks along each row or 8-bit floats under one scale a row",
 };
-
-/// A float `[rows, width]` matrix stored in tiles that a producer writes its rows into, as a
-/// product reads an operand stored in tiles: allocated by the caller, and bound over the rows and
-/// the row span with the tiling its binding states, which every store's write lands through.
-/// Nothing is staged and nothing is relaid out after.
-#[derive(Debug, Clone)]
-pub struct TiledRows {
-    tensor: PlainTensor,
-}
-
-impl TiledRows {
-    /// `out`, a matrix of `rows` rows of `width` elements of `element` stored in tiles.
-    ///
-    /// # Errors
-    ///
-    /// [`TILED_ROWS_UNSERVED`].
-    pub fn new(
-        out: PlainTensor,
-        rows: usize,
-        width: usize,
-        element: ElemType,
-    ) -> Result<Self, Decline> {
-        let fits = out.is_tiled() && out.elem == element && out.shape().as_slice() == [rows, width];
-        match fits {
-            true => Ok(Self { tensor: out }),
-            false => Err(TILED_ROWS_UNSERVED),
-        }
-    }
-
-    /// The matrix bound under `launcher` over the rows and the row span, `width` elements a line.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the tile engine refuses to bind the matrix the routine prepared.
-    pub fn bind(&self, launcher: &Launcher, width: usize) -> Result<Bound, Decline> {
-        launcher
-            .arg(self.tensor.binding.clone(), self.tensor.elem)
-            .dimensions(&[ROWS, WIDTH])
-            .vectorize(width)
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)
-    }
-}
-
-/// Where the matrix lies: the alignment its tiles give a line of the rows narrows the width every
-/// operand of the producer binds at to one a stored piece of a tile holds.
-impl From<&TiledRows> for Placement {
-    fn from(rows: &TiledRows) -> Self {
-        Self::from(&rows.tensor)
-    }
-}
 
 /// A `[rows, width]` matrix a producer encodes its rows into, as the lhs of a product reads it:
 /// packed under block scales along each row, under at most one scale over the whole matrix
@@ -112,7 +56,10 @@ impl EncodedRows {
             return Err(ENCODED_ROWS_UNSERVED);
         }
         let store = match packed {
-            true => RowStore::packed(&out.scheme(), width)?,
+            true => {
+                let scheme = out.scheme().ok_or(ENCODED_ROWS_UNSERVED)?;
+                RowStore::packed(&scheme, width)?
+            }
             false => RowStore::Scaled,
         };
         Ok(Self {
@@ -132,26 +79,28 @@ impl EncodedRows {
     /// the rows and the row span, under one scale a row, a load a line in rows or, in tiles, the
     /// piece the tiles store, which a reader takes whole.
     ///
-    /// The cube encodes its stage into the matrix through the matrix's own loads, so how the matrix
-    /// lies narrows nothing the producer reads: it binds as dense rows would, whatever its tiles.
-    ///
     /// # Errors
     ///
-    /// As [`StoredTensor::bind`](crate::kernels::tensor::StoredTensor::bind), and
-    /// [`Decline::Broken`] where the tile engine refuses to bind the scaled values the routine
-    /// prepared.
+    /// As [`StoredTensor::bind`], and [`Decline::Broken`] where the tile engine refuses to bind
+    /// the scaled values the routine prepared.
     pub fn bind(&self, launcher: &Launcher, width: usize) -> Result<TileTensorLaunch, Decline> {
         match self.store {
             RowStore::Scaled => self
                 .encoded
                 .bind_scales_of_rows(launcher, self.scaled_values(launcher, width)?),
-            _ => self.encoded.bind(
-                launcher,
-                self.encoded.operand(),
-                self.encoded.scheme().num_quants().max(width),
-                BlockScales::Fields,
-                OuterScale::Kept,
-            ),
+            _ => {
+                let num_quants = self
+                    .encoded
+                    .scheme()
+                    .map_or(1, |scheme| scheme.num_quants());
+                self.encoded.bind(
+                    launcher,
+                    self.encoded.operand(),
+                    num_quants.max(width),
+                    BlockScales::Fields,
+                    OuterScale::Kept,
+                )
+            }
         }
     }
 }
@@ -171,7 +120,7 @@ impl EncodedRows {
             false => width,
         };
         launcher
-            .arg(values.binding.clone(), values.elem)
+            .arg(values.binding().clone(), values.elem())
             .dimensions(&[ROWS, WIDTH])
             .vectorize(load)
             .build()
@@ -196,7 +145,8 @@ const WIDEST_PIECE: usize = 64;
 mod tests {
     use super::*;
     use crate::kernels::select::packed::nvfp4_scheme;
-    use cubecl::ir::UIntKind;
+    use crate::kernels::tensor::PlainTensor;
+    use cubecl::ir::{ElemType, UIntKind};
     use cubecl::std::tensor::TensorHandle;
     use cubek_test_utils::client;
 
@@ -205,7 +155,7 @@ mod tests {
         let scheme = nvfp4_scheme();
         let u32 = ElemType::UInt(UIntKind::U32);
         let zeros = |shape: [usize; 2]| {
-            PlainTensor::of_handle(TensorHandle::zeros(&client(), shape.to_vec(), u32))
+            PlainTensor::from_handle(TensorHandle::zeros(&client(), shape.to_vec(), u32))
         };
         StoredTensor::new(
             zeros([16, 64 / scheme.num_quants()]),
@@ -228,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_float_output_declines() {
-        let float = StoredTensor::plain(PlainTensor::of_handle(TensorHandle::zeros(
+        let float = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
             &client(),
             vec![16, 64],
             ElemType::Float(cubecl::ir::FloatKind::F32),

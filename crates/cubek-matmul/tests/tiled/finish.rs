@@ -110,9 +110,9 @@ where
     let out = zeros(shape![rows, 32], StridedLayout::RowMajor);
     let tensors = MatmulTensors::writing_into(
         &client,
-        StoredTensor::plain(PlainTensor::of_handle(lhs)),
-        StoredTensor::plain(PlainTensor::of_handle(rhs)),
-        PlainTensor::of_handle(out),
+        StoredTensor::plain(PlainTensor::from_handle(lhs)),
+        StoredTensor::plain(PlainTensor::from_handle(rhs)),
+        PlainTensor::from_handle(out),
         R::ROWS_KIND,
     )
     .expect("dense float operands bind");

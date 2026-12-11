@@ -136,7 +136,7 @@ impl RoutineProduct for GroupedRowsProduct {
         let lhs = upload(client, &[rows, self.k], &self.activation());
         let rhs = PackedSlabs::new(client, self.stack()).stack();
         let table = slab_table(client, &self.groups(), self.max_rows, None);
-        let (out, bound) = Self::poisoned(client, Shape::from(vec![rows, N]), lhs.elem);
+        let (out, bound) = Self::poisoned(client, Shape::from(vec![rows, N]), lhs.elem());
         routine.launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)
     }
@@ -410,7 +410,7 @@ impl RoutineProduct for GatheredRowsProduct {
         let groups = self.groups();
         let source_rows = upload(client, &[groups.len(), self.max_rows], &self.source_rows());
         let table = slab_table(client, &groups, self.max_rows, Some(source_rows));
-        let element = lhs.elem;
+        let element = lhs.elem();
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), N]), element);
         routine.launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)

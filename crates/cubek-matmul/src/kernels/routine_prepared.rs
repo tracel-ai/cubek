@@ -3,7 +3,6 @@
 
 use crate::kernels::{CubeBlock, MatmulBlueprint};
 use cubecl::CubeDim;
-use cubek_std::matmul_dimensions::{K, M, N};
 
 /// The launch a float routine at one setting prepares for a key: what it compiles, which two
 /// candidates compile alike exactly where their prepared launches are equal, and the output block
@@ -18,12 +17,7 @@ impl<Mk, SM> MatmulRoutinePrepared<Mk, SM> {
     /// What one cube of the launch covers: its output block, and the run of `K` it contracts,
     /// the whole of it or a cube's share where several share a box.
     pub fn cube_block(&self) -> CubeBlock {
-        let cube = self.blueprint.partitioning.cube_space().space;
-        CubeBlock {
-            m: cube.extent(M),
-            n: cube.extent(N),
-            k: cube.extent(K),
-        }
+        self.blueprint.partitioning.cube_block()
     }
 }
 

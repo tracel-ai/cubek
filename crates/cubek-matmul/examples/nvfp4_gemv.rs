@@ -169,7 +169,7 @@ impl Device {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        let global = Some(PlainTensor::of_handle(tensor(
+        let global = Some(PlainTensor::from_handle(tensor(
             client,
             &host.global.to_le_bytes(),
             [1, 1],
@@ -179,14 +179,14 @@ impl Device {
             let x: Vec<u8> = host.x.iter().flat_map(|v| v.to_le_bytes()).collect();
             return Device {
                 weight: in_tile_order(client, hw, &words, &scales, global, (n, k)),
-                x: PlainTensor::of_handle(tensor(client, &x, [m, k], F16)),
+                x: PlainTensor::from_handle(tensor(client, &x, [m, k], F16)),
                 out: tensor(client, &vec![0u8; m * n * 2], [m, n], F16),
             };
         }
         let weight = StoredTensor::new(
-            PlainTensor::of_handle(tensor(client, &words, [n, k / CODES_PER_WORD], WORD)),
+            PlainTensor::from_handle(tensor(client, &words, [n, k / CODES_PER_WORD], WORD)),
             // A byte a block, as a checkpoint stores them: four share a word in memory.
-            PlainTensor::of_handle(tensor(
+            PlainTensor::from_handle(tensor(
                 client,
                 &scales,
                 [n, k / BLOCK],
@@ -201,13 +201,13 @@ impl Device {
         let x: Vec<u8> = host.x.iter().flat_map(|v| v.to_le_bytes()).collect();
         Device {
             weight,
-            x: PlainTensor::of_handle(tensor(client, &x, [m, k], F16)),
+            x: PlainTensor::from_handle(tensor(client, &x, [m, k], F16)),
             out: tensor(client, &vec![0u8; m * n * 2], [m, n], F16),
         }
     }
 
     fn out(&self) -> PlainTensor {
-        PlainTensor::of_handle(self.out.clone())
+        PlainTensor::from_handle(self.out.clone())
     }
 }
 
@@ -289,7 +289,7 @@ fn in_tile_order(
             .expect("the scales tile");
             PlainTensor::new(bound(tiled.handle, *tiled.metadata), WORD)
         }
-        None => PlainTensor::of_handle(tensor(
+        None => PlainTensor::from_handle(tensor(
             client,
             scales,
             [n, blocks],

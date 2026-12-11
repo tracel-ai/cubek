@@ -1,8 +1,8 @@
 use super::kernel::unit_registers_matmul_kernel;
 use crate::kernels::{
-    CUBE_STRIPS, MATMUL_GROUPED_ROWS_UNREAD, MatmulBinding, MatmulBlueprint, MatmulOutput,
-    MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
-    cube_order_name,
+    CUBE_STRIPS, CubeOrderLabel, MATMUL_GROUPED_ROWS_UNREAD, MatmulBinding, MatmulBlueprint,
+    MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors,
+    MatmulView,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vectorization};
@@ -168,7 +168,7 @@ impl core::fmt::Display for UnitRegistersMatmulRoutineSettings {
             self.microkernel,
             self.planes,
             self.blocks_per_plane,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }

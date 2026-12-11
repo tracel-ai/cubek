@@ -62,7 +62,7 @@ impl Fp8Rows {
         StoredTensor::of_quantized(
             client,
             &Hardware::from_client(client),
-            values.binding,
+            values.into_binding(),
             QuantScheme::fp8_per_row().with_store(store),
             upload(client, &[self.rows, 1], &scales),
             None,
@@ -98,9 +98,16 @@ impl Fp8Rows {
         let element = ElemType::Float(FloatKind::E4M3);
         let plain = upload(client, &[self.rows, self.k], &self.values());
         let storage = matrix_storage(client, element, [(M, rows), (K, columns)]);
-        let stored = tile(client, plain.binding, &[M, K], element, None, storage)
-            .expect("the tile divides the matrix");
-        PlainTensor::of_handle(stored)
+        let stored = tile(
+            client,
+            plain.into_binding(),
+            &[M, K],
+            element,
+            None,
+            storage,
+        )
+        .expect("the tile divides the matrix");
+        PlainTensor::from_handle(stored)
     }
 
     fn tiles(&self, client: &Client) -> PlainTensor {

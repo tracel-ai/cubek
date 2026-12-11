@@ -38,10 +38,10 @@ impl MatmulCall {
     /// the caller supplied one.
     pub fn key(&self) -> MatmulTuneKey {
         let out_alignment = self.destination.as_ref().map(|destination| {
-            let plain = PlainTensor::of_handle(destination.clone());
+            let plain = PlainTensor::from_handle(destination.clone());
             LineAlignment::of(
                 plain.elem_alignment(),
-                ElemAlignment::at_start(plain.start_bytes(), plain.elem.size()),
+                ElemAlignment::at_start(plain.start_bytes(), plain.elem().size()),
             )
         });
         MatmulTuneKey::of(
@@ -49,13 +49,13 @@ impl MatmulCall {
             (
                 &self.lhs.meta,
                 self.lhs.tensor.kind(),
-                self.lhs.tensor.values().elem,
+                self.lhs.tensor.values().elem(),
                 self.lhs.tensor.values().start_bytes(),
             ),
             (
                 &self.rhs.meta,
                 self.rhs.tensor.kind(),
-                self.rhs.tensor.values().elem,
+                self.rhs.tensor.values().elem(),
                 self.rhs.tensor.values().start_bytes(),
             ),
             out_alignment,
@@ -74,7 +74,7 @@ impl MatmulCall {
             .iter()
             .all(|input| input.read() == StoredRead::Float);
         let elem = match float {
-            true => self.lhs.tensor.values().elem,
+            true => self.lhs.tensor.values().elem(),
             false => self.out,
         };
         let (handle, _) = PlainTensor::empty(&self.client, self.product_shape().into(), elem);

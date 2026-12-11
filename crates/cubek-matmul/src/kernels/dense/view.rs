@@ -9,11 +9,10 @@ use cubecl::tile::{
     space::{ComputeScope, CubeOrder, PlaneOrder},
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulRowsKind, MatmulWorkItem,
+    MatmulBlocks, MatmulDestination, MatmulLayout, MatmulOperands, MatmulRows, MatmulRowsKind,
+    MatmulWorkItem,
 };
 use cubek_std::Hardware;
-use cubek_std::config::MatmulConfig;
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::{K, M, N, S, blocked};
 use cubek_std::microkernel::OperandSource;
@@ -361,16 +360,14 @@ impl<'a> MatmulView<'a> {
     /// What every microkernel is handed, summing in the problem's
     /// [`sum`](MatmulRoutineProblem::sum): its rows held whole, every one, or tiled. Against a
     /// packed operand, the operands' blocks ([`MatmulBlocks`]), over the dimensions inside a block.
-    /// Its float inputs may be read rounded where the process allows tf32
-    /// ([`MatmulConfig::allow_tf32`]), as the multi-level routines read them, but under a table: a
-    /// rounded input is bound as its words, which a table's entry cannot index along a line of.
+    /// Input rounding follows `self.problem.reading` (disabled under a table).
     pub fn work_item(&self) -> MatmulWorkItem {
         let blocks = self.blocks();
         MatmulWorkItem {
-            reading: match MatmulConfig::get().allow_tf32 && self.problem.index.is_none() {
-                true => MatmulReading::Rounded,
-                false => MatmulReading::AsStored,
-            },
+            reading: self
+                .problem
+                .reading
+                .for_microkernel(self.problem.index.is_some()),
             elements: self.problem.elements,
             sum: self.problem.sum(),
             layouts: self.problem.layouts,

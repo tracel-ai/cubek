@@ -1,7 +1,7 @@
 use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
 use crate::kernels::{
-    MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, cube_order_name,
+    CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    MatmulRoutineProblem, MatmulTensors,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
@@ -89,7 +89,7 @@ impl core::fmt::Display for CubeStagedFillerMatmulRoutineSettings {
             "cube-staged-tma-filler-matmul {} filling_planes={}{}",
             self.microkernel,
             self.filling_planes,
-            cube_order_name(self.cube_order)
+            CubeOrderLabel(self.cube_order)
         )
     }
 }

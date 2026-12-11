@@ -52,7 +52,7 @@ pub(crate) trait RoutineProduct: Debug + Clone {
             .dtype(element)
             .custom(vec![f32::NAN; cells])
             .generate_without_host_data();
-        (handle.clone(), PlainTensor::of_handle(handle))
+        (handle.clone(), PlainTensor::from_handle(handle))
     }
 
     /// The largest difference from the reference accepted.
@@ -75,9 +75,9 @@ impl RoutineProduct for Product {
         routine.launch_into(
             hw,
             client,
-            StoredTensor::plain(PlainTensor::of_handle(lhs)),
-            StoredTensor::plain(PlainTensor::of_handle(rhs)),
-            PlainTensor::of_handle(out.clone()),
+            StoredTensor::plain(PlainTensor::from_handle(lhs)),
+            StoredTensor::plain(PlainTensor::from_handle(rhs)),
+            PlainTensor::from_handle(out.clone()),
             settings,
         )?;
         Ok(out)
@@ -253,5 +253,5 @@ pub(crate) fn upload<E: CubeElement + Scalar>(
         client.create(Bytes::from_elems(values.to_vec())),
         E::elem_type_native(),
     );
-    PlainTensor::of_handle(handle)
+    PlainTensor::from_handle(handle)
 }

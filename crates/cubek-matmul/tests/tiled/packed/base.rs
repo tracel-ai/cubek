@@ -138,8 +138,8 @@ impl PackedSlabs {
             outer_scales(&scheme, rows).map(|scales| upload(client, &[scales.len(), 1], &scales));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
-            PlainTensor::of_handle(quantized.handle),
-            PlainTensor::of_handle(scales),
+            PlainTensor::from_handle(quantized.handle),
+            PlainTensor::from_handle(scales),
             outer_scales,
             scheme,
             K,
@@ -245,7 +245,7 @@ impl PackedSlabs {
         };
         // The values as the kernel names them, `[n, k/block, block]`, counted in values.
         let packed = self.tensor.values();
-        let row_words = packed.binding.strides[0];
+        let row_words = packed.binding().strides[0];
         let values = packed.bound_as(by_role(
             &[n, blocks, order.block()],
             &[row_words * scheme.num_quants(), order.block(), 1],
@@ -266,14 +266,14 @@ impl PackedSlabs {
             .clone();
         let scales = match order.scales_storage(N, order.rows_a_load(N, words_per_load)) {
             None => scales,
-            Some(storage) => PlainTensor::of_handle(relayout(
+            Some(storage) => PlainTensor::from_handle(relayout(
                 scales.bound_as(by_role(&[n, blocks], &[blocks, 1])),
                 &order.scales_dimensions(N),
                 Field::of_scale(block_scales(&scheme).dtype),
                 storage,
             )),
         };
-        let words = PlainTensor::of_handle(values.clone())
+        let words = PlainTensor::from_handle(values.clone())
             .viewed(tile_order::matrix_values(&values.metadata));
         let sized = [(K, k), (N, n)];
         let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 blocks k");
