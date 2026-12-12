@@ -1,17 +1,21 @@
 use super::super::blueprint::hypercube_blueprint;
 use super::kernel::hypercube_last_arrival_matmul_kernel;
-use crate::kernels::dense::routines::cube::estimate_in_blocks;
+use crate::kernels::dense::routines::cube::{
+    StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_tma_fill,
+    estimate_in_blocks,
+};
 use crate::kernels::{
-    CubeStagedMatmulRoutine, MATMUL_HYPERCUBE_PACKED_LHS, MATMUL_PACKED_WALK_PAST_K, MatmulBinding,
-    MatmulBlueprint, MatmulLastArrivalBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    CubeStagedMatmulRoutine, MATMUL_PACKED_WALK_PAST_K, MatmulBinding, MatmulBlueprint,
+    MatmulLastArrivalBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
+    CubeStagedFill, CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWindowPlacement,
+    MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
@@ -80,9 +84,29 @@ impl core::fmt::Display for HypercubeLastArrivalMatmulRoutineSettings {
 pub type HypercubeLastArrivalMatmulRoutineBlueprint =
     MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage>;
 
+/// What a hypercube last-arrival kernel binds beside its operands: optional TMA descriptors when
+/// the TMA engine fills its stages, and the slots and arrival counters cubes merge through.
+pub struct HypercubeLastArrivalBinding {
+    /// The lhs's and rhs's tensor maps the TMA engine fills stages from, where it fills them.
+    pub inputs: Option<(TileTensorLaunch, TileTensorLaunch)>,
+    /// The slots and arrival counters cubes sharing boxes along `K` merge through.
+    pub merge: MatmulLastArrivalBinding,
+}
+
 /// The word of shared memory each cube's last arrival learns its count in, beside its
 /// microkernel's ([`LastArrival::hand_on`](cubecl::tile::launch::LastArrival::hand_on)).
 const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
+
+/// Declined when an output has zero rows or columns, leaving no boxes or arrival counters.
+const MATMUL_HYPERCUBE_EMPTY_OUTPUT: Decline = Decline::Unserved {
+    why: "the hypercube last-arrival routine requires a non-empty output",
+};
+
+/// Declined for grouped or multi-role outputs, which the hypercube last-arrival routine does not
+/// merge across cubes.
+const MATMUL_HYPERCUBE_MULTI_ROLE: Decline = Decline::Unserved {
+    why: "the hypercube last-arrival routine requires ungrouped single-role outputs",
+};
 
 impl HypercubeLastArrivalMatmulRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
@@ -151,7 +175,9 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
     /// cube's stores do not reach another within a launch, or where the device does not say how
     /// many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        if !hw.properties.features.device_memory_scope || hw.workers().is_none() {
+        if !hw.properties.features.device_memory_scope
+            || !hw.workers().is_some_and(|workers| workers > 0)
+        {
             return Vec::new();
         }
         let lead = Self::Settings::DEFAULT;
@@ -236,90 +262,29 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
 
     /// A plane is as many units as its instruction runs on. The grid is the device's workers times
     /// the setting's count, and each cube resolves its microkernel merging the output by the last
-    /// arrival. The slots hold the sum's element and the merge copies one into the output line for
-    /// line, so the output is no wider than a line of the sum.
+    /// arrival, filling stages by TMA where the engine lands them and falling back to the device's
+    /// default fill otherwise. The slots hold the sum's element and the merge copies one into the
+    /// output line for line, so the output is no wider than a line of the sum.
     fn prepare(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        problem.check_unindexed()?;
-        let item = |problem| {
-            let view = MatmulView::new(problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)?;
-            let item = view.work_item();
-            if item
-                .blocks
-                .is_some_and(|blocks| blocks.packings.lhs.is_some())
-            {
-                return Err(MATMUL_HYPERCUBE_PACKED_LHS);
-            }
-            let microkernel = HypercubeStagedMicrokernel::best(hw, &item, &settings.microkernel)?;
-            Ok((view, item, microkernel))
-        };
-        // The problem its microkernel plans on, every packed input read as it reads it: placed
-        // again only where that re-read it.
-        let stated = item(problem)?;
-        let read = problem.read_as(stated.2.planned_space());
-        let problem: &MatmulRoutineProblem = &read;
-        let (view, item, microkernel) = match read {
-            Cow::Borrowed(_) => stated,
-            Cow::Owned(_) => item(problem)?,
-        };
-        problem.check_block_scales(
-            microkernel.block_scales(),
-            microkernel.cube.fill.engine == cubecl::tile::launch::CopyEngine::Tma,
-        )?;
-        if microkernel.cube.decoded().is_some() {
-            view.check_reads(hw)?;
+        let lands_as_asked = settings.microkernel.cube.stage_layout
+            == CubeStagedMicrokernelSettings::SWIZZLED
+            && settings.microkernel.cube.scratch == CubeStagedMicrokernelSettings::DEFAULT.scratch;
+        if !hw.bulk_tensor_copy() || !lands_as_asked {
+            return Self::prepare_filled(hw, problem, settings, CubeStagedFill::on(hw));
         }
-        let target = Self::cubes(hw, settings)?;
-        // Against packed inputs each cube contracts them as its microkernel reads them, over the
-        // block-split space, its share of the walk whole blocks of `K`.
-        let dimensions = [item.dimensions.m, item.dimensions.n];
-        // A cube walks the boxes its run touches in turn, its stages live across them, so the
-        // windows its fragments bounce through into its slot open beside the stages, as does the
-        // word its last arrival learns its count in: its ring leaves room for both.
-        let neighbours = CubeStagedNeighbours {
-            windows: CubeStagedWindowPlacement::BesideStages,
-            routine_bytes: ARRIVAL_SLOT_BYTES,
-        };
-        let resolved = microkernel.cube.resolve(
-            hw,
-            &microkernel.cube.contracted(&item),
-            item.packings(),
-            &view
-                .shared_partitioning(microkernel.cube.tiling(), &dimensions, target)
-                .cube_space(),
-            neighbours,
-        )?;
-        let partitioning =
-            view.shared_partitioning(resolved.microkernel.launch_tiling(), &dimensions, target);
-        let past_k = || {
-            [KB, KI]
-                .into_iter()
-                .any(|dimension| partitioning.as_tile().overhangs(dimension))
-        };
-        if item.blocks.is_some() && past_k() {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
+        match Self::prepare_filled(hw, problem, settings, CubeStagedFill::BY_TMA) {
+            Ok(prepared) => Ok(prepared),
+            Err(decline) if decline.is_broken() => Err(decline),
+            Err(_) => Self::prepare_filled(hw, problem, settings, CubeStagedFill::on(hw)),
         }
-        let storage = resolved.storage;
-        let cube = CubeResources {
-            plane_width: resolved.plane_width,
-            shared_memory: resolved.shared_memory_bytes,
-        };
-        let microkernel = HypercubeStagedMicrokernel {
-            cube: resolved.microkernel,
-        };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let blueprint = hypercube_blueprint(hw, problem, &item, microkernel, partitioning, storage);
-        Ok((blueprint, grid))
     }
 }
 
 impl HypercubeLastArrivalMatmulRoutine {
-    /// Cubes a worker the settings against a packed input race.
-    const PACKED_CUBES_PER_WORKER: [usize; 3] = [1, 2, 4];
-
     /// The settings a product against a packed input races on `hw`: each box the units' cube
     /// staged routine races against one ([`CubeStagedMatmulRoutine::packed_settings`]) whose
     /// planes each drain their own tile, which is what a hypercube's cubes run, at one, two and
@@ -344,6 +309,156 @@ impl HypercubeLastArrivalMatmulRoutine {
             })
             .collect()
     }
+
+    /// Low-M split-K TMA-staged block-scaled settings for `hw`: narrow projections at decode rows
+    /// have fewer output boxes than hardware workers, so sharing each box's `K` across a
+    /// worker-sized grid fills the device while keeping each stage one tile deep for TMA.
+    pub fn block_scaled_settings(
+        &self,
+        hw: &Hardware,
+    ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+        if !hw.bulk_tensor_copy()
+            || !hw.properties.features.device_memory_scope
+            || !hw.workers().is_some_and(|workers| workers > 0)
+        {
+            return Vec::new();
+        }
+        let shape = |steps, planes, pipelining| StagedShape {
+            steps,
+            planes,
+            planes_along_k: 1,
+            pipelining,
+        };
+        let shapes = [
+            shape((1, 2, 1), (1, 4), Pipelining::QUAD),
+            shape((1, 1, 1), (1, 4), Pipelining::QUAD),
+            shape((1, 4, 1), (1, 4), Pipelining::TRIPLE),
+        ];
+        block_scaled_hypercube_settings(hw, &shapes, &Self::BLOCK_SCALED_CUBES_PER_WORKER)
+    }
+}
+
+impl HypercubeLastArrivalMatmulRoutine {
+    /// Cubes a worker the settings against a packed input race.
+    const PACKED_CUBES_PER_WORKER: [usize; 3] = [1, 2, 4];
+
+    /// Cubes a worker the low-M block-scaled split-K settings race.
+    const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
+
+    fn pick_filled(
+        hw: &Hardware,
+        item: &cubek_microkernel::matmul::MatmulWorkItem,
+        settings: &HypercubeStagedMicrokernelSettings,
+        fill: CubeStagedFill,
+    ) -> Result<HypercubeStagedMicrokernel, Decline> {
+        HypercubeStagedMicrokernel::admits(item)?;
+        let landed = fill.engine == CopyEngine::Tma;
+        HypercubeStagedMicrokernel::candidates(hw, item, settings)
+            .filter(|candidate| {
+                !landed || item.blocks.is_some() || candidate.cube.decoded().is_none()
+            })
+            .find_map(|candidate| {
+                let mut cube = candidate.cube;
+                cube.fill = fill;
+                cube.summed(hw, item)
+                    .map(|cube| HypercubeStagedMicrokernel { cube })
+            })
+            .ok_or(Decline::Unserved {
+                why: HypercubeStagedMicrokernel::DECLINE,
+            })
+    }
+
+    fn prepare_filled(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        settings: &HypercubeLastArrivalMatmulRoutineSettings,
+        fill: CubeStagedFill,
+    ) -> Result<(HypercubeLastArrivalMatmulRoutineBlueprint, Grid), Decline> {
+        problem.check_unindexed()?;
+        if problem.stated_rows == 0
+            || problem.n == 0
+            || problem.k == 0
+            || problem.batches.contains(&0)
+        {
+            return Err(MATMUL_HYPERCUBE_EMPTY_OUTPUT);
+        }
+        if problem.grouped_rows().is_some() || problem.roles.count() > 1 {
+            return Err(MATMUL_HYPERCUBE_MULTI_ROLE);
+        }
+        let item = |problem| -> Result<_, Decline> {
+            let view = MatmulView::new(problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)?;
+            let item = view.work_item();
+            let microkernel = Self::pick_filled(hw, &item, &settings.microkernel, fill)?;
+            Ok((view, item, microkernel))
+        };
+        // The problem its microkernel plans on, every packed input read as it reads it: placed
+        // again only where that re-read it.
+        let stated = item(problem)?;
+        let read = problem.read_as(stated.2.planned_space());
+        let problem: &MatmulRoutineProblem = &read;
+        let (view, item, microkernel) = match read {
+            Cow::Borrowed(_) => stated,
+            Cow::Owned(_) => item(problem)?,
+        };
+        let by_tma = fill.engine == CopyEngine::Tma;
+        let block_scales = problem.block_scales_for(microkernel.block_scales(), by_tma)?;
+        if microkernel.cube.decoded().is_some() {
+            view.check_reads(hw)?;
+        }
+        if microkernel.cube.plane.instruction.block_scaled() {
+            CubeStagedMatmulRoutine::check_block_scaled_step(
+                hw,
+                &item.packings(),
+                &microkernel.cube.plane,
+            )?;
+        }
+        let target = Self::cubes(hw, settings)?;
+        let dimensions = [item.dimensions.m, item.dimensions.n];
+        let cube_space = view
+            .shared_partitioning(microkernel.cube.tiling(), &dimensions, target)
+            .cube_space();
+        let contracted = microkernel.cube.contracted(&item);
+        let neighbours = CubeStagedNeighbours {
+            windows: CubeStagedWindowPlacement::BesideStages,
+            routine_bytes: ARRIVAL_SLOT_BYTES,
+        };
+        let resolved =
+            microkernel
+                .cube
+                .resolve(hw, &contracted, item.packings(), &cube_space, neighbours)?;
+        if by_tma {
+            check_tma_fill(hw, problem, &contracted, &cube_space, &resolved.microkernel)?;
+        }
+        let partitioning =
+            view.shared_partitioning(resolved.microkernel.launch_tiling(), &dimensions, target);
+        let past_k = || {
+            [KB, KI]
+                .into_iter()
+                .any(|dimension| partitioning.as_tile().overhangs(dimension))
+        };
+        if item.blocks.is_some() && past_k() {
+            return Err(MATMUL_PACKED_WALK_PAST_K);
+        }
+        let storage = resolved.storage;
+        let cube = CubeResources {
+            plane_width: resolved.plane_width,
+            shared_memory: resolved.shared_memory_bytes,
+        };
+        let microkernel = HypercubeStagedMicrokernel {
+            cube: resolved.microkernel,
+        };
+        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let blueprint = hypercube_blueprint(
+            hw,
+            problem,
+            &item,
+            microkernel,
+            partitioning,
+            block_scales,
+            storage,
+        );
+        Ok((blueprint, grid))
+    }
 }
 
 impl MatmulRoutine<HypercubeStagedMicrokernel, StageStorage> for HypercubeLastArrivalMatmulRoutine {
@@ -352,26 +467,37 @@ impl MatmulRoutine<HypercubeStagedMicrokernel, StageStorage> for HypercubeLastAr
 
     const WRITE: MatmulCubeWrite = MatmulCubeWrite::LastArrival;
 
-    /// The slots the cubes sharing a box park their parts in, and their arrival counters.
-    type Extras = MatmulLastArrivalBinding;
+    /// Optional TMA descriptors for the inputs, plus the slots and arrival counters cubes meet in.
+    type Extras = HypercubeLastArrivalBinding;
 
     fn bind_extras<Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         launcher: &Launcher,
         blueprint: &HypercubeLastArrivalMatmulRoutineBlueprint,
-    ) -> Result<MatmulLastArrivalBinding, Decline> {
-        tensors.bind_last_arrival(blueprint, launcher)
+    ) -> Result<HypercubeLastArrivalBinding, Decline> {
+        let inputs = bind_tma_inputs_for(
+            tensors,
+            launcher,
+            &blueprint.microkernel.cube,
+            &blueprint.partitioning,
+            &blueprint.shared_memory,
+            blueprint.widths,
+        )?;
+        let merge = tensors.bind_last_arrival(blueprint, launcher)?;
+        Ok(HypercubeLastArrivalBinding { inputs, merge })
     }
 
     fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
         &self,
         tensors: &MatmulTensors<Out>,
         binding: MatmulBinding<O::Operand, TileTensorLaunch, TileTensorLaunch>,
-        merge: MatmulLastArrivalBinding,
+        extras: HypercubeLastArrivalBinding,
         blueprint: HypercubeLastArrivalMatmulRoutineBlueprint,
         grid: Grid,
     ) {
+        let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
+        let merge = extras.merge;
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.
         let elements = blueprint
@@ -380,19 +506,20 @@ impl MatmulRoutine<HypercubeStagedMicrokernel, StageStorage> for HypercubeLastAr
             .contracted(&tensors.work_item())
             .kernel_elements();
         let out_width = blueprint.widths.out;
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
-        // a tile the problem's edge cuts short; the kernel indexes no buffer but through its tiles
-        // and the arrival counter of each tile its run touches. Its shared memory is sized by the
-        // planes of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units,
-        // the scratch windows `grid.planes()`. The counters arrive holding zero.
+        // SAFETY: every operand is bound through the launcher or TMA descriptors checked in
+        // `prepare`, which mask or zero reads and writes past the problem's edge; the kernel
+        // indexes no buffer but through its tiles and the arrival counter of each tile its run
+        // touches. Its shared memory is sized by the planes of the grid it launches on: the stage
+        // fill counts `grid.launch.cube_dim`'s units, the scratch windows `grid.planes()`. The
+        // counters arrive holding zero.
         unsafe {
             hypercube_last_arrival_matmul_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
                 out_width,
-                binding.lhs,
-                binding.rhs,
+                lhs,
+                rhs,
                 O::arg(binding.out),
                 merge.slots.arg(),
                 merge.arrivals,
@@ -676,5 +803,206 @@ mod tests {
             .estimated_ring(&item, &blueprint.partitioning.stage());
         assert_eq!((ring.slot_count, ring.held), (1, true));
         assert_eq!(grid.shared_memory, room.stage_bytes + beside);
+    }
+
+    /// On a device whose copy engine fills copied stages directly (so waiting stages cannot be
+    /// held in registers and every stage in flight takes a shared-memory slot), a multi-stage
+    /// setting whose slots exceed the device's shared memory declines in `prepare` rather than
+    /// overflowing at launch.
+    #[test]
+    fn declines_past_shared_memory_under_copy_async() {
+        use cubek_microkernel::matmul::MatmulOperands;
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let mut hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: bf16,
+                b_type: bf16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        devices::topology(&mut hw).max_shared_memory_size = 101_376;
+        let scheme = tile_order::nvfp4_scheme();
+        let weight = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            512,
+            5120,
+            4096,
+            bf16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(weight),
+                out: None,
+            },
+        );
+        let name = "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 scratch=none \
+                    stages_in_flight=3 stage_steps=4 cubes_per_worker=1";
+        let settings = HypercubeLastArrivalMatmulRoutine
+            .packed_settings(&hw)
+            .into_iter()
+            .find(|settings| settings.to_string() == name)
+            .expect("the box is listed against a packed weight");
+        let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
+        assert!(
+            matches!(declined, Err(Decline::SharedMemoryPastDevice { .. })),
+            "expected SharedMemoryPastDevice, got {declined:?}"
+        );
+    }
+
+    fn nvfp4_tiled_rhs_problem(
+        hw: &Hardware,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> MatmulRoutineProblem {
+        use crate::kernels::select::packed::nvfp4_scheme;
+        use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let words = hw.load_values(cubecl::ir::ElemType::UInt(cubecl::ir::UIntKind::U32));
+        let lhs_packing = Packing {
+            operand: Operand::of_scheme(&nvfp4_scheme(), K, [M, K])
+                .expect("NVFP4 is one block along k"),
+            scheme: nvfp4_scheme(),
+        };
+        let rhs_packing = Packing {
+            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
+                .and_then(|operand| operand.in_tile_order(order, N, words))
+                .expect("NVFP4 reads in tile order"),
+            scheme: tile_order::nvfp4_scheme(),
+        };
+        MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 128,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                m,
+                n,
+                k,
+                ElemType::Float(FloatKind::BF16),
+                MatmulOperands {
+                    lhs: Some(lhs_packing),
+                    rhs: Some(rhs_packing),
+                    out: None,
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn block_scaled_settings_prepare_low_m_nvfp4_by_tma() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let split_settings = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&hw);
+        assert!(!split_settings.is_empty());
+        let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
+        for (m, n, k) in [(2, 5120, 4096), (7, 5120, 32768), (16, 5120, 32768)] {
+            let problem = nvfp4_tiled_rhs_problem(&hw, m, n, k);
+            for settings in &split_settings {
+                let (blueprint, grid) =
+                    HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, settings)
+                        .unwrap_or_else(|decline| panic!("{settings} at {m}x{n}x{k}: {decline:?}"));
+                assert_eq!(blueprint.microkernel.cube.fill.engine, CopyEngine::Tma);
+                assert!(blueprint.partitioning.shares_boxes());
+                assert_eq!(
+                    grid.cubes(),
+                    Some(workers * settings.cubes_per_worker.get() as u64)
+                );
+                let mut estimate = KernelEstimate::from(&grid);
+                HypercubeLastArrivalMatmulRoutine::estimate(
+                    &problem,
+                    &blueprint,
+                    &grid,
+                    &mut estimate,
+                );
+                let staging = estimate.staging.expect("staged estimate");
+                assert_eq!(staging.reads.len(), 3);
+                assert_eq!(staging.writes.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_dimensions_decline_as_unserved() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&hw)[0];
+        let mut zero_batch = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096);
+        zero_batch.batches = vec![0];
+        for empty in [
+            nvfp4_tiled_rhs_problem(&hw, 0, 5120, 4096),
+            nvfp4_tiled_rhs_problem(&hw, 8, 0, 4096),
+            nvfp4_tiled_rhs_problem(&hw, 8, 5120, 0),
+            zero_batch,
+        ] {
+            assert_eq!(
+                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &empty, &settings).err(),
+                Some(MATMUL_HYPERCUBE_EMPTY_OUTPUT)
+            );
+        }
+    }
+
+    #[test]
+    fn multi_role_problem_declines_as_unserved() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&hw)[0];
+        let multi_role = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096)
+            .in_roles(cubek_std::layout::ColumnRoles::Pairs);
+        assert_eq!(
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings).err(),
+            Some(MATMUL_HYPERCUBE_MULTI_ROLE)
+        );
+    }
+
+    #[test]
+    fn block_scaled_settings_empty_without_zero_worker_or_scope_or_tma() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let mut no_scope = hw.clone();
+        devices::features(&mut no_scope).device_memory_scope = false;
+        let mut zero_workers = hw.clone();
+        devices::topology(&mut zero_workers).num_streaming_multiprocessors = Some(0);
+        let mut no_tma = hw.clone();
+        std::sync::Arc::make_mut(&mut no_tma.properties)
+            .features
+            .tma
+            .clear();
+        for disabled in [no_scope, zero_workers, no_tma] {
+            assert!(
+                HypercubeLastArrivalMatmulRoutine
+                    .block_scaled_settings(&disabled)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_falls_back_off_tma_when_bulk_tensor_copy_absent() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&hw)[0];
+        let mut no_tma = hw.clone();
+        std::sync::Arc::make_mut(&mut no_tma.properties)
+            .features
+            .tma
+            .clear();
+        let problem = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096);
+        let (blueprint, _) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&no_tma, &problem, &settings)
+                .expect("RowByRow tiled scales still prepare off TMA via Fields");
+        assert_ne!(blueprint.microkernel.cube.fill.engine, CopyEngine::Tma);
     }
 }

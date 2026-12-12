@@ -1,7 +1,13 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// `g · sigmoid(g) · u` per element of the vector, in `f32`. The elements are walked explicitly, as
-/// a packed product's unpack does, so only scalar float intrinsics are needed.
+/// `gate · sigmoid(gate) · up` in `f32`.
+#[cube]
+pub fn silu_mul(gate: f32, up: f32) -> f32 {
+    (gate / (1.0f32 + (-gate).exp())) * up
+}
+
+/// `g · sigmoid(g) · u` per element of the vector, in `f32`. The elements are walked explicitly,
+/// as a packed product's unpack does, so only scalar float intrinsics are needed.
 #[cube(harness)]
 pub(crate) fn gated<E: Float, N: Size>(gate: Vector<E, N>, up: Vector<E, N>) -> Vector<E, N> {
     let mut out = Vector::<E, N>::empty();
@@ -9,8 +15,7 @@ pub(crate) fn gated<E: Float, N: Size>(gate: Vector<E, N>, up: Vector<E, N>) -> 
     for element in 0..N::value() {
         let g = f32::cast_from(gate.extract(element));
         let u = f32::cast_from(up.extract(element));
-        let silu = g / (1.0 + (-g).exp());
-        out.insert(element, E::cast_from(silu * u));
+        out.insert(element, E::cast_from(silu_mul(g, u)));
     }
     out
 }

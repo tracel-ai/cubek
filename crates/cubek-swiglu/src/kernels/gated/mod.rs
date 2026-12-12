@@ -12,11 +12,13 @@
 mod call;
 mod destination;
 mod key;
+mod nvfp4;
 mod problem;
 mod routine;
 
 pub use call::*;
 pub(crate) use destination::*;
 pub use key::*;
+pub use nvfp4::*;
 pub use problem::*;
 pub use routine::*;

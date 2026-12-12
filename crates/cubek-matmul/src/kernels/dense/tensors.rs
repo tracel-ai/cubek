@@ -60,6 +60,11 @@ const TMA_FILLS_A_PACKED_RHS: &str = "a packed product the TMA engine fills has 
 const TMA_STORES_ROWS_AND_COLUMNS: &str =
     "the TMA engine stores a box of an output stated as one dim of rows and one of columns";
 
+/// What should hold of a packed product a routine prepared
+/// ([`MatmulRoutineProblem::check_outer_scales`]).
+const OUTER_SCALES_CHECKED: &str =
+    "the element packed inputs are decoded in holds the outer scales kept in their values";
+
 /// What should hold of where the TMA engine stores.
 const TMA_STORES_INTO_A_BUFFER: &str =
     "the TMA engine stores a box only into a buffer the launch allocates";
@@ -465,26 +470,54 @@ impl MatmulTensors<MatmulRegionOutput> {
         roles: ColumnRoles,
         half: PlainTensor,
     ) -> Result<Self, Decline> {
-        let laid = rhs
-            .packing()
-            .and_then(|packing| packing.operand.tile_order())
-            .map(TileOrder::roles);
-        if laid != Some(roles) {
-            return Err(MATMUL_REGION_ROLES_UNLAID);
-        }
-        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
-        let rows = MatmulTensors::rows_of(&lhs, k);
-        let columns = roles
-            .role_width(rhs.extent([K, N], N))
-            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        let (lhs, rhs, [rows, columns]) = Self::region_inputs(client, lhs, rhs, roles)?;
         if half.shape().as_slice() != [rows, columns] {
             return Err(GATED_HALF_MISSHAPEN);
         }
+        let elem = half.elem;
         Ok(Self {
             client: client.clone(),
             lhs,
             rhs,
-            out: MatmulRegionOutput { half, roles },
+            out: MatmulRegionOutput {
+                half: Some(half),
+                shape: [rows, columns],
+                elem,
+                roles,
+            },
+            rows_kind: MatmulRowsKind::Whole,
+            table: None,
+            stated: StatedProblem::default(),
+        })
+    }
+
+    /// Like [`for_region`](Self::for_region), without binding an intermediate float `half` buffer:
+    /// each cube drains its Region in `elem` into shared memory, and the destination writes its
+    /// own output buffers directly.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_REGION_ROLES_UNLAID`] where `rhs` is not laid in `roles` or its columns do not
+    /// divide evenly into `roles`; otherwise what [`stored_inputs`](MatmulTensors::stored_inputs)
+    /// declines.
+    pub fn for_region_unbound(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+        elem: ElemType,
+    ) -> Result<Self, Decline> {
+        let (lhs, rhs, shape) = Self::region_inputs(client, lhs, rhs, roles)?;
+        Ok(Self {
+            client: client.clone(),
+            lhs,
+            rhs,
+            out: MatmulRegionOutput {
+                half: None,
+                shape,
+                elem,
+                roles,
+            },
             rows_kind: MatmulRowsKind::Whole,
             table: None,
             stated: StatedProblem::default(),
@@ -493,8 +526,8 @@ impl MatmulTensors<MatmulRegionOutput> {
 
     /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
     /// launcher its inputs bind under: the product over its rows, its roles and one role's
-    /// columns, which no store writes; and the half under the same partitioning; both served at
-    /// the blueprint's output width.
+    /// columns, which no store writes; and the half under the same partitioning when bound; both
+    /// served at the blueprint's output width.
     ///
     /// # Errors
     ///
@@ -508,14 +541,12 @@ impl MatmulTensors<MatmulRegionOutput> {
         let blocks = self.blocks();
         let roles = self.out.roles.count();
         let columns = blocks.n;
-        let (half, half_dimensions) = self.out.half.restated(&blocks, M, N, &[]);
-        let half = launcher
-            .arg(half.binding, half.elem)
-            .dimensions(&half_dimensions)
-            .vectorize(blueprint.widths.out)
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)?
-            .arg();
+        let half = self
+            .out
+            .half
+            .as_ref()
+            .map(|half| Self::bind_region_half(&launcher, half, &blocks, blueprint.widths.out))
+            .transpose()?;
         // The product's rows step over every role of them, and its roles lie between the rows and
         // a role's columns.
         let mut product_dims = blocks.restated_dims(M, N, roles * columns);
@@ -540,6 +571,45 @@ impl MatmulTensors<MatmulRegionOutput> {
             .build_spec()
             .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok((launcher, MatmulRegionBinding { product, half }))
+    }
+}
+
+impl MatmulTensors<MatmulRegionOutput> {
+    fn region_inputs(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+    ) -> Result<(StoredTensor, StoredTensor, [usize; 2]), Decline> {
+        let laid = rhs
+            .packing()
+            .and_then(|packing| packing.operand.tile_order())
+            .map(TileOrder::roles);
+        if laid != Some(roles) {
+            return Err(MATMUL_REGION_ROLES_UNLAID);
+        }
+        let (lhs, rhs, k) = MatmulTensors::stored_inputs(client, lhs, rhs)?;
+        let rows = MatmulTensors::rows_of(&lhs, k);
+        let columns = roles
+            .role_width(rhs.extent([K, N], N))
+            .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
+        Ok((lhs, rhs, [rows, columns]))
+    }
+
+    fn bind_region_half(
+        launcher: &Launcher,
+        half: &PlainTensor,
+        blocks: &MatmulBlocks,
+        width: usize,
+    ) -> Result<TileTensorLaunch, Decline> {
+        let (half, half_dimensions) = half.restated(blocks, M, N, &[]);
+        Ok(launcher
+            .arg(half.binding, half.elem)
+            .dimensions(&half_dimensions)
+            .vectorize(width)
+            .build()
+            .or_broken(ADMITTED_PLAN_RUNS)?
+            .arg())
     }
 }
 
@@ -1212,16 +1282,6 @@ impl<Out: MatmulOutput> MatmulTensors<Out> {
 }
 
 impl<Out: MatmulLanding> MatmulTensors<Out> {
-    /// The element the packed inputs are decoded in: the other input's, the output's where both are
-    /// packed.
-    fn decoded_element(&self) -> ElemType {
-        [&self.lhs, &self.rhs]
-            .into_iter()
-            .find(|input| input.read().sums_values())
-            .map(|input| input.values().elem)
-            .unwrap_or_else(|| self.problem().elements.out)
-    }
-
     /// The problem these tensors state, read off them.
     fn state_problem(&self) -> MatmulRoutineProblem {
         match (&self.lhs, &self.rhs) {
@@ -1258,7 +1318,10 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                     .sums_values()
                 {
                     true => StoredInput::plain(operand.values().elem),
-                    false => stated,
+                    false => StoredInput {
+                        outer_spread: operand.outer_spread(),
+                        ..stated
+                    },
                 };
                 // A float input stored in tiles is read in the pieces it is stored in.
                 let alignment = |operand: &StoredTensor, dense: ElemAlignment| match operand
@@ -1274,10 +1337,19 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                     rhs: alignment(rhs, packed.elem_alignments.rhs),
                     out: packed.elem_alignments.out,
                 };
+                let start = |operand: &StoredTensor| match operand.packing().is_none() {
+                    true => operand.values().start_bytes(),
+                    false => 0,
+                };
                 let problem = MatmulRoutineProblem {
                     destination: Out::DESTINATION,
                     elem_alignments: alignments,
                     buffer_alignments: alignments,
+                    start_bytes: MatmulOperands {
+                        lhs: start(lhs),
+                        rhs: start(rhs),
+                        out: self.out.start_bytes(),
+                    },
                     stored_tiles: MatmulOperands {
                         lhs: lhs.stored_tile(),
                         rhs: rhs.stored_tile(),
@@ -1448,10 +1520,10 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
         out: O,
     ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
         let blocks = self.blocks();
-        let outer_scale = blueprint
-            .microkernel
-            .outer_scale()
-            .read_in(self.decoded_element());
+        let problem = self.problem();
+        problem
+            .check_outer_scales()
+            .or_broken(OUTER_SCALES_CHECKED)?;
         let values = |operand: MatmulOperand,
                       tensor: &PlainTensor,
                       [rows, columns]: [Dimension; 2],
@@ -1479,19 +1551,13 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
                 &blocks,
                 values(which, operand.values(), dimensions, width)?,
             ),
-            // A launch the TMA engine fills binds its packed inputs again through descriptors
-            // (`tma_packed_operands`), scales and all, so the launcher states their scales as a
-            // reader of fields takes them, which reads them where they lie, in tiles or in
-            // rows.
+            // Block-scale binding mode was settled in kernel selection (`blueprint.block_scales`).
             StoredRead::Blocks(planned) => operand.bind(
                 &launcher,
                 planned,
                 width,
-                match blueprint.microkernel.fills_by_tma() {
-                    true => BlockScales::Fields,
-                    false => blueprint.microkernel.block_scales(),
-                },
-                outer_scale,
+                blueprint.block_scales.get(which),
+                problem.outer_scale(which, blueprint.microkernel.outer_scale()),
             ),
         };
         let [lhs_read, rhs_read] = self.planned_reads(blueprint.microkernel.planned_space());
@@ -2503,6 +2569,7 @@ mod tests {
         let (m, k) = (4, 64);
         StoredTensor::of_quantized(
             &client(),
+            &cubek_std::Hardware::from_client(&client()),
             zeros(&[m, k], ElemType::Float(FloatKind::E4M3)).binding,
             QuantScheme::fp8_per_row().with_store(QuantStore::Native),
             zeros(&[m, 1], F32),
@@ -2531,17 +2598,17 @@ mod tests {
             (
                 "float x float",
                 stated(float_lhs(), float_rhs()),
-                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Row, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None, roles: Single } Float"#,
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Row, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(16)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent }, rhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent } }, index: None, roles: Single } Float"#,
             ),
             (
                 "float x nvfp4 rows",
                 stated(float_lhs(), nvfp4_rhs_in_rows()),
-                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None, roles: Single } Float"#,
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(F32), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None }, outer_spread: Whole }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent } }, index: None, roles: Single } Float"#,
             ),
             (
                 "fp8 per row x nvfp4 rows",
                 stated(fp8_lhs_per_row(), nvfp4_rhs_in_rows()),
-                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(E4M3), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(E4M3)), element: Float(E4M3), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None } }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None } } }, index: None, roles: Single } Quantized(QuantScheme { value: E4M3, store: Native, levels: [Some(BlockScale { size: BlockSize { extents: [WholeAxis, Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: F32 }), None, None, None] })"#,
+                r#"MatmulRoutineProblem { batches: [], stated_rows: 4, n: 16, k: 64, elements: MatmulOperands { lhs: Float(E4M3), rhs: Float(F32), out: Float(F32) }, batches_held: MatmulOperands { lhs: 1, rhs: 1, out: 1 }, elem_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, start_bytes: MatmulOperands { lhs: 0, rhs: 0, out: 0 }, layouts: MatmulOperands { lhs: Row, rhs: Col, out: Row }, buffer_alignments: MatmulOperands { lhs: ElemAlignment(Dividing(64)), rhs: ElemAlignment(Dividing(1)), out: ElemAlignment(Dividing(16)) }, stored_tiles: MatmulOperands { lhs: None, rhs: None, out: None }, destination: Buffer, inputs: MatmulOperands { lhs: StoredInput { values: Elements(Float(E4M3)), element: Float(E4M3), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent }, rhs: StoredInput { values: Packed(QuantScheme { value: E2M1, store: PackedU32(0), levels: [Some(BlockScale { size: BlockSize { extents: [Values(16), Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: UE4M3 }), Some(BlockScale { size: BlockSize { extents: [WholeAxis, WholeAxis, WholeAxis, WholeAxis, WholeAxis], rest: WholeAxis }, dtype: F32 }), None, None] }), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([Some((Dimension(2), 8)), None]), scale: Some(MicroTile([Some((Dimension(2), 16)), None])), scale_read: MicroTile([Some((Dimension(2), 4)), None]) }, tiles: None }, outer_spread: Whole }, out: StoredInput { values: Elements(Float(F32)), element: Float(F32), operand: Operand { reads: OperandReads { read: MicroTile([None, None]), scale: None, scale_read: MicroTile([None, None]) }, tiles: None }, outer_spread: Absent } }, index: None, roles: Single } Quantized(QuantScheme { value: E4M3, store: Native, levels: [Some(BlockScale { size: BlockSize { extents: [WholeAxis, Values(1), Values(1), Values(1), Values(1)], rest: Values(1) }, dtype: F32 }), None, None, None] })"#,
             ),
             (
                 "fp8 per row x float",

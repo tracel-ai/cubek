@@ -1,4 +1,5 @@
 use super::kernel::cube_staged_attention_kernel;
+use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
     AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning, AttentionRoutine,
     AttentionRoutineProblem, AttentionTensors, KeyFixup, PackedLayout, QueryOrder,
@@ -11,7 +12,7 @@ use cubek_microkernel::attention::cube::{
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, CacheOrder};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
 
 /// What the staged cube declines on a packed cache whose keys carry the QJL fix-up: its stage
 /// holds the keys decoded from one tile, and the fix-up is a second.
@@ -139,7 +140,7 @@ impl Routine for CubeStagedAttentionRoutine {
         if packed && microkernel.cache_order() != CacheOrder::AS_STORED {
             return Err(STAGED_PACKED_TRANSPOSED);
         }
-        let partitioning = AttentionPartitioning::new(
+        let mut partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.tiling(),
             microkernel.page_steps,
@@ -151,20 +152,38 @@ impl Routine for CubeStagedAttentionRoutine {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let (cube_count, compact) = PackedQueryGrid::cube_count(
+            hw,
+            problem,
+            microkernel.seq_q(),
+            microkernel.heads,
+            partitioning.as_tile().cube_count(),
+        );
+        if compact {
+            partitioning = AttentionPartitioning::compact_packed_queries(
+                problem.space(),
+                microkernel.tiling(),
+                microkernel.page_steps,
+                settings.queries,
+            );
+        }
+        let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         if settings.microkernel.planes_along_keys.get() > 1 {
             microkernel.plane.merges_rows()?;
         }
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = AttentionBlueprint::new(
-            hw,
-            problem,
-            microkernel,
-            partitioning,
-            vectorization,
-            storage,
-        );
+        let blueprint = AttentionBlueprint {
+            compact_packed_queries: compact,
+            ..AttentionBlueprint::new(
+                hw,
+                problem,
+                microkernel,
+                partitioning,
+                vectorization,
+                storage,
+            )
+        };
         Ok((blueprint, grid))
     }
 }
@@ -179,6 +198,9 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
         grid: Grid,
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
+        if blueprint.compact_packed_queries && binding.query_ends.is_none() {
+            return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
+        }
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -188,6 +210,11 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
             .microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
+        let max_q_blocks = PackedQueryGrid::max_q_blocks(
+            problem.seq_q,
+            binding.query_count as usize,
+            blueprint.microkernel.seq_q(),
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -208,12 +235,14 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,
+                max_q_blocks,
                 problem.seq_kv as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 blueprint.shared_memory.clone(),
                 problem.visibility,
+                blueprint.compact_packed_queries,
                 [sum, staged, probabilities],
             );
         }

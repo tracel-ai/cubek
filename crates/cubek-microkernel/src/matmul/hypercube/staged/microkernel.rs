@@ -10,6 +10,11 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// microkernel stages them: their outermost scales taken out for the sum, which each part carries
 /// as it is parked, and a packed input its planes decode as they load staged as it is stored, its
 /// block scales kept beside it.
+///
+/// # Guarantees
+///
+/// - Synchronizes the cube (`sync_cube`) after handing on so shared-memory stages and arrival
+///   barriers are safe to reuse on the next tile of a run.
 #[cube]
 pub fn hypercube_staged_last_arrival_microkernel<'a, EA: Numeric, D: ServedDestination>(
     run: Walk,
@@ -35,4 +40,5 @@ pub fn hypercube_staged_last_arrival_microkernel<'a, EA: Numeric, D: ServedDesti
         .mul(&a_scale)
         .mul(&b_scale);
     merge.hand_on::<D>(&sum, dest);
+    sync_cube();
 }

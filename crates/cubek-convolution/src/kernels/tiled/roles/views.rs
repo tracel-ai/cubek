@@ -13,6 +13,9 @@ pub enum ViewOrder {
     ChannelsOutLast,
     /// The output channels, stored first after the groups, listed just before the input channels.
     ChannelsOutAfterTaps,
+    /// A depthwise weight `[filters, taps.., 1]` listed `[taps.., filters]`: its one input channel
+    /// a filter is no dim of the view.
+    FiltersLast,
 }
 
 impl ViewOrder {
@@ -35,6 +38,7 @@ impl ViewOrder {
                 .chain(1 + groups..=spatial + groups)
                 .chain([groups, channels])
                 .collect(),
+            Self::FiltersLast => (1..=spatial).chain([0]).collect(),
         }
     }
 }

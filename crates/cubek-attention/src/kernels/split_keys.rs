@@ -60,10 +60,25 @@ where
         settings: &R::Settings,
     ) -> Result<[KernelEstimate; 2], Decline> {
         let (blueprint, grid) = R::prepare(hw, problem, settings)?;
-        let mut partial = KernelEstimate::from(&grid);
-        R::estimate(problem, &blueprint, &grid, &mut partial);
+        self.estimates_prepared(hw, problem, &blueprint, &grid)
+    }
+
+    /// Both launches' estimates from a partial routine already prepared for `problem` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Why the split-keys merge declines `problem` on `hw`.
+    pub fn estimates_prepared(
+        &self,
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        blueprint: &AttentionBlueprint<M, SM>,
+        grid: &Grid,
+    ) -> Result<[KernelEstimate; 2], Decline> {
+        let mut partial = KernelEstimate::from(grid);
+        R::estimate(problem, blueprint, grid, &mut partial);
         partial.demand = Some(problem.demand());
-        let merge_bp = self.merge(hw, problem, &blueprint)?;
+        let merge_bp = self.merge(hw, problem, blueprint)?;
         let merge = PlaneSplitKeysMergeRoutine.estimate(problem, &merge_bp);
         Ok([partial, merge])
     }

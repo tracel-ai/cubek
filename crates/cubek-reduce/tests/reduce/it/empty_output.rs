@@ -8,8 +8,7 @@
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::{prelude::*, zspace::Shape};
-use cubek_reduce::kernels::{Reduce, ReduceElements};
-use cubek_reduce::{ReduceError, ReduceOperation};
+use cubek_reduce::{Reduce, ReduceElements, ReduceError, ReduceOperation};
 use cubek_test_utils::{StridedLayout, TestInput};
 
 use crate::reduce::it::test_case::{RULE, ran};

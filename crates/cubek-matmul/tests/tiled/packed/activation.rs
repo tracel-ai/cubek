@@ -3,7 +3,7 @@
 
 use cubek_matmul::kernels::{
     CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_test_utils::ScopeChecker;
 
@@ -82,6 +82,12 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
         CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(stored.hw()),
         products,
     ));
+
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        HypercubeLastArrivalMatmulRoutine.block_scaled_settings(hypercube.hw()),
+        products,
+    ));
 }
 
 /// Packed activations against a packed weight of another width, as a decode step mixing formats
@@ -101,11 +107,11 @@ fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
     };
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     shuffle.check_some(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
         &[product(PackedFormat::Q8, PackedFormat::Q4)],
     ));
     shuffle.check(shuffle.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(shuffle.hw()),
         &[product(PackedFormat::Q4, PackedFormat::Q8)],
     ));
 }

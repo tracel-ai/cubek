@@ -10,6 +10,7 @@ use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
+use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
@@ -60,6 +61,7 @@ impl Fp8Rows {
         let scales: Vec<f32> = (0..self.rows).map(Self::scale).collect();
         StoredTensor::of_quantized(
             client,
+            &Hardware::from_client(client),
             values.binding,
             QuantScheme::fp8_per_row().with_store(store),
             upload(client, &[self.rows, 1], &scales),
@@ -168,7 +170,10 @@ fn fp8_stored_for_the_read_answers_at_every_staged_setting() {
 fn rows_of_fp8_answer_a_decode_step() {
     let products = [projection(Fp8Layout::Rows).m(4).n(96).k(512)];
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    plane.check(plane.at(PlaneShuffleMatmulRoutine::packed_settings(), &products));
+    plane.check(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &products,
+    ));
 }
 
 /// `products` at every packed setting of the staged cube, one of which at least answers on a device

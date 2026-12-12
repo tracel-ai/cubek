@@ -1,21 +1,27 @@
 //! A packed weight against a float activation.
 
 use core::num::NonZeroUsize;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::stage::Pipelining;
+use cubecl::zspace::Shape;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
     HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings, LoadingSchedule,
-    MatmulRoutine, MatmulTensors, PlaneShuffleMatmulRoutine,
+    MatmulRoutine, MatmulTensors, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
-use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
+use cubek_test_utils::{
+    HostData, HostDataType, HostDataVec, ScopeChecker, TestOutcome, ValidationResult,
+    assert_equals_approx,
+};
 
 use crate::matmul::Declines;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, PackedSlabs, PackedSlabsSpec, Stored};
 use crate::tiled::{AtSetting, ByRoutine};
 
 /// A packed matrix seen through a transposed view, as a framework hands a tied embedding to the
@@ -37,7 +43,7 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     .k(512);
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     plane.check_some(plane.at(
-        PlaneShuffleMatmulRoutine::packed_settings(),
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
         core::slice::from_ref(&head),
     ));
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
@@ -292,4 +298,41 @@ fn holds_in_registers(
         .microkernel
         .estimated_ring(&tensors.work_item(), &stage)
         .held
+}
+
+/// One weight under one outer scale a row, no stack, decoded into floats as a float product's first
+/// launch decodes it: each row comes out under its own scale, which the decode multiplies in after
+/// the block scales, as it does a scale over the whole weight.
+#[test]
+fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, k) = (96, 128);
+    let spec = PackedSlabsSpec {
+        format: PackedFormat::Nvfp4RowFactoredWide,
+        operand: MatmulOperand::Rhs,
+        slabs: 1,
+        rows,
+        k,
+        seed: 6,
+    };
+    let weight = PackedSlabs::new(&client, spec).matrix();
+    let decoded = PlaneDequantizeMatmulRoutine
+        .launch_on(
+            &hw,
+            &client,
+            weight,
+            ElemType::Float(FloatKind::F32),
+            &PlaneDequantizeMatmulRoutine::for_hardware(&hw),
+        )
+        .unwrap_or_else(|why| panic!("the decode refused a weight it reads: {why:?}"));
+    let actual = HostData::from_tensor_handle(&client, decoded, HostDataType::F32);
+    let host = spec.dequantized();
+    let expected = (0..k * rows)
+        .map(|at| host.cell(0, at / rows, at % rows))
+        .collect();
+    let expected = HostData::row_major(HostDataVec::F32(expected), Shape::from(vec![k, rows]));
+    assert_equals_approx(&actual, &expected, 1e-3)
+        .as_test_outcome()
+        .enforce();
 }

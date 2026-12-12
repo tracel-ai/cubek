@@ -13,7 +13,8 @@ use cubecl::tile::stage::{RingRoom, RingShape};
 use cubecl::tile::{Dimension, Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
-    CubePlanes, KernelEstimate, Microkernel, OperandSource, RingLayout, StagedOperand,
+    CubePlanes, FillRegisters, KernelEstimate, Microkernel, OperandSource, RingLayout,
+    StagedOperand,
 };
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
@@ -48,22 +49,6 @@ pub struct CubeAttentionMicrokernel {
 }
 
 impl CubeAttentionMicrokernel {
-    /// This cube walking `item`'s paged cache a page at a time where its planes read keys where
-    /// they lie and a page holds a whole number of its steps, more than one; otherwise still
-    /// walking steps.
-    pub(crate) fn over_pages(self, item: &AttentionWorkItem) -> Self {
-        let keys = self.seq_kv();
-        let page_steps = match (self.plane.reads(), item.cache) {
-            (CubePlaneReads::Global, AttentionCacheKind::Pages { page_size })
-                if page_size > keys && page_size.is_multiple_of(keys) =>
-            {
-                NonZeroUsize::new(page_size / keys)
-            }
-            _ => None,
-        };
-        Self { page_steps, ..self }
-    }
-
     /// Keys one region of the cube's walk covers: a step, or a page where it walks over pages.
     pub fn region_keys(&self) -> usize {
         self.seq_kv() * self.page_steps.map_or(1, NonZeroUsize::get)
@@ -158,30 +143,6 @@ impl CubeAttentionMicrokernel {
         )
     }
 
-    /// This cube as the tile runs it on `hw` for `item`: its ring laid out as the tile lays it,
-    /// and its stages filled by the engine the tile picks, where its planes read a stage.
-    fn placed_on(self, hw: &Hardware, item: &AttentionWorkItem) -> Self {
-        if self.plane.reads() != CubePlaneReads::Stage {
-            return self;
-        }
-        let served = self.served(item);
-        // One stage of keys and values as the partitioning places it: one batch and one head of
-        // keys, a step of keys over the whole head dims.
-        let stage = Space::new(&[
-            (B, 1),
-            (KV, 1),
-            (S, self.seq_kv()),
-            (D, served.head_dim),
-            (DV, served.val_dim),
-        ]);
-        let storage = self.stage_storage(&stage);
-        Self {
-            ring: self.ring(hw, &served, &storage).shape,
-            engine: StagedOperand::stage_engine(&self.staged_cache(hw, &served)),
-            ..self
-        }
-    }
-
     /// The storage its query, staged once over `stage`, is held in: as the settings lay out the
     /// stages of keys and values, blocked and arranged as its planes read it.
     pub fn query_storage(&self, stage: &Space) -> StageStorage {
@@ -244,38 +205,6 @@ impl CubeAttentionMicrokernel {
             CubePlaneReads::Global => (0, 0),
         };
         planes + query + ring.max(after)
-    }
-
-    /// What one cube reads of each operand: its box of the query and every key and value of its
-    /// walk, once for all its planes where it stages them, once for every group of planes holding
-    /// different rows where each plane reads its own.
-    fn staging(&self, item: &AttentionWorkItem) -> AttentionStagingCount {
-        let (key, ring) = match self.plane.reads() {
-            CubePlaneReads::Stage => (1, self.ring),
-            CubePlaneReads::Global => (
-                self.layout().row_groups() as u64,
-                AttentionStagingCount::UNPIPELINED,
-            ),
-        };
-        let fill = StagedOperand::stage_fill(&item.stage(self.seq_kv(), self.cache_order()));
-        AttentionStagingCount {
-            seq_kv: self.seq_kv(),
-            ring,
-            engine: self.engine,
-            fill,
-            runs: AttentionOperands {
-                query: item.head_dim,
-                key: item.head_dim,
-                value: item.val_dim,
-                out: item.val_dim,
-            },
-            readers: AttentionOperands {
-                query: 1,
-                key,
-                value: key,
-                out: 1,
-            },
-        }
     }
 }
 
@@ -357,12 +286,104 @@ impl Microkernel for CubeAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.plane.estimate(item, cube_space, planes, estimate);
+        if let Some(work) = estimate.work.as_mut() {
+            work.registers += self.fill_registers(item, planes);
+        }
         self.staging(item).count(item, cube_space, estimate);
         self.count_shared(estimate);
     }
 }
 
 impl CubeAttentionMicrokernel {
+    /// This cube walking `item`'s paged cache a page at a time where its planes read keys where
+    /// they lie and a page holds a whole number of its steps, more than one; otherwise still
+    /// walking steps.
+    pub(crate) fn over_pages(self, item: &AttentionWorkItem) -> Self {
+        let keys = self.seq_kv();
+        let page_steps = match (self.plane.reads(), item.cache) {
+            (CubePlaneReads::Global, AttentionCacheKind::Pages { page_size })
+                if page_size > keys && page_size.is_multiple_of(keys) =>
+            {
+                NonZeroUsize::new(page_size / keys)
+            }
+            _ => None,
+        };
+        Self { page_steps, ..self }
+    }
+
+    /// This cube as the tile runs it on `hw` for `item`: its ring laid out as the tile lays it,
+    /// and its stages filled by the engine the tile picks, where its planes read a stage.
+    fn placed_on(self, hw: &Hardware, item: &AttentionWorkItem) -> Self {
+        if self.plane.reads() != CubePlaneReads::Stage {
+            return self;
+        }
+        let served = self.served(item);
+        // One stage of keys and values as the partitioning places it: one batch and one head of
+        // keys, a step of keys over the whole head dims.
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, self.seq_kv()),
+            (D, served.head_dim),
+            (DV, served.val_dim),
+        ]);
+        let storage = self.stage_storage(&stage);
+        Self {
+            ring: self.ring(hw, &served, &storage).shape,
+            engine: StagedOperand::stage_engine(&self.staged_cache(hw, &served)),
+            ..self
+        }
+    }
+
+    /// What one cube reads of each operand: its box of the query and every key and value of its
+    /// walk, once for all its planes where it stages them, once for every group of planes holding
+    /// different rows where each plane reads its own.
+    fn staging(&self, item: &AttentionWorkItem) -> AttentionStagingCount {
+        let (key, ring) = match self.plane.reads() {
+            CubePlaneReads::Stage => (1, self.ring),
+            CubePlaneReads::Global => (
+                self.layout().row_groups() as u64,
+                AttentionStagingCount::UNPIPELINED,
+            ),
+        };
+        let fill = StagedOperand::stage_fill(&item.stage(self.seq_kv(), self.cache_order()));
+        AttentionStagingCount {
+            seq_kv: self.seq_kv(),
+            ring,
+            engine: self.engine,
+            fill,
+            runs: AttentionOperands {
+                query: item.head_dim,
+                key: item.head_dim,
+                value: item.val_dim,
+                out: item.val_dim,
+            },
+            readers: AttentionOperands {
+                query: 1,
+                key,
+                value: key,
+                out: 1,
+            },
+        }
+    }
+
+    /// 32-bit registers one unit of `planes` holds while filling its share of a stage of keys and
+    /// values ([`StagedOperand::fill_registers`]): none where its planes read global memory
+    /// directly or where an engine moves memory to memory.
+    fn fill_registers(&self, item: &AttentionWorkItem, planes: CubePlanes) -> u32 {
+        if self.plane.reads() != CubePlaneReads::Stage {
+            return 0;
+        }
+        let units = planes.count * planes.width;
+        let fill = self
+            .served(item)
+            .stage(self.seq_kv(), self.cache_order())
+            .into_iter()
+            .map(|operand| operand.filled_by(self.engine).fill_registers(units))
+            .fold(FillRegisters::default(), FillRegisters::beside);
+        fill.in_ring(self.ring) as u32
+    }
+
     /// Set the shared-memory traffic of `estimate`'s staging where the cube stages its keys and
     /// values: it writes every one of them once, and each group of planes holding different rows
     /// reads all of them. Where it stages its query too, it writes its box of it once before the
@@ -401,7 +422,89 @@ impl AttentionMicrokernel for CubeAttentionMicrokernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention::AttentionReading;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::stage::Pipelining;
     use cubek_std::devices;
+    use cubek_std::microkernel::CubeFootprint;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn offering_f16(hw: Hardware, edge: u32) -> Hardware {
+        devices::offering_cmma(
+            hw,
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: edge,
+                n: edge,
+                k: edge,
+            }],
+        )
+    }
+
+    fn f16_item() -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        }
+    }
+
+    fn estimate_registers(
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        settings: &CubeAttentionMicrokernelSettings,
+    ) -> (u32, u32, CubeAttentionMicrokernel) {
+        let microkernel = CubeAttentionMicrokernel::best(hw, item, settings)
+            .expect("the device runs this attention microkernel");
+        let planes = CubePlanes {
+            count: microkernel.layout().planes(),
+            width: microkernel.units,
+        };
+        let cube_space = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (G, microkernel.heads),
+            (Q, microkernel.seq_q()),
+            (S, 512),
+            (D, item.head_dim),
+            (DV, item.val_dim),
+        ]);
+        let empty = || KernelEstimate {
+            cubes: Some(1),
+            cube: CubeFootprint {
+                units: (planes.count * planes.width) as u32,
+                shared_memory: 0,
+            },
+            demand: None,
+            staging: None,
+            work: None,
+        };
+        let mut plane_only = empty();
+        microkernel
+            .plane
+            .estimate(item, &cube_space, planes, &mut plane_only);
+        let mut total = empty();
+        microkernel.estimate(item, &cube_space, planes, &mut total);
+        (
+            plane_only.work.expect("plane sets work").registers,
+            total.work.expect("cube sets work").registers,
+            microkernel,
+        )
+    }
 
     /// The settings list each setting once on every device stub: a race never measures the same
     /// candidate twice, which merging the rings that differed only in where a waiting stage sat
@@ -424,5 +527,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// On a device whose units fill every stage, a single-stage unheld ring adds one stage's
+    /// fetched lines (16×128 `f16` keys and values across 128 units: two 128-bit loads per operand
+    /// per unit, 16 registers total).
+    #[test]
+    fn a_single_unit_filled_stage_counts_its_fetched_lines() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = f16_item();
+        let (plane, total, microkernel) = estimate_registers(
+            &hw,
+            &item,
+            &CubeAttentionMicrokernelSettings {
+                pipelining: Pipelining::SINGLE,
+                ..CubeAttentionMicrokernelSettings::FRAGMENT
+            },
+        );
+        assert_eq!(microkernel.engine, CopyEngine::Units);
+        assert!(!microkernel.ring.held);
+        assert_eq!(total - plane, 16);
+    }
+
+    /// On a device whose units fill every stage, a held ring adds fetched lines and load addresses
+    /// for each waiting stage (20 registers per waiting stage for `f16_item()` over 128 units).
+    #[test]
+    fn a_held_unit_filled_ring_counts_every_waiting_stage() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = f16_item();
+        let lead = CubeAttentionMicrokernelSettings::FRAGMENT;
+        let (plane_double, total_double, mk_double) = estimate_registers(
+            &hw,
+            &item,
+            &CubeAttentionMicrokernelSettings {
+                pipelining: Pipelining::DOUBLE,
+                ..lead
+            },
+        );
+        let (plane_triple, total_triple, mk_triple) = estimate_registers(
+            &hw,
+            &item,
+            &CubeAttentionMicrokernelSettings {
+                pipelining: Pipelining::TRIPLE,
+                ..lead
+            },
+        );
+        assert!(mk_double.ring.held);
+        assert!(mk_triple.ring.held);
+        assert_eq!(total_double - plane_double, 20);
+        assert_eq!(total_triple - plane_triple, 40);
+    }
+
+    /// On a device whose copy engine fills stages memory-to-memory, `estimate` adds no unit
+    /// registers at any pipeline depth.
+    #[test]
+    fn an_async_copy_stage_adds_no_fill_registers() {
+        let item = f16_item();
+        let lead = CubeAttentionMicrokernelSettings::FRAGMENT;
+        for hw in [
+            offering_f16(devices::h100(), 16),
+            offering_f16(devices::rtx_pro_6000(), 16),
+        ] {
+            for pipelining in [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE] {
+                let (plane, total, microkernel) = estimate_registers(
+                    &hw,
+                    &item,
+                    &CubeAttentionMicrokernelSettings { pipelining, ..lead },
+                );
+                assert_eq!(microkernel.engine, CopyEngine::AsyncCopy);
+                assert_eq!(total, plane, "{pipelining}");
+            }
+        }
+    }
+
+    /// Planes reading global memory directly stage nothing and add no fill registers.
+    #[test]
+    fn an_unstaged_shuffle_adds_no_fill_registers() {
+        let hw = devices::strix_halo();
+        let item = f16_item();
+        let (plane, total, _) =
+            estimate_registers(&hw, &item, &CubeAttentionMicrokernelSettings::SHUFFLE);
+        assert_eq!(total, plane);
     }
 }

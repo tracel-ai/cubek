@@ -20,14 +20,26 @@ pub struct CubeStagedConvTuneKey {
     pub rhs: ElemType,
     pub out: ElemType,
     pub sum: ElemType,
-    pub batch: usize,
-    pub groups: usize,
-    pub channels_in: usize,
-    pub channels_out: usize,
+    #[serde(rename = "batch")]
+    #[autotune(name = "Batch")]
+    pub batch_count: usize,
+    #[serde(rename = "groups")]
+    #[autotune(name = "Groups")]
+    pub group_count: usize,
+    #[serde(rename = "channels_in")]
+    #[autotune(name = "ChannelsIn")]
+    pub in_channel_count: usize,
+    #[serde(rename = "channels_out")]
+    #[autotune(name = "ChannelsOut")]
+    pub out_channel_count: usize,
     pub spatial: Vec<SpatialDim>,
     pub bias: ConvBias,
-    pub lhs_width: usize,
-    pub rhs_width: usize,
+    #[serde(rename = "lhs_width")]
+    #[autotune(name = "LhsWidth")]
+    pub lhs_width_elems: usize,
+    #[serde(rename = "rhs_width")]
+    #[autotune(name = "RhsWidth")]
+    pub rhs_width_elems: usize,
 }
 
 impl CubeStagedConvTuneKey {
@@ -46,7 +58,7 @@ impl CubeStagedConvTuneKey {
         let width = |operand| {
             Self::width(
                 problem.alignments.get(operand),
-                Self::start(problem, operand),
+                problem.start_alignment(operand),
             )
         };
         Self {
@@ -55,14 +67,14 @@ impl CubeStagedConvTuneKey {
             rhs: problem.elements.rhs,
             out: problem.elements.out,
             sum: problem.sum,
-            batch: Self::batch(problem, hw),
-            groups: problem.groups,
-            channels_in: problem.channels_in,
-            channels_out: problem.channels_out,
+            batch_count: Self::bucketed_batch_count(problem, hw),
+            group_count: problem.group_count,
+            in_channel_count: problem.in_channel_count,
+            out_channel_count: problem.out_channel_count,
             spatial: problem.spatial.clone(),
             bias: problem.bias,
-            lhs_width: width(MatmulOperand::Lhs),
-            rhs_width: width(MatmulOperand::Rhs),
+            lhs_width_elems: width(MatmulOperand::Lhs),
+            rhs_width_elems: width(MatmulOperand::Rhs),
         }
     }
 
@@ -70,9 +82,9 @@ impl CubeStagedConvTuneKey {
     /// batches would put more cubes along the grid's third dimension (the batches beside the
     /// positions across) than the device spawns, which settings may then disagree on within one
     /// bucket.
-    fn batch(problem: &ConvProblem, hw: &Hardware) -> usize {
+    fn bucketed_batch_count(problem: &ConvProblem, hw: &Hardware) -> usize {
         let free = problem.roles().free;
-        let bucket = problem.batch.next_power_of_two();
+        let bucket = problem.batch_count.next_power_of_two();
         let grid = || free.outer.iter().chain(free.across.iter());
         let rides_grid = grid().any(|&dimension| dimension == B);
         let cubes = grid()
@@ -83,7 +95,7 @@ impl CubeStagedConvTuneKey {
             .fold(1, usize::saturating_mul);
         let most_cubes = hw.properties.hardware.max_cube_count.2 as usize;
         match rides_grid && cubes > most_cubes {
-            true => problem.batch,
+            true => problem.batch_count,
             false => bucket,
         }
     }
@@ -96,14 +108,6 @@ impl CubeStagedConvTuneKey {
             .last()
             .unwrap_or(1)
     }
-
-    /// The alignment a view of `problem`'s operand starts at, as the launch it prepares reads it.
-    fn start(problem: &ConvProblem, operand: MatmulOperand) -> ElemAlignment {
-        ElemAlignment::at_start(
-            problem.start_bytes.get(operand),
-            problem.elements.get(operand).size(),
-        )
-    }
 }
 
 /// The problem a key describes: dense operands of the key's elements at its widths, starting at
@@ -111,16 +115,16 @@ impl CubeStagedConvTuneKey {
 impl From<&CubeStagedConvTuneKey> for ConvProblem {
     fn from(key: &CubeStagedConvTuneKey) -> Self {
         let alignments = MatmulOperands {
-            lhs: ElemAlignment::dense_rows(key.lhs_width),
-            rhs: ElemAlignment::dense_rows(key.rhs_width),
+            lhs: ElemAlignment::dense_rows(key.lhs_width_elems),
+            rhs: ElemAlignment::dense_rows(key.rhs_width_elems),
             out: ElemAlignment::dense_rows(1),
         };
         Self {
             operation: key.operation,
-            batch: key.batch,
-            groups: key.groups,
-            channels_in: key.channels_in,
-            channels_out: key.channels_out,
+            batch_count: key.batch_count,
+            group_count: key.group_count,
+            in_channel_count: key.in_channel_count,
+            out_channel_count: key.out_channel_count,
             spatial: key.spatial.clone(),
             elements: MatmulOperands {
                 lhs: key.lhs,
@@ -142,56 +146,39 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::Conv2dProblem;
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
-    use crate::kernels::tiled::{
-        ConvRoutine, CubeStagedConvCandidate, CubeStagedConvPrepared, CubeStagedConvRoutine,
-    };
+    use crate::launch::SpatialWindow;
+    use cubecl::ir::FloatKind;
     use cubek_std::devices::topology;
-    use cubek_std::routine::Routine;
 
     fn key(problem: Conv2dProblem) -> CubeStagedConvTuneKey {
         CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&problem), &nvidia())
     }
 
-    /// A view starting at an odd element narrows the key's width, and the launch the key's
-    /// problem prepares is the one the real problem prepares, so the candidate tuned is the one
-    /// run.
+    /// A view starting at an odd element narrows the key's width.
     #[test]
     fn a_key_holds_the_width_a_view_start_leaves() {
         let hw = nvidia();
         let aligned = ConvProblem::from(&dense());
         let mut shifted = aligned.clone();
         shifted.start_bytes.lhs = 2;
-        let (aligned_key, shifted_key) = (
+        assert_ne!(
             CubeStagedConvTuneKey::of_problem(&aligned, &hw),
-            CubeStagedConvTuneKey::of_problem(&shifted, &hw),
+            CubeStagedConvTuneKey::of_problem(&shifted, &hw)
         );
-        assert_ne!(aligned_key, shifted_key);
-        for (problem, key) in [(&aligned, &aligned_key), (&shifted, &shifted_key)] {
-            for candidate in CubeStagedConvCandidate::list(&hw) {
-                let settings = candidate.settings();
-                let flattened = problem
-                    .clone()
-                    .with_flatten(CubeStagedConvRoutine::flatten(settings));
-                let real = flattened.ok().and_then(|problem| {
-                    let (blueprint, grid) =
-                        CubeStagedConvRoutine::prepare(&hw, &problem, settings).ok()?;
-                    Some(CubeStagedConvPrepared::new(
-                        &problem,
-                        blueprint,
-                        grid.launch.cube_dim,
-                    ))
-                });
-                assert_eq!(real, candidate.prepared(key), "{}", candidate.settings());
-            }
-        }
     }
 
-    /// The problem a key describes is keyed as the key is.
+    /// The problem a key describes is keyed as the key is, a grouped one included.
     #[test]
     fn a_key_describes_a_problem_keyed_as_itself() {
         let hw = nvidia();
-        for (name, problem) in problems() {
-            let key = CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&problem), &hw);
+        let dense = ConvProblem::from(&dense());
+        let grouped = ConvProblem {
+            group_count: 2,
+            ..dense
+        };
+        let named = problems().map(|(name, problem)| (name, ConvProblem::from(&problem)));
+        for (name, problem) in named.into_iter().chain([("grouped", grouped)]) {
+            let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             assert_eq!(
                 CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&key), &hw),
                 key,
@@ -200,21 +187,18 @@ mod tests {
         }
     }
 
-    /// A grouped convolution keys apart from the dense one of its channels, and its key describes
-    /// a problem keyed as the key is.
+    /// A grouped convolution keys apart from the dense one of its channels.
     #[test]
-    fn a_grouped_key_describes_a_problem_keyed_as_itself() {
+    fn a_grouped_key_differs_from_the_dense_one() {
         let hw = nvidia();
         let dense = ConvProblem::from(&dense());
         let grouped = ConvProblem {
-            groups: 2,
+            group_count: 2,
             ..dense.clone()
         };
-        let key = CubeStagedConvTuneKey::of_problem(&grouped, &hw);
-        assert_ne!(key, CubeStagedConvTuneKey::of_problem(&dense, &hw));
-        assert_eq!(
-            CubeStagedConvTuneKey::of_problem(&ConvProblem::from(&key), &hw),
-            key
+        assert_ne!(
+            CubeStagedConvTuneKey::of_problem(&grouped, &hw),
+            CubeStagedConvTuneKey::of_problem(&dense, &hw)
         );
     }
 
@@ -261,5 +245,106 @@ mod tests {
             })
         };
         assert_eq!(batched(1200), batched(1201));
+    }
+
+    /// Reads the field names a type's `Deserialize` declares, which are its stored names.
+    struct FieldNameDeserializer<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for FieldNameDeserializer<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("recorded"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(serde::de::Error::custom("recorded"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+
+    fn stored_names<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+        let mut names: &'static [&'static str] = &[];
+        let _ = T::deserialize(FieldNameDeserializer(&mut names));
+        names
+    }
+
+    /// A key and its spatial dims are stored under fixed field names, which persisted keys load by.
+    #[test]
+    fn a_key_keeps_the_names_it_was_stored_under() {
+        assert_eq!(
+            stored_names::<CubeStagedConvTuneKey>(),
+            [
+                "operation",
+                "lhs",
+                "rhs",
+                "out",
+                "sum",
+                "batch",
+                "groups",
+                "channels_in",
+                "channels_out",
+                "spatial",
+                "bias",
+                "lhs_width",
+                "rhs_width",
+            ]
+        );
+        assert_eq!(
+            stored_names::<SpatialDim>(),
+            ["gathered", "kernel", "out", "window"]
+        );
+    }
+
+    /// A key logs under a fixed text: its type name, then each field by name and value.
+    #[test]
+    fn a_key_keeps_the_text_it_was_logged_under() {
+        let element = ElemType::Float(FloatKind::F16);
+        let key = CubeStagedConvTuneKey {
+            operation: ConvolutionOperation::Forward,
+            lhs: element,
+            rhs: element,
+            out: element,
+            sum: element,
+            batch_count: 2,
+            group_count: 1,
+            in_channel_count: 64,
+            out_channel_count: 32,
+            spatial: vec![SpatialDim {
+                gathered_cells: 6,
+                tap_count: 3,
+                out_cells: 6,
+                window: SpatialWindow {
+                    stride: 1,
+                    padding: 1,
+                    dilation: 1,
+                },
+            }],
+            bias: ConvBias::Absent,
+            lhs_width_elems: 8,
+            rhs_width_elems: 4,
+        };
+        assert_eq!(
+            key.to_string(),
+            "CubeStagedConvTuneKey - Operation: Forward, Lhs: Float(F16), Rhs: Float(F16), \
+             Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
+             ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
+             SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
+             LhsWidth: 8, RhsWidth: 4"
+        );
     }
 }

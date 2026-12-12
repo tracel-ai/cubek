@@ -391,12 +391,9 @@ impl AttentionTensors {
 
     /// The problem the tensors state.
     pub fn problem(&self) -> AttentionRoutineProblem {
-        let [batch, queries, heads, value] = match &self.query_runs {
-            None => self.out.shape().dims::<4>(),
-            Some((ends, longest)) => {
-                let [_, heads, value] = self.out.shape().dims::<3>();
-                [ends.shape()[0], *longest, heads, value]
-            }
+        let ([batch, queries, heads, value], packed_query_count) = match &self.query_runs {
+            None => (self.out.shape().dims::<4>(), None),
+            Some((ends, longest)) => self.packed_query_dims(ends, *longest),
         };
         let kv_heads = self.kv.num_kv_heads();
         let (group, queries, visibility) =
@@ -454,6 +451,7 @@ impl AttentionTensors {
             },
             cache: self.kv.layout(),
             packed_queries: self.query_runs.is_some(),
+            packed_query_count,
         }
     }
 
@@ -711,6 +709,14 @@ impl AttentionTensors {
 }
 
 impl AttentionTensors {
+    fn packed_query_dims(&self, ends: &PlainTensor, longest: usize) -> ([usize; 4], Option<usize>) {
+        let [total_queries, heads, value] = self.out.shape().dims::<3>();
+        (
+            [ends.shape()[0], longest, heads, value],
+            Some(total_queries),
+        )
+    }
+
     /// The elements of float operands, where the routines take them and `client`'s device runs
     /// them: the query in an element the device computes in, and the keys and the values each in
     /// one of those or in `e4m3` ([`VERIFIED_CACHE`](Self::VERIFIED_CACHE)), whatever the other

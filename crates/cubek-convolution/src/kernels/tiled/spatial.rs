@@ -5,31 +5,54 @@ use serde::{Deserialize, Serialize};
 
 /// One spatial dim of a convolution: the extents it reads and writes along it and the window
 /// between them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialDim {
     /// The extent of the gathered operand: the input, or the output gradient in the data backward.
-    pub gathered: usize,
-    pub kernel: usize,
+    #[serde(rename = "gathered")]
+    pub gathered_cells: usize,
+    #[serde(rename = "kernel")]
+    pub tap_count: usize,
     /// The output's extent.
-    pub out: usize,
+    #[serde(rename = "out")]
+    pub out_cells: usize,
     pub window: SpatialWindow,
+}
+
+/// Prints the stored names, since a tune key's text carries it into the logs.
+impl std::fmt::Debug for SpatialDim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpatialDim")
+            .field("gathered", &self.gathered_cells)
+            .field("kernel", &self.tap_count)
+            .field("out", &self.out_cells)
+            .field("window", &self.window)
+            .finish()
+    }
 }
 
 impl SpatialDim {
     /// Whether every position the window reads lies in the gathered operand, so no read needs a
     /// check of its own.
     pub fn reads_inside(&self) -> bool {
-        let last = self.out.saturating_sub(1) * self.window.stride
-            + self.kernel.saturating_sub(1) * self.window.dilation;
-        self.window.padding == 0 && last < self.gathered
+        let last = self.out_cells.saturating_sub(1) * self.window.stride
+            + self.tap_count.saturating_sub(1) * self.window.dilation;
+        self.window.padding == 0 && last < self.gathered_cells
     }
 }
 
 impl SpatialDim {
     /// The cells before the input gradient's start that the phases reach, never zero where the
     /// extent overruns a whole number of strides, so the output map keeps its edge checks.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phase_lead(&self) -> usize {
-        match (self.window.padding, self.out % self.window.stride) {
+        match (self.window.padding, self.out_cells % self.window.stride) {
             (0, 0) => 0,
             (0, _) => self.window.stride,
             (padding, _) => padding,
@@ -38,23 +61,51 @@ impl SpatialDim {
 
     /// The cells of one phase of the input gradient along this dim: the positions
     /// `stride * cell + phase - lead`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_out(&self) -> usize {
-        (self.out + self.phase_lead()).div_ceil(self.window.stride)
+        (self.out_cells + self.phase_lead()).div_ceil(self.window.stride)
     }
 
     /// The taps of one phase of the weight along this dim: the taps `stride * tap + phase`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_taps(&self) -> usize {
-        self.kernel.div_ceil(self.window.stride)
+        self.tap_count.div_ceil(self.window.stride)
     }
 
     /// Whether some phase has a tap past the weight's end, which must read as zero.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
     pub fn has_ragged_taps(&self) -> bool {
-        !self.kernel.is_multiple_of(self.window.stride)
+        !self.tap_count.is_multiple_of(self.window.stride)
     }
 
     /// The output gradient's axis over `out` and `tap` that a phase reads: `out - tap` less the
     /// stride's worth of rows the lead takes beyond the padding. Negative before the gradient's
     /// start, and past its end where the phase has more cells than the gradient has rows.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_gradient_map(&self, out: Dimension, tap: Dimension) -> PhysicalAxisMap {
         let behind = (self.phase_lead() - self.window.padding) / self.window.stride;
         PhysicalAxisMap::scaled(&[(out, Scale::Static(1)), (tap, Scale::Static(-1))])
@@ -62,6 +113,14 @@ impl SpatialDim {
     }
 
     /// The input gradient's axis over `out` and `phase`: `stride * out + phase - lead`.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a stride of 0, against the assumption.
     pub fn phased_out_map(&self, out: Dimension, phase: Dimension) -> PhysicalAxisMap {
         PhysicalAxisMap::disjoint(&[(out, self.window.stride), (phase, 1)])
             .shifted(-(self.phase_lead() as isize))
@@ -70,6 +129,10 @@ impl SpatialDim {
     /// The weight's tap axis over `tap` and `phase`: `stride * tap + phase`. Where some phase has a
     /// tap past the end the stride is a launch value (`ConvProblem::phased_tap_strides`), so the map is
     /// not a radix chain that the tile would take as in bounds.
+    ///
+    /// # Assumptions
+    ///
+    /// The window's stride is at least 1.
     pub fn phased_tap_map(&self, tap: Dimension, phase: Dimension) -> PhysicalAxisMap {
         match self.has_ragged_taps() {
             true => PhysicalAxisMap::scaled(&[
@@ -101,9 +164,9 @@ mod tests {
         };
         let gathered = window.output(SpatialExtent(out), TapCount(kernel));
         SpatialDim {
-            gathered,
-            kernel,
-            out,
+            gathered_cells: gathered,
+            tap_count: kernel,
+            out_cells: out,
             window,
         }
     }
@@ -123,7 +186,7 @@ mod tests {
 
     /// The input gradient cells that `phase` of `dim` writes, as `(cell, position)`.
     fn written_cells(dim: &SpatialDim, phase: usize) -> impl Iterator<Item = (usize, usize)> {
-        let (stride, lead, out) = (dim.window.stride, dim.phase_lead(), dim.out);
+        let (stride, lead, out) = (dim.window.stride, dim.phase_lead(), dim.out_cells);
         (0..dim.phased_out())
             .map(move |cell| (cell, (stride * cell + phase).wrapping_sub(lead)))
             .filter(move |&(_, position)| position < out)
@@ -133,7 +196,7 @@ mod tests {
     #[test]
     fn phases_partition_the_input_gradient() {
         for dim in swept_dims() {
-            let mut written = vec![0; dim.out];
+            let mut written = vec![0; dim.out_cells];
             for phase in 0..dim.window.stride {
                 for (_, position) in written_cells(&dim, phase) {
                     written[position] += 1;
@@ -149,18 +212,18 @@ mod tests {
     fn each_tap_pairs_the_forward_row() {
         for dim in swept_dims() {
             let (stride, padding) = (dim.window.stride as isize, dim.window.padding as isize);
-            let rows = dim.gathered as isize;
+            let rows = dim.gathered_cells as isize;
             let behind = ((dim.phase_lead() - dim.window.padding) / dim.window.stride) as isize;
             for phase in 0..dim.window.stride {
                 for (cell, position) in written_cells(&dim, phase) {
                     for tap in 0..dim.phased_taps() {
                         let weight = dim.window.stride * tap + phase;
                         let row = cell as isize - tap as isize - behind;
-                        let reads = weight < dim.kernel && (0..rows).contains(&row);
+                        let reads = weight < dim.tap_count && (0..rows).contains(&row);
                         let paired = position as isize + padding - weight as isize;
                         let pair = (paired.rem_euclid(stride) == 0)
                             .then_some(paired.div_euclid(stride))
-                            .filter(|o| weight < dim.kernel && (0..rows).contains(o));
+                            .filter(|o| weight < dim.tap_count && (0..rows).contains(o));
                         assert_eq!(reads.then_some(row), pair, "{dim:?} x{position} k{weight}");
                     }
                 }
@@ -172,12 +235,12 @@ mod tests {
     /// past the buffer's end must not have one.
     #[test]
     fn a_phased_dim_that_overruns_its_axis_has_a_map_that_is_not_a_radix_chain() {
-        let chain = |dim: SpatialDim| dim.phased_out() * dim.window.stride == dim.out;
+        let chain = |dim: SpatialDim| dim.phased_out() * dim.window.stride == dim.out_cells;
         let exact = strided(4, 2, 0, 8);
         assert_eq!(exact.phase_lead(), 0);
         assert!(chain(exact) && !exact.has_ragged_taps());
         let (out, phase) = (ConvDimension::Out(0), ConvDimension::Phase(0));
-        let map = |dim: SpatialDim| dim.phased_out_map(out.dimension(), phase.dimension());
+        let map = |dim: SpatialDim| dim.phased_out_map(out.as_dimension(), phase.as_dimension());
         assert_eq!(map(exact).offset(), Offset::Static(0));
         assert_ne!(map(strided(3, 2, 0, 7)).offset(), Offset::Static(0));
         let ragged = strided(3, 2, 0, 7);

@@ -1,118 +1,24 @@
 use super::block::{BlockDepth, BlockForm};
+use super::blueprint::PlaneWindowConvBlueprint;
+use super::deal::{AcrossCounts, PlaneDeal};
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
-    ConvBinding, ConvPartitioning, ConvPhasing, ConvProblem, ConvRoles, ConvRoutine, ConvStaging,
-    TileConvBlueprint,
+    ConvBias, ConvBinding, ConvDecline, ConvLaunch, ConvPartitioning, ConvPhasing, ConvPlacement,
+    ConvProblem, ConvRoutine, ConvStaging,
 };
 use core::num::NonZeroUsize;
 use cubecl::prelude::SequenceArg;
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
-use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand};
+use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
-use cubek_std::{Hardware, UnitDispatch};
-
-/// A count along the rows and a count along the across dimension: of planes a cube holds, or of
-/// tiles they cover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AcrossCounts {
-    pub rows: usize,
-    pub across: usize,
-}
-
-impl AcrossCounts {
-    /// The tiles, or the planes, in all.
-    pub fn count(self) -> usize {
-        self.rows * self.across
-    }
-
-    /// The tile each plane takes along `roles`' rows, columns (`along_n`) and the dimension
-    /// across, where they have one.
-    pub fn tiles(self, roles: &ConvRoles, along_n: usize) -> Vec<(Dimension, usize)> {
-        let dimensions = roles.dimensions();
-        [(dimensions.m, self.rows), (dimensions.n, along_n)]
-            .into_iter()
-            .chain(roles.free.across.map(|across| (across, self.across)))
-            .collect()
-    }
-
-    /// The cubes of these planes that cover `tiles`, a tile to each plane of a cube.
-    pub fn cubes_over(self, tiles: AcrossCounts) -> usize {
-        tiles.rows.div_ceil(self.rows) * tiles.across.div_ceil(self.across)
-    }
-
-    /// The planes of a cube, of at most `planes`, that cover these tiles in the fewest cubes, for
-    /// cubes spread over the device's workers. Of those it takes the fewest planes, then the most
-    /// along the rows, whose tiles are contiguous.
-    pub fn spread_split(self, planes: usize) -> AcrossCounts {
-        (1..=planes)
-            .flat_map(|rows| (1..=planes / rows).map(move |across| AcrossCounts { rows, across }))
-            .min_by_key(|split| {
-                (
-                    split.cubes_over(self),
-                    split.count(),
-                    std::cmp::Reverse(split.rows),
-                )
-            })
-            .unwrap_or(AcrossCounts { rows: 1, across: 1 })
-    }
-}
-
-/// How the planes of a cube take the launch's tiles, which the way the device runs a launch's
-/// units decides ([`Hardware::unit_dispatch`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PlaneDeal {
-    /// A box of planes, rows by across, each cube one box of tiles, for cubes spread over the
-    /// device's workers.
-    Boxed(AcrossCounts),
-    /// `units` one-unit planes a cube, the launch's planes taking the tiles in row order. A unit
-    /// sweeping every cube then takes every `units`-th tile, so no unit sweeps more than one tile
-    /// past another, and a run of edge tiles along that order falls to the units in turn.
-    InTurns { units: usize },
-}
-
-impl PlaneDeal {
-    /// The deal `dispatch` runs over `tiles` along the rows and the across dimension and
-    /// `launch_tiles` in all, in cubes of at most the planes of `planes`.
-    pub fn of(
-        dispatch: UnitDispatch,
-        tiles: AcrossCounts,
-        launch_tiles: usize,
-        planes: MatmulPlaneLayout,
-    ) -> Self {
-        match dispatch {
-            UnitDispatch::Sweeping { cores } => Self::in_turns(cores, launch_tiles, planes),
-            UnitDispatch::Spread => Self::Boxed(tiles.spread_split(planes.along_m.get())),
-        }
-    }
-
-    /// The order the launch's planes take the tiles of `roles`' plane dimensions in, a box's taken
-    /// in `cube_order` with `along_n` planes along the columns.
-    pub fn order(self, roles: &ConvRoles, along_n: usize, cube_order: CubeOrder) -> PlaneOrder {
-        match self {
-            Self::Boxed(split) => PlaneOrder::new(&split.tiles(roles, along_n), cube_order),
-            Self::InTurns { units } => PlaneOrder::new(&[], CubeOrder::RowMajor).cubes_of(units),
-        }
-    }
-}
-
-impl PlaneDeal {
-    /// A unit for every core of `cores`, within the planes of a cube and no more than the
-    /// `launch_tiles`, so that none is launched idle.
-    fn in_turns(cores: usize, launch_tiles: usize, planes: MatmulPlaneLayout) -> Self {
-        Self::InTurns {
-            units: cores.min(planes.count()).min(launch_tiles).max(1),
-        }
-    }
-}
 
 /// Units each owning a block of the output in registers, reading the gathered input and the rhs
 /// straight from global memory through every contracted cell. It asks nothing of the hardware: no
@@ -139,7 +45,7 @@ impl PlaneWindowConvRoutine {
         LhsVectorDimension::of(
             &space.subspace(&roles.lhs),
             &space.subspace(&roles.rhs),
-            &space.subspace(&roles.free.in_order()),
+            &space.subspace(&roles.free.in_order().collect::<Vec<_>>()),
             width,
         )
     }
@@ -160,24 +66,13 @@ impl PlaneWindowConvRoutine {
         let tiles = AcrossCounts {
             // The resolved rows, which a work item holding its rows whole sets apart from the
             // settings'.
-            rows: problem.extent(dimensions.m).div_ceil(microkernel.rows),
-            across: problem.across_extent(),
+            row_count: problem.extent(dimensions.m).div_ceil(microkernel.rows),
+            across_count: problem.across_extent(),
         };
         let columns = microkernel.settings.columns.get() * blocks;
         let launch_tiles =
             tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
         PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
-    }
-
-    /// The dimensions the planes are laid over, and the extent of each as the launch reads it: a
-    /// plane past the end of one has nothing to do.
-    fn bounds(problem: &ConvProblem) -> (Vec<Dimension>, SequenceArg<usize>) {
-        let dimensions = problem.roles().plane_dimensions();
-        let mut extents = SequenceArg::new();
-        for &dimension in &dimensions {
-            extents.push(problem.extent(dimension));
-        }
-        (dimensions, extents)
     }
 
     /// What the block's accesses require of every operand's width, by the dimension the operand
@@ -228,10 +123,18 @@ impl PlaneWindowConvRoutine {
                 with: MatmulOperand::Lhs,
             },
         );
+        // A depthwise input runs along the columns: the leaf reads one vector of it as a cell.
+        let lhs_with_out = (runs_along(roles.inner.lhs) == Some(MatmulDim::N)).then_some(
+            VectorRequirement::Together {
+                operand: MatmulOperand::Lhs,
+                with: MatmulOperand::Out,
+            },
+        );
         for requirement in lhs_access
             .into_iter()
             .chain(out_requirements)
             .chain(rhs_with_lhs)
+            .chain(lhs_with_out)
         {
             vectorization.require(requirement);
         }
@@ -243,7 +146,7 @@ impl Routine for PlaneWindowConvRoutine {
     type Problem = ConvProblem;
     type Microkernel = UnitRegistersMicrokernel;
     type Settings = PlaneWindowConvSettings;
-    type Blueprint = TileConvBlueprint<UnitRegistersMicrokernel>;
+    type Blueprint = PlaneWindowConvBlueprint;
     type Partitioning = ConvPartitioning;
 
     /// The largest block of the problem's form, then one cell, on the planes, blocks per plane and
@@ -269,7 +172,9 @@ impl Routine for PlaneWindowConvRoutine {
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        partitioning.vectorize(vectorization);
+        for requirement in partitioning.fill_requirements() {
+            vectorization.require(requirement);
+        }
     }
 
     /// What one unit's box moves and computes: its rows of the input and its columns of the rhs
@@ -282,6 +187,7 @@ impl Routine for PlaneWindowConvRoutine {
     ) {
         estimate.staging = Some(
             blueprint
+                .placement
                 .partitioning
                 .staging(&problem.elements, Pipelining::SINGLE),
         );
@@ -299,6 +205,9 @@ impl Routine for PlaneWindowConvRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let roles = problem.roles();
+        if roles.grouping.is_depthwise() && problem.bias == ConvBias::PerChannel {
+            return Err(ConvDecline::Depthwise.into());
+        }
         let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
         let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
         let block = UnitRegistersMatmulRoutineSettings {
@@ -329,18 +238,24 @@ impl Routine for PlaneWindowConvRoutine {
             shared_memory: 0,
         };
         let build = |vectorization| {
-            TileConvBlueprint::new(
+            let (placement, grid) = ConvPlacement::new(
                 hw,
                 problem,
-                microkernel,
+                &roles,
                 partitioning.clone(),
                 vectorization,
                 ConvStaging::Direct,
                 cube,
-            )
+            )?;
+            let blueprint = PlaneWindowConvBlueprint {
+                microkernel,
+                placement,
+                bounded: roles.plane_dimensions().collect(),
+            };
+            Ok((blueprint, grid))
         };
         let (blueprint, grid) = build(vectorization.clone())?;
-        if Self::check_lhs_vector_dimension(problem, blueprint.widths.lhs).is_ok() {
+        if Self::check_lhs_vector_dimension(problem, blueprint.placement.widths.lhs).is_ok() {
             return Ok((blueprint, grid));
         }
         // The leaf serves a one-wide input in every block, so the setting never declines here.
@@ -352,14 +267,14 @@ impl Routine for PlaneWindowConvRoutine {
     }
 }
 
-impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
+impl ConvRoutine for PlaneWindowConvRoutine {
+    fn placement(blueprint: &PlaneWindowConvBlueprint) -> &ConvPlacement {
+        &blueprint.placement
+    }
+
     /// Every plane of the launch, its units each on a block of the output.
-    fn dispatch(
-        &self,
-        problem: &ConvProblem,
-        binding: ConvBinding,
-        blueprint: TileConvBlueprint<UnitRegistersMicrokernel>,
-    ) {
+    fn dispatch(launch: ConvLaunch<PlaneWindowConvBlueprint>) {
+        let (binding, blueprint) = launch.into_parts();
         let ConvBinding {
             launcher,
             input,
@@ -367,7 +282,12 @@ impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
             out,
             bias,
         } = binding;
-        let (bounded, extents) = Self::bounds(problem);
+        let placement = &blueprint.placement;
+        let space = placement.partitioning.space();
+        let mut extents = SequenceArg::new();
+        for &dimension in &blueprint.bounded {
+            extents.push(space.extent(dimension));
+        }
         // SAFETY: every operand is a tile bound through the launcher, which masks the accesses a
         // box reaches past its tensor; the kernel indexes no buffer but through those tiles and
         // holds no shared memory.
@@ -382,11 +302,326 @@ impl ConvRoutine<UnitRegistersMicrokernel> for PlaneWindowConvRoutine {
                 bias.into(),
                 launcher.partitioning_arg(),
                 blueprint.microkernel.software_matmul().split_edge(),
-                bounded,
-                problem.roles().bias_dimensions(),
+                blueprint.bounded.clone(),
+                placement.bias.clone(),
                 extents,
-                problem.kernel_elements(),
+                placement.elements,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::ConvolutionOperation;
+    use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, problems};
+    use crate::kernels::tiled::routines::test_support::{cpu, dense, nvidia};
+    use crate::kernels::tiled::{B, CO, ConvDimension, ConvProblem};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::space::PlaneOrder;
+    use cubek_std::Hardware;
+    use cubek_std::devices;
+    use cubek_std::routine::Routine;
+
+    const THREAD_COUNT: u32 = 12;
+    const CORE_COUNT: u32 = 12;
+    const SMT_THREAD_COUNT: u32 = 32;
+    const SMT_CORE_COUNT: u32 = 16;
+    const ODD_CHANNEL_COUNT: usize = 10;
+
+    /// One image of `f32` through `operation`, over the map and channels the tests share.
+    fn on(operation: ConvolutionOperation) -> ConvProblem {
+        ConvProblem::from(&Conv2dProblem {
+            operation,
+            input_shape: [1, 64, 58, 58],
+            element: Conv2dElement::F32,
+            ..dense()
+        })
+    }
+
+    /// A `f32` layer of one image over a 9 wide map: `channels_in` channels to 16 under a 3 wide
+    /// filter.
+    fn layer(operation: ConvolutionOperation, channels_in: usize) -> ConvProblem {
+        ConvProblem::from(&Conv2dProblem {
+            operation,
+            input_shape: [1, channels_in, 9, 9],
+            weight_shape: [16, channels_in, 3, 3],
+            element: Conv2dElement::F32,
+            ..dense()
+        })
+    }
+
+    /// The `f32` forward of 64 channels over a 9 wide map, each channel under a filter of its own.
+    fn depthwise(bias: ConvBias) -> ConvProblem {
+        ConvProblem {
+            group_count: 64,
+            in_channel_count: 1,
+            out_channel_count: 1,
+            bias,
+            ..layer(ConvolutionOperation::Forward, 64)
+        }
+    }
+
+    /// Every operation prepares at each block setting, at the block its form gives that setting.
+    #[test]
+    fn every_operation_prepares_at_each_block_setting_on_a_cpu_runtime() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        assert!(!PlaneWindowConvRoutine::settings(&hw).is_empty());
+        for operation in [
+            ConvolutionOperation::Forward,
+            ConvolutionOperation::BackwardData,
+            ConvolutionOperation::BackwardWeight,
+        ] {
+            let problem = on(operation);
+            let form = BlockForm::of(&problem.roles());
+            for settings in PlaneWindowConvRoutine::settings(&hw) {
+                let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
+                    .unwrap_or_else(|refusal| panic!("{operation:?} at {settings}: {refusal:?}"));
+                let block = (
+                    blueprint.microkernel.rows,
+                    blueprint.microkernel.settings.columns.get(),
+                );
+                let expected = form.size(settings.block, &hw, problem.sum);
+                assert_eq!(block, expected, "{operation:?} at {settings}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_depthwise_forward_prepares_at_each_block_setting_on_a_cpu_runtime() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let problem = depthwise(ConvBias::Absent);
+        for settings in PlaneWindowConvRoutine::settings(&hw) {
+            let prepared = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings);
+            assert!(prepared.is_ok(), "{settings}: {:?}", prepared.err());
+        }
+    }
+
+    /// A bias has no output channel of a depthwise forward to read along.
+    #[test]
+    fn a_depthwise_forward_with_a_bias_is_declined() {
+        let problem = depthwise(ConvBias::PerChannel);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let refusal = PlaneWindowConvRoutine::prepare_first_served(&hw, &problem).err();
+        assert_eq!(refusal, Some(ConvDecline::Depthwise.into()));
+    }
+
+    /// The block's depth is one vector register of the sums: four `f32` on 128-bit registers, eight
+    /// on 256, sixteen on 512, and half as many `f64`.
+    #[test]
+    fn the_block_depth_is_one_register_of_the_sums() {
+        let f32_sums = on(ConvolutionOperation::Forward);
+        let f64_sums = ConvProblem {
+            sum: ElemType::Float(FloatKind::F64),
+            ..f32_sums.clone()
+        };
+        for (load_width, f32_depth) in [(128, 4), (256, 8), (512, 16)] {
+            let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
+            devices::topology(&mut hw).load_width = load_width;
+            assert_eq!(BlockDepth::of(&hw), BlockDepth::OneRegister);
+            let depth = |problem: &ConvProblem| BlockDepth::of(&hw).size(&hw, problem);
+            assert_eq!(depth(&f32_sums), f32_depth);
+            assert_eq!(depth(&f64_sums), f32_depth / 2);
+        }
+    }
+
+    /// A dot block holds fewer cells than an outer one.
+    #[test]
+    fn a_dot_block_holds_fewer_cells_than_an_outer_one() {
+        let f32 = Conv2dElement::F32.elem_type();
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        assert_eq!(BlockForm::Dot.largest_block(&hw, f32), (4, 2));
+        assert_eq!(BlockForm::Outer.largest_block(&hw, f32), (4, 8));
+    }
+
+    /// `f64` sums cost two registers each, so an outer block holds half the columns.
+    #[test]
+    fn an_f64_sum_costs_two_registers() {
+        let f64 = ElemType::Float(FloatKind::F64);
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        assert_eq!(BlockForm::Dot.largest_block(&hw, f64), (4, 2));
+        assert_eq!(BlockForm::Outer.largest_block(&hw, f64), (4, 4));
+    }
+
+    /// More registers hold more columns.
+    #[test]
+    fn more_registers_hold_more_columns() {
+        let f32 = Conv2dElement::F32.elem_type();
+        let mut hw = cpu(THREAD_COUNT, CORE_COUNT);
+        devices::topology(&mut hw).vector_register_count = Some(32);
+        assert_eq!(BlockForm::Dot.largest_block(&hw, f32), (4, 4));
+        assert_eq!(BlockForm::Outer.largest_block(&hw, f32), (4, 16));
+    }
+
+    /// A forward reads its rhs along the channels as wide as its input, and writes its output a value
+    /// at a time.
+    #[test]
+    fn a_forward_reads_its_rhs_as_wide_as_its_input() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let blueprint = first_served(&hw, &on(ConvolutionOperation::Forward));
+        assert!(blueprint.placement.widths.lhs > 1);
+        assert_eq!(
+            blueprint.placement.widths.rhs,
+            blueprint.placement.widths.lhs
+        );
+        assert_eq!(blueprint.placement.widths.out, 1);
+    }
+
+    /// An input vector not dividing the rows is narrowed to one that does, never declined.
+    #[test]
+    fn an_input_vector_not_dividing_the_rows_is_narrowed_not_declined() {
+        let hw = cpu(THREAD_COUNT, CORE_COUNT);
+        let problem = layer(ConvolutionOperation::BackwardWeight, ODD_CHANNEL_COUNT);
+        for settings in PlaneWindowConvRoutine::settings(&hw) {
+            let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
+                .expect("the setting prepares");
+            assert!(
+                PlaneWindowConvRoutine::check_lhs_vector_dimension(
+                    &problem,
+                    blueprint.placement.widths.lhs
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    /// The catalog problem named `name`, and the layer it states.
+    fn catalog_entry_named(name: &str) -> (ConvProblem, Conv2dProblem) {
+        problems()
+            .into_iter()
+            .find_map(|entry| {
+                (entry.id == name).then(|| (ConvProblem::from(&entry.value), entry.value))
+            })
+            .expect("the catalog lists the problem")
+    }
+
+    /// Units sweeping every cube take a core each, and the tiles go to them in turns.
+    #[test]
+    fn units_sweeping_every_cube_take_a_core_each() {
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
+        for cores in [32, 16] {
+            let hw = cpu(cores, cores);
+            let units = units_of(&first_served(&hw, &problem), &problem);
+            assert_eq!(units, cores as usize);
+        }
+    }
+
+    /// A core's second hardware thread adds no unit.
+    #[test]
+    fn units_number_the_physical_cores_not_the_threads() {
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
+        let hw = cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT);
+        assert_eq!(units_of(&first_served(&hw, &problem), &problem), 16);
+    }
+
+    /// No unit is launched idle: fewer tiles than cores take a unit each.
+    #[test]
+    fn fewer_tiles_than_cores_take_a_unit_each() {
+        let (problem, _) = catalog_entry_named("cpu_narrow_c64_7");
+        assert_eq!(
+            units_of(
+                &first_served(&cpu(SMT_THREAD_COUNT, SMT_CORE_COUNT), &problem),
+                &problem
+            ),
+            14
+        );
+    }
+
+    /// A GPU spreads its cubes rather than sweeping them, so it keeps the split covering the tiles in
+    /// the fewest cubes.
+    #[test]
+    fn a_gpu_keeps_the_fewest_cubes() {
+        let hw = nvidia();
+        let (problem, _) = catalog_entry_named("cpu_3x3_c64_56");
+        assert_eq!(
+            planes_of(&first_served(&hw, &problem), &problem),
+            AcrossCounts {
+                row_count: 14,
+                across_count: 2
+            }
+        );
+    }
+
+    fn first_served(hw: &Hardware, problem: &ConvProblem) -> PlaneWindowConvBlueprint {
+        PlaneWindowConvRoutine::prepare_first_served(hw, problem)
+            .expect("a setting serves the problem")
+            .0
+    }
+
+    /// The order of the planes of a cube of the prepared launch.
+    fn plane_order_of(blueprint: &PlaneWindowConvBlueprint) -> PlaneOrder {
+        (blueprint
+            .placement
+            .partitioning
+            .tile_partitioning()
+            .levels()
+            .iter())
+        .find_map(|level| level.plane_order())
+        .expect("the plane window routine launches planes")
+        .clone()
+    }
+
+    /// The planes a cube of the prepared launch lays along the rows and the across dimension.
+    fn planes_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> AcrossCounts {
+        let roles = problem.roles();
+        let order = plane_order_of(blueprint);
+        AcrossCounts {
+            row_count: order.block_along(roles.dimensions().m),
+            across_count: (roles.free.across).map_or(1, |across| order.block_along(across)),
+        }
+    }
+
+    /// The units a cube of the prepared launch holds, which take the launch's tiles in turns: one-unit
+    /// planes, each holding one tile of a box of one.
+    fn units_of(blueprint: &PlaneWindowConvBlueprint, problem: &ConvProblem) -> usize {
+        let order = plane_order_of(blueprint);
+        for dimension in problem.roles().plane_dimensions() {
+            assert_eq!(order.block_along(dimension), 1, "{dimension:?}");
+        }
+        order.planes_per_cube()
+    }
+
+    /// A device whose plane width is a range lists no cube staged setting, and the plane window
+    /// routine still serves it.
+    #[test]
+    fn the_plane_window_routine_serves_a_ranged_plane_width() {
+        let mut hw = nvidia();
+        let device = devices::topology(&mut hw);
+        (device.plane_size_min, device.plane_size_max) = (32, 64);
+        assert!(
+            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&dense())).is_ok()
+        );
+    }
+
+    /// An element the device has no matrix instruction for is served by the plane window routine.
+    #[test]
+    fn the_plane_window_routine_serves_an_f32_problem_without_f32_instructions() {
+        let problem = Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        };
+        assert!(
+            PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &ConvProblem::from(&problem))
+                .is_ok()
+        );
+    }
+
+    /// A depthwise forward needs no matrix instruction either.
+    #[test]
+    fn the_plane_window_routine_serves_a_depthwise_forward_without_f32_instructions() {
+        let problem = depthwise(ConvBias::Absent);
+        assert!(PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &problem).is_ok());
+    }
+
+    /// The planes are bounded on the rows, the columns, the dimension across and the outer ones, in
+    /// that order.
+    #[test]
+    fn a_plane_window_blueprint_bounds_its_plane_dimensions() {
+        let problem = on(ConvolutionOperation::Forward);
+        let (blueprint, _) =
+            PlaneWindowConvRoutine::prepare_first_served(&nvidia(), &problem).expect("it serves");
+        let spatial = |dim| ConvDimension::Out(dim).as_dimension();
+        assert_eq!(blueprint.bounded, [spatial(1), CO, spatial(0), B]);
     }
 }

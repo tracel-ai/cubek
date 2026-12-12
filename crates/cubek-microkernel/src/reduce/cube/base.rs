@@ -48,8 +48,9 @@ impl CubeStagedReduceMicrokernel {
     }
 
     /// This microkernel with each plane's units across as many lines of rows, `width` wide, as
-    /// one memory transaction of `hw` holds, where its lines run across the reduced dimension and
-    /// `rows` rows there are; one line of rows where its lines run along it.
+    /// one memory transaction of `hw` holds and `hw`'s shared-memory budget fits, where its lines
+    /// run across the reduced dimension and `rows` rows there are; one line of rows where its
+    /// lines run along it.
     ///
     /// # Assumptions
     ///
@@ -59,8 +60,16 @@ impl CubeStagedReduceMicrokernel {
     ///
     /// Where its Assumption is broken.
     pub fn across_rows(self, hw: &Hardware, width: usize, rows: usize) -> Self {
+        let mut lines_across =
+            lines_across(hw, &self.item, width, rows.div_ceil(width), self.lanes);
+        let budget = hw.shared_memory_budget();
+        while lines_across > 1
+            && staged_bytes(self.item, self.planes * lines_across, width) > budget
+        {
+            lines_across /= 2;
+        }
         Self {
-            lines_across: lines_across(hw, &self.item, width, rows.div_ceil(width), self.lanes),
+            lines_across,
             ..self
         }
     }
@@ -552,5 +561,26 @@ mod tests {
             lane_slot_count: 32,
         };
         assert_eq!(settings.to_string(), "planes=4 lane_slots=32");
+    }
+
+    #[test]
+    fn across_rows_caps_lines_to_shared_memory_budget() {
+        const LANE_COUNT: usize = 32;
+        const PLANE_COUNT: usize = 4;
+        const LANE_SLOT_COUNT: usize = 64;
+        const LINE_LANE_COUNT: usize = 1;
+        const ROW_COUNT: usize = 64;
+        let hw = devices::m2_pro();
+        let across = ReduceWorkItem {
+            lines_along: BATCH,
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 64 })
+        };
+        let cube =
+            CubeStagedReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT)
+                .across_rows(&hw, LINE_LANE_COUNT, ROW_COUNT);
+        assert!(
+            cube.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT) <= hw.shared_memory_budget()
+        );
+        assert!(cube.lines_across() > 1);
     }
 }

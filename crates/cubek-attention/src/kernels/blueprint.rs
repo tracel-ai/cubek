@@ -25,6 +25,9 @@ pub struct AttentionBlueprint<M, SM = ()> {
     pub widths: AttentionOperands<usize>,
     /// How the routine lays out the shared memory its walk holds; `()` for one that holds none.
     pub shared_memory: SM,
+    /// Whether packed-query `(B, Q)` tiles are collapsed onto a compact tile axis with in-kernel
+    /// routing.
+    pub compact_packed_queries: bool,
 }
 
 impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
@@ -87,6 +90,7 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             partitioning,
             widths,
             shared_memory,
+            compact_packed_queries: false,
         }
     }
 }

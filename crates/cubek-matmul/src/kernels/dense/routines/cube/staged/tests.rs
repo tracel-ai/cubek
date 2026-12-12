@@ -31,7 +31,7 @@ mod base {
         MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
         MatmulWorkItem,
     };
-    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::stored::{Operand, OuterScaleSpread, Packing};
     use cubek_std::layout::tile_order::{TileOrder, TileWords};
     use cubek_std::layout::{BindingOrder, tile_order};
     use cubek_std::matmul_dimensions::{K, M, N};
@@ -216,6 +216,47 @@ mod base {
         assert_eq!(large_grid.shared_memory - small_grid.shared_memory, stage);
     }
 
+    /// Over a stack whose outer scales are one a row of each slab, every packed setting that
+    /// prepares more than one stage in flight under per-row scales declines, and every other
+    /// prepares or declines as it does there.
+    #[test]
+    fn a_ring_declines_a_stack_scaled_by_slab_row() {
+        let hw = offering(devices::strix_halo());
+        let settings = [
+            CubeStagedMatmulRoutine.packed_settings(&hw),
+            CubeStagedMatmulRoutine.packed_group_settings(),
+        ]
+        .concat();
+        let prepared = |spread| {
+            prepared_by::<CubeStagedMatmulRoutine>(
+                &hw,
+                &MatmulRoutineProblem::routed_over_row_scaled_stack(spread),
+                settings.clone(),
+            )
+        };
+        let by_slab_row = prepared(OuterScaleSpread::PerSlabRow);
+        let by_row = prepared(OuterScaleSpread::PerRow);
+        let ring = |row: &Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>| {
+            row.as_ref()
+                .is_ok_and(|(blueprint, _)| blueprint.microkernel.pipelining.stage_count() > 1)
+        };
+        for ((name, slab_row), (_, row)) in by_slab_row.iter().zip(&by_row) {
+            let expected = match ring(row) {
+                true => Some(&CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING),
+                false => row.as_ref().err(),
+            };
+            assert_eq!(slab_row.as_ref().err(), expected, "{name}");
+        }
+        assert!(
+            by_row.iter().any(|(_, row)| ring(row)),
+            "no ring among the packed settings"
+        );
+        assert!(
+            by_slab_row.iter().any(|(_, slab_row)| slab_row.is_ok()),
+            "no packed setting serves a stack scaled by slab row"
+        );
+    }
+
     /// A setting settles to one launch at an anchored row count and at a row count the key
     /// anchors to it: the tuner ranks a candidate on the first and launches it on the second, so
     /// what one cube holds, its shape, its ring and its fill are the same for both, and so is a
@@ -233,6 +274,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(rhs), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         };
         let ranked = |problem: &MatmulRoutineProblem,
                       settings: &CubeStagedMatmulRoutineSettings| {
@@ -547,6 +589,7 @@ mod base {
             elem: F16,
             lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
             rhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
         })
     }
 
@@ -1882,12 +1925,10 @@ mod base {
         }
     }
 
-    /// NVFP4 laid block by block keeps its scales in tiles across its rows, which the units copying
-    /// the block-scaled instruction's scale words do not bind them from: every setting that would
-    /// have them copy words declines it, rather than read another row's scales. Only the TMA engine
-    /// lands words in tiles, and it lands no tile laid block by block.
+    /// `MatmulRoutineProblem::block_scales_for` declines multi-row tiled scales (`BlockByBlock`)
+    /// off TMA so copy-engine / unit staging never corrupts scales.
     #[test]
-    fn scale_words_are_declined_over_scales_in_tiles() {
+    fn scale_words_are_declined_over_block_by_block_scales_in_tiles() {
         use crate::kernels::MATMUL_SCALE_WORDS_IN_TILES;
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
@@ -1912,24 +1953,71 @@ mod base {
         let problem =
             MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
         assert_eq!(
-            problem.check_block_scales(BlockScales::Words, false),
+            problem.block_scales_for(BlockScales::Words, false),
             Err(MATMUL_SCALE_WORDS_IN_TILES)
         );
-        assert_eq!(problem.check_block_scales(BlockScales::Words, true), Ok(()));
-        assert_eq!(
-            problem.check_block_scales(BlockScales::Fields, false),
-            Ok(())
-        );
-        let declines: Vec<_> = block_scaled_prepared(&hw, &problem)
-            .into_iter()
-            .map(|(_, prepared)| prepared)
-            .collect();
-        assert!(declines.iter().all(Result::is_err));
+        assert!(problem.block_scales_for(BlockScales::Fields, false).is_ok());
+        assert!(problem.block_scales_for(BlockScales::Words, true).is_ok());
+        let mut no_tma = hw.clone();
+        std::sync::Arc::make_mut(&mut no_tma.properties)
+            .features
+            .tma
+            .clear();
         assert!(
-            declines
-                .iter()
-                .any(|decline| decline.as_ref().err() == Some(&MATMUL_SCALE_WORDS_IN_TILES)),
-            "a setting taking scale words declines them in tiles"
+            CubeStagedMatmulRoutine
+                .block_scaled_settings(&hw)
+                .into_iter()
+                .all(|settings| {
+                    CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err()
+                        == Some(MATMUL_SCALE_WORDS_IN_TILES)
+                }),
+            "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
+        );
+    }
+
+    /// Single-row tiled scales (`RowByRow`) bind as `BlockScales::Fields` off TMA so
+    /// `planes_along_k > 1` settings prepare cleanly.
+    #[test]
+    fn row_by_row_tiled_scales_prepare_off_tma_as_fields() {
+        use cubek_std::NVFP4_FORM;
+        use cubek_std::layout::stored::BlockScales;
+        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+        let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 row-by-row tile order");
+        let mut row_rhs = row_inputs.rhs.expect("the weight is packed");
+        row_rhs.operand = row_rhs
+            .operand
+            .in_tile_order(row_order, N, 4)
+            .expect("row-by-row tile order is read");
+        row_inputs.rhs = Some(row_rhs);
+        let row_problem = MatmulRoutineProblem::packed(
+            8,
+            5120,
+            4096,
+            ElemType::Float(FloatKind::BF16),
+            row_inputs,
+        );
+        assert_eq!(
+            row_problem
+                .block_scales_for(BlockScales::Words, false)
+                .map(|s| (s.lhs, s.rhs)),
+            Ok((BlockScales::Words, BlockScales::Fields))
+        );
+        let planes_k_prepared: Vec<_> = block_scaled_prepared(&rtx, &row_problem)
+            .into_iter()
+            .filter(|(_, prepared)| {
+                prepared
+                    .as_ref()
+                    .is_ok_and(|(bp, _)| bp.microkernel.planes_along_k.get() > 1)
+            })
+            .collect();
+        assert!(
+            !planes_k_prepared.is_empty(),
+            "RowByRow tiled NVFP4 should prepare planes_along_k > 1 settings via copy-engine fields"
         );
     }
 

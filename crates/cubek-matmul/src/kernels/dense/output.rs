@@ -32,6 +32,9 @@ pub trait MatmulLanding {
 
     /// The roles the weight's columns hold, as the product landing here reads them.
     fn roles(&self) -> ColumnRoles;
+
+    /// Bytes the output view starts past its buffer's own start, or `0` for a sink.
+    fn start_bytes(&self) -> u64;
 }
 
 /// Where a routine's dispatch writes a product, as a launch that stores its boxes through the TMA
@@ -62,6 +65,10 @@ impl MatmulLanding for MatmulOutputBuffer {
     fn roles(&self) -> ColumnRoles {
         ColumnRoles::Single
     }
+
+    fn start_bytes(&self) -> u64 {
+        self.bound.start_bytes()
+    }
 }
 
 impl MatmulOutput for Geometry {
@@ -84,6 +91,10 @@ impl MatmulLanding for Geometry {
     fn roles(&self) -> ColumnRoles {
         ColumnRoles::Single
     }
+
+    fn start_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// The output of a product whose cubes hand each Region of it, drained whole into shared memory,
@@ -93,8 +104,13 @@ impl MatmulLanding for Geometry {
 /// ([`dispatch_into_region`](crate::kernels::CubeStagedTmaStoredMatmulRoutine::dispatch_into_region)).
 #[derive(Debug, Clone)]
 pub struct MatmulRegionOutput {
-    /// What the destination writes: the product's rows by one role's columns.
-    pub half: PlainTensor,
+    /// What the destination writes: the product's rows by one role's columns, when bound as a
+    /// float tile tensor. `None` when the destination writes directly to its own packed buffers.
+    pub half: Option<PlainTensor>,
+    /// Shape `[rows, columns_per_role]` of the destination's logical output.
+    pub shape: [usize; 2],
+    /// Element in which each cube drains its Region into shared memory.
+    pub elem: ElemType,
     /// The roles the weight's columns hold.
     pub roles: ColumnRoles,
 }
@@ -105,23 +121,32 @@ impl MatmulLanding for MatmulRegionOutput {
     const DESTINATION: MatmulDestination = MatmulDestination::Buffer;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        MatmulRoutineProblem::new(lhs, rhs, &self.half)
+        match &self.half {
+            Some(half) => MatmulRoutineProblem::new(lhs, rhs, half),
+            None => MatmulRoutineProblem::region_unbound(lhs, rhs, self.shape, self.elem),
+        }
+        .in_roles(self.roles)
     }
 
     fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
-        self.half.elem
+        self.elem
     }
 
     fn roles(&self) -> ColumnRoles {
         self.roles
     }
+
+    fn start_bytes(&self) -> u64 {
+        self.half.as_ref().map_or(0, PlainTensor::start_bytes)
+    }
 }
 
 /// What a destination of whole Regions is built from, bound under the product's launcher: the
-/// product's spec and layout, which no store writes, and the half the destination writes.
+/// product's spec and layout, which no store writes, and the half the destination writes (when
+/// bound as a float tile tensor).
 pub struct MatmulRegionBinding {
     /// The product over its rows, its roles and one role's columns, one cell a line.
     pub product: Unbound,
-    /// The half, at the launch's output width.
-    pub half: TileTensorLaunch,
+    /// The half, at the launch's output width, or `None` when unbound.
+    pub half: Option<TileTensorLaunch>,
 }

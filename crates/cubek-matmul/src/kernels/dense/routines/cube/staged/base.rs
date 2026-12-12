@@ -28,6 +28,7 @@ use cubek_microkernel::matmul::cube::{
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
+use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
@@ -152,6 +153,7 @@ impl<'a> CubeStagedPlacement<'a> {
         picked: Option<CubeStagedMicrokernel>,
         taker: CubeStagedBoxTaker,
     ) -> Result<Self, Decline> {
+        problem.check_outer_scales()?;
         let view = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
         let microkernel = match picked {
@@ -266,115 +268,15 @@ impl<'a> CubeStagedPlacement<'a> {
     /// a box lands each stage as its instruction reads it, in the roles the weight is laid in
     /// ([`CubeStagedTmaDecline`]), the operands are read through no index, no input's rows are
     /// one element wide, and the tile would move every input it binds as a plain buffer by the
-    /// TMA engine too ([`tile_engine`](Self::tile_engine)).
+    /// TMA engine too ([`tile_engine`]).
     pub(crate) fn check_tma_fill(&self, hw: &Hardware) -> Result<(), Decline> {
-        let microkernel = self.microkernel();
-        CopyEngine::Tma.runs_on(&hw.properties)?;
-        let orders = microkernel.plane.orders;
-        let laid = self
-            .problem
-            .inputs
-            .rhs
-            .operand
-            .tile_order()
-            .map_or(ColumnRoles::Single, TileOrder::roles);
-        let columns = self.problem.n * self.problem.roles.count();
-        if let Some(decline) = CubeStagedTmaDecline::new(
+        check_tma_fill(
+            hw,
+            self.problem,
             &self.contracted,
-            &self.problem.buffers(orders),
             &self.cube_space,
-            microkernel,
-            (laid, columns),
-        ) {
-            return Err(decline.into());
-        }
-        if self.problem.index.is_some() {
-            return Err(MATMUL_INDEX_UNREAD_BY_TMA);
-        }
-        let one_element_rows = MatmulOperand::INPUTS.into_iter().any(|operand| {
-            self.problem
-                .rows_one_element_wide(operand, orders.get(operand))
-        });
-        if one_element_rows {
-            return Err(MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA);
-        }
-        let unlanded = MatmulOperand::INPUTS
-            .into_iter()
-            .filter(|&operand| self.plain_binding(operand))
-            .any(|operand| self.tile_engine(hw, operand) != CopyEngine::Tma);
-        match unlanded {
-            true => Err(MATMUL_TILE_LANDS_NO_TMA_BOX),
-            false => Ok(()),
-        }
-    }
-
-    /// The engine the tile moves `operand` into its stage with on `hw`, bound as a tensor map
-    /// over its buffer as the launch binds it ([`Hardware::stage_engine`]): the one place the
-    /// launch's choice of the TMA engine asks the tile's.
-    pub(crate) fn tile_engine(&self, hw: &Hardware, operand: MatmulOperand) -> CopyEngine {
-        let (source, destination) = self.tma_move(operand);
-        hw.stage_engine(&source, &destination)
-    }
-
-    /// What the tile reads of `operand`'s move into its stage to choose the engine that makes it,
-    /// bound as a tensor map over its buffer, one element a line, as
-    /// [`CubeStagedFill::vectorize`] binds it.
-    fn tma_move(&self, operand: MatmulOperand) -> (MoveSource, MoveDestination) {
-        let microkernel = self.microkernel();
-        let orders = microkernel.plane.orders;
-        let element = self.contracted.elements.get(operand);
-        let bits = element.size_bits().max(1);
-        let buffers = self.problem.buffers(orders);
-        let aligned = buffers
-            .alignments
-            .get(operand)
-            .admits((TMA_ALIGNMENT_BYTES * 8 / bits).max(1));
-        let alignment_bytes = match aligned {
-            true => TMA_ALIGNMENT_BYTES,
-            false => bits.div_ceil(8),
-        };
-        let stored_tiles = buffers
-            .stored_tiles
-            .get(operand)
-            .map(|tile| vec![(K, tile.columns)])
-            .unwrap_or_default();
-        let source = MoveSource {
-            memory: MemoryKind::Global,
-            fill: MoveFill::AsStored,
-            line_bits: bits,
-            edge: None,
-            lies_in_order: true,
-            tensor_map: Some(TensorMapFacts {
-                batched: self.cube_space.batched,
-                inner_contiguous: true,
-                start_alignment_bytes: alignment_bytes,
-                row_stride_bytes: alignment_bytes,
-                stored_tiles,
-            }),
-        };
-        let destination = MoveDestination {
-            memory: MemoryKind::Shared,
-            space: microkernel
-                .stage(&self.cube_space)
-                .operand_space(operand, orders),
-            line_bits: bits,
-            element,
-        };
-        (source, destination)
-    }
-
-    /// Whether `operand` is bound as a plain buffer, which the tile's facts of a tensor map
-    /// describe: a float product's input, stored in no tiles. A packed or tiled input lands
-    /// through descriptors over its tiles, which only the launch builds.
-    fn plain_binding(&self, operand: MatmulOperand) -> bool {
-        let orders = self.microkernel().plane.orders;
-        self.contracted.blocks.is_none()
-            && self
-                .problem
-                .buffers(orders)
-                .stored_tiles
-                .get(operand)
-                .is_none()
+            self.microkernel(),
+        )
     }
 
     /// Its launch: launched beside the planes its fill sets aside, on a grid of the box's cubes,
@@ -393,10 +295,8 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
-        problem.check_block_scales(
-            microkernel.block_scales(),
-            microkernel.fill.engine == CopyEngine::Tma,
-        )?;
+        let block_scales =
+            problem.block_scales_for(microkernel.block_scales(), microkernel.fills_by_tma())?;
         let inside = microkernel.launch_tiling_in(cube_space.roles());
         let partitioning = view.partitioning(
             inside.clone(),
@@ -420,13 +320,130 @@ impl<'a> CubeStagedPlacement<'a> {
             shared_memory: resolved.shared_memory_bytes,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        if problem.has_slab_row_scales() && microkernel.pipelining.stage_count() > 1 {
+            return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
+        }
         let storage = resolved.storage;
         let blueprint = match item.blocks {
             None => float_blueprint(hw, problem, microkernel, partitioning, storage),
-            Some(_) => blueprint_in_blocks(hw, problem, &item, microkernel, partitioning, storage),
+            Some(_) => blueprint_in_blocks(
+                hw,
+                problem,
+                &item,
+                microkernel,
+                partitioning,
+                block_scales,
+                storage,
+            ),
         };
         Ok((blueprint, grid))
     }
+}
+
+/// Whether the TMA engine can fill `microkernel`'s stages over `problem` in `cube_space`: shared
+/// by cube staged and hypercube last-arrival routines.
+pub(crate) fn check_tma_fill(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    contracted: &MatmulWorkItem,
+    cube_space: &MatmulCubeSpace,
+    microkernel: &CubeStagedMicrokernel,
+) -> Result<(), Decline> {
+    CopyEngine::Tma.runs_on(&hw.properties)?;
+    let orders = microkernel.plane.orders;
+    let laid = problem
+        .inputs
+        .rhs
+        .operand
+        .tile_order()
+        .map_or(ColumnRoles::Single, TileOrder::roles);
+    let columns = problem.n * problem.roles.count();
+    if let Some(decline) = CubeStagedTmaDecline::new(
+        contracted,
+        &problem.buffers(orders),
+        cube_space,
+        microkernel,
+        (laid, columns),
+    ) {
+        return Err(decline.into());
+    }
+    if problem.index.is_some() {
+        return Err(MATMUL_INDEX_UNREAD_BY_TMA);
+    }
+    let one_element_rows = MatmulOperand::INPUTS
+        .into_iter()
+        .any(|operand| problem.rows_one_element_wide(operand, orders.get(operand)));
+    if one_element_rows {
+        return Err(MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA);
+    }
+    let unlanded = MatmulOperand::INPUTS
+        .into_iter()
+        .filter(|&operand| plain_binding(problem, contracted, orders, operand))
+        .any(|operand| {
+            tile_engine(hw, problem, contracted, cube_space, microkernel, operand)
+                != CopyEngine::Tma
+        });
+    match unlanded {
+        true => Err(MATMUL_TILE_LANDS_NO_TMA_BOX),
+        false => Ok(()),
+    }
+}
+
+fn plain_binding(
+    problem: &MatmulRoutineProblem,
+    contracted: &MatmulWorkItem,
+    orders: MatmulOperands<BindingOrder>,
+    operand: MatmulOperand,
+) -> bool {
+    contracted.blocks.is_none() && problem.buffers(orders).stored_tiles.get(operand).is_none()
+}
+
+fn tile_engine(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    contracted: &MatmulWorkItem,
+    cube_space: &MatmulCubeSpace,
+    microkernel: &CubeStagedMicrokernel,
+    operand: MatmulOperand,
+) -> CopyEngine {
+    let orders = microkernel.plane.orders;
+    let element = contracted.elements.get(operand);
+    let bits = element.size_bits().max(1);
+    let buffers = problem.buffers(orders);
+    let aligned = buffers
+        .alignments
+        .get(operand)
+        .admits((TMA_ALIGNMENT_BYTES * 8 / bits).max(1));
+    let alignment_bytes = match aligned {
+        true => TMA_ALIGNMENT_BYTES,
+        false => bits.div_ceil(8),
+    };
+    let stored_tiles = buffers
+        .stored_tiles
+        .get(operand)
+        .map(|tile| vec![(K, tile.columns)])
+        .unwrap_or_default();
+    let source = MoveSource {
+        memory: MemoryKind::Global,
+        fill: MoveFill::AsStored,
+        line_bits: bits,
+        edge: None,
+        lies_in_order: true,
+        tensor_map: Some(TensorMapFacts {
+            batched: cube_space.batched,
+            inner_contiguous: true,
+            start_alignment_bytes: alignment_bytes,
+            row_stride_bytes: alignment_bytes,
+            stored_tiles,
+        }),
+    };
+    let destination = MoveDestination {
+        memory: MemoryKind::Shared,
+        space: microkernel.stage(cube_space).operand_space(operand, orders),
+        line_bits: bits,
+        element,
+    };
+    hw.stage_engine(&source, &destination)
 }
 
 /// Whether the TMA engine can store `microkernel`'s box of `problem`, stated as `contracted`, in
@@ -562,26 +579,47 @@ pub(crate) fn bind_tma_inputs<Out: MatmulLanding>(
     launcher: &Launcher,
     blueprint: &CubeStagedMatmulRoutineBlueprint,
 ) -> Result<Option<(TileTensorLaunch, TileTensorLaunch)>, Decline> {
-    let stage = blueprint.partitioning.stage();
-    let inputs = match blueprint.microkernel.fill.engine {
+    bind_tma_inputs_for(
+        tensors,
+        launcher,
+        &blueprint.microkernel,
+        &blueprint.partitioning,
+        &blueprint.shared_memory,
+        blueprint.widths,
+    )
+}
+
+/// The tensor maps the TMA engine fills `microkernel`'s stages from, bound under `launcher`,
+/// where the fill's engine is the TMA engine; shared by cube staged and hypercube last-arrival
+/// routines.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where a descriptor finds false what `prepare` claimed of the stage.
+pub(crate) fn bind_tma_inputs_for<Out: MatmulLanding>(
+    tensors: &MatmulTensors<Out>,
+    launcher: &Launcher,
+    microkernel: &CubeStagedMicrokernel,
+    partitioning: &MatmulPartitioning,
+    storage: &StageStorage,
+    widths: MatmulOperands<usize>,
+) -> Result<Option<(TileTensorLaunch, TileTensorLaunch)>, Decline> {
+    let stage = partitioning.stage();
+    let inputs = match microkernel.fill.engine {
         CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => None,
         // A packed product's inputs through descriptors over its block-split space.
         CopyEngine::Tma if tensors.work_item().blocks.is_some() => {
             Some(tensors.tma_packed_operands(
                 launcher,
                 &stage,
-                &blueprint.shared_memory,
-                blueprint.microkernel.plane.orders,
-                blueprint.widths,
-                blueprint.microkernel.block_scales(),
-                blueprint.microkernel.planned_space(),
+                storage,
+                microkernel.plane.orders,
+                widths,
+                microkernel.block_scales(),
+                microkernel.planned_space(),
             )?)
         }
-        CopyEngine::Tma => Some(tensors.tma_operands(
-            &stage,
-            &blueprint.shared_memory,
-            blueprint.microkernel.plane.orders,
-        )?),
+        CopyEngine::Tma => Some(tensors.tma_operands(&stage, storage, microkernel.plane.orders)?),
     };
     Ok(inputs)
 }
@@ -778,11 +816,13 @@ fn blueprint_in_blocks(
     item: &MatmulWorkItem,
     microkernel: CubeStagedMicrokernel,
     partitioning: MatmulPartitioning,
+    block_scales: MatmulOperands<BlockScales>,
     storage: StageStorage,
 ) -> CubeStagedMatmulRoutineBlueprint {
     let widths = widths_in_blocks(hw, problem, item, &microkernel, &partitioning, &storage);
     MatmulBlueprint {
         widths,
+        block_scales,
         microkernel,
         partitioning,
         shared_memory: storage,

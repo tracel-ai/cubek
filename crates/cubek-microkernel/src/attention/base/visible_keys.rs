@@ -150,11 +150,23 @@ impl VisibleKeys {
     /// The biases a walk over `region`'s keys sums its steps' scores with, over `partitioning`'s
     /// heads, queries and keys ([`StepBias`]): none on a step whose every key every query of
     /// `region` sees, the visibility's on any other.
+    ///
+    /// # Assumptions
+    ///
+    /// `partitioning` spans `[G, Q, S]` and `region` spans `Q`.
+    ///
+    /// # Guarantees
+    ///
+    /// Sets `unmasked` to `Some` iff neither a window nor a mask hides keys, and sets
+    /// `seen_by_all` to `0` whenever `unmasked` is `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `partitioning` does not span `[G, Q, S]`.
     pub fn step_bias<E: Numeric>(&self, partitioning: &Partitioning, region: &Region) -> StepBias {
         StepBias {
             masked: self.bias::<E>(partitioning),
-            unmasked: Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
-                .tile_in::<E>(partitioning),
+            unmasked: self.unmasked_bias::<E>(partitioning),
             seen_by_all: self.seen_by_all(region),
         }
     }
@@ -162,12 +174,21 @@ impl VisibleKeys {
     /// Keys from the first that every query of `region` sees: the attended keys, under a causal
     /// visibility those before the first query's own position too. None under a window or a mask,
     /// which hide keys a count from the first does not say.
+    ///
+    /// # Assumptions
+    ///
+    /// `region` spans `Q`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `0` when a window or mask is present; otherwise returns at most `self.attended`.
     pub fn seen_by_all(&self, region: &Region) -> usize {
         // Query `q` sees key `s` where `s + queries ≤ q + queries_end`: the region's first query
         // sees below its reach.
         let reach = region.origin(Q) + 1 + self.queries_end as usize;
         let mut seen = self.seen_below(reach);
-        if comptime!(self.visibility.window().is_some() || self.mask.is_some()) {
+        let has_unmasked = self.has_unmasked();
+        if comptime!(!has_unmasked) {
             seen = 0;
         }
         seen
@@ -230,6 +251,24 @@ impl VisibleKeys {
 
 #[cube]
 impl VisibleKeys {
+    /// Whether any step can be unmasked: true when neither a window nor a mask hides keys.
+    fn has_unmasked(&self) -> comptime_type!(bool) {
+        comptime!(self.visibility.window().is_none() && self.mask.is_none())
+    }
+
+    /// Zero bias tile for unmasked steps when any step can be unmasked, else none.
+    fn unmasked_bias<E: Numeric>(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
+        let has_unmasked = self.has_unmasked();
+        if comptime!(has_unmasked) {
+            ComptimeOption::new_Some(
+                Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
+                    .tile_in::<E>(partitioning),
+            )
+        } else {
+            ComptimeOption::new_None()
+        }
+    }
+
     /// Count of `keys_per_step`-wide key steps visible to the last of the first `region_queries`
     /// queries of `region`.
     fn visible_steps(
@@ -358,20 +397,39 @@ impl Reads for VisibleKeysExpand {
 /// over the raw scores, scaled once a row, and each cell's exponential one multiply-add. Any other
 /// with `masked`, the visibility's, read at each cell. The unmasked steps of a walk in key order
 /// come first ([`unmasked_steps`](Self::unmasked_steps)).
+///
+/// # Assumptions
+///
+/// `masked`, and `unmasked` when present, span `[G, Q, S]`.
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,
-    pub unmasked: Tile,
+    /// Zero bias for steps every query of the walk's region sees whole; absent under a window or a
+    /// mask, which hide keys a count from the first does not say.
+    pub unmasked: ComptimeOption<Tile>,
     pub seen_by_all: usize,
 }
 
 #[cube]
 impl StepBias {
     /// Both biases windowed to `region`.
+    ///
+    /// # Assumptions
+    ///
+    /// `region`'s path covers the placement depth of `self.masked` (and `self.unmasked` when
+    /// present).
+    ///
+    /// # Guarantees
+    ///
+    /// Preserves `seen_by_all` and the presence of `unmasked`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region`'s path does not cover the bias tiles' placement depth.
     pub fn at(&self, region: &Region) -> StepBias {
         StepBias {
             masked: self.masked.at(region),
-            unmasked: self.unmasked.at(region),
+            unmasked: StepBias::window_unmasked(&self.unmasked, region),
             seen_by_all: self.seen_by_all,
         }
     }
@@ -380,6 +438,15 @@ impl StepBias {
     /// sharing its box with `in_turns - 1` others takes them, those every query sees whole: the
     /// steps a walk takes with the unmasked bias. A run's steps rise and only the last of a box
     /// are masked, so they come first.
+    ///
+    /// # Assumptions
+    ///
+    /// `keys > 0` and `in_turns > 0`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `0` when `unmasked` is absent; otherwise returns a count in `0..=steps` whose
+    /// leading global steps lie within `0..self.seen_by_all`.
     pub fn unmasked_steps(
         &self,
         first: usize,
@@ -387,6 +454,9 @@ impl StepBias {
         #[comptime] keys: usize,
         #[comptime] in_turns: usize,
     ) -> usize {
+        if comptime!(self.unmasked.is_none()) {
+            return 0usize.runtime();
+        }
         let seen = self.seen_by_all / keys;
         let mut unmasked = 0usize;
         if seen > first {
@@ -394,5 +464,16 @@ impl StepBias {
         }
 
         unmasked
+    }
+}
+
+#[cube]
+impl StepBias {
+    fn window_unmasked(unmasked: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
+        #[comptime]
+        match unmasked {
+            ComptimeOption::Some(unmasked) => ComptimeOption::new_Some(unmasked.at(region)),
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
     }
 }
