@@ -53,6 +53,33 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     ));
 }
 
+/// A transposed q8/q4 packed rhs whose `k` is one block (`k = 32`): one and three rows answer,
+/// and seventeen either answers or declines by routine state, never a panic from a zero walk.
+#[test]
+fn a_transposed_single_block_q8_or_q4_weight_answers_or_declines() {
+    let products: Vec<_> = [PackedFormat::Q8, PackedFormat::Q4]
+        .into_iter()
+        .flat_map(|format| {
+            [1, 3, 17].into_iter().map(move |m| {
+                PackedProduct::of(
+                    Stored::Bf16,
+                    Stored::PackedViewedTransposed { format, seed: 11 },
+                )
+                .m(m)
+                .n(32)
+                .k(32)
+            })
+        })
+        .collect();
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check(plane.at(PlaneShuffleMatmulRoutine::packed_settings(), &products));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &products,
+    ));
+}
+
 /// The cube shuffle's split of `K` against an NVFP4 weight, as a decode step runs a projection:
 /// the weight read a scale block at a time, its scales a byte each, every plane of a cube one turn
 /// of `K`, the cubes walking runs of the boxes of columns. One, three and eight rows against
