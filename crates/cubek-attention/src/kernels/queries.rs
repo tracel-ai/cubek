@@ -545,7 +545,7 @@ pub(crate) mod tests {
             blocks: Some(KeyBlocks {
                 table: PlainTensor::from_u32s(&client, &[1, blocks.len()], blocks),
                 position_count: NonZeroUsize::new(LISTED_BLOCK_KEY_COUNT)
-                    .expect("a block holds keys"),
+                    .expect("a block should hold keys"),
             }),
         })
         .paged(PlainTensor::from_u32s(&client, &[1, pages.len()], pages));

@@ -331,10 +331,10 @@ mod tests {
                 ..dense.clone()
             };
             let (dense, dense_grid) = CubeShuffleAttentionRoutine::prepare(&hw, &dense, settings)
-                .expect("the lead prepares on the RTX PRO 6000");
+                .expect("the lead should prepare on the RTX PRO 6000");
             let (packed, packed_grid) =
                 CubeShuffleAttentionRoutine::prepare(&hw, &packed, settings)
-                    .expect("the lead prepares on the RTX PRO 6000");
+                    .expect("the lead should prepare on the RTX PRO 6000");
 
             assert!(packed.compact_packed_queries && !dense.compact_packed_queries);
             assert_eq!(packed.partitioning.stage(), dense.partitioning.stage());
