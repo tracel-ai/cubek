@@ -4,6 +4,9 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::random::plane::PlaneRandomMicrokernel;
 use cubek_microkernel::random::{Distribution, Seeds};
 
+/// The launch argument of `D`'s parameters.
+type Args<D> = <D as Distribution>::Args;
+
 /// Every plane of the launch, filling its run of the output with draws of `D`.
 ///
 /// - `out`: the output, every dim of it projected onto its values.
@@ -19,7 +22,7 @@ use cubek_microkernel::random::{Distribution, Seeds};
 pub fn plane_random_kernel<D: Distribution, E: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    args: D,
+    args: Args<D>,
     seeds: Seeds,
     #[comptime] microkernel: PlaneRandomMicrokernel,
     #[define(E)] _element: ElemType,

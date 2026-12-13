@@ -15,16 +15,25 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlaneRandomRoutine;
 
-/// How many planes a cube holds.
+/// Values a lane writes by default: enough draws to hide the generator's latency.
+const DEFAULT_VALUES_PER_LANE: usize = 128;
+
+/// How many planes a cube holds, and how many values each lane writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRandomRoutineSettings {
     pub microkernel: PlaneRandomMicrokernelSettings,
     pub planes: usize,
+    /// Values one lane writes over its plane's run, rounded up to whole draws.
+    pub values_per_lane: usize,
 }
 
 impl core::fmt::Display for PlaneRandomRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} planes={}", self.microkernel, self.planes)
+        write!(
+            f,
+            "{} planes={} values-per-lane={}",
+            self.microkernel, self.planes, self.values_per_lane
+        )
     }
 }
 
@@ -46,7 +55,7 @@ impl Routine for PlaneRandomRoutine {
 
     /// Eight planes a cube by default, then four and sixteen, of those a cube of the device
     /// holds; the fullest cube it holds where it holds none of them, as a CPU runtime of few
-    /// cores, where a plane is one unit.
+    /// cores, where a plane is one unit. 128 values a lane.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let fit = hw.full_cube_planes();
         let held: Vec<usize> = [8, 4, 16]
@@ -62,6 +71,7 @@ impl Routine for PlaneRandomRoutine {
                     .map(move |&planes| PlaneRandomRoutineSettings {
                         microkernel,
                         planes,
+                        values_per_lane: DEFAULT_VALUES_PER_LANE,
                     })
             })
             .collect()
@@ -88,7 +98,6 @@ impl Routine for PlaneRandomRoutine {
         let lanes = hw.dispatch_plane_size() as usize;
         let lines_per_draw = problem.lines_per_draw;
         let steps = settings
-            .microkernel
             .values_per_lane
             .div_ceil(width * lines_per_draw)
             .max(1);
@@ -143,7 +152,7 @@ impl RandomRoutine for PlaneRandomRoutine {
         &self,
         tensor: &RandomTensor,
         binding: RandomBinding,
-        args: <D as LaunchArg>::RuntimeArg,
+        args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
         blueprint: PlaneRandomRoutineBlueprint,
         grid: Grid,

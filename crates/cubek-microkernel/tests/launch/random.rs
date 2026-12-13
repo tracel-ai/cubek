@@ -1,5 +1,5 @@
-//! The random microkernels on one work item: one unit's run, or one plane's, its lanes
-//! interleaved, each value drawn into a contiguous output that may end before the run does.
+//! The random microkernels on their work items: units' runs side by side, or one plane's, its
+//! lanes interleaved, each value drawn into a contiguous output that may end before the runs do.
 
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
@@ -14,6 +14,9 @@ use cubek_microkernel::random::{Distribution, Seeds, SeedsLaunch};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
+/// The launch argument of `D`'s parameters.
+type Args<D> = <D as Distribution>::Args;
+
 /// The output's one dimension.
 const VALUES: Dimension = Dimension(0);
 
@@ -26,13 +29,14 @@ pub enum RandomMicrokernel {
     Plane(PlaneRandomMicrokernel),
 }
 
-/// A random microkernel ready to launch on one work item: a run of `run_lines` lines, `width`
-/// values a line, into an output of `output_lines` of them.
+/// A random microkernel ready to launch on `work_items` work items, each a run of `run_lines`
+/// lines, `width` values a line, into an output of `output_lines` of them.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomLaunch {
     pub microkernel: RandomMicrokernel,
+    pub work_items: usize,
     pub run_lines: usize,
-    /// The output's lines: the run's, or fewer where the output's end cuts the run short.
+    /// The output's lines: the runs', or fewer where the output's end cuts the last run short.
     pub output_lines: usize,
     pub width: usize,
     /// Units a plane holds: the lanes of a plane's run.
@@ -42,8 +46,9 @@ pub struct RandomLaunch {
 }
 
 impl RandomLaunch {
-    /// One unit's run of `lines` lines, `width` values a line, at `settings`, of a distribution
-    /// drawing `lines_per_draw` lines at a time, into an output `cut_lines` lines shorter.
+    /// `units` units' runs of `lines` lines each, `width` values a line, at `settings`, of a
+    /// distribution drawing `lines_per_draw` lines at a time, into an output `cut_lines` lines
+    /// shorter: bound unchecked where it cuts none.
     ///
     /// # Errors
     ///
@@ -53,23 +58,24 @@ impl RandomLaunch {
         settings: &UnitRandomMicrokernelSettings,
         [lines, width]: [usize; 2],
         lines_per_draw: usize,
+        units: usize,
         cut_lines: usize,
     ) -> Result<Self, Decline> {
         let microkernel = UnitRandomMicrokernel::best(hw, &(), settings)?;
         Ok(Self {
             microkernel: RandomMicrokernel::Unit(microkernel),
+            work_items: units,
             run_lines: lines,
-            output_lines: lines - cut_lines,
+            output_lines: units * lines - cut_lines,
             width,
             plane_width: hw.dispatch_plane_size() as usize,
             lines_per_draw,
         })
     }
 
-    /// One plane's run at `settings`, `width` values a line, of a distribution drawing
-    /// `lines_per_draw` lines at a time, into an output `cut_lines` lines shorter: as many steps
-    /// as hold `settings.values_per_lane` values a lane, each a row of a line a lane for each line
-    /// of a draw.
+    /// One plane's run of `steps` steps at `settings`, `width` values a line, each step a row of a
+    /// line a lane for each of the `lines_per_draw` lines of a draw, into an output `cut_lines`
+    /// lines shorter.
     ///
     /// # Errors
     ///
@@ -79,17 +85,15 @@ impl RandomLaunch {
         settings: &PlaneRandomMicrokernelSettings,
         width: usize,
         lines_per_draw: usize,
+        steps: usize,
         cut_lines: usize,
     ) -> Result<Self, Decline> {
         let microkernel = PlaneRandomMicrokernel::best(hw, &(), settings)?;
         let plane_width = hw.dispatch_plane_size() as usize;
-        let steps = settings
-            .values_per_lane
-            .div_ceil(width * lines_per_draw)
-            .max(1);
         let run_lines = plane_width * steps * lines_per_draw;
         Ok(Self {
             microkernel: RandomMicrokernel::Plane(microkernel),
+            work_items: 1,
             run_lines,
             output_lines: run_lines - cut_lines,
             width,
@@ -108,7 +112,7 @@ impl RandomLaunch {
         client: &Client,
         out: TensorArg,
         element: ElemType,
-        args: <D as LaunchArg>::RuntimeArg,
+        args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
     ) -> Result<(), Decline> {
         let space = Space::new(&[(VALUES, self.output_lines * self.width)]);
@@ -175,10 +179,10 @@ impl RandomLaunch {
     }
 }
 
-/// The one unit drawing its run.
+/// The units drawing their runs.
 ///
 /// - `out`: the output, its values in a row.
-/// - `partitioning`: the one unit's run.
+/// - `partitioning`: every unit's run.
 /// - `args`: the distribution's parameters.
 /// - `seeds`: the generator's four seeds.
 /// - `microkernel`: what the unit runs.
@@ -190,7 +194,7 @@ impl RandomLaunch {
 fn unit_random_kernel<D: Distribution, E: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    args: D,
+    args: Args<D>,
     seeds: Seeds,
     #[comptime] microkernel: UnitRandomMicrokernel,
     #[define(E)] _element: ElemType,
@@ -219,7 +223,7 @@ fn unit_random_kernel<D: Distribution, E: Numeric>(
 fn plane_random_kernel<D: Distribution, E: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    args: D,
+    args: Args<D>,
     seeds: Seeds,
     #[comptime] microkernel: PlaneRandomMicrokernel,
     #[define(E)] _element: ElemType,

@@ -134,7 +134,7 @@ impl RandomRoutine for UnitRandomRoutine {
         &self,
         tensor: &RandomTensor,
         binding: RandomBinding,
-        args: <D as LaunchArg>::RuntimeArg,
+        args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
         blueprint: UnitRandomRoutineBlueprint,
         grid: Grid,

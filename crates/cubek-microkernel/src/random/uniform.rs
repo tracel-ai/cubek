@@ -1,24 +1,29 @@
 use crate::random::interval::to_unit_interval_closed_open;
-use crate::random::{Distribution, DistributionArgs, PrngState, TranscendentalForm};
+use crate::random::{Distribution, PrngState, TranscendentalForm};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 
-/// Values spread evenly over `[lower_bound, upper_bound)`: each draw rounded to the nearest value
-/// of the output's element, or to the largest one below `upper_bound` where it would round to it.
+/// Values spread evenly over `[lower_bound, upper_bound)` of its [`UniformArgs`], each draw
+/// clamped to the largest value of the output's element below `upper_bound`, then converted as the
+/// device casts: to the nearest value for a float, toward zero for an integer.
 ///
 /// # Assumptions
 ///
 /// - `lower_bound` is below `upper_bound`, and both are finite in the output's element.
-/// - The output's element is an integer, `bool`, `f16`, `bf16`, `tf32`, `flex32`, `f32` or `f64`:
-///   a narrower float rounds a draw clamped on the `f32` grid, which can still reach
-///   `upper_bound`.
+/// - The output's element is an integer, `f16`, `bf16`, `tf32`, `flex32`, `f32` or `f64`: a
+///   narrower float rounds a draw clamped on the `f32` grid, which can still reach `upper_bound`.
 ///
 /// # Guarantees
 ///
-/// - Every value written is below `upper_bound`, and at least the output element's nearest value
-///   to `lower_bound`.
+/// - Every value written is below `upper_bound`.
+/// - Every value written is at least the smaller of `lower_bound` as the element casts it and the
+///   largest value of the element below `upper_bound`.
+#[derive(Debug, Clone, Copy)]
+pub struct Uniform;
+
+/// A uniform draw's parameters.
 #[derive(CubeLaunch, CubeType)]
-pub struct Uniform {
+pub struct UniformArgs {
     pub lower_bound: f32,
     pub upper_bound: f32,
 }
@@ -37,9 +42,11 @@ pub struct UniformParams<N: Size> {
 
 #[cube]
 impl Distribution for Uniform {
+    type Args = UniformArgs;
     type Params<N: Size> = UniformParams<N>;
+    const LINES_PER_DRAW: usize = 1;
 
-    fn params<E: Numeric, N: Size>(args: &Uniform) -> UniformParams<N> {
+    fn params<E: Numeric, N: Size>(args: &UniformArgs) -> UniformParams<N> {
         UniformParams::<N> {
             scale: Vector::new(args.upper_bound - args.lower_bound),
             offset: Vector::new(args.lower_bound),
@@ -60,19 +67,14 @@ impl Distribution for Uniform {
     }
 }
 
-impl DistributionArgs for Uniform {
-    const LINES_PER_DRAW: usize = 1;
-
-    fn args(self) -> UniformLaunch {
-        UniformLaunch::new(self.lower_bound, self.upper_bound)
-    }
-}
-
 /// The sign bit of an `f32`.
 const SIGN_BIT: u32 = 0x8000_0000;
 
-/// Mantissa bits an `f16` holds fewer of than an `f32`.
-const HALF_DROPPED_BITS: u32 = 13;
+/// Mantissa bits a float of ten, as `f16` and `tf32`, holds fewer of than an `f32`.
+const TEN_BIT_MANTISSA_DROPPED_BITS: u32 = 13;
+
+/// Mantissa bits a float of seven, as `bf16`, holds fewer of than an `f32`.
+const SEVEN_BIT_MANTISSA_DROPPED_BITS: u32 = 16;
 
 /// The smallest normal `f16`, 2^-14, at and below which its values step by its subnormal step.
 const HALF_SMALLEST_NORMAL: f32 = 6.103_515_6e-5;
@@ -94,12 +96,14 @@ enum ValueGrid {
 
 impl ValueGrid {
     /// The grid `element`'s values lie on.
-    fn of(element: ElemType) -> Self {
+    fn from_element(element: ElemType) -> Self {
         match element {
             ElemType::Float(FloatKind::F16) => Self::Halves,
-            ElemType::Float(FloatKind::BF16) => Self::Floats { dropped_bits: 16 },
+            ElemType::Float(FloatKind::BF16) => Self::Floats {
+                dropped_bits: SEVEN_BIT_MANTISSA_DROPPED_BITS,
+            },
             ElemType::Float(FloatKind::TF32) => Self::Floats {
-                dropped_bits: HALF_DROPPED_BITS,
+                dropped_bits: TEN_BIT_MANTISSA_DROPPED_BITS,
             },
             ElemType::Float(_) | ElemType::Complex(_) => Self::Floats { dropped_bits: 0 },
             ElemType::Index | ElemType::Int(_) | ElemType::UInt(_) | ElemType::Bool => {
@@ -115,7 +119,7 @@ impl ValueGrid {
 fn largest_below<E: Numeric, N: Size>(upper: Vector<f32, N>) -> Vector<f32, N> {
     let nearest = Vector::<f32, N>::cast_from(Vector::<E, N>::cast_from(upper));
     let element = elem_type_of::<E>();
-    let before = match comptime!(ValueGrid::of(element)) {
+    let before = match comptime!(ValueGrid::from_element(element)) {
         ValueGrid::Integers => nearest - Vector::new(1.0f32),
         ValueGrid::Floats { dropped_bits } => float_before(nearest, dropped_bits),
         ValueGrid::Halves => half_before(nearest),
@@ -144,7 +148,7 @@ fn float_before<N: Size>(value: Vector<f32, N>, #[comptime] dropped_bits: u32) -
 /// subnormal step before it at and below the smallest normal.
 #[cube]
 fn half_before<N: Size>(value: Vector<f32, N>) -> Vector<f32, N> {
-    let normal = float_before(value, HALF_DROPPED_BITS);
+    let normal = float_before(value, TEN_BIT_MANTISSA_DROPPED_BITS);
     let subnormal = value - Vector::new(HALF_SUBNORMAL_STEP);
     let smallest_normal = Vector::new(HALF_SMALLEST_NORMAL);
     select_many(

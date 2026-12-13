@@ -38,7 +38,16 @@ impl UnitRandomMicrokernel {
     ///   draw `i / D::LINES_PER_DRAW` off the generator of stream `ABSOLUTE_POS · N + c`, `N` the
     ///   width `out` is bound at.
     /// - It writes every line of `out`, and none past it; it issues no barrier.
-    pub fn random<D: Distribution, E: Numeric>(&self, out: &mut Tile, args: &D, seeds: &Seeds) {
+    ///
+    /// # Panics
+    ///
+    /// At expansion, where `out` is no tile of the output bound in `E`.
+    pub fn random<D: Distribution, E: Numeric>(
+        &self,
+        out: &mut Tile,
+        args: &D::Args,
+        seeds: &Seeds,
+    ) {
         let size!(N) = out.vector_size();
         unit_random_microkernel::<D, E, N>(out, args, seeds, comptime!(self.form))
     }
@@ -67,7 +76,7 @@ impl Microkernel for UnitRandomMicrokernel {
         })
     }
 
-    /// It reads nothing, and writes whole lines of its run, masked past the output: any width.
+    /// It reads nothing, and writes whole lines of its run: any width.
     fn vectorize(&self, _: &(), _vectorization: &mut Vectorization<()>) {}
 
     /// It holds its four generators and the line it writes: a lower bound, one component's worth,
@@ -97,30 +106,5 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         let settings = UnitRandomMicrokernel::settings(&hw)[0];
         assert!(UnitRandomMicrokernel::best(&hw, &(), &settings).is_ok());
-    }
-
-    /// A CPU runtime's first setting evaluates its transcendentals as polynomials, and the other
-    /// as instructions.
-    #[test]
-    fn a_cpu_runtime_tries_polynomials_first() {
-        let forms: Vec<_> = UnitRandomMicrokernel::settings(&devices::cpu_12())
-            .iter()
-            .map(|settings| settings.form)
-            .collect();
-        assert_eq!(
-            forms,
-            [
-                TranscendentalForm::Polynomial,
-                TranscendentalForm::Instructions
-            ]
-        );
-    }
-
-    #[test]
-    fn its_settings_name_their_form() {
-        let settings = UnitRandomMicrokernelSettings {
-            form: TranscendentalForm::Polynomial,
-        };
-        assert_eq!(settings.to_string(), "transcendentals=polynomial");
     }
 }

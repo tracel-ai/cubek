@@ -9,14 +9,18 @@ use cubek_test_utils::ScopeChecker;
 use crate::random::{BF16, F16, F32, HostDistribution, Random, RandomCase, RandomScope};
 
 /// A plane draws every distribution value for value as the host replays it, at each of its
-/// settings, one and four values a line, in `f32` and `f16`.
+/// settings, over three steps, which it writes out one after another, and nine, which it loops
+/// over, one and four values a line, in `f32` and `f16`.
 #[test]
 fn a_plane_draws_every_distribution_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
     let cases: Vec<_> = PlaneRandomMicrokernel::settings(&hw)
         .into_iter()
         .flat_map(|settings| {
-            RandomCase::every_distribution(RandomScope::Plane(settings), &[1, 4], &[F32, F16])
+            [3, 9].into_iter().flat_map(move |steps| {
+                let scope = RandomScope::Plane { settings, steps };
+                RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
+            })
         })
         .collect();
     Random { hw }.check(cases);
@@ -28,7 +32,8 @@ fn a_plane_draws_every_distribution_like_the_host() {
 fn a_plane_run_cut_short_writes_up_to_the_outputs_end() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
     let settings = PlaneRandomMicrokernel::settings(&hw)[0];
-    let cases: Vec<_> = RandomCase::every_distribution(RandomScope::Plane(settings), &[4], &[F32])
+    let scope = RandomScope::Plane { settings, steps: 3 };
+    let cases: Vec<_> = RandomCase::every_distribution(scope, &[4], &[F32])
         .into_iter()
         .map(|case| RandomCase {
             cut_lines: 3,
@@ -51,7 +56,7 @@ fn a_plane_never_writes_a_uniform_upper_bound() {
     ]
     .map(|(element, lower, upper)| RandomCase {
         distribution: HostDistribution::Uniform { lower, upper },
-        scope: RandomScope::Plane(settings),
+        scope: RandomScope::Plane { settings, steps: 3 },
         width: 4,
         element,
         cut_lines: 0,

@@ -1,4 +1,4 @@
-//! The unit random microkernel alone: one unit draws its run line after line.
+//! The unit random microkernel alone: each unit draws its run line after line.
 
 use cubek_microkernel::random::unit::UnitRandomMicrokernel;
 use cubek_std::Hardware;
@@ -19,6 +19,7 @@ fn a_unit_draws_every_distribution_like_the_host() {
             let scope = RandomScope::Unit {
                 settings,
                 lines: 63,
+                units: 1,
             };
             RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
         })
@@ -34,6 +35,7 @@ fn a_unit_run_cut_short_writes_up_to_the_outputs_end() {
     let scope = RandomScope::Unit {
         settings,
         lines: 63,
+        units: 1,
     };
     let cases: Vec<_> = RandomCase::every_distribution(scope, &[4], &[F32])
         .into_iter()
@@ -61,6 +63,7 @@ fn a_unit_never_writes_a_uniform_upper_bound() {
         scope: RandomScope::Unit {
             settings,
             lines: 63,
+            units: 1,
         },
         width: 4,
         element,

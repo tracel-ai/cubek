@@ -10,7 +10,10 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
 use cubek_microkernel::random::plane::PlaneRandomMicrokernelSettings;
 use cubek_microkernel::random::unit::UnitRandomMicrokernelSettings;
-use cubek_microkernel::random::{Bernoulli, DistributionArgs, Normal, SeedsLaunch, Uniform};
+use cubek_microkernel::random::{
+    Bernoulli, BernoulliArgsLaunch, Distribution, Normal, NormalArgsLaunch, SeedsLaunch, Uniform,
+    UniformArgsLaunch,
+};
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
@@ -55,27 +58,44 @@ impl HostDistribution {
     /// The values of one draw off `generator` in `element`, one per line it writes.
     fn draw(&self, generator: &mut HostGenerator, element: ElemType) -> Vec<f32> {
         match *self {
-            Self::Uniform { lower, upper } => {
-                let unit = HostGenerator::closed_open(generator.advance());
-                let uniform = unit.mul_add(upper - lower, lower);
-                vec![rounded(element, uniform.min(largest_below(element, upper)))]
-            }
-            Self::Bernoulli { probability } => {
-                let uniform = HostGenerator::closed_open(generator.advance());
-                vec![if uniform < probability { 1.0 } else { 0.0 }]
-            }
-            Self::Normal { mean, std } => {
-                let unit_0 = HostGenerator::open(generator.advance());
-                let unit_1 = HostGenerator::open(generator.advance());
-                let angle = 2.0 * core::f32::consts::PI * unit_1;
-                let radius = (unit_0.ln() * -2.0).sqrt() * std;
-                vec![
-                    rounded(element, angle.cos().mul_add(radius, mean)),
-                    rounded(element, angle.sin().mul_add(radius, mean)),
-                ]
-            }
+            Self::Uniform { lower, upper } => uniform_draw(generator, element, [lower, upper]),
+            Self::Bernoulli { probability } => bernoulli_draw(generator, probability),
+            Self::Normal { mean, std } => normal_draw(generator, element, [mean, std]),
         }
     }
+}
+
+/// A uniform draw over `[lower, upper)` in `element`, kept below `upper`.
+fn uniform_draw(
+    generator: &mut HostGenerator,
+    element: ElemType,
+    [lower, upper]: [f32; 2],
+) -> Vec<f32> {
+    let unit = HostGenerator::closed_open(generator.advance());
+    let uniform = unit.mul_add(upper - lower, lower);
+    vec![rounded(element, uniform.min(largest_below(element, upper)))]
+}
+
+/// A Bernoulli draw of probability `probability`.
+fn bernoulli_draw(generator: &mut HostGenerator, probability: f32) -> Vec<f32> {
+    let uniform = HostGenerator::closed_open(generator.advance());
+    vec![if uniform < probability { 1.0 } else { 0.0 }]
+}
+
+/// A Box-Muller pair of mean `mean` and standard deviation `std` in `element`.
+fn normal_draw(
+    generator: &mut HostGenerator,
+    element: ElemType,
+    [mean, std]: [f32; 2],
+) -> Vec<f32> {
+    let unit_0 = HostGenerator::open(generator.advance());
+    let unit_1 = HostGenerator::open(generator.advance());
+    let angle = 2.0 * core::f32::consts::PI * unit_1;
+    let radius = (unit_0.ln() * -2.0).sqrt() * std;
+    vec![
+        rounded(element, angle.cos().mul_add(radius, mean)),
+        rounded(element, angle.sin().mul_add(radius, mean)),
+    ]
 }
 
 /// `value` rounded to the nearest value of `element`.
@@ -87,32 +107,40 @@ fn rounded(element: ElemType, value: f32) -> f32 {
     }
 }
 
-/// The largest value of `element` below `upper`: its nearest value, stepped down a value at a
-/// time while it is not below.
+/// The largest value of `element` below `upper`.
 fn largest_below(element: ElemType, upper: f32) -> f32 {
-    // Sign and magnitude in 16 bits: a step toward zero above it, away below, the smallest
-    // negative value at zero.
-    let before = |bits: u16| match (bits & 0x7fff, bits & 0x8000) {
+    match element {
+        F16 => f16_below(upper),
+        BF16 => bf16_below(upper),
+        _ => upper.next_down(),
+    }
+}
+
+/// The largest `f16` below `upper`: its nearest value, stepped down while it is not below.
+fn f16_below(upper: f32) -> f32 {
+    let mut value = half::f16::from_f32(upper);
+    while value.to_f32() >= upper {
+        value = half::f16::from_bits(bits_before(value.to_bits()));
+    }
+    value.to_f32()
+}
+
+/// The largest `bf16` below `upper`: its nearest value, stepped down while it is not below.
+fn bf16_below(upper: f32) -> f32 {
+    let mut value = half::bf16::from_f32(upper);
+    while value.to_f32() >= upper {
+        value = half::bf16::from_bits(bits_before(value.to_bits()));
+    }
+    value.to_f32()
+}
+
+/// The 16-bit float before `bits`, sign and magnitude: a step toward zero above zero, away below,
+/// the smallest negative value at zero.
+fn bits_before(bits: u16) -> u16 {
+    match (bits & 0x7fff, bits & 0x8000) {
         (0, _) => 0x8001,
         (_, 0) => bits - 1,
         _ => bits + 1,
-    };
-    match element {
-        F16 => {
-            let mut value = half::f16::from_f32(upper);
-            while value.to_f32() >= upper {
-                value = half::f16::from_bits(before(value.to_bits()));
-            }
-            value.to_f32()
-        }
-        BF16 => {
-            let mut value = half::bf16::from_f32(upper);
-            while value.to_f32() >= upper {
-                value = half::bf16::from_bits(before(value.to_bits()));
-            }
-            value.to_f32()
-        }
-        _ => upper.next_down(),
     }
 }
 
@@ -166,13 +194,17 @@ pub struct Random {
 /// Which microkernel draws the run.
 #[derive(Debug, Clone, Copy)]
 pub enum RandomScope {
-    /// One unit at its settings, over `lines` lines.
+    /// `units` units at their settings, each over `lines` lines.
     Unit {
         settings: UnitRandomMicrokernelSettings,
         lines: usize,
+        units: usize,
     },
-    /// One plane at its settings.
-    Plane(PlaneRandomMicrokernelSettings),
+    /// One plane at its settings, over `steps` steps.
+    Plane {
+        settings: PlaneRandomMicrokernelSettings,
+        steps: usize,
+    },
 }
 
 /// A distribution drawn by a scope in `element`, `width` values a line, into an output whose end
@@ -218,50 +250,64 @@ impl Random {
     fn launch_at(&self, case: &RandomCase) -> Result<RandomLaunch, Decline> {
         let lines_per_draw = case.distribution.lines_per_draw();
         match case.scope {
-            RandomScope::Unit { settings, lines } => RandomLaunch::unit(
+            RandomScope::Unit {
+                settings,
+                lines,
+                units,
+            } => RandomLaunch::unit(
                 &self.hw,
                 &settings,
                 [lines, case.width],
                 lines_per_draw,
+                units,
                 case.cut_lines,
             ),
-            RandomScope::Plane(settings) => RandomLaunch::plane(
+            RandomScope::Plane { settings, steps } => RandomLaunch::plane(
                 &self.hw,
                 &settings,
                 case.width,
                 lines_per_draw,
+                steps,
                 case.cut_lines,
             ),
         }
     }
 
     /// Every value `launch` writes of `distribution` in `element`: each lane's generators
-    /// replayed, a lane's lines landing every `stride` lines from its first, the run cut at the
-    /// output's end.
+    /// replayed, a unit's lines a run of its own, a plane lane's every `plane_width` lines from
+    /// its first, the runs cut at the output's end.
     fn values(
         launch: &RandomLaunch,
         distribution: HostDistribution,
         element: ElemType,
     ) -> Vec<f32> {
         let width = launch.width;
-        let (lanes, stride) = match launch.microkernel {
-            RandomMicrokernel::Unit(_) => (1, 1),
-            RandomMicrokernel::Plane(_) => (launch.plane_width, launch.plane_width),
+        // Each lane's lines: how many, how far apart the lanes' first lie, and the lines.
+        let (lanes, lane_lines, lane_step, line_step) = match launch.microkernel {
+            RandomMicrokernel::Unit(_) => {
+                (launch.work_items, launch.run_lines, launch.run_lines, 1)
+            }
+            RandomMicrokernel::Plane(_) => (
+                launch.plane_width,
+                launch.run_lines / launch.plane_width,
+                1,
+                launch.plane_width,
+            ),
         };
-        let per_draw = distribution.lines_per_draw();
-        let draws = (launch.run_lines / lanes).div_ceil(per_draw);
+        let draws = lane_lines.div_ceil(distribution.lines_per_draw());
         let output_values = launch.output_lines * width;
         let mut out = vec![f32::NAN; output_values];
         for lane in 0..lanes {
             for component in 0..width {
                 let mut generator = HostGenerator::seeded(lane * width + component);
-                for nth in 0..draws {
-                    let drawn = distribution.draw(&mut generator, element);
-                    for (i, value) in drawn.into_iter().enumerate() {
-                        let at = (lane + (per_draw * nth + i) * stride) * width + component;
-                        if at < output_values {
-                            out[at] = value;
-                        }
+                let drawn: Vec<f32> = (0..draws)
+                    .flat_map(|_| distribution.draw(&mut generator, element))
+                    .take(lane_lines)
+                    .collect();
+                for (i, value) in drawn.into_iter().enumerate() {
+                    let at = (lane * lane_step + i * line_step) * width + component;
+                    if at < output_values {
+                        out[at] = value;
                     }
                 }
             }
@@ -291,19 +337,16 @@ impl ScopeChecker for Random {
         let element = case.element;
         match case.distribution {
             HostDistribution::Uniform { lower, upper } => {
-                let uniform = Uniform {
-                    lower_bound: lower,
-                    upper_bound: upper,
-                };
-                launch.launch::<Uniform>(client, arg, element, uniform.args(), seeds)
+                let args = UniformArgsLaunch::new(lower, upper);
+                launch.launch::<Uniform>(client, arg, element, args, seeds)
             }
             HostDistribution::Bernoulli { probability } => {
-                let bernoulli = Bernoulli { probability };
-                launch.launch::<Bernoulli>(client, arg, element, bernoulli.args(), seeds)
+                let args = BernoulliArgsLaunch::new(probability);
+                launch.launch::<Bernoulli>(client, arg, element, args, seeds)
             }
             HostDistribution::Normal { mean, std } => {
-                let normal = Normal { mean, std };
-                launch.launch::<Normal>(client, arg, element, normal.args(), seeds)
+                let args = NormalArgsLaunch::new(mean, std);
+                launch.launch::<Normal>(client, arg, element, args, seeds)
             }
         }?;
         Ok(vec![Written {

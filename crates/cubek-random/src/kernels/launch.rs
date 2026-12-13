@@ -38,34 +38,43 @@ pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
     ) -> Result<RandomBinding, Decline>;
 
     /// Launch the kernel `blueprint` compiles for `D`, on `grid`, filling `binding`, `tensor` as
-    /// [`bind`](Self::bind) bound it, with draws of `args` off `seeds`.
+    /// [`bind`](Self::bind) bound it, with draws at `args` off `seeds`.
     fn dispatch<D: Distribution>(
         &self,
         tensor: &RandomTensor,
         binding: RandomBinding,
-        args: <D as LaunchArg>::RuntimeArg,
+        args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
         blueprint: Self::Blueprint,
         grid: Grid,
     );
 }
 
-/// `tensor` filled by `routine` at `settings` on `hw` with draws of `distribution` off `seeds`.
+/// The condition a launch of `D` holds of its tensor: the routines lay out each draw's lines as
+/// the problem counts them, and the kernel draws `D`.
+const LINES_PER_DRAW_ARE_THE_DISTRIBUTIONS: &str =
+    "the tensor's problem draws the distribution's lines per draw";
+
+/// `tensor` filled by `routine` at `settings` on `hw` with draws of `D` at `args` off `seeds`.
 ///
 /// # Errors
 ///
-/// Why the routine cannot run the problem here.
+/// Why the routine cannot run the problem here, and a [`Decline::Broken`] where `tensor`'s problem
+/// counts another number of lines per draw than `D` writes.
 pub fn launch_random_routine<R: RandomRoutine, D: Distribution>(
     routine: &R,
     hw: &Hardware,
     tensor: &RandomTensor,
     settings: &R::Settings,
-    distribution: D,
+    args: <D::Args as LaunchArg>::RuntimeArg,
     seeds: SeedsLaunch,
 ) -> Result<(), Decline> {
+    if tensor.problem().lines_per_draw != D::LINES_PER_DRAW {
+        return Breakable::broken(LINES_PER_DRAW_ARE_THE_DISTRIBUTIONS);
+    }
     let (blueprint, grid) = R::prepare(hw, tensor.problem(), settings)?;
     let binding = routine.bind(tensor, &blueprint, &grid)?;
-    routine.dispatch::<D>(tensor, binding, distribution.args(), seeds, blueprint, grid);
+    routine.dispatch::<D>(tensor, binding, args, seeds, blueprint, grid);
     Ok(())
 }
 

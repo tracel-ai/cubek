@@ -11,3 +11,16 @@ impl core::fmt::Display for UnitRandomMicrokernelSettings {
         write!(f, "transcendentals={}", self.form)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_names_its_form() {
+        let settings = UnitRandomMicrokernelSettings {
+            form: TranscendentalForm::Polynomial,
+        };
+        assert_eq!(settings.to_string(), "transcendentals=polynomial");
+    }
+}

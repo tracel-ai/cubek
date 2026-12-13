@@ -1,16 +1,20 @@
 use crate::random::interval::to_unit_interval_open;
-use crate::random::{Distribution, DistributionArgs, PrngState, TranscendentalForm, polynomial};
+use crate::random::{Distribution, PrngState, TranscendentalForm, polynomial};
 use core::f32::consts::TAU;
 use cubecl::prelude::*;
 
-/// Values of mean `mean` and standard deviation `std`, two lines a draw by the Box-Muller
-/// transform, each rounded to the output's element.
+/// Values of the mean and standard deviation of its [`NormalArgs`], two lines a draw by the
+/// Box-Muller transform, each converted to the output's element.
 ///
 /// # Assumptions
 ///
-/// - `std` is at least zero.
+/// - The standard deviation is at least zero.
+#[derive(Debug, Clone, Copy)]
+pub struct Normal;
+
+/// A normal draw's parameters.
 #[derive(CubeLaunch, CubeType)]
-pub struct Normal {
+pub struct NormalArgs {
     pub mean: f32,
     pub std: f32,
 }
@@ -24,9 +28,11 @@ pub struct NormalParams<N: Size> {
 
 #[cube]
 impl Distribution for Normal {
+    type Args = NormalArgs;
     type Params<N: Size> = NormalParams<N>;
+    const LINES_PER_DRAW: usize = 2;
 
-    fn params<E: Numeric, N: Size>(args: &Normal) -> NormalParams<N> {
+    fn params<E: Numeric, N: Size>(args: &NormalArgs) -> NormalParams<N> {
         NormalParams::<N> {
             mean: Vector::new(args.mean),
             std: Vector::new(args.std),
@@ -53,14 +59,6 @@ impl Distribution for Normal {
         drawn.push(Vector::<E, N>::cast_from(fma(cosine, radius, params.mean)));
         drawn.push(Vector::<E, N>::cast_from(fma(sine, radius, params.mean)));
         drawn
-    }
-}
-
-impl DistributionArgs for Normal {
-    const LINES_PER_DRAW: usize = 2;
-
-    fn args(self) -> NormalLaunch {
-        NormalLaunch::new(self.mean, self.std)
     }
 }
 

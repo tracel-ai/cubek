@@ -3,12 +3,11 @@ use cubecl::tile::Tile;
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One unit's run: every line of `out`, the unit's window of the output, drawn from `D` in turn
-/// off a generator seeded for the unit's position in the launch. A last draw that reaches past
-/// the window writes only its lines inside it.
+/// off a generator seeded for the unit's position in the launch.
 #[cube]
 pub fn unit_random_microkernel<D: Distribution, E: Numeric, N: Size>(
     out: &mut Tile,
-    args: &D,
+    args: &D::Args,
     seeds: &Seeds,
     #[comptime] form: TranscendentalForm,
 ) {

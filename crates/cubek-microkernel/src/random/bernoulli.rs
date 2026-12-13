@@ -1,14 +1,18 @@
 use crate::random::interval::to_unit_interval_closed_open;
-use crate::random::{Distribution, DistributionArgs, PrngState, TranscendentalForm};
+use crate::random::{Distribution, PrngState, TranscendentalForm};
 use cubecl::prelude::*;
 
-/// `1` with probability `probability`, `0` otherwise, in the output's element.
+/// `1` with the probability of its [`BernoulliArgs`], `0` otherwise, in the output's element.
 ///
 /// # Assumptions
 ///
-/// - `probability` lies in `[0, 1]`.
+/// - The probability lies in `[0, 1]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Bernoulli;
+
+/// A Bernoulli draw's parameters.
 #[derive(CubeLaunch, CubeType)]
-pub struct Bernoulli {
+pub struct BernoulliArgs {
     pub probability: f32,
 }
 
@@ -20,9 +24,11 @@ pub struct BernoulliParams<N: Size> {
 
 #[cube]
 impl Distribution for Bernoulli {
+    type Args = BernoulliArgs;
     type Params<N: Size> = BernoulliParams<N>;
+    const LINES_PER_DRAW: usize = 1;
 
-    fn params<E: Numeric, N: Size>(args: &Bernoulli) -> BernoulliParams<N> {
+    fn params<E: Numeric, N: Size>(args: &BernoulliArgs) -> BernoulliParams<N> {
         BernoulliParams::<N> {
             probability: Vector::new(args.probability),
         }
@@ -39,13 +45,5 @@ impl Distribution for Bernoulli {
             uniform.less_than(&params.probability),
         ));
         drawn
-    }
-}
-
-impl DistributionArgs for Bernoulli {
-    const LINES_PER_DRAW: usize = 1;
-
-    fn args(self) -> BernoulliLaunch {
-        BernoulliLaunch::new(self.probability)
     }
 }

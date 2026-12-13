@@ -17,9 +17,9 @@ mod transcendental_form;
 mod uniform;
 pub mod unit;
 
-pub use bernoulli::{Bernoulli, BernoulliLaunch, BernoulliParams};
-pub use distribution::{Distribution, DistributionArgs};
-pub use normal::{Normal, NormalLaunch, NormalParams};
+pub use bernoulli::{Bernoulli, BernoulliArgs, BernoulliArgsLaunch, BernoulliParams};
+pub use distribution::Distribution;
+pub use normal::{Normal, NormalArgs, NormalArgsLaunch, NormalParams};
 pub use state::{PrngState, Seeds, SeedsLaunch};
 pub use transcendental_form::TranscendentalForm;
-pub use uniform::{Uniform, UniformLaunch, UniformParams};
+pub use uniform::{Uniform, UniformArgs, UniformArgsLaunch, UniformParams};

@@ -12,9 +12,6 @@ use cubek_std::microkernel::{
 /// Registers one component of a draw holds at least: its four generators and the line it writes.
 const DRAW_REGISTER_COUNT: u32 = 5;
 
-/// Values a lane writes by default: enough draws to hide the generator's latency.
-const DEFAULT_VALUES_PER_LANE: usize = 128;
-
 /// One plane's run of the output, each lane drawing from its own generator, at every draw the
 /// plane writing one line a lane side by side: what a GPU's memory coalesces.
 ///
@@ -44,11 +41,15 @@ impl PlaneRandomMicrokernel {
     ///   `r` of draw `s` off the generator of stream `ABSOLUTE_POS · N + c`, `N` the width `run` is
     ///   bound at.
     /// - Each lane writes its own lines and no other, none past the output; it issues no barrier.
+    ///
+    /// # Panics
+    ///
+    /// At expansion, where `run` is no tile of the output bound in `E`.
     pub fn random<D: Distribution, E: Numeric>(
         &self,
         plane: &Region,
         run: &Tile,
-        args: &D,
+        args: &D::Args,
         seeds: &Seeds,
     ) {
         let size!(N) = run.vector_size();
@@ -64,8 +65,7 @@ impl Microkernel for PlaneRandomMicrokernel {
 
     const DECLINE: &'static str = "the plane random draw runs on every device";
 
-    /// 128 values a lane, at both transcendental forms, the one the device is expected to run
-    /// faster first.
+    /// Both transcendental forms, the one the device is expected to run faster first.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         listed_settings(hw)
     }
@@ -93,13 +93,10 @@ impl Microkernel for PlaneRandomMicrokernel {
     }
 }
 
-/// The default values a lane at each transcendental form, `hw`'s preferred first.
+/// The settings at each transcendental form, `hw`'s preferred first.
 fn listed_settings(hw: &Hardware) -> Vec<PlaneRandomMicrokernelSettings> {
     TranscendentalForm::by_preference(hw)
-        .map(|form| PlaneRandomMicrokernelSettings {
-            values_per_lane: DEFAULT_VALUES_PER_LANE,
-            form,
-        })
+        .map(|form| PlaneRandomMicrokernelSettings { form })
         .to_vec()
 }
 
@@ -113,34 +110,5 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::m2_pro());
         let settings = PlaneRandomMicrokernel::settings(&hw)[0];
         assert!(PlaneRandomMicrokernel::best(&hw, &(), &settings).is_ok());
-    }
-
-    /// A GPU's first setting evaluates its transcendentals as instructions, and the other as
-    /// polynomials.
-    #[test]
-    fn a_gpu_tries_its_instructions_first() {
-        let forms: Vec<_> = PlaneRandomMicrokernel::settings(&devices::m2_pro())
-            .iter()
-            .map(|settings| settings.form)
-            .collect();
-        assert_eq!(
-            forms,
-            [
-                TranscendentalForm::Instructions,
-                TranscendentalForm::Polynomial
-            ]
-        );
-    }
-
-    #[test]
-    fn its_settings_name_their_values_and_form() {
-        let settings = PlaneRandomMicrokernelSettings {
-            values_per_lane: DEFAULT_VALUES_PER_LANE,
-            form: TranscendentalForm::Instructions,
-        };
-        assert_eq!(
-            settings.to_string(),
-            "values-per-lane=128 transcendentals=instructions"
-        );
     }
 }

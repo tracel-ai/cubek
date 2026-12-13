@@ -32,10 +32,10 @@ pub struct Seeds {
 /// low state bits outside its period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TausComponent {
-    shift_in: u32,
-    shift_out: u32,
-    shift_back: u32,
-    mask: u32,
+    pub shift_in: u32,
+    pub shift_out: u32,
+    pub shift_back: u32,
+    pub mask: u32,
 }
 
 /// The component of period 2^31 - 1.
@@ -71,13 +71,16 @@ const STREAM_SPREAD: u32 = 1000000007;
 
 #[cube]
 impl<N: Size> PrngState<N> {
-    /// Give component `component` of unit `unit` the stream of the `unit * N + component`th
-    /// generator, so a wider line splits the same sequence of streams further instead of repeating
-    /// one.
+    /// The generators of unit `unit`, from the launch's `seeds`.
     ///
     /// # Assumptions
     ///
     /// - `unit * N + N` fits a `u32`; a stream index past it wraps onto another unit's.
+    ///
+    /// # Guarantees
+    ///
+    /// - Component `c` draws the stream of the `unit * N + c`th generator, so a wider line splits
+    ///   the same sequence of streams further instead of repeating one.
     pub fn seeded(unit: usize, seeds: &Seeds) -> PrngState<N> {
         // Truncation is fine here, a repeated seed is no issue.
         #[allow(arithmetic_overflow)]
@@ -164,37 +167,13 @@ mod tests {
         (first, state.advance())
     }
 
-    /// The draws of stream `stream` off `seeds`, as the generator's published steps compute them.
-    fn host_draws(stream: u32, seeds: [u32; 4], count: usize) -> Vec<u32> {
-        let spread = STREAM_SPREAD.wrapping_mul(stream);
-        let [mut z0, mut z1, mut z2, mut z3] = seeds.map(|seed| spread.wrapping_add(seed));
-        let taus = |z: u32, component: TausComponent| {
-            let b = ((z << component.shift_in) ^ z) >> component.shift_out;
-            ((z & component.mask) << component.shift_back) ^ b
-        };
-        (0..count)
-            .map(|_| {
-                z0 = taus(z0, TAUS_0);
-                z1 = taus(z1, TAUS_1);
-                z2 = taus(z2, TAUS_2);
-                z3 = z3.wrapping_mul(LCG_MULTIPLIER).wrapping_add(LCG_INCREMENT);
-                z0 ^ z1 ^ z2 ^ z3
-            })
-            .collect()
-    }
-
-    /// Each of the four components of unit 3 draws stream `3 · 4 + c`, step after step.
+    /// Each of the four components of unit 3 draws stream `3 · 4 + c`, step after step: the
+    /// words the generator's published steps give those streams.
     #[test]
     fn each_component_draws_its_own_stream() {
-        const SEEDS: [u32; 4] = [12_345, 67_890, 13_579, 24_680];
-        let (first, second) = first_two_draws::harness::<TestRuntime, Const<4>>(
-            3, SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3],
-        );
-        let expected: Vec<Vec<u32>> = (0..4).map(|c| host_draws(12 + c, SEEDS, 2)).collect();
-        assert_eq!(first, expected.iter().map(|d| d[0]).collect::<Vec<_>>()[..]);
-        assert_eq!(
-            second,
-            expected.iter().map(|d| d[1]).collect::<Vec<_>>()[..]
-        );
+        let (first, second) =
+            first_two_draws::harness::<TestRuntime, Const<4>>(3, 12_345, 67_890, 13_579, 24_680);
+        assert_eq!(first, [0x016f_32ca, 0x27bc_0720, 0x0713_2191, 0xe82a_0fad]);
+        assert_eq!(second, [0xf087_0e3e, 0x7eb4_2466, 0x9563_5b05, 0xc1f7_4a61]);
     }
 }
