@@ -114,13 +114,14 @@ impl ValueGrid {
 }
 
 /// The largest value of `E` below `upper`, as an `f32`: `E`'s nearest value where that lies below
-/// it, the one before that otherwise.
+/// it, the one before that otherwise. An integer before it is one below, or from `2^24` up, where
+/// an `f32` holds no odd integer, the `f32` before it.
 #[cube(harness)]
 fn largest_below<E: Numeric, N: Size>(upper: Vector<f32, N>) -> Vector<f32, N> {
     let nearest = Vector::<f32, N>::cast_from(Vector::<E, N>::cast_from(upper));
     let element = elem_type_of::<E>();
     let before = match comptime!(ValueGrid::from_element(element)) {
-        ValueGrid::Integers => nearest - Vector::new(1.0f32),
+        ValueGrid::Integers => (nearest - Vector::new(1.0f32)).min(float_before(nearest, 0u32)),
         ValueGrid::Floats { dropped_bits } => float_before(nearest, dropped_bits),
         ValueGrid::Halves => half_before(nearest),
     };
@@ -197,10 +198,33 @@ mod tests {
         assert_eq!(largest, [101.0f32.next_down(), (-2.0f32).next_down()]);
     }
 
+    /// An integer bound steps one below, one it truncates past is that integer, and from `2^24`
+    /// up, where an `f32` holds every other integer or fewer, a bound steps to the `f32` before it.
     #[test]
     fn the_largest_integer_below_a_bound_is_the_one_before_it() {
-        let largest = largest_below::harness::<TestRuntime, i32, Const<4>>(&[5.0, 4.5, -0.5, -1.5]);
-        assert_eq!(largest, [4.0, 4.0, -1.0, -2.0]);
+        let largest = largest_below::harness::<TestRuntime, i32, Const<8>>(&[
+            5.0,
+            4.5,
+            -0.5,
+            -1.5,
+            16_777_220.0,
+            33_554_436.0,
+            -33_554_436.0,
+            0.0,
+        ]);
+        assert_eq!(
+            largest,
+            [
+                4.0,
+                4.0,
+                -1.0,
+                -2.0,
+                16_777_218.0,
+                33_554_432.0,
+                -33_554_440.0,
+                -1.0
+            ]
+        );
     }
 
     #[test]
