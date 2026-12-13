@@ -120,13 +120,11 @@ mod tests {
         AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
         CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
     };
-    use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::routine::{EstimatedProblem, Routine};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// A causal `f16` prompt of `seq` positions, `heads` query heads over `kv_heads` key heads of
     /// dim 128, one batch, with a workspace.
@@ -162,19 +160,6 @@ mod tests {
         }
     }
 
-    /// An M2 Pro offering the square `8×8×8` instruction for `f16` and `f32` summed in `f32`.
-    fn m2_pro() -> Hardware {
-        let square = |element| MmaConfig {
-            a_type: element,
-            b_type: element,
-            cd_type: F32,
-            m: 8,
-            n: 8,
-            k: 8,
-        };
-        devices::offering_cmma(devices::m2_pro(), [square(F16), square(F32)])
-    }
-
     #[test]
     fn a_candidate_per_setting_the_lead_first() {
         let hw = devices::m2_pro();
@@ -198,29 +183,6 @@ mod tests {
             let settings = candidate.settings();
             assert_eq!(candidate.prepare(&uneven), Ok(None), "{settings}");
         }
-    }
-
-    /// On devices a dev machine cannot show: the unit routine, the floor, prepares everywhere,
-    /// and the staged cube's lead prepares where the device offers its instruction.
-    #[test]
-    fn every_device_keeps_the_floor() {
-        let key = key(32, 8, 2048);
-        for hw in [
-            offering(devices::rdna_range(), 16),
-            offering(devices::cdna_wave64(), 16),
-            offering(devices::h100(), 16),
-            devices::wgpu_no_subgroups(),
-            devices::cpu_12(),
-        ] {
-            for unit in AttentionExecutor::candidates(&hw, &[AttentionKernel::Unit]) {
-                let prepared = unit.prepare(&key);
-                assert!(matches!(prepared, Ok(Some(_))), "{}", unit.settings());
-            }
-        }
-        let h100 = offering(devices::h100(), 16);
-        let lead =
-            AttentionExecutor::candidates(&h100, &[AttentionKernel::CubeStaged]).swap_remove(0);
-        assert!(matches!(lead.prepare(&key), Ok(Some(_))));
     }
 
     /// A partial shuffle's estimate holds its merge, which reads the slots once, and its partial
@@ -283,22 +245,17 @@ mod tests {
     }
 
     /// Every candidate's estimate on a prompt and on a decode step: each owner down the walk set
-    /// its own part, and the cubes perform at least what the problem asks. Every kernel listed
-    /// estimates one of them.
+    /// its own part, and the cubes perform at least what the problem asks.
     #[test]
-    fn every_candidate_estimates_its_key_whole() {
-        let hw = m2_pro();
-        let keys = [key(32, 8, 512), decode(4096)];
-        let candidates = AttentionCandidate::list(&hw);
-        let mut estimated = std::collections::HashSet::new();
-        for candidate in &candidates {
-            for key in &keys {
+    fn every_estimate_performs_its_problem_whole() {
+        let hw = offering(devices::m2_pro(), 8);
+        for candidate in AttentionCandidate::list(&hw) {
+            for key in [key(32, 8, 512), decode(4096)] {
                 let settings = candidate.settings();
-                let Some(estimate) = candidate.estimate(key).expect("nothing should be broken")
+                let Some(estimate) = candidate.estimate(&key).expect("nothing should be broken")
                 else {
                     continue;
                 };
-                estimated.insert(settings.kernel());
                 let attention = estimate.attention;
                 assert!(attention.work.is_some(), "{settings}: no work");
                 let staging = attention
@@ -309,11 +266,30 @@ mod tests {
                     "{settings}"
                 );
                 let performed = staging.operations * attention.cubes.expect("a static grid") as f64;
-                let problem = AttentionRoutineProblem::try_from(key).expect("an even group");
+                let problem = AttentionRoutineProblem::try_from(&key).expect("an even group");
                 let useful = problem.demand().compute_ops as f64;
                 assert!(performed >= useful, "{settings}: {performed} < {useful}");
             }
         }
+    }
+
+    /// Every kernel listed estimates a prompt or a decode step.
+    #[test]
+    fn every_listed_kernel_estimates_a_prompt_or_a_decode_step() {
+        let hw = offering(devices::m2_pro(), 8);
+        let keys = [key(32, 8, 512), decode(4096)];
+        let candidates = AttentionCandidate::list(&hw);
+        let estimates = |candidate: &AttentionCandidate| {
+            keys.iter().any(|key| {
+                let estimate = candidate.estimate(key).expect("nothing should be broken");
+                estimate.is_some()
+            })
+        };
+        let estimated: std::collections::HashSet<_> = candidates
+            .iter()
+            .filter(|candidate| estimates(candidate))
+            .map(|candidate| candidate.settings().kernel())
+            .collect();
         for candidate in &candidates {
             let kernel = candidate.settings().kernel();
             assert!(
@@ -326,7 +302,7 @@ mod tests {
     /// Preparing a key twice prepares the same launches.
     #[test]
     fn preparing_twice_prepares_the_same_launch() {
-        let hw = m2_pro();
+        let hw = offering(devices::m2_pro(), 8);
         let key = key(32, 8, 512);
         for candidate in AttentionCandidate::list(&hw) {
             let fresh = AttentionCandidate::new(&hw, *candidate.settings());

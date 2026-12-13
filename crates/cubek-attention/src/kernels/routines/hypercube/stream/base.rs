@@ -314,3 +314,178 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::test_support::{featureless, manual_mma, offering, qwen};
+    use crate::kernels::{
+        ATTENTION_WORKSPACE_ABSENT, HYPERCUBE_CUBES_UNMET, KeyFixup, KvBitWidths, PackedLayout,
+    };
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_microkernel::attention::cube::{
+        CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
+    };
+    use cubek_microkernel::attention::plane::PlaneFragmentAttentionMicrokernelSettings;
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    type Settings = HypercubeStreamFragmentAttentionRoutineSettings;
+
+    /// A long prompt's chunk, with a workspace.
+    fn prompt() -> AttentionRoutineProblem {
+        qwen(512, 512).unbounded()
+    }
+
+    /// An H100 offering its square instruction.
+    fn h100() -> Hardware {
+        offering(devices::h100(), 16)
+    }
+
+    /// `hw` reporting no count of workers.
+    fn workerless(mut hw: Hardware) -> Hardware {
+        let topology = devices::topology(&mut hw);
+        topology.num_streaming_multiprocessors = None;
+        topology.num_cpu_cores = None;
+        hw
+    }
+
+    /// Where its cubes cannot meet within a launch, or where the device does not say how many
+    /// workers it has, it lists nothing.
+    #[test]
+    fn lists_nothing_where_every_setting_declines() {
+        let mut unmet = h100();
+        devices::features(&mut unmet).device_memory_scope = false;
+
+        assert!(!HypercubeStreamFragmentAttentionRoutine::settings(&h100()).is_empty());
+        assert!(HypercubeStreamFragmentAttentionRoutine::settings(&unmet).is_empty());
+        assert!(HypercubeStreamFragmentAttentionRoutine::settings(&workerless(h100())).is_empty());
+    }
+
+    /// Its last arrival reads the other cubes' slots within the launch: lacking every feature, the
+    /// default declines for that before anything else.
+    #[test]
+    fn declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+
+        let declined =
+            HypercubeStreamFragmentAttentionRoutine::prepare(&hw, &prompt(), &Settings::DEFAULT);
+
+        assert_eq!(declined.err(), Some(HYPERCUBE_CUBES_UNMET));
+    }
+
+    /// A packed cache is read by the hypercube shuffles and the staged cube alone.
+    #[test]
+    fn a_packed_cache_declines() {
+        let packed = AttentionRoutineProblem {
+            cache: AttentionCacheLayout::Packed(PackedLayout {
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
+                fixup: KeyFixup::RoundOnly,
+            }),
+            ..prompt()
+        };
+
+        let declined =
+            HypercubeStreamFragmentAttentionRoutine::prepare(&h100(), &packed, &Settings::DEFAULT);
+
+        assert_eq!(declined.err(), Some(ATTENTION_PACKED_UNREAD));
+    }
+
+    /// Queries lying end to end are read by the cube routines alone.
+    #[test]
+    fn queries_end_to_end_decline() {
+        let end_to_end = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 512 },
+            ..prompt()
+        };
+
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &h100(),
+            &end_to_end,
+            &Settings::DEFAULT,
+        );
+
+        assert_eq!(declined.err(), Some(PACKED_QUERIES_UNREAD));
+    }
+
+    /// A plane keeping its score in fragments whose value contracts a stage's keys in runs
+    /// declines; one contracting them in one call prepares.
+    #[test]
+    fn a_score_in_fragments_contracted_in_runs_declines() {
+        let manual = [manual_mma(F16, 16), manual_mma(F16, 8)];
+        let hw = devices::offering_mma(h100(), manual);
+        let keys = |key_fragments| Settings {
+            microkernel: HypercubeAttentionMicrokernelSettings {
+                cube: CubeAttentionMicrokernelSettings {
+                    plane: CubeAttentionPlaneSettings::Fragment(
+                        PlaneFragmentAttentionMicrokernelSettings::fragments(1, key_fragments),
+                    ),
+                    ..Settings::DEFAULT.microkernel.cube
+                },
+            },
+            ..Settings::DEFAULT
+        };
+        let prepared =
+            |settings| HypercubeStreamFragmentAttentionRoutine::prepare(&hw, &prompt(), &settings);
+
+        assert!(prepared(keys(1)).is_ok());
+        assert_eq!(
+            prepared(keys(4)).err(),
+            Some(HypercubeStreamFragmentAttentionRoutine::SCORE_RUNS)
+        );
+    }
+
+    /// A cube that walks a cache in pages a page at a time, as one of plane shuffles does,
+    /// declines it: its runs would cross from one box's keys into the next's.
+    #[test]
+    fn a_cube_walking_pages_declines() {
+        let shuffles = Settings {
+            microkernel: HypercubeAttentionMicrokernelSettings::SHUFFLE,
+            ..Settings::DEFAULT
+        };
+        let paged = AttentionRoutineProblem {
+            cache: AttentionCacheLayout::Pages { page_size: 64 },
+            ..qwen(1, 4096).unbounded()
+        };
+
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(&h100(), &paged, &shuffles);
+
+        assert_eq!(
+            declined.err(),
+            Some(HypercubeStreamFragmentAttentionRoutine::STREAM_PAGES_UNREAD)
+        );
+    }
+
+    /// Its grid is sized by the device's workers: on a device that does not report them, it
+    /// declines.
+    #[test]
+    fn declines_where_the_device_reports_no_workers() {
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &workerless(h100()),
+            &prompt(),
+            &Settings::DEFAULT,
+        );
+
+        assert_eq!(
+            declined.err(),
+            Some(HypercubeStreamFragmentAttentionRoutine::UNSIZED)
+        );
+    }
+
+    /// Its runs leave their slots and the boxes' counters in the workspace: without one, it
+    /// declines.
+    #[test]
+    fn declines_without_a_workspace() {
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &h100(),
+            &qwen(512, 512),
+            &Settings::DEFAULT,
+        );
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+}

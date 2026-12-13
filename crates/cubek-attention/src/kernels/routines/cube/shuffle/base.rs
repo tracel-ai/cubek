@@ -220,6 +220,9 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, prepares,
+    };
     use crate::kernels::{AttentionCacheLayout, QueryLayout};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::S;
@@ -296,7 +299,10 @@ mod tests {
             for settings in CubeShuffleAttentionRoutine::settings(&devices::m2_pro()) {
                 for problem in problems() {
                     let declined = CubeShuffleAttentionRoutine::prepare(&hw, &problem, &settings);
-                    assert!(declined.is_err(), "{settings} on {hw:?}: {declined:?}");
+                    let unserved = Decline::Unserved {
+                        why: CubeAttentionMicrokernel::decline(&settings.microkernel),
+                    };
+                    assert_eq!(declined.err(), Some(unserved), "{settings} on {hw:?}");
                 }
             }
         }
@@ -354,5 +360,48 @@ mod tests {
             assert_eq!(packed.partitioning.stage(), dense.partitioning.stage());
             assert_eq!(packed_grid.shared_memory, dense_grid.shared_memory);
         }
+    }
+
+    /// A cube's planes split a decode step's keys into up to eight runs.
+    #[test]
+    fn a_decode_step_reaches_eight_planes_along_the_keys() {
+        let settings = CubeShuffleAttentionRoutine::settings(&offering(devices::m2_pro(), 8));
+        let planes: std::collections::BTreeSet<usize> = settings
+            .iter()
+            .map(|s| s.microkernel.planes_along_keys.get())
+            .collect();
+        assert!(planes.contains(&8), "planes along keys {planes:?}");
+    }
+
+    /// The planes widen `e4m3` keys or values into the sum as they read them, at a prompt and at
+    /// a decode step.
+    #[test]
+    fn every_fp8_cache_is_read_at_a_prompt_and_at_a_decode_step() {
+        let hw = offering_fp8();
+        for (key, value) in FP8_CACHES {
+            for queries in [512, 1] {
+                let problem = cached(queries, 4096, key, value).unbounded();
+                assert!(
+                    prepares::<CubeShuffleAttentionRoutine>(&hw, &problem),
+                    "{key:?} keys beside {value:?} values at {queries} queries"
+                );
+            }
+        }
+    }
+
+    /// Its planes shuffle across a plane width the device commits to: lacking every feature, the
+    /// lead's microkernel serves nothing.
+    #[test]
+    fn declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = CubeShuffleAttentionRoutineSettings::DEFAULT;
+        let [decode, ..] = problems();
+
+        let declined = CubeShuffleAttentionRoutine::prepare(&hw, &decode, &settings);
+
+        let unserved = Decline::Unserved {
+            why: CubeAttentionMicrokernel::decline(&settings.microkernel),
+        };
+        assert_eq!(declined.err(), Some(unserved));
     }
 }

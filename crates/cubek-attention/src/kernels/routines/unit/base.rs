@@ -211,36 +211,14 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::features::MmaConfig;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, problems,
+    };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
+    use cubek_std::microkernel::Microkernel;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-
-    /// `hw` offering the square instruction of `edge` for `f16` and for `f32`, summed in `f32`.
-    fn offering(hw: Hardware, edge: u32) -> Hardware {
-        let square = |element| MmaConfig {
-            a_type: element,
-            b_type: element,
-            cd_type: F32,
-            m: edge,
-            n: edge,
-            k: edge,
-        };
-        devices::offering_cmma(hw, [square(F16), square(F32)])
-    }
-
-    /// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and
-    /// a head dim of 128 in `f32`, the widest the leads are checked at.
-    fn problems() -> [AttentionRoutineProblem; 4] {
-        [
-            AttentionRoutineProblem::dense((1, 32, 8), (1, 2048), (128, 128), F16),
-            AttentionRoutineProblem::dense((2, 8, 2), (37, 300), (64, 64), F16),
-            AttentionRoutineProblem::dense((1, 16, 1), (512, 4096), (128, 128), F16),
-            AttentionRoutineProblem::dense((1, 8, 2), (64, 256), (128, 128), F32),
-        ]
-    }
 
     /// The floor prepares every setting on every device, whatever the instructions it offers; a
     /// setting other than the default may ask for a cube the device cannot hold, and says so.
@@ -303,5 +281,38 @@ mod tests {
             .expect("the floor prepares everywhere");
         assert_eq!(grid.planes().count, 12);
         assert_eq!(grid.cubes(), Some(2));
+    }
+
+    /// The routine reads no feature: it prepares on a device lacking every one.
+    #[test]
+    fn prepares_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = UnitAttentionRoutineSettings::DEFAULT;
+        for problem in problems() {
+            let prepared = UnitAttentionRoutine::prepare(&hw, &problem, &settings);
+            assert!(prepared.is_ok(), "{prepared:?}");
+        }
+    }
+
+    /// A unit computes in its operands' one element, so every setting declines a cache of `e4m3`
+    /// keys or values beside an `f16` query, at a prompt and at a decode step.
+    #[test]
+    fn an_fp8_cache_declines() {
+        let hw = offering_fp8();
+        for settings in UnitAttentionRoutine::settings(&hw) {
+            let unread = Decline::Unserved {
+                why: UnitAttentionMicrokernel::decline(&settings.microkernel),
+            };
+            for (key, value) in FP8_CACHES {
+                for queries in [512, 1] {
+                    let problem = cached(queries, 4096, key, value).unbounded();
+                    assert_eq!(
+                        UnitAttentionRoutine::prepare(&hw, &problem, &settings).err(),
+                        Some(unread.clone()),
+                        "{settings}: {key:?} keys, {value:?} values at {queries} queries"
+                    );
+                }
+            }
+        }
     }
 }

@@ -337,14 +337,18 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, prepares, qwen, reach,
+    };
     use crate::kernels::{
-        AttentionCacheLayout, HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
-        HypercubeShufflePartialAttentionRoutine, LastArrivalHypercubeShuffleMerge,
-        PartialHypercubeShuffleMerge,
+        ATTENTION_WORKSPACE_ABSENT, AttentionCacheLayout, HYPERCUBE_CUBES_UNMET,
+        HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
+        LastArrivalHypercubeShuffleMerge, PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::{Q, S};
     use cubek_std::devices;
+    use std::collections::BTreeSet;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -359,12 +363,9 @@ mod tests {
     }
 
     /// `hw` where one cube's stores do not reach another within a launch.
-    fn unmet(hw: Hardware) -> Hardware {
-        {
-            let mut hw = hw;
-            devices::features(&mut hw).device_memory_scope = false;
-            hw
-        }
+    fn unmet(mut hw: Hardware) -> Hardware {
+        devices::features(&mut hw).device_memory_scope = false;
+        hw
     }
 
     /// Every setting `R` lists on each of `devices` prepares.
@@ -448,22 +449,25 @@ mod tests {
         }
     }
 
-    /// Every setting declines where the device commits to no plane width, rather than launching
-    /// on lanes it would misread.
+    /// Every setting declines where the device commits to no one plane width, rather than
+    /// launching on lanes it would misread: its microkernel serves nothing there.
     #[test]
     fn every_setting_declines_without_a_plane_width() {
-        fn declines<R: Routine<Problem = AttentionRoutineProblem>>() {
-            for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
-                for settings in R::settings(&devices::m2_pro()) {
-                    for problem in problems() {
-                        let declined = R::prepare(&hw, &problem, &settings);
-                        assert!(declined.is_err(), "{settings} on {hw:?}: {declined:?}");
-                    }
+        fn declines<M: HypercubeShuffleMerge>() {
+            let hw = devices::rdna_range();
+            for settings in HypercubeShuffleAttentionRoutine::<M>::settings(&devices::m2_pro()) {
+                let unserved = Decline::Unserved {
+                    why: HypercubeAttentionMicrokernel::decline(&settings.microkernel),
+                };
+                for problem in problems() {
+                    let declined =
+                        HypercubeShuffleAttentionRoutine::<M>::prepare(&hw, &problem, &settings);
+                    assert_eq!(declined.err(), Some(unserved.clone()), "{settings}");
                 }
             }
         }
-        declines::<HypercubeLastArrivalShuffleAttentionRoutine>();
-        declines::<HypercubeShufflePartialAttentionRoutine>();
+        declines::<LastArrivalHypercubeShuffleMerge>();
+        declines::<PartialHypercubeShuffleMerge>();
     }
 
     /// The last arrival's last cube reads the others' slots within the launch, so where one cube's
@@ -503,8 +507,8 @@ mod tests {
         assert_eq!(grid.cubes(), Some(8 * 4 * 32));
     }
 
-    /// Over pages of 64 positions the cubes take pages in turns rather than steps: thirty-two
-    /// cubes on 4096 keys take two pages each, 128 keys, still staging one step of four keys.
+    /// Over pages of 64 positions the cubes take pages in turns rather than steps, sixteen steps
+    /// of four keys a page.
     #[test]
     fn the_cubes_share_a_box_a_page_at_a_time() {
         let [decode, _] = problems();
@@ -518,7 +522,6 @@ mod tests {
             &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
         )
         .expect("the default prepares on the M2");
-        let partitioning = &blueprint.partitioning;
         assert_eq!(
             blueprint
                 .microkernel
@@ -527,8 +530,135 @@ mod tests {
                 .map(|steps| steps.get()),
             Some(16)
         );
-        assert_eq!(partitioning.cubes_along_keys().get(), 32);
-        assert_eq!(partitioning.stage().extent(S), 4);
-        assert_eq!(partitioning.cube_space().extent(S), 128);
+    }
+
+    /// A few positions of a prompt reach a box of as few queries: the narrowest a prompt table
+    /// needs to race.
+    #[test]
+    fn a_few_queries_reach_a_box_of_as_few() {
+        let hw = offering(devices::h100(), 16);
+        let few_queries = qwen(4, 512).unbounded();
+        let (_, boxes) =
+            reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &few_queries);
+        assert!(
+            boxes.iter().any(|&queries| queries <= 4),
+            "hypercube boxes {boxes:?}"
+        );
+    }
+
+    /// A decode step's cache is cut across two to thirty-two cubes, and each cube's planes into
+    /// one, four or eight runs of it.
+    #[test]
+    fn a_decode_step_reaches_every_split_of_its_keys() {
+        let hw = offering(devices::m2_pro(), 8);
+        let settings = HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw);
+        let cubes: BTreeSet<usize> = settings.iter().map(|s| s.cubes_along_keys.get()).collect();
+        for count in [2, 4, 8, 16, 32] {
+            assert!(cubes.contains(&count), "cubes along keys {cubes:?}");
+        }
+        let planes: BTreeSet<usize> = settings
+            .iter()
+            .map(|s| s.microkernel.cube.planes_along_keys.get())
+            .collect();
+        for count in [1, 4, 8] {
+            assert!(planes.contains(&count), "planes along keys {planes:?}");
+        }
+    }
+
+    /// A decode step's step spans from two keys or fewer, a key a team, to thirty-two or more, a
+    /// plane's.
+    #[test]
+    fn a_decode_step_reaches_steps_of_two_to_thirty_two_keys() {
+        let hw = offering(devices::m2_pro(), 8);
+        let decode = qwen(1, 4096).unbounded();
+        let (steps, _) = reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &decode);
+        assert!(
+            steps.first() <= Some(&2) && steps.last() >= Some(&32),
+            "hypercube steps {steps:?}"
+        );
+    }
+
+    /// The planes of `R` widen every FP8 cache's `e4m3` keys or values into the sum as they read
+    /// them, at a prompt and at a decode step.
+    fn assert_every_fp8_cache_read<R: Routine<Problem = AttentionRoutineProblem>>() {
+        let hw = offering_fp8();
+        for (key, value) in FP8_CACHES {
+            for queries in [512, 1] {
+                let problem = cached(queries, 4096, key, value).unbounded();
+                assert!(
+                    prepares::<R>(&hw, &problem),
+                    "{key:?} keys beside {value:?} values at {queries} queries"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_partial_reads_every_fp8_cache() {
+        assert_every_fp8_cache_read::<HypercubeShufflePartialAttentionRoutine>();
+    }
+
+    #[test]
+    fn the_last_arrival_reads_every_fp8_cache() {
+        assert_every_fp8_cache_read::<HypercubeLastArrivalShuffleAttentionRoutine>();
+    }
+
+    /// The last arrival's cubes meet within the launch: lacking every feature, its default
+    /// declines for that before anything else.
+    #[test]
+    fn the_last_arrival_declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let [decode, _] = problems();
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+
+        let declined =
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &settings);
+
+        assert_eq!(declined.err(), Some(HYPERCUBE_CUBES_UNMET));
+    }
+
+    /// The partial's cubes meet only in the merge launched after it, and its planes shuffle
+    /// across a plane width the device commits to: lacking every feature, its default's
+    /// microkernel serves nothing.
+    #[test]
+    fn the_partial_declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let [decode, _] = problems();
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+
+        let declined = HypercubeShufflePartialAttentionRoutine::prepare(&hw, &decode, &settings);
+
+        let unserved = Decline::Unserved {
+            why: HypercubeAttentionMicrokernel::decline(&settings.microkernel),
+        };
+        assert_eq!(declined.err(), Some(unserved));
+    }
+
+    /// The last arrival keeps its slots and counters in the workspace: without one, it declines.
+    #[test]
+    fn the_last_arrival_declines_without_a_workspace() {
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+
+        let declined = HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &qwen(1, 4096),
+            &settings,
+        );
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// The partial leaves its slots in the workspace: without one, it declines.
+    #[test]
+    fn the_partial_declines_without_a_workspace() {
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+
+        let declined = HypercubeShufflePartialAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &qwen(1, 4096),
+            &settings,
+        );
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
     }
 }

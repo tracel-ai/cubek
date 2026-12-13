@@ -411,18 +411,29 @@ mod tests {
         assert_eq!(declined.err(), Some(Decline::PlanesUnavailable));
     }
 
-    /// A merge of no slot declines.
+    /// A merge of no slot, no query or no value declines.
     #[test]
-    fn a_merge_of_no_slot_declines() {
+    fn a_merge_of_an_empty_extent_declines() {
         let hw = devices::h100();
-        let problem = PlaneSplitKeysMergeAttentionProblem {
-            split_count: 0,
-            ..PROBLEM
-        };
         let settings = PlaneSplitKeysMergeAttentionRoutineSettings::DEFAULT;
+        let empty = [
+            PlaneSplitKeysMergeAttentionProblem {
+                split_count: 0,
+                ..PROBLEM
+            },
+            PlaneSplitKeysMergeAttentionProblem {
+                query_count: 0,
+                ..PROBLEM
+            },
+            PlaneSplitKeysMergeAttentionProblem {
+                value_dim_count: 0,
+                ..PROBLEM
+            },
+        ];
+        for problem in empty {
+            let declined = PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &problem, &settings);
 
-        let declined = PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &problem, &settings);
-
-        assert_eq!(declined.err(), Some(ATTENTION_EXTENT_EMPTY));
+            assert_eq!(declined.err(), Some(ATTENTION_EXTENT_EMPTY), "{problem:?}");
+        }
     }
 }

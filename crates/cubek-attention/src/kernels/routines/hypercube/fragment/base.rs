@@ -270,3 +270,134 @@ impl HypercubeFragmentPartialAttentionRoutine {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::ATTENTION_WORKSPACE_ABSENT;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, qwen, storing_fp8,
+    };
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+    use std::collections::BTreeSet;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+
+    /// The elements the score and the value read, at every setting that prepares for `problem` on
+    /// `hw`.
+    fn fragment_reads(
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+    ) -> BTreeSet<(ElemType, ElemType)> {
+        HypercubeFragmentPartialAttentionRoutine::settings(hw)
+            .iter()
+            .filter_map(|settings| {
+                HypercubeFragmentPartialAttentionRoutine::prepare(hw, problem, settings).ok()
+            })
+            .map(|(blueprint, _)| {
+                let served = blueprint.microkernel.served(&problem.work_item()).elements;
+                (served.key, served.value)
+            })
+            .collect()
+    }
+
+    /// Every setting prepares, a decode step and a prompt's chunk alike, where the device offers a
+    /// square instruction: its cubes of one plane along the keys fit the shared memory of the
+    /// devices it is raced on.
+    #[test]
+    fn every_setting_prepares() {
+        for hw in [
+            offering(devices::m2_pro(), 8),
+            offering(devices::h100(), 16),
+        ] {
+            let listed = HypercubeFragmentPartialAttentionRoutine::settings(&hw);
+            for settings in &listed {
+                for problem in [qwen(1, 4096).unbounded(), qwen(16, 1000).unbounded()] {
+                    let prepared =
+                        HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings);
+                    assert!(prepared.is_ok(), "{settings} on {hw:?}: {prepared:?}");
+                }
+            }
+        }
+    }
+
+    /// The fragments multiply `e4m3` keys and `e4m3` values on the device's FP8 instruction, the
+    /// `f16` query converted ahead and the probabilities cast to `e4m3` beside the values, and
+    /// read every other side as the query's `f16`.
+    #[test]
+    fn an_fp8_cache_is_read_on_the_fp8_instruction() {
+        let hw = offering_fp8();
+        for (key, value) in FP8_CACHES {
+            let prompt = cached(512, 4096, key, value).unbounded();
+            let reads = fragment_reads(&hw, &prompt);
+            assert!(
+                reads.iter().any(|&(score, _)| score == E4M3) == (key == E4M3)
+                    && reads.iter().any(|&(_, read)| read == E4M3) == (value == E4M3)
+                    && reads.iter().all(|&(score, read)| {
+                        [F16, E4M3].contains(&score) && [F16, E4M3].contains(&read)
+                    }),
+                "{key:?} keys, {value:?} values: the fragments read {reads:?}"
+            );
+        }
+    }
+
+    /// On a device without the FP8 instruction each side of an FP8 cache is widened to the
+    /// query's `f16` by its stage as it fills.
+    #[test]
+    fn an_fp8_cache_is_widened_without_the_fp8_instruction() {
+        let hw = storing_fp8(offering(devices::rtx_pro_6000(), 16));
+        for (key, value) in FP8_CACHES {
+            let prompt = cached(512, 4096, key, value).unbounded();
+            let widened = fragment_reads(&hw, &prompt);
+            assert!(
+                !widened.is_empty() && widened.iter().all(|&read| read == (F16, F16)),
+                "{key:?} keys, {value:?} values: the fragments read {widened:?}"
+            );
+        }
+    }
+
+    /// Its planes run a matrix instruction on a plane width the device commits to: lacking every
+    /// feature, the default's microkernel serves nothing.
+    #[test]
+    fn declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+        let problem = qwen(16, 1000).unbounded();
+
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
+
+        let unserved = Decline::Unserved {
+            why: HypercubeAttentionMicrokernel::decline(&settings.microkernel),
+        };
+        assert_eq!(declined.err(), Some(unserved));
+    }
+
+    /// Queries lying end to end are read by the cube routines alone.
+    #[test]
+    fn queries_end_to_end_decline() {
+        let hw = offering(devices::h100(), 16);
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+        let problem = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 16 },
+            ..qwen(16, 1000).unbounded()
+        };
+
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
+
+        assert_eq!(declined.err(), Some(PACKED_QUERIES_UNREAD));
+    }
+
+    /// Its cubes leave their partials in the workspace: without one, it declines.
+    #[test]
+    fn declines_without_a_workspace() {
+        let hw = offering(devices::h100(), 16);
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+
+        let declined =
+            HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &qwen(16, 1000), &settings);
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+}

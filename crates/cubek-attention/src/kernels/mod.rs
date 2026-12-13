@@ -22,7 +22,6 @@ mod partitioning;
 mod prepared;
 mod preparer;
 mod problem;
-mod queries;
 mod race;
 mod routine;
 mod routines;
@@ -41,7 +40,6 @@ pub use packed::*;
 pub use partitioning::QueryOrder;
 pub use prepared::AttentionPrepared;
 pub use problem::*;
-pub use queries::*;
 pub use race::*;
 pub use routines::{
     CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings, HYPERCUBE_CUBES_UNMET,
