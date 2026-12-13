@@ -760,8 +760,7 @@ mod tests {
     }
 
     /// A windowed single position keeps its window as rows: every head of the group sees the
-    /// last keys the window spans, which no longer depends on which row it is. More positions
-    /// keep their own window.
+    /// last keys the window spans, whatever its row. More positions keep their own window.
     #[test]
     fn a_single_position_keeps_its_window_as_rows() {
         let window = core::num::NonZeroUsize::new(512).unwrap();
