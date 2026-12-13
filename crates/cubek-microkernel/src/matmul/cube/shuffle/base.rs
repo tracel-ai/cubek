@@ -328,7 +328,7 @@ impl CubeShuffleMatmulMicrokernel {
     };
 
     /// What a cube of tensor-core planes declines.
-    pub const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
+    pub(crate) const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
 
     /// This microkernel with its planes meeting as `meet` says: a routine whose cubes reuse their
     /// accumulator box after box meets in slots, which open afresh each box.

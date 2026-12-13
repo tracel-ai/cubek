@@ -1,6 +1,6 @@
 use crate::matmul::MatmulOperand;
+use cubecl::tile::Dimension;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Geometry, Projection};
 use cubecl::zspace::metadata::Metadata;
 use cubek_std::layout::contiguous;
 use cubek_std::layout::stored::Packing;
@@ -30,11 +30,14 @@ impl MatmulLayout {
     /// dim of extent one addresses nothing and never competes for the unit stride.
     /// Padding is served, but a stride *below* the row it steps over is a
     /// narrowed, permuted or aliasing view this binding cannot describe.
+    #[cfg(feature = "testing")]
     pub fn lines(
         dimensions: [Dimension; 2],
         extents: [usize; 2],
         strides: [usize; 2],
     ) -> Option<(Dimension, usize)> {
+        use cubecl::tile::{Geometry, Projection};
+
         let dimension = contiguous(&Metadata::new(extents, strides), dimensions)?;
         if !dimensions.contains(&dimension) {
             return None;

@@ -372,7 +372,7 @@ impl CubeStagedFillingDecline {
     /// through `window` and its planes split `planes_along_k` ways along `K`, keeps every plane
     /// contracting; `None` where planes may be set aside to fill it. The barriers the two sets
     /// meet on are the TMA engine's, which a TMA fill already asked of the device.
-    pub fn new(
+    pub(crate) fn new(
         engine: CopyEngine,
         pipelining: Pipelining,
         window: Scratch,
@@ -571,5 +571,42 @@ impl From<CubeStagedFillingDecline> for Decline {
             }
         };
         Decline::Unserved { why }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Planes are set aside to fill only a TMA fill of two stages or more, its fragments landing
+    /// whole and its planes contracting all of `K` each; every other fill names why not.
+    #[test]
+    fn planes_are_set_aside_only_beside_a_tma_fill_of_several_stages() {
+        let declined = |engine, pipelining, window, planes_along_k| {
+            CubeStagedFillingDecline::new(
+                engine,
+                pipelining,
+                window,
+                NonZeroUsize::new(planes_along_k).unwrap(),
+            )
+        };
+        let (tma, double) = (CopyEngine::Tma, Pipelining::DOUBLE);
+        assert_eq!(declined(tma, double, Scratch::None, 1), None);
+        assert_eq!(
+            declined(CopyEngine::AsyncCopy, double, Scratch::None, 1),
+            Some(CubeStagedFillingDecline::CopiedByUnits)
+        );
+        assert_eq!(
+            declined(tma, Pipelining::SINGLE, Scratch::None, 1),
+            Some(CubeStagedFillingDecline::OneStage)
+        );
+        assert_eq!(
+            declined(tma, double, Scratch::OneTile, 1),
+            Some(CubeStagedFillingDecline::Bounces)
+        );
+        assert_eq!(
+            declined(tma, double, Scratch::None, 2),
+            Some(CubeStagedFillingDecline::SplitAlongK)
+        );
     }
 }

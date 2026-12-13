@@ -1599,15 +1599,6 @@ mod base {
             Err(CubeStagedFillingDecline::OneStage.into())
         );
         assert!(set_aside(Pipelining::DOUBLE, devices::strix_halo(), &covered).is_err());
-        assert_eq!(
-            CubeStagedFillingDecline::new(
-                CopyEngine::Tma,
-                Pipelining::DOUBLE,
-                Scratch::OneTile,
-                NonZeroUsize::MIN
-            ),
-            Some(CubeStagedFillingDecline::Bounces)
-        );
     }
 
     /// The units hand a stage to the copy engine where the device has one, one stage in flight or
@@ -1639,16 +1630,6 @@ mod base {
         assert_eq!(
             prepared(Pipelining::DOUBLE, devices::h100(), &problem()),
             Ok(CopyEngine::AsyncCopy)
-        );
-        // Every unit fills, so none may be set aside.
-        assert_eq!(
-            CubeStagedFillingDecline::new(
-                CopyEngine::AsyncCopy,
-                Pipelining::DOUBLE,
-                Scratch::None,
-                NonZeroUsize::MIN
-            ),
-            Some(CubeStagedFillingDecline::CopiedByUnits)
         );
     }
 

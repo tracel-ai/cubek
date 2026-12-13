@@ -102,7 +102,7 @@ impl PlaneShuffleMatmulMicrokernel {
     /// What a packed lhs whose read along `K` is longer than the packed rhs's is declined with: the
     /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
     /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
-    pub const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
+    pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
         why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
               of the lhs along K is longer than the rhs's",
     };
@@ -120,6 +120,7 @@ impl PlaneShuffleMatmulMicrokernel {
     }
 
     /// Rows of the lhs one unit holds, each against every column it reads.
+    #[cfg(feature = "testing")]
     pub fn rows(&self) -> usize {
         self.plan.row_count
     }

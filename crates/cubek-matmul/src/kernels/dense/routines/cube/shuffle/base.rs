@@ -705,7 +705,7 @@ mod tests {
                     Err(Decline::Unserved { why }) => {
                         assert_eq!(
                             why,
-                            CubeShuffleMatmulMicrokernel::FRAGMENT_DECLINE,
+                            CubeShuffleMatmulMicrokernel::decline(&settings.microkernel),
                             "{other:?}"
                         )
                     }

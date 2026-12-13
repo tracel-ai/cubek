@@ -203,12 +203,14 @@ impl CubeStagedMatmulMicrokernel {
     }
 
     /// What one of its stages spans along the contraction.
+    #[cfg(feature = "testing")]
     pub fn depth(&self) -> CubeStagedDepth {
         self.plan.depth
     }
 
     /// The room its ring takes beside what else its cube holds: `None` until it is resolved
     /// ([`resolve`](Self::resolve)).
+    #[cfg(any(test, feature = "testing"))]
     pub fn room(&self) -> Option<RingRoom> {
         self.plan.room
     }
@@ -247,6 +249,7 @@ impl CubeStagedMatmulMicrokernel {
     }
 
     /// Whether it stages `operand`, an input.
+    #[cfg(feature = "testing")]
     pub fn stages(&self, operand: MatmulOperand) -> bool {
         self.plan.stages(operand)
     }
@@ -950,7 +953,7 @@ impl CubeStagedMatmulPlan {
         })
     }
 
-    /// As [`CubeStagedMatmulMicrokernel::stages`].
+    /// Whether it stages `operand`, an input.
     fn stages(&self, operand: MatmulOperand) -> bool {
         operand.staged_by(self.staged)
     }
