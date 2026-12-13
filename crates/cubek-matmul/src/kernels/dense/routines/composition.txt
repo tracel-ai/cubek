@@ -1622,7 +1622,7 @@ served by: unit-registers 12/12
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS` rows whole, each a row of the block it unrolls
+  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT` rows whole, each a row of the block it unrolls
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
 
 # rdna-vulkan · 512 rows · f16 × q8 (rows)
@@ -1670,7 +1670,7 @@ served by: unit-registers 12/12
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS` rows whole, each a row of the block it unrolls
+  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT` rows whole, each a row of the block it unrolls
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
 
 # rdna-vulkan · 512 rows · bf16 × q8 (rows)

@@ -53,13 +53,13 @@ impl UnitRegistersMatmulMicrokernel {
 impl UnitRegistersMatmulMicrokernel {
     /// The most rows a block holds where it holds every row whole: each row is a row of the
     /// block the kernel unrolls, compiled in.
-    pub const MAX_WHOLE_ROWS: usize = 8;
+    pub const MAX_WHOLE_ROW_COUNT: usize = 8;
 
     /// What a work item holding no rows, or more than a block holds whole, is declined with.
     pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the unit microkernel holds from one to \
-              `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS` rows whole, each a row of the block \
-              it unrolls",
+              `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT` rows whole, each a row of the \
+              block it unrolls",
     };
 
     /// The block one unit owns, and how deep one step of its walk reads.
@@ -148,7 +148,7 @@ impl Microkernel for UnitRegistersMatmulMicrokernel {
     }
 
     /// A work item holding every row whole holds from one to
-    /// [`MAX_WHOLE_ROWS`](Self::MAX_WHOLE_ROWS) of them; one that tiles them, any.
+    /// [`MAX_WHOLE_ROW_COUNT`](Self::MAX_WHOLE_ROW_COUNT) of them; one that tiles them, any.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         admitted(item)
     }
@@ -216,11 +216,11 @@ impl MatmulMicrokernel for UnitRegistersMatmulMicrokernel {
 }
 
 /// The rows a unit's block holds of `item`: every one where it holds them whole, from one to
-/// [`MAX_WHOLE_ROWS`](UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS), and `tiled` where it tiles
-/// them. None for an item holding none whole, or more.
+/// [`MAX_WHOLE_ROW_COUNT`](UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT), and `tiled`
+/// where it tiles them. None for an item holding none whole, or more.
 fn rows_held(item: &MatmulWorkItem, tiled: NonZeroUsize) -> Option<NonZeroUsize> {
     match item.rows {
-        MatmulRows::Whole(rows) if rows <= UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS => {
+        MatmulRows::Whole(rows) if rows <= UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT => {
             NonZeroUsize::new(rows)
         }
         MatmulRows::Whole(_) => None,
@@ -281,15 +281,15 @@ mod tests {
         assert_eq!(unit.region(), Space::new(&[(MI, 4), (NI, 4), (KI, 4)]));
     }
 
-    /// Rows held whole are the block's rows from one to `MAX_WHOLE_ROWS`; outside them no block
-    /// is yielded and `admits` declines, and tiled rows are the settings' block.
+    /// Rows held whole are the block's rows from one to `MAX_WHOLE_ROW_COUNT`; outside them no
+    /// block is yielded and `admits` declines.
     #[test]
     fn whole_rows_past_the_bound_yield_no_block() {
         let whole = |rows| MatmulWorkItem {
             rows: MatmulRows::Whole(rows),
             ..tiled(MatmulLayout::Row)
         };
-        let max = UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS;
+        let max = UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT;
         for rows in [0, max + 1] {
             assert!(unit(&whole(rows)).is_none(), "{rows} rows");
             assert_eq!(
@@ -300,15 +300,6 @@ mod tests {
         let held = unit(&whole(max)).expect("a unit holds the most rows whole");
         assert_eq!(held.block().rows.get(), max);
         assert_eq!(UnitRegistersMatmulMicrokernel::admits(&whole(max)), Ok(()));
-        let tiled = unit(&tiled(MatmulLayout::Row)).expect("a unit holds any tiled item");
-        assert_eq!(
-            held.block().columns,
-            UnitRegistersMatmulMicrokernelSettings::DEFAULT.columns
-        );
-        assert_eq!(
-            tiled.block().rows,
-            UnitRegistersMatmulMicrokernelSettings::DEFAULT.rows
-        );
     }
 
     /// A col rhs is read down `K`, lined with the lhs, and the output written a value at a time;

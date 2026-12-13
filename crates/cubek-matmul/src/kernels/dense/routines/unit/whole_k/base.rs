@@ -395,9 +395,9 @@ mod tests {
                 &settings,
             )
         };
-        assert!(rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS).is_ok());
+        assert!(rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT).is_ok());
         assert_eq!(
-            rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS + 1).err(),
+            rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT + 1).err(),
             Some(UnitRegistersMatmulMicrokernel::WHOLE_ROWS_OUT_OF_RANGE)
         );
     }

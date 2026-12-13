@@ -115,24 +115,24 @@ impl PlaneShuffleMatmulMicrokernel {
     /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
     /// where the rhs runs along `N`, or a packed rhs's steps of them.
     pub fn columns(&self) -> usize {
-        self.plan.columns
+        self.plan.column_element_count
     }
 
     /// Rows of the lhs one unit holds, each against every column it reads.
     pub fn rows(&self) -> usize {
-        self.plan.rows
+        self.plan.row_count
     }
 
     /// Groups of units the plane holds beside each other along `N`, each reading its own run of
     /// columns.
     pub fn groups_along_n(&self) -> usize {
-        self.plan.groups_along_n
+        self.plan.group_count_along_n
     }
 
     /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
     /// `K`.
     pub fn units_along_k(&self) -> usize {
-        self.plan.units_along_k
+        self.plan.unit_count_along_k
     }
 
     /// The plane width this kernel is compiled for, which its launch must match: the units add
@@ -266,13 +266,13 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
                     let (columns, depth, cell) = step;
                     Self {
                         plan: PlaneShufflePlan {
-                            rows: rows / units_along_m,
-                            columns,
-                            depth,
-                            cell,
-                            units_along_m,
-                            units_along_k,
-                            groups_along_n: shared / units_along_k,
+                            row_count: rows / units_along_m,
+                            column_element_count: columns,
+                            depth_element_count: depth,
+                            cell_scalar_count: cell,
+                            unit_count_along_m: units_along_m,
+                            unit_count_along_k: units_along_k,
+                            group_count_along_n: shared / units_along_k,
                             orders: MatmulOperands {
                                 rhs,
                                 ..MatmulOperands::all(BindingOrder::Stated)
@@ -574,10 +574,10 @@ mod tests {
         assert!(planes(&within) > 0);
     }
 
-    /// `admits` holds from one row to `MAX_ROWS`, every one whole, and an rhs lined along `K` or
-    /// `N`; candidates yield no plane outside the rows either.
+    /// `admits` holds from one row to `MAX_ROWS`, every one whole; candidates yield no plane
+    /// outside the rows either.
     #[test]
-    fn admits_refuses_rows_out_of_range_and_a_strided_rhs() {
+    fn admits_refuses_rows_out_of_range() {
         let settings = PlaneShuffleMatmulMicrokernelSettings::DEFAULT;
         let hw = devices::m2_pro();
         let max = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
@@ -600,6 +600,11 @@ mod tests {
             assert_eq!(planes.count(), 0, "{:?}", item.rows);
         }
         assert_eq!(PlaneShuffleMatmulMicrokernel::admits(&item(max)), Ok(()));
+    }
+
+    /// `admits` holds an rhs lined along `K` or `N`, and refuses one lined along neither.
+    #[test]
+    fn admits_refuses_a_strided_rhs() {
         let strided = MatmulWorkItem {
             layouts: MatmulOperands {
                 rhs: MatmulLayout::Strided,
@@ -658,9 +663,9 @@ mod tests {
         let plane = plane(8, PlaneShuffleMatmulMicrokernelSettings::TWO_ROWS_A_UNIT);
         assert_eq!(
             (
-                plane.plan.rows,
-                plane.plan.units_along_m,
-                plane.plan.units_along_k
+                plane.plan.row_count,
+                plane.plan.unit_count_along_m,
+                plane.plan.unit_count_along_k
             ),
             (2, 4, 8)
         );
@@ -675,8 +680,8 @@ mod tests {
             rows_per_unit: NonZeroUsize::new(1),
             ..PlaneShuffleMatmulMicrokernelSettings::DEFAULT
         };
-        assert_eq!(plane(1, one_a_unit).plan.units_along_m, 1);
-        assert_eq!(plane(3, one_a_unit).plan.units_along_m, 1);
+        assert_eq!(plane(1, one_a_unit).plan.unit_count_along_m, 1);
+        assert_eq!(plane(3, one_a_unit).plan.unit_count_along_m, 1);
     }
 
     /// Split rows cut a unit's registers: a quarter of the accumulator at eight rows, two a unit.
@@ -758,22 +763,22 @@ mod tests {
         let plane = packed(8, 2);
         assert_eq!(
             (
-                plane.plan.rows,
-                plane.plan.units_along_m,
-                plane.plan.units_along_k
+                plane.plan.row_count,
+                plane.plan.unit_count_along_m,
+                plane.plan.unit_count_along_k
             ),
             (2, 4, 8)
         );
         assert_eq!(plane.plane_width(), 32);
-        assert_eq!((plane.columns(), plane.plan.depth), (1, 64));
+        assert_eq!((plane.columns(), plane.plan.depth_element_count), (1, 64));
     }
 
     /// Rows a unit's share cannot split stay whole against a packed rhs too: one row, and three
     /// rows the plane's width does not divide.
     #[test]
     fn packed_rows_no_unit_split_divides_stay_whole() {
-        assert_eq!(packed(1, 2).plan.units_along_m, 1);
-        assert_eq!(packed(3, 1).plan.units_along_m, 1);
+        assert_eq!(packed(1, 2).plan.unit_count_along_m, 1);
+        assert_eq!(packed(3, 1).plan.unit_count_along_m, 1);
     }
 
     /// A packed rhs is read a step of `K` a turn: a setting stating a deeper block sizes no plane
@@ -802,7 +807,10 @@ mod tests {
             PlaneShuffleMatmulMicrokernel::candidates(&hw, &tile_order(1), &settings).collect();
         assert!(!planes.is_empty());
         for plane in planes {
-            assert!(plane.plan.units_along_k < plane.plane_width(), "{plane}");
+            assert!(
+                plane.plan.unit_count_along_k < plane.plane_width(),
+                "{plane}"
+            );
             assert!(plane.groups_along_n() > 1, "{plane}");
         }
     }
@@ -819,7 +827,7 @@ mod tests {
                 .collect();
         assert!(!planes.is_empty());
         for plane in planes {
-            assert_eq!(plane.plan.units_along_k, 4, "{plane}");
+            assert_eq!(plane.plan.unit_count_along_k, 4, "{plane}");
             assert_eq!(plane.groups_along_n(), 8, "{plane}");
         }
     }
@@ -835,7 +843,7 @@ mod tests {
                 .collect();
         assert!(!planes.is_empty());
         for plane in planes {
-            assert!(plane.plan.units_along_k > 1, "{plane}");
+            assert!(plane.plan.unit_count_along_k > 1, "{plane}");
             assert!(plane.groups_along_n() > 1, "{plane}");
         }
     }

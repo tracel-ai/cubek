@@ -200,14 +200,14 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// The most rows a plane holds against a packed rhs: one fragment's, the decoding
     /// instruction's `m`, every row held whole.
-    pub const MAX_PACKED_ROWS: usize = 16;
+    pub const MAX_PACKED_ROW_COUNT: usize = 16;
 
-    /// What a packed item holding none or more than [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS)
-    /// rows whole is declined with.
+    /// What a packed item holding none or more than
+    /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the plane fragment holds from one to \
-              `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` rows whole against a packed rhs, \
-              the rows of one fragment, or rows a stage tiles",
+              `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT` rows whole against a packed \
+              rhs, the rows of one fragment, or rows a stage tiles",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
@@ -534,7 +534,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// The values of `K` a fragment's lane run looks one scale up for: NVFP4's block. A packed
     /// rhs's fragments decode under scale blocks a whole number of them long, NVFP4's sixteen
     /// values or MXFP4's thirty-two.
-    const DECODED_BLOCK: usize = 16;
+    const DECODED_BLOCK_VALUE_COUNT: usize = 16;
 
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of
     /// sixteen-value blocks along `K`, read along `K` alone, is declined with.
@@ -598,7 +598,8 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// Whether a packed `item`'s operands are what the fragments contract: a 16-bit lhs,
     /// and a packed rhs of `e2m1` codes, the only values a lane run decodes, read along `K` alone,
-    /// under scale blocks along `K` a whole number of [`DECODED_BLOCK`](Self::DECODED_BLOCK) long.
+    /// under scale blocks along `K` a whole number of
+    /// [`DECODED_BLOCK_VALUE_COUNT`](Self::DECODED_BLOCK_VALUE_COUNT) long.
     fn serves(item: &MatmulWorkItem, space: &MatmulBlocks) -> bool {
         let rhs = &space.operand(MatmulOperand::Rhs);
         let sixteen_bits = matches!(
@@ -615,7 +616,7 @@ impl PlaneFragmentMatmulMicrokernel {
             && rhs.read(N) == 1
             && rhs
                 .grouping(K, space.k)
-                .is_some_and(|block| block.is_multiple_of(Self::DECODED_BLOCK))
+                .is_some_and(|block| block.is_multiple_of(Self::DECODED_BLOCK_VALUE_COUNT))
     }
 
     /// The planes against the packed rhs of `space`: one fragment of the decoding instruction's
@@ -669,7 +670,8 @@ impl PlaneFragmentMatmulMicrokernel {
         // once a step.
         let rows_fit = match item.rows {
             MatmulRows::Whole(rows) => {
-                grid.along_m == NonZeroUsize::MIN && (1..=Self::MAX_PACKED_ROWS).contains(&rows)
+                grid.along_m == NonZeroUsize::MIN
+                    && (1..=Self::MAX_PACKED_ROW_COUNT).contains(&rows)
             }
             MatmulRows::Tiled => true,
         };
@@ -1497,9 +1499,9 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     }
 
     /// Any float item. A packed one ([`MatmulWorkItem::blocks`]) whose rows a stage tiles, or that
-    /// holds from one to [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS) whole, against operands it
-    /// contracts (`OPERANDS_UNSERVED`): a 16-bit lhs against an rhs it decodes, or, rows tiled,
-    /// two inputs read as the codes they store.
+    /// holds from one to [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) whole, against
+    /// operands it contracts (`OPERANDS_UNSERVED`): a 16-bit lhs against an rhs it decodes, or,
+    /// rows tiled, two inputs read as the codes they store.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         admitted(item)
     }
@@ -1624,7 +1626,7 @@ fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
     };
     let served = match item.rows {
         MatmulRows::Whole(rows)
-            if !(1..=PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS).contains(&rows) =>
+            if !(1..=PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT).contains(&rows) =>
         {
             return Err(PlaneFragmentMatmulMicrokernel::ROWS_OUT_OF_RANGE);
         }

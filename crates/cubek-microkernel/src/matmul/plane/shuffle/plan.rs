@@ -22,28 +22,28 @@ pub struct PlaneShufflePlan {
     /// An extent a blueprint holds, an exception to the crate's rule: every row sits in registers
     /// beside each step of the rhs, so each row count is a kernel of its own whatever the
     /// binding says.
-    pub rows: usize,
+    pub row_count: usize,
     /// Elements of the output's columns one unit reads a step: the settings' columns, each a
     /// vector where the rhs runs along `N`, or a packed rhs's steps of them.
-    pub columns: usize,
+    pub column_element_count: usize,
     /// Elements of `K` one unit reads a step: the settings' depth, each a vector where the rhs
     /// runs along `K`, or a packed rhs's step of it.
-    pub depth: usize,
+    pub depth_element_count: usize,
     /// Scalars one cell of a unit's accumulator holds: a col rhs's line of partials, summed on
     /// drain, a packed rhs's read along `K`, one for a row rhs. Widths settle after the
     /// microkernel, so a line covers the widest vector the rhs could bind.
-    pub cell: usize,
-    /// Units side by side along `M`, each holding its own `rows`: one where a unit holds every
+    pub cell_scalar_count: usize,
+    /// Units side by side along `M`, each holding its own `row_count`: one where a unit holds every
     /// row.
-    pub units_along_m: usize,
-    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
+    pub unit_count_along_m: usize,
+    /// Units sharing one run of columns and rows, each taking every `unit_count_along_k`-th step of
     /// `K`: its settings' `k_split`, resolved against the plane's share left by the units along
     /// `M`, the device's transaction size and the element.
-    pub units_along_k: usize,
-    /// Groups of `units_along_m × units_along_k` units the plane holds beside each other along
-    /// `N`: the rest of the width the device commits to, so the groups and their units fill the
-    /// plane exactly.
-    pub groups_along_n: usize,
+    pub unit_count_along_k: usize,
+    /// Groups of `unit_count_along_m × unit_count_along_k` units the plane holds beside each
+    /// other along `N`: the rest of the width the device commits to, so the groups and their units
+    /// fill the plane exactly.
+    pub group_count_along_n: usize,
     /// The order each operand is read in. The rhs's is the dimension each unit's step runs along:
     /// [`InBufferOrder`](BindingOrder::InBufferOrder) for a col rhs, contiguous along `K`,
     /// and [`Stated`](BindingOrder::Stated) for a row rhs, contiguous along `N`; the others are
@@ -60,14 +60,14 @@ impl PlaneShufflePlan {
     /// The plane width this kernel is compiled for, which its launch must match: the units add
     /// their partials across exactly this many lanes.
     pub fn plane_width(&self) -> usize {
-        self.groups_along_n * self.units_along_m * self.units_along_k
+        self.group_count_along_n * self.unit_count_along_m * self.unit_count_along_k
     }
 
     /// The dimension a unit's columns land on, and how many of it a unit holds: the one of the
     /// dimensions a packed rhs's blocks split `N` into.
     pub fn column_cut(&self) -> (Dimension, usize) {
         let Some(blocks) = &self.blocks else {
-            return (self.dimensions.n, self.columns);
+            return (self.dimensions.n, self.column_element_count);
         };
         let [cut] = blocks
             .space
@@ -83,9 +83,9 @@ impl PlaneShufflePlan {
     /// [`tiling`](crate::matmul::MatmulStatement::tiling).
     pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
         match dim {
-            MatmulDim::M => self.rows,
-            MatmulDim::N => self.columns,
-            MatmulDim::K => self.depth,
+            MatmulDim::M => self.row_count,
+            MatmulDim::N => self.column_element_count,
+            MatmulDim::K => self.depth_element_count,
         }
     }
 
@@ -93,11 +93,11 @@ impl PlaneShufflePlan {
     /// block of the lhs and the rhs, a packed rhs's a word a column. The compiler adds
     /// addressing and loop state on top.
     pub fn registers_per_unit(&self, item: &MatmulWorkItem) -> u32 {
-        let [rows, columns] = [self.rows, self.columns];
+        let [rows, columns] = [self.row_count, self.column_element_count];
         let (lhs, rhs) = match &self.blocks {
             None => (
-                rows * self.depth,
-                columns * self.depth * item.elements.rhs.size(),
+                rows * self.depth_element_count,
+                columns * self.depth_element_count * item.elements.rhs.size(),
             ),
             Some(blocks) => (
                 rows * blocks.space.operand(MatmulOperand::Rhs).read(K),
@@ -116,7 +116,7 @@ impl PlaneShufflePlan {
 
     /// Scalars one unit's accumulator holds: a cell per row and column.
     pub fn accumulator_scalars(&self) -> usize {
-        self.rows * self.columns * self.cell
+        self.row_count * self.column_element_count * self.cell_scalar_count
     }
 
     /// The turns the plane's units take through a packed rhs's `K`, a word of scale blocks a
@@ -126,7 +126,10 @@ impl PlaneShufflePlan {
         let space = &self.blocks?.space;
         space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
         let [(_, blocks), _] = space.operand(MatmulOperand::Rhs).dimensions(K, space.k);
-        Some(blocks / (space.operand(MatmulOperand::Rhs).scales_per_word() * self.units_along_k))
+        Some(
+            blocks
+                / (space.operand(MatmulOperand::Rhs).scales_per_word() * self.unit_count_along_k),
+        )
     }
 
     /// What one step of the plane covers where its units take `K` in turns: one unit's step, and
@@ -158,7 +161,8 @@ impl PlaneShufflePlan {
             operand: MatmulOperand::Rhs,
             with: self.rhs_partner(),
         };
-        let elementwise = (self.orders.rhs == BindingOrder::InBufferOrder && self.columns > 1)
+        let elementwise = (self.orders.rhs == BindingOrder::InBufferOrder
+            && self.column_element_count > 1)
             .then_some(VectorRequirement::Elementwise {
                 operand: MatmulOperand::Out,
             });
@@ -198,19 +202,23 @@ impl PlaneShufflePlan {
     /// A dimension the units do not spread over is not stated: the tile DSL reads a stated level of
     /// one as a level the accumulator has to shape itself to.
     fn float_step_levels(&self) -> Levels {
-        let units_along_k = self.units_along_k;
+        let unit_count_along_k = self.unit_count_along_k;
         let MatmulDimensions { m, n, k } = self.dimensions;
-        let leaf = Levels::leaf(&[(m, self.rows), (n, self.columns), (k, self.depth)]);
+        let leaf = Levels::leaf(&[
+            (m, self.row_count),
+            (n, self.column_element_count),
+            (k, self.depth_element_count),
+        ]);
         let units: Vec<_> = [
-            (n, self.groups_along_n),
-            (m, self.units_along_m),
-            (k, units_along_k),
+            (n, self.group_count_along_n),
+            (m, self.unit_count_along_m),
+            (k, unit_count_along_k),
         ]
         .into_iter()
         .filter(|&(_, count)| count > 1)
         .collect();
         // Stated even when it cuts nothing, on a plane of one unit: the walk steps into it.
-        match units_along_k {
+        match unit_count_along_k {
             1 => leaf.units(&units),
             _ => leaf.units(&units).interleaved(k),
         }
@@ -219,7 +227,7 @@ impl PlaneShufflePlan {
     /// The cut of `M` a unit's rows land on in a packed rhs's space, where units along `M`
     /// split them.
     fn row_cut(&self) -> Option<(Dimension, usize)> {
-        (self.units_along_m > 1).then(|| (blocked(M).1, self.rows))
+        (self.unit_count_along_m > 1).then(|| (blocked(M).1, self.row_count))
     }
 
     /// The unit's step and the plane's units, the units taking `K`'s scale blocks in turns.
@@ -258,18 +266,18 @@ impl PlaneShufflePlan {
         let space = &blocks.space;
         space
             .operand(MatmulOperand::Rhs)
-            .spread_across(K, space.k, self.units_along_k)
+            .spread_across(K, space.k, self.unit_count_along_k)
             .expect("candidates hold the units to a spread of K")
     }
 
     /// The plane's units over a packed rhs's space: its groups side by side along `N`, the
     /// units of each along `M`, and along `K`.
     fn block_units(&self, spread: &Spread) -> Vec<(Dimension, usize)> {
-        [(self.column_cut().0, self.groups_along_n)]
+        [(self.column_cut().0, self.group_count_along_n)]
             .into_iter()
             .chain(
                 self.row_cut()
-                    .map(|(dimension, _)| (dimension, self.units_along_m)),
+                    .map(|(dimension, _)| (dimension, self.unit_count_along_m)),
             )
             .chain(spread.units.iter().copied())
             .collect()
@@ -295,12 +303,12 @@ impl core::fmt::Display for PlaneShufflePlan {
         write!(
             f,
             "rows={} block={}x{} units={}x{}x{} rhs={weight}",
-            self.rows,
-            self.columns,
-            self.depth,
-            self.units_along_m,
-            self.units_along_k,
-            self.groups_along_n
+            self.row_count,
+            self.column_element_count,
+            self.depth_element_count,
+            self.unit_count_along_m,
+            self.unit_count_along_k,
+            self.group_count_along_n
         )
     }
 }
