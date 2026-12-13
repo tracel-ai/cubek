@@ -40,6 +40,17 @@ impl ColumnRoles {
         }
     }
 
+    /// The roles of a reader holding `count` matrices along its columns, the extent of its
+    /// [`S`](crate::matmul_dimensions::S): one, or a pair. `None` for any other count, which no
+    /// weight's columns hold.
+    pub fn from_count(count: usize) -> Option<Self> {
+        match count {
+            1 => Some(Self::Single),
+            2 => Some(Self::Pairs),
+            _ => None,
+        }
+    }
+
     /// The dimension a reader takes the roles apart along: [`S`] under pairs, none for one matrix.
     pub fn dimension(self) -> Option<Dimension> {
         match self {
@@ -79,6 +90,18 @@ mod tests {
             ColumnRoles::of_fragments(&[(6, 8), (8, 1)]),
             Some(ColumnRoles::Single)
         );
+    }
+
+    /// One matrix or a pair are read back from their count; no other count is roles.
+    #[test]
+    fn from_count_reads_one_matrix_or_a_pair() {
+        for roles in [ColumnRoles::Single, ColumnRoles::Pairs] {
+            assert_eq!(ColumnRoles::from_count(roles.count()), Some(roles));
+        }
+        assert_eq!(ColumnRoles::from_count(1), Some(ColumnRoles::Single));
+        assert_eq!(ColumnRoles::from_count(2), Some(ColumnRoles::Pairs));
+        assert_eq!(ColumnRoles::from_count(0), None);
+        assert_eq!(ColumnRoles::from_count(3), None);
     }
 
     /// Pairs split only an even count of columns; one matrix holds any.
