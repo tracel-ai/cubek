@@ -105,9 +105,8 @@ impl CubeStagedReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - The cube that runs it holds the planes it was built with, each
-    ///   [`lanes`](CubeStagedReduceMicrokernel::lanes) wide, the width the device commits to, and
-    ///   that width is a power of two.
+    /// - The cube that runs it holds the planes it was built with, each as wide as the plane the
+    ///   device commits to, the width [`best`](Microkernel::best) built it at, a power of two.
     /// - Its shared memory at the launch's width
     ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
     ///   device's budget.
@@ -240,6 +239,10 @@ impl Microkernel for CubeStagedReduceMicrokernel {
         candidate_of(hw, *item, settings)
     }
 
+    /// # Panics
+    ///
+    /// Where its item writes what its operation does not allow
+    /// ([`ReduceWorkItem::requirement`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
         vectorization.require(self.item.requirement());
     }

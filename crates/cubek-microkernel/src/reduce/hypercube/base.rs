@@ -56,8 +56,8 @@ impl HypercubeLastArrivalReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the part's
-    ///   lanes, the width the device commits to.
+    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the plane
+    ///   the device commits to, the width [`best`](Microkernel::best) built it at.
     /// - `arrivals[counter]` holds zero when the launch starts, and exactly `parts` cubes of the
     ///   launch count themselves in at it, each once, each with its own `part` below `parts`.
     /// - No other row's cubes write the slots of `partials` and `partial_indices` this row's
@@ -191,6 +191,10 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
         })
     }
 
+    /// # Panics
+    ///
+    /// Where its item writes what its operation does not allow
+    /// ([`ReduceWorkItem::requirement`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
         vectorization.require(self.part.item().requirement());
     }

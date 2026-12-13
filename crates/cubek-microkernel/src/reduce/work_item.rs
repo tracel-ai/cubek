@@ -64,7 +64,17 @@ impl ReduceWorkItem {
     /// output takes one cell per row (`k` for a top-k); lines across it, a line of the input is a
     /// line of the output, one row a lane. That a line never runs past a row is the launch's to
     /// require, which knows the rows' length.
+    ///
+    /// # Panics
+    ///
+    /// Where it writes what its operation does not allow, which breaks the type's Assumption.
     pub fn requirement(&self) -> VectorRequirement<ReduceOperand> {
+        assert!(
+            self.writes_what_its_operation_allows(),
+            "ReduceWorkItem: {:?} does not write {:?}",
+            self.operation,
+            self.writes
+        );
         if self.lines_along == REDUCED {
             return VectorRequirement::Elementwise {
                 operand: ReduceOperand::Out,
@@ -77,7 +87,8 @@ impl ReduceWorkItem {
     }
 
     /// The widest line its carrier keeps in a unit's registers on `hw`, where the carrier bounds
-    /// it: the device's vector registers, in bytes, over the carrier's bytes a lane.
+    /// it: the device's vector registers, each as wide as a load, in bytes, over the carrier's
+    /// bytes a lane.
     ///
     /// # Guarantees
     ///
@@ -90,7 +101,7 @@ impl ReduceWorkItem {
     pub fn widest_line(&self, hw: &Hardware) -> Option<usize> {
         let value_bytes = self.accumulator.size();
         let register_bytes = hw.vector_registers(self.accumulator).count()
-            * hw.register_values(self.accumulator)
+            * hw.load_values(self.accumulator)
             * value_bytes;
         self.operation
             .carrier()
@@ -252,6 +263,16 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "does not write")]
+    fn an_arg_max_writing_its_values_alone_panics_on_the_host() {
+        ReduceWorkItem {
+            writes: ReduceWrites::Values,
+            ..item(ReduceOperation::ArgMax, REDUCED)
+        }
+        .requirement();
+    }
+
+    #[test]
     fn an_arg_max_never_writes_its_values_alone() {
         let values_alone = ReduceWorkItem {
             writes: ReduceWrites::Values,
@@ -283,6 +304,31 @@ mod tests {
         let widest =
             item(ReduceOperation::ArgTopK { k: 16 }, REDUCED).widest_line(&devices::m2_pro());
         assert_eq!(widest, Some(2));
+    }
+
+    /// m2_pro's sixteen registers are 16 bytes wide whatever its widest vector: 256 bytes, over
+    /// 48 a lane for eight slots of an f16 and a `u32`.
+    #[test]
+    fn an_arg_top_k_of_f16_counts_its_registers_whole_on_m2_pro() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = ReduceWorkItem {
+            input: f16,
+            accumulator: f16,
+            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED)
+        };
+        assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
+    }
+
+    /// 256 bytes over 40 a lane for eight slots of an i8 and a `u32`.
+    #[test]
+    fn an_arg_top_k_of_i8_counts_its_registers_whole_on_m2_pro() {
+        let i8 = ElemType::Int(cubecl::ir::IntKind::I8);
+        let item = ReduceWorkItem {
+            input: i8,
+            accumulator: i8,
+            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED)
+        };
+        assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
     }
 
     /// strix_halo's sixteen registers hold eight f16 values each: 256 bytes, over 48 a lane for

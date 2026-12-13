@@ -85,6 +85,10 @@ impl Microkernel for UnitDirectReduceMicrokernel {
         core::iter::once(Self { item: *item })
     }
 
+    /// # Panics
+    ///
+    /// Where its item writes what its operation does not allow
+    /// ([`ReduceWorkItem::requirement`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
         vectorization.require(self.item.requirement());
     }

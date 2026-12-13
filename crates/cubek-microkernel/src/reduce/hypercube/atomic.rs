@@ -37,9 +37,9 @@ impl HypercubeAtomicReduceMicrokernel {
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its part's item.
     /// - Its part's item is a sum, what [`admits`](Microkernel::admits) accepts.
-    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the part's
-    ///   lanes, the width the device commits to, a power of two, and `cube` is a region of the
-    ///   levels the part states.
+    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the plane
+    ///   the device commits to, the width [`best`](Microkernel::best) built it at, a power of two,
+    ///   and `cube` is a region of the levels the part states.
     /// - Its part's shared memory at the launch's width
     ///   ([`CubeStagedReduceMicrokernel::shared_memory_bytes_at_lane_count`]) fits the device's
     ///   budget.
@@ -127,6 +127,10 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
         CubeStagedReduceMicrokernel::best(hw, item, settings).map(|part| Self { part })
     }
 
+    /// # Panics
+    ///
+    /// Where its item writes what its operation does not allow
+    /// ([`ReduceWorkItem::requirement`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
         self.part.vectorize(&(), vectorization);
     }
