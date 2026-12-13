@@ -119,10 +119,13 @@ fn a_converted_query_is_its_host_cast() {
         &query,
         &problem,
     );
-    let (_, grid) = UnitConvertQueryAttentionRoutine::prepare_first_served(&hw, &problem)
+    let launch = UnitConvertQueryAttentionRoutine::prepare_first_served(&hw, &problem)
         .expect("the conversion should prepare on any device");
+    let convert =
+        UnitConvertQueryAttentionRoutine::bind(&client, &problem, &launch, &query, &converted)
+            .expect("the device should spawn the grid it was prepared for");
 
-    UnitConvertQueryAttentionRoutine::launch(&client, &problem, &grid, &query, &converted);
+    convert();
 
     assert_eq!(converted.binding().handle.size_in_used(), bytes);
     assert_eq!(converted.binding().strides[0], 0);

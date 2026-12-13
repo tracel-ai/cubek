@@ -107,13 +107,13 @@ fn block_pages_match_the_host_table() {
         listed_count: LISTED,
         blocks_per_page_count: BLOCKS_PER_PAGE as usize,
     };
-    let (_, grid) = UnitBlockPagesAttentionRoutine::prepare_first_served(&hw, &problem)
+    let launch = UnitBlockPagesAttentionRoutine::prepare_first_served(&hw, &problem)
         .expect("the routine should prepare on any device");
     let (blocks, pages, handle, table) = device_tables(&client);
     UnitBlockPagesAttentionRoutine::launch(
         &client,
         &problem,
-        &grid,
+        &launch,
         UnitBlockPagesAttentionArgs {
             blocks: &blocks,
             pages: &pages,
@@ -121,7 +121,8 @@ fn block_pages_match_the_host_table() {
             page_step_block_count: PAGE_BLOCKS as usize,
             last_page: LAST_PAGE as usize,
         },
-    );
+    )
+    .expect("the device should spawn the grid it was prepared for");
 
     assert_eq!(read(&client, handle), host_table());
 }

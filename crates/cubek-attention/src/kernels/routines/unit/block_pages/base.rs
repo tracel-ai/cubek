@@ -1,7 +1,7 @@
 //! The table composing listed blocks of keys with a cache's pages
 //! ([`UnitBlockPagesAttentionRoutine`]).
 
-use super::kernel::unit_block_pages_attention_kernel;
+use super::kernel::{LISTED, unit_block_pages_attention_kernel};
 use crate::kernels::ATTENTION_EXTENT_EMPTY;
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
@@ -10,7 +10,7 @@ use cubecl::prelude::*;
 use cubecl::std::FastDivmod;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::UnitCube;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubecl::{self as cubecl, cube};
 use cubek_std::Hardware;
@@ -19,9 +19,6 @@ use cubek_std::microkernel::{
 };
 use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
-
-/// The listed blocks, one a unit: the only dimension of the block-pages space.
-const LISTED: Dimension = Dimension(0);
 
 /// What the block-pages routine declines of a table whose entries a `u32` does not count.
 pub const BLOCK_PAGES_UNCOUNTED: Decline = Decline::Unserved {
@@ -193,18 +190,19 @@ impl Routine for UnitBlockPagesAttentionRoutine {
     type Microkernel = UnitBlockPagesMicrokernel;
     type Settings = UnitBlockPagesAttentionRoutineSettings;
     type Blueprint = UnitBlockPagesAttentionBlueprint;
-    type Partitioning = ();
+    type Partitioning = Partitioning;
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![UnitBlockPagesAttentionRoutineSettings::DEFAULT]
     }
 
+    /// Its own code reads and writes the tables through its microkernel alone.
     fn vectorize(
         microkernel: &Self::Microkernel,
-        partitioning: &(),
+        _partitioning: &Partitioning,
         vectorization: &mut Vectorization<UnitBlockPagesOperand>,
     ) {
-        microkernel.vectorize(partitioning, vectorization);
+        microkernel.vectorize(&(), vectorization);
     }
 
     fn prepare(
@@ -264,18 +262,29 @@ pub struct UnitBlockPagesAttentionArgs<'a> {
 }
 
 impl UnitBlockPagesAttentionRoutine {
-    /// The launch on `grid` writing `args`' table for `problem`.
+    /// The launch of `(blueprint, grid)` writing `args`' table for `problem`.
     ///
     /// # Assumptions
     ///
-    /// `grid` is what [`prepare`](Routine::prepare) gave for `problem` on the device of `client`,
-    /// and `args` holds tables of `problem`'s sequences and listed blocks.
+    /// `(blueprint, grid)` is what [`prepare`](Routine::prepare) gave for `problem` on the device
+    /// of `client`, and `args` holds tables of `problem`'s sequences and listed blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the device refuses the grid `prepare` admitted.
     pub fn launch(
         client: &Client,
         problem: &UnitBlockPagesAttentionProblem,
-        grid: &Grid,
+        (blueprint, grid): &(UnitBlockPagesAttentionBlueprint, Grid),
         args: UnitBlockPagesAttentionArgs,
-    ) {
+    ) -> Result<(), Decline> {
+        let partitioning = &blueprint.partitioning;
+        let launcher = grid.launcher(client, || {
+            (
+                partitioning.clone().all_dynamic(),
+                partitioning.space().clone(),
+            )
+        })?;
         unit_block_pages_attention_kernel::launch(
             client,
             grid.launch.cube_count.clone(),
@@ -287,7 +296,9 @@ impl UnitBlockPagesAttentionRoutine {
             problem.blocks_per_page_count as u32,
             args.page_step_block_count as u32,
             args.last_page as u32,
+            launcher.partitioning_arg(),
         );
+        Ok(())
     }
 }
 

@@ -4,7 +4,8 @@
 use crate::kernels::{
     AttentionCache, AttentionVisibility, CacheScales, INDEXED_VISIBILITY_UNREAD,
     KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, KvSource, UnitBlockPagesAttentionArgs,
-    UnitBlockPagesAttentionProblem, UnitBlockPagesAttentionRoutine,
+    UnitBlockPagesAttentionBlueprint, UnitBlockPagesAttentionProblem,
+    UnitBlockPagesAttentionRoutine,
 };
 #[cfg(doc)]
 use crate::kernels::{BLOCK_PAGES_UNCOUNTED, KeyBlocks, PAGE_TABLE_UNREAD};
@@ -141,9 +142,9 @@ impl BlockPageReader {
         pools: &BlockPools,
         pages: Option<PlainTensor>,
     ) -> Result<PlainTensor, Decline> {
-        let (_, grid) = UnitBlockPagesAttentionRoutine::prepare_first_served(&self.hw, problem)?;
+        let launch = UnitBlockPagesAttentionRoutine::prepare_first_served(&self.hw, problem)?;
         let pages = pages.unwrap_or_else(|| self.sequence_pages(pools.key.page_count));
-        Ok(self.table(problem, &grid, pools, &pages))
+        self.table(problem, &launch, pools, &pages)
     }
 
     /// The table naming each of `page_count` sequences laid out as sequences its one page.
@@ -154,14 +155,18 @@ impl BlockPageReader {
 
     /// The `u32` table `[b, n]` naming in the key pool's view each sequence's listed blocks of
     /// `pools`, where `pages` (`[b, pages_per_sequence]`) names each sequence's pages of the
-    /// cache, written by the block-pages launch `grid` prepares for `problem`.
+    /// cache, written by the block-pages `launch` prepared for `problem`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the device refuses the launch's grid.
     fn table(
         &self,
         problem: &UnitBlockPagesAttentionProblem,
-        grid: &Grid,
+        launch: &(UnitBlockPagesAttentionBlueprint, Grid),
         pools: &BlockPools,
         pages: &PlainTensor,
-    ) -> PlainTensor {
+    ) -> Result<PlainTensor, Decline> {
         let (_, table) = PlainTensor::empty_contiguous(
             &self.client,
             pools.table.shape().clone(),
@@ -170,7 +175,7 @@ impl BlockPageReader {
         UnitBlockPagesAttentionRoutine::launch(
             &self.client,
             problem,
-            grid,
+            launch,
             UnitBlockPagesAttentionArgs {
                 blocks: &pools.table,
                 pages,
@@ -178,8 +183,8 @@ impl BlockPageReader {
                 page_step_block_count: pools.key.page_step_block_count,
                 last_page: pools.key.page_count - 1,
             },
-        );
-        table
+        )?;
+        Ok(table)
     }
 }
 

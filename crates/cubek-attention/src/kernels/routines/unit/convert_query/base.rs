@@ -4,7 +4,7 @@
 //! attention. The query of a prompt chunk read at its keys' `e4m3` is one: a few megabytes,
 //! against a cache of gigabytes.
 
-use super::kernel::unit_convert_query_attention_kernel;
+use super::kernel::{ELEMENT, unit_convert_query_attention_kernel};
 use crate::kernels::{ATTENTION_EXTENT_EMPTY, AttentionRoutineProblem, AttentionWorkspaceBytes};
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
@@ -14,7 +14,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::UnitCube;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
@@ -26,9 +26,6 @@ use cubek_std::microkernel::{
 };
 use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
-
-/// The query's elements, one a unit: the only dimension of the conversion's space.
-const ELEMENT: Dimension = Dimension(0);
 
 /// What the conversion declines of a query whose elements a `u32` does not count.
 pub const CONVERTED_QUERY_UNCOUNTED: Decline = Decline::Unserved {
@@ -203,18 +200,19 @@ impl Routine for UnitConvertQueryAttentionRoutine {
     type Microkernel = UnitConvertQueryMicrokernel;
     type Settings = UnitConvertQueryAttentionRoutineSettings;
     type Blueprint = UnitConvertQueryAttentionBlueprint;
-    type Partitioning = ();
+    type Partitioning = Partitioning;
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![UnitConvertQueryAttentionRoutineSettings::DEFAULT]
     }
 
+    /// Its own code reads and writes the query through its microkernel alone.
     fn vectorize(
         microkernel: &Self::Microkernel,
-        partitioning: &(),
+        _partitioning: &Partitioning,
         vectorization: &mut Vectorization<UnitConvertQueryOperand>,
     ) {
-        microkernel.vectorize(partitioning, vectorization);
+        microkernel.vectorize(&(), vectorization);
     }
 
     fn prepare(
@@ -305,38 +303,56 @@ impl UnitConvertQueryAttentionRoutine {
             .product()
     }
 
-    /// The launch on `grid` casting every value `query` holds into `converted`, its
-    /// [`converted_view`](Self::converted_view).
+    /// The launch of `(blueprint, grid)` casting every value `query` holds into `converted`, its
+    /// [`converted_view`](Self::converted_view), to run once every launch is bound.
     ///
     /// # Assumptions
     ///
-    /// `problem` counts the distinct elements of `query`, and `grid` is what
+    /// `problem` counts the distinct elements of `query`, and `(blueprint, grid)` is what
     /// [`prepare`](Routine::prepare) gave for it on the device of `client`.
-    pub fn launch(
-        client: &Client,
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the device refuses the grid `prepare` admitted.
+    pub fn bind<'a>(
+        client: &'a Client,
         problem: &UnitConvertQueryAttentionProblem,
-        grid: &Grid,
+        (blueprint, grid): &(UnitConvertQueryAttentionBlueprint, Grid),
         query: &PlainTensor,
         converted: &PlainTensor,
-    ) {
+    ) -> Result<impl FnOnce() + use<'a>, Decline> {
+        let partitioning = &blueprint.partitioning;
+        let launcher = grid.launcher(client, || {
+            (
+                partitioning.clone().all_dynamic(),
+                partitioning.space().clone(),
+            )
+        })?;
+        let walk = launcher.partitioning_arg();
         let strides = &query.binding().strides;
         let distinct = Self::distinct_shape(&query.binding().shape, strides);
         let read = query.viewed(Metadata::new(distinct.clone(), strides.clone()));
         let written =
             converted.viewed(Metadata::new(distinct, converted.binding().strides.clone()));
-        // SAFETY: every unit past the problem's elements returns before it reads; each reads `query` at its
+        let (elements, types) = (
+            problem.element_count as u32,
+            [query.elem(), converted.elem()],
+        );
+        let (cube_count, cube_dim) = (grid.launch.cube_count.clone(), grid.launch.cube_dim);
+        // SAFETY: every unit past the problem's elements writes nothing; each reads `query` at its
         // own coordinate through its strides and writes its own element of `converted`.
-        unsafe {
+        Ok(move || unsafe {
             unit_convert_query_attention_kernel::launch_unchecked(
                 client,
-                grid.launch.cube_count.clone(),
-                grid.launch.cube_dim,
+                cube_count,
+                cube_dim,
                 read.binding().clone().into_tensor_arg(),
                 written.binding().clone().into_tensor_arg(),
-                problem.element_count as u32,
-                [query.elem(), converted.elem()],
+                elements,
+                walk,
+                types,
             );
-        }
+        })
     }
 }
 

@@ -5,8 +5,8 @@ use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
-    CacheScales, PreparedQueryRead, QueryLayout, UnitConvertQueryAttentionProblem,
-    UnitConvertQueryAttentionRoutine,
+    CacheScales, PreparedQueryRead, QueryLayout, UnitConvertQueryAttentionBlueprint,
+    UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
@@ -408,18 +408,15 @@ impl<'a> AttentionBinder<'a> {
     ) -> Result<(AttentionQueryArg, impl FnOnce() + 'q), Decline> {
         let converted = match query {
             PreparedQueryRead::AsStored => None,
-            PreparedQueryRead::Converted(conversion) => {
-                Some((self.converted_query(&conversion.0)?, conversion.as_ref()))
-            }
+            PreparedQueryRead::Converted(conversion) => Some(self.converted_query(conversion)?),
         };
         let arg = match &converted {
             None => AttentionQueryArg::AsStored,
             Some((view, _)) => AttentionQueryArg::Converted(view.clone()),
         };
         let convert = move || {
-            if let Some((view, (problem, (_, grid)))) = converted {
-                let (client, query) = (&self.tensors.client, &self.tensors.query);
-                UnitConvertQueryAttentionRoutine::launch(client, problem, grid, query, &view);
+            if let Some((_, convert)) = converted {
+                convert();
             }
         };
         Ok((arg, convert))
@@ -427,21 +424,27 @@ impl<'a> AttentionBinder<'a> {
 }
 
 impl AttentionBinder<'_> {
-    /// The query's view in the workspace `conversion` converts it into.
+    /// The query's view in the workspace `conversion` converts it into, and the conversion's
+    /// launch into it, to run once every launch is bound.
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the workspace does not hold the converted query.
+    /// [`Decline::Broken`] where the workspace does not hold the converted query, or the device
+    /// refuses the conversion's grid.
     fn converted_query(
         &self,
-        conversion: &UnitConvertQueryAttentionProblem,
-    ) -> Result<PlainTensor, Decline> {
+        (conversion, launch): &(
+            UnitConvertQueryAttentionProblem,
+            (UnitConvertQueryAttentionBlueprint, Grid),
+        ),
+    ) -> Result<(PlainTensor, impl FnOnce() + '_), Decline> {
         let workspace = self.workspace_holding(conversion.workspace_bytes())?;
-        Ok(UnitConvertQueryAttentionRoutine::converted_view(
-            &workspace.query,
-            &self.tensors.query,
-            conversion,
-        ))
+        let (client, query) = (&self.tensors.client, &self.tensors.query);
+        let view =
+            UnitConvertQueryAttentionRoutine::converted_view(&workspace.query, query, conversion);
+        let convert =
+            UnitConvertQueryAttentionRoutine::bind(client, conversion, launch, query, &view)?;
+        Ok((view, convert))
     }
 
     /// The attached workspace, where it holds `required`.
