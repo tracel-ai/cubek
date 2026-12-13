@@ -39,25 +39,21 @@ fn test_interpolate_kernel_staged_strategy_reads_in_place_when_the_stage_cannot_
     };
     let client = cubecl::test_device().client();
 
-    // A CPU has no shared memory to stage in, so the staged routine declines there and the
-    // in-place one runs. The overflow is a GPU-only path.
-    if client.properties().hardware.num_cpu_cores.is_none() {
-        let staged: InterpolateKernel = select(
-            InterpolateStrategy::CubeStaged,
-            &client.properties().hardware,
-            &InterpolateForwardProblem::from_input_output_shapes(
-                &resampling.input.into(),
-                &resampling.output,
-                resampling.options,
-            ),
-        )[0];
-        let refused = Forward.launch(&client, &ForwardCase::specific(staged, resampling));
-        assert!(
-            matches!(refused, Err(Decline::SharedMemoryPastDevice { .. })),
-            "the stage fits after all, so this shape no longer exercises the fallback: {:?}",
-            refused.err()
-        );
-    }
+    let staged: InterpolateKernel = select(
+        InterpolateStrategy::CubeStaged,
+        &client.properties().hardware,
+        &InterpolateForwardProblem::from_input_output_shapes(
+            &resampling.input.into(),
+            &resampling.output,
+            resampling.options,
+        ),
+    )[0];
+    let refused = Forward.launch(&client, &ForwardCase::specific(staged, resampling));
+    assert!(
+        matches!(refused, Err(Decline::SharedMemoryPastDevice { .. })),
+        "the stage fits after all, so this shape no longer exercises the fallback: {:?}",
+        refused.err()
+    );
 
     Forward.check([ForwardCase {
         strategy: InterpolateStrategy::CubeStaged,

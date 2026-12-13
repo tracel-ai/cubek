@@ -10,20 +10,14 @@ use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
 use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateOperand};
+use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
-use cubek_std::{Hardware, UnitDispatch};
-
-/// What [`CubeStagedInterpolateRoutine`] declines with where a core sweeps the units, as on a CPU
-/// runtime, which has no shared memory to stage a window in.
-pub const STAGED_INTERPOLATE_ON_CPU: Decline = Decline::Unserved {
-    why: "a CPU has no shared memory to stage the tap window in",
-};
 
 /// Every cube a box of output rows and columns, walking its channels a block at a time, each
 /// block's tap window staged in shared memory once and read there by every tap.
 ///
-/// It declines where the window outgrows the device's shared memory, and on a CPU.
+/// It declines where the window outgrows the device's shared memory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CubeStagedInterpolateRoutine;
 
@@ -79,9 +73,6 @@ impl Routine for CubeStagedInterpolateRoutine {
         problem: &InterpolateRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        if let UnitDispatch::Sweeping { .. } = hw.unit_dispatch() {
-            return Err(STAGED_INTERPOLATE_ON_CPU);
-        }
         let plane_width = hw.dispatch_plane_size() as usize;
         let geometry = TileGeometry::new(settings, problem.forward.channels, plane_width);
         let partitioning = problem.space(geometry, plane_width).partitioning();
