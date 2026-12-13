@@ -187,7 +187,7 @@ impl<'a> CubeStagedPlacement<'a> {
             CubeStagedMatmulRoutine::check_block_scaled_step(
                 hw,
                 &item.packings(),
-                &microkernel.plane(),
+                microkernel.plane(),
             )?;
         }
         let contracted = microkernel.contracted(&item);

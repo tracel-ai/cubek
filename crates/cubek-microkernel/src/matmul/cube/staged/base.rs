@@ -478,7 +478,6 @@ impl CubeStagedMatmulMicrokernel {
     /// decode it into: every plane decodes every value it reads, which costs it at least what
     /// reading the value decoded would. A walk an engine fills reads it as its stages hold it. An
     /// input its planes read where it lies moves nothing through shared memory.
-
     ///
     /// # Assumptions
     ///

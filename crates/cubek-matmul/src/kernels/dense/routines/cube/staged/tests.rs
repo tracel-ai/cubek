@@ -2406,7 +2406,7 @@ mod base {
             let Ok((blueprint, _)) = prepared else {
                 continue;
             };
-            let plane = &blueprint.microkernel.plane();
+            let plane = blueprint.microkernel.plane();
             if !plane.instruction().block_scaled() {
                 continue;
             }

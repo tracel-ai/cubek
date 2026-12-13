@@ -606,7 +606,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
         let inputs = bind_tma_inputs_for(
             tensors,
             launcher,
-            &blueprint.microkernel.cube(),
+            blueprint.microkernel.cube(),
             &blueprint.partitioning,
             &blueprint.shared_memory.storage,
             blueprint.widths,
