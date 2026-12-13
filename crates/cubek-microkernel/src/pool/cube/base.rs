@@ -114,17 +114,9 @@ fn channel_requirements(channel_count: usize) -> [VectorRequirement<PoolOperand>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubek_std::devices;
     use cubek_std::microkernel::CubeFootprint;
 
-    const SETTINGS: CubeMaxPoolMicrokernelSettings = CubeMaxPoolMicrokernelSettings;
     const ITEM: PoolWorkItem = PoolWorkItem { output_count: 12 };
-
-    #[test]
-    fn it_runs_on_a_device_lacking_every_feature() {
-        let hw = devices::lacking_every_feature(devices::m2_pro());
-        assert!(CubeMaxPoolMicrokernel::best(&hw, &ITEM, &SETTINGS).is_ok());
-    }
 
     /// Lines of eight where a unit holds 24 channels, of two where it holds six, the input's as
     /// wide as the output's.

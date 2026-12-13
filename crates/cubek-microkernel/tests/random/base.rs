@@ -18,7 +18,7 @@ use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// What the buffer holds before the launch, and keeps where nothing may write.
@@ -57,48 +57,6 @@ impl HostDistribution {
             Self::Bernoulli { .. } => Bernoulli::LINES_PER_DRAW,
         }
     }
-
-    /// The values of one draw off `generator` in `element`, one per line it writes.
-    fn draw(&self, generator: &mut HostGenerator, element: ElemType) -> Vec<f32> {
-        match *self {
-            Self::Uniform { lower, upper } => uniform_draw(generator, element, [lower, upper]),
-            Self::Bernoulli { probability } => bernoulli_draw(generator, probability),
-            Self::Normal { mean, std } => normal_draw(generator, element, [mean, std]),
-        }
-    }
-}
-
-/// A uniform draw over `[lower, upper)` in `element`, kept below `upper`.
-fn uniform_draw(
-    generator: &mut HostGenerator,
-    element: ElemType,
-    [lower, upper]: [f32; 2],
-) -> Vec<f32> {
-    let unit = HostGenerator::closed_open(generator.advance());
-    let uniform = unit.mul_add(upper - lower, lower);
-    vec![rounded(element, uniform.min(largest_below(element, upper)))]
-}
-
-/// A Bernoulli draw of probability `probability`.
-fn bernoulli_draw(generator: &mut HostGenerator, probability: f32) -> Vec<f32> {
-    let uniform = HostGenerator::closed_open(generator.advance());
-    vec![if uniform < probability { 1.0 } else { 0.0 }]
-}
-
-/// A Box-Muller pair of mean `mean` and standard deviation `std` in `element`.
-fn normal_draw(
-    generator: &mut HostGenerator,
-    element: ElemType,
-    [mean, std]: [f32; 2],
-) -> Vec<f32> {
-    let unit_0 = HostGenerator::open(generator.advance());
-    let unit_1 = HostGenerator::open(generator.advance());
-    let angle = 2.0 * core::f32::consts::PI * unit_1;
-    let radius = (unit_0.ln() * -2.0).sqrt() * std;
-    vec![
-        rounded(element, angle.cos().mul_add(radius, mean)),
-        rounded(element, angle.sin().mul_add(radius, mean)),
-    ]
 }
 
 /// `value` rounded to the nearest value of `element`.
@@ -178,6 +136,41 @@ impl HostGenerator {
         self.taus[0] ^ self.taus[1] ^ self.taus[2] ^ self.lcg
     }
 
+    /// The values of one draw of `distribution` off this generator in `element`, one per line it
+    /// writes.
+    fn draw(&mut self, distribution: HostDistribution, element: ElemType) -> Vec<f32> {
+        match distribution {
+            HostDistribution::Uniform { lower, upper } => self.uniform(element, [lower, upper]),
+            HostDistribution::Bernoulli { probability } => self.bernoulli(probability),
+            HostDistribution::Normal { mean, std } => self.normal(element, [mean, std]),
+        }
+    }
+
+    /// A uniform draw over `[lower, upper)` in `element`, kept below `upper`.
+    fn uniform(&mut self, element: ElemType, [lower, upper]: [f32; 2]) -> Vec<f32> {
+        let unit = Self::closed_open(self.advance());
+        let uniform = unit.mul_add(upper - lower, lower);
+        vec![rounded(element, uniform.min(largest_below(element, upper)))]
+    }
+
+    /// A Bernoulli draw of probability `probability`.
+    fn bernoulli(&mut self, probability: f32) -> Vec<f32> {
+        let uniform = Self::closed_open(self.advance());
+        vec![if uniform < probability { 1.0 } else { 0.0 }]
+    }
+
+    /// A Box-Muller pair of mean `mean` and standard deviation `std` in `element`.
+    fn normal(&mut self, element: ElemType, [mean, std]: [f32; 2]) -> Vec<f32> {
+        let unit_0 = Self::open(self.advance());
+        let unit_1 = Self::open(self.advance());
+        let angle = 2.0 * core::f32::consts::PI * unit_1;
+        let radius = (unit_0.ln() * -2.0).sqrt() * std;
+        vec![
+            rounded(element, angle.cos().mul_add(radius, mean)),
+            rounded(element, angle.sin().mul_add(radius, mean)),
+        ]
+    }
+
     /// `value` in `[0, 1)`, from its upper 24 bits.
     fn closed_open(value: u32) -> f32 {
         (value >> 8) as f32 / 16_777_216.0
@@ -211,16 +204,16 @@ pub enum RandomScope {
 }
 
 /// A distribution drawn by a scope in `element`, `width` values a line, into an output whose end
-/// cuts the last `cut_lines` lines of the run, in a buffer `spare_lines` lines longer than the
-/// output, which nothing may write.
+/// cuts the last `cut_line_count` lines of the run, in a buffer `spare_line_count` lines longer
+/// than the output, which nothing may write.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomCase {
     pub distribution: HostDistribution,
     pub scope: RandomScope,
     pub width: usize,
     pub element: ElemType,
-    pub cut_lines: usize,
-    pub spare_lines: usize,
+    pub cut_line_count: usize,
+    pub spare_line_count: usize,
 }
 
 impl RandomCase {
@@ -240,12 +233,30 @@ impl RandomCase {
                         scope,
                         width,
                         element,
-                        cut_lines: 0,
-                        spare_lines: 0,
+                        cut_line_count: 0,
+                        spare_line_count: 0,
                     })
                 })
             })
             .collect()
+    }
+
+    /// A uniform draw by `scope`, four values a line, at each bound the element rounds half the
+    /// interval up to: a step of one at 1024 in `f16`, at 128 in `bf16` and at 2^23 in `f32`.
+    pub fn upper_bounds(scope: RandomScope) -> [Self; 3] {
+        [
+            (F16, 1024.0, 1025.0),
+            (BF16, 128.0, 129.0),
+            (F32, 8_388_608.0, 8_388_609.0),
+        ]
+        .map(|(element, lower, upper)| Self {
+            distribution: HostDistribution::Uniform { lower, upper },
+            scope,
+            width: 4,
+            element,
+            cut_line_count: 0,
+            spare_line_count: 0,
+        })
     }
 }
 
@@ -266,7 +277,7 @@ impl Random {
                 [lines, case.width],
                 lines_per_draw,
                 units,
-                case.cut_lines,
+                case.cut_line_count,
             ),
             RandomScope::Plane { settings, steps } => RandomLaunch::plane(
                 &self.hw,
@@ -274,7 +285,7 @@ impl Random {
                 case.width,
                 lines_per_draw,
                 steps,
-                case.cut_lines,
+                case.cut_line_count,
             ),
         }
     }
@@ -290,24 +301,27 @@ impl Random {
         let width = launch.width;
         // Each lane's lines: how many, how far apart the lanes' first lie, and the lines.
         let (lanes, lane_lines, lane_step, line_step) = match launch.microkernel {
-            RandomMicrokernel::Unit(_) => {
-                (launch.work_items, launch.run_lines, launch.run_lines, 1)
-            }
+            RandomMicrokernel::Unit(_) => (
+                launch.work_item_count,
+                launch.run_line_count,
+                launch.run_line_count,
+                1,
+            ),
             RandomMicrokernel::Plane(_) => (
                 launch.plane_width,
-                launch.run_lines / launch.plane_width,
+                launch.run_line_count / launch.plane_width,
                 1,
                 launch.plane_width,
             ),
         };
         let draws = lane_lines.div_ceil(distribution.lines_per_draw());
-        let output_values = launch.output_lines * width;
+        let output_values = launch.output_line_count * width;
         let mut out = vec![f32::NAN; output_values];
         for lane in 0..lanes {
             for component in 0..width {
                 let mut generator = HostGenerator::seeded(lane * width + component);
                 let drawn: Vec<f32> = (0..draws)
-                    .flat_map(|_| distribution.draw(&mut generator, element))
+                    .flat_map(|_| generator.draw(distribution, element))
                     .take(lane_lines)
                     .collect();
                 for (i, value) in drawn.into_iter().enumerate() {
@@ -333,7 +347,7 @@ impl ScopeChecker for Random {
             });
         }
         let launch = self.launch_at(case)?;
-        let values = (launch.output_lines + case.spare_lines) * launch.width;
+        let values = (launch.output_line_count + case.spare_line_count) * launch.width;
         let out = TestInput::builder(client.clone(), shape![values])
             .dtype(case.element)
             .custom(vec![POISON; values])
@@ -342,18 +356,27 @@ impl ScopeChecker for Random {
         let seeds = SeedsLaunch::new(SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3]);
         let element = case.element;
         match case.distribution {
-            HostDistribution::Uniform { lower, upper } => {
-                let args = UniformArgsLaunch::new(lower, upper);
-                launch.launch::<Uniform>(client, arg, element, args, seeds)
-            }
-            HostDistribution::Bernoulli { probability } => {
-                let args = BernoulliArgsLaunch::new(probability);
-                launch.launch::<Bernoulli>(client, arg, element, args, seeds)
-            }
-            HostDistribution::Normal { mean, std } => {
-                let args = NormalArgsLaunch::new(mean, std);
-                launch.launch::<Normal>(client, arg, element, args, seeds)
-            }
+            HostDistribution::Uniform { lower, upper } => launch.launch::<Uniform>(
+                client,
+                arg,
+                element,
+                UniformArgsLaunch::new(lower, upper),
+                seeds,
+            ),
+            HostDistribution::Bernoulli { probability } => launch.launch::<Bernoulli>(
+                client,
+                arg,
+                element,
+                BernoulliArgsLaunch::new(probability),
+                seeds,
+            ),
+            HostDistribution::Normal { mean, std } => launch.launch::<Normal>(
+                client,
+                arg,
+                element,
+                NormalArgsLaunch::new(mean, std),
+                seeds,
+            ),
         }?;
         Ok(vec![Written {
             name: "out",
@@ -367,7 +390,7 @@ impl ScopeChecker for Random {
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
         let mut values = Self::values(&launch, case.distribution, case.element);
-        values.extend(vec![POISON; case.spare_lines * launch.width]);
+        values.extend(vec![POISON; case.spare_line_count * launch.width]);
         let shape = shape![values.len()];
         vec![HostData::row_major(HostDataVec::F32(values), shape)]
     }

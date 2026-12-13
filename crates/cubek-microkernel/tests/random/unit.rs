@@ -5,11 +5,11 @@ use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
-use crate::random::{BF16, F16, F32, HostDistribution, Random, RandomCase, RandomScope};
+use crate::random::{F16, F32, Random, RandomCase, RandomScope};
 
 /// A unit draws every distribution value for value as the host replays it, at each of its
 /// settings, over an odd run whose last normal draw has one line past it, one and four values a
-/// line, in `f32` and `f16`.
+/// line, in `f32` and `f16`, and never writes a uniform draw's upper bound.
 #[test]
 fn a_unit_draws_every_distribution_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -22,6 +22,8 @@ fn a_unit_draws_every_distribution_like_the_host() {
                 units: 1,
             };
             RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
+                .into_iter()
+                .chain(RandomCase::upper_bounds(scope))
         })
         .collect();
     Random { hw }.check(cases);
@@ -40,36 +42,10 @@ fn a_unit_run_cut_short_writes_up_to_the_outputs_end() {
     let cases: Vec<_> = RandomCase::every_distribution(scope, &[4], &[F32])
         .into_iter()
         .map(|case| RandomCase {
-            cut_lines: 6,
+            cut_line_count: 6,
             ..case
         })
         .collect();
-    Random { hw }.check(cases);
-}
-
-/// A uniform draw never writes its upper bound, where the element rounds half the interval up to
-/// it: a step of one at 1024 in `f16`, at 128 in `bf16` and at 2^23 in `f32`.
-#[test]
-fn a_unit_never_writes_a_uniform_upper_bound() {
-    let hw = Hardware::from_client(&cubecl::test_device().client());
-    let settings = UnitRandomMicrokernel::settings(&hw)[0];
-    let cases = [
-        (F16, 1024.0, 1025.0),
-        (BF16, 128.0, 129.0),
-        (F32, 8_388_608.0, 8_388_609.0),
-    ]
-    .map(|(element, lower, upper)| RandomCase {
-        distribution: HostDistribution::Uniform { lower, upper },
-        scope: RandomScope::Unit {
-            settings,
-            lines: 63,
-            units: 1,
-        },
-        width: 4,
-        element,
-        cut_lines: 0,
-        spare_lines: 0,
-    });
     Random { hw }.check(cases);
 }
 
@@ -88,7 +64,7 @@ fn odd_unit_runs_bound_unchecked_write_only_their_own_lines() {
     let cases: Vec<_> = RandomCase::every_distribution(scope, &[1], &[F32])
         .into_iter()
         .map(|case| RandomCase {
-            spare_lines: 1,
+            spare_line_count: 1,
             ..case
         })
         .collect();

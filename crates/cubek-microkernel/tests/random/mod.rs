@@ -2,4 +2,4 @@ mod base;
 mod plane;
 mod unit;
 
-pub use base::{BF16, F16, F32, HostDistribution, Random, RandomCase, RandomScope};
+pub use base::{F16, F32, Random, RandomCase, RandomScope};

@@ -147,21 +147,17 @@ mod tests {
     const ITEM: InterpolateWorkItem = InterpolateWorkItem { output_count: 12 };
 
     #[test]
-    fn it_runs_on_a_device_lacking_every_feature() {
-        let hw = devices::lacking_every_feature(devices::m2_pro());
-        assert!(CubeInterpolateMicrokernel::best(&hw, &ITEM, &SETTINGS).is_ok());
-    }
-
-    #[test]
     fn a_unit_a_core_sweeps_holds_a_wide_block_split_along_its_edge() {
         let microkernel = CubeInterpolateMicrokernel::best(&devices::cpu_12(), &ITEM, &SETTINGS);
         let wide = SoftwareMatmul::with_register_budget(SWEPT_UNIT_REGISTER_COUNT).split_edge();
         assert_eq!(microkernel.map(|it| it.software_matmul), Ok(wide));
     }
 
+    /// On a GPU lacking every feature too: the block reads no feature.
     #[test]
     fn a_unit_of_a_spread_cube_holds_a_narrow_block_over_its_components() {
-        let microkernel = CubeInterpolateMicrokernel::best(&devices::m2_pro(), &ITEM, &SETTINGS);
+        let hw = devices::lacking_every_feature(devices::m2_pro());
+        let microkernel = CubeInterpolateMicrokernel::best(&hw, &ITEM, &SETTINGS);
         let narrow =
             SoftwareMatmul::with_register_budget(SPREAD_UNIT_REGISTER_COUNT).component_fanout();
         assert_eq!(microkernel.map(|it| it.software_matmul), Ok(narrow));

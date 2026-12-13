@@ -32,6 +32,14 @@ impl WindowDimension {
     pub fn outputs(&self, input: usize) -> usize {
         (input + 2 * self.padding - self.dilation * (self.taps - 1) - 1) / self.stride + 1
     }
+
+    /// The input position output position `output` reads at tap `tap`, where it lies inside an
+    /// input `extent` long.
+    pub fn input_position(&self, output: usize, tap: usize, extent: usize) -> Option<usize> {
+        (output * self.stride + tap * self.dilation)
+            .checked_sub(self.padding)
+            .filter(|&at| at < extent)
+    }
 }
 
 impl WindowDimension {

@@ -29,15 +29,15 @@ pub enum RandomMicrokernel {
     Plane(PlaneRandomMicrokernel),
 }
 
-/// A random microkernel ready to launch on `work_items` work items, each a run of `run_lines`
-/// lines, `width` values a line, into an output of `output_lines` of them.
+/// A random microkernel ready to launch on `work_item_count` work items, each a run of
+/// `run_line_count` lines, `width` values a line, into an output of `output_line_count` of them.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomLaunch {
     pub microkernel: RandomMicrokernel,
-    pub work_items: usize,
-    pub run_lines: usize,
+    pub work_item_count: usize,
+    pub run_line_count: usize,
     /// The output's lines: the runs', or fewer where the output's end cuts the last run short.
-    pub output_lines: usize,
+    pub output_line_count: usize,
     pub width: usize,
     /// Units a plane holds: the lanes of a plane's run.
     pub plane_width: usize,
@@ -47,7 +47,7 @@ pub struct RandomLaunch {
 
 impl RandomLaunch {
     /// `units` units' runs of `lines` lines each, `width` values a line, at `settings`, of a
-    /// distribution drawing `lines_per_draw` lines at a time, into an output `cut_lines` lines
+    /// distribution drawing `lines_per_draw` lines at a time, into an output `cut_line_count` lines
     /// shorter, a cube a plane of units: bound unchecked where it cuts none and the units fill
     /// whole cubes.
     ///
@@ -60,14 +60,14 @@ impl RandomLaunch {
         [lines, width]: [usize; 2],
         lines_per_draw: usize,
         units: usize,
-        cut_lines: usize,
+        cut_line_count: usize,
     ) -> Result<Self, Decline> {
         let microkernel = UnitRandomMicrokernel::best(hw, &(), settings)?;
         Ok(Self {
             microkernel: RandomMicrokernel::Unit(microkernel),
-            work_items: units,
-            run_lines: lines,
-            output_lines: units * lines - cut_lines,
+            work_item_count: units,
+            run_line_count: lines,
+            output_line_count: units * lines - cut_line_count,
             width,
             plane_width: hw.dispatch_plane_size() as usize,
             lines_per_draw,
@@ -75,8 +75,8 @@ impl RandomLaunch {
     }
 
     /// One plane's run of `steps` steps at `settings`, `width` values a line, each step a row of a
-    /// line a lane for each of the `lines_per_draw` lines of a draw, into an output `cut_lines`
-    /// lines shorter.
+    /// line a lane for each of the `lines_per_draw` lines of a draw, into an output
+    /// `cut_line_count` lines shorter.
     ///
     /// # Errors
     ///
@@ -87,16 +87,16 @@ impl RandomLaunch {
         width: usize,
         lines_per_draw: usize,
         steps: usize,
-        cut_lines: usize,
+        cut_line_count: usize,
     ) -> Result<Self, Decline> {
         let microkernel = PlaneRandomMicrokernel::best(hw, &(), settings)?;
         let plane_width = hw.dispatch_plane_size() as usize;
-        let run_lines = plane_width * steps * lines_per_draw;
+        let run_line_count = plane_width * steps * lines_per_draw;
         Ok(Self {
             microkernel: RandomMicrokernel::Plane(microkernel),
-            work_items: 1,
-            run_lines,
-            output_lines: run_lines - cut_lines,
+            work_item_count: 1,
+            run_line_count,
+            output_line_count: run_line_count - cut_line_count,
             width,
             plane_width,
             lines_per_draw,
@@ -116,22 +116,23 @@ impl RandomLaunch {
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
     ) -> Result<(), Decline> {
-        let space = Space::new(&[(VALUES, self.output_lines * self.width)]);
+        let space = Space::new(&[(VALUES, self.output_line_count * self.width)]);
         let levels = match self.microkernel {
-            RandomMicrokernel::Unit(_) => Levels::leaf(&[(VALUES, self.run_lines * self.width)])
-                .launch_units(
+            RandomMicrokernel::Unit(_) => {
+                Levels::leaf(&[(VALUES, self.run_line_count * self.width)]).launch_units(
                     &[VALUES],
                     UnitCube {
                         plane_unit_count: self.plane_width,
                         plane_count: 1,
                     },
-                ),
+                )
+            }
             RandomMicrokernel::Plane(_) => Levels::leaf(&[(VALUES, self.width)])
                 .units(&[(VALUES, self.plane_width)])
                 .walk(&[(VALUES, self.lines_per_draw)])
                 .walk(&[(
                     VALUES,
-                    self.run_lines / self.plane_width / self.lines_per_draw,
+                    self.run_line_count / self.plane_width / self.lines_per_draw,
                 )])
                 .launch_planes(
                     &[VALUES],

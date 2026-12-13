@@ -199,29 +199,33 @@ mod tests {
     use cubek_test_utils::{TestOutcome, ValidationResult};
 
     /// An `f16` bound it holds steps to the `f16` before it, one it rounds up to steps below, and
-    /// one it rounds down to is that value, across zero and the subnormals.
+    /// one it rounds down to is that value, up to the largest `f16`, across zero and the
+    /// subnormals, which step by the subnormal step at and below the smallest normal.
     #[test]
     fn the_largest_f16_below_a_bound_is_the_one_before_it() {
-        let largest =
-            largest_below::harness::<TestRuntime, half::f16, Const<4>>(&[1.0, 0.3, 0.0, -1.0]);
-        assert_eq!(
-            largest,
-            [0.999_511_7, 0.299_804_7, -HALF_SUBNORMAL_STEP, -1.000_976_6]
-        );
-    }
-
-    /// Below the smallest normal `f16`, values step by the subnormal step.
-    #[test]
-    fn the_largest_f16_below_a_subnormal_bound_is_a_subnormal_step_down() {
-        let largest = largest_below::harness::<TestRuntime, half::f16, Const<2>>(&[
+        let largest = largest_below::harness::<TestRuntime, half::f16, Const<8>>(&[
+            1.0,
+            0.3,
+            -0.3,
+            65_504.0,
+            0.0,
+            -1.0,
             HALF_SMALLEST_NORMAL,
             -HALF_SMALLEST_NORMAL,
         ]);
-        let below = [
-            HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
-            -HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
-        ];
-        assert_eq!(largest, below);
+        assert_eq!(
+            largest,
+            [
+                0.999_511_7,
+                0.299_804_7,
+                -0.300_048_83,
+                65_472.0,
+                -HALF_SUBNORMAL_STEP,
+                -1.000_976_6,
+                HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
+                -HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
+            ]
+        );
     }
 
     #[test]

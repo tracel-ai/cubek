@@ -30,15 +30,15 @@ pub struct InterpolateLaunch {
 }
 
 impl InterpolateLaunch {
-    /// The input and the output bound at the widest width up to `widest` that the microkernel
-    /// admits for a unit's channels.
+    /// The microkernel `picked_on` picks, launched on `hw`, the input and the output bound at the
+    /// widest width up to `widest` that it admits for a unit's channels.
     ///
     /// # Errors
     ///
-    /// Why the device runs no interpolate microkernel, or why the `channels` do not walk in whole
-    /// blocks of the plane.
+    /// Why `picked_on` runs no interpolate microkernel, or why the `channels` do not walk in whole
+    /// blocks of `hw`'s plane.
     pub fn new(
-        hw: &Hardware,
+        [hw, picked_on]: [&Hardware; 2],
         windows: [WindowDimension; 2],
         input: [usize; 2],
         channels: Channels,
@@ -47,8 +47,11 @@ impl InterpolateLaunch {
         let item = InterpolateWorkItem {
             output_count: channels.per_unit,
         };
-        let microkernel =
-            CubeInterpolateMicrokernel::best(hw, &item, &CubeInterpolateMicrokernelSettings)?;
+        let microkernel = CubeInterpolateMicrokernel::best(
+            picked_on,
+            &item,
+            &CubeInterpolateMicrokernelSettings,
+        )?;
         let mut vectorization = Vectorization::new();
         let cube_space = InterpolateCubeSpace {
             channel_count: channels.per_unit,

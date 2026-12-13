@@ -13,8 +13,12 @@ use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestIn
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A max pool on the host: its NHWC input, distinct eighths from the case's lowest value up, exact
-/// in `f16` so every window has one largest tap, NaN where the case says, and what it writes.
+/// The input's lowest value: it spans 31.25 from there, so every tap is negative and a padded one
+/// read as zero would win its window.
+const LOWEST: f32 = -32.0;
+
+/// A max pool on the host: its NHWC input, distinct eighths from [`LOWEST`] up, exact in `f16` so
+/// every window has one largest tap, NaN where the case says, and what it writes.
 struct HostPool {
     input: Vec<f32>,
     launch: PoolLaunch,
@@ -24,7 +28,7 @@ impl HostPool {
     fn new(launch: PoolLaunch, case: &PoolCase) -> Self {
         let [h, w] = launch.windowed.input;
         let mut input: Vec<f32> = (0..h * w * launch.windowed.channels)
-            .map(|i| ((i * 97) % 251) as f32 / 8.0 + case.lowest)
+            .map(|i| ((i * 97) % 251) as f32 / 8.0 + LOWEST)
             .collect();
         if let Some(at) = case.nan_tap {
             input[at] = f32::NAN;
@@ -39,18 +43,16 @@ impl HostPool {
         let ([h, w], c) = (launch.input, launch.channels);
         let [rows, cols] = launch.windows;
         let [out_h, out_w] = launch.outputs();
-        let inside = |window: WindowDimension, output: usize, tap: usize, extent: usize| {
-            (output * window.stride + tap * window.dilation)
-                .checked_sub(window.padding)
-                .filter(|&at| at < extent)
-        };
         let mut out = Vec::with_capacity(out_h * out_w * c);
         for oh in 0..out_h {
             for ow in 0..out_w {
                 for channel in 0..c {
                     let taps = (0..rows.taps).flat_map(|th| {
                         (0..cols.taps).filter_map(move |tw| {
-                            Some((inside(rows, oh, th, h)?, inside(cols, ow, tw, w)?))
+                            Some((
+                                rows.input_position(oh, th, h)?,
+                                cols.input_position(ow, tw, w)?,
+                            ))
                         })
                     });
                     out.push(
@@ -84,9 +86,6 @@ pub struct PoolCase {
     pub channel_block: usize,
     pub walks: usize,
     pub widest: usize,
-    /// The input's lowest value: it spans 31.25 from there, so a value of -32 or less makes every
-    /// tap negative.
-    pub lowest: f32,
     /// The index in the NHWC input of a tap made NaN, if any.
     pub nan_tap: Option<usize>,
 }
