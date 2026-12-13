@@ -24,10 +24,10 @@ pub struct SwigluKey {
 /// count.
 impl From<&PlainTensor> for SwigluKey {
     fn from(both: &PlainTensor) -> Self {
-        let shape = &both.binding.shape;
+        let shape = &both.binding().shape;
         let both_halves = shape[shape.len() - 1];
         let rows = shape.iter().product::<usize>() / both_halves;
-        Self::new(both.elem, both_halves / 2, rows)
+        Self::new(both.elem(), both_halves / 2, rows)
     }
 }
 

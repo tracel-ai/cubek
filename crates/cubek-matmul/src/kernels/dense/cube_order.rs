@@ -1,3 +1,4 @@
+use core::fmt::{Display, Formatter};
 use cubecl::tile::space::CubeOrder;
 
 /// The orders a routine's settings list besides the grid's own: strips four boxes wide, along
@@ -13,12 +14,18 @@ use cubecl::tile::space::CubeOrder;
 /// kernel per count.
 pub const CUBE_STRIPS: [CubeOrder; 2] = [CubeOrder::SwizzleRow(4), CubeOrder::SwizzleCol(4)];
 
-/// How a setting's name spells its cube order: nothing for the grid's own, so the settings that
-/// run in it keep their names.
-pub fn cube_order_name(order: CubeOrder) -> String {
-    match order {
-        CubeOrder::RowMajor => String::new(),
-        CubeOrder::SwizzleRow(width) => format!(" cubes=m-strips-{width}"),
-        CubeOrder::SwizzleCol(width) => format!(" cubes=n-strips-{width}"),
+/// Display wrapper formatting a [`CubeOrder`] suffix for routine settings names without
+/// allocating: empty for [`CubeOrder::RowMajor`], ` cubes=m-strips-<w>` or ` cubes=n-strips-<w>`
+/// for swizzled strips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeOrderLabel(pub CubeOrder);
+
+impl Display for CubeOrderLabel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            CubeOrder::RowMajor => Ok(()),
+            CubeOrder::SwizzleRow(width) => write!(f, " cubes=m-strips-{width}"),
+            CubeOrder::SwizzleCol(width) => write!(f, " cubes=n-strips-{width}"),
+        }
     }
 }

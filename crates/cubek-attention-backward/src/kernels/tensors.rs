@@ -9,10 +9,10 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, Grid as LaunchGrid};
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use cubek_microkernel::attention::{AttentionVisibility, G};
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardOperands};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 
 /// What a backward pass declines before preparing anything: an element the routines do not
 /// take, inputs of two elements, or a logsumexp not stored in `f32`.
@@ -81,11 +81,11 @@ impl AttentionBackwardTensors {
         scale: f32,
         visibility: AttentionVisibility,
     ) -> Result<Self, Decline> {
-        let element = query.elem;
+        let element = query.elem();
         let inputs = [&key, &value, &out, &out_gradient];
         if !Self::VERIFIED.contains(&element)
-            || inputs.iter().any(|input| input.elem != element)
-            || logsumexp.elem != AttentionBackwardProblem::SUM
+            || inputs.iter().any(|input| input.elem() != element)
+            || logsumexp.elem() != AttentionBackwardProblem::SUM
         {
             return Err(ATTENTION_BACKWARD_ELEMENT_UNVERIFIED);
         }
@@ -168,7 +168,7 @@ impl AttentionBackwardTensors {
             head_dim: head,
             val_dim: value,
             visibility: self.visibility,
-            element: views.query.elem,
+            element: views.query.elem(),
             elem_alignments: views.map(|_, view| view.elem_alignment()),
             start_bytes: views.map(|_, view| view.start_bytes()),
         }
@@ -198,7 +198,7 @@ impl AttentionBackwardTensors {
     /// `tensor`'s heads, its second dim, split into `group` heads a key head over the same buffer:
     /// `[b, h, ·]` viewed as `[b, h / group, group, ·]`.
     fn grouped(tensor: &PlainTensor, group: usize) -> PlainTensor {
-        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+        let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
         let mut view_shape = vec![shape[0], shape[1] / group, group];
         let mut view_strides = vec![strides[0], strides[1] * group, strides[1]];
         view_shape.extend(shape.iter().skip(2));
@@ -233,7 +233,7 @@ impl AttentionBackwardTensors {
         .or_broken(ADMITTED_PLAN_RUNS)?;
         let operands = self.views.try_map(|operand, view| {
             launcher
-                .arg(view.binding.clone(), view.elem)
+                .arg(view.binding().clone(), view.elem())
                 .dimensions(operand.dimensions())
                 .vectorize(walk.widths.get(operand))
                 .build()
@@ -262,7 +262,7 @@ impl AttentionBackwardTensors {
         };
         binding
             .launcher
-            .arg(view.binding.clone(), view.elem)
+            .arg(view.binding().clone(), view.elem())
             .dimensions(operand.dimensions())
             .vectorize(walk.widths.get(operand))
             .build()

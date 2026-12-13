@@ -274,7 +274,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 slot_out,
                 slot_max,
                 slot_sum,
-                arrivals.binding.into_tensor_arg().into_buffer_arg(),
+                arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
                 binding.mask.into(),
                 binding.lengths,
                 problem.seq_q as u32,

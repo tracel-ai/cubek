@@ -12,9 +12,9 @@ use cubek_attention::kernels::{
 };
 use cubek_attention_backward::AttentionBackwardTensors;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, UnitAttentionBackward};
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::TestInput;
 
 /// A prompt chunk of two groups of two query heads: no step of queries or keys divides it evenly.
@@ -41,7 +41,7 @@ fn the_backward_pass_reads_the_forward_it_follows() {
     let case = PROMPT;
     let element = half::f16::elem_type_native();
     let reference = Reference::new(&client, case, element);
-    let [query, key, value] = reference.inputs.clone().map(PlainTensor::of_handle);
+    let [query, key, value] = reference.inputs.clone().map(PlainTensor::from_handle);
     let lengths = TestInput::builder(client.clone(), Shape::new([1]))
         .dtype(u32::elem_type_native())
         .custom(vec![case.seq_kv as f32])
@@ -51,7 +51,7 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         query.clone(),
         key.clone(),
         value.clone(),
-        PlainTensor::of_handle(lengths),
+        PlainTensor::from_handle(lengths),
         AttentionScoring {
             visibility: case.visibility,
             scale: ScoreScale::Custom(case.scale() as f32),
@@ -66,7 +66,7 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         .expect("the unit routine runs everywhere");
     let [batch, queries, heads, value_dim] = out.shape().dims::<4>();
     let strides = out.strides().clone();
-    let out = PlainTensor::of_handle(out).viewed(Metadata::new(
+    let out = PlainTensor::from_handle(out).viewed(Metadata::new(
         [batch, heads, queries, value_dim],
         [strides[0], strides[2], strides[1], strides[3]],
     ));
@@ -76,8 +76,8 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         key,
         value,
         out,
-        PlainTensor::of_handle(reference.out_gradient.clone()),
-        PlainTensor::of_handle(logsumexp),
+        PlainTensor::from_handle(reference.out_gradient.clone()),
+        PlainTensor::from_handle(logsumexp),
         case.scale() as f32,
         case.visibility,
     )

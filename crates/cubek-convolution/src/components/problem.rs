@@ -97,7 +97,7 @@ impl ConvolutionProblem {
             out_layout: MatrixLayout::RowMajor,
             lhs_scheme: None,
             rhs_scheme: None,
-            global_dtypes: self.global_dtypes.clone(),
+            global_dtypes: self.global_dtypes,
             // Convolution retains its existing precision policy even when
             // ordinary matmul disables automatic TF32 conversion.
             allow_tf32: true,

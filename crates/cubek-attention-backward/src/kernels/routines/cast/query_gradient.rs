@@ -7,10 +7,10 @@ use crate::kernels::{
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
+use cubek_std::tensor::PlainTensor;
 
 /// The queries' gradient, summed in `f32` by every cube that owns keys those queries see: what
 /// the hypercube walks add into.
@@ -21,7 +21,7 @@ impl QueryGradientSum {
     /// The sum at zero, as every cube adds into it.
     pub(crate) fn zeros(tensors: &AttentionBackwardTensors) -> Self {
         let problem = tensors.problem();
-        Self(PlainTensor::of_handle(TensorHandle::zeros(
+        Self(PlainTensor::from_handle(TensorHandle::zeros(
             tensors.client(),
             [
                 problem.batch,

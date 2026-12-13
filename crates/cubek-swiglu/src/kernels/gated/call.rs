@@ -1,19 +1,26 @@
 //! One gated product as its launches read it ([`GatedProductCall`]).
 
 use crate::kernels::{GatedNvfp4Output, GatedProductKey, GatedProductProblem, GatedSink};
+use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubek_matmul::kernels::plan::MatmulCall;
-use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_matmul::kernels::{GATED_HALF_MISSHAPEN, MatmulRegionOutput, MatmulTensors};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+use cubek_matmul::kernels::{
+    GATED_HALF_MISSHAPEN, MatmulKey, MatmulReading, MatmulRegionOutput, MatmulTensors,
+    OperandLayout, OperandMetadata,
+};
+use cubek_microkernel::matmul::MatmulDestination;
+use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
+use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::tune_key::LineAlignment;
 
 /// What should hold of a gated call, and every launch of it is [`Broken`](Decline::Broken)
 /// without.
 pub const GATED_CALL_MISSTATED: Decline = Decline::Broken {
-    condition: "a gated call's product names no destination of its own, and its output element matches its output",
+    condition: "a gated call's output element matches its output",
     cause: None,
 };
 
@@ -41,8 +48,8 @@ pub enum GatedOutput {
     Nvfp4(GatedNvfp4Output),
 }
 
-/// One gated product as a launch reads it: the plain product's call, whose `destination` is
-/// `None`, over a weight whose columns hold a gate and an up in pairs, and the output it writes.
+/// One gated product as a launch reads it: the activation (`lhs`) and paired gate/up weight
+/// (`rhs`), the product's output element, and the output it writes.
 ///
 /// # Assumptions
 ///
@@ -55,7 +62,11 @@ pub enum GatedOutput {
 ///   if they read it afterwards, because each launch atomically raises `amax[0]`.
 #[derive(Clone)]
 pub struct GatedProductCall {
-    pub product: MatmulCall,
+    pub client: Client,
+    pub hw: Hardware,
+    pub lhs: StoredTensor,
+    pub rhs: StoredTensor,
+    pub out: ElemType,
     pub output: GatedOutput,
 }
 
@@ -91,8 +102,43 @@ impl GatedProductCall {
 
     /// The key a caller measures the gated product under.
     pub fn key(&self) -> GatedProductKey {
+        let lhs_meta = self.lhs.logical_meta([M, K]);
+        let rhs_meta = self.rhs.logical_meta([K, N]);
+        let (half_align, half_start_bytes) = match &self.output {
+            GatedOutput::Half { half, .. } => {
+                let half = PlainTensor::from_handle(half.clone());
+                let align = LineAlignment::of(
+                    half.elem_alignment(),
+                    ElemAlignment::at_start(half.start_bytes(), half.elem().size()),
+                );
+                (Some(align), half.start_bytes())
+            }
+            GatedOutput::Nvfp4(_) => (None, 0),
+        };
+        let product = MatmulKey::from_metadata(
+            self.out,
+            OperandMetadata {
+                meta: &lhs_meta,
+                kind: self.lhs.kind(),
+                elem: self.lhs.logical_elem(),
+                start_bytes: self.lhs.values().start_bytes(),
+            },
+            OperandMetadata {
+                meta: &rhs_meta,
+                kind: self.rhs.kind(),
+                elem: self.rhs.logical_elem(),
+                start_bytes: self.rhs.values().start_bytes(),
+            },
+            OperandLayout::Along(N),
+            half_align,
+            half_start_bytes,
+            MatmulDestination::Buffer,
+            MatmulReading::AsStored,
+            false,
+            None,
+        );
         GatedProductKey {
-            product: self.product.key(),
+            product,
             sink: self.sink(),
         }
     }
@@ -102,7 +148,7 @@ impl GatedProductCall {
     ///
     /// # Errors
     ///
-    /// [`GATED_CALL_MISSTATED`] where the product names a destination or an incompatible element;
+    /// [`GATED_CALL_MISSTATED`] where the call's output element is incompatible with its output;
     /// [`GATED_AMAX_MISSTATED`] where `amax` is invalid; as [`MatmulTensors::for_region`] or
     /// [`MatmulTensors::for_region_unbound`].
     pub fn tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
@@ -141,14 +187,14 @@ impl GatedProductCall {
         if let Some(amax) = amax {
             Self::validate_amax_handle(amax)?;
         }
-        let half = PlainTensor::of_handle(half.clone());
-        if self.product.destination.is_some() || self.product.out != half.elem {
+        let half = PlainTensor::from_handle(half.clone());
+        if self.out != half.elem() {
             return Err(GATED_CALL_MISSTATED);
         }
         MatmulTensors::for_region(
-            &self.product.client,
-            self.product.lhs.tensor.clone(),
-            self.product.rhs.tensor.clone(),
+            &self.client,
+            self.lhs.clone(),
+            self.rhs.clone(),
             ColumnRoles::Pairs,
             half,
         )
@@ -161,18 +207,18 @@ impl GatedProductCall {
         nvfp4.layout.validate()?;
         nvfp4.validate_handles()?;
         let valid_out = matches!(
-            self.product.out,
+            self.out,
             ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
         );
-        if self.product.destination.is_some() || !valid_out {
+        if !valid_out {
             return Err(GATED_CALL_MISSTATED);
         }
         let tensors = MatmulTensors::for_region_unbound(
-            &self.product.client,
-            self.product.lhs.tensor.clone(),
-            self.product.rhs.tensor.clone(),
+            &self.client,
+            self.lhs.clone(),
+            self.rhs.clone(),
             ColumnRoles::Pairs,
-            self.product.out,
+            self.out,
         )?;
         let [rows, columns] = tensors.out().shape;
         if nvfp4.layout.rows() != rows || nvfp4.layout.n_half() != columns {
@@ -182,8 +228,8 @@ impl GatedProductCall {
     }
 
     fn half_alignment(half: &TensorHandle) -> (ElemAlignment, u64) {
-        let half = PlainTensor::of_handle(half.clone());
-        (ElemAlignment::from(&half.binding), half.start_bytes())
+        let half = PlainTensor::from_handle(half.clone());
+        (half.elem_alignment(), half.start_bytes())
     }
 
     fn validate_amax_handle(amax: &TensorHandle) -> Result<(), Decline> {

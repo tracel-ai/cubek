@@ -6,6 +6,15 @@ use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, unit_registers_m
 /// Every plane of the launch, each of its units running its block, walked within the rhs: a
 /// batch whose entry of a table names no slab holds nothing, so its units take no step and write
 /// zeros.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float `[batches.., M, K]` tile tensor bound through `partitioning`; overhanging
+///   coordinates are zero-masked by its launcher spec.
+/// - `rhs`: float `[batches.., K, N]` (or stacked `[EXPERT, K, N]`) tile tensor bound through
+///   `partitioning`; overhanging coordinates are zero-masked by its launcher spec.
+/// - `out`: destination operand `O::Arg<E>` served at vector width `VO` over `[batches.., M, N]`;
+///   must not alias `lhs` or `rhs`, with overhanging writes masked by its spec.
 #[cube(launch_unchecked)]
 pub fn unit_registers_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destination>(
     lhs: &TileTensor<'_>,

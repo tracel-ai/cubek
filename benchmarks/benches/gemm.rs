@@ -1,1 +1,1 @@
-benchmarks::run_bench!(gemm);
+benchmarks::run_bench!(gemm, GemmCategory);

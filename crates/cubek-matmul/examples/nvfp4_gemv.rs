@@ -31,7 +31,6 @@ use cubecl::quant::scheme::ScaleDtype;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Field;
 use cubecl::zspace::Shape;
-use cubek_matmul::kernels::select::packed::nvfp4_scheme;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule, MatmulRoutine,
@@ -40,6 +39,7 @@ use cubek_matmul::kernels::{
 use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Operand;
+use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileWords};
 use cubek_std::matmul_dimensions::{K, N};
 use half::f16;
@@ -169,7 +169,7 @@ impl Device {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        let global = Some(PlainTensor::of_handle(tensor(
+        let global = Some(PlainTensor::from_handle(tensor(
             client,
             &host.global.to_le_bytes(),
             [1, 1],
@@ -179,14 +179,14 @@ impl Device {
             let x: Vec<u8> = host.x.iter().flat_map(|v| v.to_le_bytes()).collect();
             return Device {
                 weight: in_tile_order(client, hw, &words, &scales, global, (n, k)),
-                x: PlainTensor::of_handle(tensor(client, &x, [m, k], F16)),
+                x: PlainTensor::from_handle(tensor(client, &x, [m, k], F16)),
                 out: tensor(client, &vec![0u8; m * n * 2], [m, n], F16),
             };
         }
         let weight = StoredTensor::new(
-            PlainTensor::of_handle(tensor(client, &words, [n, k / CODES_PER_WORD], WORD)),
+            PlainTensor::from_handle(tensor(client, &words, [n, k / CODES_PER_WORD], WORD)),
             // A byte a block, as a checkpoint stores them: four share a word in memory.
-            PlainTensor::of_handle(tensor(
+            PlainTensor::from_handle(tensor(
                 client,
                 &scales,
                 [n, k / BLOCK],
@@ -201,13 +201,13 @@ impl Device {
         let x: Vec<u8> = host.x.iter().flat_map(|v| v.to_le_bytes()).collect();
         Device {
             weight,
-            x: PlainTensor::of_handle(tensor(client, &x, [m, k], F16)),
+            x: PlainTensor::from_handle(tensor(client, &x, [m, k], F16)),
             out: tensor(client, &vec![0u8; m * n * 2], [m, n], F16),
         }
     }
 
     fn out(&self) -> PlainTensor {
-        PlainTensor::of_handle(self.out.clone())
+        PlainTensor::from_handle(self.out.clone())
     }
 }
 
@@ -289,7 +289,7 @@ fn in_tile_order(
             .expect("the scales tile");
             PlainTensor::new(bound(tiled.handle, *tiled.metadata), WORD)
         }
-        None => PlainTensor::of_handle(tensor(
+        None => PlainTensor::from_handle(tensor(
             client,
             scales,
             [n, blocks],
@@ -323,16 +323,15 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     };
     for settings in plane_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            PlaneShuffleMatmulRoutine
-                .launch_into(
-                    hw,
-                    client,
-                    StoredTensor::plain(d.x.clone()),
-                    d.weight.clone(),
-                    d.out(),
-                    &settings,
-                )
-                .map_err(|e| format!("{e:?}"))
+            PlaneShuffleMatmulRoutine::launch_into(
+                hw,
+                client,
+                StoredTensor::plain(d.x.clone()),
+                d.weight.clone(),
+                d.out(),
+                &settings,
+            )
+            .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }
@@ -342,16 +341,15 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     };
     for settings in cube_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            CubeShuffleMatmulRoutine
-                .launch_into(
-                    hw,
-                    client,
-                    StoredTensor::plain(d.x.clone()),
-                    d.weight.clone(),
-                    d.out(),
-                    &settings,
-                )
-                .map_err(|e| format!("{e:?}"))
+            CubeShuffleMatmulRoutine::launch_into(
+                hw,
+                client,
+                StoredTensor::plain(d.x.clone()),
+                d.weight.clone(),
+                d.out(),
+                &settings,
+            )
+            .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }

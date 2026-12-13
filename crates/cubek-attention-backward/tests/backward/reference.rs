@@ -7,9 +7,9 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
 use cubek_attention_backward::kernels::AttentionBackwardLaunch;
 use cubek_attention_backward::{AttentionBackwardGradients, AttentionBackwardTensors};
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 
 /// The shape of one backward pass, and how its queries see its keys.
@@ -184,7 +184,7 @@ impl Reference {
             &logsumexp,
             f32::elem_type_native(),
         );
-        let plain = |handle: &TensorHandle| PlainTensor::of_handle(handle.clone());
+        let plain = |handle: &TensorHandle| PlainTensor::from_handle(handle.clone());
         let tensors = AttentionBackwardTensors::new(
             client,
             plain(&query),

@@ -9,7 +9,7 @@ use cubecl::client::Client;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
-use cubek_matmul::kernels::tensor::PlainTensor;
+use cubek_std::tensor::PlainTensor;
 
 /// The operands of one float attention, as a caller that measures the routines races them, and the
 /// tensors every candidate launches on, the output among them: a candidate writes the output these
@@ -172,7 +172,7 @@ impl AttentionTuneInputs {
     pub fn raced_at_depth(&self) -> Self {
         let depth = self.positions_read() as u32;
         let lengths = vec![depth; self.sequences()];
-        let lengths = PlainTensor::of_u32s(&self.client, &[lengths.len()], &lengths);
+        let lengths = PlainTensor::from_u32s(&self.client, &[lengths.len()], &lengths);
         Self {
             tensors: self.tensors.clone().with_lengths(lengths),
             ..self.clone()
@@ -198,7 +198,7 @@ impl AttentionTuneInputs {
         let (heads, head_dim) = self.heads_and_dim();
         let keys = self.positions_read();
         let kv_bytes =
-            2 * batch * self.kv_heads() * keys * self.key.shape()[3] * self.key.elem.size();
+            2 * batch * self.kv_heads() * keys * self.key.shape()[3] * self.key.elem().size();
         Work {
             // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
             // multiply-accumulate, two operations, per key and dim: the minimum the problem needs,
@@ -206,7 +206,7 @@ impl AttentionTuneInputs {
             // single query sits at the end of the prefix, so every position it scores is one it
             // attends.
             compute_ops: 4 * batch * heads * keys * head_dim,
-            bytes: self.query.binding.handle.size() as usize * 2 + kv_bytes,
+            bytes: self.query.binding().handle.size() as usize * 2 + kv_bytes,
         }
     }
 }
@@ -248,9 +248,9 @@ impl AttentionTuneInputs {
         let (heads, head_dim) = self.heads_and_dim();
         AttentionKey::new(
             AttentionKeyElements {
-                query: self.query.elem,
-                key: self.key.elem,
-                value: self.value.elem,
+                query: self.query.elem(),
+                key: self.key.elem(),
+                value: self.value.elem(),
             },
             heads,
             self.kv_heads(),
@@ -319,11 +319,11 @@ mod tests {
                     let width = positions / page_size;
                     let shape = [width, kv_heads, page_size, head_dim];
                     let table: Vec<u32> = (0..width as u32).collect();
-                    let pages = PlainTensor::of_u32s(&client, &[1, width], &table);
+                    let pages = PlainTensor::from_u32s(&client, &[1, width], &table);
                     (zeros(shape), zeros(shape), Some(pages))
                 }
             };
-            let lengths = PlainTensor::of_u32s(&client, &[1], &[depth as u32]);
+            let lengths = PlainTensor::from_u32s(&client, &[1], &[depth as u32]);
             let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
             let scoring = AttentionScoring::standard(visibility, head_dim);
             AttentionTuneInputs::new(
@@ -406,10 +406,10 @@ mod tests {
                 key: zeros([1, kv_heads, 32, head_dim]),
                 value: zeros([1, kv_heads, 32, head_dim]),
             })
-            .indexed(PlainTensor::of_u32s(&client, &[1, 3], &[5, 0, 6]), block);
+            .indexed(PlainTensor::from_u32s(&client, &[1, 3], &[5, 0, 6]), block);
             let queries = AttentionQueries::Dense {
                 query: zeros([1, heads, 1, head_dim]),
-                lengths: PlainTensor::of_u32s(&client, &[1], &[12]),
+                lengths: PlainTensor::from_u32s(&client, &[1], &[12]),
             };
             let scoring = AttentionScoring::standard(AttentionVisibility::Attended, head_dim);
             let inputs = AttentionTuneInputs::attention(&client, queries, kv, 12, None, scoring)
@@ -431,7 +431,7 @@ mod tests {
                     PlainTensor::zeros(&client, &shape, row_major_contiguous_strides(shape), elem)
                 };
                 let cache = [1, kv_heads, 4096, head_dim];
-                let lengths = PlainTensor::of_u32s(&client, &[1], &[1024]);
+                let lengths = PlainTensor::from_u32s(&client, &[1], &[1024]);
                 let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
                 AttentionTuneInputs::new(
                     &client,

@@ -16,15 +16,7 @@ const UNCONSTRAINED: CmmaDims = CmmaDims {
     k: usize::MAX,
 };
 
-/// The canonical throughput key a matmul over these register types probes on `client`'s device.
-///
-/// # Guarantees
-///
-/// - Selects the device's canonical symmetric matrix peak via [`device_peak_key`] when a matching
-///   matrix instruction is supported; asymmetric matrix instructions map commutatively to the
-///   wider operand's symmetric peak when supported, else fall back to the canonical
-///   `ComputeDirect` peak for `elems.acc_register`.
-pub fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
+fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
     device_peak_key(
         client,
         compute_key_for_features(&client.properties().features, elems),
@@ -72,23 +64,8 @@ fn wider_operand(lhs: cubecl::ir::ElemType, rhs: cubecl::ir::ElemType) -> cubecl
     }
 }
 
-/// The device's measured arithmetic peak, in ops/s, for a bench row over these register
-/// types to be judged against.
-///
-/// # Guarantees
-///
-/// - Probes the canonical key returned by [`compute_key`].
-/// - Returns `Some(peak)` only when measurement succeeds and `peak` is finite and strictly
-///   positive; returns `None` otherwise.
-pub fn compute_peak_ops_per_s(client: &Client, elems: &MatmulElems) -> Option<f64> {
-    let key = compute_key(client, elems);
-    let peak = measure_peak_throughput(client, key).ok()?.ops_per_s();
-
-    (peak.is_finite() && peak > 0.0).then_some(peak)
-}
-
 /// Minimal representation of matmul cost dependencies, including dimensions and element types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulCost {
     /// Number of independent matmuls in the batch.
     pub batches: usize,
@@ -111,7 +88,7 @@ pub enum MatmulInputBytes {
     Dense,
     /// The bytes each input's buffers hold, a packed input's codes and scales together. The
     /// element types still name what the product computes in.
-    Stored { lhs: usize, rhs: usize },
+    Stored { lhs_bytes: usize, rhs_bytes: usize },
 }
 
 impl MatmulCost {
@@ -131,7 +108,10 @@ impl MatmulCost {
                 elements(self.m, self.k) * self.elems.lhs.size()
                     + elements(self.k, self.n) * self.elems.rhs.size()
             }
-            MatmulInputBytes::Stored { lhs, rhs } => lhs + rhs,
+            MatmulInputBytes::Stored {
+                lhs_bytes,
+                rhs_bytes,
+            } => lhs_bytes + rhs_bytes,
         };
         let written = elements(self.m, self.n) * self.elems.out.size();
 
@@ -152,6 +132,16 @@ impl MatmulCost {
     pub fn compute_key(&self, client: &Client) -> ThroughputKey {
         compute_key(client, &MatmulElems::from_globals(&self.elems))
     }
+
+    /// Returns the device's measured arithmetic peak in ops/s for this matmul's element types.
+    ///
+    /// Returns `None` if measurement fails or produces a non-finite or non-positive peak.
+    pub fn compute_peak_ops_per_s(&self, client: &Client) -> Option<f64> {
+        let key = self.compute_key(client);
+        let peak = measure_peak_throughput(client, key).ok()?.ops_per_s();
+
+        (peak.is_finite() && peak > 0.0).then_some(peak)
+    }
 }
 
 impl From<&MatmulProblem> for MatmulCost {
@@ -161,7 +151,7 @@ impl From<&MatmulProblem> for MatmulCost {
             m: problem.m,
             n: problem.n,
             k: problem.k,
-            elems: problem.global_dtypes.clone(),
+            elems: problem.global_dtypes,
             inputs: MatmulInputBytes::Dense,
         }
     }
@@ -236,7 +226,10 @@ mod tests {
     #[test]
     fn stored_inputs_count_their_bytes_and_the_output_its_elements() {
         let stored = MatmulCost {
-            inputs: MatmulInputBytes::Stored { lhs: 5, rhs: 7 },
+            inputs: MatmulInputBytes::Stored {
+                lhs_bytes: 5,
+                rhs_bytes: 7,
+            },
             ..cost()
         };
 

@@ -37,7 +37,7 @@ pub const SWIGLU_OUTPUT_UNREAD: Decline = Decline::Unserved {
 /// The tensors of one gate, its output among them, and the problem they state.
 ///
 /// The fused rows are read as dense rows starting on a whole read of the device, as a
-/// projection's fresh output is, and copied into dense ones ([`PlainTensor::into_dense_at`])
+/// projection's fresh output is, and copied into dense ones ([`PlainTensor::make_dense_aligned`])
 /// otherwise, and bound as `[r, h, d]`: the gate at `h = 0` and the up at `h = 1`, a half `d`
 /// elements apart. The up half is a stride of the one binding, never a view
 /// starting inside the buffer, which a runtime binds only at its own offset alignment. So the
@@ -96,7 +96,7 @@ impl SwigluTensors {
         let shape = SwigluInput::admit(client, &both)?;
         let input = SwigluInput::new(client, hw, both, shape);
         let (out, _) =
-            PlainTensor::empty_contiguous(client, input.shape.clone().into(), input.fused.elem);
+            PlainTensor::empty_contiguous(client, input.shape.clone().into(), input.fused.elem());
         Ok(input.into_contiguous(out))
     }
 
@@ -118,7 +118,7 @@ impl SwigluTensors {
     ) -> Result<SwigluBinding<Bound>, Decline> {
         let (launcher, input) = self.bind_input(blueprint, grid)?;
         let out = launcher
-            .arg(self.out.rows.binding.clone(), self.problem.element)
+            .arg(self.out.rows.binding().clone(), self.problem.element)
             .dimensions(&[R, D])
             .vectorize(blueprint.width)
             .build()
@@ -139,7 +139,7 @@ impl SwigluTensors {
     /// [`SWIGLU_ROW_NOT_TWO_HALVES`].
     pub fn allocate_out(client: &Client, both: &PlainTensor) -> Result<TensorHandle, Decline> {
         let shape = gated_shape(both)?;
-        let (handle, _) = PlainTensor::empty_contiguous(client, shape.into(), both.elem);
+        let (handle, _) = PlainTensor::empty_contiguous(client, shape.into(), both.elem());
         Ok(handle)
     }
 
@@ -157,7 +157,7 @@ impl SwigluTensors {
     ) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
         let dense = is_dense(out.shape(), out.strides());
-        if !out.shape().iter().eq(shape.iter()) || out.dtype != both.elem || !dense {
+        if !out.shape().iter().eq(shape.iter()) || out.dtype != both.elem() || !dense {
             return Err(SWIGLU_OUTPUT_UNREAD);
         }
         Ok(SwigluInput::new(client, hw, both, shape).into_contiguous(out))
@@ -189,7 +189,7 @@ impl SwigluTensors<EncodedRows> {
         let [rows, dim] = rows_and_dim(&shape);
         let out = EncodedRows::new(out, rows, dim)?;
         let input = SwigluInput::new(client, hw, both, shape);
-        let (placement, store) = (Placement::dense_rows(input.dim), out.store());
+        let (placement, store) = (Placement::dense_rows_of_value_count(input.dim), out.store());
         Ok(input.with_out(out, placement, store))
     }
 
@@ -230,7 +230,7 @@ impl SwigluTensors<TiledRows> {
     ) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
         let [rows, dim] = rows_and_dim(&shape);
-        let out = TiledRows::new(out, rows, dim, both.elem)?;
+        let out = TiledRows::new(out, rows, dim, both.elem())?;
         let input = SwigluInput::new(client, hw, both, shape);
         let placement = Placement::from(&out);
         Ok(input.with_out(out, placement, RowStore::Plain))
@@ -312,7 +312,7 @@ impl<Out> SwigluBinding<Out> {
 ///
 /// [`SWIGLU_ROW_NOT_TWO_HALVES`].
 fn gated_shape(both: &PlainTensor) -> Result<Vec<usize>, Decline> {
-    let mut shape = both.binding.shape.to_vec();
+    let mut shape = both.binding().shape.to_vec();
     match shape.last_mut() {
         Some(last) if last.is_multiple_of(2) => *last /= 2,
         _ => return Err(SWIGLU_ROW_NOT_TWO_HALVES),
@@ -350,7 +350,7 @@ impl SwigluInput {
     fn new(client: &Client, hw: &Hardware, both: PlainTensor, shape: Vec<usize>) -> Self {
         let [rows, dim] = rows_and_dim(&shape);
         let read_bytes = hw.properties.io_width() as u64 / 8;
-        let both = both.into_dense_at(client, read_bytes);
+        let both = both.make_dense_aligned(client, read_bytes);
         let fused = both.viewed(Metadata::new([rows, 2, dim], [2 * dim, dim, 1]));
         Self {
             client: client.clone(),
@@ -367,7 +367,7 @@ impl SwigluInput {
     ///
     /// As [`SwigluTensors::new`].
     fn admit(client: &Client, both: &PlainTensor) -> Result<Vec<usize>, Decline> {
-        if !matches!(both.elem, ElemType::Float(_)) {
+        if !matches!(both.elem(), ElemType::Float(_)) {
             return Err(SWIGLU_ELEMENT_UNVERIFIED);
         }
         if !both.runs_on(client) {
@@ -383,7 +383,7 @@ impl SwigluInput {
     ///
     /// `out` takes the gate's shape and the input's element.
     fn into_contiguous(self, out: TensorHandle) -> SwigluTensors {
-        let rows = PlainTensor::of_handle(out.clone())
+        let rows = PlainTensor::from_handle(out.clone())
             .viewed(Metadata::new([self.rows, self.dim], [self.dim, 1]));
         let placement = Placement::from(&rows);
         self.with_out(
@@ -412,7 +412,7 @@ impl SwigluInput {
         SwigluRoutineProblem {
             rows: self.rows,
             dim: self.dim,
-            element: self.fused.elem,
+            element: self.fused.elem(),
             elem_alignments: SwigluOperands {
                 input: input.elem_alignment,
                 out: out.elem_alignment,
@@ -436,7 +436,7 @@ mod tests {
 
     /// Zeros of `shape` in `f32`.
     fn zeros(shape: &[usize]) -> PlainTensor {
-        PlainTensor::of_handle(TensorHandle::zeros(&client(), shape.to_vec(), F32))
+        PlainTensor::from_handle(TensorHandle::zeros(&client(), shape.to_vec(), F32))
     }
 
     #[test]

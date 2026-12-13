@@ -118,27 +118,19 @@ fn a_packed_weight_answers_a_prompt_at_every_staged_setting() {
         ]
     })
     .collect();
-    let client = cubecl::test_device().client();
-    // A device that runs no plane of these settings offers none or declines them, which skips;
-    // one that runs them must launch at least one.
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let cases = staged.at(
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         &products,
     );
-    match cases.first().map(|first| staged.outcome(&client, first)) {
-        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => staged.check(cases),
-        Some(_) => staged.check_some(cases),
-    }
+    staged.check(cases);
+
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     let cases = hypercube.at(
-        HypercubeLastArrivalMatmulRoutine.packed_settings(hypercube.hw()),
+        HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
         &products,
     );
-    match cases.first().map(|first| hypercube.outcome(&client, first)) {
-        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => hypercube.check(cases),
-        Some(_) => hypercube.check_some(cases),
-    }
+    hypercube.check(cases);
 }
 
 /// A hypercube box whose stages take most of the device's shared memory, against a packed weight
@@ -202,8 +194,7 @@ fn a_weight_whose_scales_are_read_alone_answers_through_the_register_prefetch() 
         })
         .collect();
     let hw = staged.hw();
-    let prefetching: Vec<_> = CubeStagedMatmulRoutine
-        .packed_settings(hw)
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine::packed_settings(hw)
         .into_iter()
         .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
         .collect();
@@ -247,8 +238,7 @@ fn a_q4_weight_whose_scales_are_not_held_in_registers_declines_or_answers() {
     );
     let products = [weight.m(33).n(96).k(1024)];
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let prefetching: Vec<_> = CubeStagedMatmulRoutine
-        .packed_settings(staged.hw())
+    let prefetching: Vec<_> = CubeStagedMatmulRoutine::packed_settings(staged.hw())
         .into_iter()
         .filter(|settings| settings.microkernel.pipelining.stage_count() > 1)
         .collect();
@@ -290,15 +280,14 @@ fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
         seed: 6,
     };
     let weight = PackedSlabs::new(&client, spec).matrix();
-    let decoded = PlaneDequantizeMatmulRoutine
-        .launch_on(
-            &hw,
-            &client,
-            weight,
-            ElemType::Float(FloatKind::F32),
-            &PlaneDequantizeMatmulRoutine::for_hardware(&hw),
-        )
-        .unwrap_or_else(|why| panic!("the decode refused a weight it reads: {why:?}"));
+    let decoded = PlaneDequantizeMatmulRoutine::launch_on(
+        &hw,
+        &client,
+        weight,
+        ElemType::Float(FloatKind::F32),
+        &PlaneDequantizeMatmulRoutine::for_hardware(&hw),
+    )
+    .unwrap_or_else(|why| panic!("the decode refused a weight it reads: {why:?}"));
     let actual = HostData::from_tensor_handle(&client, decoded, HostDataType::F32);
     let host = spec.dequantized();
     let expected = (0..k * rows)

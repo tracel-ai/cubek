@@ -5,8 +5,6 @@
 use cubecl::prelude::*;
 use half::{bf16, f16};
 
-use crate::definition::MatmulElems;
-
 /// Matrix multiplication precisions.
 pub trait MatmulPrecision: Send + Sync + Copy + 'static {
     /// Element type of lhs input tensor of the kernel.
@@ -41,9 +39,6 @@ impl<EG: Numeric, ES: Numeric, ER: Numeric> MatrixPrecision for (EG, ES, ER) {
 impl MatmulPrecision for f16 {
     type Lhs = (f16, f16);
     type Rhs = (f16, f16);
-    #[cfg(target_os = "macos")]
-    type Acc = (f16, f16);
-    #[cfg(not(target_os = "macos"))]
     type Acc = (f16, f32);
 }
 
@@ -56,9 +51,6 @@ impl MatmulPrecision for flex32 {
 impl MatmulPrecision for bf16 {
     type Lhs = (bf16, bf16);
     type Rhs = (bf16, bf16);
-    #[cfg(target_os = "macos")]
-    type Acc = (bf16, bf16);
-    #[cfg(not(target_os = "macos"))]
     type Acc = (bf16, f32);
 }
 
@@ -128,20 +120,4 @@ impl<Lhs: MatrixPrecision, Rhs: MatrixPrecision, Acc: MatrixPrecision> MatmulPre
     type Lhs = Lhs;
     type Rhs = Rhs;
     type Acc = Acc;
-}
-
-impl MatmulElems {
-    pub fn new_deprecated<MP: MatmulPrecision>() -> Self {
-        Self {
-            lhs_global: <MP::Lhs as MatrixPrecision>::Global::elem_type_native(),
-            rhs_global: <MP::Rhs as MatrixPrecision>::Global::elem_type_native(),
-            acc_global: <MP::Acc as MatrixPrecision>::Global::elem_type_native(),
-            lhs_stage: <MP::Lhs as MatrixPrecision>::Stage::elem_type_native(),
-            rhs_stage: <MP::Rhs as MatrixPrecision>::Stage::elem_type_native(),
-            acc_stage: <MP::Acc as MatrixPrecision>::Stage::elem_type_native(),
-            lhs_register: <MP::Lhs as MatrixPrecision>::Register::elem_type_native(),
-            rhs_register: <MP::Rhs as MatrixPrecision>::Register::elem_type_native(),
-            acc_register: <MP::Acc as MatrixPrecision>::Register::elem_type_native(),
-        }
-    }
 }

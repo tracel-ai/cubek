@@ -2,8 +2,8 @@
 //! burn reaches them: `Cmma` runs the cube staged routine, `CpuGemm` the unit registers one.
 
 use cubecl::zspace::shape;
+use cubek_matmul::MatmulRoutineSettings;
 use cubek_matmul::kernels::{CubeStagedMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings};
-use cubek_matmul::tiled::Strategy as Tiled;
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::{ByStrategy, Declines, F16, F32, Product, RhsTiles};
@@ -13,7 +13,7 @@ use crate::matmul::{ByStrategy, Declines, F16, F32, Product, RhsTiles};
 #[test]
 fn cmma_matches_the_host() {
     let cmma = ByStrategy::new(
-        Tiled::Cmma(CubeStagedMatmulRoutineSettings::DEFAULT),
+        MatmulRoutineSettings::CubeStaged(CubeStagedMatmulRoutineSettings::DEFAULT),
         Declines::AsItStates,
     );
     cmma.check([
@@ -39,7 +39,7 @@ fn cmma_matches_the_host() {
 #[test]
 fn cpu_gemm_matches_the_host() {
     let cpu_gemm = ByStrategy::new(
-        Tiled::CpuGemm(UnitRegistersMatmulRoutineSettings::DEFAULT),
+        MatmulRoutineSettings::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT),
         Declines::Never,
     );
     cpu_gemm.check([
