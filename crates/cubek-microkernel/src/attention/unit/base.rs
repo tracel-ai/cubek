@@ -1,5 +1,6 @@
 mod microkernel;
 
+use crate::attention::unit::UnitAttentionMicrokernelSettings;
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
 };
@@ -23,45 +24,12 @@ use cubek_std::microkernel::{
 /// keys. It asks nothing of the hardware, so it is its rows, its keys a step and those two blocks.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitAttentionMicrokernel {
-    #[cube(comptime)]
-    seq_q: usize,
-    #[cube(comptime)]
-    seq_kv: usize,
     /// The score's block: rows by a step's keys, the whole head dim deep.
     #[cube(comptime)]
     score: UnitRegistersMatmulMicrokernel,
     /// The value's block: rows by the whole value dim, a step's keys deep.
     #[cube(comptime)]
     value: UnitRegistersMatmulMicrokernel,
-}
-
-/// The query rows a unit owns, and the keys one step of its walk scores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitAttentionMicrokernelSettings {
-    pub seq_q: NonZeroUsize,
-    pub seq_kv: NonZeroUsize,
-}
-
-impl UnitAttentionMicrokernelSettings {
-    pub const DEFAULT: Self = Self::new(1, 8);
-
-    /// `rows` rows a unit against `keys` keys a step.
-    ///
-    /// # Panics
-    ///
-    /// On a count of zero.
-    pub const fn new(rows: usize, keys: usize) -> Self {
-        Self {
-            seq_q: NonZeroUsize::new(rows).unwrap(),
-            seq_kv: NonZeroUsize::new(keys).unwrap(),
-        }
-    }
-}
-
-impl core::fmt::Display for UnitAttentionMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "rows={} keys={}", self.seq_q, self.seq_kv)
-    }
 }
 
 #[cube]
@@ -103,9 +71,9 @@ impl UnitAttentionMicrokernel {
 }
 
 impl UnitAttentionMicrokernel {
-    /// Query rows a unit owns.
+    /// Query rows a unit owns: the score's rows.
     pub fn seq_q(&self) -> usize {
-        self.seq_q
+        self.score.block().rows.get()
     }
 
     /// The levels inside one unit's rows, which a routine states the rest of the partitioning
@@ -119,7 +87,7 @@ impl UnitAttentionMicrokernel {
     /// whole head dim, inside which both multiplications contract their blocks.
     pub fn step_tiling(&self) -> Levels {
         Levels::leaf(&[
-            (Q, self.seq_q),
+            (Q, self.seq_q()),
             (G, 1),
             (S, self.seq_kv()),
             (D, self.head_dim()),
@@ -128,17 +96,26 @@ impl UnitAttentionMicrokernel {
         .walk_every(&[D])
     }
 
-    /// Keys one step scores.
+    /// Keys one step scores: the score's columns.
     pub fn seq_kv(&self) -> usize {
-        self.seq_kv
+        self.score.block().columns.get()
     }
 }
 
 impl UnitAttentionMicrokernel {
+    /// The settings it was resolved from.
+    fn listed_as(&self) -> UnitAttentionMicrokernelSettings {
+        let block = self.score.block();
+        UnitAttentionMicrokernelSettings {
+            seq_q: block.rows,
+            seq_kv: block.columns,
+        }
+    }
+
     /// 32-bit registers one unit keeps the softmax's running max and sum of every row in, beside
     /// both multiplications' blocks.
     fn softmax_registers(&self, item: &AttentionWorkItem) -> u32 {
-        (2 * self.seq_q * item.sum.size()).div_ceil(4) as u32
+        (2 * self.seq_q() * item.sum.size()).div_ceil(4) as u32
     }
 
     /// The head dim a row of the query spans: the score's depth.
@@ -165,7 +142,7 @@ impl UnitAttentionMicrokernel {
 /// Its rows and keys.
 impl core::fmt::Display for UnitAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "rows={} keys={}", self.seq_q, self.seq_kv)
+        self.listed_as().fmt(f)
     }
 }
 
@@ -214,12 +191,7 @@ impl Microkernel for UnitAttentionMicrokernel {
             score.ok().zip(value.ok())
         });
         multiplications
-            .map(|(score, value)| Self {
-                seq_q: settings.seq_q.get(),
-                seq_kv: settings.seq_kv.get(),
-                score,
-                value,
-            })
+            .map(|(score, value)| Self { score, value })
             .into_iter()
     }
 

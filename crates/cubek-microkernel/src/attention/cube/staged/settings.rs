@@ -1,4 +1,5 @@
 use crate::attention::CacheLines;
+use crate::attention::cube::CubePlaneLayout;
 use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
 };
@@ -29,6 +30,15 @@ pub struct CubeStagedAttentionMicrokernelSettings {
 }
 
 impl CubeStagedAttentionMicrokernelSettings {
+    /// The planes it asks a cube for, before an item's group bounds its heads.
+    pub fn plane_layout(&self) -> CubePlaneLayout {
+        CubePlaneLayout {
+            heads: self.heads.get(),
+            planes_along_queries: self.planes_along_queries.get(),
+            planes_along_keys: self.planes_along_keys.get(),
+        }
+    }
+
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
     /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
     /// stages in padded rows: a row a chunk longer puts the rows a fragment reads together in

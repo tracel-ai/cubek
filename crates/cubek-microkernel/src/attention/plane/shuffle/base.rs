@@ -1,3 +1,7 @@
+mod microkernel;
+
+use crate::attention::VisibleKeys;
+use crate::attention::plane::{PlaneShuffleAttentionMicrokernelSettings, StepReads};
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
     AttentionWorkItem, CacheOrder, G, Q, S,
@@ -5,6 +9,8 @@ use crate::attention::{
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Space};
+use cubecl::tile::{Region, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -20,48 +26,75 @@ use cubek_std::microkernel::{
 /// each team scoring its own keys of every step: a unit holds every `units_per_key`-th line of
 /// each row's query and output, a key's score is its team's partial dots summed across the team,
 /// and every team keeps its own softmax state until `close` merges them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleAttentionMicrokernel {
     /// Rows the plane holds.
+    #[cube(comptime)]
     seq_q: usize,
     /// Units of a team, which share one key.
+    #[cube(comptime)]
     units_per_key: usize,
     /// Keys each team reads at once.
+    #[cube(comptime)]
     keys_in_flight: usize,
     /// Teams a plane holds: the device's plane width over the units each team puts on a key, the
     /// stride between one team's keys of a step. A count a blueprint holds, an exception to the
     /// crate's rule: the teams' partials are summed across exactly this many lanes.
+    #[cube(comptime)]
     teams: usize,
 }
 
-/// The rows a plane holds, how many of its units share one key, and how many keys each team
-/// reads at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneShuffleAttentionMicrokernelSettings {
-    /// Query rows of one head, each held whole in the plane's registers.
-    pub seq_q: NonZeroUsize,
-    /// Units scoring one key together, each holding its share of the head and value dims: fewer
-    /// put more teams beside each other, more hold fewer lines each.
-    pub units_per_key: NonZeroUsize,
-    /// Keys one team loads before it uses any, so their reads are in flight together.
-    pub keys_in_flight: NonZeroUsize,
-}
-
-impl PlaneShuffleAttentionMicrokernelSettings {
-    /// A decode step's group of four read as rows, two teams of a 32-wide plane, two keys each.
-    pub const DEFAULT: Self = Self {
-        seq_q: NonZeroUsize::new(4).unwrap(),
-        units_per_key: NonZeroUsize::new(16).unwrap(),
-        keys_in_flight: NonZeroUsize::new(2).unwrap(),
-    };
-}
-
-impl core::fmt::Display for PlaneShuffleAttentionMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "shuffle rows={} units_per_key={} keys_in_flight={}",
-            self.seq_q, self.units_per_key, self.keys_in_flight
+#[cube]
+impl PlaneShuffleAttentionMicrokernel {
+    /// One plane's rows: each step of its first `steps` read where it lies into the rows, a few
+    /// keys in flight a team, then the rows written normalized into `out`, and each row's
+    /// logsumexp where the caller asks for it. Run by one plane, whose units call it together; it
+    /// issues no barrier.
+    ///
+    /// `rows` is the region the plane owns, its walk the steps of keys; `out`, `logsumexp` and
+    /// `query` are windowed to it. The query is read in `E` and the output written in `EO`, the
+    /// keys and values in what `key` and `value` read them in, `value_dim` elements a value, each
+    /// row seeing the keys `visible` admits.
+    ///
+    /// # Assumptions
+    ///
+    /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), and `steps` is at most
+    ///   the walk's.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+        &self,
+        rows: &Region,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &K,
+        value: &L,
+        visible: &VisibleKeys,
+        steps: usize,
+        scale: EA,
+        #[comptime] value_dim: usize,
+    ) {
+        microkernel::plane_shuffle_attention_microkernel::<EA, E, EO, N, K, L>(
+            rows,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            visible,
+            steps,
+            scale,
+            value_dim,
+            comptime!(PlaneShuffleAttentionMicrokernel {
+                seq_q: self.seq_q,
+                units_per_key: self.units_per_key,
+                keys_in_flight: self.keys_in_flight,
+                teams: self.teams,
+            }),
         )
     }
 }
@@ -74,32 +107,6 @@ impl PlaneShuffleAttentionMicrokernel {
     /// Units the plane holds: its teams, each of its units per key.
     pub fn units(&self) -> usize {
         self.teams * self.units_per_key
-    }
-
-    /// Units of a team, which share one key.
-    pub(crate) fn units_per_key(&self) -> usize {
-        self.units_per_key
-    }
-
-    /// Keys each team reads at once.
-    pub(crate) fn keys_in_flight(&self) -> usize {
-        self.keys_in_flight
-    }
-
-    /// Teams a plane holds.
-    pub(crate) fn teams(&self) -> usize {
-        self.teams
-    }
-
-    /// 32-bit registers one unit keeps: its lines of every row's query and output and their
-    /// softmax state, and the lines of each key in flight. The compiler adds addressing on top.
-    fn registers_per_unit(&self, item: &AttentionWorkItem) -> u32 {
-        let units_per_key = self.units_per_key;
-        let held = self.seq_q() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
-        let key_bytes = item.head_dim.div_ceil(units_per_key) * item.elements.key.size();
-        let value_bytes = item.val_dim.div_ceil(units_per_key) * item.elements.value.size();
-        let in_flight = self.keys_in_flight * (key_bytes + value_bytes);
-        (held * item.sum.size() + in_flight).div_ceil(4) as u32
     }
 }
 
@@ -253,6 +260,32 @@ impl PlaneShuffleAttentionMicrokernel {
 }
 
 impl PlaneShuffleAttentionMicrokernel {
+    /// Units of a team, which share one key.
+    pub(crate) fn units_per_key(&self) -> usize {
+        self.units_per_key
+    }
+
+    /// Keys each team reads at once.
+    pub(crate) fn keys_in_flight(&self) -> usize {
+        self.keys_in_flight
+    }
+
+    /// Teams a plane holds.
+    pub(crate) fn teams(&self) -> usize {
+        self.teams
+    }
+
+    /// 32-bit registers one unit keeps: its lines of every row's query and output and their
+    /// softmax state, and the lines of each key in flight. The compiler adds addressing on top.
+    fn registers_per_unit(&self, item: &AttentionWorkItem) -> u32 {
+        let units_per_key = self.units_per_key;
+        let held = self.seq_q() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
+        let key_bytes = item.head_dim.div_ceil(units_per_key) * item.elements.key.size();
+        let value_bytes = item.val_dim.div_ceil(units_per_key) * item.elements.value.size();
+        let in_flight = self.keys_in_flight * (key_bytes + value_bytes);
+        (held * item.sum.size() + in_flight).div_ceil(4) as u32
+    }
+
     /// The settings it was resolved from, which tell its candidates apart.
     pub(crate) fn listed_as(&self) -> PlaneShuffleAttentionMicrokernelSettings {
         let count = |count: usize| NonZeroUsize::new(count).expect("a resolved count is positive");

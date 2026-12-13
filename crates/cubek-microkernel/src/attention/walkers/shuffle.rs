@@ -2,6 +2,7 @@ use crate::attention::plane::{
     PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand, StepWalk,
 };
 use crate::attention::{D, G, Q, S, VisibleKeys};
+use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -474,4 +475,207 @@ fn step_weight<EA: Float>(
         // Hot path: caller's `!checked` assumption guarantees `visible.sees(head, query, key)`.
         (score - after).exp2()
     }
+}
+
+/// Walk `steps` pages of `walk`, cutting each page's keys and values once.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    steps: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] rows: usize,
+    #[comptime] keys: usize,
+) {
+    for p in 0..steps.min(walk.total()) {
+        let page = walk.region(p);
+        let (page_keys, page_values) = (key.at(&page), value.at(&page));
+        step_page::<EA, N, K, L>(
+            planes,
+            &page,
+            &page_keys,
+            &page_values,
+            visible,
+            seen_by_all,
+            rows,
+            keys,
+        );
+    }
+}
+
+/// Walk all visible steps inside `page`, skipping per-key bounds and visibility checks when the
+/// entire page lies below `seen_by_all`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    page: &Region,
+    page_keys: &K,
+    page_values: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] rows: usize,
+    #[comptime] keys: usize,
+) {
+    let in_page = page.walk();
+    let page_len = in_page.total() * keys;
+
+    if page.origin(S) + page_len <= seen_by_all {
+        step_in_page::<EA, N, K, L>(
+            planes,
+            &in_page,
+            page_keys,
+            page_values,
+            visible,
+            in_page.total(),
+            false,
+        );
+    } else {
+        step_in_page::<EA, N, K, L>(
+            planes,
+            &in_page,
+            page_keys,
+            page_values,
+            visible,
+            visible.steps(page, rows, keys, 1usize).min(in_page.total()),
+            true,
+        );
+    }
+}
+
+/// Execute `count` steps of `in_page` with `checked` bounds/visibility handling.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    in_page: &Walk,
+    page_keys: &K,
+    page_values: &L,
+    visible: &VisibleKeys,
+    count: usize,
+    #[comptime] checked: bool,
+) {
+    for i in 0..count {
+        step_region::<EA, N, K, L>(
+            planes,
+            &in_page.region(i),
+            page_keys,
+            page_values,
+            visible,
+            checked,
+        );
+    }
+}
+
+/// `steps` of `walk` run by `planes`, each cut with the page table entry read during the step
+/// before it, so the table load overlaps that step's compute. Keys and values read one page
+/// table, so the key's entry serves both.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    steps: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    let count = steps.min(walk.total());
+    if count > 0 {
+        walk_reading_ahead_nonempty::<EA, N, K, L>(
+            planes,
+            walk,
+            count,
+            key,
+            value,
+            visible,
+            seen_by_all,
+            step_keys,
+        );
+    }
+}
+
+/// `walk_reading_ahead` for `count > 0`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    count: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    let last = walk.total() - 1;
+    let mut entry = plane_page_entry::<N, K>(walk, key, 0);
+
+    for i in 0..count {
+        let next = plane_page_entry::<N, K>(walk, key, (i + 1).min(last));
+        let (keys, values) = (key.with_page_entry(&entry), value.with_page_entry(&entry));
+        let step = walk.region(i);
+        walk_step::<EA, N, K, L>(
+            planes,
+            &step,
+            &keys,
+            &values,
+            visible,
+            seen_by_all,
+            step_keys,
+        );
+        entry = next;
+    }
+}
+
+/// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie below
+/// `seen_by_all`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    step: &Region,
+    keys: &K,
+    values: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    if step.origin(S) + step_keys <= seen_by_all {
+        step_region::<EA, N, K, L>(planes, step, keys, values, visible, false);
+    } else {
+        step_region::<EA, N, K, L>(planes, step, keys, values, visible, true);
+    }
+}
+
+/// Advance `planes` across every plane region of `step`.
+#[cube]
+fn step_region<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    step: &Region,
+    keys: &K,
+    values: &L,
+    visible: &VisibleKeys,
+    #[comptime] checked: bool,
+) {
+    for plane in step {
+        planes.step::<K, L>(&plane, keys, values, visible, checked);
+    }
+}
+
+/// The entry `key` is cut with at step `index` of `walk`, for the plane this worker runs there.
+#[cube]
+fn plane_page_entry<N: Size, K: StepReads<N>>(walk: &Walk, key: &K, index: usize) -> PageEntry {
+    let mut entry = PageEntry::unlisted();
+    for plane in walk.region(index) {
+        entry = key.read_page_entry(&plane);
+    }
+
+    entry
 }

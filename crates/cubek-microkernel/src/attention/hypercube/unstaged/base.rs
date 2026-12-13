@@ -6,7 +6,6 @@ use crate::attention::{
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
-use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Space, Tile, Walk};
@@ -98,29 +97,18 @@ impl HypercubeUnstagedAttentionMicrokernel {
         cubes_along_keys: NonZeroUsize,
         queries: NonZeroUsize,
     ) -> HypercubeSplitKeysMergeMicrokernel {
-        let units = self.cube.planes_merge(item).units();
-        HypercubeSplitKeysMergeMicrokernel::new(PlaneSplitKeysMergeMicrokernel::new(
-            units,
-            item.val_dim,
+        HypercubeSplitKeysMergeMicrokernel::over_cubes(
+            self.cube.planes_merge(item),
             cubes_along_keys,
             queries,
-        ))
+        )
     }
 }
 
-/// Its plane, the planes along the keys of a cube where there are several, and the steps a page
-/// holds where the cube walks pages.
+/// Its plane, then what of its cube is not a plane of one head.
 impl core::fmt::Display for HypercubeUnstagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.cube.plane())?;
-        let planes = self.cube.layout().planes_along_keys;
-        if planes > 1 {
-            write!(f, " planes_along_keys={planes}")?;
-        }
-        if let Some(steps) = self.cube.page_steps() {
-            write!(f, " page_steps={steps}")?;
-        }
-        Ok(())
+        write!(f, "{}{}", self.cube.plane(), self.cube.layout())
     }
 }
 
@@ -164,9 +152,7 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.cube.estimate(item, cube_space, planes, estimate);
-        if let Some(staging) = estimate.staging.as_mut() {
-            staging.writes.push(item.partial_stream(cube_space));
-        }
+        estimate.staging = item.with_partial_write(estimate.staging.take(), cube_space);
     }
 }
 

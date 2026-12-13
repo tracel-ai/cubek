@@ -1,3 +1,4 @@
+use crate::attention::cube::CubePlaneLayout;
 use crate::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
 use core::num::NonZeroUsize;
 
@@ -16,6 +17,15 @@ pub struct CubeUnstagedAttentionMicrokernelSettings {
 }
 
 impl CubeUnstagedAttentionMicrokernelSettings {
+    /// The planes it asks a cube for, before an item's group bounds its heads.
+    pub fn plane_layout(&self) -> CubePlaneLayout {
+        CubePlaneLayout {
+            heads: self.heads.get(),
+            planes_along_queries: self.planes_along_queries.get(),
+            planes_along_keys: self.planes_along_keys.get(),
+        }
+    }
+
     /// The lead: four planes of the plane shuffle's default splitting one head's keys, a cube's
     /// worth of planes on every box of rows, where the shuffle alone would leave a cube one plane.
     pub const DEFAULT: Self = Self {

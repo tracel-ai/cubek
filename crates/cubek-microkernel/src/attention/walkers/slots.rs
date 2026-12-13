@@ -89,66 +89,20 @@ pub fn store_plane_partials<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
 ) -> SlotBox {
     let queries = merge.queries();
     let first = run.region(0);
-    let slot_box = SlotBox::new::<EA>(
+    let slot_box = plane_slot_box::<EA>(
         slot_max,
-        first.origin(B),
-        first.origin(KV),
-        first.origin(G),
-        first.origin(Q),
+        &first,
         comptime!(queries * layout.planes_along_queries),
     );
 
     if layout.planes_along_keys == 1 {
-        for plane in run.planes() {
-            let plane_box = SlotBox::new::<EA>(
-                slot_max,
-                plane.origin(B),
-                plane.origin(KV),
-                plane.origin(G),
-                plane.origin(Q),
-                queries,
-            );
-
-            planes.store_partial(
-                run,
-                &plane,
-                slot_out,
-                slot_max,
-                slot_sum,
-                plane_box.first_row * splits + cube_slot,
-                splits,
-                plane_box.seq_q,
-            );
-        }
+        store_plane_rows::<EA, N, P>(
+            planes, run, cube_slot, slot_out, slot_max, slot_sum, queries, splits,
+        );
     } else {
-        let (mut shared_out, mut shared_max, mut shared_sum) =
-            split_planes_in_slots::<EA, N, P>(planes, run, layout, merge);
-
-        for plane in run.planes() {
-            let plane_box = SlotBox::new::<EA>(
-                slot_max,
-                plane.origin(B),
-                plane.origin(KV),
-                plane.origin(G),
-                plane.origin(Q),
-                queries,
-            );
-
-            let group = plane.coord(G) * layout.planes_along_queries + plane.coord(Q);
-            merge.runtime().merge_rows_partial::<EA, N>(
-                &mut shared_out,
-                &mut shared_max,
-                &mut shared_sum,
-                slot_out,
-                slot_max,
-                slot_sum,
-                group * queries,
-                plane.coord(S),
-                plane_box.first_row * splits + cube_slot,
-                splits,
-                plane_box.seq_q,
-            );
-        }
+        merge_plane_rows::<EA, N, P>(
+            planes, run, cube_slot, slot_out, slot_max, slot_sum, layout, merge, splits,
+        );
     }
 
     slot_box
@@ -181,7 +135,7 @@ pub fn split_planes_in_slots<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
     let mut slot_sum = Shared::<[EA]>::new_slice(slots);
 
     for plane in walk.planes() {
-        let group = plane.coord(G) * layout.planes_along_queries + plane.coord(Q);
+        let group = row_group(&plane, layout);
         planes.store_partial(
             walk,
             &plane,
@@ -198,4 +152,94 @@ pub fn split_planes_in_slots<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
     sync_cube();
 
     (slot_out, slot_max, slot_sum)
+}
+
+/// The box of slots of `queries` queries from `region`'s origin, laid out as [`SlotBox`] states.
+#[cube]
+pub fn plane_slot_box<EA: Float>(
+    slot_max: &mut Tensor<EA>,
+    region: &Region,
+    #[comptime] queries: usize,
+) -> SlotBox {
+    SlotBox::new::<EA>(
+        slot_max,
+        region.origin(B),
+        region.origin(KV),
+        region.origin(G),
+        region.origin(Q),
+        queries,
+    )
+}
+
+/// The group of planes holding `plane`'s rows, among a cube laid out as `layout`: its head along
+/// every plane of a head's queries.
+#[cube]
+pub fn row_group(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
+    plane.coord(G) * layout.planes_along_queries + plane.coord(Q)
+}
+
+/// [`store_plane_partials`] where one plane holds a group of rows: each plane leaves its own rows
+/// in the cube's slot.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_plane_rows<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
+    planes: &mut P,
+    run: &Walk,
+    cube_slot: usize,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    #[comptime] queries: usize,
+    #[comptime] splits: usize,
+) {
+    for plane in run.planes() {
+        let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
+        planes.store_partial(
+            run,
+            &plane,
+            slot_out,
+            slot_max,
+            slot_sum,
+            plane_box.first_row * splits + cube_slot,
+            splits,
+            plane_box.seq_q,
+        );
+    }
+}
+
+/// [`store_plane_partials`] where planes split the same rows' keys: they meet in shared slots, and
+/// each merges its share of them into the cube's slot.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn merge_plane_rows<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
+    planes: &mut P,
+    run: &Walk,
+    cube_slot: usize,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
+    #[comptime] splits: usize,
+) {
+    let queries = merge.queries();
+    let (mut shared_out, mut shared_max, mut shared_sum) =
+        split_planes_in_slots::<EA, N, P>(planes, run, layout, merge);
+
+    for plane in run.planes() {
+        let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
+        merge.runtime().merge_rows_partial::<EA, N>(
+            &mut shared_out,
+            &mut shared_max,
+            &mut shared_sum,
+            slot_out,
+            slot_max,
+            slot_sum,
+            row_group(&plane, layout) * queries,
+            plane.coord(S),
+            plane_box.first_row * splits + cube_slot,
+            splits,
+            plane_box.seq_q,
+        );
+    }
 }

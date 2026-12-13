@@ -71,17 +71,6 @@ impl HypercubeUnstagedAttentionMicrokernelSettings {
 /// a head's queries and along its keys.
 impl core::fmt::Display for HypercubeUnstagedAttentionMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let cube = &self.cube;
-        write!(f, "{}", cube.plane)?;
-        for (name, count) in [
-            ("heads", cube.heads),
-            ("planes_along_queries", cube.planes_along_queries),
-            ("planes_along_keys", cube.planes_along_keys),
-        ] {
-            if count.get() > 1 {
-                write!(f, " {name}={count}")?;
-            }
-        }
-        Ok(())
+        write!(f, "{}{}", self.cube.plane, self.cube.plane_layout())
     }
 }

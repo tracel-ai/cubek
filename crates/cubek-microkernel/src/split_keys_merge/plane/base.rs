@@ -43,6 +43,17 @@ impl PlaneSplitKeysMergeMicrokernel {
         }
     }
 
+    /// [`new`](Self::new) over counts its caller holds as plain numbers.
+    ///
+    /// # Panics
+    ///
+    /// If `splits` or `queries` is zero: a query has a slot, and a merging plane holds a query.
+    pub fn counted(units: usize, val_dim: usize, splits: usize, queries: usize) -> Self {
+        let splits = NonZeroUsize::new(splits).expect("a query has a slot");
+        let queries = NonZeroUsize::new(queries).expect("a merging plane holds a query");
+        Self::new(units, val_dim, splits, queries)
+    }
+
     /// Units of one merging plane.
     pub fn units(&self) -> usize {
         self.units
@@ -105,7 +116,6 @@ impl PlaneSplitKeysMergeMicrokernel {
                 splits: self.splits,
                 queries: self.queries,
             }),
-            self.queries,
         )
     }
 
@@ -149,7 +159,6 @@ impl PlaneSplitKeysMergeMicrokernel {
                 splits: self.splits,
                 queries: self.queries,
             }),
-            self.queries,
         )
     }
 
@@ -191,7 +200,6 @@ impl PlaneSplitKeysMergeMicrokernel {
                 splits: self.splits,
                 queries: self.queries,
             }),
-            self.queries,
         )
     }
 
@@ -234,7 +242,6 @@ impl PlaneSplitKeysMergeMicrokernel {
                 splits: self.splits,
                 queries: self.queries,
             }),
-            self.queries,
         )
     }
 
@@ -282,7 +289,6 @@ impl PlaneSplitKeysMergeMicrokernel {
                 splits: self.splits,
                 queries: self.queries,
             }),
-            self.queries,
         )
     }
 }

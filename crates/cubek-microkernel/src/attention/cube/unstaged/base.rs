@@ -279,12 +279,8 @@ impl CubeUnstagedAttentionMicrokernel {
 impl CubeUnstagedAttentionMicrokernel {
     /// [`planes_merge`](Self::planes_merge) over `val_dim` elements a row.
     fn planes_merge_over(&self, val_dim: usize) -> PlaneSplitKeysMergeMicrokernel {
-        PlaneSplitKeysMergeMicrokernel::new(
-            self.units,
-            val_dim,
-            NonZeroUsize::new(self.layout.planes_along_keys).expect("a cube holds a plane"),
-            NonZeroUsize::new(self.plane.seq_q()).expect("a plane holds a row"),
-        )
+        let splits = self.layout.planes_along_keys;
+        PlaneSplitKeysMergeMicrokernel::counted(self.units, val_dim, splits, self.plane.seq_q())
     }
 
     /// Bytes of shared memory its planes leave their rows in slots through: the slots its planes

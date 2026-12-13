@@ -1,9 +1,10 @@
 use super::CubeStagedAttentionMicrokernel;
-use crate::attention::walkers::{PlaneFragmentAttention, query_for_planes, store_plane_partials};
-use crate::attention::{B, DV, G, KV, Q, S, StepBias};
+use crate::attention::walkers::{
+    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_plane_partials,
+};
+use crate::attention::{DV, S, StepBias};
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
-use core::num::NonZeroUsize;
 use cubecl::tile::stage::OperandPair;
 use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -420,22 +421,15 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
 
     let queries = microkernel.plane.seq_q();
     // A slot for each holder, as many as the cubes along the box's keys.
-    let merge = comptime!(PlaneSplitKeysMergeMicrokernel::new(
+    let merge = comptime!(PlaneSplitKeysMergeMicrokernel::counted(
         microkernel.units,
         value_dim,
-        NonZeroUsize::new(splits).expect("a box has a holder"),
-        NonZeroUsize::new(queries).expect("a plane holds a row"),
+        splits,
+        queries
     ));
 
     for plane in cube.planes() {
-        let plane_box = SlotBox::new::<EA>(
-            slot_max,
-            plane.origin(B),
-            plane.origin(KV),
-            plane.origin(G),
-            plane.origin(Q),
-            queries,
-        );
+        let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
 
         merge.runtime().merge_slot_rows::<EA, E, Const<1>>(
             slot_out,

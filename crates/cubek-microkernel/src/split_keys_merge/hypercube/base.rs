@@ -2,6 +2,7 @@ mod microkernel;
 
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
+use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -31,6 +32,18 @@ impl HypercubeSplitKeysMergeMicrokernel {
     /// The merge of the cubes' slots by `plane`, its splits the cubes sharing a box and its
     /// queries a box's.
     pub fn new(plane: PlaneSplitKeysMergeMicrokernel) -> Self {
+        Self { plane }
+    }
+
+    /// The merge of `cubes` cubes' slots by a plane merge of `plane`'s units and value dim, each
+    /// merging plane holding `queries` queries.
+    pub fn over_cubes(
+        plane: PlaneSplitKeysMergeMicrokernel,
+        cubes: NonZeroUsize,
+        queries: NonZeroUsize,
+    ) -> Self {
+        let plane =
+            PlaneSplitKeysMergeMicrokernel::new(plane.units(), plane.val_dim(), cubes, queries);
         Self { plane }
     }
 

@@ -6,7 +6,7 @@ use crate::matmul::{
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, FragmentSource, Space};
 use cubek_std::microkernel::OperandSource;
-use cubek_std::microkernel::{GlobalStream, StagedOperand};
+use cubek_std::microkernel::{CubeStaging, GlobalStream, StagedOperand};
 
 /// A work item of this kind as its microkernels see it: the elements it reads and writes, the
 /// one it sums in, the query heads that share each key head, and the dims a row of the query and
@@ -290,6 +290,19 @@ impl AttentionWorkItem {
             bytes: rows * (self.val_dim as u64 + 2) * size as u64,
             run_bytes: self.val_dim * size,
         }
+    }
+
+    /// `staging` with one cube's partial of a box covering `cube_space` written to its slot
+    /// ([`partial_stream`](Self::partial_stream)); none where there is no staging.
+    pub fn with_partial_write(
+        &self,
+        staging: Option<CubeStaging>,
+        cube_space: &Space,
+    ) -> Option<CubeStaging> {
+        staging.map(|mut staging| {
+            staging.writes.push(self.partial_stream(cube_space));
+            staging
+        })
     }
 
     /// The query as a cube stages it once for its walk: one batch and one head of keys, `queries`

@@ -31,3 +31,18 @@ impl CubePlaneLayout {
         ]
     }
 }
+
+/// Its counts past one, each as ` name=count`: what of a cube is not a plane of one head.
+impl core::fmt::Display for CubePlaneLayout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let counts = [
+            ("heads", self.heads),
+            ("planes_along_queries", self.planes_along_queries),
+            ("planes_along_keys", self.planes_along_keys),
+        ];
+        counts
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .try_for_each(|(name, count)| write!(f, " {name}={count}"))
+    }
+}

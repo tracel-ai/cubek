@@ -5,7 +5,6 @@ use crate::attention::{
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
-use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile, Walk};
@@ -172,13 +171,11 @@ impl HypercubeStagedAttentionMicrokernel {
         cubes_along_keys: NonZeroUsize,
         queries: NonZeroUsize,
     ) -> HypercubeSplitKeysMergeMicrokernel {
-        let units = self.cube.planes_merge(item).units();
-        HypercubeSplitKeysMergeMicrokernel::new(PlaneSplitKeysMergeMicrokernel::new(
-            units,
-            item.val_dim,
+        HypercubeSplitKeysMergeMicrokernel::over_cubes(
+            self.cube.planes_merge(item),
             cubes_along_keys,
             queries,
-        ))
+        )
     }
 }
 
@@ -233,9 +230,7 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.cube.estimate(item, cube_space, planes, estimate);
-        if let Some(staging) = estimate.staging.as_mut() {
-            staging.writes.push(item.partial_stream(cube_space));
-        }
+        estimate.staging = item.with_partial_write(estimate.staging.take(), cube_space);
     }
 }
 
