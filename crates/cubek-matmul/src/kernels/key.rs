@@ -1534,12 +1534,12 @@ mod tests {
     /// The extent of the dimension a sweep holds: a multiple of every power of two it reaches.
     const ALIGNED_EXTENT: usize = 1 << SWEPT_POWER_CEILING;
 
-    /// The odd factor of every swept extent, so that `ODD_EXTENT << power` is aligned to exactly
+    /// The odd factor of every swept extent, so that `ODD_FACTOR << power` is aligned to exactly
     /// `2^power`.
-    const ODD_EXTENT: usize = 3;
+    const ODD_FACTOR: usize = 3;
 
     /// A product swept along one dimension: the dimension's name, the key's ceiling for it, and
-    /// the product at `ODD_EXTENT << power` for every power up to `SWEPT_POWER_CEILING`, where
+    /// the product at `ODD_FACTOR << power` for every power up to `SWEPT_POWER_CEILING`, where
     /// that product holds whole scale blocks.
     type Sweep = (&'static str, usize, Vec<Option<MatmulRoutineProblem>>);
 
@@ -1547,6 +1547,12 @@ mod tests {
     /// a power of two the key keeps, and likewise along `n`, on every device: two products the
     /// key gives one key share every power of two up to the ceilings, so every routine serves
     /// both or neither only while the alignment it needs lies within them.
+    ///
+    /// A case is one setting on one device, at one row count and one format pairing with a packed
+    /// input, swept along one dimension. It is exercised where the setting serves the product
+    /// aligned to the key's ceiling or one aligned past it, and skipped where it serves neither,
+    /// so that no ceiling decides what it serves; a swept product that is not whole scale blocks
+    /// counts as one it does not serve.
     #[test]
     fn every_setting_serves_packed_products_at_an_alignment_the_key_keeps() {
         // Each device sweeps on a thread of its own: one after another, they take about a minute.
@@ -1573,8 +1579,8 @@ mod tests {
             .collect();
         assert!(
             exercised_count > 0,
-            "no setting served a swept packed product at the key's ceilings or past them; \
-             {skipped_count} (setting, dimension) pairs served neither"
+            "no case was exercised: all {skipped_count} skipped, serving neither the swept \
+             packed product aligned to the key's ceiling nor one aligned past it"
         );
         assert!(
             past_ceiling.is_empty(),
@@ -1587,10 +1593,8 @@ mod tests {
         );
     }
 
-    /// Every listed setting on `hw`, `device`, against every packed product swept along `k` and
-    /// along `n`: how many (setting, dimension) pairs serve the product aligned to the key's
-    /// ceiling or one past it, how many serve neither, and a line for each pair that serves only
-    /// past the ceiling.
+    /// The cases on `hw`, which `device` names: how many are exercised, how many are skipped, and
+    /// a line for each exercised case whose setting serves only past the key's ceiling.
     fn sweep_device(device: &str, hw: &Hardware) -> (usize, usize, Vec<String>) {
         let routines = every_routine(hw, true);
         let mut within_count = 0;
@@ -1609,7 +1613,7 @@ mod tests {
                                 Some(None) => within_count += 1,
                                 Some(Some(power)) => past_ceiling.push(format!(
                                     "{device} · {rows} rows · {} × {}: {routine} {setting} \
-                                     first serves {dimension} = {ODD_EXTENT} × 2^{power}",
+                                     first serves {dimension} = {ODD_FACTOR} × 2^{power}",
                                     activation.name(),
                                     weight.name()
                                 )),
@@ -1667,7 +1671,7 @@ mod tests {
         let sweep = |extents: fn(usize) -> (usize, usize)| -> Vec<Option<MatmulRoutineProblem>> {
             (0..=SWEPT_POWER_CEILING)
                 .map(|power| {
-                    let (k, n) = extents(ODD_EXTENT << power);
+                    let (k, n) = extents(ODD_FACTOR << power);
                     let (problem, _) = product(hw, rows, activation, weight, k, n);
                     holds_whole_blocks(&problem, [(K, k), (N, n)]).then_some(problem)
                 })
