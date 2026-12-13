@@ -13,14 +13,14 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 /// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
-/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_attention_arrival_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the query and keys' stage element is defined from them at launch, which the kernel \
               is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
+pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Float>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,

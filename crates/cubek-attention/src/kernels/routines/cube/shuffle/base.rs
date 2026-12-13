@@ -151,11 +151,14 @@ impl Routine for CubeShuffleAttentionRoutine {
                 storage,
             )
         };
-        // The plane shuffle lines every operand alike, and the kernel binds them at one width.
+        // The plane shuffle lines every operand alike (`vectorize`), and the kernel binds them at
+        // one width.
         let widths = &blueprint.widths;
-        if [widths.key, widths.value, widths.out] != [widths.query; 3] {
-            return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
-        }
+        assert_eq!(
+            [widths.key, widths.value, widths.out],
+            [widths.query; 3],
+            "{PLANE_SHUFFLE_ONE_WIDTH}"
+        );
         Ok((blueprint, grid))
     }
 }

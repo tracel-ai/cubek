@@ -2,7 +2,9 @@
 
 use crate::kernels::{
     AttentionKernel, CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
-    HypercubeFragmentPartialAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+    HypercubeFragmentPartialAttentionRoutineSettings,
+    HypercubeLastArrivalShuffleAttentionRoutineSettings,
+    HypercubeShufflePartialAttentionRoutineSettings,
     HypercubeStreamFragmentAttentionRoutineSettings, UnitAttentionRoutineSettings,
 };
 use core::fmt::{Display, Formatter};
@@ -20,8 +22,8 @@ pub enum AttentionRoutineSettings {
     Unit(UnitAttentionRoutineSettings),
     CubeStaged(CubeStagedAttentionRoutineSettings),
     CubeShuffle(CubeShuffleAttentionRoutineSettings),
-    HypercubeLastArrivalShuffle(HypercubeShuffleAttentionRoutineSettings),
-    HypercubeShufflePartial(HypercubeShuffleAttentionRoutineSettings),
+    HypercubeLastArrivalShuffle(HypercubeLastArrivalShuffleAttentionRoutineSettings),
+    HypercubeShufflePartial(HypercubeShufflePartialAttentionRoutineSettings),
     HypercubeFragmentPartial(HypercubeFragmentPartialAttentionRoutineSettings),
     HypercubeStreamFragment(HypercubeStreamFragmentAttentionRoutineSettings),
 }

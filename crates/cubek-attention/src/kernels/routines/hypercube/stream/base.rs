@@ -32,6 +32,12 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 /// slots into the output ([`HypercubeMerge::LastArrival`]). No cube waits on another. Declines
 /// where one cube's stores do not reach another within a launch, and on a device that does not say
 /// how many workers it has.
+///
+/// # Guarantees
+///
+/// The slots a row holds, which its kernel compiles, are the runs that can share a box
+/// ([`AttentionPartitioning::split_count`]): at most one more than the grid's cubes, the device's
+/// workers times the setting's count, whatever the problem.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HypercubeStreamFragmentAttentionRoutine;
 
@@ -75,9 +81,8 @@ impl HypercubeStreamFragmentAttentionRoutine {
 
     /// What it declines where a plane keeps its score in fragments and contracts a stage's keys
     /// in more than one run of them: on an RTX PRO 6000 the two-by-eight box over two cubes a
-    /// worker never finished its launch, while the same box over one cube a worker, the cube
-    /// routine and the second-launch routine match the reference with it. Until that is
-    /// understood, this routine keeps the boxes whose value contracts a stage in one call.
+    /// worker does not finish its launch, while the same box over one cube a worker, the cube
+    /// routine and the second-launch routine match the reference with it.
     pub const SCORE_RUNS: Decline = Decline::Unserved {
         why: "the stream routine keeps a plane's score in fragments only where the value \
               contracts a stage's keys in one call",
@@ -95,14 +100,14 @@ impl HypercubeStreamFragmentAttentionRoutine {
             .ok_or(Self::UNSIZED)?;
         Ok(workers.saturating_mul(settings.cubes_per_worker))
     }
+}
 
-    /// Slots every row holds: as many as runs can share a box. A run holds at least
-    /// `boxes / cubes` boxes' steps, so at most `cubes / boxes` runs fit inside one box, and one
-    /// more ends in it.
-    fn splits(problem: &AttentionRoutineProblem, partitioning: &AttentionPartitioning) -> usize {
-        let boxes = problem.batch_count * problem.kv_head_count * partitioning.boxes();
-        partitioning.cubes().div_ceil(boxes.max(1)) + 1
-    }
+impl HypercubeStreamFragmentAttentionRoutine {
+    /// What it declines over a cache of pages, which its runs would walk across.
+    const STREAM_PAGES_UNREAD: Decline = Decline::Unserved {
+        why: "the stream routine's runs cross from one box's keys into the next's, which a cache \
+              of pages does not lie in",
+    };
 }
 
 impl Routine for HypercubeStreamFragmentAttentionRoutine {
@@ -159,8 +164,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         let partitioning = &blueprint.partitioning;
         let cube = partitioning.cube_space();
         let step = partitioning.stage().extent(S);
-        let boxes = problem.batch_count * problem.kv_head_count * partitioning.boxes();
-        let line = boxes * problem.key_count.div_ceil(step);
+        let line = partitioning.line_boxes() * problem.key_count.div_ceil(step);
         let run = line.div_ceil(partitioning.cubes()) * step;
         let run_space = Space::new(
             &cube
@@ -200,10 +204,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             return Err(Self::SCORE_RUNS);
         }
         if microkernel.cube.page_steps.is_some() {
-            return Err(Decline::Unserved {
-                why: "the stream routine's runs cross from one box's keys into the next's, which \
-                      a cache of pages does not lie in",
-            });
+            return Err(Self::STREAM_PAGES_UNREAD);
         }
         let partitioning = AttentionPartitioning::shared(
             problem.space(),
@@ -245,18 +246,18 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     ) -> AttentionWorkspaceSlots {
         HypercubeMerge::LastArrival.slots(
             problem,
-            Self::splits(problem, &blueprint.partitioning),
+            blueprint.partitioning.split_count(),
             blueprint.microkernel.cube.seq_q(),
         )
     }
 
     fn carve(
         binder: &AttentionBinder,
-        problem: &AttentionRoutineProblem,
+        _problem: &AttentionRoutineProblem,
         blueprint: &HypercubeStreamFragmentAttentionRoutineBlueprint,
     ) -> Result<AttentionArrivingSlots, Decline> {
         binder.arriving(
-            Self::splits(problem, &blueprint.partitioning),
+            blueprint.partitioning.split_count(),
             blueprint.microkernel.cube.seq_q(),
         )
     }
@@ -277,7 +278,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         let microkernel = blueprint.microkernel;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
-        let splits = Self::splits(problem, &blueprint.partitioning);
+        let splits = blueprint.partitioning.split_count();
         // Its planes keep their sums in the first, write the output in the second, read the
         // query and the keys' stage in the third and cast their probabilities to the values'
         // element in the last.

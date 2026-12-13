@@ -9,8 +9,7 @@ use cubek_microkernel::attention::{AttentionOperand, AttentionOperands, CacheLin
 use cubek_std::Hardware;
 
 /// What a plane shuffle rests on: it lines every operand alike, at the query's width.
-pub(crate) const PLANE_SHUFFLE_ONE_WIDTH: &str =
-    "the plane shuffle's operands should share one width";
+pub const PLANE_SHUFFLE_ONE_WIDTH: &str = "the plane shuffle's operands should share one width";
 
 /// What a launch of this kind compiles: the microkernel, the partitioning that places its work
 /// items, the width each operand binds at, and how the routine lays out shared memory.

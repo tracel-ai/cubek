@@ -45,7 +45,9 @@ pub use queries::*;
 pub use race::*;
 pub use routines::{
     CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings, HYPERCUBE_CUBES_UNMET,
-    HypercubeFragmentPartialAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+    HypercubeFragmentPartialAttentionRoutineSettings,
+    HypercubeLastArrivalShuffleAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+    HypercubeShufflePartialAttentionRoutineSettings,
     HypercubeStreamFragmentAttentionRoutineSettings, STAGED_FIXUP_UNREAD, STAGED_PACKED_TRANSPOSED,
     UnitAttentionRoutineSettings,
 };

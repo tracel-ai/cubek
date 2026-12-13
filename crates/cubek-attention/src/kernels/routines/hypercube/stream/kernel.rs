@@ -19,7 +19,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 ///
 /// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
-/// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_attention_arrival_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the query and keys' stage element is defined from them at launch, which the kernel \

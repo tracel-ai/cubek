@@ -22,7 +22,7 @@ use cubek_microkernel::attention::{AttentionOperand, AttentionVisibility};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
+use cubek_std::routine::{CubeResources, Grid, Routine};
 
 /// Attention with several cubes owning every box of queries, every cube walking its own run of the
 /// keys: the hypercube microkernel runs a cube of plane shuffles over a cube's run, its planes
@@ -48,7 +48,7 @@ pub trait HypercubeShuffleMerge: core::fmt::Debug + Copy + Eq + core::hash::Hash
 /// What a hypercube shuffle's kernel takes alike whether it reads its keys and values as tiles or
 /// decodes a packed cache, each built once: the launch's grid, the operands bound beside the cache
 /// under their launcher, the slots, and the problem's scalars.
-pub(crate) struct HypercubeShuffleLaunch<'a> {
+pub struct HypercubeShuffleLaunch<'a> {
     pub client: &'a Client,
     pub cube_count: CubeCount,
     pub cube_dim: CubeDim,
@@ -75,7 +75,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
     /// The launch `blueprint` prepared on `grid` over `tensors`, bound as `binding`, its cubes
     /// leaving their partials in `slots` laid out as `shape`; and the cache, which each kernel
     /// reads its own way.
-    pub(crate) fn new(
+    pub fn new(
         tensors: &'a AttentionTensors,
         binding: AttentionBinding,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
@@ -302,13 +302,14 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             vectorization,
             storage,
         );
-        // The plane shuffle lines every operand alike, so its tiles share one width; a packed cache
-        // binds no tile.
+        // The plane shuffle lines every operand alike (`vectorize`), so its tiles share one width;
+        // a packed cache binds no tile.
         let widths = &blueprint.widths;
         let packed = matches!(problem.cache, AttentionCacheLayout::Packed(_));
-        if !packed && [widths.key, widths.value] != [widths.query; 2] {
-            return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
-        }
+        assert!(
+            packed || [widths.key, widths.value] == [widths.query; 2],
+            "{PLANE_SHUFFLE_ONE_WIDTH}"
+        );
         problem.admit_workspace(Self::slots(problem, &blueprint).bytes(problem))?;
         Ok((blueprint, grid))
     }

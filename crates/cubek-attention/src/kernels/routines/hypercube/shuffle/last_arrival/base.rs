@@ -1,11 +1,13 @@
 use super::kernel::{
-    hypercube_attention_arrival_kernel, hypercube_attention_arrival_packed_kernel,
+    hypercube_last_arrival_shuffle_attention_kernel,
+    hypercube_last_arrival_shuffle_attention_packed_kernel,
 };
 use crate::kernels::{
     AttentionArrivingSlots, AttentionBinder, AttentionCacheBinding, AttentionRoutine,
     AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
     HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
-    HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
+    HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
+    PackedCacheBinding,
 };
 use cubecl::prelude::BufferArg;
 use cubecl::tile::launch::Decline;
@@ -17,13 +19,21 @@ use cubek_std::routine::Grid;
 /// the last to arrive merges the box's slots into the output ([`HypercubeMerge::LastArrival`]).
 /// One launch, where a partial routine and its merge take two, but one plane merges a whole box.
 pub type HypercubeLastArrivalShuffleAttentionRoutine =
-    HypercubeShuffleAttentionRoutine<HypercubeLastArrivalShuffle>;
+    HypercubeShuffleAttentionRoutine<LastArrivalHypercubeShuffleMerge>;
+
+/// The settings of [`HypercubeLastArrivalShuffleAttentionRoutine`].
+pub type HypercubeLastArrivalShuffleAttentionRoutineSettings =
+    HypercubeShuffleAttentionRoutineSettings;
+
+/// What [`HypercubeLastArrivalShuffleAttentionRoutine`] compiles.
+pub type HypercubeLastArrivalShuffleAttentionRoutineBlueprint =
+    HypercubeShuffleAttentionRoutineBlueprint;
 
 /// The merge of [`HypercubeLastArrivalShuffleAttentionRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HypercubeLastArrivalShuffle;
+pub struct LastArrivalHypercubeShuffleMerge;
 
-impl HypercubeShuffleMerge for HypercubeLastArrivalShuffle {
+impl HypercubeShuffleMerge for LastArrivalHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::LastArrival;
 }
 
@@ -36,7 +46,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     /// cube's queries.
     fn workspace_slots(
         problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+        blueprint: &HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     ) -> AttentionWorkspaceSlots {
         Self::slots(problem, blueprint)
     }
@@ -44,7 +54,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     fn carve(
         binder: &AttentionBinder,
         problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+        blueprint: &HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     ) -> Result<AttentionArrivingSlots, Decline> {
         binder.arriving(
             Self::slots_shape(problem, blueprint).slots.splits,
@@ -58,7 +68,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     fn bind<'a>(
         tensors: &'a AttentionTensors,
         args: AttentionWorkspaceArgs<AttentionArrivingSlots>,
-        blueprint: HypercubeShuffleAttentionRoutineBlueprint,
+        blueprint: HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
         let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, &args.query)?;
@@ -96,7 +106,7 @@ fn arrive_over_tiles(
     // where the counters start at zero, as every launch leaves them. A box whose counter does not
     // is merged early or never, which costs its answer: no access leaves its buffer.
     unsafe {
-        hypercube_attention_arrival_kernel::launch_unchecked(
+        hypercube_last_arrival_shuffle_attention_kernel::launch_unchecked(
             launch.client,
             launch.cube_count,
             launch.cube_dim,
@@ -136,7 +146,7 @@ fn arrive_over_packed(
     // SAFETY: as the tiles' launch; a field indexes its codebook, which holds an entry for every
     // index (`PackedAttentionCache::admit`).
     unsafe {
-        hypercube_attention_arrival_packed_kernel::launch_unchecked(
+        hypercube_last_arrival_shuffle_attention_packed_kernel::launch_unchecked(
             launch.client,
             launch.cube_count,
             launch.cube_dim,

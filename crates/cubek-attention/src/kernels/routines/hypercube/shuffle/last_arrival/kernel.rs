@@ -23,7 +23,7 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 ///   ([`AttentionPartialSlots`](crate::kernels::AttentionPartialSlots)).
 /// - `arrivals`: a `u32` counter a box, at zero, where its cubes count themselves in.
 #[cube(launch_unchecked)]
-pub fn hypercube_attention_arrival_kernel<
+pub fn hypercube_last_arrival_shuffle_attention_kernel<
     EA: Float,
     EQ: Float,
     EK: Float,
@@ -123,15 +123,15 @@ pub fn hypercube_attention_arrival_kernel<
     );
 }
 
-/// [`hypercube_attention_arrival_kernel`] over a packed cache, its planes decoding the keys and
+/// [`hypercube_last_arrival_shuffle_attention_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
 ///
 /// - `query`, `key`, `value`, `out`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`, `mask`, `len`,
-///   `queries`, `keys`, `scale`: as [`hypercube_attention_arrival_kernel`]'s, the keys and values
+///   `queries`, `keys`, `scale`: as [`hypercube_last_arrival_shuffle_attention_kernel`]'s, the keys and values
 ///   packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
-pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
+pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,

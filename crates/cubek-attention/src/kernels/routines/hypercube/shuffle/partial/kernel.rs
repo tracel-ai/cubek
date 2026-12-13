@@ -13,13 +13,13 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 ///
 /// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
-/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_attention_arrival_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[cube(launch_unchecked)]
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "every operand's element is defined, as the routine names them, the output's too"
 )]
-pub fn hypercube_attention_partial_kernel<
+pub fn hypercube_shuffle_partial_attention_kernel<
     EA: Float,
     EQ: Float,
     EK: Float,
@@ -93,14 +93,14 @@ pub fn hypercube_attention_partial_kernel<
     );
 }
 
-/// [`hypercube_attention_partial_kernel`] over a packed cache, its planes decoding the keys and
+/// [`hypercube_shuffle_partial_attention_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
 ///
 /// - `query`, `key`, `value`, `slot_out`, `slot_max`, `slot_sum`, `mask`, `len`, `queries`, `keys`,
-///   `scale`: as [`hypercube_attention_partial_kernel`]'s, the keys and values packed.
+///   `scale`: as [`hypercube_shuffle_partial_attention_kernel`]'s, the keys and values packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
-pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
+pub fn hypercube_shuffle_partial_attention_packed_kernel<EA: Float, E: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,

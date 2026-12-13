@@ -1,4 +1,4 @@
-use super::kernel::hypercube_fragment_attention_kernel;
+use super::kernel::hypercube_fragment_partial_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
@@ -236,7 +236,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         // their table reach, and the output is read for its shape alone. A plane writes no slot but
         // its own, for the rows of its box the problem holds.
         Ok(move || unsafe {
-            hypercube_fragment_attention_kernel::launch_unchecked(
+            hypercube_fragment_partial_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,

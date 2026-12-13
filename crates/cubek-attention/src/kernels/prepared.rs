@@ -4,10 +4,11 @@ use crate::kernels::{
     AttentionEstimate, AttentionExecutor, AttentionRoutineProblem, AttentionTensors,
     AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
     CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
-    HypercubeShuffleAttentionRoutineBlueprint, HypercubeStreamFragmentAttentionRoutineBlueprint,
-    PlaneSplitKeysMergeAttentionBlueprint, UnitAttentionRoutineBlueprint,
-    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
-    UnitConvertQueryAttentionRoutine,
+    HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
+    HypercubeShufflePartialAttentionRoutineBlueprint,
+    HypercubeStreamFragmentAttentionRoutineBlueprint, PlaneSplitKeysMergeAttentionBlueprint,
+    UnitAttentionRoutineBlueprint, UnitConvertQueryAttentionBlueprint,
+    UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::microkernel::KernelEstimate;
@@ -141,8 +142,10 @@ pub enum AttentionPreparedBlueprint {
     Unit(Box<(UnitAttentionRoutineBlueprint, Grid)>),
     CubeStaged(Box<(CubeStagedAttentionRoutineBlueprint, Grid)>),
     CubeShuffle(Box<(CubeShuffleAttentionRoutineBlueprint, Grid)>),
-    HypercubeLastArrivalShuffle(Box<(HypercubeShuffleAttentionRoutineBlueprint, Grid)>),
-    HypercubeShufflePartial(Box<PreparedSplitKeys<HypercubeShuffleAttentionRoutineBlueprint>>),
+    HypercubeLastArrivalShuffle(Box<(HypercubeLastArrivalShuffleAttentionRoutineBlueprint, Grid)>),
+    HypercubeShufflePartial(
+        Box<PreparedSplitKeys<HypercubeShufflePartialAttentionRoutineBlueprint>>,
+    ),
     HypercubeFragmentPartial(
         Box<PreparedSplitKeys<HypercubeFragmentPartialAttentionRoutineBlueprint>>,
     ),

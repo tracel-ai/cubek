@@ -30,7 +30,9 @@ pub struct AttentionPartitioning {
     stage: Option<Space>,
     cubes_along_keys: NonZeroUsize,
     boxes: usize,
+    line_boxes: usize,
     cubes: usize,
+    split_count: usize,
 }
 
 /// How the cubes of one batch and key head share the walk through `S`.
@@ -170,6 +172,10 @@ impl AttentionPartitioning {
     /// taking a run that may start inside one box and end inside the next (the tile DSL's
     /// [`Levels::shared_by`]): every cube walks as many steps as any other, however the boxes
     /// divide them.
+    ///
+    /// # Assumptions
+    ///
+    /// `space` holds at least one box: every extent but the keys' is at least one.
     pub fn shared(space: Space, step: Levels, cubes: NonZeroUsize) -> Self {
         let levels = step
             .walk_every(&[S])
@@ -261,6 +267,19 @@ impl AttentionPartitioning {
         self.boxes
     }
 
+    /// Boxes of queries and heads of every batch and key head of the problem.
+    pub fn line_boxes(&self) -> usize {
+        self.line_boxes
+    }
+
+    /// Runs of the keys that share one box's rows, each leaving its partial in a slot of its own:
+    /// the cubes sharing every box, or, where the cubes share the line of every box's steps, as
+    /// many as can end inside one box. A run holds at least `line_boxes / cubes` boxes' steps, so
+    /// at most `cubes / line_boxes` runs fit inside one box, and one more ends in it.
+    pub fn split_count(&self) -> usize {
+        self.split_count
+    }
+
     /// The partitioning a kernel compiles against: every extent a launch varies (the batches, the
     /// key heads, the queries and the keys) left to the launch, and the group and the dims a row
     /// spans compiled in, which a row's registers and fragments are sized by.
@@ -303,9 +322,14 @@ impl AttentionPartitioning {
                 .div_ceil(cube_space.extent(dimension))
         };
         let boxes = along(Q) * along(G);
-        let (cubes_along_keys, cubes) = match key_cubes {
-            KeyCubes::EveryBox(cubes) => (cubes, boxes * cubes.get()),
-            KeyCubes::Line(cubes) => (Self::ONE_CUBE_A_BOX, cubes.get()),
+        let line_boxes = space.extent(B) * space.extent(KV) * boxes;
+        let (cubes_along_keys, cubes, split_count) = match key_cubes {
+            KeyCubes::EveryBox(cubes) => (cubes, boxes * cubes.get(), cubes.get()),
+            KeyCubes::Line(cubes) => (
+                Self::ONE_CUBE_A_BOX,
+                cubes.get(),
+                cubes.get().div_ceil(line_boxes) + 1,
+            ),
         };
         let kernel = Partitioning::new(
             space.clone().with_dynamic(&[B, KV, Q, S]),
@@ -318,7 +342,9 @@ impl AttentionPartitioning {
             stage,
             cubes_along_keys,
             boxes,
+            line_boxes,
             cubes,
+            split_count,
         }
     }
 
