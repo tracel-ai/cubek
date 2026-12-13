@@ -1,7 +1,7 @@
 use crate::reduce::columns::RowColumns;
 use crate::reduce::read::UnitWalkReduceMicrokernel;
 use crate::reduce::write::UnitGroupColumnWriteMicrokernel;
-use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem};
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -33,22 +33,11 @@ impl PlaneColumnsReduceMicrokernel {
     ///   exceeds `lanes`.
     /// - Where `item`'s lines run along the reduced dimension.
     pub fn new(item: ReduceWorkItem, lanes: usize, columns: usize) -> Self {
-        assert!(
-            RowColumns {
-                lane_count: lanes,
-                column_count: columns,
-            }
-            .spreads(),
-            "PlaneColumnsReduceMicrokernel: {columns} columns of {lanes} lanes"
-        );
-        assert!(
-            item.lines_along != REDUCED,
-            "PlaneColumnsReduceMicrokernel: lines along the reduced dimension"
-        );
+        let row_columns = RowColumns::new(&item, lanes, columns);
         Self {
             item,
-            lanes,
-            columns,
+            lanes: row_columns.lane_count,
+            columns: row_columns.column_count,
         }
     }
 

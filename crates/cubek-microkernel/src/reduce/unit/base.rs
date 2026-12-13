@@ -1,4 +1,4 @@
-use crate::reduce::accumulator::accumulate_read;
+use crate::reduce::accumulator::{accumulate_read, row_value_count};
 use crate::reduce::write::UnitCarrierWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::Tile;
@@ -131,13 +131,9 @@ fn unit_direct_reduce_microkernel<
     #[comptime] item: ReduceWorkItem,
 ) {
     let monoid = item.operation.monoid();
-    let width = N::value();
-    let row_lanes = comptime!(item.row_lanes_at_lane_count(width));
-
     let lines = input.flat::<In, N>();
     let count = lines.shape();
-
-    let values = count * row_lanes;
+    let values = row_value_count::<N>(count, item);
 
     let first_line = 0usize;
     let mut acc = C::identity(monoid);

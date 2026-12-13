@@ -50,6 +50,34 @@ impl RowColumns {
         }
     }
 
+    /// A plane of `lanes` units across `columns` lines of `item`'s rows, as a columns read takes
+    /// them.
+    ///
+    /// # Assumptions
+    ///
+    /// - The columns spread over the lanes ([`spreads`](Self::spreads)).
+    /// - `item`'s lines run across the reduced dimension, each lane its own row's.
+    ///
+    /// # Panics
+    ///
+    /// - Where the columns do not spread over the lanes.
+    /// - Where `item`'s lines run along the reduced dimension.
+    pub fn new(item: &ReduceWorkItem, lanes: usize, columns: usize) -> Self {
+        let row_columns = Self {
+            lane_count: lanes,
+            column_count: columns,
+        };
+        assert!(
+            row_columns.spreads(),
+            "RowColumns: {columns} columns of {lanes} lanes, which they do not spread over"
+        );
+        assert!(
+            item.lines_along != REDUCED,
+            "RowColumns: columns of lines along the reduced dimension"
+        );
+        row_columns
+    }
+
     /// Whether the plane's units lie across its columns, a run of lane bits a column.
     pub const fn spreads(&self) -> bool {
         self.lane_count.is_power_of_two()

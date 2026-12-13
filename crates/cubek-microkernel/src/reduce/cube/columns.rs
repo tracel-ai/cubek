@@ -37,23 +37,12 @@ impl CubeColumnsReduceMicrokernel {
     ///   exceeds `lanes`.
     /// - Where `item`'s lines run along the reduced dimension.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize, columns: usize) -> Self {
-        assert!(
-            RowColumns {
-                lane_count: lanes,
-                column_count: columns,
-            }
-            .spreads(),
-            "CubeColumnsReduceMicrokernel: {columns} columns of {lanes} lanes"
-        );
-        assert!(
-            item.lines_along != REDUCED,
-            "CubeColumnsReduceMicrokernel: lines along the reduced dimension"
-        );
+        let row_columns = RowColumns::new(&item, lanes, columns);
         Self {
             item,
-            lanes,
+            lanes: row_columns.lane_count,
             planes,
-            columns,
+            columns: row_columns.column_count,
         }
     }
 

@@ -141,6 +141,12 @@ impl ReduceWorkItem {
             || (self.writes == ReduceWrites::Both && self.operation.carrier().carries_indices())
     }
 
+    /// Whether its partials are rightly handed indices beside them (`handed`): exactly where its
+    /// carrier keeps any.
+    pub(crate) fn takes_partial_indices(&self, handed: bool) -> bool {
+        handed == self.operation.carrier().carries_indices()
+    }
+
     /// Whether it is rightly handed an output of indices (`handed`): exactly where it writes them
     /// beside the values.
     pub(crate) fn takes_handed_indices(&self, handed: bool) -> bool {
@@ -279,6 +285,21 @@ mod tests {
             ..item(ReduceOperation::ArgMax, REDUCED)
         };
         assert!(!values_alone.writes_what_its_operation_allows());
+    }
+
+    #[test]
+    fn partials_of_indices_take_them() {
+        assert!(item(ReduceOperation::ArgMax, REDUCED).takes_partial_indices(true));
+    }
+
+    #[test]
+    fn partials_of_indices_refuse_to_do_without() {
+        assert!(!item(ReduceOperation::ArgMax, REDUCED).takes_partial_indices(false));
+    }
+
+    #[test]
+    fn partials_of_values_refuse_indices() {
+        assert!(!item(ReduceOperation::Sum, REDUCED).takes_partial_indices(true));
     }
 
     #[test]

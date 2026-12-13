@@ -56,7 +56,7 @@ fn unit_partial_store_microkernel<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>
     let slots = item.operation.written_per_row();
     let handed = partial_indices.is_some();
     comptime!(assert!(
-        item.operation.carrier().takes_partial_indices(handed),
+        item.takes_partial_indices(handed),
         "UnitPartialStoreMicrokernel: {:?} takes its partials' indices exactly where it keeps any",
         item.operation.carrier()
     ));

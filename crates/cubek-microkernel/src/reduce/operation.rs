@@ -114,12 +114,6 @@ impl ReduceCarrier {
 }
 
 impl ReduceCarrier {
-    /// Whether partials of this carrier are rightly handed indices beside them (`handed`): exactly
-    /// where it keeps any.
-    pub(crate) const fn takes_partial_indices(self, handed: bool) -> bool {
-        handed == self.carries_indices()
-    }
-
     /// Whether a walk of `slot_count` slots unrolls: where its steps are within the budget.
     pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
         slot_count * slot_count <= TOP_K_UNROLL_BUDGET
@@ -549,21 +543,6 @@ mod tests {
                 .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             Some(1)
         );
-    }
-
-    #[test]
-    fn a_carrier_of_indices_takes_them() {
-        assert!(ReduceCarrier::Indexed.takes_partial_indices(true));
-    }
-
-    #[test]
-    fn a_carrier_of_indices_refuses_to_do_without() {
-        assert!(!ReduceCarrier::Indexed.takes_partial_indices(false));
-    }
-
-    #[test]
-    fn a_carrier_of_values_refuses_indices() {
-        assert!(!ReduceCarrier::Values.takes_partial_indices(true));
     }
 
     #[test]
