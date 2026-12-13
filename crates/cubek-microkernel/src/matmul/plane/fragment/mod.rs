@@ -5,9 +5,11 @@ mod microkernel;
 mod settings;
 mod step;
 
-pub use base::*;
+pub use base::{PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel};
 pub use grid::PlaneFragmentGrid;
-pub use instruction::*;
-pub use microkernel::*;
-pub use settings::*;
+pub use instruction::PlaneFragmentInstruction;
+pub use microkernel::plane_fragment_microkernel;
+pub use settings::{
+    PlaneFragmentDepth, PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
+};
 pub use step::PlaneStep;
