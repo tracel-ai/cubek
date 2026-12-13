@@ -293,8 +293,7 @@ mod tests {
     use super::*;
     use cubek_std::devices;
 
-    /// The routine asks nothing of the device: it prepares on one lacking every feature, and
-    /// declines a table of no entry.
+    /// The routine asks nothing of the device: it prepares on one lacking every feature.
     #[test]
     fn prepares_on_a_featureless_device() {
         let hw = devices::lacking_every_feature(devices::m2_pro());
@@ -306,12 +305,19 @@ mod tests {
         let settings = UnitBlockPagesAttentionRoutineSettings::DEFAULT;
 
         assert!(UnitBlockPagesAttentionRoutine::prepare(&hw, &problem, &settings).is_ok());
+    }
+
+    #[test]
+    fn a_table_of_no_entry_declines() {
         let empty = UnitBlockPagesAttentionProblem {
+            sequences_count: 3,
             listed_count: 0,
-            ..problem
+            blocks_per_page_count: 4,
         };
+        let settings = UnitBlockPagesAttentionRoutineSettings::DEFAULT;
+
         assert_eq!(
-            UnitBlockPagesAttentionRoutine::prepare(&hw, &empty, &settings).err(),
+            UnitBlockPagesAttentionRoutine::prepare(&devices::m2_pro(), &empty, &settings).err(),
             Some(ATTENTION_EXTENT_EMPTY)
         );
     }

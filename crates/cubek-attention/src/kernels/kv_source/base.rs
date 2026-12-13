@@ -317,6 +317,7 @@ mod tests {
     use cubecl::client::Client;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
+    use cubecl::zspace::metadata::Metadata;
     use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{HostData, TestInput, ValidationResult};
 
@@ -393,6 +394,40 @@ mod tests {
         let paged_packed =
             KvSource::new(AttentionCache::Packed(packed)).paged(tensor(&[1, 2], u32));
         assert_eq!(attention(dense(), paged_packed), None);
+    }
+
+    /// Blocks listed none a sequence read as that empty table, nothing launched to compose it.
+    #[test]
+    fn lists_of_no_block_read_as_their_own_table() {
+        let client: Client = cubecl::test_device().client();
+        let tensor = |shape: &[usize], element: ElemType| {
+            PlainTensor::from_handle(
+                TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                    .dtype(element)
+                    .zeros()
+                    .generate_without_host_data(),
+            )
+        };
+        let f32 = f32::elem_type_native();
+        let table = tensor(&[1, 2], u32::elem_type_native()).viewed(Metadata::new([1, 0], [2, 1]));
+        let kv = KvSource::new(AttentionCache::Float {
+            key: tensor(&[1, 2, 16, 8], f32),
+            value: tensor(&[1, 2, 16, 8], f32),
+            scales: CacheScales::default(),
+            blocks: Some(KeyBlocks {
+                table,
+                position_count: NonZeroUsize::new(4).unwrap(),
+            }),
+        });
+
+        let read = BlockPageReader::new(&client)
+            .read(kv, AttentionVisibility::Attended)
+            .expect("lists of no block should read");
+
+        let pages = read
+            .pages
+            .expect("listed blocks should read through a table");
+        assert_eq!(pages.shape(), Shape::from(vec![1, 0]));
     }
 
     /// Attention over listed blocks of keys reads what attention over the same keys gathered into a

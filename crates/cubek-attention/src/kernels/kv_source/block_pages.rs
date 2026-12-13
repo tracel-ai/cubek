@@ -7,7 +7,7 @@ use crate::kernels::{
     UnitBlockPagesAttentionProblem, UnitBlockPagesAttentionRoutine,
 };
 #[cfg(doc)]
-use crate::kernels::{KeyBlocks, PAGE_TABLE_UNREAD};
+use crate::kernels::{BLOCK_PAGES_UNCOUNTED, KeyBlocks, PAGE_TABLE_UNREAD};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
@@ -50,15 +50,17 @@ impl BlockPageReader {
     ///
     /// Whatever the tables hold, the composed table names no block past the view: a listed block
     /// past its sequence's pages lies in their last page, and a page past the pool is its last
-    /// page. A decline comes before anything is allocated or launched.
+    /// page. Lists of no block are their own composed table, nothing launched. A decline comes
+    /// before anything is allocated or launched.
     ///
     /// # Errors
     ///
     /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::Attended`],
     /// [`KEY_BLOCK_SPLITS_A_PAGE`] where a block straddles a page or the key and value buffers
     /// place their blocks apart, [`KEY_BLOCKS_UNPLACED`] where a buffer leaves a block no place of
-    /// its own, [`PAGE_TABLE_UNREAD`] for a list of other sequences, and what the block-pages
-    /// routine declines.
+    /// its own, [`PAGE_TABLE_UNREAD`] for a list of other sequences, [`BLOCK_PAGES_UNCOUNTED`]
+    /// where a `u32` does not count the lists' entries, and a grid of one unit an entry the device
+    /// does not spawn.
     pub fn read(&self, kv: KvSource, visibility: AttentionVisibility) -> Result<KvSource, Decline> {
         let Some(pools) = Self::pools(&kv, visibility)? else {
             return Ok(kv);
@@ -69,11 +71,10 @@ impl BlockPageReader {
             listed_count: shape[1],
             blocks_per_page_count: pools.key.page_block_count,
         };
-        let (_, grid) = UnitBlockPagesAttentionRoutine::prepare_first_served(&self.hw, &problem)?;
-        let pages = kv
-            .pages
-            .unwrap_or_else(|| self.sequence_pages(pools.key.page_count));
-        let table = self.table(&problem, &grid, &pools, &pages);
+        let table = match problem.entry_count() {
+            0 => pools.table.clone(),
+            _ => self.composed(&problem, &pools, kv.pages)?,
+        };
         Ok(KvSource {
             pages: Some(table),
             cache: AttentionCache::Float {
@@ -126,6 +127,23 @@ impl BlockPageReader {
             table: blocks.table.clone(),
             scales: scales.clone(),
         }))
+    }
+
+    /// The table of `pools` the block-pages launch for `problem` composes, `pages` the cache's
+    /// page table, `None` for a cache laid out as sequences.
+    ///
+    /// # Errors
+    ///
+    /// What the block-pages routine declines of `problem`.
+    fn composed(
+        &self,
+        problem: &UnitBlockPagesAttentionProblem,
+        pools: &BlockPools,
+        pages: Option<PlainTensor>,
+    ) -> Result<PlainTensor, Decline> {
+        let (_, grid) = UnitBlockPagesAttentionRoutine::prepare_first_served(&self.hw, problem)?;
+        let pages = pages.unwrap_or_else(|| self.sequence_pages(pools.key.page_count));
+        Ok(self.table(problem, &grid, pools, &pages))
     }
 
     /// The table naming each of `page_count` sequences laid out as sequences its one page.

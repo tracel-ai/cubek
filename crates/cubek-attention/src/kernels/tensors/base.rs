@@ -6,9 +6,9 @@ use crate::kernels::{
 };
 #[cfg(doc)]
 use crate::kernels::{
-    CACHE_SCALE_UNREAD, CACHE_SEQUENCES_DISAGREE, CACHE_SHAPES_DISAGREE, INDEXED_VISIBILITY_UNREAD,
-    KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, PACKED_CACHE_UNREAD, PAGE_TABLE_UNREAD,
-    QueryDimension,
+    BLOCK_PAGES_UNCOUNTED, CACHE_SCALE_UNREAD, CACHE_SEQUENCES_DISAGREE, CACHE_SHAPES_DISAGREE,
+    INDEXED_VISIBILITY_UNREAD, KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, PACKED_CACHE_UNREAD,
+    PAGE_TABLE_UNREAD, QueryDimension,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
@@ -194,7 +194,8 @@ impl AttentionTensors {
     /// what the routines decline whatever the device; [`INDEXED_VISIBILITY_UNREAD`],
     /// [`KEY_BLOCK_SPLITS_A_PAGE`], [`KEY_BLOCKS_UNPLACED`], [`CACHE_SHAPES_DISAGREE`],
     /// [`CACHE_SCALE_UNREAD`], [`PACKED_CACHE_UNREAD`] and [`PAGE_TABLE_UNREAD`]: sources no
-    /// routine reads; and [`ATTENTION_QUERIES_UNREAD`],
+    /// routine reads; [`BLOCK_PAGES_UNCOUNTED`], or a grid of one unit an entry the device does not
+    /// spawn: lists of blocks too long to compose with the pages; and [`ATTENTION_QUERIES_UNREAD`],
     /// [`ATTENTION_QUERIES_UNCOUNTED`], [`ATTENTION_LENGTHS_UNREAD`],
     /// [`CACHE_SEQUENCES_DISAGREE`], [`ATTENTION_OUTPUT_UNWRITTEN`] and
     /// [`ATTENTION_OUTPUT_OVERLAPS`]: operands that state no attention.
