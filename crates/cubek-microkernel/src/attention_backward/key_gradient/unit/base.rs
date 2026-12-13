@@ -2,7 +2,7 @@ use crate::attention::{D, DV, G, Q, S};
 use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
-use crate::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Partitioning};
@@ -24,13 +24,13 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 pub struct UnitKeyGradientMicrokernel {
     pub settings: UnitKeyGradientMicrokernelSettings,
     /// The score's block: keys by a step's queries, the whole head dim deep.
-    pub score: UnitRegistersMicrokernel,
+    pub score: UnitRegistersMatmulMicrokernel,
     /// The block of the gradient against the probabilities: the score's, the whole value dim deep.
-    pub score_gradient: UnitRegistersMicrokernel,
+    pub score_gradient: UnitRegistersMatmulMicrokernel,
     /// The values' gradient's block: keys by the whole value dim, a step's queries deep.
-    pub value_gradient: UnitRegistersMicrokernel,
+    pub value_gradient: UnitRegistersMatmulMicrokernel,
     /// The keys' gradient's block: keys by the whole head dim, a step's queries deep.
-    pub key_gradient: UnitRegistersMicrokernel,
+    pub key_gradient: UnitRegistersMatmulMicrokernel,
 }
 
 /// The keys a unit owns, and the queries one step of its walk scores them against.
@@ -126,21 +126,25 @@ impl Microkernel for UnitKeyGradientMicrokernel {
         let settings = *settings;
         let dims = NonZeroUsize::new(item.head_dim).zip(NonZeroUsize::new(item.val_dim));
         let multiplications = dims.and_then(|(head, value)| {
-            let block = |columns, depth| UnitRegistersMicrokernelSettings {
+            let block = |columns, depth| UnitRegistersMatmulMicrokernelSettings {
                 rows: settings.seq_kv,
                 columns,
                 depth,
             };
             let queries = settings.seq_q;
-            let score = UnitRegistersMicrokernel::best(hw, &item.score(S), &block(queries, head));
-            let score_gradient =
-                UnitRegistersMicrokernel::best(hw, &item.score_gradient(S), &block(queries, value));
-            let value_gradient = UnitRegistersMicrokernel::best(
+            let score =
+                UnitRegistersMatmulMicrokernel::best(hw, &item.score(S), &block(queries, head));
+            let score_gradient = UnitRegistersMatmulMicrokernel::best(
+                hw,
+                &item.score_gradient(S),
+                &block(queries, value),
+            );
+            let value_gradient = UnitRegistersMatmulMicrokernel::best(
                 hw,
                 &item.value_gradient(item.sum),
                 &block(value, queries),
             );
-            let key_gradient = UnitRegistersMicrokernel::best(
+            let key_gradient = UnitRegistersMatmulMicrokernel::best(
                 hw,
                 &item.key_gradient(item.sum),
                 &block(head, queries),

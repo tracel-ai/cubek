@@ -3,7 +3,7 @@ use crate::kernels::tiled::{ConvProblem, ConvRoles, CubeStagedConvSettings, P};
 use cubecl::tile::launch::CopyEngine;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space, StageStorage};
-use cubek_microkernel::matmul::plane::{PlaneFragmentInstruction, PlaneFragmentMicrokernel};
+use cubek_microkernel::matmul::plane::{PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel};
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::StageLayout;
@@ -31,7 +31,7 @@ impl From<&PlaneFragmentInstruction> for InstructionShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvTiles {
     pub roles: ConvRoles,
-    pub plane: PlaneFragmentMicrokernel,
+    pub plane: PlaneFragmentMatmulMicrokernel,
     pub settings: CubeStagedConvSettings,
     pub step: ConvStep,
     /// Elements one read of a stage fill brings along each input's innermost axis.
@@ -48,7 +48,7 @@ impl ConvTiles {
     /// The tiles `settings` ask of `problem`, over the instruction `plane` contracts through.
     pub fn new(
         problem: &ConvProblem,
-        plane: &PlaneFragmentMicrokernel,
+        plane: &PlaneFragmentMatmulMicrokernel,
         settings: &CubeStagedConvSettings,
     ) -> Self {
         let step = ConvStep::new(

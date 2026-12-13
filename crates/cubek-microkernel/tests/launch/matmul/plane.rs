@@ -10,13 +10,15 @@ use cubecl::tile::{
     Tile, TileTensor,
 };
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings, PlaneShuffleMicrokernel,
-    PlaneShuffleMicrokernelSettings, plane_fragment_microkernel, plane_shuffle_microkernel,
-    plane_window_microkernel,
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
+    plane_fragment_microkernel, plane_shuffle_microkernel, plane_window_microkernel,
 };
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{
     MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRows, MatmulStage,
 };
@@ -32,7 +34,7 @@ use crate::launch::Lines;
 /// `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct PlaneFragmentLaunch {
-    pub microkernel: PlaneFragmentMicrokernel,
+    pub microkernel: PlaneFragmentMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     /// `m`, `n` and `k` of the problem.
@@ -52,13 +54,13 @@ impl PlaneFragmentLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
         ring: Pipelining,
     ) -> Result<Self, Decline> {
         let item = elements.work_item();
-        let microkernel = PlaneFragmentMicrokernel::best(hw, &item, settings)?;
+        let microkernel = PlaneFragmentMatmulMicrokernel::best(hw, &item, settings)?;
         let [m, n, k] = [M, N, K].map(|dimension| microkernel.tile_extent(dimension));
         let stage = MatmulStage::new(Space::new(&[(M, m), (N, n), (K, k)]), MatmulDimensions::MNK);
         let plane_width = microkernel.instruction.units(hw)?;
@@ -67,7 +69,7 @@ impl PlaneFragmentLaunch {
         stage.require_runs(StagedOperands::Both, microkernel.orders, &mut vectorization);
         microkernel.vectorize(&(), &mut vectorization);
         let storage = microkernel.stage_storage(
-            CubeStagedMicrokernelSettings::SWIZZLED,
+            CubeStagedMatmulMicrokernelSettings::SWIZZLED,
             CopyEngine::Units,
             &stage,
         );
@@ -213,7 +215,7 @@ fn plane_fragment_staged_microkernel(
 /// `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct PlaneShuffleLaunch {
-    pub microkernel: PlaneShuffleMicrokernel,
+    pub microkernel: PlaneShuffleMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     one_cube: OneCube,
@@ -231,13 +233,13 @@ impl PlaneShuffleLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &PlaneShuffleMicrokernelSettings,
+        settings: &PlaneShuffleMatmulMicrokernelSettings,
         rows: WholeRows,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
         let item = elements.work_item_of(MatmulRows::Whole(rows.0), Self::RHS);
-        let microkernel = PlaneShuffleMicrokernel::best(hw, &item, settings)?;
+        let microkernel = PlaneShuffleMatmulMicrokernel::best(hw, &item, settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
@@ -336,7 +338,7 @@ pub struct PlaneWindowShape {
 /// line.
 #[derive(Debug, Clone)]
 pub struct PlaneWindowLaunch {
-    pub microkernel: UnitRegistersMicrokernel,
+    pub microkernel: UnitRegistersMatmulMicrokernel,
     pub elements: MatmulElements,
     units: u32,
     one_cube: OneCube,
@@ -351,10 +353,11 @@ impl PlaneWindowLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &UnitRegistersMicrokernelSettings,
+        settings: &UnitRegistersMatmulMicrokernelSettings,
         shape: PlaneWindowShape,
     ) -> Result<Self, Decline> {
-        let microkernel = UnitRegistersMicrokernel::best(hw, &elements.work_item(), settings)?;
+        let microkernel =
+            UnitRegistersMatmulMicrokernel::best(hw, &elements.work_item(), settings)?;
         let levels = microkernel
             .block_tiling()
             .units_distributed(N, shape.blocks)

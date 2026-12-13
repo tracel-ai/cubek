@@ -82,7 +82,7 @@ impl PlaneFragmentInstruction {
     /// Planes that issue one instruction together: the plane group MMA's group, one elsewhere. The
     /// plane group MMA runs only where planes are
     /// [`plane_group_plane_units`](Self::plane_group_plane_units) wide
-    /// ([`PlaneFragmentMicrokernel`](super::PlaneFragmentMicrokernel)'s candidates).
+    /// ([`PlaneFragmentMatmulMicrokernel`](super::PlaneFragmentMatmulMicrokernel)'s candidates).
     pub fn planes(self) -> usize {
         match self {
             Self::Wgmma { .. } => Self::plane_group_planes(),

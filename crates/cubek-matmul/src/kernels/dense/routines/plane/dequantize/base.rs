@@ -13,7 +13,9 @@ use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::matmul::plane::{PlaneShuffleMicrokernel, PlaneShuffleMicrokernelSettings};
+use cubek_microkernel::matmul::plane::{
+    PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, N};
@@ -31,7 +33,7 @@ pub struct PlaneDequantizeMatmulRoutine;
 /// Settings for [`PlaneDequantizeMatmulRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneDequantizeMatmulRoutineSettings {
-    pub microkernel: PlaneShuffleMicrokernelSettings,
+    pub microkernel: PlaneShuffleMatmulMicrokernelSettings,
     /// Planes one cube holds, side by side along `n`.
     pub planes: NonZeroUsize,
 }
@@ -39,7 +41,7 @@ pub struct PlaneDequantizeMatmulRoutineSettings {
 impl PlaneDequantizeMatmulRoutineSettings {
     /// Default decode settings: one step a unit, four planes a cube.
     pub const DEFAULT: Self = Self {
-        microkernel: PlaneShuffleMicrokernelSettings::stepping(1, None),
+        microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
         planes: NonZeroUsize::new(4).unwrap(),
     };
 }
@@ -61,7 +63,7 @@ impl core::fmt::Display for PlaneDequantizeMatmulRoutineSettings {
 }
 
 /// Prepared launch blueprint for [`PlaneDequantizeMatmulRoutine`].
-pub type PlaneDequantizeMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMicrokernel>;
+pub type PlaneDequantizeMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMatmulMicrokernel>;
 
 impl PlaneDequantizeMatmulRoutine {
     /// Default settings for decoding a packed matrix.
@@ -185,7 +187,7 @@ impl PlaneDequantizeMatmulRoutine {
 
 impl Routine for PlaneDequantizeMatmulRoutine {
     type Problem = MatmulRoutineProblem;
-    type Microkernel = PlaneShuffleMicrokernel;
+    type Microkernel = PlaneShuffleMatmulMicrokernel;
     type Settings = PlaneDequantizeMatmulRoutineSettings;
     type Blueprint = PlaneDequantizeMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -196,7 +198,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
     }
 
     fn vectorize(
-        microkernel: &PlaneShuffleMicrokernel,
+        microkernel: &PlaneShuffleMatmulMicrokernel,
         _: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -250,7 +252,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         }
         let alone = Self::alone(problem);
         let item = MatmulView::new(&alone, PlaneShuffleMatmulRoutine::ROWS_KIND)?.work_item();
-        let planning = PlaneShuffleMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let planning = PlaneShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
         let read = alone.read_as(planning.planned_space());
         let problem: &MatmulRoutineProblem = &read;
         let PlaneShufflePackedPlacement {

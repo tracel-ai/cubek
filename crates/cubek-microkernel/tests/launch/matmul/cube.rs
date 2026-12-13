@@ -7,9 +7,9 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
-    CubeMeet, CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings, CubeStagedMicrokernel,
-    CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWalk, cube_shuffle_microkernel,
-    cube_staged_microkernel,
+    CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
+    CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedNeighbours,
+    CubeStagedWalk, cube_shuffle_microkernel, cube_staged_microkernel,
 };
 use cubek_microkernel::matmul::{
     MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
@@ -25,7 +25,7 @@ use crate::launch::Lines;
 /// of the cube's step of `K` deep, its operands `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct CubeShuffleLaunch {
-    pub microkernel: CubeShuffleMicrokernel,
+    pub microkernel: CubeShuffleMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     rows: WholeRows,
@@ -44,13 +44,13 @@ impl CubeShuffleLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &CubeShuffleMicrokernelSettings,
+        settings: &CubeShuffleMatmulMicrokernelSettings,
         rows: WholeRows,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
         let item = elements.work_item_of(MatmulRows::Whole(rows.0), Self::RHS);
-        let microkernel = CubeShuffleMicrokernel::best(hw, &item, settings)?;
+        let microkernel = CubeShuffleMatmulMicrokernel::best(hw, &item, settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel.tiling().cubes(&[M, N]).build();
@@ -160,7 +160,7 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
 /// values a line.
 #[derive(Debug, Clone)]
 pub struct CubeStagedLaunch {
-    pub microkernel: CubeStagedMicrokernel,
+    pub microkernel: CubeStagedMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     storage: StageStorage,
@@ -175,15 +175,15 @@ impl CubeStagedLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &CubeStagedMicrokernelSettings,
+        settings: &CubeStagedMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
         let item = elements.work_item();
-        CubeStagedMicrokernel::admits(&item)?;
+        CubeStagedMatmulMicrokernel::admits(&item)?;
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie.
-        let microkernel = CubeStagedMicrokernel::candidates(hw, &item, settings)
+        let microkernel = CubeStagedMatmulMicrokernel::candidates(hw, &item, settings)
             .find(|candidate| candidate.decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every cube staged candidate decodes its stages, which bind words",

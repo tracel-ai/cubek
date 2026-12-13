@@ -440,7 +440,7 @@ fn assert_nvfp4_microkernel_case(
     }
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` matches host SwiGLU + NVFP4 quantization across shared and
+/// `CubeRegionNvfp4SwigluMicrokernel` matches host SwiGLU + NVFP4 quantization across shared and
 /// global input vector widths `1..=8`.
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_narrow_widths() {
@@ -458,7 +458,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_narrow_widths() {
     }
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` handles global input vector width `W > 8` (`width = 16`).
+/// `CubeRegionNvfp4SwigluMicrokernel` handles global input vector width `W > 8` (`width = 16`).
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_wide_width() {
     let Some((client, units)) = nvfp4_test_client() else {
@@ -474,7 +474,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_wide_width() {
     );
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` writes `TileOrder` layouts cleanly from `f32` inputs.
+/// `CubeRegionNvfp4SwigluMicrokernel` writes `TileOrder` layouts cleanly from `f32` inputs.
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_tile_order() {
     let Some((client, units)) = nvfp4_test_client() else {
@@ -483,7 +483,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_tile_order() {
     assert_nvfp4_microkernel_case(&client, units, F32, RegionSwigluInput::Shared, true, false);
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` computes coarse scale in `f32` without overflowing an `f16`
+/// `CubeRegionNvfp4SwigluMicrokernel` computes coarse scale in `f32` without overflowing an `f16`
 /// bound exceeding `f16::MAX / 2`.
 #[test]
 fn cube_region_swiglu_nvfp4_large_f16_bound_does_not_overflow() {

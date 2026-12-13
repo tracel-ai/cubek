@@ -47,10 +47,10 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernelSettings, CubeStagedStore, MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedMatmulMicrokernelSettings, CubeStagedStore, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
@@ -81,7 +81,7 @@ pub(crate) struct StagedShape {
 }
 
 /// Registers the compiler adds around a plane's lower bound
-/// ([`registers_per_unit`](cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel::registers_per_unit)):
+/// ([`registers_per_unit`](cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel::registers_per_unit)):
 /// addressing, loop state and the scale registers. A margin rather than a derivation, since the
 /// compiler decides it: the four by eight box's bound of 160 compiled to 182 to 246 on `sm_120`.
 const ADDRESSING_REGISTERS: u32 = 64;
@@ -105,7 +105,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
     shapes: &[StagedShape],
     fill: CubeStagedFill,
     store: CubeStagedStore,
-    settings: impl Fn(CubeStagedMicrokernelSettings) -> S,
+    settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
     prepare: impl Fn(
         &MatmulRoutineProblem,
         &S,
@@ -171,7 +171,7 @@ pub(crate) fn block_scaled_hypercube_settings(
                 .map(
                     move |cubes_per_worker| HypercubeLastArrivalMatmulRoutineSettings {
                         microkernel:
-                            cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings {
+                            cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings {
                                 cube,
                             },
                         cubes_per_worker,
@@ -194,12 +194,12 @@ pub(crate) fn block_scaled_hypercube_settings(
 fn list_block_scaled_settings<S, I>(
     hw: &Hardware,
     shapes: &[StagedShape],
-    expand: impl Fn(CubeStagedMicrokernelSettings) -> I,
+    expand: impl Fn(CubeStagedMatmulMicrokernelSettings) -> I,
     prepare: impl Fn(
-        &CubeStagedMicrokernelSettings,
+        &CubeStagedMatmulMicrokernelSettings,
         &S,
         &MatmulRoutineProblem,
-    ) -> Option<(PlaneFragmentMicrokernel, Grid)>,
+    ) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)>,
 ) -> Vec<S>
 where
     S: PartialEq,
@@ -272,7 +272,7 @@ impl CubeStagedMatmulRoutine {
     pub(crate) fn check_block_scaled_step(
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
-        plane: &PlaneFragmentMicrokernel,
+        plane: &PlaneFragmentMatmulMicrokernel,
     ) -> Result<(), Decline> {
         let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
@@ -354,23 +354,23 @@ fn block_scaled_problem(
 
 /// A setting of `shape`, its planes reaching their stages through the tile DSL's transport, which
 /// reads the rows a box lands swizzled.
-fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMicrokernelSettings {
+fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMatmulMicrokernelSettings {
     let calls = |count: usize, dimension| {
         NonZeroUsize::new(count * region.instructions(dimension))
             .expect("a step is at least one call")
     };
     let (rows, columns, depth) = shape.steps;
-    CubeStagedMicrokernelSettings {
-        plane: PlaneFragmentMicrokernelSettings {
+    CubeStagedMatmulMicrokernelSettings {
+        plane: PlaneFragmentMatmulMicrokernelSettings {
             along_m: calls(rows, M),
             along_n: calls(columns, N),
             depth: calls(depth, K),
-            ..PlaneFragmentMicrokernelSettings::DEFAULT
+            ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
         },
         planes: MatmulPlaneLayout::new(shape.planes.0, shape.planes.1),
         planes_along_k: NonZeroUsize::new(shape.planes_along_k).expect("at least one plane"),
         pipelining: shape.pipelining,
-        ..CubeStagedMicrokernelSettings::DEFAULT
+        ..CubeStagedMatmulMicrokernelSettings::DEFAULT
     }
 }
 
@@ -379,8 +379,8 @@ fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMicrokernelSet
 fn fits(
     region: &BaseRegion,
     inputs: &MatmulOperands<Option<Packing>>,
-    microkernel: &CubeStagedMicrokernelSettings,
-    prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(PlaneFragmentMicrokernel, Grid)>,
+    microkernel: &CubeStagedMatmulMicrokernelSettings,
+    prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)>,
 ) -> bool {
     let (plane, planes) = (&microkernel.plane, &microkernel.planes);
     let extent = |dimension, fragments: NonZeroUsize, count: NonZeroUsize| {

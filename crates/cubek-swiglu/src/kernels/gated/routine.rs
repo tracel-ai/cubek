@@ -14,9 +14,9 @@ use cubek_matmul::kernels::{
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::swiglu::cube::{
-    CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
@@ -72,7 +72,7 @@ pub enum GatedSinkMicrokernel {
     /// Float-half gating (with optional `amax` reduction).
     Half(CubeRegionSwigluMicrokernel),
     /// Direct in-register SwiGLU + NVFP4 quantization.
-    Nvfp4(CubeRegionSwigluNvfp4Microkernel),
+    Nvfp4(CubeRegionNvfp4SwigluMicrokernel),
 }
 
 /// Every decision of one launch: the prepared region matmul, the gating microkernel, and the sink
@@ -297,7 +297,7 @@ impl CubeStagedGatedProductRoutine {
 
 impl Routine for CubeStagedGatedProductRoutine {
     type Problem = GatedProductProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedGatedProductRoutineSettings;
     type Blueprint = CubeStagedGatedProductRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -312,7 +312,7 @@ impl Routine for CubeStagedGatedProductRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -338,7 +338,7 @@ impl Routine for CubeStagedGatedProductRoutine {
         Self::check_nvfp4_prepared(problem.sink, prepared.cube_box_col_count(), &grid)?;
         let element = problem.product.elements.out;
         let sink = match problem.sink.is_nvfp4() {
-            true => GatedSinkMicrokernel::Nvfp4(CubeRegionSwigluNvfp4Microkernel::new(element)),
+            true => GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element)),
             false => GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element)),
         };
         Ok((

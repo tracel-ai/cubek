@@ -107,7 +107,7 @@ mod tests {
     use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
     use crate::kernels::tiled::{ConvRoutine, CubeStagedConvRoutine};
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-    use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings as Fragments;
+    use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
     use cubek_std::routine::Routine;
 

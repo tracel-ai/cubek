@@ -1,4 +1,4 @@
-use crate::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMicrokernelSettings};
+use crate::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings};
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
     MatmulOperands, MatmulRows, MatmulWorkItem,
@@ -38,8 +38,8 @@ const WORD_BYTES: usize = core::mem::size_of::<u32>();
 /// unit's columns are whole reads of the rhs, or whole words of scales where the scales group
 /// `N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneShuffleMicrokernel {
-    pub settings: PlaneShuffleMicrokernelSettings,
+pub struct PlaneShuffleMatmulMicrokernel {
+    pub settings: PlaneShuffleMatmulMicrokernelSettings,
     /// Rows of the lhs one unit holds, each against every column it reads: every row of the
     /// product, or the settings' share of them.
     ///
@@ -94,7 +94,7 @@ pub struct PlaneShuffleBlocks {
     pub depth: usize,
 }
 
-impl PlaneShuffleMicrokernel {
+impl PlaneShuffleMatmulMicrokernel {
     /// The most rows a plane holds: every row is summed against each step of the rhs in
     /// registers, so past this many the registers, not the rhs, bound the kernel.
     pub const MAX_ROWS: usize = 8;
@@ -108,7 +108,7 @@ impl PlaneShuffleMicrokernel {
 
     /// What a product of no rows, or of more than [`MAX_ROWS`](Self::MAX_ROWS), is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the plane shuffle holds from one row to `PlaneShuffleMicrokernel::MAX_ROWS`, every one against one read of the rhs",
+        why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs",
     };
 
     /// What an rhs lined along neither of its dimensions is declined with.
@@ -222,7 +222,7 @@ impl PlaneShuffleMicrokernel {
     fn packed_steps(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneShuffleMicrokernelSettings,
+        settings: &PlaneShuffleMatmulMicrokernelSettings,
         space: MatmulBlocks,
         shared: usize,
     ) -> impl Iterator<Item = (usize, PlaneShuffleBlocks)> {
@@ -401,7 +401,7 @@ impl PlaneShuffleMicrokernel {
 }
 
 /// Its rows, its settings, and how the rhs lies.
-impl core::fmt::Display for PlaneShuffleMicrokernel {
+impl core::fmt::Display for PlaneShuffleMatmulMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let weight = match self.orders.rhs {
             BindingOrder::InBufferOrder => "col",
@@ -411,9 +411,9 @@ impl core::fmt::Display for PlaneShuffleMicrokernel {
     }
 }
 
-impl Microkernel for PlaneShuffleMicrokernel {
+impl Microkernel for PlaneShuffleMatmulMicrokernel {
     type WorkItem = MatmulWorkItem;
-    type Settings = PlaneShuffleMicrokernelSettings;
+    type Settings = PlaneShuffleMatmulMicrokernelSettings;
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
@@ -573,7 +573,7 @@ impl Microkernel for PlaneShuffleMicrokernel {
     }
 }
 
-impl MatmulMicrokernel for PlaneShuffleMicrokernel {
+impl MatmulMicrokernel for PlaneShuffleMatmulMicrokernel {
     /// The levels inside one plane, which a routine states the rest of the partitioning around:
     /// `step_levels`, then the walk through all of `K`, above the units where
     /// they take `K` in turns, below them where each takes a run of a packed rhs's `K`.
@@ -629,8 +629,11 @@ mod tests {
     }
 
     /// The plane at `rows` rows and `settings`, on a 32-wide plane.
-    fn plane(rows: usize, settings: PlaneShuffleMicrokernelSettings) -> PlaneShuffleMicrokernel {
-        PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item(rows), &settings)
+    fn plane(
+        rows: usize,
+        settings: PlaneShuffleMatmulMicrokernelSettings,
+    ) -> PlaneShuffleMatmulMicrokernel {
+        PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &item(rows), &settings)
             .next()
             .expect("the plane is sized")
     }
@@ -639,7 +642,7 @@ mod tests {
     /// share `K`, and the plane still filled.
     #[test]
     fn units_split_eight_rows_two_a_unit() {
-        let plane = plane(8, PlaneShuffleMicrokernelSettings::TWO_ROWS_A_UNIT);
+        let plane = plane(8, PlaneShuffleMatmulMicrokernelSettings::TWO_ROWS_A_UNIT);
         assert_eq!(
             (plane.rows, plane.units_along_m, plane.units_along_k),
             (2, 4, 8)
@@ -651,9 +654,9 @@ mod tests {
     /// not divide.
     #[test]
     fn rows_no_unit_split_divides_stay_whole() {
-        let one_a_unit = PlaneShuffleMicrokernelSettings {
+        let one_a_unit = PlaneShuffleMatmulMicrokernelSettings {
             rows_per_unit: NonZeroUsize::new(1),
-            ..PlaneShuffleMicrokernelSettings::DEFAULT
+            ..PlaneShuffleMatmulMicrokernelSettings::DEFAULT
         };
         assert_eq!(plane(1, one_a_unit).units_along_m, 1);
         assert_eq!(plane(3, one_a_unit).units_along_m, 1);
@@ -662,8 +665,8 @@ mod tests {
     /// Split rows cut a unit's registers: a quarter of the accumulator at eight rows, two a unit.
     #[test]
     fn split_rows_hold_fewer_sums_a_unit() {
-        let whole = plane(8, PlaneShuffleMicrokernelSettings::DEFAULT);
-        let split = plane(8, PlaneShuffleMicrokernelSettings::TWO_ROWS_A_UNIT);
+        let whole = plane(8, PlaneShuffleMatmulMicrokernelSettings::DEFAULT);
+        let split = plane(8, PlaneShuffleMatmulMicrokernelSettings::TWO_ROWS_A_UNIT);
         assert_eq!(whole.accumulator_scalars(), 4 * split.accumulator_scalars());
     }
 
@@ -720,9 +723,9 @@ mod tests {
 
     /// The lead plane against the packed rhs at `rows` rows and `rows_per_unit` rows a unit,
     /// on a 32-wide plane.
-    fn packed(rows: usize, rows_per_unit: usize) -> PlaneShuffleMicrokernel {
-        let settings = PlaneShuffleMicrokernelSettings::stepping(1, Some(rows_per_unit));
-        PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &tile_order(rows), &settings)
+    fn packed(rows: usize, rows_per_unit: usize) -> PlaneShuffleMatmulMicrokernel {
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, Some(rows_per_unit));
+        PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &tile_order(rows), &settings)
             .next()
             .expect("the lead plane is sized")
     }
@@ -753,10 +756,14 @@ mod tests {
     /// against it.
     #[test]
     fn a_packed_rhs_is_read_one_step_a_turn() {
-        let settings = PlaneShuffleMicrokernelSettings::DEFAULT;
+        let settings = PlaneShuffleMatmulMicrokernelSettings::DEFAULT;
         assert_eq!(
-            PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &tile_order(1), &settings)
-                .count(),
+            PlaneShuffleMatmulMicrokernel::candidates(
+                &devices::m2_pro(),
+                &tile_order(1),
+                &settings
+            )
+            .count(),
             0,
         );
     }
@@ -766,9 +773,9 @@ mod tests {
     #[test]
     fn one_transaction_puts_the_rest_of_the_plane_along_n() {
         let hw = devices::m2_pro();
-        let settings = PlaneShuffleMicrokernelSettings::stepping(1, None).one_transaction();
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None).one_transaction();
         let planes: Vec<_> =
-            PlaneShuffleMicrokernel::candidates(&hw, &tile_order(1), &settings).collect();
+            PlaneShuffleMatmulMicrokernel::candidates(&hw, &tile_order(1), &settings).collect();
         assert!(!planes.is_empty());
         for plane in planes {
             assert!(plane.units_along_k < plane.plane_width(), "{plane}");
@@ -781,10 +788,11 @@ mod tests {
     /// tile whole between them with the plane's other units beside them along `N`.
     #[test]
     fn one_tile_reads_a_block_by_block_tile_whole() {
-        let settings = PlaneShuffleMicrokernelSettings::stepping(1, None).one_tile();
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None).one_tile();
         let item = tile_order_in(1, tile_order::TileWords::BlockByBlock, (64, 16));
         let planes: Vec<_> =
-            PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item, &settings).collect();
+            PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &item, &settings)
+                .collect();
         assert!(!planes.is_empty());
         for plane in planes {
             assert_eq!(plane.units_along_k, 4, "{plane}");
@@ -796,10 +804,11 @@ mod tests {
     /// it whole, a few units along `K` beside the plane's others along its rows.
     #[test]
     fn one_tile_reads_a_row_by_row_tile_whole() {
-        let settings = PlaneShuffleMicrokernelSettings::stepping(1, None).one_tile();
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None).one_tile();
         let item = tile_order_in(1, tile_order::TileWords::RowByRow, (64, 16));
         let planes: Vec<_> =
-            PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item, &settings).collect();
+            PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &item, &settings)
+                .collect();
         assert!(!planes.is_empty());
         for plane in planes {
             assert!(plane.units_along_k > 1, "{plane}");
@@ -811,9 +820,10 @@ mod tests {
     /// transaction again.
     #[test]
     fn one_tile_sizes_nothing_against_a_float_rhs() {
-        let settings = PlaneShuffleMicrokernelSettings::stepping(1, None).one_tile();
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None).one_tile();
         assert_eq!(
-            PlaneShuffleMicrokernel::candidates(&devices::m2_pro(), &item(1), &settings).count(),
+            PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &item(1), &settings)
+                .count(),
             0
         );
     }

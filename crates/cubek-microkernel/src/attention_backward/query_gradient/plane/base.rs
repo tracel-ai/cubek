@@ -4,7 +4,9 @@ use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
 use crate::matmul::MatmulDim;
-use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
+use crate::matmul::plane::{
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+};
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
@@ -31,16 +33,16 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 pub struct PlaneQueryGradientMicrokernel {
     pub settings: PlaneQueryGradientMicrokernelSettings,
     /// The score's fragments: its queries by a stage's keys, walking the whole head dim.
-    pub score: PlaneFragmentMicrokernel,
+    pub score: PlaneFragmentMatmulMicrokernel,
     /// The fragments of the gradient against the probabilities: the score's grid, walking the
     /// whole value dim.
-    pub score_gradient: PlaneFragmentMicrokernel,
+    pub score_gradient: PlaneFragmentMatmulMicrokernel,
     /// The query gradient's fragments: its queries by the whole head dim, walking a stage's keys.
-    pub query_gradient: PlaneFragmentMicrokernel,
+    pub query_gradient: PlaneFragmentMatmulMicrokernel,
 }
 
 /// The shape of the tile a plane holds along the queries and along a stage of keys, in units of the
-/// device's matrix unit for the operands ([`PlaneFragmentMicrokernel::matrix_unit`]), how much of
+/// device's matrix unit for the operands ([`PlaneFragmentMatmulMicrokernel::matrix_unit`]), how much of
 /// the query's gradient its scale bounces through shared memory at once, and where it keeps the
 /// score ([`ScoreHolder`]): in windows of shared memory, read through cmma, or in its own manual
 /// `mma` fragments. The instruction is not a setting: it follows from where the score is held.
@@ -175,15 +177,15 @@ impl PlaneQueryGradientMicrokernel {
         item: &AttentionBackwardWorkItem,
         settings: PlaneQueryGradientMicrokernelSettings,
     ) -> Option<Self> {
-        let grid = PlaneFragmentMicrokernelSettings {
+        let grid = PlaneFragmentMatmulMicrokernelSettings {
             along_m: settings.seq_q,
             along_n: settings.seq_kv,
-            ..PlaneFragmentMicrokernelSettings::DEFAULT
+            ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
         };
         let (score_item, gradient_item) = (item.score(Q), item.score_gradient(Q));
         let query_item = item.query_gradient(item.element);
         let (head, value) = (item.head_dim, item.val_dim);
-        let [queries, keys] = PlaneFragmentMicrokernel::unit_tile(hw, &score_item, &grid)?;
+        let [queries, keys] = PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)?;
         let (score_tile, gradient_tile) = ([queries, keys, head], [queries, keys, value]);
         let query_tile = [queries, head, keys];
         let holder = settings.score;

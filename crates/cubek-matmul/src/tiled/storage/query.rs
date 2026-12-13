@@ -10,7 +10,7 @@ use cubecl::{
     zspace::metadata::Metadata,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubek_std::{
     Hardware,
     layout::{
@@ -29,11 +29,11 @@ use crate::definition::MatmulSetupError;
 
 /// The order a packed matrix's tiles lie in on `hw` ([`TileWords`]), which its writer stores and
 /// every reader binds: row by row where a reader takes a row's run whole, the TMA engine filling
-/// a stage or a tensor-core plane decoding one ([`PlaneFragmentMicrokernel::decodes_on`]); block
+/// a stage or a tensor-core plane decoding one ([`PlaneFragmentMatmulMicrokernel::decodes_on`]); block
 /// by block everywhere else, where software reads the tile a load at a time and a load is then a
 /// block of several rows.
 pub fn tile_words(hw: &Hardware) -> TileWords {
-    match hw.bulk_tensor_copy() || PlaneFragmentMicrokernel::decodes_on(hw) {
+    match hw.bulk_tensor_copy() || PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
         true => TileWords::RowByRow,
         false => TileWords::BlockByBlock,
     }

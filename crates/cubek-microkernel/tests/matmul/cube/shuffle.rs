@@ -3,7 +3,9 @@
 use crate::launch::Lines;
 use crate::launch::matmul::{CubeShuffleLaunch, MatmulElements, WholeRows};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::cube::{CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 
@@ -12,8 +14,8 @@ use crate::matmul::{Matmul, MatmulSettings};
 /// The rows the product holds whole.
 const ROWS: WholeRows = WholeRows(4);
 
-impl MatmulSettings for CubeShuffleMicrokernelSettings {
-    type Microkernel = CubeShuffleMicrokernel;
+impl MatmulSettings for CubeShuffleMatmulMicrokernelSettings {
+    type Microkernel = CubeShuffleMatmulMicrokernel;
     type Launch = CubeShuffleLaunch;
 
     fn launch(
@@ -31,7 +33,7 @@ impl MatmulSettings for CubeShuffleMicrokernelSettings {
 /// of its steps of `K`, for `f16` and `f32` inputs summed in `f32`.
 #[test]
 fn cube_shuffle_matmul_matches_the_cpu() {
-    let matmul = Matmul::<CubeShuffleMicrokernelSettings>::new(Hardware::from_client(
+    let matmul = Matmul::<CubeShuffleMatmulMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
     matmul.check(matmul.every_setting());

@@ -2,7 +2,7 @@ use crate::attention::{D, DV, G, Q, S};
 use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
-use crate::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Partitioning};
@@ -23,11 +23,11 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 pub struct UnitQueryGradientMicrokernel {
     pub settings: UnitQueryGradientMicrokernelSettings,
     /// The score's block: queries by a step's keys, the whole head dim deep.
-    pub score: UnitRegistersMicrokernel,
+    pub score: UnitRegistersMatmulMicrokernel,
     /// The block of the gradient against the probabilities: the score's, the whole value dim deep.
-    pub score_gradient: UnitRegistersMicrokernel,
+    pub score_gradient: UnitRegistersMatmulMicrokernel,
     /// The query gradient's block: queries by the whole head dim, a step's keys deep.
-    pub query_gradient: UnitRegistersMicrokernel,
+    pub query_gradient: UnitRegistersMatmulMicrokernel,
 }
 
 /// The queries a unit owns, and the keys one step of its walk scores.
@@ -121,19 +121,22 @@ impl Microkernel for UnitQueryGradientMicrokernel {
         let settings = *settings;
         let dims = NonZeroUsize::new(item.head_dim).zip(NonZeroUsize::new(item.val_dim));
         let multiplications = dims.and_then(|(head, value)| {
-            let block = |columns, depth| UnitRegistersMicrokernelSettings {
+            let block = |columns, depth| UnitRegistersMatmulMicrokernelSettings {
                 rows: settings.seq_q,
                 columns,
                 depth,
             };
-            let score =
-                UnitRegistersMicrokernel::best(hw, &item.score(Q), &block(settings.seq_kv, head));
-            let score_gradient = UnitRegistersMicrokernel::best(
+            let score = UnitRegistersMatmulMicrokernel::best(
+                hw,
+                &item.score(Q),
+                &block(settings.seq_kv, head),
+            );
+            let score_gradient = UnitRegistersMatmulMicrokernel::best(
                 hw,
                 &item.score_gradient(Q),
                 &block(settings.seq_kv, value),
             );
-            let query_gradient = UnitRegistersMicrokernel::best(
+            let query_gradient = UnitRegistersMatmulMicrokernel::best(
                 hw,
                 &item.query_gradient(item.sum),
                 &block(head, settings.seq_kv),

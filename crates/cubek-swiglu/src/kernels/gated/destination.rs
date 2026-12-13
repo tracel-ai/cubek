@@ -19,7 +19,7 @@ use cubecl::tile::{
 };
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube, prelude::*, unexpanded};
 use cubek_microkernel::swiglu::cube::{
-    BoundScalar, BoundScalarArgs, CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    BoundScalar, BoundScalarArgs, CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
     Nvfp4OutputLayout, SwigluBoxBounds,
 };
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI, S};
@@ -77,7 +77,7 @@ pub struct GatedNvfp4SinkArg {
     pub bound: BoundScalar,
     pub layout: Nvfp4OutputLayout,
     #[cube(comptime)]
-    pub microkernel: CubeRegionSwigluNvfp4Microkernel,
+    pub microkernel: CubeRegionNvfp4SwigluMicrokernel,
 }
 
 /// Output sink selected at launch time for [`GatedSwigluDestination`].
@@ -399,7 +399,7 @@ pub enum GatedSwigluSinkOperand {
     },
     Nvfp4 {
         output: GatedNvfp4Output,
-        microkernel: CubeRegionSwigluNvfp4Microkernel,
+        microkernel: CubeRegionNvfp4SwigluMicrokernel,
     },
 }
 
@@ -466,7 +466,7 @@ impl DestinationLaunch for GatedSwigluDestination {
 /// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`].
 fn nvfp4_sink_arg(
     nvfp4: GatedNvfp4Output,
-    microkernel: CubeRegionSwigluNvfp4Microkernel,
+    microkernel: CubeRegionNvfp4SwigluMicrokernel,
 ) -> GatedSwigluSinkArgArgs {
     // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
     // usable byte capacity for `bound`, `out_words`, `out_scales`, and `out_global_scale`.

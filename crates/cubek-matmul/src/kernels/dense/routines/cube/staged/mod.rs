@@ -1,5 +1,5 @@
 //! The cube staged routines: a cube owns a box of the output and stages it for its planes
-//! ([`CubeStagedMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMicrokernel)). The
+//! ([`CubeStagedMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel)). The
 //! engine that fills the stages is the launch's to decide, never a routine's: the TMA engine where
 //! it lands every stage, else the one the tile picks. One routine a structure around the stages
 //! — planes set aside to fill them, a plane group MMA, a box the TMA engine stores — each

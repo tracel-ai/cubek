@@ -1,4 +1,4 @@
-use super::base::{CubeGroupsRmsNormMicrokernel, GroupSum};
+use super::base::{GroupSum, UnitGroupRmsNormMicrokernel};
 use crate::rms_norm::{HeldRow, RmsNormScale};
 use crate::row_store::{CubeStage, CubeStore};
 use cubecl::tile::space::UnitShare;
@@ -20,7 +20,7 @@ pub fn cube_groups_rms_norm_microkernel<E: Float, N: Size>(
     weight: &Tile,
     out: &Tile,
     scale: &RmsNormScale,
-    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
+    #[comptime] microkernel: UnitGroupRmsNormMicrokernel,
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
 ) {

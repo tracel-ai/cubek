@@ -14,10 +14,10 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
-    MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedStore, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
@@ -76,7 +76,7 @@ pub type CubeStagedRegionMatmulRoutineBlueprint = CubeStagedMatmulRoutineBluepri
 /// Settings of [`CubeStagedRegionMatmulRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedRegionMatmulRoutineSettings {
-    pub microkernel: CubeStagedMicrokernelSettings,
+    pub microkernel: CubeStagedMatmulMicrokernelSettings,
     /// Planes set aside to fill the stages beside the planes that contract.
     pub filling_planes: usize,
     pub cube_order: CubeOrder,
@@ -252,7 +252,7 @@ const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
 
 impl Routine for CubeStagedRegionMatmulRoutine {
     type Problem = CubeStagedRegionProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedRegionMatmulRoutineSettings;
     type Blueprint = CubeStagedRegionMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -262,8 +262,8 @@ impl Routine for CubeStagedRegionMatmulRoutine {
             return Vec::new();
         }
         let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-            CubeStagedMicrokernelSettings::boxed(
-                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
+            CubeStagedMatmulMicrokernelSettings::boxed(
+                PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
                 MatmulPlaneLayout::new(planes_m, planes_n),
             )
         };
@@ -293,7 +293,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {

@@ -21,11 +21,12 @@ mod base {
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
         CubeStagedBoxDecline, CubeStagedFill, CubeStagedFillingDecline,
-        CubeStagedMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
+        CubeStagedMatmulMicrokernelSettings, CubeStagedStore, CubeStagedTmaDecline,
         CubeStagedTmaStoreDecline,
     };
     use cubek_microkernel::matmul::plane::{
-        PlaneFragmentInstruction, PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+        PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel,
+        PlaneFragmentMatmulMicrokernelSettings,
     };
     use cubek_microkernel::matmul::{
         MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulStoredTile,
@@ -132,7 +133,7 @@ mod base {
 
     /// The default, its microkernel's settings as `set` leaves them.
     fn default_with(
-        set: impl FnOnce(&mut CubeStagedMicrokernelSettings),
+        set: impl FnOnce(&mut CubeStagedMatmulMicrokernelSettings),
     ) -> CubeStagedMatmulRoutineSettings {
         let mut settings = CubeStagedMatmulRoutineSettings::DEFAULT;
         set(&mut settings.microkernel);
@@ -142,7 +143,7 @@ mod base {
     /// [`SPLIT_ALONG_K`](CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K), its microkernel's
     /// settings as `set` leaves them.
     fn split_with(
-        set: impl FnOnce(&mut CubeStagedMicrokernelSettings),
+        set: impl FnOnce(&mut CubeStagedMatmulMicrokernelSettings),
     ) -> CubeStagedMatmulRoutineSettings {
         let mut settings = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
         set(&mut settings.microkernel);
@@ -183,7 +184,7 @@ mod base {
     fn the_deep_box_takes_one_slot_where_two_outgrow_the_shared_memory() {
         let count = |n: usize| NonZeroUsize::new(n).unwrap();
         let deep = default_with(|microkernel| {
-            microkernel.plane = PlaneFragmentMicrokernelSettings {
+            microkernel.plane = PlaneFragmentMatmulMicrokernelSettings {
                 along_m: count(4),
                 along_n: count(4),
                 depth: count(2),
@@ -335,10 +336,11 @@ mod base {
         let item = MatmulView::new(&problem(), CubeStagedMatmulRoutine::ROWS_KIND)
             .expect(MatmulView::PREPARED)
             .work_item();
-        let settings = PlaneFragmentMicrokernelSettings::DEFAULT;
-        let instructions: Vec<_> = PlaneFragmentMicrokernel::candidates(&hw, &item, &settings)
-            .map(|candidate| candidate.instruction)
-            .collect();
+        let settings = PlaneFragmentMatmulMicrokernelSettings::DEFAULT;
+        let instructions: Vec<_> =
+            PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
+                .map(|candidate| candidate.instruction)
+                .collect();
         assert_eq!(
             instructions,
             [PlaneFragmentInstruction::Cmma { shape: SHAPE }]
@@ -759,8 +761,8 @@ mod base {
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
         };
         use cubecl::ir::amd::AmdWmma;
-        use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
-        use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernel;
+        use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
+        use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 
         let problem = against_an_nvfp4_weight();
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
@@ -773,7 +775,7 @@ mod base {
         assert!(CubeStagedMatmulRoutine::packed_settings(&rdna4).contains(&tall));
         CubeStagedMatmulRoutine::prepare(&rdna4, &problem, &tall).expect("RDNA4 runs the tall box");
         let hypercube = HypercubeLastArrivalMatmulRoutineSettings {
-            microkernel: HypercubeStagedMicrokernelSettings {
+            microkernel: HypercubeStagedMatmulMicrokernelSettings {
                 cube: tall.microkernel,
             },
             cubes_per_worker: NonZeroUsize::new(4).unwrap(),
@@ -786,8 +788,8 @@ mod base {
             .expect("RDNA4's hypercube runs the tall box");
 
         let rdna3 = rocm_rdna(AmdWmma::Rdna3);
-        assert!(PlaneFragmentMicrokernel::decodes_on(&rdna4));
-        assert!(!PlaneFragmentMicrokernel::decodes_on(&rdna3));
+        assert!(PlaneFragmentMatmulMicrokernel::decodes_on(&rdna4));
+        assert!(!PlaneFragmentMatmulMicrokernel::decodes_on(&rdna3));
         let rdna3 = CubeStagedMatmulRoutine::packed_settings(&rdna3);
         for settings in stored {
             assert!(
@@ -1719,7 +1721,7 @@ mod base {
     #[test]
     fn rows_in_order_lay_a_matrix_instructions_stage() {
         let in_order = CubeStagedMatmulRoutineSettings {
-            microkernel: CubeStagedMicrokernelSettings {
+            microkernel: CubeStagedMatmulMicrokernelSettings {
                 stage_layout: StageLayout::Blocks,
                 ..CubeStagedMatmulRoutineSettings::DEFAULT.microkernel
             },
@@ -1758,7 +1760,7 @@ mod base {
     #[test]
     fn a_swizzled_stage_is_padded_under_cmma() {
         let swizzled = CubeStagedMatmulRoutineSettings {
-            microkernel: CubeStagedMicrokernelSettings {
+            microkernel: CubeStagedMatmulMicrokernelSettings {
                 stage_layout: StageLayout::SwizzledBlocks,
                 ..CubeStagedMatmulRoutineSettings::DEFAULT.microkernel
             },
@@ -2186,7 +2188,7 @@ mod base {
                 out: None,
             },
         );
-        let depth = |settings: CubeStagedMicrokernelSettings| {
+        let depth = |settings: CubeStagedMatmulMicrokernelSettings| {
             CubeStagedMatmulRoutine::prepare(
                 &hw,
                 &problem,
@@ -2199,7 +2201,8 @@ mod base {
                 NonZeroUsize::new(count).unwrap(),
             ))
         };
-        let single = CubeStagedMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::SINGLE);
+        let single =
+            CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::SINGLE);
         let double = single.pipelined(Pipelining::DOUBLE);
 
         assert_eq!(depth(single.stage_steps(4)), blocks(4));
@@ -2247,7 +2250,7 @@ mod base {
         );
         // Four by two steps on two by four planes, two stages in flight, four steps a stage.
         let settings = CubeStagedMatmulRoutineSettings::on_grid(
-            CubeStagedMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::DOUBLE)
+            CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::DOUBLE)
                 .stage_steps(CubeStagedMatmulRoutine::PACKED_STAGE_STEPS[0]),
         );
         let hw = devices::offering_mma(devices::h100(), [mma]);

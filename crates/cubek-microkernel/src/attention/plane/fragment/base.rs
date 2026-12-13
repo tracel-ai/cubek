@@ -5,7 +5,9 @@ use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead, AttentionWorkItem, B,
     CacheLines, CacheOrder, D, DV, G, KV, Q, S,
 };
-use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
+use crate::matmul::plane::{
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+};
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
@@ -40,9 +42,9 @@ pub struct PlaneFragmentAttentionMicrokernel {
     /// values' read element ([`AttentionRead::probability_scale_exponent`]).
     pub probability_scale_exponent: u32,
     /// The score's fragments: its rows by a stage's keys, walking the whole head dim.
-    pub score: PlaneFragmentMicrokernel,
+    pub score: PlaneFragmentMatmulMicrokernel,
     /// The value's fragments: its rows by the whole value dim, walking a stage's keys.
-    pub value: PlaneFragmentMicrokernel,
+    pub value: PlaneFragmentMatmulMicrokernel,
 }
 
 /// What a routine whose planes' rows merge with another holder's declines where a plane keeps its
@@ -178,12 +180,13 @@ impl PlaneFragmentAttentionMicrokernel {
         let probability_scale_exponent = read.probability_scale_exponent(item.sum);
         let item = &item.read_as(read);
         let (score_item, value_item) = (Self::score_item(item), Self::value_item(item));
-        let grid = PlaneFragmentMicrokernelSettings {
+        let grid = PlaneFragmentMatmulMicrokernelSettings {
             along_m: settings.seq_q,
             along_n: settings.seq_kv,
-            ..PlaneFragmentMicrokernelSettings::DEFAULT
+            ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
         };
-        let Some([queries, keys]) = PlaneFragmentMicrokernel::unit_tile(hw, &score_item, &grid)
+        let Some([queries, keys]) =
+            PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)
         else {
             return Vec::new();
         };
@@ -508,7 +511,7 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The storage a stage of keys and values over `stage` is held in, laid out as `layout` in
     /// its stage blocks ([`stage_tile`](Self::stage_tile)) and filled by `engine`: its rows
     /// arranged as both products' instructions read them, the score's loading the keys and the
-    /// value's the values ([`PlaneFragmentMicrokernel::read_by`]). A swizzle a cmma fragment
+    /// value's the values ([`PlaneFragmentMatmulMicrokernel::read_by`]). A swizzle a cmma fragment
     /// cannot read is padded instead.
     pub fn stage_storage(
         &self,

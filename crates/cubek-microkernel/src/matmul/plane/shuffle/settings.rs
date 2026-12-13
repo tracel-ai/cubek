@@ -10,7 +10,7 @@ use cubek_std::Hardware;
 /// at every element size and on every device: a read along the axis the rhs runs is a vector
 /// as wide as the device reads its element, and a read across it is one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneShuffleMicrokernelSettings {
+pub struct PlaneShuffleMatmulMicrokernelSettings {
     /// The output's columns one unit reads a step: vectors of them for a row rhs, and one
     /// column for a col rhs, which declines more.
     pub columns: NonZeroUsize,
@@ -31,7 +31,7 @@ pub struct PlaneShuffleMicrokernelSettings {
     pub by_block: bool,
 }
 
-impl PlaneShuffleMicrokernelSettings {
+impl PlaneShuffleMatmulMicrokernelSettings {
     /// One column four reads deep, read by the whole plane: enough loads in flight a unit to
     /// cover a read's latency.
     pub const DEFAULT: Self = Self {
@@ -164,7 +164,7 @@ impl PlaneShuffleMicrokernelSettings {
     }
 }
 
-impl core::fmt::Display for PlaneShuffleMicrokernelSettings {
+impl core::fmt::Display for PlaneShuffleMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,

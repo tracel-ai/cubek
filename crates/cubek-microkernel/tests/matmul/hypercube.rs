@@ -5,15 +5,15 @@ use crate::launch::Lines;
 use crate::launch::matmul::{HypercubeStagedLaunch, MatmulElements};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::hypercube::{
-    HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
+    HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::{Matmul, MatmulCase, MatmulSettings};
 
-impl MatmulSettings for HypercubeStagedMicrokernelSettings {
-    type Microkernel = HypercubeStagedMicrokernel;
+impl MatmulSettings for HypercubeStagedMatmulMicrokernelSettings {
+    type Microkernel = HypercubeStagedMatmulMicrokernel;
     type Launch = HypercubeStagedLaunch;
 
     fn launch(
@@ -33,7 +33,7 @@ impl MatmulSettings for HypercubeStagedMicrokernelSettings {
 /// cut both boxes unevenly; for `f16` and `f32` inputs summed in `f32`.
 #[test]
 fn hypercube_staged_matmul_matches_the_cpu() {
-    let matmul = Matmul::<HypercubeStagedMicrokernelSettings>::new(Hardware::from_client(
+    let matmul = Matmul::<HypercubeStagedMatmulMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
     let cases: Vec<_> = matmul

@@ -13,7 +13,7 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedNeighbours, CubeStagedWalk, CubeStagedWindowPlacement,
 };
 use cubek_microkernel::matmul::hypercube::{
-    HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
+    HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
     hypercube_staged_last_arrival_microkernel,
 };
 use cubek_microkernel::matmul::{MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands};
@@ -37,7 +37,7 @@ const BOXES: usize = 2;
 /// line.
 #[derive(Debug, Clone)]
 pub struct HypercubeStagedLaunch {
-    pub microkernel: HypercubeStagedMicrokernel,
+    pub microkernel: HypercubeStagedMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     storage: StageStorage,
@@ -54,7 +54,7 @@ impl HypercubeStagedLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &HypercubeStagedMicrokernelSettings,
+        settings: &HypercubeStagedMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
@@ -64,10 +64,10 @@ impl HypercubeStagedLaunch {
             });
         }
         let item = elements.work_item();
-        HypercubeStagedMicrokernel::admits(&item)?;
+        HypercubeStagedMatmulMicrokernel::admits(&item)?;
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie, as the cube's launch takes.
-        let microkernel = HypercubeStagedMicrokernel::candidates(hw, &item, settings)
+        let microkernel = HypercubeStagedMatmulMicrokernel::candidates(hw, &item, settings)
             .find(|candidate| candidate.cube.decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every hypercube staged candidate decodes its stages, which bind words",
@@ -95,7 +95,7 @@ impl HypercubeStagedLaunch {
                 why: "the cube's stages hold more shared memory than the device has",
             });
         }
-        let microkernel = HypercubeStagedMicrokernel {
+        let microkernel = HypercubeStagedMatmulMicrokernel {
             cube: resolved.microkernel,
         };
         let one_box = OneCube::new(

@@ -208,7 +208,7 @@ mod cube_staged {
     use cubecl::tile::StageStorage;
     use cubecl::tile::launch::Decline;
     use cubecl::tile::stage::RowChunks;
-    use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
+    use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
     use cubek_microkernel::matmul::{MatmulDim, MatmulMicrokernel};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
@@ -239,7 +239,7 @@ mod cube_staged {
                     Ok((blueprint, _)) => blueprint,
                     Err(Decline::SharedMemoryPastDevice { .. }) => continue,
                     Err(error) if name.ends_with("along n") => {
-                        assert_eq!(error, CubeStagedMicrokernel::UNGROUPED_K, "{name}");
+                        assert_eq!(error, CubeStagedMatmulMicrokernel::UNGROUPED_K, "{name}");
                         continue;
                     }
                     Err(error) => panic!("{name} at {settings}: {error:?}"),

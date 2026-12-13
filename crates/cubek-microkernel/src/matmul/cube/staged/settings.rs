@@ -1,5 +1,5 @@
 use crate::matmul::cube::MatmulPlaneLayout;
-use crate::matmul::plane::{PlaneFragmentMicrokernelSettings, PlaneFragmentRowsAlong};
+use crate::matmul::plane::{PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong};
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::space::ComputeScope;
@@ -7,8 +7,8 @@ use cubecl::tile::stage::{Pipelining, StagedOperands};
 use cubek_std::microkernel::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeStagedMicrokernelSettings {
-    pub plane: PlaneFragmentMicrokernelSettings,
+pub struct CubeStagedMatmulMicrokernelSettings {
+    pub plane: PlaneFragmentMatmulMicrokernelSettings,
     /// How its planes are laid out over the box, `rows` along `m`, `columns` along `n`.
     pub planes: MatmulPlaneLayout,
     /// Planes sharing each tile, each on its own slice of every step of `K`.
@@ -26,7 +26,7 @@ pub struct CubeStagedMicrokernelSettings {
     pub pipelining: Pipelining,
     /// How a stage its units copy lays out the rows its fragments load, the tile arranging its
     /// rows as the instruction reads them: swizzled tiles are padded under `cmma`, which reads a
-    /// tile off a pointer and a stride (`PlaneFragmentMicrokernel::stage_storage`). A box the TMA
+    /// tile off a pointer and a stride (`PlaneFragmentMatmulMicrokernel::stage_storage`). A box the TMA
     /// engine lands lies as the instruction reads it whatever this says. Which reads faster
     /// depends on the device and on which way the operands run, so it is a setting a table races
     /// rather than a rule.
@@ -39,10 +39,10 @@ pub struct CubeStagedMicrokernelSettings {
     pub stage_steps: NonZeroUsize,
 }
 
-impl CubeStagedMicrokernelSettings {
+impl CubeStagedMatmulMicrokernelSettings {
     /// A box of four by four fragments on each of two by four planes, one stage at a time.
     pub const DEFAULT: Self = Self {
-        plane: PlaneFragmentMicrokernelSettings::DEFAULT,
+        plane: PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
         planes: MatmulPlaneLayout::new(2, 4),
         planes_along_k: NonZeroUsize::MIN,
         scratch: Scratch::OneTile,
@@ -70,7 +70,7 @@ impl CubeStagedMicrokernelSettings {
     /// half as high as the default's plane's, for what the scratch and the accumulator leave of
     /// shared memory.
     pub const SPLIT_ALONG_K: Self = Self {
-        plane: PlaneFragmentMicrokernelSettings::grid(2, 4, 1),
+        plane: PlaneFragmentMatmulMicrokernelSettings::grid(2, 4, 1),
         planes: MatmulPlaneLayout::new(1, 1),
         planes_along_k: NonZeroUsize::new(4).unwrap(),
         ..Self::DEFAULT
@@ -87,7 +87,7 @@ impl CubeStagedMicrokernelSettings {
     /// [`SPLIT_ALONG_K`](Self::SPLIT_ALONG_K) on a tile one fragment high: the rows a decode step
     /// holds, which a taller tile would mostly leave masked.
     pub const SPLIT_ALONG_K_ONE_FRAGMENT_HIGH: Self = Self {
-        plane: PlaneFragmentMicrokernelSettings::grid(1, 4, 1),
+        plane: PlaneFragmentMatmulMicrokernelSettings::grid(1, 4, 1),
         ..Self::SPLIT_ALONG_K
     };
 
@@ -107,10 +107,10 @@ impl CubeStagedMicrokernelSettings {
         pipelining: Pipelining,
     ) -> Self {
         Self {
-            plane: PlaneFragmentMicrokernelSettings {
+            plane: PlaneFragmentMatmulMicrokernelSettings {
                 along_m: NonZeroUsize::new(steps.0).unwrap(),
                 along_n: NonZeroUsize::new(steps.1).unwrap(),
-                ..PlaneFragmentMicrokernelSettings::DEFAULT
+                ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
             },
             planes: MatmulPlaneLayout::new(planes.0, planes.1),
             planes_along_k: NonZeroUsize::MIN,
@@ -125,7 +125,7 @@ impl CubeStagedMicrokernelSettings {
     /// A box against a packed input its stages hold as it is stored, its planes decoding it as
     /// each fragment loads: `fragments` of the decoding instruction along `m`, `n` and `k` on each
     /// plane, each fragment as deep as the stage
-    /// ([`windowed`](PlaneFragmentMicrokernelSettings::windowed)), on `planes` (along `m` by along
+    /// ([`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed)), on `planes` (along `m` by along
     /// `n`), `pipelining` of its stages in flight. Each fragment of the rhs is decoded once a step and
     /// contracted against every fragment of the lhs along `m`.
     ///
@@ -138,9 +138,9 @@ impl CubeStagedMicrokernelSettings {
         pipelining: Pipelining,
     ) -> Self {
         Self {
-            plane: PlaneFragmentMicrokernelSettings {
+            plane: PlaneFragmentMatmulMicrokernelSettings {
                 along_m: NonZeroUsize::new(fragments.0).unwrap(),
-                ..PlaneFragmentMicrokernelSettings::windowed(fragments.1, fragments.2)
+                ..PlaneFragmentMatmulMicrokernelSettings::windowed(fragments.1, fragments.2)
             },
             planes: MatmulPlaneLayout::new(planes.0, planes.1),
             planes_along_k: NonZeroUsize::MIN,
@@ -178,7 +178,10 @@ impl CubeStagedMicrokernelSettings {
     }
 
     /// `plane` on each of `planes`, the default's other settings.
-    pub const fn boxed(plane: PlaneFragmentMicrokernelSettings, planes: MatmulPlaneLayout) -> Self {
+    pub const fn boxed(
+        plane: PlaneFragmentMatmulMicrokernelSettings,
+        planes: MatmulPlaneLayout,
+    ) -> Self {
         Self {
             plane,
             planes,
@@ -225,7 +228,7 @@ impl CubeStagedMicrokernelSettings {
 
 /// Nothing for one plane along `K`, a one-fragment scratch, both inputs staged, the swizzled stage
 /// layout or a stage of one step, so the settings that hold them keep their names.
-impl core::fmt::Display for CubeStagedMicrokernelSettings {
+impl core::fmt::Display for CubeStagedMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let named = |kept: bool, part: String| (!kept).then_some(part);
         let parts = [

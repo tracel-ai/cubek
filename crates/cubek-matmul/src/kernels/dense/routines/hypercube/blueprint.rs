@@ -3,7 +3,7 @@ use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::BlockScales;
@@ -19,12 +19,12 @@ pub(super) fn hypercube_blueprint(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
     item: &MatmulWorkItem,
-    microkernel: HypercubeStagedMicrokernel,
+    microkernel: HypercubeStagedMatmulMicrokernel,
     partitioning: MatmulPartitioning,
     block_scales: MatmulOperands<BlockScales>,
     storage: StageStorage,
     partials_start_bytes: u64,
-) -> MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage> {
+) -> MatmulBlueprint<HypercubeStagedMatmulMicrokernel, StageStorage> {
     let sum = problem.sum();
     let partials_start = ElemAlignment::at_start(partials_start_bytes, sum.size());
     let sum_ceiling = hw.vector_ceiling(sum);

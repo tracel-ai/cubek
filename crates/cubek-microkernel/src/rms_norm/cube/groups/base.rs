@@ -13,7 +13,7 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// sums nothing; a packed store's encoding meets through planes
 /// ([`RowStore::runs_on`](crate::row_store::RowStore::runs_on)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeGroupsRmsNormMicrokernel {
+pub struct UnitGroupRmsNormMicrokernel {
     /// Units sharing a row: the settings' target snapped to a power of two, grown to as many as
     /// keep each unit within [`HeldRowShape::MAX_LINES_PER_UNIT`] lines of the row at `width`, and
     /// no larger than the lines the row holds then, so no unit holds nothing while the others hold
@@ -69,12 +69,12 @@ impl GroupSum {
 
 /// How many units a row is shared by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeGroupsRmsNormMicrokernelSettings {
-    /// A target, not a demand ([`CubeGroupsRmsNormMicrokernel::units`]).
+pub struct UnitGroupRmsNormMicrokernelSettings {
+    /// A target, not a demand ([`UnitGroupRmsNormMicrokernel::units`]).
     pub units: NonZeroUsize,
 }
 
-impl CubeGroupsRmsNormMicrokernelSettings {
+impl UnitGroupRmsNormMicrokernelSettings {
     pub const DEFAULT: Self = Self::new(256);
 
     /// Groups of `units` units.
@@ -89,13 +89,13 @@ impl CubeGroupsRmsNormMicrokernelSettings {
     }
 }
 
-impl core::fmt::Display for CubeGroupsRmsNormMicrokernelSettings {
+impl core::fmt::Display for UnitGroupRmsNormMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "units={}", self.units)
     }
 }
 
-impl CubeGroupsRmsNormMicrokernel {
+impl UnitGroupRmsNormMicrokernel {
     /// How a unit's share of the row lies at the width the operands bind at.
     pub fn held_row(&self) -> HeldRowShape {
         HeldRowShape {
@@ -111,15 +111,15 @@ impl CubeGroupsRmsNormMicrokernel {
 }
 
 /// Its units.
-impl core::fmt::Display for CubeGroupsRmsNormMicrokernel {
+impl core::fmt::Display for UnitGroupRmsNormMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "units={}", self.units)
     }
 }
 
-impl Microkernel for CubeGroupsRmsNormMicrokernel {
+impl Microkernel for UnitGroupRmsNormMicrokernel {
     type WorkItem = RmsNormWorkItem;
-    type Settings = CubeGroupsRmsNormMicrokernelSettings;
+    type Settings = UnitGroupRmsNormMicrokernelSettings;
     type Operand = RmsNormOperand;
     type CubeSpace = ();
 

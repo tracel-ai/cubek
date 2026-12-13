@@ -1,7 +1,7 @@
 use super::stage_storage;
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{Q, S};
-use crate::matmul::plane::PlaneFragmentMicrokernel;
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Level, Region, Semiring, Space, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -83,7 +83,7 @@ impl ScoreWindows {
     pub fn share_window<ES: Float>(
         walk: &Walk,
         #[comptime] holder: ScoreHolder,
-        #[comptime] score: PlaneFragmentMicrokernel,
+        #[comptime] score: PlaneFragmentMatmulMicrokernel,
     ) -> ComptimeOption<Tile> {
         match holder {
             ScoreHolder::Fragments => ComptimeOption::new_Some(Tile::scratch::<ES>(

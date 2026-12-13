@@ -7,8 +7,8 @@ use crate::kernels::tiled::{
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMicrokernel, CubeStagedNeighbours,
-    CubeStagedWalk,
+    CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
+    CubeStagedNeighbours, CubeStagedWalk,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -24,7 +24,7 @@ pub struct CubeStagedConvRoutine;
 
 impl Routine for CubeStagedConvRoutine {
     type Problem = ConvProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedConvSettings;
     type Blueprint = CubeStagedConvBlueprint;
     type Partitioning = ConvPartitioning;
@@ -38,7 +38,7 @@ impl Routine for CubeStagedConvRoutine {
 
     /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's.
     fn vectorize(
-        _microkernel: &CubeStagedMicrokernel,
+        _microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -103,7 +103,7 @@ impl Routine for CubeStagedConvRoutine {
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();
-        let mut microkernel = CubeStagedMicrokernel::new(
+        let mut microkernel = CubeStagedMatmulMicrokernel::new(
             &settings.microkernel,
             plane,
             CubeStagedDepth::Steps,

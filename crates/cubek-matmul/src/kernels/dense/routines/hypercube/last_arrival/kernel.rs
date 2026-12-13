@@ -2,7 +2,7 @@ use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpa
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::hypercube::{
-    HypercubeStagedMicrokernel, hypercube_staged_last_arrival_microkernel,
+    HypercubeStagedMatmulMicrokernel, hypercube_staged_last_arrival_microkernel,
 };
 
 /// Every cube running its run of the line: for each tile the run touches, its part of the tile's
@@ -40,7 +40,7 @@ pub fn hypercube_last_arrival_matmul_kernel<
     slots: &mut TileTensor<'_>,
     arrivals: &[Atomic<u32>],
     partitioning: Partitioning,
-    #[comptime] microkernel: HypercubeStagedMicrokernel,
+    #[comptime] microkernel: HypercubeStagedMatmulMicrokernel,
     #[comptime] storage: StageStorage,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
 ) {

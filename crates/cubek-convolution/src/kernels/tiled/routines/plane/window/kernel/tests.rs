@@ -10,7 +10,9 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Level, Partitioning, Space};
 use cubecl::zspace::shape;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{
     MatmulDestination, MatmulDimensions, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows,
     MatmulWorkItem,
@@ -122,10 +124,10 @@ impl ScopeChecker for BoundedWindowScopeChecker {
         let hw = Hardware::from_client(client);
         let plane_width = plane_width(client);
         let shape = Self::shape_for_plane_width(plane_width);
-        let microkernel = UnitRegistersMicrokernel::best(
+        let microkernel = UnitRegistersMatmulMicrokernel::best(
             &hw,
             &Self::work_item(),
-            &UnitRegistersMicrokernelSettings {
+            &UnitRegistersMatmulMicrokernelSettings {
                 rows: NonZeroUsize::new(BLOCK_ROW_COUNT).expect("a row"),
                 columns: NonZeroUsize::new(BLOCK_COLUMN_COUNT).expect("a column"),
                 depth: NonZeroUsize::MIN,

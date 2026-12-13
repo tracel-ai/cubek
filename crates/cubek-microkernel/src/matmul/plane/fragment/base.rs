@@ -1,5 +1,5 @@
 use crate::matmul::plane::{
-    PlaneFragmentDepth, PlaneFragmentInstruction, PlaneFragmentMicrokernelSettings,
+    PlaneFragmentDepth, PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernelSettings,
     PlaneFragmentRowsAlong,
 };
 use crate::matmul::{
@@ -34,7 +34,7 @@ use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
 /// decodes into the lhs's element as each fragment loads (the tile DSL's lane runs); the
 /// fragments share the lhs the plane loads (`step_levels`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneFragmentMicrokernel {
+pub struct PlaneFragmentMatmulMicrokernel {
     /// What its fragments contract through.
     pub instruction: PlaneFragmentInstruction,
     /// The Step it hands the tile, opened on the sources its kernel opens the sum on: its whole
@@ -47,7 +47,7 @@ pub struct PlaneFragmentMicrokernel {
     /// The order its tiles of each operand are laid in: a col rhs's buffer order where the
     /// instruction's fragment loads `B` col-major, the order the product names otherwise.
     pub orders: MatmulOperands<BindingOrder>,
-    pub settings: PlaneFragmentMicrokernelSettings,
+    pub settings: PlaneFragmentMatmulMicrokernelSettings,
     /// The caller's dimensions its levels are stated along.
     pub dimensions: MatmulDimensions,
     /// The block-split space a packed rhs it reads straight from memory puts the product in:
@@ -59,7 +59,7 @@ pub struct PlaneFragmentMicrokernel {
     pub unit: PlaneUnit,
 }
 
-/// What one count of a [`PlaneFragmentMicrokernel`]'s settings stands for.
+/// What one count of a [`PlaneFragmentMatmulMicrokernel`]'s settings stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneUnit {
     /// The device's matrix unit for the product's elements, `m × n × k` along the caller's
@@ -75,7 +75,7 @@ pub enum PlaneUnit {
     Instruction,
 }
 
-/// How the tiles a [`PlaneFragmentMicrokernel`] reads state `K`.
+/// How the tiles a [`PlaneFragmentMatmulMicrokernel`] reads state `K`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneFragmentKStatement {
     /// Along the caller's `K` dimension: a float operand's, or a packed rhs read straight from
@@ -86,7 +86,7 @@ pub enum PlaneFragmentKStatement {
     Blocks,
 }
 
-impl PlaneFragmentMicrokernel {
+impl PlaneFragmentMatmulMicrokernel {
     /// The most rows a plane holds against a packed rhs: one fragment's, the decoding
     /// instruction's `m`, every row held whole.
     pub const MAX_PACKED_ROWS: usize = 16;
@@ -99,7 +99,7 @@ impl PlaneFragmentMicrokernel {
     /// What a packed item of no rows, or of more than [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS),
     /// is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the plane fragment holds from one row to `PlaneFragmentMicrokernel::MAX_PACKED_ROWS` against a packed rhs, the rows of one fragment",
+        why: "the plane fragment holds from one row to `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` against a packed rhs, the rows of one fragment",
     };
 
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of
@@ -199,12 +199,12 @@ impl PlaneFragmentMicrokernel {
     /// rhs's scales, and a unit's run of it, one of the four quads of `k` its fragment's units
     /// split, whole reads of the rhs. Only
     /// settings stating such a grid size one
-    /// ([`windowed`](PlaneFragmentMicrokernelSettings::windowed)), on a device offering the
+    /// ([`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed)), on a device offering the
     /// decoding instruction over the lhs's element.
     fn packed_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         space: MatmulBlocks,
     ) -> Vec<Self> {
         let decoding = Self::decoding_instruction(hw, item.elements.lhs, item.sum)
@@ -248,7 +248,7 @@ impl PlaneFragmentMicrokernel {
                     step: None,
                     cost: instruction.cost(&hw.target),
                     orders: instruction.orders(item.layouts),
-                    settings: PlaneFragmentMicrokernelSettings {
+                    settings: PlaneFragmentMatmulMicrokernelSettings {
                         along_n: NonZeroUsize::new(along_n)?,
                         ..settings
                     },
@@ -300,7 +300,7 @@ impl PlaneFragmentMicrokernel {
     pub(crate) fn decoding_plane(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         block: usize,
     ) -> Option<Self> {
         let values = item
@@ -321,7 +321,7 @@ impl PlaneFragmentMicrokernel {
     fn float_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
     ) -> impl Iterator<Item = Self> {
         let planes: Vec<Self> = match (settings.holder, settings.fragment_depth) {
             (ComputeScope::Plane, PlaneFragmentDepth::Instruction) => {
@@ -348,7 +348,7 @@ impl PlaneFragmentMicrokernel {
     pub(crate) fn stated_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
     ) -> Vec<Self> {
         if settings.holder == ComputeScope::MMA_PLANE_GROUP {
             return Self::wgmma(hw, item, settings)
@@ -407,7 +407,7 @@ impl PlaneFragmentMicrokernel {
         instruction: PlaneFragmentInstruction,
         unit: PlaneUnit,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
     ) -> Self {
         Self::over(
             instruction,
@@ -427,7 +427,7 @@ impl PlaneFragmentMicrokernel {
         cost: StepCost,
         unit: PlaneUnit,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
     ) -> Self {
         Self {
             instruction,
@@ -448,7 +448,7 @@ impl PlaneFragmentMicrokernel {
     fn unit_of(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         block: Option<usize>,
     ) -> Option<([usize; 3], [usize; 3])> {
         let [m, n, k] =
@@ -486,7 +486,7 @@ impl PlaneFragmentMicrokernel {
     pub(crate) fn unit_tile(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
     ) -> Option<[usize; 2]> {
         hw.plane_dim().ok()?;
         let ([m, n, _], [calls_m, calls_n, _]) = Self::unit_of(hw, item, settings, None)?;
@@ -503,7 +503,7 @@ impl PlaneFragmentMicrokernel {
     fn cut_by_the_tile(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         lhs: FragmentSource,
         rhs: FragmentSource,
         block: Option<usize>,
@@ -540,7 +540,7 @@ impl PlaneFragmentMicrokernel {
     /// tile picks the fragment API or the crate's own transport over plain values.
     fn tiles_cut(
         hw: &Hardware,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         tile: [usize; 2],
         elements: MmaConfig,
         lhs: FragmentSource,
@@ -606,7 +606,7 @@ impl PlaneFragmentMicrokernel {
     pub fn draining(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         step: ProductStep,
     ) -> Option<Self> {
         let (device, target) = (&hw.properties, &hw.target);
@@ -628,7 +628,7 @@ impl PlaneFragmentMicrokernel {
     pub fn rescaling(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         step: ProductStep,
     ) -> Option<Self> {
         let (device, target) = (&hw.properties, &hw.target);
@@ -650,7 +650,7 @@ impl PlaneFragmentMicrokernel {
     pub fn keeping(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         step: ProductStep,
     ) -> Option<Self> {
         let pick = Instruction::for_stage_accumulator(
@@ -673,7 +673,7 @@ impl PlaneFragmentMicrokernel {
     pub fn keeping_held_lhs(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         step: ProductStep,
     ) -> Option<Self> {
         let pick = Instruction::for_held_factor_accumulator(
@@ -694,7 +694,7 @@ impl PlaneFragmentMicrokernel {
     /// A plane holding `step`'s tile on the tile's `pick` for it, spending `cost`.
     fn holding(
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         step: ProductStep,
         pick: ShapedInstruction,
         cost: StepCost,
@@ -807,7 +807,7 @@ impl PlaneFragmentMicrokernel {
         let [(_, m), (_, n), (_, k)] = self.shape();
         let region = Self::base_region(hw, &elements, [m, n, k]);
         Some(Self {
-            settings: PlaneFragmentMicrokernelSettings {
+            settings: PlaneFragmentMatmulMicrokernelSettings {
                 along_m: Self::calls_cutting(
                     settings.along_m.get() * unit_m * calls_m,
                     &region,
@@ -846,7 +846,7 @@ impl PlaneFragmentMicrokernel {
     fn block_scaled_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         space: MatmulBlocks,
     ) -> Vec<Self> {
         let committed = hw.plane_dim().is_ok();
@@ -1337,11 +1337,11 @@ impl PlaneFragmentMicrokernel {
     /// `along_n` granules wide the form spans, and a stage of `depth` steps of `K` whose rows, each
     /// operand's, are one 32, 64 or 128-byte swizzle span, which the instruction's descriptors
     /// read. The cube walking it adds what only its fill decides
-    /// ([`CubeStagedMicrokernel::resolve`](crate::matmul::cube::CubeStagedMicrokernel::resolve)).
+    /// ([`CubeStagedMatmulMicrokernel::resolve`](crate::matmul::cube::CubeStagedMatmulMicrokernel::resolve)).
     fn wgmma(
         hw: &Hardware,
         item: &MatmulWorkItem,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
     ) -> Option<PlaneFragmentInstruction> {
         let (lhs, rhs, sum) = (item.elements.lhs, item.elements.rhs, item.sum);
         let config = hw
@@ -1372,9 +1372,9 @@ impl PlaneFragmentMicrokernel {
     }
 }
 
-impl Microkernel for PlaneFragmentMicrokernel {
+impl Microkernel for PlaneFragmentMatmulMicrokernel {
     type WorkItem = MatmulWorkItem;
-    type Settings = PlaneFragmentMicrokernelSettings;
+    type Settings = PlaneFragmentMatmulMicrokernelSettings;
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
@@ -1416,7 +1416,7 @@ impl Microkernel for PlaneFragmentMicrokernel {
     /// where the device commits to one plane width. Where the settings deal the tiles to
     /// plane groups, the plane group MMA alone, where it runs. Against a packed rhs, the planes
     /// that decode it as they load, at the grids
-    /// [`windowed`](PlaneFragmentMicrokernelSettings::windowed) names, narrowed until their columns
+    /// [`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed) names, narrowed until their columns
     /// close `n`.
     fn candidates(
         hw: &Hardware,
@@ -1477,13 +1477,13 @@ impl Microkernel for PlaneFragmentMicrokernel {
 }
 
 /// The instruction it contracts through, and the order it binds the rhs in.
-impl core::fmt::Display for PlaneFragmentMicrokernel {
+impl core::fmt::Display for PlaneFragmentMatmulMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} rhs={}", self.instruction, self.orders.rhs)
     }
 }
 
-impl MatmulMicrokernel for PlaneFragmentMicrokernel {
+impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
     /// The levels inside one plane's tile, which a routine states the rest of the partitioning
     /// around: the steps of `K` it walks through one stage, and below them the instructions the
     /// plane holds, a grid of fragments, one matrix instruction each.
@@ -1584,7 +1584,7 @@ mod tests {
     fn the_fragments_decode_under_blocks_a_whole_number_of_sixteen_long() {
         let serves = |block| {
             let (item, space) = against_blocks_of(block);
-            PlaneFragmentMicrokernel::serves(&item, &space)
+            PlaneFragmentMatmulMicrokernel::serves(&item, &space)
         };
         assert!(serves(16));
         assert!(serves(32));
@@ -1601,16 +1601,16 @@ mod tests {
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
             .with_store(QuantStore::PackedU32(1));
         let (item, space) = against(mxfp8, 32);
-        assert!(!PlaneFragmentMicrokernel::serves(&item, &space));
+        assert!(!PlaneFragmentMatmulMicrokernel::serves(&item, &space));
     }
 
     /// A plane over `instruction` at `settings`, its rows along `rows`.
     fn plane(
         instruction: PlaneFragmentInstruction,
-        settings: PlaneFragmentMicrokernelSettings,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
         rows: PlaneFragmentRowsAlong,
-    ) -> PlaneFragmentMicrokernel {
-        PlaneFragmentMicrokernel {
+    ) -> PlaneFragmentMatmulMicrokernel {
+        PlaneFragmentMatmulMicrokernel {
             instruction,
             step: None,
             cost: instruction.cost(&cubecl::ir::TargetProperties::default()),
@@ -1638,8 +1638,8 @@ mod tests {
             n: 8,
             k: 16,
         });
-        let stage_deep = PlaneFragmentMicrokernelSettings::windowed(2, 4);
-        let instruction_deep = PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
+        let stage_deep = PlaneFragmentMatmulMicrokernelSettings::windowed(2, 4);
+        let instruction_deep = PlaneFragmentMatmulMicrokernelSettings::grid(2, 2, 1);
         let (m, n) = (PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N);
 
         assert!(plane(mma, stage_deep, n).lays_its_rows());
@@ -1712,10 +1712,10 @@ mod tests {
                     reading: MatmulReading::AsStored,
                     sources: MatmulOperands::all(OperandSource::Direct),
                 };
-                let plane = PlaneFragmentMicrokernel::best(
+                let plane = PlaneFragmentMatmulMicrokernel::best(
                     &hw,
                     &item,
-                    &PlaneFragmentMicrokernelSettings::DEFAULT,
+                    &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
                 );
                 let Ok(plane) = plane else {
                     let values = FragmentSource::Values(input);
@@ -1798,11 +1798,11 @@ mod tests {
             sources: MatmulOperands::all(OperandSource::Direct),
         };
         assert_eq!(
-            PlaneFragmentMicrokernel::matrix_unit(&hw, f16, f16, f32),
+            PlaneFragmentMatmulMicrokernel::matrix_unit(&hw, f16, f16, f32),
             Some([16, 16, 16])
         );
-        let tiles = |settings: &PlaneFragmentMicrokernelSettings| -> Vec<_> {
-            PlaneFragmentMicrokernel::candidates(&hw, &item, settings)
+        let tiles = |settings: &PlaneFragmentMatmulMicrokernelSettings| -> Vec<_> {
+            PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, settings)
                 .map(|plane| {
                     let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
                     (
@@ -1813,11 +1813,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            tiles(&PlaneFragmentMicrokernelSettings::DEFAULT),
+            tiles(&PlaneFragmentMatmulMicrokernelSettings::DEFAULT),
             [((16, 16, 16), [64, 64, 16])]
         );
         assert_eq!(
-            tiles(&PlaneFragmentMicrokernelSettings::grid(1, 2, 2)),
+            tiles(&PlaneFragmentMatmulMicrokernelSettings::grid(1, 2, 2)),
             [((16, 16, 16), [16, 32, 32])]
         );
     }
@@ -1850,10 +1850,10 @@ mod tests {
             reading: MatmulReading::AsStored,
             sources: MatmulOperands::all(OperandSource::Direct),
         };
-        let mut plane = PlaneFragmentMicrokernel::candidates(
+        let mut plane = PlaneFragmentMatmulMicrokernel::candidates(
             &hw,
             &item,
-            &PlaneFragmentMicrokernelSettings::DEFAULT,
+            &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
         )
         .next()
         .expect("a plane candidate exists");

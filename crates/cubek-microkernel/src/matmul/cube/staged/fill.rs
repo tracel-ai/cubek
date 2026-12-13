@@ -1,5 +1,5 @@
-use crate::matmul::cube::{CubeStagedMicrokernel, MatmulCubeSpace};
-use crate::matmul::plane::{PlaneFragmentKStatement, PlaneFragmentMicrokernel};
+use crate::matmul::cube::{CubeStagedMatmulMicrokernel, MatmulCubeSpace};
+use crate::matmul::plane::{PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel};
 use crate::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulOperand, MatmulStage, MatmulWorkItem,
 };
@@ -96,7 +96,7 @@ pub enum CubeStagedFillingDecline {
 impl CubeStagedTmaDecline {
     /// Why the TMA engine cannot deliver the stages `microkernel` walks through the space
     /// `cube_space` of `item`'s product, over buffers as `buffers` states them, its stages held as
-    /// its instruction reads a landed one (`PlaneFragmentMicrokernel::landed_stage_storage`);
+    /// its instruction reads a landed one (`PlaneFragmentMatmulMicrokernel::landed_stage_storage`);
     /// `None` where it can. The weight's columns, `columns` of them, every role's, are laid in
     /// `laid`. Whether the device has the engine is the engine's own question
     /// ([`CopyEngine::runs_on`]).
@@ -104,7 +104,7 @@ impl CubeStagedTmaDecline {
         item: &MatmulWorkItem,
         buffers: &MatmulBuffers,
         cube_space: &MatmulCubeSpace,
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         (laid, columns): (ColumnRoles, usize),
     ) -> Option<Self> {
         let stage = &microkernel.stage(cube_space);
@@ -214,7 +214,7 @@ impl CubeStagedTmaDecline {
         buffers: &MatmulBuffers,
         stage: &MatmulStage,
         storage: &StageStorage,
-        microkernel: &PlaneFragmentMicrokernel,
+        microkernel: &PlaneFragmentMatmulMicrokernel,
     ) -> Option<Self> {
         let dimensions = stage.dimensions();
         let rows_of = |operand: MatmulOperand| -> Dimension {

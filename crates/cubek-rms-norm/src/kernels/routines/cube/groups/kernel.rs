@@ -4,7 +4,7 @@ use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::rms_norm::RmsNormScale;
 use cubek_microkernel::rms_norm::cube::{
-    CubeGroupsRmsNormMicrokernel, cube_groups_rms_norm_microkernel,
+    UnitGroupRmsNormMicrokernel, cube_groups_rms_norm_microkernel,
 };
 use cubek_microkernel::row_store::CubeStage;
 
@@ -16,7 +16,7 @@ pub fn cube_groups_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     out: &mut O::Arg<E>,
     epsilon: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
+    #[comptime] microkernel: UnitGroupRmsNormMicrokernel,
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
     #[define(E)] _element: ElemType,

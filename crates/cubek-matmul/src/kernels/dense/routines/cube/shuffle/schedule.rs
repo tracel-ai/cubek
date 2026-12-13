@@ -1,8 +1,10 @@
 use super::CubeShuffleMatmulRoutineSettings;
 use core::num::NonZeroUsize;
 use cubecl::tile::layout::Run;
-use cubek_microkernel::matmul::cube::{CubeShuffleMicrokernelSettings, CubeShufflePlaneSettings};
-use cubek_microkernel::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMicrokernelSettings};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernelSettings, CubeShufflePlaneSettings,
+};
+use cubek_microkernel::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings};
 
 /// How the cube shuffle schedules the loading of a packed rhs whose `K` its planes split: who
 /// reads which of the data, and when, at each level of the machine, finest first.
@@ -133,12 +135,12 @@ impl LoadingSchedule {
 
     /// The routine settings that run this schedule.
     pub const fn settings(self) -> CubeShuffleMatmulRoutineSettings {
-        let plane = PlaneShuffleMicrokernelSettings {
+        let plane = PlaneShuffleMatmulMicrokernelSettings {
             k_split: self.units_along_k,
-            ..PlaneShuffleMicrokernelSettings::stepping(self.columns.get(), None)
+            ..PlaneShuffleMatmulMicrokernelSettings::stepping(self.columns.get(), None)
         };
         CubeShuffleMatmulRoutineSettings {
-            microkernel: CubeShuffleMicrokernelSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings {
                 plane: CubeShufflePlaneSettings::Shuffle(plane),
                 planes_along_k: self.planes,
                 by_block: self.by_block,

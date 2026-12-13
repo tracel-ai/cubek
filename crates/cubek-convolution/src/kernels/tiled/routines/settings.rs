@@ -3,9 +3,9 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{Microkernel, StageLayout};
@@ -35,7 +35,7 @@ impl CubeStagedConvVectors {
 /// and the columns, and the ring; the rest are the convolution's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedConvSettings {
-    pub microkernel: CubeStagedMicrokernelSettings,
+    pub microkernel: CubeStagedMatmulMicrokernelSettings,
     /// Rows of the instruction: the largest the device offers of exactly this many.
     pub rows: NonZeroUsize,
     /// Planes a cube holds along the across dimension, each a row group of its own over the one
@@ -67,11 +67,11 @@ impl CubeStagedConvSettings {
     /// On a count of zero, against the assumption.
     pub const fn new(
         rows: usize,
-        fragments: PlaneFragmentMicrokernelSettings,
+        fragments: PlaneFragmentMatmulMicrokernelSettings,
         planes: MatmulPlaneLayout,
     ) -> Self {
         Self {
-            microkernel: CubeStagedMicrokernelSettings::boxed(fragments, planes),
+            microkernel: CubeStagedMatmulMicrokernelSettings::boxed(fragments, planes),
             rows: NonZeroUsize::new(rows).expect("an instruction has a row"),
             across: NonZeroUsize::MIN,
             stage_steps: Self::STAGE_STEPS,
@@ -138,13 +138,14 @@ impl CubeStagedConvSettings {
         &self,
         hw: &Hardware,
         problem: &ConvProblem,
-    ) -> Result<PlaneFragmentMicrokernel, Decline> {
+    ) -> Result<PlaneFragmentMatmulMicrokernel, Decline> {
         let grid = self.microkernel.plane;
         if grid.holder != ComputeScope::Plane {
             return Err(ConvDecline::WgmmaUnserved.into());
         }
         let work_item = problem.work_item();
-        let mut candidates = PlaneFragmentMicrokernel::candidates(hw, &work_item, &grid).peekable();
+        let mut candidates =
+            PlaneFragmentMatmulMicrokernel::candidates(hw, &work_item, &grid).peekable();
         if candidates.peek().is_none() {
             return Err(ConvDecline::InstructionUnoffered.into());
         }

@@ -176,12 +176,12 @@ impl Nvfp4OutputLayout {
 /// quantizing the result directly to packed NVFP4 (`e2m1` nibbles + `ue4m3` block scales) in
 /// registers, without writing an intermediate float tensor to global memory.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeRegionSwigluNvfp4Microkernel {
+pub struct CubeRegionNvfp4SwigluMicrokernel {
     #[cube(comptime)]
     element: ElemType,
 }
 
-impl CubeRegionSwigluNvfp4Microkernel {
+impl CubeRegionNvfp4SwigluMicrokernel {
     /// Gating and NVFP4-quantizing a shared-memory Region holding `element`.
     ///
     /// # Guarantees
@@ -193,7 +193,7 @@ impl CubeRegionSwigluNvfp4Microkernel {
 }
 
 #[cube]
-impl CubeRegionSwigluNvfp4Microkernel {
+impl CubeRegionNvfp4SwigluMicrokernel {
     /// Gate `gate` and `up` over the cube's `[bounds.box_rows, bounds.box_cols]` Region at
     /// `(bounds.row_origin, bounds.col_origin)` and write packed NVFP4 words and packed `ue4m3`
     /// block-scale words directly to global memory.

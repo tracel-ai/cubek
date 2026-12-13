@@ -8,7 +8,7 @@ use crate::attention_backward::key_gradient::plane::{
 use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
-use crate::matmul::plane::PlaneFragmentMicrokernel;
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::{Level, Levels, Partitioning};
@@ -29,7 +29,7 @@ pub struct HypercubeKeyGradientMicrokernel {
     pub cube: CubeKeyGradientMicrokernel,
     /// The query gradient's fragments: a stage's queries by the whole head dim, walking the
     /// plane's keys.
-    pub query_gradient: PlaneFragmentMicrokernel,
+    pub query_gradient: PlaneFragmentMatmulMicrokernel,
     pub settings: HypercubeKeyGradientMicrokernelSettings,
 }
 

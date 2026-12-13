@@ -18,8 +18,8 @@ use cubek_matmul::kernels::{
     MATMUL_PACKED_WALK_PAST_K, MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine,
     PlaneShuffleMatmulRoutineSettings, RowGroups,
 };
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
-use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulMicrokernel, MatmulOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -207,7 +207,7 @@ fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+        |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
         |why| *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED,
     );
 }
@@ -226,7 +226,7 @@ fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+        |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
         |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     );
 }
@@ -245,7 +245,7 @@ fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+        |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
         capped_launch_declines,
     );
 }
@@ -263,7 +263,7 @@ fn cube_staged_row_groups_read_their_slabs_row_scales() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+        |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
         over_stack_of(
             PackedFormat::Nvfp4RowFactoredWide,
             staged_row_group_declines,
@@ -387,7 +387,7 @@ fn plane_shuffle_routed_batches_read_their_slabs_scales() {
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &routed_products(format)),
-            |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+            |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
             capped_launch_declines,
         );
     }
@@ -437,7 +437,7 @@ fn cube_staged_routed_batches_read_their_slabs_scales() {
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &routed_products(format)),
-            |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+            |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
             over_stack_of(format, staged_routed_declines),
         );
     }
@@ -729,7 +729,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group() {
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+        |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
         |_| false,
     );
 }
@@ -755,7 +755,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+        |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
         |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     );
 }
@@ -784,7 +784,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &products),
-            |why| *why == microkernel_declines::<PlaneShuffleMicrokernel>(),
+            |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
             capped_launch_declines,
         );
     }
@@ -806,7 +806,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &products),
-            |why| *why == microkernel_declines::<CubeStagedMicrokernel>(),
+            |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
             over_stack_of(format, staged_row_group_declines),
         );
     }

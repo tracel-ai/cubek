@@ -1,6 +1,6 @@
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{B, D, DV, G, KV, Q, S};
-use crate::matmul::plane::PlaneFragmentMicrokernel;
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{StageOrder, StageStorage};
 
@@ -13,7 +13,7 @@ use cubecl::tile::{StageOrder, StageStorage};
 /// each row at its own address, so its stages lie in tiles of the instruction's depth along every
 /// dimension, each row's chunks swizzled over the banks. A plane reading through windows loads cmma
 /// fragments, which read a tile off a pointer and a stride, so row-major.
-pub fn stage_storage(holder: ScoreHolder, score: PlaneFragmentMicrokernel) -> StageStorage {
+pub fn stage_storage(holder: ScoreHolder, score: PlaneFragmentMatmulMicrokernel) -> StageStorage {
     match holder {
         ScoreHolder::Fragments => {
             let [_, _, (_, depth)] = score.instruction.shape();

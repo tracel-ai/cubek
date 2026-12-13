@@ -6,7 +6,7 @@ use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::space::PlaneOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, Space, StageStorage};
-use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
@@ -72,7 +72,7 @@ impl ConvPartitioning {
     /// global memory in one leaf. Nothing is staged: the box a unit owns is what it reads for.
     pub fn unit_registers(
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         blocks_per_plane: usize,
         order: PlaneOrder,
     ) -> Self {
@@ -257,7 +257,7 @@ fn coverage_of(block: &ConvBlock, problem: &ConvProblem) -> ConvCoverage {
 /// `blocks_per_plane` of them along the columns in turns.
 fn placed_in_registers(
     problem: &ConvProblem,
-    microkernel: &UnitRegistersMicrokernel,
+    microkernel: &UnitRegistersMatmulMicrokernel,
     blocks_per_plane: usize,
     order: PlaneOrder,
 ) -> ConvPartitioning {

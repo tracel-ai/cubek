@@ -1,4 +1,4 @@
-use crate::matmul::plane::PlaneShuffleMicrokernel;
+use crate::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
     MatmulRows, MatmulWorkItem,
@@ -21,8 +21,8 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// with a line of the lhs into each cell, and a row rhs, or one lined along neither dimension,
 /// along `N`, lined with the output's cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitRegistersMicrokernel {
-    pub settings: UnitRegistersMicrokernelSettings,
+pub struct UnitRegistersMatmulMicrokernel {
+    pub settings: UnitRegistersMatmulMicrokernelSettings,
     /// The block's rows: the settings', or every row of a work item that holds them whole.
     pub rows: usize,
     /// The order each operand is read in.
@@ -33,14 +33,14 @@ pub struct UnitRegistersMicrokernel {
 
 /// The size of the block a unit owns, and how deep one step of its walk reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitRegistersMicrokernelSettings {
+pub struct UnitRegistersMatmulMicrokernelSettings {
     /// The block's rows, where its work item tiles them.
     pub rows: NonZeroUsize,
     pub columns: NonZeroUsize,
     pub depth: NonZeroUsize,
 }
 
-impl UnitRegistersMicrokernelSettings {
+impl UnitRegistersMatmulMicrokernelSettings {
     pub const DEFAULT: Self = Self {
         rows: NonZeroUsize::new(4).unwrap(),
         columns: NonZeroUsize::new(4).unwrap(),
@@ -48,20 +48,20 @@ impl UnitRegistersMicrokernelSettings {
     };
 }
 
-impl core::fmt::Display for UnitRegistersMicrokernelSettings {
+impl core::fmt::Display for UnitRegistersMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "block={}x{}x{}", self.rows, self.columns, self.depth)
     }
 }
 
-impl UnitRegistersMicrokernel {
+impl UnitRegistersMatmulMicrokernel {
     /// The most rows a block holds where it holds every row whole: the plane shuffle's, so the
     /// few-rows autotune's row bound is one number for both.
-    const MAX_WHOLE_ROWS: usize = PlaneShuffleMicrokernel::MAX_ROWS;
+    const MAX_WHOLE_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
 
     /// What a work item holding no rows, or more than a block holds whole, is declined with.
     pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the unit microkernel holds from one to `PlaneShuffleMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs",
+        why: "the unit microkernel holds from one to `PlaneShuffleMatmulMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs",
     };
 
     /// 32-bit registers one unit keeps its block in: its accumulator, and one step's rows of the
@@ -144,16 +144,16 @@ impl UnitRegistersMicrokernel {
 }
 
 /// Its block, and the order it reads the rhs in.
-impl core::fmt::Display for UnitRegistersMicrokernel {
+impl core::fmt::Display for UnitRegistersMatmulMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let [rows, columns, depth] = self.extents();
         write!(f, "block={rows}x{columns}x{depth} rhs={}", self.orders.rhs)
     }
 }
 
-impl Microkernel for UnitRegistersMicrokernel {
+impl Microkernel for UnitRegistersMatmulMicrokernel {
     type WorkItem = MatmulWorkItem;
-    type Settings = UnitRegistersMicrokernelSettings;
+    type Settings = UnitRegistersMatmulMicrokernelSettings;
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
@@ -252,7 +252,7 @@ impl Microkernel for UnitRegistersMicrokernel {
     }
 }
 
-impl MatmulMicrokernel for UnitRegistersMicrokernel {
+impl MatmulMicrokernel for UnitRegistersMatmulMicrokernel {
     /// The levels inside one unit's block, which a routine states the rest of the partitioning
     /// around: one step of the block, walked through all of `K`.
     fn tiling(&self) -> Levels {

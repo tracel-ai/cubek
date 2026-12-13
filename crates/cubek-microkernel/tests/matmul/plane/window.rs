@@ -6,7 +6,9 @@ use crate::launch::matmul::{MatmulElements, MatmulLaunch, PlaneWindowLaunch, Pla
 use crate::matmul::{F16, F32, HostMatmul};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{HostData, ScopeChecker, Written};
@@ -15,7 +17,7 @@ use cubek_test_utils::{HostData, ScopeChecker, Written};
 #[derive(Debug, Clone, Copy)]
 struct WindowCase {
     elements: MatmulElements,
-    settings: UnitRegistersMicrokernelSettings,
+    settings: UnitRegistersMatmulMicrokernelSettings,
     blocks: usize,
     units: u32,
     depth: usize,
@@ -42,7 +44,7 @@ impl PlaneWindow {
     /// Every setting the device lists, for `f16` and `f32` inputs summed in `f32`, three blocks
     /// dealt to two units and one to one, over a depth of seven.
     fn every_case(&self) -> Vec<WindowCase> {
-        UnitRegistersMicrokernel::settings(&self.hw)
+        UnitRegistersMatmulMicrokernel::settings(&self.hw)
             .into_iter()
             .flat_map(|settings| {
                 [F16, F32].into_iter().flat_map(move |input| {

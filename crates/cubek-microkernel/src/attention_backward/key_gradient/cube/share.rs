@@ -1,7 +1,7 @@
 use crate::attention::{D, DV, Q, S};
 use crate::attention_backward::{ScoreWindows, scale_rows};
 use crate::matmul::MatmulOperands;
-use crate::matmul::plane::{PlaneFragmentMicrokernel, plane_fragment_microkernel};
+use crate::matmul::plane::{PlaneFragmentMatmulMicrokernel, plane_fragment_microkernel};
 use cubecl::tile::kind::PlanesOutput;
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Level, Region, Scratch, Semiring, Tile};
@@ -22,7 +22,7 @@ pub struct QueryGradientShare {
     /// The product's fragments: a stage's queries by the whole head dim, walking the plane's keys;
     /// or, by rows, a plane's rows of them, walking the cube's keys.
     #[cube(comptime)]
-    pub product: PlaneFragmentMicrokernel,
+    pub product: PlaneFragmentMatmulMicrokernel,
 }
 
 /// One stage's share, its planes' products met in shared memory where they split the stage's keys,
@@ -32,7 +32,7 @@ pub struct StageQueryGradientShare<EA: Float> {
     sum: Tile,
     output: PlanesOutput<EA>,
     #[cube(comptime)]
-    product: PlaneFragmentMicrokernel,
+    product: PlaneFragmentMatmulMicrokernel,
 }
 
 #[cube]

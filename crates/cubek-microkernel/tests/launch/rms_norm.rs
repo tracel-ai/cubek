@@ -9,8 +9,9 @@ use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::rms_norm::cube::{
-    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings, CubeRmsNormMicrokernel,
-    CubeRmsNormMicrokernelSettings, cube_groups_rms_norm_microkernel, cube_rms_norm_microkernel,
+    CubeRmsNormMicrokernel, CubeRmsNormMicrokernelSettings, UnitGroupRmsNormMicrokernel,
+    UnitGroupRmsNormMicrokernelSettings, cube_groups_rms_norm_microkernel,
+    cube_rms_norm_microkernel,
 };
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings, plane_rms_norm_microkernel,
@@ -27,7 +28,7 @@ use super::RowBatch;
 pub enum RmsNormSettings {
     Plane(PlaneRmsNormMicrokernelSettings),
     Cube(CubeRmsNormMicrokernelSettings),
-    CubeGroups(CubeGroupsRmsNormMicrokernelSettings),
+    CubeGroups(UnitGroupRmsNormMicrokernelSettings),
 }
 
 /// The microkernel a device picks for [`RmsNormSettings`].
@@ -35,7 +36,7 @@ pub enum RmsNormSettings {
 pub enum RmsNormMicrokernel {
     Plane(PlaneRmsNormMicrokernel),
     Cube(CubeRmsNormMicrokernel),
-    CubeGroups(CubeGroupsRmsNormMicrokernel),
+    CubeGroups(UnitGroupRmsNormMicrokernel),
 }
 
 /// An RMS norm microkernel ready to launch over `rows` rows.
@@ -72,7 +73,7 @@ impl RmsNormLaunch {
                 RmsNormMicrokernel::Cube(CubeRmsNormMicrokernel::best(hw, &item, settings)?)
             }
             RmsNormSettings::CubeGroups(settings) => RmsNormMicrokernel::CubeGroups(
-                CubeGroupsRmsNormMicrokernel::best(hw, &item, settings)?,
+                UnitGroupRmsNormMicrokernel::best(hw, &item, settings)?,
             ),
         };
         Ok(Self {
@@ -267,7 +268,7 @@ fn cube_groups_rms_norm_kernel<E: Float, N: Size>(
     out: &mut TileTensor<'_>,
     epsilon: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
+    #[comptime] microkernel: UnitGroupRmsNormMicrokernel,
     #[define(E)] _element: ElemType,
 ) {
     let (x, w, o) = (

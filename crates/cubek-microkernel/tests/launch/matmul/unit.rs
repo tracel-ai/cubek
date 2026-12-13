@@ -7,7 +7,8 @@ use cubecl::tile::space::{ComputeScope, UnitCube};
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::unit::{
-    UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings, unit_registers_microkernel,
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+    unit_registers_microkernel,
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{M, N};
@@ -22,7 +23,7 @@ use crate::launch::Lines;
 /// its operands `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct UnitRegistersLaunch {
-    pub microkernel: UnitRegistersMicrokernel,
+    pub microkernel: UnitRegistersMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     one_cube: OneCube,
@@ -35,11 +36,12 @@ impl UnitRegistersLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &UnitRegistersMicrokernelSettings,
+        settings: &UnitRegistersMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
-        let microkernel = UnitRegistersMicrokernel::best(hw, &elements.work_item(), settings)?;
+        let microkernel =
+            UnitRegistersMatmulMicrokernel::best(hw, &elements.work_item(), settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
@@ -111,7 +113,7 @@ fn unit_registers_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitRegistersMicrokernel,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);

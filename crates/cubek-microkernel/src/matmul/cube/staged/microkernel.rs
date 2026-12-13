@@ -37,7 +37,7 @@ pub struct CubeStagedWalk {
     /// The dimension the contraction sums its inputs along, which their stages are laid out by.
     pub contracted: Dimension,
     /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
-    /// in it ([`CubeStagedMicrokernel::room`](super::CubeStagedMicrokernel::room)).
+    /// in it ([`CubeStagedMatmulMicrokernel::room`](super::CubeStagedMatmulMicrokernel::room)).
     pub room: RingRoom,
 }
 

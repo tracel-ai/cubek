@@ -3,7 +3,9 @@ use crate::attention::{D, DV, G, Q, S};
 use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
-use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
+use crate::matmul::plane::{
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+};
 use crate::matmul::{MatmulDim, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
@@ -32,15 +34,15 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 pub struct PlaneKeyGradientMicrokernel {
     pub settings: PlaneKeyGradientMicrokernelSettings,
     /// The score's fragments: its keys by a stage's queries, walking the whole head dim.
-    pub score: PlaneFragmentMicrokernel,
+    pub score: PlaneFragmentMatmulMicrokernel,
     /// The fragments of the gradient against the probabilities: the score's grid, walking the
     /// whole value dim.
-    pub score_gradient: PlaneFragmentMicrokernel,
+    pub score_gradient: PlaneFragmentMatmulMicrokernel,
     /// The values' gradient's fragments: its keys by the whole value dim, walking a stage's
     /// queries.
-    pub value_gradient: PlaneFragmentMicrokernel,
+    pub value_gradient: PlaneFragmentMatmulMicrokernel,
     /// The keys' gradient's fragments: its keys by the whole head dim, walking a stage's queries.
-    pub key_gradient: PlaneFragmentMicrokernel,
+    pub key_gradient: PlaneFragmentMatmulMicrokernel,
 }
 
 /// The instructions a plane's tile holds along the keys and along a stage of queries, how much of
@@ -190,16 +192,16 @@ impl PlaneKeyGradientMicrokernel {
         item: &AttentionBackwardWorkItem,
         settings: PlaneKeyGradientMicrokernelSettings,
     ) -> Option<Self> {
-        let grid = PlaneFragmentMicrokernelSettings {
+        let grid = PlaneFragmentMatmulMicrokernelSettings {
             along_m: settings.seq_kv,
             along_n: settings.seq_q,
-            ..PlaneFragmentMicrokernelSettings::DEFAULT
+            ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
         };
         let (score_item, gradient_item) = (item.score(S), item.score_gradient(S));
         let value_item = item.value_gradient(item.element);
         let key_item = item.key_gradient(item.element);
         let (head, value) = (item.head_dim, item.val_dim);
-        let [keys, queries] = PlaneFragmentMicrokernel::unit_tile(hw, &score_item, &grid)?;
+        let [keys, queries] = PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)?;
         let (score_tile, gradient_tile) = ([keys, queries, head], [keys, queries, value]);
         let (value_tile, key_tile) = ([keys, value, queries], [keys, head, queries]);
         let holder = settings.score;
@@ -234,16 +236,16 @@ impl PlaneKeyGradientMicrokernel {
     /// fragments, which a plane's tile alone does not say.
     pub(crate) fn beside(
         hw: &Hardware,
-        score: PlaneFragmentMicrokernel,
+        score: PlaneFragmentMatmulMicrokernel,
         product: &MatmulWorkItem,
         (along_m, along_n, depth): (NonZeroUsize, NonZeroUsize, NonZeroUsize),
-    ) -> PlaneFragmentMicrokernel {
-        PlaneFragmentMicrokernel {
+    ) -> PlaneFragmentMatmulMicrokernel {
+        PlaneFragmentMatmulMicrokernel {
             instruction: score.instruction,
             step: None,
             cost: score.instruction.cost(&hw.target),
             orders: score.instruction.orders(product.layouts),
-            settings: PlaneFragmentMicrokernelSettings {
+            settings: PlaneFragmentMatmulMicrokernelSettings {
                 along_m,
                 along_n,
                 depth,

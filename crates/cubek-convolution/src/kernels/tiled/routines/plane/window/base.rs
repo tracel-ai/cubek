@@ -14,7 +14,9 @@ use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -57,7 +59,7 @@ impl PlaneWindowConvRoutine {
     fn plane_deal(
         hw: &Hardware,
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         blocks: usize,
         planes: MatmulPlaneLayout,
     ) -> PlaneDeal {
@@ -82,7 +84,7 @@ impl PlaneWindowConvRoutine {
     /// that runs along them too.
     fn vectorization(
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         partitioning: &ConvPartitioning,
     ) -> Vectorization<MatmulOperand> {
         let mut vectorization = Vectorization::new();
@@ -144,7 +146,7 @@ impl PlaneWindowConvRoutine {
 
 impl Routine for PlaneWindowConvRoutine {
     type Problem = ConvProblem;
-    type Microkernel = UnitRegistersMicrokernel;
+    type Microkernel = UnitRegistersMatmulMicrokernel;
     type Settings = PlaneWindowConvSettings;
     type Blueprint = PlaneWindowConvBlueprint;
     type Partitioning = ConvPartitioning;
@@ -168,7 +170,7 @@ impl Routine for PlaneWindowConvRoutine {
     /// The runs the input and the rhs are read in along their contiguous axes: the rest of a
     /// block's accesses depend on the problem, which [`Self::vectorization`] states.
     fn vectorize(
-        _: &UnitRegistersMicrokernel,
+        _: &UnitRegistersMatmulMicrokernel,
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -211,7 +213,7 @@ impl Routine for PlaneWindowConvRoutine {
         let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
         let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
         let block = UnitRegistersMatmulRoutineSettings {
-            microkernel: UnitRegistersMicrokernelSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
                 rows: along(rows),
                 columns: along(columns),
                 depth: along(BlockDepth::of(hw).size(hw, problem)),
@@ -221,7 +223,7 @@ impl Routine for PlaneWindowConvRoutine {
             cube_order: settings.cube_order,
         };
         let microkernel =
-            UnitRegistersMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
+            UnitRegistersMatmulMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
         let dimensions = roles.dimensions();
         let planes = settings.planes;
         let plane_width = UnitRegistersMatmulRoutine::plane_width(hw, planes.count());

@@ -1,7 +1,7 @@
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
 };
-use crate::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
@@ -22,9 +22,9 @@ use cubek_std::microkernel::{
 pub struct UnitAttentionMicrokernel {
     pub settings: UnitAttentionMicrokernelSettings,
     /// The score's block: rows by a step's keys, the whole head dim deep.
-    pub score: UnitRegistersMicrokernel,
+    pub score: UnitRegistersMatmulMicrokernel,
     /// The value's block: rows by the whole value dim, a step's keys deep.
-    pub value: UnitRegistersMicrokernel,
+    pub value: UnitRegistersMatmulMicrokernel,
 }
 
 /// The query rows a unit owns, and the keys one step of its walk scores.
@@ -146,18 +146,18 @@ impl Microkernel for UnitAttentionMicrokernel {
             .zip(NonZeroUsize::new(item.val_dim))
             .filter(|_| item.in_one_element());
         let multiplications = dims.and_then(|(head, value)| {
-            let score = UnitRegistersMicrokernelSettings {
+            let score = UnitRegistersMatmulMicrokernelSettings {
                 rows: settings.seq_q,
                 columns: settings.seq_kv,
                 depth: head,
             };
-            let value = UnitRegistersMicrokernelSettings {
+            let value = UnitRegistersMatmulMicrokernelSettings {
                 rows: settings.seq_q,
                 columns: value,
                 depth: settings.seq_kv,
             };
-            let score = UnitRegistersMicrokernel::best(hw, &Self::score_item(item), &score);
-            let value = UnitRegistersMicrokernel::best(hw, &Self::value_item(item), &value);
+            let score = UnitRegistersMatmulMicrokernel::best(hw, &Self::score_item(item), &score);
+            let value = UnitRegistersMatmulMicrokernel::best(hw, &Self::value_item(item), &value);
             score.ok().zip(value.ok())
         });
         multiplications

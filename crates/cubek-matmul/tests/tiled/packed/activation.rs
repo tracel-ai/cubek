@@ -94,7 +94,7 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
 /// runs: every packed setting of the plane shuffle. A `q8` activation against a `q4` weight is lined
 /// at the eight values a step of the weight serves, two words of the activation; a `q4`
 /// activation's word of eight against a `q8` weight's step of four is declined
-/// ([`PlaneShuffleMicrokernel::PACKED_LHS_READ_PAST_RHS`](cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel::PACKED_LHS_READ_PAST_RHS)):
+/// ([`PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS`](cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS)):
 /// on an RTX PRO 6000 it once panicked compiling every setting.
 #[test]
 fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
