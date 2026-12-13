@@ -173,7 +173,9 @@ impl CubeStagedGatedProductRoutine {
                         output,
                         microkernel,
                     },
-                    _ => unreachable!("sink_matches and the bound were checked above"),
+                    _ => unreachable!(
+                        "sink_matches was checked and the NVFP4 sink output built above"
+                    ),
                 };
                 GatedSwigluOperand {
                     sink,
