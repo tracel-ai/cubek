@@ -35,7 +35,9 @@ pub fn cube_staged_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
     let out = out.tile_mut(&partitioning);
     let bias = bias.map(|bias| bias_tile::<EO>(bias, &partitioning, bias_dimensions));
 
-    // No barrier between boxes: each box's first stage refill synchronizes the cube.
+    // No barrier between boxes: a box's ring meets the cube before its first fill, and the only
+    // write before that meeting arms a barrier pair whose bytes are never freed, so no slot or
+    // scratch of the box before, which take the freed stage bytes, lies in them.
     for cube in &partitioning {
         walk.runtime().matmul::<EA, Tile>(
             cube.walk(),
