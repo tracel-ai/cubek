@@ -123,10 +123,11 @@ impl HypercubeUnstagedAttentionMicrokernel {
     }
 }
 
-/// Its plane, then what of its cube is not a plane of one head.
+/// Its plane, then what of its cube is not a plane of one head, and the steps a page holds where
+/// it walks pages.
 impl core::fmt::Display for HypercubeUnstagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}{}", self.cube.plane(), self.cube.layout())
+        write_listed(&self.cube, f)
     }
 }
 
@@ -183,5 +184,18 @@ impl AttentionMicrokernel for HypercubeUnstagedAttentionMicrokernel {
     /// Its cube's.
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
         self.cube.served(item)
+    }
+}
+
+/// `cube`'s plane, what of it is not a plane of one head, and the steps a page holds where it
+/// walks pages.
+fn write_listed(
+    cube: &CubeUnstagedAttentionMicrokernel,
+    f: &mut core::fmt::Formatter<'_>,
+) -> core::fmt::Result {
+    write!(f, "{}{}", cube.plane(), cube.layout())?;
+    match cube.page_steps() {
+        Some(steps) => write!(f, " page_steps={steps}"),
+        None => Ok(()),
     }
 }
