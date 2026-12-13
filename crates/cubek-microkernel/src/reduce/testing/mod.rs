@@ -35,7 +35,7 @@ pub use cube_columns::CubeColumnsMicrokernelLauncher;
 pub use cube_line::CubeLineMicrokernelLauncher;
 pub use cube_partial::CubePartialMicrokernelLauncher;
 pub use cube_staged::CubeStagedMicrokernelLauncher;
-pub use cube_strided::CubeStridedMicrokernelLauncher;
+pub use cube_strided::{CubeStridedMicrokernelLauncher, CubeStridedOverhangMicrokernelLauncher};
 pub use host::{F32, HostReduce, ReduceCase, RowShare};
 pub use hypercube_atomic::HypercubeAtomicMicrokernelLauncher;
 pub use hypercube_last_arrival::HypercubeLastArrivalMicrokernelLauncher;

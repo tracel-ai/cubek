@@ -264,7 +264,9 @@ fn staged_partial<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
 
 #[cfg(test)]
 mod tests {
-    use crate::reduce::testing::CubeStridedMicrokernelLauncher;
+    use crate::reduce::testing::{
+        CubeStridedMicrokernelLauncher, CubeStridedOverhangMicrokernelLauncher,
+    };
 
     /// The cube's read into a carrier, rows 300 values long along the reduced dimension, four values a
     /// line.
@@ -277,5 +279,37 @@ mod tests {
     mod strided_across_300_long_four_wide {
         use super::*;
         every_operation!(CubeStridedMicrokernelLauncher::new(4), Across, 300, 4);
+    }
+
+    /// Rows 10 values long along the reduced dimension, a value a line, laid in three parts and
+    /// read as one window: the window runs past the row's end.
+    mod along_an_overhanging_window {
+        use super::*;
+
+        const MICROKERNEL: CubeStridedOverhangMicrokernelLauncher =
+            CubeStridedOverhangMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Along, 10, 1);
+
+        /// Rows 2 values long, shorter than a top 3, the window a value past them: the slot no
+        /// value fills keeps the identity's index.
+        mod shorter_than_k {
+            use super::*;
+            reduce_tests!(MICROKERNEL, Along, 2, 1, Plain, [
+                top_3: ReduceOperation::TopK { k: 3 },
+                arg_top_3: ReduceOperation::ArgTopK { k: 3 },
+            ]);
+        }
+    }
+
+    /// Rows 10 values long across the reduced dimension, each lane its own row, laid in three
+    /// parts and read as one window.
+    mod across_an_overhanging_window {
+        use super::*;
+
+        const MICROKERNEL: CubeStridedOverhangMicrokernelLauncher =
+            CubeStridedOverhangMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Across, 10, 4);
     }
 }
