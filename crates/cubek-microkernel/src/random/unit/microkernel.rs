@@ -1,5 +1,4 @@
-use super::base::UnitRandomMicrokernel;
-use crate::random::{Distribution, DrawnLines, PrngState, Seeds};
+use crate::random::{Distribution, PrngState, Seeds, TranscendentalForm};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -8,22 +7,20 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[cube]
 pub fn unit_random_microkernel<D: Distribution, E: Numeric, N: Size>(
     out: &mut Tile,
-    args: &D::Args,
+    args: &D,
     seeds: &Seeds,
-    #[comptime] microkernel: UnitRandomMicrokernel,
+    #[comptime] form: TranscendentalForm,
 ) {
     let mut state = PrngState::<N>::seeded(ABSOLUTE_POS, seeds);
-    let params = D::params::<N>(args);
-    let draws = out.flat::<E, N>().shape() / comptime!(D::LINES_PER_DRAW);
-    let lines = DrawnLines::new(0, 1);
+    let params = D::params::<E, N>(args);
+    let lines_per_draw = D::LINES_PER_DRAW;
+    let draws = out.flat::<E, N>().shape() / lines_per_draw;
+    let mut lines = out.flat_mut::<E, N>();
     for nth in 0..draws {
-        D::draw::<E, N>(
-            &params,
-            &mut state,
-            out,
-            &lines,
-            nth,
-            microkernel.form,
-        );
+        let drawn = D::draw::<E, N>(&params, &mut state, form);
+        #[unroll]
+        for k in 0..lines_per_draw {
+            lines.write(nth * lines_per_draw + k, *drawn.index(k));
+        }
     }
 }

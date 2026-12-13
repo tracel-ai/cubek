@@ -43,7 +43,7 @@ pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
         &self,
         tensor: &RandomTensor,
         binding: RandomBinding,
-        args: <D::Args as LaunchArg>::RuntimeArg,
+        args: <D as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
         blueprint: Self::Blueprint,
         grid: Grid,

@@ -2,17 +2,21 @@
 //! lane and component, seeded for its position in the launch, and turned into values of a
 //! distribution. The host replays every generator, so each value is checked, not a statistic.
 
-use crate::launch::random::{RandomLaunch, RandomMicrokernel, UnitRun};
+use crate::launch::random::{RandomLaunch, RandomMicrokernel};
+use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
 use cubek_microkernel::random::plane::PlaneRandomMicrokernelSettings;
+use cubek_microkernel::random::unit::UnitRandomMicrokernelSettings;
 use cubek_microkernel::random::{Bernoulli, DistributionArgs, Normal, SeedsLaunch, Uniform};
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// The seeds of every launch: the three Tausworthe generators', then the LCG's.
 const SEEDS: [u32; 4] = [12_345, 67_890, 13_579, 24_680];
@@ -26,7 +30,7 @@ pub enum HostDistribution {
 }
 
 /// Every distribution, at parameters away from their defaults.
-pub const DISTRIBUTIONS: [HostDistribution; 3] = [
+const DISTRIBUTIONS: [HostDistribution; 3] = [
     HostDistribution::Uniform {
         lower: -3.0,
         upper: 5.0,
@@ -48,11 +52,13 @@ impl HostDistribution {
         }
     }
 
-    /// The values of one draw off `generator`, one per line it writes.
-    fn draw(&self, generator: &mut HostGenerator) -> Vec<f32> {
+    /// The values of one draw off `generator` in `element`, one per line it writes.
+    fn draw(&self, generator: &mut HostGenerator, element: ElemType) -> Vec<f32> {
         match *self {
             Self::Uniform { lower, upper } => {
-                vec![HostGenerator::closed_open(generator.advance()).mul_add(upper - lower, lower)]
+                let unit = HostGenerator::closed_open(generator.advance());
+                let uniform = unit.mul_add(upper - lower, lower);
+                vec![rounded(element, uniform)]
             }
             Self::Bernoulli { probability } => {
                 let uniform = HostGenerator::closed_open(generator.advance());
@@ -62,13 +68,22 @@ impl HostDistribution {
                 let unit_0 = HostGenerator::open(generator.advance());
                 let unit_1 = HostGenerator::open(generator.advance());
                 let angle = 2.0 * core::f32::consts::PI * unit_1;
-                let coeff = (unit_0.ln() * -2.0).sqrt() * std;
+                let radius = (unit_0.ln() * -2.0).sqrt() * std;
                 vec![
-                    angle.cos().mul_add(coeff, mean),
-                    angle.sin().mul_add(coeff, mean),
+                    rounded(element, angle.cos().mul_add(radius, mean)),
+                    rounded(element, angle.sin().mul_add(radius, mean)),
                 ]
             }
         }
+    }
+}
+
+/// `value` rounded to the nearest value of `element`.
+fn rounded(element: ElemType, value: f32) -> f32 {
+    match element {
+        F16 => half::f16::from_f32(value).to_f32(),
+        BF16 => half::bf16::from_f32(value).to_f32(),
+        _ => value,
     }
 }
 
@@ -92,13 +107,13 @@ impl HostGenerator {
 
     /// Advance every generator and return their combined output.
     fn advance(&mut self) -> u32 {
-        let taus = |z: u32, s1: u32, s2: u32, s3: u32, m: u32| {
+        let taus = |z: u32, [s1, s2, s3, m]: [u32; 4]| {
             let b = ((z << s1) ^ z) >> s2;
             ((z & m) << s3) ^ b
         };
-        self.taus[0] = taus(self.taus[0], 13, 19, 12, 4_294_967_294);
-        self.taus[1] = taus(self.taus[1], 2, 25, 4, 4_294_967_288);
-        self.taus[2] = taus(self.taus[2], 3, 11, 17, 4_294_967_280);
+        self.taus[0] = taus(self.taus[0], [13, 19, 12, 4_294_967_294]);
+        self.taus[1] = taus(self.taus[1], [2, 25, 4, 4_294_967_288]);
+        self.taus[2] = taus(self.taus[2], [3, 11, 17, 4_294_967_280]);
         self.lcg = self.lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         self.taus[0] ^ self.taus[1] ^ self.taus[2] ^ self.lcg
     }
@@ -122,30 +137,45 @@ pub struct Random {
 /// Which microkernel draws the run.
 #[derive(Debug, Clone, Copy)]
 pub enum RandomScope {
-    /// One unit, over `lines` lines.
-    Unit { lines: usize },
+    /// One unit at its settings, over `lines` lines.
+    Unit {
+        settings: UnitRandomMicrokernelSettings,
+        lines: usize,
+    },
     /// One plane at its settings.
     Plane(PlaneRandomMicrokernelSettings),
 }
 
-/// A distribution drawn by a scope, `width` values a line.
+/// A distribution drawn by a scope in `element`, `width` values a line, into an output whose end
+/// cuts the last `cut_lines` lines of the run.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomCase {
     pub distribution: HostDistribution,
     pub scope: RandomScope,
     pub width: usize,
+    pub element: ElemType,
+    pub cut_lines: usize,
 }
 
 impl RandomCase {
-    /// Every distribution drawn by `scope`, at each of `widths`.
-    pub fn every_distribution(scope: RandomScope, widths: &[usize]) -> Vec<Self> {
-        widths
+    /// Every distribution drawn by `scope` into a whole output, at each of `widths` and
+    /// `elements`.
+    pub fn every_distribution(
+        scope: RandomScope,
+        widths: &[usize],
+        elements: &[ElemType],
+    ) -> Vec<Self> {
+        elements
             .iter()
-            .flat_map(|&width| {
-                DISTRIBUTIONS.map(|distribution| Self {
-                    distribution,
-                    scope,
-                    width,
+            .flat_map(|&element| {
+                widths.iter().flat_map(move |&width| {
+                    DISTRIBUTIONS.map(|distribution| Self {
+                        distribution,
+                        scope,
+                        width,
+                        element,
+                        cut_lines: 0,
+                    })
                 })
             })
             .collect()
@@ -157,37 +187,52 @@ impl Random {
     ///
     /// Why the device runs no such microkernel.
     fn launch_at(&self, case: &RandomCase) -> Result<RandomLaunch, Decline> {
+        let lines_per_draw = case.distribution.lines_per_draw();
         match case.scope {
-            RandomScope::Unit { lines } => RandomLaunch::unit(
+            RandomScope::Unit { settings, lines } => RandomLaunch::unit(
                 &self.hw,
-                UnitRun {
-                    lines,
-                    width: case.width,
-                },
+                &settings,
+                [lines, case.width],
+                lines_per_draw,
+                case.cut_lines,
             ),
-            RandomScope::Plane(settings) => RandomLaunch::plane(&self.hw, &settings, case.width),
+            RandomScope::Plane(settings) => RandomLaunch::plane(
+                &self.hw,
+                &settings,
+                case.width,
+                lines_per_draw,
+                case.cut_lines,
+            ),
         }
     }
 
-    /// Every value `launch` draws of `distribution`: each lane's generators replayed, a lane's
-    /// lines landing every `stride` lines from its first.
-    fn values(launch: &RandomLaunch, distribution: HostDistribution) -> Vec<f32> {
+    /// Every value `launch` writes of `distribution` in `element`: each lane's generators
+    /// replayed, a lane's lines landing every `stride` lines from its first, the run cut at the
+    /// output's end.
+    fn values(
+        launch: &RandomLaunch,
+        distribution: HostDistribution,
+        element: ElemType,
+    ) -> Vec<f32> {
         let width = launch.width;
-        let lines = launch.values / width;
         let (lanes, stride) = match launch.microkernel {
             RandomMicrokernel::Unit(_) => (1, 1),
             RandomMicrokernel::Plane(_) => (launch.plane_width, launch.plane_width),
         };
         let per_draw = distribution.lines_per_draw();
-        let draws = lines / lanes / per_draw;
-        let mut out = vec![f32::NAN; launch.values];
+        let draws = (launch.run_lines / lanes).div_ceil(per_draw);
+        let output_values = launch.output_lines * width;
+        let mut out = vec![f32::NAN; output_values];
         for lane in 0..lanes {
             for component in 0..width {
                 let mut generator = HostGenerator::seeded(lane * width + component);
                 for nth in 0..draws {
-                    for (i, value) in distribution.draw(&mut generator).into_iter().enumerate() {
-                        let line = lane + (per_draw * nth + i) * stride;
-                        out[line * width + component] = value;
+                    let drawn = distribution.draw(&mut generator, element);
+                    for (i, value) in drawn.into_iter().enumerate() {
+                        let at = (lane + (per_draw * nth + i) * stride) * width + component;
+                        if at < output_values {
+                            out[at] = value;
+                        }
                     }
                 }
             }
@@ -200,34 +245,36 @@ impl ScopeChecker for Random {
     type Case = RandomCase;
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
+        let usage = client.properties().features.type_usage(case.element);
+        if !usage.contains(TypeUsage::Buffer) || !usage.contains(TypeUsage::Conversion) {
+            return Err(Decline::Unserved {
+                why: "the device stores and converts no such element",
+            });
+        }
         let launch = self.launch_at(case)?;
-        let out = TestInput::builder(client.clone(), shape![launch.values])
-            .dtype(F32)
-            .custom(vec![-7.0; launch.values])
+        let values = launch.output_lines * launch.width;
+        let out = TestInput::builder(client.clone(), shape![values])
+            .dtype(case.element)
+            .custom(vec![-7.0; values])
             .generate_without_host_data();
         let arg = out.clone().binding().into_tensor_arg();
         let seeds = SeedsLaunch::new(SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3]);
+        let element = case.element;
         match case.distribution {
-            HostDistribution::Uniform { lower, upper } => launch.launch::<Uniform>(
-                client,
-                arg,
-                F32,
-                Uniform {
+            HostDistribution::Uniform { lower, upper } => {
+                let uniform = Uniform {
                     lower_bound: lower,
                     upper_bound: upper,
-                }
-                .args(),
-                seeds,
-            ),
-            HostDistribution::Bernoulli { probability } => launch.launch::<Bernoulli>(
-                client,
-                arg,
-                F32,
-                Bernoulli { probability }.args(),
-                seeds,
-            ),
+                };
+                launch.launch::<Uniform>(client, arg, element, uniform.args(), seeds)
+            }
+            HostDistribution::Bernoulli { probability } => {
+                let bernoulli = Bernoulli { probability };
+                launch.launch::<Bernoulli>(client, arg, element, bernoulli.args(), seeds)
+            }
             HostDistribution::Normal { mean, std } => {
-                launch.launch::<Normal>(client, arg, F32, Normal { mean, std }.args(), seeds)
+                let normal = Normal { mean, std };
+                launch.launch::<Normal>(client, arg, element, normal.args(), seeds)
             }
         }?;
         Ok(vec![Written {
@@ -241,18 +288,17 @@ impl ScopeChecker for Random {
         let launch = self
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        let values = Self::values(&launch, case.distribution);
-        vec![HostData::row_major(
-            HostDataVec::F32(values),
-            shape![launch.values],
-        )]
+        let values = Self::values(&launch, case.distribution, case.element);
+        let shape = shape![values.len()];
+        vec![HostData::row_major(HostDataVec::F32(values), shape)]
     }
 
     /// Exact for a uniform or a Bernoulli draw; a normal one goes through the device's (or the
-    /// polynomials') `ln`, `cos` and `sin`.
+    /// polynomials') `ln`, `cos` and `sin`, and a narrow element can round that one value apart.
     fn tolerance(&self, case: &Self::Case) -> f32 {
-        match case.distribution {
-            HostDistribution::Normal { .. } => 1e-3,
+        match (case.distribution, case.element) {
+            (HostDistribution::Normal { .. }, F32) => 1e-3,
+            (HostDistribution::Normal { .. }, _) => 2e-3,
             _ => 1e-6,
         }
     }

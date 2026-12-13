@@ -1,9 +1,13 @@
-/// A unit's draws have nothing a measurement settles.
+use crate::random::TranscendentalForm;
+
+/// What a measurement settles of a unit's draws: how they evaluate their transcendentals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitRandomMicrokernelSettings;
+pub struct UnitRandomMicrokernelSettings {
+    pub form: TranscendentalForm,
+}
 
 impl core::fmt::Display for UnitRandomMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("one-unit")
+        write!(f, "transcendentals={}", self.form)
     }
 }

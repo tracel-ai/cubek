@@ -1,5 +1,5 @@
-//! The random microkernels on one work item: one unit's run of `values`, or one plane's, its lanes
-//! interleaved, each value drawn into a contiguous output.
+//! The random microkernels on one work item: one unit's run, or one plane's, its lanes
+//! interleaved, each value drawn into a contiguous output that may end before the run does.
 
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
@@ -8,13 +8,9 @@ use cubecl::tile::{
     Dimension, Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch,
 };
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::random::plane::{
-    PlaneRandomMicrokernel, PlaneRandomMicrokernelSettings, plane_random_microkernel,
-};
-use cubek_microkernel::random::unit::{
-    UnitRandomMicrokernel, UnitRandomMicrokernelSettings, unit_random_microkernel,
-};
-use cubek_microkernel::random::{Distribution, DistributionArgs, Seeds, SeedsLaunch};
+use cubek_microkernel::random::plane::{PlaneRandomMicrokernel, PlaneRandomMicrokernelSettings};
+use cubek_microkernel::random::unit::{UnitRandomMicrokernel, UnitRandomMicrokernelSettings};
+use cubek_microkernel::random::{Distribution, Seeds, SeedsLaunch};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -26,45 +22,54 @@ const VALUES: Dimension = Dimension(0);
 pub enum RandomMicrokernel {
     /// One unit's run, drawn line after line.
     Unit(UnitRandomMicrokernel),
-    /// One plane's run, every lane drawing the lines `lane + i · lanes`.
+    /// One plane's run, every lane drawing one line of each row of a step.
     Plane(PlaneRandomMicrokernel),
 }
 
-/// One unit's run: `lines` lines, each `width` values wide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnitRun {
-    pub lines: usize,
-    pub width: usize,
-}
-
-/// A random microkernel ready to launch on one work item of `values` values, `width` a line.
+/// A random microkernel ready to launch on one work item: a run of `run_lines` lines, `width`
+/// values a line, into an output of `output_lines` of them.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomLaunch {
     pub microkernel: RandomMicrokernel,
-    pub values: usize,
+    pub run_lines: usize,
+    /// The output's lines: the run's, or fewer where the output's end cuts the run short.
+    pub output_lines: usize,
     pub width: usize,
     /// Units a plane holds: the lanes of a plane's run.
     pub plane_width: usize,
+    /// Output lines one draw writes.
+    pub lines_per_draw: usize,
 }
 
 impl RandomLaunch {
-    /// One unit's `run`.
+    /// One unit's run of `lines` lines, `width` values a line, at `settings`, of a distribution
+    /// drawing `lines_per_draw` lines at a time, into an output `cut_lines` lines shorter.
     ///
     /// # Errors
     ///
     /// Why the device runs no unit random microkernel.
-    pub fn unit(hw: &Hardware, run: UnitRun) -> Result<Self, Decline> {
-        let UnitRun { lines, width } = run;
-        let microkernel = UnitRandomMicrokernel::best(hw, &(), &UnitRandomMicrokernelSettings)?;
+    pub fn unit(
+        hw: &Hardware,
+        settings: &UnitRandomMicrokernelSettings,
+        [lines, width]: [usize; 2],
+        lines_per_draw: usize,
+        cut_lines: usize,
+    ) -> Result<Self, Decline> {
+        let microkernel = UnitRandomMicrokernel::best(hw, &(), settings)?;
         Ok(Self {
             microkernel: RandomMicrokernel::Unit(microkernel),
-            values: lines * width,
+            run_lines: lines,
+            output_lines: lines - cut_lines,
             width,
             plane_width: hw.dispatch_plane_size() as usize,
+            lines_per_draw,
         })
     }
 
-    /// One plane's run at `settings`, `width` values a line.
+    /// One plane's run at `settings`, `width` values a line, of a distribution drawing
+    /// `lines_per_draw` lines at a time, into an output `cut_lines` lines shorter: as many steps
+    /// as hold `settings.values_per_lane` values a lane, each a row of a line a lane for each line
+    /// of a draw.
     ///
     /// # Errors
     ///
@@ -73,18 +78,27 @@ impl RandomLaunch {
         hw: &Hardware,
         settings: &PlaneRandomMicrokernelSettings,
         width: usize,
+        lines_per_draw: usize,
+        cut_lines: usize,
     ) -> Result<Self, Decline> {
         let microkernel = PlaneRandomMicrokernel::best(hw, &(), settings)?;
         let plane_width = hw.dispatch_plane_size() as usize;
+        let steps = settings
+            .values_per_lane
+            .div_ceil(width * lines_per_draw)
+            .max(1);
+        let run_lines = plane_width * steps * lines_per_draw;
         Ok(Self {
             microkernel: RandomMicrokernel::Plane(microkernel),
-            values: plane_width * microkernel.values_per_lane,
+            run_lines,
+            output_lines: run_lines - cut_lines,
             width,
             plane_width,
+            lines_per_draw,
         })
     }
 
-    /// Draws of `D` at `args` off `seeds` into `out`, `values` values of `element` in a row.
+    /// Draws of `D` at `args` off `seeds` into `out`, the output's values of `element` in a row.
     ///
     /// # Errors
     ///
@@ -94,23 +108,30 @@ impl RandomLaunch {
         client: &Client,
         out: TensorArg,
         element: ElemType,
-        args: <<D as DistributionArgs>::Args as LaunchArg>::RuntimeArg,
+        args: <D as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
     ) -> Result<(), Decline> {
-        let space = Space::new(&[(VALUES, self.values)]);
-        let run = Levels::leaf(&[(VALUES, self.values)]);
+        let space = Space::new(&[(VALUES, self.output_lines * self.width)]);
         let levels = match self.microkernel {
-            RandomMicrokernel::Unit(_) => run.launch_units(
-                &[VALUES],
-                UnitCube {
-                    plane_unit_count: self.plane_width,
-                    plane_count: 1,
-                },
-            ),
-            RandomMicrokernel::Plane(_) => run.launch_planes(
-                &[VALUES],
-                PlaneOrder::new(&[(VALUES, 1)], CubeOrder::RowMajor),
-            ),
+            RandomMicrokernel::Unit(_) => Levels::leaf(&[(VALUES, self.run_lines * self.width)])
+                .launch_units(
+                    &[VALUES],
+                    UnitCube {
+                        plane_unit_count: self.plane_width,
+                        plane_count: 1,
+                    },
+                ),
+            RandomMicrokernel::Plane(_) => Levels::leaf(&[(VALUES, self.width)])
+                .units(&[(VALUES, self.plane_width)])
+                .walk(&[(VALUES, self.lines_per_draw)])
+                .walk(&[(
+                    VALUES,
+                    self.run_lines / self.plane_width / self.lines_per_draw,
+                )])
+                .launch_planes(
+                    &[VALUES],
+                    PlaneOrder::new(&[(VALUES, 1)], CubeOrder::RowMajor),
+                ),
         };
         let partitioning = Partitioning::new(space.clone(), levels.build());
         let grid = Grid::Stated {
@@ -119,15 +140,15 @@ impl RandomLaunch {
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let out = TileTensorLaunch::new(out, element, self.width, TileSpec::direct(&[VALUES]));
-        // SAFETY: the output is bound through the launcher at the work item's own extent, and the
-        // kernel indexes no buffer but through its tile; it holds no shared memory.
+        // SAFETY: the output is bound through the launcher at its own extent, which masks the
+        // writes of a run it cuts short, and the kernel indexes no buffer but through its tile; it
+        // holds no shared memory.
         unsafe {
             match self.microkernel {
                 RandomMicrokernel::Unit(microkernel) => unit_random_kernel::launch_unchecked::<D>(
                     client,
                     launcher.cube_count(),
                     launcher.cube_dim(),
-                    self.width,
                     out,
                     launcher.partitioning_arg(),
                     args,
@@ -140,7 +161,6 @@ impl RandomLaunch {
                         client,
                         launcher.cube_count(),
                         launcher.cube_dim(),
-                        self.width,
                         out,
                         launcher.partitioning_arg(),
                         args,
@@ -155,14 +175,22 @@ impl RandomLaunch {
     }
 }
 
-type Args<D> = <D as DistributionArgs>::Args;
-
 /// The one unit drawing its run.
+///
+/// - `out`: the output, its values in a row.
+/// - `partitioning`: the one unit's run.
+/// - `args`: the distribution's parameters.
+/// - `seeds`: the generator's four seeds.
+/// - `microkernel`: what the unit runs.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "the element is defined from the output at launch, which the kernel is compiled for"
+)]
 #[cube(launch_unchecked)]
-fn unit_random_kernel<D: Distribution, E: Numeric, N: Size>(
+fn unit_random_kernel<D: Distribution, E: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    args: Args<D>,
+    args: D,
     seeds: Seeds,
     #[comptime] microkernel: UnitRandomMicrokernel,
     #[define(E)] _element: ElemType,
@@ -170,23 +198,36 @@ fn unit_random_kernel<D: Distribution, E: Numeric, N: Size>(
     let o = out.tile_mut(&partitioning);
     for unit in &partitioning {
         let mut run = o.at(&unit);
-        unit_random_microkernel::<D, E, N>(&mut run, &args, &seeds, microkernel);
+        microkernel
+            .runtime()
+            .random::<D, E>(&mut run, &args, &seeds);
     }
 }
 
 /// The one plane drawing its run.
+///
+/// - `out`: the output, its values in a row.
+/// - `partitioning`: the one plane's run, its steps, their rows and a line a lane.
+/// - `args`: the distribution's parameters.
+/// - `seeds`: the generator's four seeds.
+/// - `microkernel`: what the plane runs.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "the element is defined from the output at launch, which the kernel is compiled for"
+)]
 #[cube(launch_unchecked)]
-fn plane_random_kernel<D: Distribution, E: Numeric, N: Size>(
+fn plane_random_kernel<D: Distribution, E: Numeric>(
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    args: Args<D>,
+    args: D,
     seeds: Seeds,
     #[comptime] microkernel: PlaneRandomMicrokernel,
     #[define(E)] _element: ElemType,
 ) {
     let o = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        let mut run = o.at(&plane);
-        plane_random_microkernel::<D, E, N>(&mut run, &args, &seeds, microkernel);
+        microkernel
+            .runtime()
+            .random::<D, E>(&plane, &o.at(&plane), &args, &seeds);
     }
 }

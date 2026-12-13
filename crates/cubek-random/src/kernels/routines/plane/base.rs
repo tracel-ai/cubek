@@ -86,9 +86,18 @@ impl Routine for PlaneRandomRoutine {
         microkernel.vectorize(&(), &mut vectorization);
         let width = problem.width(hw.vector_ceiling(problem.element), vectorization);
         let lanes = hw.dispatch_plane_size() as usize;
+        let lines_per_draw = problem.lines_per_draw;
+        let steps = settings
+            .microkernel
+            .values_per_lane
+            .div_ceil(width * lines_per_draw)
+            .max(1);
         let partitioning = Partitioning::new(
             problem.space(),
-            Levels::leaf(&[(VALUES, lanes * microkernel.values_per_lane)])
+            Levels::leaf(&[(VALUES, width)])
+                .units(&[(VALUES, lanes)])
+                .walk(&[(VALUES, lines_per_draw)])
+                .walk(&[(VALUES, steps)])
                 .launch_planes(
                     &[VALUES],
                     PlaneOrder::new(&[(VALUES, settings.planes)], CubeOrder::RowMajor),
@@ -134,7 +143,7 @@ impl RandomRoutine for PlaneRandomRoutine {
         &self,
         tensor: &RandomTensor,
         binding: RandomBinding,
-        args: <D::Args as LaunchArg>::RuntimeArg,
+        args: <D as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
         blueprint: PlaneRandomRoutineBlueprint,
         grid: Grid,
@@ -147,7 +156,6 @@ impl RandomRoutine for PlaneRandomRoutine {
                 tensor.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                blueprint.width,
                 binding.output.arg(),
                 binding.launcher.partitioning_arg(),
                 args,

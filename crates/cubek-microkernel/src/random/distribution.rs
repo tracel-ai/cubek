@@ -1,57 +1,42 @@
 use crate::random::{PrngState, TranscendentalForm};
 use cubecl::prelude::*;
-use cubecl::tile::Tile;
 
 /// A distribution's host side: its parameters as one launch argument, and how many output lines
 /// one draw writes.
-pub trait DistributionArgs: Send + Sync + 'static {
-    type Args: LaunchArg;
-
+///
+/// # Guarantees
+///
+/// - [`LINES_PER_DRAW`](Self::LINES_PER_DRAW) is at least one.
+pub trait DistributionArgs: LaunchArg + Send + Sync + 'static {
     /// Output lines one draw writes: the Box-Muller transform emits a pair, the other
     /// distributions one each.
     const LINES_PER_DRAW: usize;
 
-    fn args(self) -> <Self::Args as LaunchArg>::RuntimeArg;
+    /// Its parameters as the kernel's launch argument.
+    fn args(self) -> <Self as LaunchArg>::RuntimeArg;
 }
 
 /// A distribution a unit draws from: its parameters, splat to the line once, and how one draw
-/// turns the generator's next values into output lines.
+/// turns the generator's next values into lines of the output.
+///
+/// # Guarantees
+///
+/// - A [`draw`](Self::draw) holds [`LINES_PER_DRAW`](DistributionArgs::LINES_PER_DRAW) lines, in
+///   the order the output lays them out, and advances the generator by as many steps whatever
+///   values it draws.
+/// - Component `c` of every line a draw holds comes from component `c` of the generator alone.
 #[cube]
 pub trait Distribution: DistributionArgs {
-    /// The distribution's parameters, broadcast to the line.
+    /// The distribution's parameters, splat to the line.
     type Params<N: Size>: CubeType;
 
-    /// Broadcast the parameters once, so a unit's draws share one set of splats.
-    fn params<N: Size>(args: &Self::Args) -> Self::Params<N>;
+    /// `args` splat once for draws written in `E`, so a unit's draws share one set of them.
+    fn params<E: Numeric, N: Size>(args: &Self) -> Self::Params<N>;
 
-    /// The `nth` draw of `state`, written to the lines of `out` that `lines` names.
+    /// The next draw off `state`, its lines in `E`, its transcendentals evaluated in `form`.
     fn draw<E: Numeric, N: Size>(
         params: &Self::Params<N>,
         state: &mut PrngState<N>,
-        out: &mut Tile,
-        lines: &DrawnLines,
-        nth: usize,
         #[comptime] form: TranscendentalForm,
-    );
-}
-
-/// The lines of a tile a unit's draws land on, as its first one and the distance to the next: a
-/// unit's own run steps by one, a lane interleaved with its plane by the plane's width.
-#[derive(CubeType)]
-pub struct DrawnLines {
-    first: usize,
-    stride: usize,
-}
-
-#[cube]
-impl DrawnLines {
-    pub fn new(first: usize, stride: usize) -> DrawnLines {
-        DrawnLines { first, stride }
-    }
-
-    /// Write `value` to the `nth` of these lines of `out`, masked where it lies past the tile.
-    pub fn write<E: Numeric, N: Size>(&self, out: &mut Tile, nth: usize, value: Vector<E, N>) {
-        let mut lines = out.flat_mut::<E, N>();
-        lines.write(self.first + nth * self.stride, value);
-    }
+    ) -> Sequence<Vector<E, N>>;
 }

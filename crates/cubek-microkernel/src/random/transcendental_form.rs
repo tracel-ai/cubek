@@ -1,23 +1,62 @@
-use cubek_std::Hardware;
+use cubek_std::{Hardware, UnitDispatch};
 
 /// How a draw evaluates the transcendentals a distribution needs: the device's instructions, or
 /// polynomials where the device has no vector math to issue them as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TranscendentalForm {
-    /// `ln`, `cos` and `sin` as the device's instructions: a GPU's.
+    /// `ln`, `cos` and `sin` as the device's instructions.
     Instructions,
-    /// [`polynomial`](crate::random::polynomial)s: a CPU's, whose JIT scalarizes every
-    /// transcendental into a libm call per component.
+    /// Polynomials of fused multiply-adds: what a CPU runtime runs fastest, whose JIT turns each
+    /// transcendental instruction into a library call per component.
     Polynomial,
 }
 
 impl TranscendentalForm {
-    /// The way `hw` evaluates transcendentals cheaply: a CPU runtime's JIT has no vector math
-    /// behind them.
-    pub fn from_hardware(hw: &Hardware) -> Self {
-        match hw.properties.hardware.num_cpu_cores {
-            Some(_) => Self::Polynomial,
-            None => Self::Instructions,
+    /// Both forms, the one `hw` is expected to run faster first: polynomials where a core sweeps
+    /// the units, as on a CPU runtime, the instructions where cubes spread over workers.
+    pub fn by_preference(hw: &Hardware) -> [Self; 2] {
+        match hw.unit_dispatch() {
+            UnitDispatch::Sweeping { .. } => [Self::Polynomial, Self::Instructions],
+            UnitDispatch::Spread => [Self::Instructions, Self::Polynomial],
         }
+    }
+}
+
+impl core::fmt::Display for TranscendentalForm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Instructions => f.write_str("instructions"),
+            Self::Polynomial => f.write_str("polynomial"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_std::devices;
+
+    #[test]
+    fn a_cpu_runtime_prefers_polynomials() {
+        let forms = TranscendentalForm::by_preference(&devices::cpu_12());
+        assert_eq!(
+            forms,
+            [
+                TranscendentalForm::Polynomial,
+                TranscendentalForm::Instructions
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gpu_prefers_its_instructions() {
+        let forms = TranscendentalForm::by_preference(&devices::m2_pro());
+        assert_eq!(
+            forms,
+            [
+                TranscendentalForm::Instructions,
+                TranscendentalForm::Polynomial
+            ]
+        );
     }
 }
