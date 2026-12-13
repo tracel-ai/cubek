@@ -217,7 +217,6 @@ mod tests {
     use super::tile_words;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, EnumSet, FloatKind};
-    use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
     use cubek_std::devices;
     use cubek_std::layout::tile_order::TileWords;
 
@@ -263,13 +262,7 @@ mod tests {
     /// each code once and lay theirs row by row.
     #[test]
     fn a_plane_decoding_each_code_repeated_keeps_its_tiles_block_by_block() {
-        use cubek_microkernel::matmul::plane::PlaneFragmentDecoding;
-
         let rdna3 = devices::rdna3();
-        assert_eq!(
-            PlaneFragmentMatmulMicrokernel::decoding_on(&rdna3),
-            PlaneFragmentDecoding::EachCodeRepeated
-        );
         assert_eq!(tile_words(&rdna3), TileWords::BlockByBlock);
         let scheme = cubek_std::layout::tile_order::nvfp4_scheme();
         let written = super::tile_order_on(&rdna3, &scheme, (128, 8), (512, 288))

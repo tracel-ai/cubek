@@ -97,6 +97,10 @@ impl MatmulStage {
     /// `cube_space`, bound in the order `orders` says: the whole of `K` a cube walks for an operand
     /// bound innermost along it, whose stages continue each other's rows, and one stage's extent
     /// otherwise, each across every block a block split cuts it into.
+    ///
+    /// # Panics
+    ///
+    /// On a space missing a dimension the product names along `dimensions`.
     pub fn walk_run(
         &self,
         cube_space: &Space,
@@ -251,8 +255,11 @@ impl MatmulStage {
 
 impl MatmulStage {
     /// The extent of `space` along `dimension`, a product dimension or the inside of one a block
-    /// split cuts: the blocks' extent times the inside's where blocks split it, one where the space
-    /// names none of them.
+    /// split cuts: the blocks' extent times the inside's where blocks split it.
+    ///
+    /// # Panics
+    ///
+    /// On a space naming neither `dimension`, nor the blocks or the inside a split cuts it into.
     pub(crate) fn spanned(space: &Space, dimension: Dimension) -> usize {
         let product = [M, N, K]
             .into_iter()
@@ -263,7 +270,8 @@ impl MatmulStage {
             .flatten()
             .filter(|&dim| space.contains(dim))
             .map(|dim| space.extent(dim))
-            .product()
+            .reduce(|extent, inside| extent * inside)
+            .unwrap_or_else(|| panic!("{dimension:?} is none of the space's dimensions"))
     }
 
     /// `staged` decoded on its way in from `packing`'s codes, its scales fetched into registers

@@ -1490,10 +1490,12 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the plane microkernel needs a matrix instruction the device \
-         offers for the product's elements at a plane width it commits to, one the tile picks for \
-         the grid's fragments, and against a packed rhs a grid a stage deep whose windows of K are \
-         whole scale blocks and reads and close K";
+    const DECLINE: &'static str = concat!(
+        "the plane microkernel needs a matrix instruction the device offers for the product's ",
+        "elements at a plane width it commits to, one the tile picks for the grid's fragments, ",
+        "and against a packed rhs a grid a stage deep whose windows of K are whole scale blocks ",
+        "and reads and close K",
+    );
 
     /// [`DECLINE`](Self::DECLINE), and for a grid dealt to plane groups what the plane group MMA
     /// runs under.
