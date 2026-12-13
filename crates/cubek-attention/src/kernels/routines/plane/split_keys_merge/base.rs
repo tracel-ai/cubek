@@ -7,8 +7,9 @@ use core::fmt::{self, Display};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
+use cubek_microkernel::attention::{B, G, KV, Q};
 use cubek_microkernel::split_keys_merge::SlotShape;
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::Hardware;
@@ -18,21 +19,16 @@ use cubek_std::microkernel::{
 };
 use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
 
-/// The batch, a cube a sequence.
-const BATCH: Dimension = Dimension(0);
-/// The query heads, every key head's group in turn, a cube a head.
-const QUERY_HEAD: Dimension = Dimension(1);
-/// The queries, a cube a query.
-const QUERY: Dimension = Dimension(2);
-
 /// The partials a partial attention routine left in slots
 /// ([`PartialAttentionRoutine`](crate::kernels::PartialAttentionRoutine)), merged into the output
-/// of `batch_count · query_head_count · query_count` queries, and into its logsumexp where the
-/// tensors ask for it.
+/// of `batch_count · kv_head_count · group_count · query_count` queries, and into its logsumexp
+/// where the tensors ask for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneSplitKeysMergeAttentionProblem {
     pub batch_count: usize,
-    pub query_head_count: usize,
+    pub kv_head_count: usize,
+    /// Query heads a key head.
+    pub group_count: usize,
     pub query_count: usize,
     /// Slots every query's partials lie in.
     pub split_count: usize,
@@ -53,7 +49,8 @@ impl PlaneSplitKeysMergeAttentionProblem {
     ) -> Self {
         Self {
             batch_count: problem.batch_count,
-            query_head_count: problem.heads(),
+            kv_head_count: problem.kv_head_count,
+            group_count: problem.group_count,
             query_count: problem.query_count,
             split_count,
             value_dim_count: problem.value_dim_count,
@@ -64,7 +61,7 @@ impl PlaneSplitKeysMergeAttentionProblem {
 
     /// Queries merged, a cube each.
     pub fn query_total_count(&self) -> usize {
-        self.batch_count * self.query_head_count * self.query_count
+        self.batch_count * self.kv_head_count * self.group_count * self.query_count
     }
 
     /// Bytes one query's merge reads: every slot's output, max and sum, in the sum's element.
@@ -192,9 +189,9 @@ pub struct PlaneSplitKeysMergeAttentionBlueprint {
     pub merge: HypercubeMergeShape,
 }
 
-/// The split-keys merge: a cube of one plane for every query, at `(q, kv · group + g, b)`, merging
-/// the slots a partial attention routine left for the query into the output, and into its
-/// logsumexp where the tensors ask for it.
+/// The split-keys merge: a cube of one plane for every query, of every head of the group, key head
+/// and batch, merging the slots a partial attention routine left for the query into the output,
+/// and into its logsumexp where the tensors ask for it.
 ///
 /// Every query is merged at once, and no cube waits on another. What a prepared attention launches
 /// after the partial routine.
@@ -211,18 +208,19 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
     type Microkernel = PlaneSplitKeysMergeMicrokernel;
     type Settings = PlaneSplitKeysMergeAttentionRoutineSettings;
     type Blueprint = PlaneSplitKeysMergeAttentionBlueprint;
-    type Partitioning = ();
+    type Partitioning = Partitioning;
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneSplitKeysMergeAttentionRoutineSettings::DEFAULT]
     }
 
+    /// Its own code reads the slots and writes the output through its microkernel alone.
     fn vectorize(
         microkernel: &Self::Microkernel,
-        partitioning: &(),
+        _partitioning: &Partitioning,
         vectorization: &mut Vectorization<PlaneSplitKeysMergeOperand>,
     ) {
-        microkernel.vectorize(partitioning, vectorization);
+        microkernel.vectorize(&(), vectorization);
     }
 
     fn prepare(
@@ -247,12 +245,14 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
             seq_q: 1,
         };
         let space = Space::new(&[
-            (BATCH, problem.batch_count),
-            (QUERY_HEAD, problem.query_head_count),
-            (QUERY, problem.query_count),
+            (B, problem.batch_count),
+            (KV, problem.kv_head_count),
+            (G, problem.group_count),
+            (Q, problem.query_count),
         ]);
-        let levels = Levels::leaf(&[(QUERY, 1), (QUERY_HEAD, 1), (BATCH, 1)])
-            .cubes(&[QUERY, QUERY_HEAD, BATCH])
+        let levels = Levels::leaf(&[(Q, 1), (G, 1), (KV, 1), (B, 1)])
+            .cubes(&[Q, G])
+            .batches(&[B, KV])
             .build();
         let partitioning = Partitioning::new(space, levels);
         let resources = CubeResources {
@@ -316,22 +316,34 @@ impl PlaneSplitKeysMergeAttentionRoutine {
     ///
     /// `(blueprint, grid)` is what [`prepare`](Routine::prepare) gave for `problem`, the merge of
     /// the slots `slots` holds for the tensors.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the device refuses the grid `prepare` admitted.
     pub fn bind<'a>(
         binder: &AttentionBinder<'a>,
         slots: &AttentionPartialSlots,
         problem: &PlaneSplitKeysMergeAttentionProblem,
         (blueprint, grid): (PlaneSplitKeysMergeAttentionBlueprint, Grid),
-    ) -> impl FnOnce() + 'a {
+    ) -> Result<impl FnOnce() + 'a, Decline> {
         let client = binder.tensors().client();
+        let partitioning = &blueprint.partitioning;
+        let launcher = grid.launcher(client, || {
+            (
+                partitioning.clone().all_dynamic(),
+                partitioning.space().clone(),
+            )
+        })?;
+        let walk = launcher.partitioning_arg();
         let AttentionMergeArgs {
             out,
             logsumexp,
             slots: [slot_out, slot_max, slot_sum],
         } = binder.merge_args(slots);
         let (slot_width, elements) = (problem.slot_width, problem.elements);
-        // SAFETY: a plane for every query, `(q, kv · group + g, b)`, reads that query's slots, all
+        // SAFETY: a plane for every query, of its cube's region, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
-        move || unsafe {
+        Ok(move || unsafe {
             plane_split_keys_merge_attention_kernel::launch_unchecked(
                 client,
                 grid.launch.cube_count,
@@ -342,10 +354,11 @@ impl PlaneSplitKeysMergeAttentionRoutine {
                 slot_out,
                 slot_max,
                 slot_sum,
+                walk,
                 blueprint.merge,
                 elements,
             );
-        }
+        })
     }
 }
 
@@ -356,10 +369,12 @@ mod tests {
     use cubecl::prelude::{CubeCount, CubeDim};
     use cubek_std::devices;
 
-    /// Two sequences of three heads of five queries, eight slots of 96 features each.
+    /// Two sequences of three key heads of two heads of five queries, eight slots of 96 features
+    /// each.
     const PROBLEM: PlaneSplitKeysMergeAttentionProblem = PlaneSplitKeysMergeAttentionProblem {
         batch_count: 2,
-        query_head_count: 3,
+        kv_head_count: 3,
+        group_count: 2,
         query_count: 5,
         split_count: 8,
         value_dim_count: 96,
@@ -370,7 +385,7 @@ mod tests {
         slot_width: 4,
     };
 
-    /// A cube for every query, at `(q, h, b)`, each of one plane.
+    /// A cube for every query, at `(q, g, b · kv)`, each of one plane.
     #[test]
     fn a_cube_merges_each_query() {
         let hw = devices::h100();
@@ -380,7 +395,7 @@ mod tests {
             PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &PROBLEM, &settings)
                 .expect("the merge should prepare on a device with planes");
 
-        assert!(matches!(grid.launch.cube_count, CubeCount::Static(5, 3, 2)));
+        assert!(matches!(grid.launch.cube_count, CubeCount::Static(5, 2, 6)));
         assert_eq!(grid.launch.cube_dim, CubeDim::new_1d(32));
         assert_eq!(blueprint.merge.slots.splits, 8);
     }

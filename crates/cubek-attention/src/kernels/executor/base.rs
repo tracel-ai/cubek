@@ -680,8 +680,12 @@ impl AttentionExecutor {
         let problem = binder.tensors().problem();
         let slots = R::Kept::carve(binder, R::kept_shape(problem, &blueprint))?;
         let (merge_problem, merge) = &split.merge;
-        let merge =
-            PlaneSplitKeysMergeAttentionRoutine::bind(binder, &slots, merge_problem, merge.clone());
+        let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
+            binder,
+            &slots,
+            merge_problem,
+            merge.clone(),
+        )?;
         let (converted, convert) = binder.query_arg(query)?;
         let partial = R::bind(
             binder,
