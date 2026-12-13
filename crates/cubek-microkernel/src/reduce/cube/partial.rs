@@ -17,6 +17,7 @@ pub struct CubePartialReduceMicrokernel {
 }
 
 impl CubePartialReduceMicrokernel {
+    /// The partial reduce whose cube reads its part with `cube`.
     pub fn from_strided(cube: CubeStridedReduceMicrokernel) -> Self {
         Self { cube }
     }
@@ -25,9 +26,7 @@ impl CubePartialReduceMicrokernel {
 #[cube]
 impl CubePartialReduceMicrokernel {
     /// The lines of `input`, the line at `l` read as line `first_line + l` of its row, a row of
-    /// `values` values, reduced into
-    /// partial `part` of `partials` and `partial_indices` by the cube's first unit. Its barriers
-    /// span the cube, every unit of which reaches them.
+    /// `values` values, reduced into partial `part` of `partials` and `partial_indices`.
     ///
     /// # Assumptions
     ///
@@ -37,6 +36,12 @@ impl CubePartialReduceMicrokernel {
     /// - Its part's shared memory at the launch's width
     ///   ([`CubeStridedReduceMicrokernel::shared_memory_bytes_at_lane_count`]) fits the device's
     ///   budget.
+    ///
+    /// # Guarantees
+    ///
+    /// - The cube's first unit stores the lines' carrier as partial `part` of `partials`, and its
+    ///   indices in `partial_indices` where the carrier keeps any.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///

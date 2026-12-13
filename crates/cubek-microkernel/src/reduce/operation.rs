@@ -210,10 +210,8 @@ impl ReduceOperation {
 /// microkernel is checked against.
 #[cfg(any(test, feature = "cpu-reference"))]
 impl ReduceOperation {
-    /// The cells it writes for `row`, computed on the host: one value, or `k` best first for a
-    /// top-k, and an index written as a number. A NaN ranks ahead of every number and the lower
-    /// index wins a tie, so a max or a min keeps a NaN. Past a row shorter than `k`, a top-k
-    /// writes what an empty slot holds: `-inf` for a value and `u32::MAX` for an index.
+    /// The cells it writes for `row`, computed on the host: one value, or `k` for a top-k, an
+    /// index written as a number.
     ///
     /// # Assumptions
     ///
@@ -224,6 +222,10 @@ impl ReduceOperation {
     /// # Guarantees
     ///
     /// - A top-k's cells are the `k` largest values, or their indices, in falling order.
+    /// - A NaN ranks ahead of every number, so a max or a min keeps a NaN.
+    /// - Of equal values, the lower index wins.
+    /// - Past a row shorter than `k`, a top-k writes what an empty slot holds: `-inf` for a value
+    ///   and `u32::MAX` for an index.
     ///
     /// # Panics
     ///

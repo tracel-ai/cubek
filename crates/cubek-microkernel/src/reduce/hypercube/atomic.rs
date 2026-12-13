@@ -30,8 +30,7 @@ impl HypercubeAtomicReduceMicrokernel {
 
 #[cube]
 impl HypercubeAtomicReduceMicrokernel {
-    /// `cube`'s part of the rows of `input` added into their cells of `out` by the cube's first
-    /// unit. Its barriers span the cube, every unit of which reaches them.
+    /// `cube`'s part of the rows of `input` added into their cells of `out`.
     ///
     /// # Assumptions
     ///
@@ -46,6 +45,11 @@ impl HypercubeAtomicReduceMicrokernel {
     /// - `out` is bound so that a write adds into its cell atomically, in the output's element.
     /// - Every cell of `out` holds zero before the launch: each cube only adds into it.
     /// - The cubes of the launch split each row into parts, each part some cube's alone.
+    ///
+    /// # Guarantees
+    ///
+    /// - The cube's first unit adds each row's sum over the part into the row's cell of `out`.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///

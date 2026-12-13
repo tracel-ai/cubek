@@ -13,6 +13,7 @@ pub struct UnitRegionWriteMicrokernel {
 }
 
 impl UnitRegionWriteMicrokernel {
+    /// The write of `item`'s regions.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -21,12 +22,18 @@ impl UnitRegionWriteMicrokernel {
 #[cube]
 impl UnitRegionWriteMicrokernel {
     /// `total` written to `region`'s cells of `out` and `indices` by the unit that `writes`, `values`
-    /// the values each row holds. It issues no barrier; every other unit touches nothing.
+    /// the values each row holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - `region` lies within `out`'s and `indices`' tiles: the write clips nothing.
+    ///
+    /// # Guarantees
+    ///
+    /// - The unit that `writes` writes `total`'s result, a mean divided by `values`, to `region`'s
+    ///   cells of `out`, and its indices to `indices` where the item writes both.
+    /// - It issues no barrier, and every other unit touches nothing.
     ///
     /// # Panics
     ///

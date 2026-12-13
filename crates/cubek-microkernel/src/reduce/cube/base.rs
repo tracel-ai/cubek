@@ -65,6 +65,8 @@ impl CubeStagedReduceMicrokernel {
         }
     }
 
+    /// Lines of rows each plane's units lie across side by side
+    /// ([`across_rows`](Self::across_rows)).
     pub fn lines_across(&self) -> usize {
         self.lines_across
     }
@@ -99,8 +101,7 @@ impl CubeStagedReduceMicrokernel {
 #[cube]
 impl CubeStagedReduceMicrokernel {
     /// `cube`'s rows of `input` reduced into `out` and `indices` at the same region, `cube` a
-    /// region of the levels [`levels`](CubeStagedReduceMicrokernel::levels) states. Its barriers
-    /// span the cube, every unit of which reaches them.
+    /// region of the levels [`levels`](CubeStagedReduceMicrokernel::levels) states.
     ///
     /// # Assumptions
     ///
@@ -110,6 +111,12 @@ impl CubeStagedReduceMicrokernel {
     /// - Its shared memory at the launch's width
     ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
     ///   device's budget.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///

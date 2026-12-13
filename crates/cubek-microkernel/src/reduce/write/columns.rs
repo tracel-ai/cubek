@@ -15,6 +15,7 @@ pub struct UnitGroupColumnWriteMicrokernel {
 }
 
 impl UnitGroupColumnWriteMicrokernel {
+    /// The write of `item`'s columns.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -22,15 +23,21 @@ impl UnitGroupColumnWriteMicrokernel {
 
 #[cube]
 impl UnitGroupColumnWriteMicrokernel {
-    /// `total`, a column of rows' carrier, written to `out` and `indices` at the cell of
-    /// `region`'s walk its column's first unit holds, `values` the values each row holds. It
-    /// issues no barrier; the column's other units touch nothing.
+    /// `total`, a column of rows' carrier, written to `out` and `indices`, `values` the values
+    /// each row holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - Its item's lines run across the reduced dimension, each lane its own row's.
     /// - `out`'s tile masks every write past its operand's edge.
+    ///
+    /// # Guarantees
+    ///
+    /// - The column's first unit writes `total`'s result, a mean divided by `values`, to the cell
+    ///   of `out` `region`'s walk gives it, and its indices to `indices` where the item writes
+    ///   both.
+    /// - It issues no barrier, and the column's other units touch nothing.
     ///
     /// # Panics
     ///

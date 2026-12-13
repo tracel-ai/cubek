@@ -15,6 +15,7 @@ pub struct UnitPartialsReduceMicrokernel {
 }
 
 impl UnitPartialsReduceMicrokernel {
+    /// The merge of `item`'s partials.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -23,11 +24,17 @@ impl UnitPartialsReduceMicrokernel {
 #[cube]
 impl UnitPartialsReduceMicrokernel {
     /// The first `parts` partials of `partials` and `partial_indices` reduced into `out` and
-    /// `indices` by one unit, `values` the values each of the rows holds. It issues no barrier.
+    /// `indices` by one unit, `values` the values each of the rows holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's cells of `out` hold the partials' merged result, a mean divided by `values`,
+    ///   and `indices` its indices where the item writes both.
+    /// - It issues no barrier.
     ///
     /// # Panics
     ///

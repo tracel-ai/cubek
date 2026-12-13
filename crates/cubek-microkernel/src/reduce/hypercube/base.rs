@@ -50,8 +50,6 @@ impl HypercubeLastArrivalReduceMicrokernel {
 #[cube]
 impl HypercubeLastArrivalReduceMicrokernel {
     /// One cube's part of a row of `input`, the row's last cube writing it to `out` and `indices`.
-    /// Its cube barriers span the cube, every unit of which reaches them; its storage barriers
-    /// order the cube's stores before its arrival, and the last cube's loads after every arrival.
     ///
     /// # Assumptions
     ///
@@ -69,8 +67,12 @@ impl HypercubeLastArrivalReduceMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - The row's last cube to arrive writes the row's result to its cells of `out` (`k` for a
+    ///   top-k), and its indices to `indices` where the item writes both.
     /// - The launch leaves `arrivals[counter]` at zero, so its caller's counters serve the next
     ///   launch.
+    /// - Its cube barriers span the cube, every unit of which reaches them; its storage barriers
+    ///   order the cube's stores before its arrival, and the last cube's loads after every arrival.
     ///
     /// # Panics
     ///

@@ -53,6 +53,7 @@ impl PlaneShuffleReduceMicrokernel {
         }
     }
 
+    /// Lines of rows its units lie across side by side ([`across_rows`](Self::across_rows)).
     pub fn lines_across(&self) -> usize {
         self.lines_across
     }
@@ -69,6 +70,7 @@ impl PlaneShuffleReduceMicrokernel {
         .plane_levels(owner)
     }
 
+    /// Units of its plane, the plane width the device commits to.
     pub fn lanes(&self) -> usize {
         self.lanes
     }
@@ -77,14 +79,19 @@ impl PlaneShuffleReduceMicrokernel {
 #[cube]
 impl PlaneShuffleReduceMicrokernel {
     /// `plane`'s rows of `input` reduced into `out` and `indices` at the same region, `plane` a
-    /// region of the levels [`levels`](PlaneShuffleReduceMicrokernel::levels) states. Its units
-    /// meet in the plane's instructions; it issues no barrier.
+    /// region of the levels [`levels`](PlaneShuffleReduceMicrokernel::levels) states.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - The plane that runs it is [`lanes`](PlaneShuffleReduceMicrokernel::lanes) wide, the width
     ///   the device commits to, and that width is a power of two.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its units meet in the plane's instructions: it issues no barrier.
     ///
     /// # Panics
     ///

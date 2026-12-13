@@ -18,6 +18,7 @@ pub struct UnitStridedReduceMicrokernel {
 }
 
 impl UnitStridedReduceMicrokernel {
+    /// One unit's read of `item`'s rows, `stride` units reading each row in turns.
     pub fn new(item: ReduceWorkItem, stride: usize) -> Self {
         Self { item, stride }
     }
@@ -25,9 +26,8 @@ impl UnitStridedReduceMicrokernel {
 
 #[cube]
 impl UnitStridedReduceMicrokernel {
-    /// The lines of `input` from `first` on, a turn apart, accumulated by one unit from the
-    /// identity, line `l` as line `offset + l` of its row, a row of `values` values. It issues no
-    /// barrier.
+    /// The lines of `input` from `first` on, a turn apart, read by one unit, line `l` as line
+    /// `offset + l` of its row, a row of `values` values.
     ///
     /// # Assumptions
     ///
@@ -35,6 +35,12 @@ impl UnitStridedReduceMicrokernel {
     /// - `first` is below the stride, the units that read the row together: one step past the full
     ///   ones then covers the rest.
     /// - Past `values`, `input` reads the edge monoid's identity.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its carrier holds those lines accumulated from the identity, and its value count is
+    ///   `values`.
+    /// - It issues no barrier.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         input: &Tile,

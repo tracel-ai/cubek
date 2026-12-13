@@ -20,6 +20,7 @@ pub struct PlaneLineReduceMicrokernel {
 }
 
 impl PlaneLineReduceMicrokernel {
+    /// The read of `item`'s rows by a plane of `lanes` units.
     pub fn new(item: ReduceWorkItem, lanes: usize) -> Self {
         Self { item, lanes }
     }
@@ -28,14 +29,19 @@ impl PlaneLineReduceMicrokernel {
 #[cube]
 impl PlaneLineReduceMicrokernel {
     /// As [`PlaneShuffleReduceMicrokernel::reduce`](crate::reduce::plane::PlaneShuffleReduceMicrokernel::reduce),
-    /// one line of rows wide. The plane's units meet across it in its instructions; it issues no
-    /// barrier.
+    /// one line of rows wide.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - The plane that runs it is as wide as the lanes it was built with ([`new`](Self::new)),
     ///   the width the device commits to.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - The plane's units meet across it in its instructions: it issues no barrier.
     ///
     /// # Panics
     ///

@@ -20,6 +20,7 @@ pub struct CubeLineReduceMicrokernel {
 }
 
 impl CubeLineReduceMicrokernel {
+    /// The read of `item`'s rows by a cube of `planes` planes of `lanes` units.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize) -> Self {
         Self {
             item,
@@ -32,13 +33,19 @@ impl CubeLineReduceMicrokernel {
 #[cube]
 impl CubeLineReduceMicrokernel {
     /// As [`CubeStagedReduceMicrokernel::reduce`](crate::reduce::cube::CubeStagedReduceMicrokernel::reduce),
-    /// one line of rows wide. Its barriers span the cube, every unit of which reaches them.
+    /// one line of rows wide.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
     ///   wide as the lanes it was built with, the width the device commits to.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///

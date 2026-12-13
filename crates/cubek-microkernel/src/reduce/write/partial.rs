@@ -14,6 +14,7 @@ pub struct UnitPartialStoreMicrokernel {
 }
 
 impl UnitPartialStoreMicrokernel {
+    /// The store of `item`'s partials.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -21,12 +22,17 @@ impl UnitPartialStoreMicrokernel {
 
 #[cube]
 impl UnitPartialStoreMicrokernel {
-    /// `acc`, one unit's carrier, stored as partial `part` of `partials` and `partial_indices`. It
-    /// issues no barrier.
+    /// `acc`, one unit's carrier, stored as partial `part` of `partials` and `partial_indices`.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    ///
+    /// # Guarantees
+    ///
+    /// - Partial `part` of `partials` holds `acc`'s lines, and of `partial_indices` their indices
+    ///   where its carrier keeps any.
+    /// - It issues no barrier.
     ///
     /// # Panics
     ///

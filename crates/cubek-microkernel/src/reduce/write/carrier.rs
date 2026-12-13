@@ -16,6 +16,7 @@ pub struct UnitCarrierWriteMicrokernel {
 }
 
 impl UnitCarrierWriteMicrokernel {
+    /// The write of `item`'s carriers.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -24,11 +25,17 @@ impl UnitCarrierWriteMicrokernel {
 #[cube]
 impl UnitCarrierWriteMicrokernel {
     /// `acc`, one unit's carrier, written to `out` and `indices`, `values` the values each of its
-    /// rows holds. It issues no barrier.
+    /// rows holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's cells of `out` hold `acc`'s result, a mean divided by `values`, and `indices`
+    ///   its indices where the item writes both.
+    /// - It issues no barrier.
     ///
     /// # Panics
     ///

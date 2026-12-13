@@ -15,6 +15,7 @@ pub struct UnitLinesWriteMicrokernel {
 }
 
 impl UnitLinesWriteMicrokernel {
+    /// The write of `item`'s lines.
     pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
@@ -23,12 +24,18 @@ impl UnitLinesWriteMicrokernel {
 #[cube]
 impl UnitLinesWriteMicrokernel {
     /// `acc`, one unit's carrier, written to `out` and `indices` in lines `W` wide, `values` the
-    /// values each of its rows holds. It issues no barrier.
+    /// values each of its rows holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - `out`'s tile masks every write past its operand's edge.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each slot of `out` holds `acc`'s line, a mean divided by `values`, or its indices where
+    ///   the item writes them alone; `indices` holds them where the item writes both.
+    /// - It issues no barrier.
     ///
     /// # Panics
     ///

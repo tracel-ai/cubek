@@ -54,8 +54,7 @@ impl PlaneColumnsReduceMicrokernel {
 #[cube]
 impl PlaneColumnsReduceMicrokernel {
     /// As [`PlaneShuffleReduceMicrokernel::reduce`](crate::reduce::plane::PlaneShuffleReduceMicrokernel::reduce),
-    /// several lines of rows wide. Each column's units meet within it in the plane's instructions;
-    /// it issues no barrier.
+    /// several lines of rows wide.
     ///
     /// # Assumptions
     ///
@@ -64,6 +63,12 @@ impl PlaneColumnsReduceMicrokernel {
     /// - The plane that runs it is as wide as the lanes it was built with ([`new`](Self::new)),
     ///   the width the device commits to, and `plane` is a region of the levels
     ///   [`levels`](PlaneColumnsReduceMicrokernel::levels) states.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Each column's units meet within it in the plane's instructions: it issues no barrier.
     ///
     /// # Panics
     ///

@@ -22,6 +22,8 @@ pub struct UnitWalkReduceMicrokernel {
 }
 
 impl UnitWalkReduceMicrokernel {
+    /// One unit's walk of `item`'s rows, `columns` lines of them, `per_step` positions of the
+    /// reduced dimension a step.
     pub fn new(item: ReduceWorkItem, per_step: usize, columns: usize) -> Self {
         Self {
             item,
@@ -33,13 +35,18 @@ impl UnitWalkReduceMicrokernel {
 
 #[cube]
 impl UnitWalkReduceMicrokernel {
-    /// The cells of `input` `region`'s walk gives this unit, accumulated from the identity. It
-    /// issues no barrier.
+    /// The cells of `input` `region`'s walk gives this unit, read by it alone.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - Its item's lines run across the reduced dimension, each lane its own row's.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its carrier holds those cells accumulated from the identity, and its value count is the
+    ///   values each of its rows holds.
+    /// - It issues no barrier.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         region: &Region,

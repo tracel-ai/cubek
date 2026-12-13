@@ -61,7 +61,7 @@ impl CubeColumnsReduceMicrokernel {
 #[cube]
 impl CubeColumnsReduceMicrokernel {
     /// As [`CubeStagedReduceMicrokernel::reduce`](crate::reduce::cube::CubeStagedReduceMicrokernel::reduce),
-    /// several lines of rows wide. Its barriers span the cube, every unit of which reaches them.
+    /// several lines of rows wide.
     ///
     /// # Assumptions
     ///
@@ -70,6 +70,12 @@ impl CubeColumnsReduceMicrokernel {
     /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
     ///   wide as the lanes it was built with, the width the device commits to, and `cube` is a
     ///   region of the levels [`levels`](CubeColumnsReduceMicrokernel::levels) states.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///

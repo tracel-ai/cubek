@@ -19,12 +19,18 @@ pub struct UnitDirectReduceMicrokernel {
 
 #[cube]
 impl UnitDirectReduceMicrokernel {
-    /// One unit's row of `input` reduced into `out` and `indices`. It issues no barrier.
+    /// One unit's rows of `input` reduced into `out` and `indices`.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - `input` is the unit's whole rows: its lines stop at the rows' end.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - It issues no barrier.
     ///
     /// # Panics
     ///
