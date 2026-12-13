@@ -269,9 +269,7 @@ where
 {
     let mut settings: Vec<R::Settings> = Vec::new();
     for setting in lists.into_iter().flatten() {
-        if !settings.contains(&setting) {
-            settings.push(setting);
-        }
+        push_if_absent(&mut settings, setting);
     }
     settings
         .into_iter()
@@ -284,6 +282,13 @@ where
         .collect()
 }
 
+/// Pushes `item` onto `items` unless `items` already holds it.
+fn push_if_absent<T: PartialEq>(items: &mut Vec<T>, item: T) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
+}
+
 /// What a routine at `settings` made of `problem`.
 fn served(problem: &MatmulRoutineProblem, settings: &[(String, Preparer<'_>)]) -> Served {
     let mut prepared = 0;
@@ -291,12 +296,7 @@ fn served(problem: &MatmulRoutineProblem, settings: &[(String, Preparer<'_>)]) -
     for (_, prepare) in settings {
         match prepare(problem) {
             Ok(()) => prepared += 1,
-            Err(refusal) => {
-                let refusal = refusal.to_string();
-                if !refusals.contains(&refusal) {
-                    refusals.push(refusal);
-                }
-            }
+            Err(refusal) => push_if_absent(&mut refusals, refusal.to_string()),
         }
     }
     refusals.sort();
