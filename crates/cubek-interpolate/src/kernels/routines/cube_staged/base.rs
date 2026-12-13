@@ -8,14 +8,14 @@ use crate::kernels::{
 };
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::interpolate::InterpolateOperand;
 use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
-use cubek_std::Hardware;
+use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateOperand};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::{Hardware, UnitDispatch};
 
-/// What [`CubeStagedInterpolateRoutine`] declines with on a CPU, which has no shared memory to
-/// stage a window in.
+/// What [`CubeStagedInterpolateRoutine`] declines with where a core sweeps the units, as on a CPU
+/// runtime, which has no shared memory to stage a window in.
 pub const STAGED_INTERPOLATE_ON_CPU: Decline = Decline::Unserved {
     why: "a CPU has no shared memory to stage the tap window in",
 };
@@ -68,7 +68,10 @@ impl Routine for CubeStagedInterpolateRoutine {
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        microkernel.vectorize(&space::cube_space(partitioning), vectorization);
+        let cube_space = InterpolateCubeSpace {
+            channel_count: partitioning.leaf().extent(space::CHANNEL),
+        };
+        microkernel.vectorize(&cube_space, vectorization);
     }
 
     fn prepare(
@@ -76,7 +79,7 @@ impl Routine for CubeStagedInterpolateRoutine {
         problem: &InterpolateRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        if hw.properties.hardware.num_cpu_cores.is_some() {
+        if let UnitDispatch::Sweeping { .. } = hw.unit_dispatch() {
             return Err(STAGED_INTERPOLATE_ON_CPU);
         }
         let plane_width = hw.dispatch_plane_size() as usize;
@@ -124,9 +127,12 @@ impl Routine for CubeStagedInterpolateRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = InterpolateCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &space::cube_space(&blueprint.partitioning),
+            &cube_space,
             grid.planes(),
             estimate,
         );

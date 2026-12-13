@@ -6,8 +6,17 @@ use cubecl::{ir::ElemType, prelude::*};
 use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
 
 /// Every cube of the launch, resampling its box of the output one channel block at a time, each
-/// block's tap window staged in shared memory once and read there by every tap. Where `padded`,
-/// the stage lays the channels out in lines of that width.
+/// block's tap window staged in shared memory once and read there by every tap.
+///
+/// - `input`: the NHWC input, gathered over every output position's taps, each tap past its edge
+///   read as the mode's boundary says where the binding is checked.
+/// - `output`: the NHWC output, one cell per output position and channel.
+/// - `partitioning`: the cubes, the planes' rows and the units' cells and channel runs.
+/// - `row`, `col`: the source coordinate of an output row and of an output column, which place
+///   its taps and weigh them.
+/// - `padded`: the width of the lines the stage lays the channels out in, where it is not the
+///   binding's.
+/// - `microkernel`: what each block of a cube's walk runs.
 #[cube(launch)]
 pub fn cube_staged_interpolate_kernel<E: Float, F: SeparableFilterFamily>(
     input: &TileTensor<'_>,

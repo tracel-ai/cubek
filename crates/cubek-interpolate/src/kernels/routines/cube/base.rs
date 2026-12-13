@@ -7,10 +7,10 @@ use crate::kernels::{
 };
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::interpolate::InterpolateOperand;
 use cubek_microkernel::interpolate::cube::{
     CubeInterpolateMicrokernel, CubeInterpolateMicrokernelSettings,
 };
+use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -107,7 +107,10 @@ impl Routine for CubeInterpolateRoutine {
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        microkernel.vectorize(&space::cube_space(partitioning), vectorization);
+        let cube_space = InterpolateCubeSpace {
+            channel_count: partitioning.leaf().extent(space::CHANNEL),
+        };
+        microkernel.vectorize(&cube_space, vectorization);
     }
 
     fn prepare(
@@ -146,9 +149,12 @@ impl Routine for CubeInterpolateRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = InterpolateCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &space::cube_space(&blueprint.partitioning),
+            &cube_space,
             grid.planes(),
             estimate,
         );

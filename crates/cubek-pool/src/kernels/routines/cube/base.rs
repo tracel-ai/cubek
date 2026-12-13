@@ -4,8 +4,8 @@ use crate::kernels::space;
 use crate::kernels::{PoolBinding, PoolRoutine, PoolRoutineProblem, PoolTensors};
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::pool::PoolOperand;
 use cubek_microkernel::pool::cube::{CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings};
+use cubek_microkernel::pool::{PoolCubeSpace, PoolOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -86,7 +86,10 @@ impl Routine for CubeMaxPoolRoutine {
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<PoolOperand>,
     ) {
-        microkernel.vectorize(&space::cube_space(partitioning), vectorization);
+        let cube_space = PoolCubeSpace {
+            channel_count: partitioning.leaf().extent(space::CHANNEL),
+        };
+        microkernel.vectorize(&cube_space, vectorization);
     }
 
     fn prepare(
@@ -125,9 +128,12 @@ impl Routine for CubeMaxPoolRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = PoolCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &space::cube_space(&blueprint.partitioning),
+            &cube_space,
             grid.planes(),
             estimate,
         );
