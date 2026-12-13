@@ -12,6 +12,8 @@ use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 /// # Assumptions
 ///
 /// - A top-k keeps at least one value (`k > 0`).
+/// - Its microkernels' input is read in lines `N` wide along `lines_along`: they count a line's
+///   lanes of one row from `lines_along` and `N` alone, never from the input's tile.
 /// - Where its carrier keeps indices, a row holds fewer than `u32::MAX` values, so each position
 ///   fits a `u32` below the empty slot's index.
 /// - It writes what its operation writes ([`ReduceOperation::writes`]), or both halves where the
@@ -29,8 +31,7 @@ pub struct ReduceWorkItem {
     /// The element the values accumulate in.
     pub accumulator: ElemType,
     /// The dimension the input's lines run along: [`REDUCED`] where a line holds values of one
-    /// row, [`BATCH`](crate::reduce::BATCH) where each lane is its own row's. The host plans by it;
-    /// the device reads the same fact off its input's tile ([`Tile::vector_tile`](cubecl::tile::Tile::vector_tile)).
+    /// row, [`BATCH`](crate::reduce::BATCH) where each lane is its own row's.
     pub lines_along: Dimension,
     /// What its owner writes: [`Both`](ReduceWrites::Both) where the indices go beside the
     /// values, to a second output laid out as the first, an argmax's or a top-k's both halves from
@@ -94,8 +95,12 @@ impl ReduceWorkItem {
             .widest_line_in_register_bytes(register_bytes, value_bytes)
     }
 
-    /// Lanes of a line `width` lanes wide that hold one row's values: all of them along the row,
-    /// one across rows, each lane its own row's.
+    /// Lanes of a line `width` lanes wide that hold one row's values.
+    ///
+    /// # Guarantees
+    ///
+    /// - `width` where its lines run along the row, one where they run across rows, each lane its
+    ///   own row's.
     pub fn row_lanes_at_lane_count(&self, width: usize) -> usize {
         match self.lines_along == REDUCED {
             true => width,

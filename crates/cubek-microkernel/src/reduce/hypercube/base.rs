@@ -29,8 +29,17 @@ pub struct HypercubeLastArrivalReduceMicrokernel {
 
 impl HypercubeLastArrivalReduceMicrokernel {
     /// The read each cube reduces its part with.
+    ///
+    /// # Guarantees
+    ///
+    /// - The part it was built with, whose plane width and count its cubes run at.
     pub fn part(&self) -> CubeStridedReduceMicrokernel {
         self.part
+    }
+
+    /// The item its cubes reduce, as its part reads it.
+    pub fn item(&self) -> ReduceWorkItem {
+        self.part.item()
     }
 }
 

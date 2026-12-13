@@ -465,11 +465,10 @@ impl ReduceRoutineProblem {
         Space::new(&self.extents())
     }
 
-    /// The values of one row a line `lane_count` wide holds: `lane_count` where the lines lie along
-    /// the reduced dim, one where they lie across it.
+    /// The values of one row a line `lane_count` wide holds, as its microkernels count them
+    /// ([`ReduceWorkItem::row_lanes_at_lane_count`]).
     pub fn row_value_count_at_lane_count(&self, lane_count: usize) -> usize {
-        self.input_load_at_lane_count(lane_count)
-            .extent_along(REDUCED)
+        self.work_item().row_lanes_at_lane_count(lane_count)
     }
 
     /// The box an owner holds: one row, or `lane_count` rows side by side across the reduced axis,
