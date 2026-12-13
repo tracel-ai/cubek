@@ -1091,6 +1091,31 @@ mod tests {
         ));
     }
 
+    /// Each listed float setting is one candidate a race measures, taken in the order listed and
+    /// never deduplicated, so the list's members and their order are what a race takes. The
+    /// fourth and the seventh are alike, the staged cube's box with a second stage in flight at
+    /// four cubes a worker: dropping either changes the race.
+    #[test]
+    fn lists_every_float_candidate_a_race_takes_in_order() {
+        let hw = offering(devices::strix_halo());
+        let names: Vec<String> = HypercubeLastArrivalMatmulRoutine::settings(&hw)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=4",
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=1",
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 cubes_per_worker=2",
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 stages_in_flight=2 cubes_per_worker=4",
+                "hypercube-last-arrival-matmul units=4x4x2 planes=2x4 cubes_per_worker=4",
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 stages_in_flight=2 cubes_per_worker=2",
+                "hypercube-last-arrival-matmul units=4x4x1 planes=2x4 stages_in_flight=2 cubes_per_worker=4",
+            ]
+        );
+    }
+
     /// Where one cube's stores do not reach another within a launch, or the device reports no
     /// worker or none at all, it lists no setting for a float or a packed product; where its
     /// cubes meet, it lists some for each.
