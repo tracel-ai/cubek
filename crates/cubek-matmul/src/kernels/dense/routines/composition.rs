@@ -67,7 +67,7 @@ pub enum Format {
 }
 
 impl Format {
-    pub fn name(self) -> String {
+    pub fn to_name(self) -> String {
         match self {
             Format::Float(element) => format!("{element}"),
             Format::Codes(name, ..) => name.to_string(),
@@ -442,8 +442,8 @@ fn render_all() -> String {
                 let (problem, layout) = product(&hw, rows, activation, weight, K_EXTENT, N_EXTENT);
                 out.push_str(&format!(
                     "# {device} · {rows} rows · {} × {} ({layout})\n",
-                    activation.name(),
-                    weight.name()
+                    activation.to_name(),
+                    weight.to_name()
                 ));
                 let lists = match problem.packings() != MatmulOperands::all(None) {
                     true => &packed_routines,

@@ -1614,8 +1614,8 @@ mod tests {
                                 Some(Some(power)) => past_ceiling.push(format!(
                                     "{device} · {rows} rows · {} × {}: {routine} {setting} \
                                      first serves {dimension} = {ODD_FACTOR} × 2^{power}",
-                                    activation.name(),
-                                    weight.name()
+                                    activation.to_name(),
+                                    weight.to_name()
                                 )),
                             }
                         }
