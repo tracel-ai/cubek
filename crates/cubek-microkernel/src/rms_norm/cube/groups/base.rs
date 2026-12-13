@@ -30,7 +30,7 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// - It plans its units' shares at its work item's width, and runs at every narrower width that
 ///   divides the dim, a unit's share past
-///   [`MAX_LINES_PER_UNIT`](HeldRowShape::MAX_LINES_PER_UNIT) lines walked in a loop.
+///   16 lines walked in a loop.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitGroupRmsNormMicrokernel {
     #[cube(comptime)]
@@ -171,7 +171,7 @@ impl Microkernel for UnitGroupRmsNormMicrokernel {
     }
 
     /// The group the settings target, each a power of two: grown to keep each unit's share within
-    /// [`MAX_LINES_PER_UNIT`](HeldRowShape::MAX_LINES_PER_UNIT) lines, bounded by the row's lines
+    /// 16 lines, bounded by the row's lines
     /// and a cube's units, summing as the device allows ([`GroupSum::of`]). Where a cube's units
     /// cannot hold the row within that bound, each walks its longer share in a loop: every device
     /// runs it.

@@ -14,15 +14,15 @@ use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestIn
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A SwiGLU on the host: its fused rows, eighths between `-4` and `4`, exact in `f16`, and what it
-/// writes.
-struct HostSwiglu {
-    input: Vec<f32>,
+/// A SwiGLU on the host, the one reference every SwiGLU microkernel is checked against: its fused
+/// rows `[rows, 2, dim]`, eighths between `-4` and `4`, exact in `f16`, and what it writes.
+pub(crate) struct HostSwiglu {
+    pub input: Vec<f32>,
     batch: RowBatch,
 }
 
 impl HostSwiglu {
-    fn new(batch: RowBatch) -> Self {
+    pub(crate) fn new(batch: RowBatch) -> Self {
         let RowBatch { rows, dim } = batch;
         let input = (0..rows * 2 * dim)
             .map(|i| ((i * 37) % 65) as f32 / 8.0 - 4.0)
@@ -31,7 +31,7 @@ impl HostSwiglu {
     }
 
     /// `silu(gate) · up`, `[rows, dim]`.
-    fn out(&self) -> HostData {
+    pub(crate) fn out(&self) -> HostData {
         let RowBatch { rows, dim } = self.batch;
         let out = (0..rows * dim)
             .map(|idx| {

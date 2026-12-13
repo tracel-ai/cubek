@@ -93,7 +93,7 @@ fn planes_sum(
     let first = slot * planes;
 
     let plane_sum = UnitShare::Plane.reduce::<f32>(partial, Monoid::Sum);
-    if unit % lanes == 0 {
+    if unit.is_multiple_of(lanes) {
         slots[first + unit / lanes] = plane_sum;
     }
 

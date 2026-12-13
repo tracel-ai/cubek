@@ -7,9 +7,9 @@ use cubek_microkernel::row_store::CubeStage;
 
 /// Every cube, running its groups' rows, written out as `stage` says.
 ///
-/// - `input`: the rows, `[rows, dim]`, read once.
-/// - `weight`: the scale each column takes, `[dim]`, broadcast over the rows.
-/// - `out`: the normalized rows, `[rows, dim]`, written once, plain or packed.
+/// - `input`: the rows, `[b, r, d]`, read once.
+/// - `weight`: the scale each column takes, `[d]` broadcast over the rows, or `[r, d]`.
+/// - `out`: the normalized rows, `[b, r, d]`, written once, plain or packed.
 /// - `epsilon`: what the mean square is offset by before its root.
 /// - `partitioning`: the launch's cubes and the rows their groups own.
 #[cube(launch_unchecked)]

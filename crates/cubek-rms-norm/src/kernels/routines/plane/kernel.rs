@@ -7,9 +7,9 @@ use cubek_microkernel::row_store::OwnerLines;
 
 /// Every plane of the launch, running its row.
 ///
-/// - `input`: the rows, `[rows, dim]`, read once.
-/// - `weight`: the scale each column takes, `[dim]`, broadcast over the rows.
-/// - `out`: the normalized rows, `[rows, dim]`, written once.
+/// - `input`: the rows, `[b, r, d]`, read once.
+/// - `weight`: the scale each column takes, `[d]` broadcast over the rows, or `[r, d]`.
+/// - `out`: the normalized rows, `[b, r, d]`, written once.
 /// - `epsilon`: what the mean square is offset by before its root.
 /// - `partitioning`: the launch's planes and the rows they own.
 #[cube(launch_unchecked)]

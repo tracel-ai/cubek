@@ -7,8 +7,8 @@ use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 /// Every cube, running its groups' runs, written out as `stage` says.
 ///
-/// - `input`: the fused rows, `[rows, 2 · dim]`, the gate half then the up half, read once.
-/// - `out`: the gated rows, `[rows, dim]`, written once, plain or packed.
+/// - `input`: the fused rows, `[r, h, d]`, the gate at `h = 0` and the up at `h = 1`, read once.
+/// - `out`: the gated rows, `[r, d]`, written once, plain or packed.
 /// - `partitioning`: the launch's cubes and the runs their groups own.
 #[cube(launch_unchecked)]
 pub fn cube_swiglu_kernel<E: Float, N: Size, O: Destination>(

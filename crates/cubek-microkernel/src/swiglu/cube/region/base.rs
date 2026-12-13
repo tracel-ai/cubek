@@ -87,9 +87,9 @@ impl CubeRegionSwigluMicrokernel {
     /// - Writes every cell of `out` identically to [`swiglu`](CubeRegionSwigluMicrokernel::swiglu).
     /// - Atomically raises `amax[0]` to at least the largest magnitude written within
     ///   `[0..bounds.rows, 0..bounds.cols)`, an infinite one included. The atomics compare the
-    ///   bits of non-negative `f32`s, which order as the values do, a NaN's above every number: a
-    ///   NaN written raises `amax[0]` to a NaN where the device's plane maximum keeps it, and is
-    ///   left out where its plane maximum drops NaNs (IEEE `maxNum`).
+    ///   bits of non-negative `f32`s, which order as the values do, a NaN's above every number:
+    ///   a NaN written is dropped where the device's maximum drops NaNs (IEEE `maxNum`), and
+    ///   raises `amax[0]` to a NaN where it keeps them.
     ///
     /// # Panics
     ///

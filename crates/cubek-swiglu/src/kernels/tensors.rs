@@ -295,7 +295,7 @@ impl<Out> SwigluTensors<Out> {
 }
 
 impl<Out> SwigluBinding<Out> {
-    /// The same binding, its output turned into `T` — what a destination's launch takes.
+    /// The same binding, its output turned into `T`: what a destination's launch takes.
     pub fn map_out<T>(self, f: impl FnOnce(Out) -> T) -> SwigluBinding<T> {
         SwigluBinding {
             launcher: self.launcher,
