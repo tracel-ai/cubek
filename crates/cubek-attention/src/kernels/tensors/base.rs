@@ -118,7 +118,8 @@ pub struct AttentionTensors {
     lengths: PlainTensor,
     /// How the queries lie: dense, or end to end.
     queries: AdmittedQueries,
-    /// The output as the kernel writes it, `[b, kv, g, q, dv]` over the caller's buffer.
+    /// The output as the kernel writes it, `[b, kv, g, q, dv]` over the caller's buffer: the only
+    /// form of it kept, since every launch writes through this view.
     out_view: PlainTensor,
     scoring: AttentionScoring,
     /// Each query's logsumexp as the kernel writes it, `[b, kv, g, q]` over the caller's `[b, h, q]`
@@ -155,8 +156,9 @@ impl core::fmt::Debug for AttentionTensors {
 impl AttentionTensors {
     /// Attention of `queries` over `kv`, each query scoring the keys as `scoring` says, written
     /// into `out`, `[b, q, h, dv]` at any strides, `dv` the values' head dim, or `[Σ q_b, h, dv]`
-    /// where the queries lie end to end. Every way of stating an attention comes through here: [`new`](Self::new), [`paged`](Self::paged) and
-    /// [`packed`](Self::packed) are this call on one kind of source. A source listing blocks of
+    /// where the queries lie end to end. Every way of stating an attention comes through here:
+    /// [`new`](Self::new), [`paged`](Self::paged) and [`packed`](Self::packed) are this call on one
+    /// kind of source. A source listing blocks of
     /// keys is read as pools of pages of one block each, its lists composed with its pages on the
     /// device once every check has passed.
     ///
@@ -403,6 +405,11 @@ impl AttentionTensors {
     /// What one query of each head costs over the first `depth_count` keys
     /// ([`AttentionRoutineProblem::one_query_work_at_depth`]), as a caller racing a float call
     /// weighs it.
+    ///
+    /// # Guarantees
+    ///
+    /// Counts the problem's work alone, whichever kernel serves it, as
+    /// [`key_at_depth`](Self::key_at_depth) keys the same call.
     ///
     /// # Errors
     ///

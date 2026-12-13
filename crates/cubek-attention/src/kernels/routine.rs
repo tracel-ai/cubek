@@ -35,8 +35,9 @@ pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     /// The views of the workspace a launch reads and writes: `()` where it keeps nothing there.
     type Kept;
 
-    /// What a launch of `blueprint` for `problem` keeps in the caller's workspace: nothing unless
-    /// the routine says otherwise.
+    /// What a launch of `blueprint` for `problem` keeps in the caller's workspace, counted in slots
+    /// and counters rather than bytes, since its bytes and the views [`carve`](Self::carve) cuts
+    /// both read the count: nothing unless the routine says otherwise.
     fn workspace_slots(
         _problem: &AttentionRoutineProblem,
         _blueprint: &AttentionBlueprint<M, SM>,

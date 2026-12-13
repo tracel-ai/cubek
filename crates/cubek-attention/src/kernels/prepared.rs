@@ -27,6 +27,8 @@ use cubek_std::routine::Grid;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionPrepared {
     query: PreparedQueryRead,
+    /// The bytes the launches keep in the workspace, held beside the blueprint so a comparison or
+    /// a caller covering the workspace reads them without the routine.
     required: AttentionWorkspaceBytes,
     blueprint: AttentionPreparedBlueprint,
 }

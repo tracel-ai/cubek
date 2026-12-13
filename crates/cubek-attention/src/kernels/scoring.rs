@@ -21,6 +21,11 @@ impl AttentionScoring {
 
 /// The scale an attention's scores take before the softmax: the standard `1 / sqrt(head_dim)`
 /// or a custom scale. Two custom scales are equal where their bits are.
+///
+/// # Guarantees
+///
+/// A launch takes the standard scale over the keys' head dim: a query read wider than its keys,
+/// as one followed by its QJL projection is, scores at its keys' scale.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum ScoreScale {
     /// `1 / sqrt(head_dim)`, read off the head the scores are taken over.

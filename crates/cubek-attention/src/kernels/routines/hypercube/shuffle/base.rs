@@ -317,7 +317,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
 
 impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
     /// How `blueprint` lays out the slots its cubes leave for `problem`, as its merge reads them.
-    pub(crate) fn slots_shape(
+    pub fn slots_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
     ) -> HypercubeMergeShape {
@@ -331,7 +331,7 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
     /// What a launch of `blueprint` keeps in the workspace for `problem`: a slot for each cube
     /// sharing a box, for every query, and for the last arrival a counter for every box of the
     /// cube's queries.
-    pub(crate) fn slots(
+    pub fn slots(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
     ) -> AttentionWorkspaceSlots {

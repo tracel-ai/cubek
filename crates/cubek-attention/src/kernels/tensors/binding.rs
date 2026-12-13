@@ -1,4 +1,3 @@
-use crate::kernels::PackedCacheBinding;
 use cubecl::prelude::TensorArg;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -7,6 +6,13 @@ use cubek_std::routine::Breakable;
 /// What a routine that stages its keys rests on: a packed cache whose keys carry the QJL fix-up
 /// reaches no such routine.
 const A_STAGE_IS_ONE_TILE: &str = "a stage of keys should be one tile, and a fix-up is a second";
+
+/// A packed cache bound for a launch.
+pub struct PackedCacheBinding {
+    pub key: TileTensorLaunch,
+    pub value: TileTensorLaunch,
+    pub fixup: Option<TileTensorLaunch>,
+}
 
 /// The arguments of one launch, its operands bound under its launcher. Not `Debug`: the tile DSL's
 /// `Launcher` is not.

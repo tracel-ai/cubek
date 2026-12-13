@@ -1,7 +1,7 @@
 //! A packed cache as the attention reads it: each operand's codebook indices packed into words,
 //! its per-vector norms and the codebook, and the keys' QJL fix-up where there is one.
 
-use crate::kernels::{KvSource, PACKED_WIDTH_UNREAD};
+use crate::kernels::{KvSource, PACKED_WIDTH_UNREAD, PackedCacheBinding};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::Decline;
@@ -231,13 +231,6 @@ impl PackedAttentionCache {
                 .transpose()?,
         })
     }
-}
-
-/// A packed cache bound for a launch.
-pub struct PackedCacheBinding {
-    pub key: TileTensorLaunch,
-    pub value: TileTensorLaunch,
-    pub fixup: Option<TileTensorLaunch>,
 }
 
 /// The dimension of a codebook's table, its positions: outside every kernel's space.

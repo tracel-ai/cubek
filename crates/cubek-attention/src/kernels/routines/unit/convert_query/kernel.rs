@@ -10,7 +10,7 @@ use cubecl::{self as cubecl};
 ///   written.
 /// - `elements`: the elements `dst` holds.
 #[cube(launch_unchecked)]
-pub(crate) fn unit_convert_query_attention_kernel<S: Float, D: Float>(
+pub fn unit_convert_query_attention_kernel<S: Float, D: Float>(
     src: &Tensor<S>,
     dst: &mut Tensor<D>,
     elements: u32,

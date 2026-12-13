@@ -26,6 +26,10 @@ use std::sync::Arc;
 ///   same output and leaves the workspace's counters at zero.
 /// - A launch whose workspace is absent or too small declines it as unsupported while preparing,
 ///   before anything is launched.
+/// - [`prepare`](Self::prepare), [`estimate`](Self::estimate) and
+///   [`workspace_bytes`](Self::workspace_bytes) answer `None` where the kernel does not serve the
+///   problem, and a broken preparation as an error: a caller racing candidates skips the first and
+///   reports the second.
 #[derive(Debug, Clone)]
 pub struct AttentionCandidate {
     hw: Hardware,

@@ -61,6 +61,9 @@ pub struct AttentionRoutineProblem {
 
 /// How an attention's queries lie.
 ///
+/// Dense queries carry the dimension they are read along: a problem whose group's heads lie along
+/// the query dimension does not give back the caller's queries and heads without it.
+///
 /// # Guarantees
 ///
 /// Queries end to end are read along their positions ([`dimension`](Self::dimension)).
@@ -131,6 +134,11 @@ impl AttentionRoutineProblem {
     /// widest class of every step, so a walk over the classes compiles both launches of every
     /// setting; the powers between land the tuning key's buckets
     /// ([`AttentionKey`](crate::kernels::AttentionKey)).
+    ///
+    /// # Guarantees
+    ///
+    /// The classes increase, none past `limit_count`, and the last is `limit_count` where it is at
+    /// most [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS).
     pub fn capacity_classes_up_to(limit_count: usize) -> Vec<usize> {
         let mut classes = Vec::new();
         for class in std::iter::successors(Some(2usize), |class| Some(class * 2)) {
@@ -145,6 +153,10 @@ impl AttentionRoutineProblem {
     /// Nothing, where the workspace attached to this problem holds `required`, or where `required`
     /// is nothing: what a routine keeping anything there checks as it prepares.
     ///
+    /// # Guarantees
+    ///
+    /// Admits a `required` of nothing whether a workspace is attached or not.
+    ///
     /// # Errors
     ///
     /// [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) where none is attached,
@@ -156,6 +168,10 @@ impl AttentionRoutineProblem {
 
     /// Nothing, where `hw` runs every element of this problem: it computes in and stores the
     /// query's, and stores each side of the cache's. What every routine checks as it prepares.
+    ///
+    /// # Guarantees
+    ///
+    /// Reads only the Features `hw` reports, never a client.
     ///
     /// # Errors
     ///
@@ -176,6 +192,11 @@ impl AttentionRoutineProblem {
     /// Nothing, where this problem has a sequence, a head, a query and a feature: what every
     /// routine checks as it prepares, an empty output being no launch.
     ///
+    /// # Guarantees
+    ///
+    /// The keys the buffers hold are not among the extents it checks: an empty cache is each
+    /// routine's to serve.
+    ///
     /// # Errors
     ///
     /// [`ATTENTION_EXTENT_EMPTY`].
@@ -195,6 +216,10 @@ impl AttentionRoutineProblem {
     }
 
     /// This problem on a workspace of any size: what the bytes a launch keeps are counted on.
+    ///
+    /// # Guarantees
+    ///
+    /// Differs from this problem in its workspace alone.
     pub fn unbounded(&self) -> Self {
         Self {
             workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
@@ -255,6 +280,11 @@ impl AttentionRoutineProblem {
     /// What one query of each head costs over the first `depth_count` keys, or every key the
     /// buffers hold where fewer: both contractions, and every operand's elements read or written
     /// once.
+    ///
+    /// # Guarantees
+    ///
+    /// Counts one query of every head of every sequence however the queries lie
+    /// ([`caller_dims`](Self::caller_dims)).
     pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
         let (batch, heads, _) = self.caller_dims();
         let depth = depth_count.min(self.key_count);
@@ -274,6 +304,10 @@ impl AttentionRoutineProblem {
 
     /// The batch, the query heads and the queries of a sequence as the caller states them: a group's
     /// heads read along the queries are heads of one position.
+    ///
+    /// # Guarantees
+    ///
+    /// Their product is the problem's sequences times its key heads, group and queries.
     pub fn caller_dims(&self) -> (usize, usize, usize) {
         let (group, queries) = self
             .queries
