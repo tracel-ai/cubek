@@ -274,3 +274,33 @@ impl core::fmt::Display for PlaneFragmentInstruction {
         write!(f, "{name}={m}x{n}x{k}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::FloatKind;
+
+    /// Rows along `n` exchange the instruction's edges along `m` and `n`, so a plane's tile and its
+    /// stages' tiles follow: a `16 × 8` instruction is eight rows of the product by sixteen of its
+    /// columns.
+    #[test]
+    fn rows_along_n_exchange_the_instructions_edges() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let mma = PlaneFragmentInstruction::mma(MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: ElemType::Float(FloatKind::F32),
+            m: 16,
+            n: 8,
+            k: 16,
+        });
+        assert_eq!(
+            mma.shape_along(PlaneFragmentRowsAlong::M),
+            [(MatmulDim::M, 16), (MatmulDim::N, 8), (MatmulDim::K, 16)]
+        );
+        assert_eq!(
+            mma.shape_along(PlaneFragmentRowsAlong::N),
+            [(MatmulDim::M, 8), (MatmulDim::N, 16), (MatmulDim::K, 16)]
+        );
+    }
+}

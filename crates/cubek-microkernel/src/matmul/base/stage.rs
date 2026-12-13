@@ -111,14 +111,10 @@ impl MatmulStage {
                 .subspace(&operand.dims().map(|dim| self.dimensions.of(dim)));
             let innermost = self.dimensions.of(orders.innermost(operand));
             match (reads.get(operand).staged(), packings.get(operand)) {
-                (Some(_), Some(packing)) => {
-                    let staged = StagedOperand::new(elements.get(operand), space, innermost)
-                        .decoded_by_fill(packing.value_bits());
-                    match packing.scales_fetchable_as_stored() {
-                        true => staged,
-                        false => staged.without_register_fetch(),
-                    }
-                }
+                (Some(_), Some(packing)) => Self::decoded(
+                    StagedOperand::new(elements.get(operand), space, innermost),
+                    packing,
+                ),
                 (Some(_), None) => {
                     StagedOperand::new(elements.get(operand), space, innermost).converted_by_fill()
                 }
@@ -232,6 +228,16 @@ impl MatmulStage {
 }
 
 impl MatmulStage {
+    /// `staged` decoded on its way in from `packing`'s codes, its scales fetched into registers
+    /// as stored where they can be, a word each.
+    fn decoded(staged: StagedOperand, packing: Packing) -> StagedOperand {
+        let staged = staged.decoded_by_fill(packing.value_bits());
+        match packing.scales_fetchable_as_stored() {
+            true => staged,
+            false => staged.without_register_fetch(),
+        }
+    }
+
     /// The roles of a weight whose columns hold several matrices that `space` holds whole: its
     /// extent along [`S`], or one where it holds no roles.
     pub(crate) fn held_roles(space: &Space) -> usize {
