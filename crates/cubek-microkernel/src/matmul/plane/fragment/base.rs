@@ -34,11 +34,6 @@ use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
 /// window of `K` its steps deep, so each unit reads its run of `K` in whole loads and the rhs
 /// decodes into the lhs's element as each fragment loads (the tile DSL's lane runs); the
 /// fragments share the lhs the plane loads (`step_levels`).
-///
-/// # Guarantees
-///
-/// - Its values are private and resolved together by the constructor that built it, so no caller
-///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentMatmulMicrokernel {
     /// What its fragments contract through.

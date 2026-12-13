@@ -23,11 +23,6 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// It reads the rhs along the dimension its buffer runs: a col rhs down `K`, a line of it merged
 /// with a line of the lhs into each cell, and a row rhs, or one lined along neither dimension,
 /// along `N`, lined with the output's cells.
-///
-/// # Guarantees
-///
-/// - Its values are private and resolved together by the constructor that built it, so no caller
-///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRegistersMatmulMicrokernel {
     /// Its block, the order each operand is read in and the caller's dimensions.
@@ -89,8 +84,12 @@ impl UnitRegistersMatmulMicrokernel {
 
     /// [`software_matmul`](Self::software_matmul) with partials: with a col rhs, each cell keeps
     /// one partial sum per lane of a `K` line and reduces them once at the drain, instead of a
-    /// horizontal sum every step. Only for an accumulator read solely at its drain, like a matmul's
-    /// output; an attention score is read by its softmax first and uses `software_matmul`.
+    /// horizontal sum every step.
+    ///
+    /// # Assumptions
+    ///
+    /// - The accumulator opened on it is read only at its drain, as a matmul's output is; one read
+    ///   before, as an attention score is by its softmax, opens on `software_matmul`.
     pub fn drained_software_matmul(&self) -> SoftwareMatmul {
         Self::register_budget().partials()
     }

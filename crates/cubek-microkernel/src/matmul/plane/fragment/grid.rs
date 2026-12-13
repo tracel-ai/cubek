@@ -44,9 +44,13 @@ impl From<PlaneFragmentMatmulMicrokernelSettings> for PlaneFragmentGrid {
 }
 
 impl PlaneFragmentGrid {
-    /// The edges along the caller's `m` and `n` of the tile a plane holds for `item` on `hw`,
-    /// where this grid counts the device's matrix unit for its elements: the counts times the unit
-    /// and the calls of it every load fills whole.
+    /// The edges along the caller's `m` and `n` of the tile a plane holds for `item` on `hw`: the
+    /// counts times the device's matrix unit and the calls of it every load fills whole.
+    ///
+    /// # Assumptions
+    ///
+    /// - This grid counts the device's matrix unit for `item`'s elements, as settings do; a
+    ///   plane's own grid counts its instruction's calls and gives other edges here.
     ///
     /// # Guarantees
     ///

@@ -37,11 +37,6 @@ use cubek_std::microkernel::{
 /// over them sits above the units; where they do not, each unit takes a contiguous run of `K`. A
 /// unit's columns are whole reads of the rhs, or whole words of scales where the scales group
 /// `N`.
-///
-/// # Guarantees
-///
-/// - Its values are private and resolved together by the constructor that built it, so no caller
-///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulMicrokernel {
     /// Its rows and step, the plane's units, the operands' orders and dimensions, and a packed
@@ -157,8 +152,11 @@ impl PlaneShuffleMatmulMicrokernel {
     }
 
     /// 32-bit registers one unit keeps: its accumulator, summed in `item.sum`, and one step's
-    /// block of the lhs and the rhs, a packed rhs's a word a column. The compiler adds
-    /// addressing and loop state on top.
+    /// block of the lhs and the rhs, a packed rhs's a word a column.
+    ///
+    /// # Guarantees
+    ///
+    /// - A lower bound on what the compiled kernel holds, which adds addressing and loop state.
     pub fn registers_per_unit(&self, item: &MatmulWorkItem) -> u32 {
         self.plan.registers_per_unit(item)
     }
