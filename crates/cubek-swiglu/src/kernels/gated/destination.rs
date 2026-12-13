@@ -425,6 +425,30 @@ impl From<BoundElement> for ElemType {
     }
 }
 
+/// A [`GatedNvfp4Output`] an NVFP4 sink writes, beside the float element the launch binds the
+/// output's bound at.
+///
+/// # Guarantees
+///
+/// - The element is the one the output's `bound_elem` names.
+pub struct GatedNvfp4SinkOutput {
+    output: GatedNvfp4Output,
+    bound: BoundElement,
+}
+
+impl TryFrom<GatedNvfp4Output> for GatedNvfp4SinkOutput {
+    type Error = Decline;
+
+    /// # Errors
+    ///
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] where the output's bound is stated in an element other
+    /// than `f32`, `f16` and `bf16`.
+    fn try_from(output: GatedNvfp4Output) -> Result<Self, Decline> {
+        let bound = BoundElement::try_from(output.bound_elem)?;
+        Ok(Self { output, bound })
+    }
+}
+
 /// Host-side sink operand for [`GatedSwigluOperand`].
 pub enum GatedSwigluSinkOperand {
     Half {
@@ -433,10 +457,7 @@ pub enum GatedSwigluSinkOperand {
         microkernel: CubeRegionSwigluMicrokernel,
     },
     Nvfp4 {
-        output: GatedNvfp4Output,
-        /// The element `output.bound_elem` was validated as, at which the launch binds the bound
-        /// buffer unchecked: the validated bytes hold one element of it.
-        bound: BoundElement,
+        output: GatedNvfp4SinkOutput,
         microkernel: CubeRegionSwigluNvfp4Microkernel,
     },
 }
@@ -473,10 +494,9 @@ impl DestinationLaunch for GatedSwigluDestination {
                 microkernel,
             )),
             GatedSwigluSinkOperand::Nvfp4 {
-                output: nvfp4,
-                bound,
+                output,
                 microkernel,
-            } => nvfp4_sink_arg(nvfp4, bound, microkernel),
+            } => nvfp4_sink_arg(output, microkernel),
         };
         GatedSwigluArgLaunch::new(
             sink,
@@ -502,18 +522,20 @@ impl DestinationLaunch for GatedSwigluDestination {
     }
 }
 
-/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`] whose
-/// bound holds `bound`.
+/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from the sink output of a validated
+/// [`GatedNvfp4Output`].
 fn nvfp4_sink_arg(
-    nvfp4: GatedNvfp4Output,
-    bound: BoundElement,
+    output: GatedNvfp4SinkOutput,
     microkernel: CubeRegionSwigluNvfp4Microkernel,
 ) -> GatedSwigluSinkArgArgs {
+    let GatedNvfp4SinkOutput {
+        output: nvfp4,
+        bound,
+    } = output;
     // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
     // usable byte capacity for `nvfp4.bound`, `out_words`, `out_scales`, and `out_global_scale`,
-    // the bound's for one element of what `nvfp4.bound_elem` was validated as. `bound` is that
-    // element, as `GatedSwigluSinkOperand::Nvfp4` states, so the one element bound here lies
-    // within the validated bytes.
+    // the bound's for one element of what `nvfp4.bound_elem` names. `bound` is that element, as
+    // `GatedNvfp4SinkOutput` guarantees, so the one element bound here lies within those bytes.
     let bound = match bound {
         BoundElement::F32 => {
             BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
