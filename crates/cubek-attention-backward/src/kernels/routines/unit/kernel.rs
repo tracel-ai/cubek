@@ -7,6 +7,18 @@ use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradie
 
 /// Every unit of the launch running its queries: their dot product of the output with its
 /// gradient, and their gradient, over the keys they see.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the routine's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 pub fn unit_query_gradient_kernel<EA: Float>(
     query: &TileTensor<'_>,
@@ -59,6 +71,17 @@ pub fn unit_query_gradient_kernel<EA: Float>(
 
 /// Every unit of the launch running its keys: their gradient and their values', over every query
 /// of the group's heads that sees them.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the routine's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 pub fn unit_key_gradient_kernel<EA: Float>(
     query: &TileTensor<'_>,

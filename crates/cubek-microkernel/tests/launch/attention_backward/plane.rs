@@ -225,6 +225,18 @@ impl AttentionBackwardLaunch for PlaneKeyGradientLaunch {
 }
 
 /// The one plane's queries: their dot products, then their gradient over every key.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -276,6 +288,17 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
 }
 
 /// The one plane's keys: their gradient and their values' over every query.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,

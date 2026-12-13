@@ -105,6 +105,12 @@ impl PlaneDeltaLaunch {
 }
 
 /// The one plane writing its queries' dot products of the output with its gradient.
+///
+/// # Operands
+///
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_delta_kernel<EA: Float>(
     out: &TileTensor<'_>,
