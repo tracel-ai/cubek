@@ -1,10 +1,8 @@
 use crate::attention::{D, DV, G, Q, S};
-use crate::attention_backward::base::{BoundProduct, HeldProduct};
+use crate::attention_backward::base::{HeldProduct, ProductBinder};
+use crate::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernelSettings;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
-use crate::matmul::unit::{
-    UnitRegistersBlock, UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
-};
-use core::num::NonZeroUsize;
+use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -24,6 +22,11 @@ mod microkernel;
 /// `score_gradient · key`, its queries by the whole head dim through the step's keys. It asks
 /// nothing of the hardware.
 ///
+/// # Assumptions
+///
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
+///
 /// # Guarantees
 ///
 /// - [`query_gradient`](Self::query_gradient) writes the dot products and the query's gradient
@@ -39,44 +42,6 @@ pub struct UnitQueryGradientMicrokernel {
     /// The query gradient's block: queries by the whole head dim, a step's keys deep.
     #[cube(comptime)]
     query_gradient: UnitRegistersMatmulMicrokernel,
-}
-
-/// The queries a unit owns, and the keys one step of its walk scores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitQueryGradientMicrokernelSettings {
-    pub seq_q: NonZeroUsize,
-    pub seq_kv: NonZeroUsize,
-}
-
-impl UnitQueryGradientMicrokernelSettings {
-    pub const DEFAULT: Self = Self::new(1, 8);
-
-    /// The default, then two queries a unit against eight keys, and a query a unit against four
-    /// and sixteen.
-    pub const LISTED: [Self; 4] = [
-        Self::DEFAULT,
-        Self::new(2, 8),
-        Self::new(1, 4),
-        Self::new(1, 16),
-    ];
-
-    /// `queries` queries a unit against `keys` keys a step.
-    ///
-    /// # Panics
-    ///
-    /// On a count of zero.
-    pub const fn new(queries: usize, keys: usize) -> Self {
-        Self {
-            seq_q: NonZeroUsize::new(queries).unwrap(),
-            seq_kv: NonZeroUsize::new(keys).unwrap(),
-        }
-    }
-}
-
-impl core::fmt::Display for UnitQueryGradientMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "queries={} keys={}", self.seq_q, self.seq_kv)
-    }
 }
 
 #[cube]
@@ -138,7 +103,7 @@ impl UnitQueryGradientMicrokernel {
     /// walked through all of `S`. Below a step lies a walk through `D`, one step of the whole
     /// head dim, inside which every multiplication contracts its block.
     pub fn tiling(&self) -> Levels {
-        tiling(self.score.block(), self.score_gradient.block())
+        tiling(self)
     }
 
     /// Queries a unit owns.
@@ -149,48 +114,6 @@ impl UnitQueryGradientMicrokernel {
     /// Keys one step scores.
     pub fn seq_kv(&self) -> usize {
         self.score.block().columns.get()
-    }
-}
-
-impl UnitQueryGradientMicrokernel {
-    /// Its three multiplications, each bound as the walk binds it: the score reads the query and
-    /// the keys, the gradient against the probabilities the output's gradient and the values, and
-    /// the query's gradient the keys, writing the query's gradient.
-    fn products(&self) -> [BoundProduct<UnitRegistersMatmulMicrokernel>; 3] {
-        use AttentionBackwardOperand as Operand;
-        [
-            BoundProduct {
-                microkernel: self.score,
-                lhs: Some(Operand::Query),
-                rhs: Some(Operand::Key),
-                out: None,
-            },
-            BoundProduct {
-                microkernel: self.score_gradient,
-                lhs: Some(Operand::OutGradient),
-                rhs: Some(Operand::Value),
-                out: None,
-            },
-            BoundProduct {
-                microkernel: self.query_gradient,
-                lhs: None,
-                rhs: Some(Operand::Key),
-                out: Some(Operand::QueryGradient),
-            },
-        ]
-    }
-
-    /// Its three multiplications on `item`, which a unit holds at once.
-    fn held(
-        &self,
-        item: &AttentionBackwardWorkItem,
-    ) -> [HeldProduct<UnitRegistersMatmulMicrokernel>; 3] {
-        [
-            (self.score, item.score(Q)),
-            (self.score_gradient, item.score_gradient(Q)),
-            (self.query_gradient, item.query_gradient(item.sum)),
-        ]
-        .map(|(microkernel, item)| HeldProduct { microkernel, item })
     }
 }
 
@@ -217,7 +140,11 @@ impl Microkernel for UnitQueryGradientMicrokernel {
     /// An item with a head and a value dim, each of whose products the shared unit microkernel
     /// serves.
     fn admits(item: &AttentionBackwardWorkItem) -> Result<(), Decline> {
-        admits(item)
+        item.dims()?;
+        UnitRegistersMatmulMicrokernel::admits(&item.score(Q))?;
+        UnitRegistersMatmulMicrokernel::admits(&item.score_gradient(Q))?;
+        UnitRegistersMatmulMicrokernel::admits(&item.query_gradient(item.sum))?;
+        Ok(())
     }
 
     /// The shared unit microkernel for each multiplication, at the blocks the settings and the
@@ -249,8 +176,9 @@ impl Microkernel for UnitQueryGradientMicrokernel {
     /// `D`. The dot product reads the output and its gradient a line of each at a time, so they
     /// share a width; the logsumexp and the dot products are read and written a value a query.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {
-        vectorization.restate(BoundProduct::requirements(&self.products()), Some);
-        vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
+        let products =
+            ProductBinder::owned_by_queries(self.score, self.score_gradient, self.query_gradient);
+        vectorize(&products, vectorization);
     }
 
     /// The unit holds the three blocks at once: each block's registers, from the shared unit
@@ -262,22 +190,14 @@ impl Microkernel for UnitQueryGradientMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = HeldProduct::unit_work(&self.held(item));
+        estimate.work = HeldProduct::unit_work(&held(self, item));
     }
 }
 
-/// [`UnitQueryGradientMicrokernel::admits`]: a head and a value dim, and each product the shared
-/// unit microkernel admits.
-fn admits(item: &AttentionBackwardWorkItem) -> Result<(), Decline> {
-    item.dims()?;
-    UnitRegistersMatmulMicrokernel::admits(&item.score(Q))?;
-    UnitRegistersMatmulMicrokernel::admits(&item.score_gradient(Q))?;
-    UnitRegistersMatmulMicrokernel::admits(&item.query_gradient(item.sum))
-}
-
-/// A unit's queries against a step of keys, sized by the score's and the score gradient's
-/// blocks, walked through `D` and `S`.
-fn tiling(score: UnitRegistersBlock, score_gradient: UnitRegistersBlock) -> Levels {
+/// [`UnitQueryGradientMicrokernel::tiling`]: a unit's queries against a step of keys, sized by
+/// the score's and the score gradient's blocks, walked through `D` and `S`.
+fn tiling(unit: &UnitQueryGradientMicrokernel) -> Levels {
+    let (score, score_gradient) = (unit.score.block(), unit.score_gradient.block());
     Levels::leaf(&[
         (Q, score.rows.get()),
         (G, 1),
@@ -287,4 +207,77 @@ fn tiling(score: UnitRegistersBlock, score_gradient: UnitRegistersBlock) -> Leve
     ])
     .walk_every(&[D])
     .walk_every(&[S])
+}
+
+/// [`UnitQueryGradientMicrokernel::vectorize`]: each of its `products`' own, and the query's
+/// rows.
+fn vectorize(
+    products: &[ProductBinder<UnitRegistersMatmulMicrokernel>],
+    vectorization: &mut Vectorization<AttentionBackwardOperand>,
+) {
+    for product in products {
+        product.bind(vectorization);
+    }
+    vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
+}
+
+/// Its three multiplications on `item`, which a unit holds at once.
+fn held(
+    unit: &UnitQueryGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) -> [HeldProduct<UnitRegistersMatmulMicrokernel>; 3] {
+    [
+        (unit.score, item.score(Q)),
+        (unit.score_gradient, item.score_gradient(Q)),
+        (unit.query_gradient, item.query_gradient(item.sum)),
+    ]
+    .map(|(microkernel, item)| HeldProduct { microkernel, item })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    fn item() -> AttentionBackwardWorkItem {
+        AttentionBackwardWorkItem {
+            element: ElemType::Float(FloatKind::F16),
+            sum: ElemType::Float(FloatKind::F32),
+            group: 1,
+            head_dim: 64,
+            val_dim: 64,
+        }
+    }
+
+    /// Every listed setting runs on a device lacking every feature: the unit asks nothing of the
+    /// hardware.
+    #[test]
+    fn every_listed_setting_runs_on_a_device_lacking_every_feature() {
+        let hw = devices::lacking_every_feature(devices::h100());
+        for settings in UnitQueryGradientMicrokernelSettings::LISTED {
+            let unit = UnitQueryGradientMicrokernel::best(&hw, &item(), &settings);
+            assert!(unit.is_ok(), "{settings}: {unit:?}");
+        }
+    }
+
+    /// An item with no head or no value dim declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let settings = UnitQueryGradientMicrokernelSettings::DEFAULT;
+        for (head_dim, val_dim) in [(0, 64), (64, 0)] {
+            let item = AttentionBackwardWorkItem {
+                head_dim,
+                val_dim,
+                ..item()
+            };
+            let best = UnitQueryGradientMicrokernel::best(&devices::h100(), &item, &settings);
+            assert_eq!(
+                best,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
+    }
 }

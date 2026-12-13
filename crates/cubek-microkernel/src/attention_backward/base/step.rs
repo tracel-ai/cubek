@@ -13,7 +13,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// cuts the plane's tile into the calls of the instruction it picks and walks the contraction.
 /// The caller meets the plane before the window is read.
 #[cube]
-pub fn contract_into<EA: Float>(
+fn contract_into<EA: Float>(
     window: &Tile,
     lhs: &Tile,
     rhs: &Tile,

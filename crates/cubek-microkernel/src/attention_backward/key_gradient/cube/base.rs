@@ -1,9 +1,8 @@
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{G, Q, S};
-use crate::attention_backward::key_gradient::plane::{
-    PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
-};
-use crate::attention_backward::key_gradient::share::QueryGradientShare;
+use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
+use crate::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
+use crate::attention_backward::key_gradient::share::QueryGradientSharer;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -22,6 +21,11 @@ mod microkernel;
 /// The cube owns the staging, its ring met on `sync_cube`; each plane holds its windows and its
 /// sums, met on `sync_plane`, and writes its own keys' and values' gradients.
 ///
+/// # Assumptions
+///
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
+///
 /// # Guarantees
 ///
 /// - [`key_gradient`](Self::key_gradient) writes both gradients whole, never adding into what
@@ -34,33 +38,6 @@ pub struct CubeKeyGradientMicrokernel {
     /// Planes along the keys, which read the queries it stages.
     #[cube(comptime)]
     planes_along_keys: NonZeroUsize,
-}
-
-/// The plane microkernel's settings and the planes along a cube's keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeKeyGradientMicrokernelSettings {
-    pub plane: PlaneKeyGradientMicrokernelSettings,
-    /// Planes along the keys, which read the queries it stages.
-    pub planes_along_keys: NonZeroUsize,
-}
-
-impl CubeKeyGradientMicrokernelSettings {
-    /// The plane microkernel's default, two planes along the keys.
-    pub const DEFAULT: Self = Self {
-        plane: PlaneKeyGradientMicrokernelSettings::DEFAULT,
-        planes_along_keys: NonZeroUsize::new(2).unwrap(),
-    };
-
-    /// Where its planes keep their score.
-    pub fn holder(&self) -> ScoreHolder {
-        self.plane.score
-    }
-}
-
-impl core::fmt::Display for CubeKeyGradientMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} planes_kv={}", self.plane, self.planes_along_keys)
-    }
 }
 
 #[cube]
@@ -121,6 +98,48 @@ impl CubeKeyGradientMicrokernel {
     }
 }
 
+impl CubeKeyGradientMicrokernel {
+    /// The levels inside one cube's keys, which a routine states the rest of the partitioning
+    /// around: its planes along the keys, each on the plane microkernel's stage
+    /// ([`PlaneKeyGradientMicrokernel::step_tiling`]), walked through all of `Q`, and that walk
+    /// through every head of the group.
+    pub fn tiling(&self) -> Levels {
+        tiling(self)
+    }
+
+    /// Keys a cube's box holds.
+    pub fn seq_kv(&self) -> usize {
+        self.planes_hold(self.plane.seq_kv())
+    }
+
+    /// Queries one stage holds.
+    pub fn seq_q(&self) -> usize {
+        self.plane.seq_q()
+    }
+
+    /// Planes a cube holds.
+    pub fn plane_count(&self) -> usize {
+        self.planes_along_keys.get()
+    }
+
+    /// Where its planes keep a step's score.
+    pub fn holder(&self) -> ScoreHolder {
+        self.plane.holder()
+    }
+
+    /// Bytes of shared memory one cube holds beside its stages: its keys and values, staged once,
+    /// and every plane's own while it walks; every plane's
+    /// [`window_bytes`](PlaneKeyGradientMicrokernel::window_bytes).
+    pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
+        self.planes_hold(self.plane.window_bytes(item))
+    }
+
+    /// Bytes of shared memory every plane of a cube holds while it walks.
+    pub fn walk_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
+        self.planes_hold(self.plane.walk_bytes(item))
+    }
+}
+
 #[cube]
 impl CubeKeyGradientMicrokernel {
     /// [`key_gradient`](Self::key_gradient), each plane then adding its part of each stage's
@@ -132,7 +151,7 @@ impl CubeKeyGradientMicrokernel {
         cube: &Region,
         key_gradient: &Tile,
         value_gradient: &Tile,
-        share: QueryGradientShare,
+        share: QueryGradientSharer,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -168,71 +187,31 @@ impl CubeKeyGradientMicrokernel {
 }
 
 impl CubeKeyGradientMicrokernel {
-    /// The levels inside one cube's keys, which a routine states the rest of the partitioning
-    /// around: its planes along the keys, each on the plane microkernel's stage
-    /// ([`PlaneKeyGradientMicrokernel::step_tiling`]), walked through all of `Q`, and that walk
-    /// through every head of the group.
-    pub fn tiling(&self) -> Levels {
-        self.plane
-            .step_tiling()
-            .planes(&self.planes())
-            .walk_every(&[Q])
-            .walk_every(&[G])
-    }
-
-    /// Keys a cube's box holds.
-    pub fn seq_kv(&self) -> usize {
-        self.plane.seq_kv() * self.planes_along_keys.get()
-    }
-
-    /// Queries one stage holds.
-    pub fn seq_q(&self) -> usize {
-        self.plane.seq_q()
-    }
-
-    /// Planes a cube holds.
-    pub fn plane_count(&self) -> usize {
-        self.planes_along_keys.get()
-    }
-
-    /// Where its planes keep a step's score.
-    pub fn holder(&self) -> ScoreHolder {
-        self.plane.holder()
-    }
-
-    /// Bytes of shared memory one cube holds beside its stages: its keys and values, staged once,
-    /// and every plane's own while it walks.
-    pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        self.seq_kv() * item.staged_row_bytes() + self.walk_bytes(item)
-    }
-
-    /// Bytes of shared memory every plane of a cube holds while it walks.
-    pub fn walk_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        self.plane_count() * self.plane.walk_bytes(item)
-    }
-}
-
-impl CubeKeyGradientMicrokernel {
     /// Each plane's microkernel.
     pub(crate) fn plane(&self) -> PlaneKeyGradientMicrokernel {
         self.plane
     }
+}
 
+impl CubeKeyGradientMicrokernel {
     /// The score's grid below the cube's planes.
-    pub(crate) fn score_levels(&self) -> Vec<Level> {
+    fn score_levels(&self) -> Vec<Level> {
         self.plane.score_levels(&self.planes())
     }
 
     /// The grid of the gradient against the probabilities below the cube's planes.
-    pub(crate) fn score_gradient_levels(&self) -> Vec<Level> {
+    fn score_gradient_levels(&self) -> Vec<Level> {
         self.plane.score_gradient_levels(&self.planes())
     }
-}
 
-impl CubeKeyGradientMicrokernel {
     /// Its planes along the keys.
     fn planes(&self) -> [(Dimension, usize); 1] {
         [(S, self.planes_along_keys.get())]
+    }
+
+    /// `amount` of one plane's, every plane of the cube holding as much.
+    fn planes_hold(&self, amount: usize) -> usize {
+        self.plane_count() * amount
     }
 }
 
@@ -251,36 +230,10 @@ impl Microkernel for CubeKeyGradientMicrokernel {
 
     const DECLINE: &'static str = PlaneKeyGradientMicrokernel::DECLINE;
 
-    /// The default, then one plane and four planes a cube, then each plane setting beyond the
-    /// default.
-    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        let lead = Self::Settings::DEFAULT;
-        let cubes = [1, 4].map(|planes| Self::Settings {
-            planes_along_keys: NonZeroUsize::new(planes).unwrap(),
-            ..lead
-        });
-        // A fragment of keys a plane, held, on two, four and eight planes: a cube's box as wide as
-        // two fragments a plane's, each plane's gradients half as many registers; and stages of
-        // eight query fragments, which four planes still share in whole rows of the instruction.
-        let narrow =
-            [(2, 4), (2, 8), (4, 4), (4, 8), (8, 2), (8, 4), (8, 8)].map(|(queries, planes)| {
-                Self::Settings {
-                    plane: PlaneKeyGradientMicrokernelSettings::fragments(1, queries)
-                        .score_in_fragments(),
-                    planes_along_keys: NonZeroUsize::new(planes).unwrap(),
-                }
-            });
-        let planes = PlaneKeyGradientMicrokernel::settings(hw)
-            .into_iter()
-            .skip(1)
-            .map(|plane| Self::Settings { plane, ..lead });
-        core::iter::once(lead)
-            .chain(cubes)
-            .chain(planes)
-            .chain(narrow)
-            .collect()
+    /// Its listed settings ([`CubeKeyGradientMicrokernelSettings::listed`]).
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        Self::Settings::listed()
     }
-
     /// An item with a head and a value dim.
     fn admits(item: &AttentionBackwardWorkItem) -> Result<(), Decline> {
         PlaneKeyGradientMicrokernel::admits(item)
@@ -313,5 +266,82 @@ impl Microkernel for CubeKeyGradientMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.plane.estimate(item, &(), planes, estimate);
+    }
+}
+
+/// [`CubeKeyGradientMicrokernel::tiling`]: its planes along the keys on the plane's stage, walked
+/// through all of `Q`, and that walk through every head of the group.
+fn tiling(cube: &CubeKeyGradientMicrokernel) -> Levels {
+    cube.plane
+        .step_tiling()
+        .planes(&cube.planes())
+        .walk_every(&[Q])
+        .walk_every(&[G])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// An H100 offering the fragment API's `f16` `16 × 16 × 16`, summed in `f32`.
+    fn nvidia() -> Hardware {
+        let shape = MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        devices::offering_cmma(devices::h100(), [shape])
+    }
+
+    fn item() -> AttentionBackwardWorkItem {
+        AttentionBackwardWorkItem {
+            element: F16,
+            sum: F32,
+            group: 1,
+            head_dim: 64,
+            val_dim: 64,
+        }
+    }
+
+    /// A cube of two planes along its keys holds twice a plane's keys and twice its shared
+    /// memory.
+    #[test]
+    fn a_cube_holds_its_planes_along_its_keys() {
+        let settings = CubeKeyGradientMicrokernelSettings::DEFAULT;
+        let cube = CubeKeyGradientMicrokernel::best(&nvidia(), &item(), &settings)
+            .expect("NVIDIA runs the default cube");
+        let plane = cube.plane();
+        assert_eq!(cube.plane_count(), 2);
+        assert_eq!(cube.seq_kv(), 2 * plane.seq_kv());
+        assert_eq!(cube.window_bytes(&item()), 2 * plane.window_bytes(&item()));
+    }
+
+    /// An item with no head or no value dim declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let settings = CubeKeyGradientMicrokernelSettings::DEFAULT;
+        for (head_dim, val_dim) in [(0, 64), (64, 0)] {
+            let item = AttentionBackwardWorkItem {
+                head_dim,
+                val_dim,
+                ..item()
+            };
+            let best = CubeKeyGradientMicrokernel::best(&nvidia(), &item, &settings);
+            assert_eq!(
+                best,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
     }
 }

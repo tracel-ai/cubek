@@ -1,8 +1,6 @@
-use crate::attention::plane::ScoreHolder;
 use crate::attention::{G, Q, S};
-use crate::attention_backward::query_gradient::plane::{
-    PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
-};
+use crate::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernelSettings;
+use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -22,6 +20,11 @@ mod microkernel;
 /// The cube owns the staging, its ring met on `sync_cube`; each plane holds its windows and its
 /// sum, met on `sync_plane`, and writes its own queries' gradient and dot products.
 ///
+/// # Assumptions
+///
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
+///
 /// # Guarantees
 ///
 /// - [`query_gradient`](Self::query_gradient) writes the dot products and the query's gradient
@@ -37,41 +40,6 @@ pub struct CubeQueryGradientMicrokernel {
     /// Planes along one head's queries.
     #[cube(comptime)]
     planes_along_queries: NonZeroUsize,
-}
-
-/// The plane microkernel's settings, the heads a cube holds and the planes along each head's
-/// queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeQueryGradientMicrokernelSettings {
-    pub plane: PlaneQueryGradientMicrokernelSettings,
-    /// Heads of the group one cube holds, which read the keys it stages.
-    pub heads: NonZeroUsize,
-    /// Planes along one head's queries.
-    pub planes_along_queries: NonZeroUsize,
-}
-
-impl CubeQueryGradientMicrokernelSettings {
-    /// The plane microkernel's default, two planes along one head's queries.
-    pub const DEFAULT: Self = Self {
-        plane: PlaneQueryGradientMicrokernelSettings::DEFAULT,
-        heads: NonZeroUsize::new(1).unwrap(),
-        planes_along_queries: NonZeroUsize::new(2).unwrap(),
-    };
-
-    /// Where its planes keep their score.
-    pub fn holder(&self) -> ScoreHolder {
-        self.plane.score
-    }
-}
-
-impl core::fmt::Display for CubeQueryGradientMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} heads={} planes_q={}",
-            self.plane, self.heads, self.planes_along_queries
-        )
-    }
 }
 
 #[cube]
@@ -136,15 +104,12 @@ impl CubeQueryGradientMicrokernel {
     /// around: its planes over the heads and the queries, each on the plane microkernel's stage
     /// ([`PlaneQueryGradientMicrokernel::step_tiling`]), walked through all of `S`.
     pub fn tiling(&self) -> Levels {
-        self.plane
-            .step_tiling()
-            .planes(&self.planes())
-            .walk_every(&[S])
+        tiling(self)
     }
 
     /// Queries of one head a cube's box holds.
     pub fn seq_q(&self) -> usize {
-        self.plane.seq_q() * self.planes_along_queries.get()
+        seq_q(self)
     }
 
     /// Keys one stage holds.
@@ -154,18 +119,19 @@ impl CubeQueryGradientMicrokernel {
 
     /// Planes a cube holds.
     pub fn plane_count(&self) -> usize {
-        self.heads.get() * self.planes_along_queries.get()
+        plane_count(self)
     }
 
     /// Bytes of shared memory one cube holds beside its stages: its box of the query and the
-    /// output's gradient, staged once, and every plane's own while it walks.
+    /// output's gradient, staged once, and every plane's own while it walks; every plane's
+    /// [`window_bytes`](PlaneQueryGradientMicrokernel::window_bytes).
     pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        self.heads.get() * self.seq_q() * item.staged_row_bytes() + self.walk_bytes(item)
+        self.planes_hold(self.plane.window_bytes(item))
     }
 
     /// Bytes of shared memory every plane of a cube holds while it walks.
     pub fn walk_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        self.plane_count() * self.plane.walk_bytes(item)
+        self.planes_hold(self.plane.walk_bytes(item))
     }
 }
 
@@ -183,6 +149,11 @@ impl CubeQueryGradientMicrokernel {
     /// Its planes over the heads and along each head's queries.
     fn planes(&self) -> [(Dimension, usize); 2] {
         [(G, self.heads.get()), (Q, self.planes_along_queries.get())]
+    }
+
+    /// `amount` of one plane's, every plane of the cube holding as much.
+    fn planes_hold(&self, amount: usize) -> usize {
+        self.plane_count() * amount
     }
 }
 
@@ -210,11 +181,9 @@ impl Microkernel for CubeQueryGradientMicrokernel {
          scratch bouncing the sum through shared memory only where the instruction drains so; \
          and a cube's heads divide the group";
 
-    /// The default, then one plane, four planes and two heads a cube, then each plane setting
-    /// beyond the default, then a held plane of one query fragment four along the queries, and
-    /// one a head over four heads of a group: a narrow plane's stage of keys read by four planes.
-    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        settings(hw)
+    /// Its listed settings ([`CubeQueryGradientMicrokernelSettings::listed`]).
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        Self::Settings::listed()
     }
 
     /// An item with a head and a value dim.
@@ -258,35 +227,30 @@ impl Microkernel for CubeQueryGradientMicrokernel {
     }
 }
 
-/// [`CubeQueryGradientMicrokernel::settings`].
-fn settings(hw: &Hardware) -> Vec<CubeQueryGradientMicrokernelSettings> {
-    let lead = CubeQueryGradientMicrokernelSettings::DEFAULT;
-    let cubes =
-        [(1, 1), (1, 4), (2, 1)].map(|(heads, planes)| CubeQueryGradientMicrokernelSettings {
-            heads: NonZeroUsize::new(heads).unwrap(),
-            planes_along_queries: NonZeroUsize::new(planes).unwrap(),
-            ..lead
-        });
-    let planes = PlaneQueryGradientMicrokernel::settings(hw)
-        .into_iter()
-        .skip(1)
-        .map(|plane| CubeQueryGradientMicrokernelSettings { plane, ..lead });
-    let narrow = PlaneQueryGradientMicrokernelSettings::fragments(1, 4).score_in_fragments();
-    let held_four = [(1, 4), (4, 1)].map(|(heads, planes)| CubeQueryGradientMicrokernelSettings {
-        plane: narrow,
-        heads: NonZeroUsize::new(heads).unwrap(),
-        planes_along_queries: NonZeroUsize::new(planes).unwrap(),
-    });
-    core::iter::once(lead)
-        .chain(cubes)
-        .chain(planes)
-        .chain(held_four)
-        .collect()
+/// [`CubeQueryGradientMicrokernel::tiling`]: its planes over the heads and the queries on the
+/// plane's stage, walked through all of `S`.
+fn tiling(cube: &CubeQueryGradientMicrokernel) -> Levels {
+    cube.plane
+        .step_tiling()
+        .planes(&cube.planes())
+        .walk_every(&[S])
+}
+
+/// [`CubeQueryGradientMicrokernel::seq_q`]: every plane's along one head's queries.
+fn seq_q(cube: &CubeQueryGradientMicrokernel) -> usize {
+    cube.plane.seq_q() * cube.planes_along_queries.get()
+}
+
+/// [`CubeQueryGradientMicrokernel::plane_count`]: its planes along each head's queries, for each
+/// of its heads.
+fn plane_count(cube: &CubeQueryGradientMicrokernel) -> usize {
+    cube.heads.get() * cube.planes_along_queries.get()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
@@ -330,5 +294,24 @@ mod tests {
         };
         assert_ne!(count(4), 0);
         assert_eq!(count(3), 0);
+    }
+
+    /// An item with no head or no value dim declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let settings = CubeQueryGradientMicrokernelSettings::DEFAULT;
+        for (head_dim, val_dim) in [(0, 64), (64, 0)] {
+            let item = AttentionBackwardWorkItem {
+                head_dim,
+                val_dim,
+                ..item(1)
+            };
+            let best = CubeQueryGradientMicrokernel::best(&nvidia(), &item, &settings);
+            assert_eq!(
+                best,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
     }
 }

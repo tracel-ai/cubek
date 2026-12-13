@@ -1,16 +1,16 @@
 use crate::attention::plane::ScoreHolder;
 use crate::attention::{DV, G, Q, S};
 use crate::attention_backward::base::{
-    BoundProduct, HeldProduct, ScoreFragments, ScoreHolding, ScoreWindows,
+    HeldProduct, ProductBinder, ScoreFragments, ScoreHolding, ScoreWindows,
 };
+use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernelSettings;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use crate::matmul::plane::{
     PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
-use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::{FragmentLoads, Pipelining};
-use cubecl::tile::{Dimension, FragmentSource, Level, Levels, Region, Scratch, Tile};
+use cubecl::tile::{Dimension, FragmentSource, Level, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -34,8 +34,10 @@ mod microkernel;
 ///
 /// # Assumptions
 ///
-/// - Every plane of a cube running it reaches the same count of plane barriers: a device whose
-///   plane barrier spans the whole cube meets every plane at each.
+/// - The device lowers `sync_plane` to a barrier scoped to the plane, meeting only the plane's own
+///   units: a cube's planes may reach different counts of them.
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
 ///
 /// # Guarantees
 ///
@@ -56,80 +58,6 @@ pub struct PlaneQueryGradientMicrokernel {
     /// Where it keeps the score, and what the query gradient's sum bounces through.
     #[cube(comptime)]
     holding: ScoreHolding,
-}
-
-/// The shape of the tile a plane holds along the queries and along a stage of keys, in units of the
-/// device's matrix unit for the operands ([`PlaneFragmentGrid::unit_tile`]), how much of the
-/// query's gradient its scale bounces through shared memory at once, and where it keeps the score
-/// ([`ScoreHolder`]): in windows of shared memory, read through cmma, or in its own manual `mma`
-/// fragments. The instruction is not a setting: it follows from where the score is held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneQueryGradientMicrokernelSettings {
-    pub seq_q: NonZeroUsize,
-    pub seq_kv: NonZeroUsize,
-    pub scratch: Scratch,
-    pub score: ScoreHolder,
-}
-
-impl PlaneQueryGradientMicrokernelSettings {
-    pub const DEFAULT: Self = Self::fragments(2, 2);
-
-    /// The default, a fragment of each, more fragments along the queries or along the keys, and
-    /// the whole grid of the query gradient bounced at once; then the default, the wider grids and
-    /// a fragment of queries against four and two of keys, the score held in its fragments.
-    pub const LISTED: [Self; 10] = [
-        Self::DEFAULT,
-        Self::fragments(1, 1),
-        Self::fragments(4, 2),
-        Self::fragments(2, 4),
-        Self::DEFAULT.whole_grid(),
-        Self::DEFAULT.score_in_fragments(),
-        Self::fragments(4, 2).score_in_fragments(),
-        Self::fragments(2, 4).score_in_fragments(),
-        Self::fragments(1, 4).score_in_fragments(),
-        Self::fragments(1, 2).score_in_fragments(),
-    ];
-
-    /// `queries` units of queries against `keys` units of keys, the score read through windows,
-    /// one fragment bounced at a time where its instruction bounces any.
-    ///
-    /// # Panics
-    ///
-    /// On a count of zero.
-    pub const fn fragments(queries: usize, keys: usize) -> Self {
-        Self {
-            seq_q: NonZeroUsize::new(queries).unwrap(),
-            seq_kv: NonZeroUsize::new(keys).unwrap(),
-            scratch: Scratch::OneTile,
-            score: ScoreHolder::Window,
-        }
-    }
-
-    /// These settings on the manual `mma`, the score kept in its fragments.
-    pub const fn score_in_fragments(self) -> Self {
-        Self {
-            score: ScoreHolder::Fragments,
-            ..self
-        }
-    }
-
-    /// These settings bouncing the sum's whole grid at once.
-    pub const fn whole_grid(self) -> Self {
-        Self {
-            scratch: Scratch::WholeGrid,
-            ..self
-        }
-    }
-}
-
-impl core::fmt::Display for PlaneQueryGradientMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let holding = ScoreHolding {
-            holder: self.score,
-            scratch: self.scratch,
-        };
-        write!(f, "fragments={}x{}{holding}", self.seq_q, self.seq_kv)
-    }
 }
 
 #[cube]
@@ -193,6 +121,50 @@ impl PlaneQueryGradientMicrokernel {
             pipelining,
             planes,
         )
+    }
+}
+
+impl PlaneQueryGradientMicrokernel {
+    /// The levels inside one plane's queries, which a routine states the rest of the partitioning
+    /// around: a stage of keys, the query gradient's tiling of its fragments of queries by the head
+    /// dim and the steps of the stage's keys, each spanning the value dim whole, walked through all
+    /// of `S`.
+    pub fn tiling(&self) -> Levels {
+        self.step_tiling().walk_every(&[S])
+    }
+
+    /// The levels inside one stage of one plane's queries: the query gradient's tiling of its
+    /// fragments, one head, the value dim whole. A cube places its planes above them.
+    pub fn step_tiling(&self) -> Levels {
+        step_tiling(self.query_gradient, self.score_gradient)
+    }
+
+    /// Queries one plane owns, of one head.
+    pub fn seq_q(&self) -> usize {
+        self.query_gradient.tile_extent(Q)
+    }
+
+    /// Keys one stage holds.
+    pub fn seq_kv(&self) -> usize {
+        self.query_gradient.tile_extent(S)
+    }
+
+    /// Where a plane keeps a step's score and the gradient against its probabilities.
+    pub fn holder(&self) -> ScoreHolder {
+        self.holding.holder
+    }
+
+    /// Bytes of shared memory one plane holds beside its stages: its staged query and output
+    /// gradient, and what it walks with ([`walk_bytes`](Self::walk_bytes)).
+    pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
+        window_bytes(self, item)
+    }
+
+    /// Bytes of shared memory one plane holds while it walks, wherever its query lies: its windows
+    /// of the scores, of the gradient against the probabilities and of that gradient cast for the
+    /// fragments, and the fragments the query gradient's scale bounces through at once.
+    pub fn walk_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
+        walk_bytes(self, item)
     }
 }
 
@@ -266,56 +238,6 @@ impl PlaneQueryGradientMicrokernel {
 }
 
 impl PlaneQueryGradientMicrokernel {
-    /// The levels inside one plane's queries, which a routine states the rest of the partitioning
-    /// around: a stage of keys, the query gradient's tiling of its fragments of queries by the head
-    /// dim and the steps of the stage's keys, each spanning the value dim whole, walked through all
-    /// of `S`.
-    pub fn tiling(&self) -> Levels {
-        self.step_tiling().walk_every(&[S])
-    }
-
-    /// The levels inside one stage of one plane's queries: the query gradient's tiling of its
-    /// fragments, one head, the value dim whole. A cube places its planes above them.
-    pub fn step_tiling(&self) -> Levels {
-        step_tiling(self.query_gradient, self.score_gradient)
-    }
-
-    /// Queries one plane owns, of one head.
-    pub fn seq_q(&self) -> usize {
-        self.query_gradient.tile_extent(Q)
-    }
-
-    /// Keys one stage holds.
-    pub fn seq_kv(&self) -> usize {
-        self.query_gradient.tile_extent(S)
-    }
-
-    /// Where a plane keeps a step's score and the gradient against its probabilities.
-    pub fn holder(&self) -> ScoreHolder {
-        self.holding.holder
-    }
-
-    /// Bytes of shared memory one plane holds beside its stages: its staged query and output
-    /// gradient, and what it walks with ([`walk_bytes`](Self::walk_bytes)).
-    pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        self.seq_q() * item.staged_row_bytes() + self.walk_bytes(item)
-    }
-
-    /// Bytes of shared memory one plane holds while it walks, wherever its query lies: its windows
-    /// of the scores, of the gradient against the probabilities and of that gradient cast for the
-    /// fragments, and the fragments the query gradient's scale bounces through at once.
-    pub fn walk_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        walk_bytes(
-            self.holding,
-            self.seq_q(),
-            self.seq_kv(),
-            self.query_gradient,
-            item,
-        )
-    }
-}
-
-impl PlaneQueryGradientMicrokernel {
     /// The score's grid below the walker's level of planes, `planes` its counts
     /// (`tile_levels`).
     pub(crate) fn score_levels(&self, planes: &[(Dimension, usize)]) -> Vec<Level> {
@@ -372,46 +294,6 @@ impl PlaneQueryGradientMicrokernel {
             query_gradient,
         })
     }
-
-    /// Its three multiplications, each bound as the walk binds it: the score reads the query and
-    /// the keys, the gradient against the probabilities the output's gradient and the values, and
-    /// the query's gradient the keys, writing the query's gradient.
-    fn products(&self) -> [BoundProduct<PlaneFragmentMatmulMicrokernel>; 3] {
-        use AttentionBackwardOperand as Operand;
-        [
-            BoundProduct {
-                microkernel: self.score,
-                lhs: Some(Operand::Query),
-                rhs: Some(Operand::Key),
-                out: None,
-            },
-            BoundProduct {
-                microkernel: self.score_gradient,
-                lhs: Some(Operand::OutGradient),
-                rhs: Some(Operand::Value),
-                out: None,
-            },
-            BoundProduct {
-                microkernel: self.query_gradient,
-                lhs: None,
-                rhs: Some(Operand::Key),
-                out: Some(Operand::QueryGradient),
-            },
-        ]
-    }
-
-    /// Its three multiplications on `item`, which the plane's units hold at once.
-    fn held(
-        &self,
-        item: &AttentionBackwardWorkItem,
-    ) -> [HeldProduct<PlaneFragmentMatmulMicrokernel>; 3] {
-        [
-            (self.score, item.score(Q)),
-            (self.score_gradient, item.score_gradient(Q)),
-            (self.query_gradient, item.query_gradient(item.element)),
-        ]
-        .map(|(microkernel, item)| HeldProduct { microkernel, item })
-    }
 }
 
 /// Its instruction and fragments.
@@ -464,17 +346,13 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
     }
 
     /// Each multiplication's own, on the operands it binds, and its sum's drain into the query's
-    /// gradient ([`BoundProduct::drain_requirements`]). The dot product reads the output and its
+    /// gradient ([`ProductBinder::bind_drain`]). The dot product reads the output and its
     /// gradient a line of each at a time; the logsumexp and the dot products are read a value a
     /// query.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {
-        let [score, score_gradient, query_gradient] = self.products();
-        vectorization.restate(query_gradient.drain_requirements(), Some);
-        vectorization.restate(
-            BoundProduct::requirements(&[score, score_gradient, query_gradient]),
-            Some,
-        );
-        vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
+        let products =
+            ProductBinder::owned_by_queries(self.score, self.score_gradient, self.query_gradient);
+        vectorize(&products, vectorization);
     }
 
     /// The plane's units hold the three products' fragments at once: each one's registers, from
@@ -486,21 +364,52 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = HeldProduct::plane_work(&self.held(item), planes.width);
+        estimate.work = HeldProduct::plane_work(&held(self, item), planes.width);
     }
 }
 
-/// [`PlaneQueryGradientMicrokernel::walk_bytes`]: the windows over a step of `queries` by `keys`
-/// held as `holding` says, and what the query gradient's sum bounces through at once.
-fn walk_bytes(
-    holding: ScoreHolding,
-    queries: usize,
-    keys: usize,
-    query_gradient: PlaneFragmentMatmulMicrokernel,
+/// [`PlaneQueryGradientMicrokernel::window_bytes`]: its staged query and output gradient, and what
+/// it walks with.
+fn window_bytes(plane: &PlaneQueryGradientMicrokernel, item: &AttentionBackwardWorkItem) -> usize {
+    plane.seq_q() * item.staged_row_bytes() + plane.walk_bytes(item)
+}
+
+/// [`PlaneQueryGradientMicrokernel::walk_bytes`]: the windows over a step held as its holding
+/// says, and what the query gradient's sum bounces through at once.
+fn walk_bytes(plane: &PlaneQueryGradientMicrokernel, item: &AttentionBackwardWorkItem) -> usize {
+    let product = item.query_gradient(item.element);
+    let bounced = plane
+        .query_gradient
+        .scratch_bytes(&product, plane.holding.scratch);
+    let cells = plane.seq_q() * plane.seq_kv();
+    plane.holding.window_bytes(cells, item) + bounced
+}
+
+/// [`PlaneQueryGradientMicrokernel::vectorize`]: the query gradient's drain, each of its
+/// `products`' own, and the query's rows.
+fn vectorize(
+    products: &[ProductBinder<PlaneFragmentMatmulMicrokernel>; 3],
+    vectorization: &mut Vectorization<AttentionBackwardOperand>,
+) {
+    let [_, _, query_gradient] = products;
+    query_gradient.bind_drain(vectorization);
+    for product in products {
+        product.bind(vectorization);
+    }
+    vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
+}
+
+/// Its three multiplications on `item`, which the plane's units hold at once.
+fn held(
+    plane: &PlaneQueryGradientMicrokernel,
     item: &AttentionBackwardWorkItem,
-) -> usize {
-    let bounced = query_gradient.scratch_bytes(&item.query_gradient(item.element), holding.scratch);
-    holding.window_bytes(queries * keys, item) + bounced
+) -> [HeldProduct<PlaneFragmentMatmulMicrokernel>; 3] {
+    [
+        (plane.score, item.score(Q)),
+        (plane.score_gradient, item.score_gradient(Q)),
+        (plane.query_gradient, item.query_gradient(item.element)),
+    ]
+    .map(|(microkernel, item)| HeldProduct { microkernel, item })
 }
 
 /// The query gradient's tiling of its fragments, one head, the value dim the score gradient's
@@ -515,8 +424,10 @@ fn step_tiling(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::Scratch;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -559,40 +470,59 @@ mod tests {
         }
     }
 
-    /// On NVIDIA every setting the plane lists but a whole grid, which bounces nothing there,
-    /// finds the tile's picks, the held ones keeping
-    /// the gradient against the probabilities in its registers; on an M2, whose one `8 × 8 × 8`
-    /// both transports offer, the plane reads its sums through windows only.
+    /// On NVIDIA every setting the plane lists short of a whole grid finds the tile's picks, the
+    /// held ones keeping the gradient against the probabilities in its registers; on an M2, whose
+    /// one `8 × 8 × 8` both transports offer, the plane reads its sums through windows only, its
+    /// whole grid included.
     #[test]
     fn the_held_planes_run_where_a_sum_stays_in_its_registers() {
         let (nvidia, m2) = (nvidia(), m2());
-        let bouncing = |settings: &<PlaneQueryGradientMicrokernel as Microkernel>::Settings| {
+        let listed = PlaneQueryGradientMicrokernelSettings::LISTED;
+        let short_of_whole_grid = |settings: &&PlaneQueryGradientMicrokernelSettings| {
             settings.scratch != Scratch::WholeGrid
         };
-        for settings in PlaneQueryGradientMicrokernel::settings(&nvidia)
-            .into_iter()
-            .filter(bouncing)
-        {
-            let planes: Vec<_> =
-                PlaneQueryGradientMicrokernel::candidates(&nvidia, &item(), &settings).collect();
-            assert!(!planes.is_empty(), "{settings} on NVIDIA finds no plane");
+        for settings in listed.iter().filter(short_of_whole_grid) {
+            let on_nvidia =
+                PlaneQueryGradientMicrokernel::candidates(&nvidia, &item(), settings).count();
+            assert_ne!(on_nvidia, 0, "{settings} on NVIDIA finds no plane");
+        }
+        for settings in &listed {
             let held = settings.score == ScoreHolder::Fragments;
-            let on_m2 = PlaneQueryGradientMicrokernel::candidates(&m2, &item(), &settings).count();
+            let on_m2 = PlaneQueryGradientMicrokernel::candidates(&m2, &item(), settings).count();
             assert_eq!(on_m2 == 0, held, "{settings} on an M2");
         }
     }
 
-    /// A whole grid on an instruction that bounces nothing declines: a held plane's units scale
-    /// their own cells, so the setting would race the one-tile one for the same kernel.
+    /// The listed whole grid declines on NVIDIA, whose query gradient there drains on an
+    /// instruction that bounces nothing: its units scale their own cells, so the setting would
+    /// race the one-tile one for the same kernel.
     #[test]
-    fn a_whole_grid_bouncing_nothing_declines() {
-        let settings = PlaneQueryGradientMicrokernelSettings::DEFAULT
-            .score_in_fragments()
-            .whole_grid();
+    fn the_listed_whole_grid_declines_where_the_sum_bounces_nothing() {
+        let settings = PlaneQueryGradientMicrokernelSettings::DEFAULT.whole_grid();
+        assert!(PlaneQueryGradientMicrokernelSettings::LISTED.contains(&settings));
         assert_eq!(
             PlaneQueryGradientMicrokernel::candidates(&nvidia(), &item(), &settings).count(),
             0
         );
+    }
+
+    /// An item with no head or no value dim declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let settings = PlaneQueryGradientMicrokernelSettings::DEFAULT;
+        for (head_dim, val_dim) in [(0, 64), (64, 0)] {
+            let item = AttentionBackwardWorkItem {
+                head_dim,
+                val_dim,
+                ..item()
+            };
+            let best = PlaneQueryGradientMicrokernel::best(&nvidia(), &item, &settings);
+            assert_eq!(
+                best,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
     }
 
     /// No plane runs on a device without a matrix instruction or a plane width.

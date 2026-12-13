@@ -1,3 +1,5 @@
 mod base;
+mod settings;
 
-pub use base::{UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings};
+pub use base::UnitKeyGradientMicrokernel;
+pub use settings::UnitKeyGradientMicrokernelSettings;

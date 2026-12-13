@@ -10,6 +10,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
+use cubek_microkernel::attention_backward::AttentionBackwardWorkItem;
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings, QueryGradientMeeting,
 };
@@ -104,10 +105,22 @@ pub(super) fn key_walk_estimate(
     .adding_query_gradient();
     if let Some(sharing) = count.sharing.as_mut() {
         sharing.window_bytes += microkernel.share_bytes(&item) as u64;
-        if microkernel.meeting() == QueryGradientMeeting::SharedMemory {
-            sharing.drain_atomics =
-                (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64;
-        }
+        sharing.drain_atomics = met_atomics(microkernel, &item);
     }
     walk.estimate(problem, &count)
+}
+
+/// The atomic adds a stage's share drains with where `microkernel`'s planes meet in shared memory:
+/// one a cell of the sum they met in. None where each plane adds its own rows, which the share's
+/// writes count.
+fn met_atomics(
+    microkernel: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) -> u64 {
+    match microkernel.meeting() {
+        QueryGradientMeeting::SharedMemory => {
+            (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64
+        }
+        QueryGradientMeeting::Apart => 0,
+    }
 }

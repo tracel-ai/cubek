@@ -1,8 +1,8 @@
 use super::PlaneKeyGradientMicrokernel;
 use crate::attention::{D, DV, Q, S};
 use crate::attention_backward::base::{
-    ScoreWindows, held_probabilities, held_score_gradient, walk_from, window_probabilities,
-    window_score_gradient,
+    ScoreWindows, drain_scaled, held_probabilities, held_score_gradient, walk_from,
+    window_probabilities, window_score_gradient,
 };
 use crate::attention_backward::key_gradient::sums::KeyGradientSums;
 use crate::matmul::MatmulOperands;
@@ -100,7 +100,27 @@ pub fn plane_key_gradient<EA: Float, ES: Float>(
         });
     }
 
-    sums.store::<EA>(key_gradient, value_gradient, scale, microkernel.seq_kv());
+    store::<EA>(
+        &sums,
+        key_gradient,
+        value_gradient,
+        scale,
+        microkernel.seq_kv(),
+    );
+}
+
+/// [`PlaneKeyGradientMicrokernel::store`]: the keys' sum scaled, its `keys` rows, and both sums
+/// drained into the gradients, all windowed to one plane's keys.
+#[cube]
+pub fn store<EA: Float>(
+    sums: &KeyGradientSums,
+    key_gradient: &Tile,
+    value_gradient: &Tile,
+    scale: EA,
+    #[comptime] keys: usize,
+) {
+    drain_scaled::<EA>(&sums.key, key_gradient, scale, keys);
+    sums.value.drained_into(value_gradient);
 }
 
 /// [`PlaneKeyGradientMicrokernel::step`], through the windows where there are any, held in the

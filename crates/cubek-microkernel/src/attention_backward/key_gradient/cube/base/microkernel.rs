@@ -1,7 +1,7 @@
 use super::CubeKeyGradientMicrokernel;
 use crate::attention::{Q, S};
 use crate::attention_backward::base::{ScoreWindows, walk_from};
-use crate::attention_backward::key_gradient::share::{QueryGradientShare, StageQueryGradientShare};
+use crate::attention_backward::key_gradient::share::{QueryGradientAdder, QueryGradientSharer};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -15,7 +15,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     cube: &Region,
     key_gradient: &Tile,
     value_gradient: &Tile,
-    query_gradient: &ComptimeOption<QueryGradientShare>,
+    query_gradient: &ComptimeOption<QueryGradientSharer>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -93,7 +93,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                     (ComptimeOption::Some(share), ComptimeOption::None) => {
                         ComptimeOption::new_Some(share.open::<EA>(stage))
                     }
-                    _ => ComptimeOption::<StageQueryGradientShare<EA>>::new_None(),
+                    _ => ComptimeOption::<QueryGradientAdder<EA>>::new_None(),
                 };
 
                 for plane in stage {
@@ -127,7 +127,6 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                             &ScoreWindows::cast_of(&windows),
                             &key,
                             scale,
-                            plane_microkernel.scratch(),
                             microkernel.seq_q(),
                             pipelining.fragments,
                         ),
@@ -150,7 +149,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                         sync_cube();
 
                         for plane in stage {
-                            share.add_rows::<EA>(
+                            share.share_rows::<EA>(
                                 stage,
                                 &plane,
                                 left,

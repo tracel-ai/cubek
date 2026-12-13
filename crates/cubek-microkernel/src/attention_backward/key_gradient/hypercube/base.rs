@@ -1,21 +1,18 @@
 use crate::attention::plane::ScoreHolder;
-use crate::attention_backward::base::{BoundProduct, HeldProduct};
-use crate::attention_backward::key_gradient::cube::{
-    CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
-};
-use crate::attention_backward::key_gradient::plane::{
-    PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
-};
-use crate::attention_backward::key_gradient::share::QueryGradientShare;
+use crate::attention_backward::base::{HeldProduct, ProductBinder};
+use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
+use crate::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernelSettings;
+use crate::attention_backward::key_gradient::share::QueryGradientSharer;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
+use crate::matmul::MatmulWorkItem;
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Levels, Region, Tile};
+use cubecl::tile::{Levels, Region, Scratch, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, UnitWork};
 
 /// Every cube of the launch owning a box of keys of one key head, as the cube microkernel does,
 /// and adding its share of the query's gradient into one sum every cube that sees those queries
@@ -25,6 +22,11 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// `scale · score_gradient · key` for the stage's queries out of the score's gradient the step
 /// leaves cast in its window. The planes, which split the stage's keys, meet in shared memory, and
 /// the cube adds their sum into the query's gradient atomically, once a stage.
+///
+/// # Assumptions
+///
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
 ///
 /// # Guarantees
 ///
@@ -39,6 +41,10 @@ pub struct HypercubeKeyGradientMicrokernel {
     /// plane's keys.
     #[cube(comptime)]
     query_gradient: PlaneFragmentMatmulMicrokernel,
+    /// What each plane's part of the query's gradient bounces through as it is scaled: the
+    /// settings' scratch on the share's own instruction, none where it drains without bouncing.
+    #[cube(comptime)]
+    share_scratch: Scratch,
 }
 
 /// How a cube's planes sum a stage's share of the query's gradient.
@@ -49,29 +55,6 @@ pub enum QueryGradientMeeting {
     SharedMemory,
     /// Each plane adds its own rows, meeting no other.
     Apart,
-}
-
-/// The cube microkernel's settings every cube runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HypercubeKeyGradientMicrokernelSettings {
-    pub cube: CubeKeyGradientMicrokernelSettings,
-}
-
-impl HypercubeKeyGradientMicrokernelSettings {
-    pub const DEFAULT: Self = Self {
-        cube: CubeKeyGradientMicrokernelSettings::DEFAULT,
-    };
-
-    /// Where its planes keep their score.
-    pub fn holder(&self) -> ScoreHolder {
-        self.cube.holder()
-    }
-}
-
-impl core::fmt::Display for HypercubeKeyGradientMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.cube)
-    }
 }
 
 #[cube]
@@ -104,10 +87,11 @@ impl HypercubeKeyGradientMicrokernel {
         scale: EA,
         #[comptime] pipelining: Pipelining,
     ) {
-        let share = QueryGradientShare {
-            sum: query_gradient.clone(),
-            product: comptime!(self.query_gradient),
-        };
+        let share = QueryGradientSharer::new(
+            query_gradient,
+            comptime!(self.query_gradient),
+            comptime!(self.share_scratch),
+        );
         comptime!(self.cube)
             .runtime()
             .key_gradient_sharing::<EA, ES>(
@@ -160,11 +144,7 @@ impl HypercubeKeyGradientMicrokernel {
     /// microkernel's, and, its score held in fragments, the window each step leaves the score's
     /// gradient cast in for the share to read transposed.
     pub fn window_bytes(&self, item: &AttentionBackwardWorkItem) -> usize {
-        let left = match self.cube.holder() {
-            ScoreHolder::Fragments => self.seq_kv() * self.seq_q() * item.element.size(),
-            ScoreHolder::Window => 0,
-        };
-        self.cube.window_bytes(item) + left
+        window_bytes(self, item)
     }
 
     /// Bytes of shared memory the walk's body opens for a stage's share of the query's gradient:
@@ -181,7 +161,56 @@ impl HypercubeKeyGradientMicrokernel {
     /// split the keys and read the score through windows; apart where the cube holds one plane,
     /// or its planes hold their score and add their own rows.
     pub fn meeting(&self) -> QueryGradientMeeting {
-        meeting(self.plane_count(), self.cube.holder())
+        meeting(self)
+    }
+}
+
+impl HypercubeKeyGradientMicrokernel {
+    /// The hypercube over `cube`, its share of the query's gradient, `query_item`, on the score's
+    /// instruction over the plane's own box: its rows a stage's queries, its contraction the
+    /// plane's keys, each in the instruction's own steps, which a manual `mma`'s `m` and `n` make
+    /// differ. A cube reading its score through windows has each plane take every query of a
+    /// stage over its own keys; one holding it has each take its own rows of them over all the
+    /// cube's keys ([`QueryGradientSharer`]), which the planes split evenly ([`held_split`]). Its
+    /// parts bounce through the settings' `scratch` where the share's instruction bounces any.
+    ///
+    /// `None` where the head dim, `head`, is no whole count of the instruction's `n`, a held
+    /// cube's planes split no stage evenly, a plane's part is one fragment, or the keys it
+    /// contracts are no whole count of the instruction's `k`.
+    fn sharing(
+        hw: &Hardware,
+        query_item: &MatmulWorkItem,
+        head: usize,
+        cube: CubeKeyGradientMicrokernel,
+        scratch: Scratch,
+    ) -> Option<Self> {
+        let plane = cube.plane();
+        let [(_, m), (_, n), (_, k)] = plane.score().instruction().shape();
+        let head_columns = steps(head, n)?;
+        let (rows, columns, keys) = match plane.holder() {
+            ScoreHolder::Window => (plane.seq_q(), head_columns.get(), plane.seq_kv()),
+            ScoreHolder::Fragments => {
+                held_split(cube.plane_count(), plane.seq_q(), m, head_columns)
+                    .map(|(rows, columns)| (rows, columns, cube.seq_kv()))?
+            }
+        };
+        let query_rows = steps(rows, m)?;
+        let part_columns = NonZeroUsize::new(columns)?;
+        // A part of one fragment contracts at no grid level: the held contraction steps a grid of
+        // fragments.
+        if query_rows.get() * part_columns.get() == 1 {
+            return None;
+        }
+        let key_steps = steps(keys, k)?;
+        let query_gradient =
+            plane
+                .score()
+                .beside(hw, query_item, query_rows, part_columns, key_steps);
+        Some(Self {
+            cube,
+            share_scratch: share_scratch(scratch, &query_gradient),
+            query_gradient,
+        })
     }
 }
 
@@ -198,35 +227,20 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
     type Operand = AttentionBackwardOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = PlaneKeyGradientMicrokernel::DECLINE;
+    const DECLINE: &'static str = "the hypercube backward microkernel runs the cube microkernel \
+         on a cmma instruction, or a manual mma of 16-bit operands whose accumulator the device \
+         reads as its A, of the operands' element summing in f32, whose k divides the head and \
+         value dims and a stage's queries and whose n divides the head and value dims, on a \
+         device that commits to one plane width, its scratch bouncing the sums through shared \
+         memory only where the instruction drains so; and its share of the query's gradient on \
+         the score's instruction, whose n divides the head dim and whose k divides the keys a \
+         plane contracts, each plane's part a whole count of its m along a stage's rows and more \
+         than one fragment, a held cube's planes splitting each stage's rows in whole fragments \
+         and the head dim evenly";
 
-    /// The cube microkernel's, then wider boxes of keys, each read through windows and held in
-    /// fragments: each cube adds into the query's gradient once a stage whatever its planes, so the
-    /// more keys a cube holds, the fewer cubes add into each query's. A held box of one plane meets
-    /// no other in shared memory.
-    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        let wider = [
-            (2, 2, 8),
-            (1, 1, 4),
-            (1, 1, 8),
-            (4, 2, 4),
-            (2, 4, 4),
-            (4, 2, 1),
-            (2, 4, 1),
-        ]
-        .into_iter()
-        .flat_map(|(keys, queries, planes)| {
-            let plane = PlaneKeyGradientMicrokernelSettings::fragments(keys, queries);
-            [plane, plane.score_in_fragments()].map(|plane| CubeKeyGradientMicrokernelSettings {
-                plane,
-                planes_along_keys: NonZeroUsize::new(planes).unwrap(),
-            })
-        });
-        CubeKeyGradientMicrokernel::settings(hw)
-            .into_iter()
-            .chain(wider)
-            .map(|cube| Self::Settings { cube })
-            .collect()
+    /// Its listed settings ([`HypercubeKeyGradientMicrokernelSettings::listed`]).
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        Self::Settings::listed()
     }
 
     /// An item with a head and a value dim.
@@ -234,83 +248,24 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
         CubeKeyGradientMicrokernel::admits(item)
     }
 
-    /// The cube microkernel's candidates, the query's gradient on their score's instruction: a
-    /// stage's queries by the head dim, walking the plane's keys in steps of its `k`.
+    /// The cube microkernel's candidates, each sharing the query's gradient on its score's
+    /// instruction: a stage's queries by the head dim, walking the plane's keys in steps of its
+    /// `k` ([`sharing`](Self::sharing)).
     fn candidates(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         let query_item = item.summed_query_gradient(item.element);
-        let head = item.head_dim;
-        CubeKeyGradientMicrokernel::candidates(hw, item, &settings.cube).filter_map(move |cube| {
-            let plane = cube.plane();
-            // The query's gradient runs on the score's instruction over the plane's own box:
-            // its rows a stage's queries, its contraction the plane's keys, each in the
-            // instruction's own steps, which a manual `mma`'s `m` and `n` make differ.
-            // A cube reading its score through windows has each plane take every query of a
-            // stage over its own keys; one holding it has each take its own rows of them over
-            // all the cube's keys ([`QueryGradientShare`]), which the planes split evenly.
-            let [(_, m), (_, n), (_, k)] = plane.score().instruction().shape();
-            let head_columns = steps(head, n)?;
-            // Held, the planes split the stage's part in a grid: as many ways along its rows
-            // as whole fragments of rows allow, the rest of them along the head dim.
-            let (rows, columns, keys) = match plane.holder() {
-                ScoreHolder::Window => (plane.seq_q(), head_columns.get(), plane.seq_kv()),
-                ScoreHolder::Fragments => {
-                    let planes = cube.plane_count();
-                    let along_rows = (1..=planes).rev().find(|&ways| {
-                        planes.is_multiple_of(ways) && plane.seq_q().is_multiple_of(ways * m)
-                    })?;
-                    let along_columns = planes / along_rows;
-                    head_columns.get().is_multiple_of(along_columns).then(|| {
-                        (
-                            plane.seq_q() / along_rows,
-                            head_columns.get() / along_columns,
-                            cube.seq_kv(),
-                        )
-                    })?
-                }
-            };
-            let query_rows = steps(rows, m)?;
-            let part_columns = NonZeroUsize::new(columns)?;
-            // A part of one fragment contracts at no grid level: the held contraction steps a
-            // grid of fragments.
-            if query_rows.get() * part_columns.get() == 1 {
-                return None;
-            }
-            let key_steps = steps(keys, k)?;
-            Some(Self {
-                cube,
-                query_gradient: plane.score().beside(
-                    hw,
-                    &query_item,
-                    query_rows,
-                    part_columns,
-                    key_steps,
-                ),
-            })
-        })
+        let (head, scratch) = (item.head_dim, settings.cube.plane.scratch);
+        CubeKeyGradientMicrokernel::candidates(hw, item, &settings.cube)
+            .filter_map(move |cube| Self::sharing(hw, &query_item, head, cube, scratch))
     }
 
-    /// Its cube's, and the query's gradient's: it reads the keys, and adds into the sum a value at
-    /// a time, as an atomic element is added.
+    /// Its cube's, and the query's gradient's ([`vectorize_share`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {
-        use AttentionBackwardOperand as Operand;
         self.cube.vectorize(&(), vectorization);
-        let share = BoundProduct {
-            microkernel: self.query_gradient,
-            lhs: None,
-            rhs: Some(Operand::Key),
-            out: Some(Operand::QueryGradient),
-        };
-        vectorization.restate(BoundProduct::requirements(&[share]), Some);
-        // A unit of a manual-mma fragment holds its cells in pairs along a row: the sum takes a
-        // pair at a time, one atomic add of both where the device adds vectors.
-        vectorization.require(VectorRequirement::Access {
-            operand: Operand::QueryGradient,
-            elements: 2,
-        });
+        vectorize_share(self.query_gradient, vectorization);
     }
 
     /// Its cube's work, and the query's gradient's beside it on the same instruction.
@@ -322,15 +277,7 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.cube.estimate(item, &(), planes, estimate);
-        let share = HeldProduct {
-            microkernel: self.query_gradient,
-            item: item.summed_query_gradient(item.element),
-        };
-        let share = HeldProduct::plane_work(&[share], planes.width);
-        estimate.work = estimate
-            .work
-            .zip(share)
-            .map(|(cube, share)| cube.beside(share));
+        estimate.work = beside_share(self, item, estimate.work, planes.width);
     }
 }
 
@@ -340,6 +287,48 @@ fn steps(extent: usize, step: usize) -> Option<NonZeroUsize> {
     NonZeroUsize::new(extent / step).filter(|_| extent.is_multiple_of(step))
 }
 
+/// How a held cube's `planes` planes split a stage's part of `rows` rows by `columns` fragments
+/// of the head dim, in a grid: as many ways along the rows as whole fragments of `m` rows allow,
+/// the rest along the columns. Each plane's part, its rows and its columns; `None` where the rest
+/// does not divide the columns.
+fn held_split(
+    planes: usize,
+    rows: usize,
+    m: usize,
+    columns: NonZeroUsize,
+) -> Option<(usize, usize)> {
+    let along_rows = (1..=planes)
+        .rev()
+        .find(|&ways| planes.is_multiple_of(ways) && rows.is_multiple_of(ways * m))?;
+    let along_columns = planes / along_rows;
+    let columns = columns.get();
+    columns
+        .is_multiple_of(along_columns)
+        .then(|| (rows / along_rows, columns / along_columns))
+}
+
+/// The settings' `scratch` for a share drained through `product`'s instruction: as asked where it
+/// bounces its cells through shared memory, a cmma one; none where its units scale their own cells
+/// in place.
+fn share_scratch(scratch: Scratch, product: &PlaneFragmentMatmulMicrokernel) -> Scratch {
+    match product.cost().bounced_cell {
+        Some(_) => scratch,
+        None => Scratch::None,
+    }
+}
+
+/// [`HypercubeKeyGradientMicrokernel::window_bytes`].
+fn window_bytes(
+    hypercube: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) -> usize {
+    let left = match hypercube.cube.holder() {
+        ScoreHolder::Fragments => hypercube.seq_kv() * hypercube.seq_q() * item.element.size(),
+        ScoreHolder::Window => 0,
+    };
+    hypercube.cube.window_bytes(item) + left
+}
+
 /// [`HypercubeKeyGradientMicrokernel::share_bytes`].
 fn share_bytes(
     hypercube: &HypercubeKeyGradientMicrokernel,
@@ -347,7 +336,7 @@ fn share_bytes(
 ) -> usize {
     let bounced = hypercube.query_gradient.scratch_bytes(
         &item.summed_query_gradient(item.element),
-        hypercube.cube.plane().scratch(),
+        hypercube.share_scratch,
     );
     let met = match hypercube.meeting() {
         QueryGradientMeeting::SharedMemory => hypercube.seq_q() * item.head_dim * item.sum.size(),
@@ -356,11 +345,224 @@ fn share_bytes(
     hypercube.plane_count() * bounced + met
 }
 
-/// [`HypercubeKeyGradientMicrokernel::meeting`] of a cube of `planes` planes keeping their score
-/// as `holder` says.
-fn meeting(planes: usize, holder: ScoreHolder) -> QueryGradientMeeting {
-    match (planes, holder) {
+/// [`HypercubeKeyGradientMicrokernel::meeting`].
+fn meeting(hypercube: &HypercubeKeyGradientMicrokernel) -> QueryGradientMeeting {
+    match (hypercube.plane_count(), hypercube.cube.holder()) {
         (0 | 1, _) | (_, ScoreHolder::Fragments) => QueryGradientMeeting::Apart,
         (_, ScoreHolder::Window) => QueryGradientMeeting::SharedMemory,
+    }
+}
+
+/// [`HypercubeKeyGradientMicrokernel::vectorize`] past its cube's: the query gradient's product
+/// reads the keys, and adds into the sum a value at a time, as an atomic element is added.
+fn vectorize_share(
+    query_gradient: PlaneFragmentMatmulMicrokernel,
+    vectorization: &mut Vectorization<AttentionBackwardOperand>,
+) {
+    use AttentionBackwardOperand as Operand;
+    let share = ProductBinder::new(
+        query_gradient,
+        None,
+        Some(Operand::Key),
+        Some(Operand::QueryGradient),
+    );
+    share.bind(vectorization);
+    // A unit of a manual-mma fragment holds its cells in pairs along a row: the sum takes a pair
+    // at a time, one atomic add of both where the device adds vectors.
+    vectorization.require(VectorRequirement::Access {
+        operand: Operand::QueryGradient,
+        elements: 2,
+    });
+}
+
+/// [`HypercubeKeyGradientMicrokernel::estimate`] past its cube's `work`: the query gradient's
+/// beside it, on a plane `plane_width` units wide.
+fn beside_share(
+    hypercube: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+    work: Option<UnitWork>,
+    plane_width: usize,
+) -> Option<UnitWork> {
+    let share = HeldProduct {
+        microkernel: hypercube.query_gradient,
+        item: item.summed_query_gradient(item.element),
+    };
+    work.zip(HeldProduct::plane_work(&[share], plane_width))
+        .map(|(cube, share)| cube.beside(share))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
+    use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
+    use crate::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernelSettings;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// `f16` summed in `f32`, `m × n × k`.
+    fn shape((m, n, k): (u32, u32, u32)) -> MmaConfig {
+        MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        }
+    }
+
+    /// An H100 offering the fragment API's three `f16` shapes and the manual `16 × 8 × 16`.
+    fn nvidia() -> Hardware {
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
+        );
+        devices::offering_mma(hw, [shape((16, 8, 16))])
+    }
+
+    /// An M2 offering `simdgroup_matrix`'s `8 × 8 × 8` through both transports.
+    fn m2() -> Hardware {
+        let eight = shape((8, 8, 8));
+        devices::offering_mma(devices::offering_cmma(devices::m2_pro(), [eight]), [eight])
+    }
+
+    fn item(head_dim: usize) -> AttentionBackwardWorkItem {
+        AttentionBackwardWorkItem {
+            element: F16,
+            sum: F32,
+            group: 1,
+            head_dim,
+            val_dim: head_dim,
+        }
+    }
+
+    /// The hypercube over cubes of `cube`'s settings.
+    fn on(cube: CubeKeyGradientMicrokernelSettings) -> HypercubeKeyGradientMicrokernelSettings {
+        HypercubeKeyGradientMicrokernelSettings { cube }
+    }
+
+    /// The hypercube over `planes` planes along a cube's keys, each at `plane`.
+    fn planes(
+        plane: PlaneKeyGradientMicrokernelSettings,
+        planes: usize,
+    ) -> HypercubeKeyGradientMicrokernelSettings {
+        on(CubeKeyGradientMicrokernelSettings {
+            plane,
+            planes_along_keys: NonZeroUsize::new(planes).unwrap(),
+        })
+    }
+
+    /// On NVIDIA, planes reading their score through windows over a head dim of 16 share the
+    /// query's gradient on the score's cmma, which bounces its cells, whatever their keys'
+    /// gradient drains on: the share's bytes count every plane's one tile of scratch.
+    #[test]
+    fn the_share_counts_the_scratch_its_own_instruction_bounces() {
+        let item = item(16);
+        let settings = HypercubeKeyGradientMicrokernelSettings::DEFAULT;
+        let hypercube = HypercubeKeyGradientMicrokernel::best(&nvidia(), &item, &settings)
+            .expect("NVIDIA runs the default hypercube over a head dim of 16");
+        assert_eq!(hypercube.cube.holder(), ScoreHolder::Window);
+        assert_ne!(hypercube.seq_q(), 16);
+        let product = item.summed_query_gradient(item.element);
+        let bounced = hypercube
+            .query_gradient
+            .scratch_bytes(&product, Scratch::OneTile);
+        assert_ne!(bounced, 0);
+        let met = hypercube.seq_q() * item.head_dim * item.sum.size();
+        assert_eq!(
+            hypercube.share_bytes(&item),
+            hypercube.plane_count() * bounced + met
+        );
+    }
+
+    /// Planes splitting a cube's keys and reading their score through windows meet in shared
+    /// memory.
+    #[test]
+    fn planes_reading_windows_meet_in_shared_memory() {
+        let settings = HypercubeKeyGradientMicrokernelSettings::DEFAULT;
+        let hypercube = HypercubeKeyGradientMicrokernel::best(&nvidia(), &item(16), &settings)
+            .expect("NVIDIA runs the default hypercube over a head dim of 16");
+        assert_eq!(hypercube.meeting(), QueryGradientMeeting::SharedMemory);
+    }
+
+    /// A cube of one plane meets no other.
+    #[test]
+    fn one_plane_adds_apart() {
+        let settings = planes(PlaneKeyGradientMicrokernelSettings::DEFAULT, 1);
+        let hypercube = HypercubeKeyGradientMicrokernel::best(&nvidia(), &item(16), &settings)
+            .expect("NVIDIA runs a hypercube of one plane a cube over a head dim of 16");
+        assert_eq!(hypercube.meeting(), QueryGradientMeeting::Apart);
+    }
+
+    /// Planes holding their score add their own rows apart.
+    #[test]
+    fn planes_holding_their_score_add_apart() {
+        let plane = PlaneKeyGradientMicrokernelSettings::DEFAULT.score_in_fragments();
+        let hypercube =
+            HypercubeKeyGradientMicrokernel::best(&nvidia(), &item(64), &planes(plane, 2))
+                .expect("NVIDIA runs a held hypercube");
+        assert_eq!(hypercube.meeting(), QueryGradientMeeting::Apart);
+    }
+
+    /// On an M2, a plane of one fragment each way over a head dim of one fragment shares a part of
+    /// one fragment, which contracts at no grid level: the cube runs, the hypercube declines.
+    #[test]
+    fn a_part_of_one_fragment_declines() {
+        let (hw, item) = (m2(), item(8));
+        let settings = planes(PlaneKeyGradientMicrokernelSettings::fragments(1, 1), 2);
+        let cubes = CubeKeyGradientMicrokernel::candidates(&hw, &item, &settings.cube).count();
+        assert_ne!(cubes, 0);
+        let hypercubes = HypercubeKeyGradientMicrokernel::candidates(&hw, &item, &settings).count();
+        assert_eq!(hypercubes, 0);
+    }
+
+    /// On NVIDIA, eight held planes over a stage of one fragment of queries split it along the
+    /// head dim only, whose four fragments of 32 they cannot share evenly: the cube runs, the
+    /// hypercube declines.
+    #[test]
+    fn held_planes_that_split_no_stage_evenly_decline() {
+        let plane = PlaneKeyGradientMicrokernelSettings::fragments(1, 1).score_in_fragments();
+        let (hw, item, settings) = (nvidia(), item(32), planes(plane, 8));
+        let cubes = CubeKeyGradientMicrokernel::candidates(&hw, &item, &settings.cube).count();
+        assert_ne!(cubes, 0);
+        let hypercubes = HypercubeKeyGradientMicrokernel::candidates(&hw, &item, &settings).count();
+        assert_eq!(hypercubes, 0);
+    }
+
+    /// On NVIDIA over a head dim of 64, the score of a plane reading it through windows takes a
+    /// manual `mma` stated the whole head dim deep, more than the plane's keys: the share would
+    /// contract no whole count of its `k`, so the cube runs and the hypercube declines.
+    #[test]
+    fn keys_short_of_the_instruction_k_decline() {
+        let (hw, item) = (nvidia(), item(64));
+        let settings = HypercubeKeyGradientMicrokernelSettings::DEFAULT;
+        let cubes = CubeKeyGradientMicrokernel::candidates(&hw, &item, &settings.cube).count();
+        assert_ne!(cubes, 0);
+        let hypercubes = HypercubeKeyGradientMicrokernel::candidates(&hw, &item, &settings).count();
+        assert_eq!(hypercubes, 0);
+    }
+
+    /// An item with no head or no value dim declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let settings = HypercubeKeyGradientMicrokernelSettings::DEFAULT;
+        for (head_dim, val_dim) in [(0, 64), (64, 0)] {
+            let item = AttentionBackwardWorkItem {
+                head_dim,
+                val_dim,
+                ..item(64)
+            };
+            let best = HypercubeKeyGradientMicrokernel::best(&nvidia(), &item, &settings);
+            assert_eq!(
+                best,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
     }
 }

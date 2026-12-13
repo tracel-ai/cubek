@@ -1,3 +1,5 @@
 mod base;
+mod settings;
 
-pub use base::{PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings};
+pub use base::PlaneQueryGradientMicrokernel;
+pub use settings::PlaneQueryGradientMicrokernelSettings;

@@ -6,58 +6,126 @@ use cubecl::cmma::MatrixLayout;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubek_std::microkernel::{ArithmeticInstruction, Microkernel, UnitWork};
 
-/// One of a backward microkernel's multiplications as its pass binds it: the shared microkernel
-/// that runs it, and the operand its lhs, its rhs and its product are, `None` for one the walk
-/// keeps in registers or a window instead of binding.
+/// One of a backward microkernel's multiplications as its pass binds it, which restates what its
+/// shared microkernel asks of its operands on the operands it binds: the shared microkernel that
+/// runs it, and the operand its lhs, its rhs and its product are, `None` for one the walk keeps
+/// in registers or a window instead of binding.
 #[derive(Debug, Clone)]
-pub struct BoundProduct<M> {
-    pub microkernel: M,
-    pub lhs: Option<AttentionBackwardOperand>,
-    pub rhs: Option<AttentionBackwardOperand>,
-    pub out: Option<AttentionBackwardOperand>,
+pub struct ProductBinder<M> {
+    microkernel: M,
+    lhs: Option<AttentionBackwardOperand>,
+    rhs: Option<AttentionBackwardOperand>,
+    out: Option<AttentionBackwardOperand>,
 }
 
-impl<M: Microkernel<Operand = MatmulOperand, CubeSpace = ()>> BoundProduct<M> {
-    /// Every product's shared microkernel's requirements, each restated on the operands its
+impl<M: Microkernel<Operand = MatmulOperand, CubeSpace = ()>> ProductBinder<M> {
+    /// `microkernel`'s product, binding `lhs`, `rhs` and `out`.
+    pub const fn new(
+        microkernel: M,
+        lhs: Option<AttentionBackwardOperand>,
+        rhs: Option<AttentionBackwardOperand>,
+        out: Option<AttentionBackwardOperand>,
+    ) -> Self {
+        Self {
+            microkernel,
+            lhs,
+            rhs,
+            out,
+        }
+    }
+
+    /// The three multiplications of a walk owned by queries, each bound as it binds them: the
+    /// score reads the query and the keys, the gradient against the probabilities the output's
+    /// gradient and the values, and the query's gradient the keys, writing the query's gradient.
+    pub fn owned_by_queries(score: M, score_gradient: M, query_gradient: M) -> [Self; 3] {
+        use AttentionBackwardOperand as Operand;
+        [
+            Self::new(score, Some(Operand::Query), Some(Operand::Key), None),
+            Self::new(
+                score_gradient,
+                Some(Operand::OutGradient),
+                Some(Operand::Value),
+                None,
+            ),
+            Self::new(
+                query_gradient,
+                None,
+                Some(Operand::Key),
+                Some(Operand::QueryGradient),
+            ),
+        ]
+    }
+
+    /// The four multiplications of a walk owned by keys, each bound as it binds them: the score
+    /// reads the keys and the query, the gradient against the probabilities the values and the
+    /// output's gradient, the values' gradient the output's gradient, writing the values'
+    /// gradient, and the keys' gradient the query, writing the keys' gradient.
+    pub fn owned_by_keys(
+        score: M,
+        score_gradient: M,
+        value_gradient: M,
+        key_gradient: M,
+    ) -> [Self; 4] {
+        use AttentionBackwardOperand as Operand;
+        [
+            Self::new(score, Some(Operand::Key), Some(Operand::Query), None),
+            Self::new(
+                score_gradient,
+                Some(Operand::Value),
+                Some(Operand::OutGradient),
+                None,
+            ),
+            Self::new(
+                value_gradient,
+                None,
+                Some(Operand::OutGradient),
+                Some(Operand::ValueGradient),
+            ),
+            Self::new(
+                key_gradient,
+                None,
+                Some(Operand::Query),
+                Some(Operand::KeyGradient),
+            ),
+        ]
+    }
+
+    /// Its shared microkernel's requirements, restated into `vectorization` on the operands the
     /// product binds.
-    pub fn requirements(products: &[Self]) -> Vectorization<AttentionBackwardOperand> {
-        let mut restated = Vectorization::new();
-        for product in products {
-            let mut shared = Vectorization::new();
-            product.microkernel.vectorize(&(), &mut shared);
-            restated.restate(shared, |operand| product.bound(operand));
-        }
-        restated
-    }
-
-    /// The operand the product binds as its `operand`, if it binds one.
-    pub fn bound(&self, operand: MatmulOperand) -> Option<AttentionBackwardOperand> {
-        match operand {
-            MatmulOperand::Lhs => self.lhs,
-            MatmulOperand::Rhs => self.rhs,
-            MatmulOperand::Out => self.out,
-        }
+    pub fn bind(&self, vectorization: &mut Vectorization<AttentionBackwardOperand>) {
+        let mut shared = Vectorization::new();
+        self.microkernel.vectorize(&(), &mut shared);
+        vectorization.restate(shared, |operand| self.bound(operand));
     }
 }
 
-impl BoundProduct<PlaneFragmentMatmulMicrokernel> {
-    /// What draining the product's sum into the operand it binds as its product asks: the leaf a
-    /// unit writes along the columns at a time, in the lines the tile writes it in along the
-    /// gradient's rows. Nothing for a product it binds no product of.
-    pub fn drain_requirements(&self) -> Vectorization<AttentionBackwardOperand> {
-        let mut drain = Vectorization::new();
+impl ProductBinder<PlaneFragmentMatmulMicrokernel> {
+    /// What draining the product's sum into the operand it binds as its product asks, added to
+    /// `vectorization`: the leaf a unit writes along the columns at a time, in the lines the tile
+    /// writes it in along the gradient's rows. Nothing for a product it binds no product of.
+    pub fn bind_drain(&self, vectorization: &mut Vectorization<AttentionBackwardOperand>) {
         if let Some(operand) = self.out {
-            drain.require(VectorRequirement::Access {
+            vectorization.require(VectorRequirement::Access {
                 operand,
                 elements: self.microkernel.leaf_extent(MatmulDim::N),
             });
-            drain.require(
+            vectorization.require(
                 self.microkernel
                     .cost()
                     .line_requirement(operand, MatrixLayout::RowMajor),
             );
         }
-        drain
+    }
+}
+
+impl<M> ProductBinder<M> {
+    /// The operand the product binds as its `operand`, if it binds one.
+    fn bound(&self, operand: MatmulOperand) -> Option<AttentionBackwardOperand> {
+        match operand {
+            MatmulOperand::Lhs => self.lhs,
+            MatmulOperand::Rhs => self.rhs,
+            MatmulOperand::Out => self.out,
+        }
     }
 }
 
