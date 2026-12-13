@@ -133,9 +133,11 @@ impl PlaneFragmentMatmulMicrokernelSettings {
 }
 
 /// Why a grid dealt to plane groups serves nothing on a device.
-const PLANE_GROUP_DECLINE: &str = "the plane group MMA needs a device offering its form for the product's elements and a bulk \
-     tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the \
-     grid's columns span, and stages whose rows are one swizzle span";
+const PLANE_GROUP_DECLINE: &str = concat!(
+    "the plane group MMA needs a device offering its form for the product's elements and a bulk ",
+    "tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the ",
+    "grid's columns span, and stages whose rows are one swizzle span",
+);
 
 impl core::fmt::Display for PlaneFragmentMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

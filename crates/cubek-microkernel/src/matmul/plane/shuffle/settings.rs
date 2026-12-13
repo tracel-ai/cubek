@@ -200,9 +200,11 @@ impl PlaneShuffleMatmulMicrokernelSettings {
 }
 
 /// Why settings reading in stored tiles or by block serve nothing on a device.
-const PACKED_SETTINGS_DECLINE: &str = "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane \
-     width the device commits to, settings one read deep, stored tiles holding more than one read \
-     down K, a split of K its scale words close and unit columns that close n";
+const PACKED_SETTINGS_DECLINE: &str = concat!(
+    "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane ",
+    "width the device commits to, settings one read deep, stored tiles holding more than one read ",
+    "down K, a split of K its scale words close and unit columns that close n",
+);
 
 impl core::fmt::Display for PlaneShuffleMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

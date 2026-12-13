@@ -214,8 +214,10 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the plane shuffle needs a plane width the device commits to, and against a packed rhs \
-         settings one read deep, a split of K its scale words close and unit columns that close n";
+    const DECLINE: &'static str = concat!(
+        "the plane shuffle needs a plane width the device commits to, and against a packed rhs ",
+        "settings one read deep, a split of K its scale words close and unit columns that close n",
+    );
 
     /// [`DECLINE`](Self::DECLINE), and for settings reading in stored tiles or by block that
     /// they read a packed rhs alone.
@@ -238,8 +240,9 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     /// The one the settings size, where the device commits to a plane width: its units merge their
     /// partials across the plane, so a guessed width sums the wrong units. It holds every row of
     /// the product, one to [`MAX_ROWS`](Self::MAX_ROWS), and reads an rhs lined along one of its
-    /// dimensions. Against a packed rhs, one for each count of steps of `N` from the settings' down
-    /// to one (its packed steps).
+    /// dimensions, and a packed lhs whose read along `K` ends within a packed rhs's. Against a
+    /// packed rhs, one for each count of steps of `N` from the settings' down to one (its packed
+    /// steps).
     fn candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
