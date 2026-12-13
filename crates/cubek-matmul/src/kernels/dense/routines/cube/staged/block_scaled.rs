@@ -116,7 +116,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
         shapes,
         |microkernel| [settings(microkernel)],
         |microkernel, setting, problem| match prepare(problem, setting) {
-            Ok((blueprint, grid)) => Some((blueprint.microkernel.plane, grid)),
+            Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
             Err(decline) if decline.is_broken() => {
                 debug_assert!(
                     !decline.is_broken(),
@@ -144,7 +144,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
                 )
                 .ok()?;
                 let (blueprint, grid) = placement.prepare(hw).ok()?;
-                Some((blueprint.microkernel.plane, grid))
+                Some((*blueprint.microkernel.plane(), grid))
             }
             Err(_) => None,
         },
@@ -184,7 +184,7 @@ pub(crate) fn block_scaled_hypercube_settings(
                 .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
             HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
                 .ok()
-                .map(|(blueprint, grid)| (blueprint.microkernel.cube.plane, grid))
+                .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))
         },
     )
 }
@@ -230,7 +230,7 @@ where
 
 impl CubeStagedMatmulRoutine {
     /// The region of a product of `inputs` on `hw` read as stored ([`BaseRegion`]): the least box
-    /// every load of both inputs fills whole — a row of the TMA engine's box, a word of scales —
+    /// every load of both inputs fills whole (a row of the TMA engine's box, a word of scales)
     /// under the device's largest block-scaled instruction over them. `None` on a device that
     /// offers none. An input in rows and one in [tile order](cubek_std::layout::tile_order) step
     /// alike, and a load on such a device stores in this step.

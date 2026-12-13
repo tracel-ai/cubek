@@ -1,7 +1,7 @@
 use crate::matmul::cube::{MatmulCubeSpace, MatmulCubeWrite, MatmulPlaneLayout};
 use crate::matmul::{MatmulBuffers, MatmulDestination, MatmulOperand, MatmulStage, MatmulWorkItem};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement};
 use cubek_std::matmul_dimensions::{MB, NB};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
@@ -60,7 +60,7 @@ impl CubeStagedBoxDecline {
         write
             .shares_box()
             .then_some(Self::Shared(write))
-            .or_else(|| (planes_along_k.get() > 1).then_some(Self::SplitAlongK))
+            .or_else(|| Self::of_split(planes_along_k))
             .or_else(|| block_split.then_some(Self::BlockSplit))
             .or_else(|| Self::of_planes(planes, cube_space.roles()))
     }
@@ -71,6 +71,15 @@ impl CubeStagedBoxDecline {
     /// routine asks it before it places its cubes, which counts the planes in the roles.
     pub fn of_planes(planes: MatmulPlaneLayout, roles: usize) -> Option<Self> {
         (!planes.along_n.get().is_multiple_of(roles)).then_some(Self::RolesInOnePlane)
+    }
+}
+
+impl CubeStagedBoxDecline {
+    /// [`SplitAlongK`](Self::SplitAlongK) where `planes_along_k` planes split `K`, more than one:
+    /// the one place that decline is decided, which resolving a cube whose box the TMA engine
+    /// stores asks too.
+    pub(crate) fn of_split(planes_along_k: NonZeroUsize) -> Option<Self> {
+        (planes_along_k.get() > 1).then_some(Self::SplitAlongK)
     }
 }
 
@@ -112,38 +121,40 @@ impl CubeStagedTmaStoreDecline {
         let bits = item.elements.get(out).size_bits().max(1);
         if let Some(decline) = CubeStagedBoxDecline::new(cube_space, write, planes, planes_along_k)
         {
-            Some(Self::Box(decline))
-        } else if !hw.bulk_tensor_copy() {
-            Some(Self::NoBulkTensorCopy)
-        } else if item.destination == MatmulDestination::Sink {
-            Some(Self::Sink)
-        } else if cube_space.batched {
-            Some(Self::Batched)
-        } else if buffers.alignments.get(out).is_stored_piece()
+            return Some(Self::Box(decline));
+        }
+        if !hw.bulk_tensor_copy() {
+            return Some(Self::NoBulkTensorCopy);
+        }
+        if item.destination == MatmulDestination::Sink {
+            return Some(Self::Sink);
+        }
+        if cube_space.batched {
+            return Some(Self::Batched);
+        }
+        if buffers.alignments.get(out).is_stored_piece()
             || !buffers
                 .alignments
                 .get(out)
                 .admits((TMA_ALIGNMENT_BYTES * 8 / bits).max(1))
         {
-            Some(Self::Misaligned)
-        } else if !buffers
+            return Some(Self::Misaligned);
+        }
+        if !buffers
             .start_bytes
             .get(out)
             .is_multiple_of(TMA_ALIGNMENT_BYTES as u64)
         {
-            Some(Self::UnalignedStart)
-        } else if CopyEngine::Tma
+            return Some(Self::UnalignedStart);
+        }
+        CopyEngine::Tma
             .moves(
                 &cube_space
                     .space
                     .subspace(&cube_space.dimensions_kind.output_dimensions()),
             )
             .is_err()
-        {
-            Some(Self::BoxPastDescriptor)
-        } else {
-            None
-        }
+            .then_some(Self::BoxPastDescriptor)
     }
 }
 
@@ -160,12 +171,11 @@ impl CubeStagedStore {
 
     /// What it asks of the output's width: a descriptor moves whole elements, so a box the TMA
     /// engine stores binds the output one element wide.
-    pub fn vectorize(self, vectorization: &mut Vectorization<MatmulOperand>) {
-        if self == Self::Tma {
-            vectorization.require(VectorRequirement::Elementwise {
-                operand: MatmulOperand::Out,
-            });
-        }
+    pub fn vector_requirements(self) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> {
+        let stored = (self == Self::Tma).then_some(MatmulOperand::Out);
+        stored
+            .into_iter()
+            .map(|operand| VectorRequirement::Elementwise { operand })
     }
 }
 

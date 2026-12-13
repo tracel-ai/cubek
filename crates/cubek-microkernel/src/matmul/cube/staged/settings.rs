@@ -1,13 +1,16 @@
-use crate::matmul::cube::MatmulPlaneLayout;
+use crate::matmul::cube::{CubeStagedMatmulMicrokernel, MatmulPlaneLayout};
 use crate::matmul::plane::{PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong};
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::{Pipelining, StagedOperands};
-use cubek_std::microkernel::StageLayout;
+use cubek_std::microkernel::{Microkernel, StageLayout};
 
+/// The knobs of a [`CubeStagedMatmulMicrokernel`](crate::matmul::cube::CubeStagedMatmulMicrokernel):
+/// its planes' own, how they lie over the box and along `K`, and how its stages are held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedMatmulMicrokernelSettings {
+    /// What each plane holds of the box.
     pub plane: PlaneFragmentMatmulMicrokernelSettings,
     /// How its planes are laid out over the box, `rows` along `m`, `columns` along `n`.
     pub planes: MatmulPlaneLayout,
@@ -58,11 +61,6 @@ impl CubeStagedMatmulMicrokernelSettings {
     /// memory. A block-scaled instruction's stage holds the stored words in the same tiles: a row
     /// of its tile is the instruction's `k` of words, read eight rows at a time as a 16-bit
     /// instruction's are.
-    ///
-    /// Measured against padding under the manual `mma`: an L4's shared loads go from conflicted to
-    /// conflict-free at a level time; gfx1151's bank conflicts fall to zero, 8 to 20% faster on
-    /// four of six boxes, the others within noise (a stage 64 deep along a col rhs's `K` up to
-    /// about 10% slower).
     pub const SWIZZLED: StageLayout = StageLayout::SwizzledBlocks;
 
     /// One tile a cube, four planes splitting its `K`: what a problem with too few output tiles to
@@ -152,9 +150,8 @@ impl CubeStagedMatmulMicrokernelSettings {
         }
     }
 
-    /// Eight by one steps on each of one by two planes, one stage at a time: on the M2, eight by
-    /// two instructions a plane in tile order, the float staged routine's fastest box on the
-    /// Qwen3-4B projections at a prompt's rows, whose planes contract the same stages these hold.
+    /// Eight by one steps on each of one by two planes, one stage at a time, four steps a stage:
+    /// a tall box whose planes hold eight instructions along `m` in tile order.
     pub const PACKED: Self = Self::in_steps((8, 1), (1, 2), Pipelining::SINGLE).stage_steps(4);
 
     /// These settings with their planes' instruction laying its rows along `rows_along`.
@@ -218,11 +215,101 @@ impl CubeStagedMatmulMicrokernelSettings {
             ..self
         }
     }
+}
 
-    /// Whether these settings hold the same box of the output as `other`: the same plane grid on
-    /// the same layout of planes, whatever their stages.
-    pub fn same_box(&self, other: &Self) -> bool {
-        (self.plane, self.planes) == (other.plane, other.planes)
+impl CubeStagedMatmulMicrokernelSettings {
+    /// The settings [`CubeStagedMatmulMicrokernel`](crate::matmul::cube::CubeStagedMatmulMicrokernel)
+    /// lists ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)), in the
+    /// order its documentation gives.
+    pub(crate) fn listed() -> Vec<Self> {
+        use PlaneFragmentMatmulMicrokernelSettings as Plane;
+        let lead = Self::DEFAULT;
+        let layout = MatmulPlaneLayout::new;
+        let boxed = |(rows, columns, depth), (plane_rows, plane_columns)| {
+            Self::boxed(
+                Plane::grid(rows, columns, depth),
+                layout(plane_rows, plane_columns),
+            )
+        };
+
+        let grids = [(4, 4, 2), (2, 4, 1), (4, 2, 1), (2, 2, 1)]
+            .map(|grid| boxed(grid, (lead.planes.along_m.get(), lead.planes.along_n.get())));
+        let layouts = [(2, 2), (4, 2), (4, 4)].map(|planes| boxed((4, 4, 1), planes));
+
+        let deep = grids[0];
+        let deep_on_2x2 = boxed((4, 4, 2), (2, 2));
+        let deep_on_4x2 = boxed((4, 4, 2), (4, 2));
+        let small_on_2x1 = boxed((2, 4, 2), (2, 1));
+        let small_on_2x2 = boxed((2, 4, 2), (2, 2));
+        let small_cubes = [
+            ((4, 4, 2), (1, 2)),
+            ((8, 2, 2), (1, 2)),
+            ((2, 4, 4), (2, 1)),
+            ((4, 4, 2), (4, 1)),
+            ((8, 4, 2), (4, 1)),
+        ]
+        .map(|(grid, planes)| boxed(grid, planes));
+        let in_order = |settings: Self| Self {
+            stage_layout: StageLayout::Blocks,
+            ..settings
+        };
+        let rows_in_order = [layouts[0], small_cubes[2]].map(in_order);
+        let boxes = [deep_on_2x2, deep_on_4x2, small_on_2x1, small_on_2x2];
+
+        let double = Pipelining::DOUBLE;
+        // Whether a second stage takes a slot of its own or waits in the units' registers, and
+        // whether two slots fit the device's shared memory (a deep box on eight planes stages
+        // 40 KB padded, past a core of 64 KB), is the tile's: each box is listed once.
+        let rings = [
+            lead.pipelined(double),
+            deep.pipelined(double),
+            deep_on_2x2.pipelined(double),
+            deep_on_4x2.pipelined(double),
+            small_on_2x1.pipelined(double),
+            small_on_2x2.pipelined(double),
+        ];
+        let split_lead = Self::SPLIT_ALONG_K;
+        let on_two_along_n = Self::SPLIT_ALONG_K_ON_TWO_ALONG_N;
+        let short = Self::SPLIT_ALONG_K_ONE_FRAGMENT_HIGH;
+        let splits = [
+            split_lead.split_along_k(2),
+            split_lead.split_along_k(8),
+            Self {
+                scratch: Scratch::WholeGrid,
+                ..split_lead
+            },
+            split_lead.pipelined(double),
+            split_lead.split_along_k(2).pipelined(double),
+            on_two_along_n.pipelined(double),
+            short,
+            short.pipelined(double),
+        ];
+
+        [lead]
+            .into_iter()
+            .chain(grids)
+            .chain(layouts)
+            .chain(boxes)
+            .chain(small_cubes)
+            .chain(rings)
+            .chain(rows_in_order)
+            .chain([split_lead])
+            .chain(splits)
+            .collect()
+    }
+
+    /// Why the cubes these settings name come back empty
+    /// ([`Microkernel::decline`](cubek_std::microkernel::Microkernel::decline)): where they put the
+    /// planes on plane groups, that the plane group MMA's rules do not hold for this device or
+    /// product; the microkernel's own reason otherwise.
+    pub(crate) fn decline(&self) -> &'static str {
+        match self.plane.holder {
+            ComputeScope::MMA_PLANE_GROUP => {
+                "this setting deals tiles to plane groups, whose plane group MMA this device or \
+                 product does not take"
+            }
+            _ => CubeStagedMatmulMicrokernel::DECLINE,
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! ([`CubeStagedMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel)). The
 //! engine that fills the stages is the launch's to decide, never a routine's: the TMA engine where
 //! it lands every stage, else the one the tile picks. One routine a structure around the stages
-//! — planes set aside to fill them, a plane group MMA, a box the TMA engine stores — each
+//! (planes set aside to fill them, a plane group MMA, a box the TMA engine stores), each
 //! refusing a problem its engines cannot serve; what they share is in `base`.
 
 mod base;
@@ -17,10 +17,11 @@ mod units;
 mod wgmma;
 
 pub use base::{
-    CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding, MATMUL_DECODED_LINE_NARROWER_THAN_WORD,
+    CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
+    MATMUL_DECODED_LINE_NARROWER_THAN_WORD,
 };
 pub(crate) use base::{
-    bind_tma_inputs_for, check_decoded_widths, check_tma_fill, estimate_in_blocks, widths_in_blocks,
+    bind_tma_inputs_for, check_decoded_widths, check_tma_fill, widths_in_blocks,
 };
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
 pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};

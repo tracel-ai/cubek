@@ -1,6 +1,6 @@
+use super::last_arrival::HypercubeLastArrivalMatmulRoutineWalk;
 use crate::kernels::dense::routines::cube::widths_in_blocks;
 use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernel;
@@ -10,7 +10,7 @@ use cubek_std::layout::stored::BlockScales;
 use cubek_std::microkernel::Microkernel;
 
 /// The blueprint of a hypercube routine whose cubes run `microkernel` on `item`, placed as
-/// `partitioning` places them and staging as `storage` lays the stages out. Over a float product,
+/// `partitioning` places them and walking as `walk` says. Over a float product,
 /// each operand as wide as its buffer and the microkernel let it, the output no wider than a line
 /// of the sum the cubes meet in and aligned with the partials workspace start (`partials_start_bytes`).
 /// Over a block-split space, the widths a cube staged routine binds there ([`widths_in_blocks`]),
@@ -23,9 +23,9 @@ pub(super) fn hypercube_blueprint(
     microkernel: HypercubeStagedMatmulMicrokernel,
     partitioning: MatmulPartitioning,
     block_scales: MatmulOperands<BlockScales>,
-    storage: StageStorage,
+    walk: HypercubeLastArrivalMatmulRoutineWalk,
     partials_start_bytes: u64,
-) -> MatmulBlueprint<HypercubeStagedMatmulMicrokernel, StageStorage> {
+) -> MatmulBlueprint<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulRoutineWalk> {
     let sum = problem.sum();
     let partials_start = ElemAlignment::at_start(partials_start_bytes, sum.size());
     let sum_ceiling = hw.vector_ceiling(sum);
@@ -33,7 +33,7 @@ pub(super) fn hypercube_blueprint(
         None => {
             assert_eq!(
                 partitioning.as_tile().fillers() as usize,
-                microkernel.cube.fill.filling_planes,
+                microkernel.cube().fill().filling_planes,
                 "a cube is launched over its launch tiling, beside the planes its fill sets aside"
             );
             let mut vectorization = Vectorization::new();
@@ -46,23 +46,16 @@ pub(super) fn hypercube_blueprint(
                 operand: MatmulOperand::Out,
                 alignment: partials_start,
             });
-            MatmulBlueprint::new(
-                hw,
-                problem,
-                microkernel,
-                partitioning,
-                vectorization,
-                storage,
-            )
+            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, walk)
         }
         Some(_) => MatmulBlueprint {
             widths: widths_in_blocks(
                 hw,
                 problem,
                 item,
-                &microkernel.cube,
+                microkernel.cube(),
                 &partitioning,
-                &storage,
+                &walk.storage,
                 |vectorization| {
                     vectorization.require(VectorRequirement::Access {
                         operand: MatmulOperand::Out,
@@ -77,7 +70,7 @@ pub(super) fn hypercube_blueprint(
             block_scales,
             microkernel,
             partitioning,
-            shared_memory: storage,
+            shared_memory: walk,
         },
     }
 }

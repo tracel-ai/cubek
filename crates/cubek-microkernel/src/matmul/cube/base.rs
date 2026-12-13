@@ -5,6 +5,11 @@ use cubecl::tile::{Dimension, Space};
 /// The space a cube microkernel is handed: the part of the problem one cube covers, and what of
 /// its routine's placement its declines read. The placement itself is the routine's; how the cube
 /// walks its space is the microkernel's own.
+///
+/// # Assumptions
+///
+/// - `space` is stated over the dimensions `dimensions_kind` names.
+/// - `leaf` divides `space`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulCubeSpace {
     /// One batch of the output's `m × n` box, and the whole of `k`, or the cube's run of it where

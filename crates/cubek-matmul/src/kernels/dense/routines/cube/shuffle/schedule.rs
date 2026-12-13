@@ -71,7 +71,7 @@ impl LoadingSchedule {
         ..Self::SPLIT_K
     };
 
-    /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit — one
+    /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit: one
     /// resident wave of 32-plane cubes on RDNA3/3.5 WGPs, avoiding a second wave's launch tail
     /// while keeping lock-free [`CubeMeet::InSlots`] reduction for epilogue fusion. Measured at
     /// 105–114% of raw word read across Qwen3-8B NVFP4 tile-order `o`, `qkv`, and `down` on a
@@ -137,13 +137,13 @@ impl LoadingSchedule {
     pub const fn settings(self) -> CubeShuffleMatmulRoutineSettings {
         let plane = PlaneShuffleMatmulMicrokernelSettings {
             k_split: self.units_along_k,
+            by_block: self.by_block,
             ..PlaneShuffleMatmulMicrokernelSettings::stepping(self.columns.get(), None)
         };
         CubeShuffleMatmulRoutineSettings {
             microkernel: CubeShuffleMatmulMicrokernelSettings {
                 plane: CubeShufflePlaneSettings::Shuffle(plane),
                 planes_along_k: self.planes,
-                by_block: self.by_block,
             },
             cubes_per_worker: self.cubes_per_worker,
         }

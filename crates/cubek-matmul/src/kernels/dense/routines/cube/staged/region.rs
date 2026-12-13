@@ -175,7 +175,7 @@ impl CubeStagedRegionMatmulRoutine {
         grid: Grid,
         sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
     ) -> Result<(), Decline> {
-        if blueprint.microkernel.store != CubeStagedStore::Tma {
+        if blueprint.microkernel.store() != CubeStagedStore::Tma {
             return Err(MATMUL_REGION_NOT_STORED_IN_BOX);
         }
         let roles = tensors.out().roles.count();
