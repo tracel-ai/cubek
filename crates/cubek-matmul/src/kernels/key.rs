@@ -1601,18 +1601,18 @@ mod tests {
         );
     }
 
-    /// The highest power of two a swept extent is aligned to.
-    const SWEPT_POWER_CEILING: usize = 16;
+    /// The exponent of the highest power of two a swept extent is aligned to.
+    const MAX_SWEPT_EXPONENT: usize = 16;
 
     /// The extent of the dimension a sweep holds: a multiple of every power of two it reaches.
-    const ALIGNED_EXTENT: usize = 1 << SWEPT_POWER_CEILING;
+    const ALIGNED_EXTENT_COUNT: usize = 1 << MAX_SWEPT_EXPONENT;
 
     /// The odd factor of every swept extent, so that `ODD_FACTOR << power` is aligned to exactly
     /// `2^power`.
     const ODD_FACTOR: usize = 3;
 
     /// A product swept along one dimension: the dimension's name, the key's ceiling for it, and
-    /// the product at `ODD_FACTOR << power` for every power up to `SWEPT_POWER_CEILING`, where
+    /// the product at `ODD_FACTOR << power` for every power up to `MAX_SWEPT_EXPONENT`, where
     /// that product holds whole scale blocks.
     type Sweep = (&'static str, usize, Vec<Option<MatmulRoutineProblem>>);
 
@@ -1729,20 +1729,27 @@ mod tests {
     }
 
     /// `rows` rows of `activation` against `weight` on `hw`, swept along `k` and along `n`, the
-    /// other dimension at `ALIGNED_EXTENT`. `None` for a product with no packed input, which the
-    /// ceilings do not cover.
+    /// other dimension at `ALIGNED_EXTENT_COUNT`. `None` for a product with no packed input, which
+    /// the ceilings do not cover.
     fn sweeps(
         hw: &Hardware,
         rows: usize,
         activation: Format,
         weight: Format,
     ) -> Option<[Sweep; 2]> {
-        let (aligned, _) = product(hw, rows, activation, weight, ALIGNED_EXTENT, ALIGNED_EXTENT);
+        let (aligned, _) = product(
+            hw,
+            rows,
+            activation,
+            weight,
+            ALIGNED_EXTENT_COUNT,
+            ALIGNED_EXTENT_COUNT,
+        );
         if aligned.packings() == MatmulOperands::all(None) {
             return None;
         }
         let sweep = |extents: fn(usize) -> (usize, usize)| -> Vec<Option<MatmulRoutineProblem>> {
-            (0..=SWEPT_POWER_CEILING)
+            (0..=MAX_SWEPT_EXPONENT)
                 .map(|power| {
                     let (k, n) = extents(ODD_FACTOR << power);
                     let (problem, _) = product(hw, rows, activation, weight, k, n);
@@ -1754,12 +1761,12 @@ mod tests {
             (
                 "k",
                 MatmulKey::MAX_PACKED_K_ALIGN_COUNT,
-                sweep(|k| (k, ALIGNED_EXTENT)),
+                sweep(|k| (k, ALIGNED_EXTENT_COUNT)),
             ),
             (
                 "n",
                 MatmulKey::MAX_PACKED_N_ALIGN_COUNT,
-                sweep(|n| (ALIGNED_EXTENT, n)),
+                sweep(|n| (ALIGNED_EXTENT_COUNT, n)),
             ),
         ])
     }
