@@ -14,7 +14,7 @@ pub enum TranscendentalForm {
 impl TranscendentalForm {
     /// Both forms, the one `hw` is expected to run faster first: polynomials where a core sweeps
     /// the units, as on a CPU runtime, the instructions where cubes spread over workers.
-    pub fn by_preference(hw: &Hardware) -> [Self; 2] {
+    pub(crate) fn by_preference(hw: &Hardware) -> [Self; 2] {
         match hw.unit_dispatch() {
             UnitDispatch::Sweeping { .. } => [Self::Polynomial, Self::Instructions],
             UnitDispatch::Spread => [Self::Instructions, Self::Polynomial],

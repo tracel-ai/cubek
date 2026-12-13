@@ -22,6 +22,22 @@ fn a_plane_draws_every_distribution_like_the_host() {
     Random { hw }.check(cases);
 }
 
+/// A run the output's end cuts short, partway through a row of its last step, writes every line
+/// of the output, as the host replays it.
+#[test]
+fn a_plane_run_cut_short_writes_up_to_the_outputs_end() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = PlaneRandomMicrokernel::settings(&hw)[0];
+    let cases: Vec<_> = RandomCase::every_distribution(RandomScope::Plane(settings), &[4], &[F32])
+        .into_iter()
+        .map(|case| RandomCase {
+            cut_lines: 3,
+            ..case
+        })
+        .collect();
+    Random { hw }.check(cases);
+}
+
 /// A uniform draw never writes its upper bound, where the element rounds half the interval up to
 /// it: a step of one at 1024 in `f16`, at 128 in `bf16` and at 2^23 in `f32`.
 #[test]
