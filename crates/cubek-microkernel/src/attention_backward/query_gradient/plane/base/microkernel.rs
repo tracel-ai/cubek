@@ -192,7 +192,9 @@ fn window_step<EA: Float>(
         fragments,
     );
     window_score_gradient::<EA>(
-        windows,
+        &windows.scores,
+        &windows.gradients,
+        &windows.cast,
         out_gradient,
         value,
         delta,

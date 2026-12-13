@@ -241,7 +241,9 @@ fn window_step<EA: Float>(
 
     // The cast probabilities are read before the cast window is written again.
     window_score_gradient::<EA>(
-        windows,
+        scores,
+        &windows.gradients,
+        &windows.cast,
         value,
         out_gradient,
         delta,

@@ -2,20 +2,21 @@ use super::CubeKeyGradientMicrokernel;
 use crate::attention::{Q, S};
 use crate::attention_backward::base::{ScoreWindows, walk_from};
 use crate::attention_backward::key_gradient::share::{QueryGradientAdder, QueryGradientSharer};
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Region, Stages, Tile};
+use cubecl::tile::{Region, Scratch, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// [`CubeKeyGradientMicrokernel::key_gradient`], adding each stage's share of the query's
-/// gradient into `query_gradient` where it is given
-/// ([`CubeKeyGradientMicrokernel::key_gradient_sharing`]).
+/// gradient into `query_gradient` where it is given, on the product and through the scratch
+/// `sharing` gives with it ([`CubeKeyGradientMicrokernel::key_gradient_sharing`]).
 #[cube]
 #[allow(clippy::too_many_arguments)]
 pub fn cube_key_gradient<EA: Float, ES: Float>(
     cube: &Region,
     key_gradient: &Tile,
     value_gradient: &Tile,
-    query_gradient: &ComptimeOption<QueryGradientSharer>,
+    query_gradient: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -26,9 +27,20 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     first_step: usize,
     scale: EA,
     #[comptime] microkernel: CubeKeyGradientMicrokernel,
+    #[comptime] sharing: Option<(PlaneFragmentMatmulMicrokernel, Scratch)>,
     #[comptime] pipelining: Pipelining,
 ) {
     let plane_microkernel = microkernel.plane();
+
+    #[comptime]
+    let sharer = match query_gradient {
+        ComptimeOption::Some(sum) => ComptimeOption::new_Some(QueryGradientSharer::new(
+            sum,
+            comptime!(sharing.expect("a shared sum comes with its product").0),
+            comptime!(sharing.expect("a shared sum comes with its scratch").1),
+        )),
+        ComptimeOption::None => ComptimeOption::<QueryGradientSharer>::new_None(),
+    };
     let heads = cube.walk();
 
     // Every head has the first's shape: the stages and windows are placed once, by its walk.
@@ -41,7 +53,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     );
 
     #[comptime]
-    let left = match query_gradient {
+    let left = match &sharer {
         ComptimeOption::Some(_) => ScoreWindows::share_window::<ES>(
             &shape,
             plane_microkernel.holder(),
@@ -89,7 +101,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                 // Read through windows, the planes meet on their parts of the query's
                 // gradient; held, they add theirs by rows once every plane has stepped.
                 #[comptime]
-                let mut share = match (query_gradient, &left) {
+                let mut share = match (&sharer, &left) {
                     (ComptimeOption::Some(share), ComptimeOption::None) => {
                         ComptimeOption::new_Some(share.open::<EA>(stage))
                     }
@@ -144,7 +156,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                 // its rows of the stage's queries over all the cube's keys, and the window is
                 // free again once all have read it.
                 #[comptime]
-                match (query_gradient, &left) {
+                match (&sharer, &left) {
                     (ComptimeOption::Some(share), ComptimeOption::Some(left)) => {
                         sync_cube();
 

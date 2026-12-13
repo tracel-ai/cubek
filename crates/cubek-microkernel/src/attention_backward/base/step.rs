@@ -2,7 +2,6 @@
 //! score and the probabilities read back from it, then the gradient against the score. Rows lie
 //! along `Q` for a walk owned by queries, along `S` for one owned by keys; `along` is the other.
 
-use super::ScoreWindows;
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Level, Semiring, Space, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -78,13 +77,16 @@ pub fn window_probabilities<EA: Float>(
 }
 
 /// The gradient against the step's probabilities, `lhs · rhs`, contracted on `levels` into the
-/// windows' `gradients`, the gradient against the scores taken there from the probabilities in
-/// `scores` and each row's `delta`, and that gradient cast into the windows' `cast` for the
-/// fragments to load. The plane meets after each, so the cast lands before it is read and the
-/// probabilities are read before their window is written again.
+/// plane's `gradients` window, the gradient against the scores taken there from the probabilities
+/// in `scores` and each row's `delta`, and that gradient cast into `cast` for the fragments to
+/// load. The plane meets after each, so the cast lands before it is read and the probabilities are
+/// read before their window is written again.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 pub fn window_score_gradient<EA: Float>(
-    windows: &ScoreWindows,
+    scores: &Tile,
+    gradients: &Tile,
+    cast: &Tile,
     lhs: &Tile,
     rhs: &Tile,
     delta: &Tile,
@@ -92,7 +94,6 @@ pub fn window_score_gradient<EA: Float>(
     #[comptime] levels: Vec<Level>,
     #[comptime] fragments: FragmentLoads,
 ) {
-    let (scores, gradients) = (&windows.scores, &windows.gradients);
     contract_into::<EA>(gradients, lhs, rhs, levels, fragments);
 
     sync_plane();
@@ -103,7 +104,8 @@ pub fn window_score_gradient<EA: Float>(
 
     sync_plane();
 
-    let mut cast = windows.cast.clone();
+    // A tile's clone is a handle to the same cells: the cast lands in `cast`.
+    let mut cast = cast.clone();
     cast.copy_cast_from(gradients);
 
     sync_plane();

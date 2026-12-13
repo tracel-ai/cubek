@@ -2,12 +2,12 @@ use crate::attention::plane::ScoreHolder;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
 use crate::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
-use crate::attention_backward::key_gradient::share::QueryGradientSharer;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Level, Levels, Region, Tile};
+use cubecl::tile::{Dimension, Level, Levels, Region, Scratch, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -93,6 +93,7 @@ impl CubeKeyGradientMicrokernel {
                 plane: self.plane,
                 planes_along_keys: self.planes_along_keys,
             }),
+            None,
             pipelining,
         )
     }
@@ -143,15 +144,21 @@ impl CubeKeyGradientMicrokernel {
 #[cube]
 impl CubeKeyGradientMicrokernel {
     /// [`key_gradient`](Self::key_gradient), each plane then adding its part of each stage's
-    /// query gradient into `share`, the planes meeting in shared memory so the cube adds into its
-    /// sum once a stage.
+    /// query gradient into `query_gradient` on `product`, bouncing it through `scratch` as it is
+    /// scaled, the planes meeting in shared memory so the cube adds into its sum once a stage
+    /// ([`QueryGradientSharer`](crate::attention_backward::key_gradient::share::QueryGradientSharer)).
+    ///
+    /// # Assumptions
+    ///
+    /// - `scratch` is resolved on `product`'s instruction: none where it drains without
+    ///   bouncing its cells.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn key_gradient_sharing<EA: Float, ES: Float>(
         &self,
         cube: &Region,
         key_gradient: &Tile,
         value_gradient: &Tile,
-        share: QueryGradientSharer,
+        query_gradient: &Tile,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -161,13 +168,15 @@ impl CubeKeyGradientMicrokernel {
         bias: &Tile,
         first_step: usize,
         scale: EA,
+        #[comptime] product: PlaneFragmentMatmulMicrokernel,
+        #[comptime] scratch: Scratch,
         #[comptime] pipelining: Pipelining,
     ) {
         microkernel::cube_key_gradient::<EA, ES>(
             cube,
             key_gradient,
             value_gradient,
-            &ComptimeOption::new_Some(share),
+            &ComptimeOption::new_Some(query_gradient.clone()),
             query,
             key,
             value,
@@ -181,6 +190,7 @@ impl CubeKeyGradientMicrokernel {
                 plane: self.plane,
                 planes_along_keys: self.planes_along_keys,
             }),
+            comptime!(Some((product, scratch))),
             pipelining,
         )
     }

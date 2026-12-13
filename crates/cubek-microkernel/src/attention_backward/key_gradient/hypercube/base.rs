@@ -2,7 +2,6 @@ use crate::attention::plane::ScoreHolder;
 use crate::attention_backward::base::{HeldProduct, ProductBinder};
 use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
 use crate::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernelSettings;
-use crate::attention_backward::key_gradient::share::QueryGradientSharer;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use crate::matmul::MatmulWorkItem;
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
@@ -87,18 +86,13 @@ impl HypercubeKeyGradientMicrokernel {
         scale: EA,
         #[comptime] pipelining: Pipelining,
     ) {
-        let share = QueryGradientSharer::new(
-            query_gradient,
-            comptime!(self.query_gradient),
-            comptime!(self.share_scratch),
-        );
         comptime!(self.cube)
             .runtime()
             .key_gradient_sharing::<EA, ES>(
                 cube,
                 key_gradient,
                 value_gradient,
-                share,
+                query_gradient,
                 query,
                 key,
                 value,
@@ -108,6 +102,8 @@ impl HypercubeKeyGradientMicrokernel {
                 bias,
                 first_step,
                 scale,
+                comptime!(self.query_gradient),
+                comptime!(self.share_scratch),
                 pipelining,
             )
     }
@@ -171,7 +167,7 @@ impl HypercubeKeyGradientMicrokernel {
     /// plane's keys, each in the instruction's own steps, which a manual `mma`'s `m` and `n` make
     /// differ. A cube reading its score through windows has each plane take every query of a
     /// stage over its own keys; one holding it has each take its own rows of them over all the
-    /// cube's keys ([`QueryGradientSharer`]), which the planes split evenly ([`held_split`]). Its
+    /// cube's keys, which the planes split evenly ([`held_split`]). Its
     /// parts bounce through the settings' `scratch` where the share's instruction bounces any.
     ///
     /// `None` where the head dim, `head`, is no whole count of the instruction's `n`, a held
