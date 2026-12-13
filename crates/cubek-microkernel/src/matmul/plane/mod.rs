@@ -3,9 +3,10 @@ mod shuffle;
 mod window;
 
 pub use fragment::{
-    PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction, PlaneFragmentKStatement,
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
-    PlaneStep, plane_fragment_microkernel,
+    PlaneFragmentDecoding, PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction,
+    PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel,
+    PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong, PlaneStep,
+    plane_fragment_microkernel,
 };
 pub use shuffle::{
     PlaneShuffleBlocks, PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernel,

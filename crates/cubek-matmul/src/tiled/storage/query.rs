@@ -10,7 +10,7 @@ use cubecl::{
     zspace::metadata::Metadata,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
+use cubek_microkernel::matmul::plane::{PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel};
 use cubek_std::{
     Hardware,
     layout::{
@@ -29,13 +29,18 @@ use crate::definition::MatmulSetupError;
 
 /// The order a packed matrix's tiles lie in on `hw` ([`TileWords`]), which its writer stores and
 /// every reader binds: row by row where a reader takes a row's run whole, the TMA engine filling
-/// a stage or a tensor-core plane decoding one ([`PlaneFragmentMatmulMicrokernel::decodes_on`]); block
-/// by block everywhere else, where software reads the tile a load at a time and a load is then a
-/// block of several rows.
+/// a stage or a tensor-core plane decoding each code of one once
+/// ([`PlaneFragmentMatmulMicrokernel::decoding_on`]); block by block everywhere else, where
+/// software reads the tile a load at a time and a load is then a block of several rows.
 pub fn tile_words(hw: &Hardware) -> TileWords {
-    match hw.bulk_tensor_copy() || PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
-        true => TileWords::RowByRow,
-        false => TileWords::BlockByBlock,
+    match (
+        hw.bulk_tensor_copy(),
+        PlaneFragmentMatmulMicrokernel::decoding_on(hw),
+    ) {
+        (true, _) | (false, PlaneFragmentDecoding::EachCodeOnce) => TileWords::RowByRow,
+        (false, PlaneFragmentDecoding::EachCodeRepeated | PlaneFragmentDecoding::Unoffered) => {
+            TileWords::BlockByBlock
+        }
     }
 }
 
@@ -212,6 +217,7 @@ mod tests {
     use super::tile_words;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, EnumSet, FloatKind};
+    use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
     use cubek_std::devices;
     use cubek_std::layout::tile_order::TileWords;
 
@@ -250,5 +256,53 @@ mod tests {
         ] {
             assert_eq!(tile_words(&software), TileWords::BlockByBlock);
         }
+    }
+
+    /// An RDNA GPU as ROCm reports it, its target's lanes laid out as `core`'s: planes of 32 and
+    /// the 16-bit `16 × 16` matrix cores, sixteen and thirty-two deep.
+    fn rocm_rdna(core: cubecl::ir::amd::AmdWmma) -> cubek_std::Hardware {
+        use cubecl::ir::amd::AmdMatrixCore;
+        use cubecl::ir::{FragmentPositions, TargetProperties};
+
+        let mut hw = devices::rdna_range();
+        let topology = devices::topology(&mut hw);
+        topology.plane_size_min = 32;
+        topology.plane_size_max = 32;
+        let f16 = ElemType::Float(FloatKind::F16);
+        let shapes = || {
+            [16, 32].map(|k| MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k,
+            })
+        };
+        let hw = devices::offering_mma(devices::offering_cmma(hw, shapes()), shapes());
+        let mut mma = AmdMatrixCore::Wmma(core).mma_properties();
+        mma.fragment_positions = FragmentPositions::AsElementPositions;
+        cubek_std::Hardware::new(hw.properties.clone(), &TargetProperties { mma })
+    }
+
+    /// RDNA3's planes decode each code of a packed rhs repeated, so its matrices keep their tiles
+    /// block by block, as written and as the Tune Key reads them off the matrix; RDNA4's decode
+    /// each code once and lay theirs row by row.
+    #[test]
+    fn a_plane_decoding_each_code_repeated_keeps_its_tiles_block_by_block() {
+        use cubecl::ir::amd::AmdWmma;
+        use cubek_microkernel::matmul::plane::PlaneFragmentDecoding;
+
+        let rdna3 = rocm_rdna(AmdWmma::Rdna3);
+        assert_eq!(
+            PlaneFragmentMatmulMicrokernel::decoding_on(&rdna3),
+            PlaneFragmentDecoding::EachCodeRepeated
+        );
+        assert_eq!(tile_words(&rdna3), TileWords::BlockByBlock);
+        let scheme = cubek_std::layout::tile_order::nvfp4_scheme();
+        let written = super::tile_order_on(&rdna3, &scheme, (128, 8), (512, 288))
+            .expect("NVFP4 lays a tile of whole blocks");
+        assert_eq!(written.words(), TileWords::BlockByBlock);
+        assert_eq!(tile_words(&rocm_rdna(AmdWmma::Rdna4)), TileWords::RowByRow);
     }
 }

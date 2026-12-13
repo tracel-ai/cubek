@@ -1,5 +1,5 @@
 use crate::matmul::plane::{
-    PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction,
+    PlaneFragmentDecoding, PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction,
     PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong, plane_fragment_microkernel,
 };
 use crate::matmul::{
@@ -217,13 +217,28 @@ impl PlaneFragmentMatmulMicrokernel {
         why: "the plane fragment holds from one to `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` rows whole against a packed rhs, the rows of one fragment, or rows a stage tiles",
     };
 
-    /// Whether `hw` runs a plane against a packed rhs for any lhs: for one of the
-    /// 16-bit floats, summed in `f32`.
-    pub fn decodes_on(hw: &Hardware) -> bool {
+    /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
+    /// `f32`: a plane runs against a packed rhs wherever it decodes each code once or repeated.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`Unoffered`](PlaneFragmentDecoding::Unoffered) exactly where no plane runs against a
+    ///   packed rhs for either 16-bit lhs.
+    pub fn decoding_on(hw: &Hardware) -> PlaneFragmentDecoding {
         let f32 = ElemType::Float(FloatKind::F32);
-        [FloatKind::F16, FloatKind::BF16]
+        let offered = [FloatKind::F16, FloatKind::BF16]
             .into_iter()
-            .any(|kind| Self::decodes(hw, ElemType::Float(kind), f32))
+            .any(|kind| Self::decodes(hw, ElemType::Float(kind), f32));
+        match offered {
+            true => Self::lane_decoding(hw),
+            false => PlaneFragmentDecoding::Unoffered,
+        }
+    }
+
+    /// Whether `hw`'s planes decode each code of a packed rhs once
+    /// ([`EachCodeOnce`](PlaneFragmentDecoding::EachCodeOnce) of [`decoding_on`](Self::decoding_on)).
+    pub fn decodes_on(hw: &Hardware) -> bool {
+        Self::decoding_on(hw) == PlaneFragmentDecoding::EachCodeOnce
     }
 
     /// The matrix unit `hw` offers a product of `lhs` by `rhs` summed in `sum`: the first of the
@@ -565,6 +580,23 @@ impl PlaneFragmentMatmulMicrokernel {
             n: n as u32,
             k: *map.depths().first()? as u32,
         })
+    }
+
+    /// What `hw`'s lane map holds of each cell of the decoding instruction's `B`: one unit's
+    /// values times the plane's units cover the cells once where each code decodes once.
+    /// [`Unoffered`](PlaneFragmentDecoding::Unoffered) where the target lays out no lane runs.
+    fn lane_decoding(hw: &Hardware) -> PlaneFragmentDecoding {
+        let Ok(map) = LaneMap::try_from(&*hw.target) else {
+            return PlaneFragmentDecoding::Unoffered;
+        };
+        let (_, n) = map.edges();
+        let Some(&k) = map.depths().first() else {
+            return PlaneFragmentDecoding::Unoffered;
+        };
+        match map.values_per_unit(k) * LaneMap::PLANE_UNITS == n * k {
+            true => PlaneFragmentDecoding::EachCodeOnce,
+            false => PlaneFragmentDecoding::EachCodeRepeated,
+        }
     }
 
     /// The values of `K` one unit reads of one decoding instruction on `hw`: its share of the

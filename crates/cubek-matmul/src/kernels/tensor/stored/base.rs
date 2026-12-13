@@ -14,7 +14,6 @@ use cubecl::tile::layout::Stagger;
 use cubecl::tile::{Dimension, Launcher, Space, TileTensorLaunch};
 use cubecl::zspace::SmallVec;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperand, MatmulStoredTile};
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
@@ -697,10 +696,7 @@ impl StoredTensor {
 
     /// The order a packed matrix's tiles lie in on `hw` ([`TileWords`]).
     pub fn tile_words(hw: &Hardware) -> TileWords {
-        match hw.bulk_tensor_copy() || PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
-            true => TileWords::RowByRow,
-            false => TileWords::BlockByBlock,
-        }
+        crate::tiled::storage::tile_words(hw)
     }
 
     /// The tile order a writer lays a matrix of `(k, rows)` values packed under `scheme` in on

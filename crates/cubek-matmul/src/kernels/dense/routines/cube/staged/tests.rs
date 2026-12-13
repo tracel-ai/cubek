@@ -767,7 +767,9 @@ mod base {
         };
         use cubecl::ir::amd::AmdWmma;
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
-        use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
+        use cubek_microkernel::matmul::plane::{
+            PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel,
+        };
 
         let problem = against_an_nvfp4_weight();
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
@@ -793,8 +795,9 @@ mod base {
             .expect("RDNA4's hypercube runs the tall box");
 
         let rdna3 = rocm_rdna(AmdWmma::Rdna3);
-        assert!(PlaneFragmentMatmulMicrokernel::decodes_on(&rdna4));
-        assert!(PlaneFragmentMatmulMicrokernel::decodes_on(&rdna3));
+        let decoding = PlaneFragmentMatmulMicrokernel::decoding_on;
+        assert_eq!(decoding(&rdna4), PlaneFragmentDecoding::EachCodeOnce);
+        assert_eq!(decoding(&rdna3), PlaneFragmentDecoding::EachCodeRepeated);
         let rdna3 = CubeStagedMatmulRoutine::packed_settings(&rdna3);
         for settings in stored {
             assert!(
