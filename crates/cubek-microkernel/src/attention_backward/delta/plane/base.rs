@@ -61,6 +61,7 @@ impl PlaneDeltaMicrokernel {
     }
 
     /// Queries one plane owns, one a unit: the device's plane width.
+    #[cfg(feature = "testing")]
     pub fn seq_q(&self) -> usize {
         self.queries.get()
     }
