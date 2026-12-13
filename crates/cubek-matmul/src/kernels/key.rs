@@ -670,9 +670,13 @@ impl MatmulKey {
     ///
     /// - Idempotent: re-keying any representative produces the identical key, across row, col,
     ///   pitched and tiled layouts.
-    /// - Each extent keys to its power-of-two bucket, so extents up to `N` give `O(log N)`
-    ///   distinct keys.
     /// - A zero extent keys as zero, never clamped to `1`.
+    /// - Each of `m`, `n`, `k` and the batch count takes `O(log N)` distinct values over extents
+    ///   up to `N`: a nonzero extent keys to a value in its power-of-two bucket, fixed by the
+    ///   bucket and the divisibility it keeps, with `m`'s bucket capped at `MAX_M_BUCKET_COUNT`
+    ///   and the batch count's at `MAX_BATCH_BUCKET_COUNT`. Only where the rhs is shared and more
+    ///   than one batch streams between one and `MAX_EXACT_STREAMED_ROW_COUNT` rows do `m` and
+    ///   the batch count stay exact.
     /// - Power-of-two divisibility along `k`, `n` and col-major `m` is kept up to each extent's
     ///   alignment ceiling: [`LineAlignment::MAX_LANE_COUNT`] along a float product's `k` and `n`
     ///   and along col-major `m`, and `MAX_PACKED_K_ALIGN_COUNT` and `MAX_PACKED_N_ALIGN_COUNT`
