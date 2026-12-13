@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 
 /// The shape of the tile a plane holds along the queries and along a stage of keys, in units of the
-/// device's matrix unit for the operands ([`PlaneFragmentGrid::unit_tile`]), how much of the
+/// device's matrix unit for the operands ([`PlaneFragmentGrid::unit_tile`](crate::matmul::plane::PlaneFragmentGrid::unit_tile)), how much of the
 /// query's gradient its scale bounces through shared memory at once, and where it keeps the score
 /// ([`ScoreHolder`]): in windows of shared memory, read through cmma, or in its own manual `mma`
 /// fragments. The instruction is not a setting: it follows from where the score is held.

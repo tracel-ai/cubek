@@ -346,7 +346,7 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
     }
 
     /// Each multiplication's own, on the operands it binds, and its sum's drain into the query's
-    /// gradient ([`ProductBinder::bind_drain`]). The dot product reads the output and its
+    /// gradient as it binds it. The dot product reads the output and its
     /// gradient a line of each at a time; the logsumexp and the dot products are read a value a
     /// query.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {

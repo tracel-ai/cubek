@@ -240,7 +240,7 @@ impl Microkernel for CubeKeyGradientMicrokernel {
 
     const DECLINE: &'static str = PlaneKeyGradientMicrokernel::DECLINE;
 
-    /// Its listed settings ([`CubeKeyGradientMicrokernelSettings::listed`]).
+    /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()
     }

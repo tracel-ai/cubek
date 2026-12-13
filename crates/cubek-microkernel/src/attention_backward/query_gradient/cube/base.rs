@@ -181,7 +181,7 @@ impl Microkernel for CubeQueryGradientMicrokernel {
          scratch bouncing the sum through shared memory only where the instruction drains so; \
          and a cube's heads divide the group";
 
-    /// Its listed settings ([`CubeQueryGradientMicrokernelSettings::listed`]).
+    /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()
     }

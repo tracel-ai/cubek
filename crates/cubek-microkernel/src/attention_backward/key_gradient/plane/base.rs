@@ -389,7 +389,7 @@ impl Microkernel for PlaneKeyGradientMicrokernel {
     }
 
     /// Each multiplication's own, on the operands it binds, and each gradient's sum's drain
-    /// ([`ProductBinder::bind_drain`]). The logsumexp and the dot products are read a
+    /// as each binds it. The logsumexp and the dot products are read a
     /// value a query.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {
         let products = ProductBinder::owned_by_keys(

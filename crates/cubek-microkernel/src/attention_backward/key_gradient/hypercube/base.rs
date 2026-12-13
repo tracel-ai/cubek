@@ -234,7 +234,7 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
          than one fragment, a held cube's planes splitting each stage's rows in whole fragments \
          and the head dim evenly";
 
-    /// Its listed settings ([`HypercubeKeyGradientMicrokernelSettings::listed`]).
+    /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()
     }
@@ -246,7 +246,7 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
 
     /// The cube microkernel's candidates, each sharing the query's gradient on its score's
     /// instruction: a stage's queries by the head dim, walking the plane's keys in steps of its
-    /// `k` ([`sharing`](Self::sharing)).
+    /// `k`.
     fn candidates(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
@@ -258,7 +258,7 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
             .filter_map(move |cube| Self::sharing(hw, &query_item, head, cube, scratch))
     }
 
-    /// Its cube's, and the query's gradient's ([`vectorize_share`]).
+    /// Its cube's, and the query's gradient's on the operands the share binds.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<AttentionBackwardOperand>) {
         self.cube.vectorize(&(), vectorization);
         vectorize_share(self.query_gradient, vectorization);
