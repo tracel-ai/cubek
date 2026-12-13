@@ -386,7 +386,7 @@ impl Microkernel for PlaneKeyGradientMicrokernel {
     /// kernel opens the sum on: in windows, two drained sums and two of their cast windows; held,
     /// two sums contracted again, each gradient reading runs of its sum's cells. None where the
     /// tile picks no instruction for one of them, or where the settings ask a whole grid of sums
-    /// that bounce nothing ([`ScoreHolding::keeping`]).
+    /// that bounce nothing.
     fn candidates(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,

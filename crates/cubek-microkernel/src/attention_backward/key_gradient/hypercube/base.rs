@@ -252,8 +252,8 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
         CubeKeyGradientMicrokernel::admits(item)
     }
 
-    /// The cube microkernel's pick, its sums' scratch kept where it changes nothing on them
-    /// ([`CubeKeyGradientMicrokernel::picked`]), sharing the query's gradient on its score's
+    /// The cube microkernel's pick, its sums' scratch kept where it changes nothing on them,
+    /// sharing the query's gradient on its score's
     /// instruction: a stage's queries by the head dim, walking the plane's keys in steps of its
     /// `k`. None where a whole grid asked bounces neither the sums nor the share.
     fn candidates(
