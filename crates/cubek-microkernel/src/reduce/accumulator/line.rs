@@ -34,7 +34,11 @@ pub fn accumulate_read<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N
 ) {
     let operation = item.operation;
     let mapped = read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(read), operation.read_map());
-    let indices = lane_indices::<N>(offset + line, values, item.lines_along);
+    // Only a carrier that keeps indices reads them: the others take a constant.
+    let indices = match comptime!(operation.carrier().carries_indices()) {
+        true => lane_indices::<N>(offset + line, values, item.lines_along),
+        false => Vector::new(0u32),
+    };
     C::accumulate(acc, mapped, indices, operation.monoid());
 }
 
