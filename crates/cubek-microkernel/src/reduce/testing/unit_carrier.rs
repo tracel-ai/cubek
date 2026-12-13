@@ -40,7 +40,7 @@ fn unit_carrier_write_kernel<Acc: Numeric, Out: Numeric, N: Size>(
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] values: usize,
+    values: usize,
     #[comptime] microkernel: UnitCarrierWriteMicrokernel,
     #[define(Acc, Out)] _elements: [ElemType; 2],
 ) {

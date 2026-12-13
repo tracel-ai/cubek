@@ -38,7 +38,7 @@ fn unit_partials_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] values: usize,
+    values: usize,
     #[comptime] microkernel: UnitPartialsReduceMicrokernel,
     #[define(In, Acc, Out)] _elements: [ElemType; 3],
 ) {

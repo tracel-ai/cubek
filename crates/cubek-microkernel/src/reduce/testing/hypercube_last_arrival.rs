@@ -163,9 +163,9 @@ fn hypercube_reduce_kernel<
     partial_indices: ComptimeOption<&mut TileTensor<'static>>,
     arrivals: &[Atomic<u32>],
     partitioning: Partitioning,
-    #[comptime] parts: usize,
-    #[comptime] part_lines: usize,
-    #[comptime] values: usize,
+    parts: usize,
+    part_lines: usize,
+    values: usize,
     #[comptime] microkernel: HypercubeLastArrivalReduceMicrokernel,
     #[define(In, Acc, Out)] _elements: [ElemType; 3],
 ) {
