@@ -19,10 +19,28 @@ pub const GATED_NVFP4_LAYOUT_UNSERVED: Decline = Decline::Unserved {
     why: "fused gated SwiGLU + NVFP4 requires columns to be a multiple of 64 and aligned output tiles",
 };
 
-/// Declined on devices without plane shuffle instructions, narrow planes, or NVFP4 conversion
-/// support.
-pub const GATED_NVFP4_NEEDS_PLANES: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 requires plane shuffle instructions, plane width a multiple of 8, and e2m1x2/e4m3 conversions",
+/// Declined when the product is written in an element other than `f32`, `f16` or `bf16`, the
+/// floats the NVFP4 sink gates.
+pub const GATED_NVFP4_OUT_ELEMENT_UNSERVED: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 gates a product written in f32, f16 or bf16",
+};
+
+/// Declined on a device that does not convert to `e2m1x2`, which the NVFP4 sink stores its values
+/// in.
+pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 converts its values to e2m1x2, and this device has no such conversion",
+};
+
+/// Declined on a device that does not convert to `e4m3`, which the NVFP4 sink stores its block
+/// scales in.
+pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 converts its block scales to e4m3, and this device has no such conversion",
+};
+
+/// Declined when the launch's planes are not whole groups of the lanes that quantize one
+/// 64-value group (8), which meet through the plane.
+pub const GATED_NVFP4_PLANE_WIDTH_UNALIGNED: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 quantizes each 64-value group across 8 lanes of one plane, so its plane width is a positive multiple of 8",
 };
 
 /// Declined when an NVFP4 output or calibration-bound buffer is misaligned or too small for the

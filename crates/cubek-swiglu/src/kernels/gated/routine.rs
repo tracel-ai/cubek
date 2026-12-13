@@ -1,9 +1,10 @@
 //! The gated product's routine ([`CubeStagedGatedProductRoutine`]).
 
 use crate::kernels::{
-    GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_PLANES,
-    GatedOutput, GatedProductCall, GatedProductProblem, GatedSink, GatedSwigluDestination,
-    GatedSwigluOperand, GatedSwigluSinkOperand,
+    GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
+    GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
+    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GatedOutput, GatedProductCall, GatedProductProblem,
+    GatedSink, GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
@@ -26,6 +27,12 @@ use cubek_std::routine::{Breakable, Grid, Routine};
 /// [`Broken`](Decline::Broken) without.
 const GATED_CALL_PREPARED: &str =
     "the call a gated launch is handed is the one whose problem its blueprint was prepared on";
+
+/// Declined when the product's rows, by its roles, by one role's columns, count past `u32`, which
+/// the gated launch indexes the product in, whatever its sink.
+pub const GATED_PRODUCT_PAST_32_BITS: Decline = Decline::Unserved {
+    why: "the gated product indexes its rows by every role's columns in u32, and this product holds more",
+};
 
 /// Declined when `GatedSink::SwigluAmax` is requested on a device without shared/global `Atomic<u32>` max.
 const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
@@ -192,7 +199,7 @@ impl CubeStagedGatedProductRoutine {
         let cols = problem.product.n;
         let roles = problem.product.roles.count();
         if !virtual_product_fits_u32(rows, roles, cols) {
-            return Err(GATED_NVFP4_LAYOUT_UNSERVED);
+            return Err(GATED_PRODUCT_PAST_32_BITS);
         }
         match problem.sink {
             GatedSink::Swiglu => Ok(()),
@@ -219,7 +226,7 @@ impl CubeStagedGatedProductRoutine {
             ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
         );
         if !valid_out {
-            return Err(GATED_NVFP4_LAYOUT_UNSERVED);
+            return Err(GATED_NVFP4_OUT_ELEMENT_UNSERVED);
         }
         let has_planes = hw.properties.features.plane.contains(Plane::Ops);
         let has_e2m1 = hw
@@ -232,8 +239,14 @@ impl CubeStagedGatedProductRoutine {
             .features
             .type_usage(ElemType::Float(FloatKind::E4M3))
             .contains(TypeUsage::Conversion);
-        if !has_planes || !has_e2m1 || !has_e4m3 {
-            return Err(GATED_NVFP4_NEEDS_PLANES);
+        if !has_planes {
+            return Err(Decline::PlanesUnavailable);
+        }
+        if !has_e2m1 {
+            return Err(GATED_NVFP4_NEEDS_E2M1_CONVERSION);
+        }
+        if !has_e4m3 {
+            return Err(GATED_NVFP4_NEEDS_E4M3_CONVERSION);
         }
         let n_half = problem.product.n;
         let packing = Nvfp4Packing::nvfp4();
@@ -266,7 +279,7 @@ impl CubeStagedGatedProductRoutine {
         let plane_width = grid.planes().width;
         let group_lanes = packing.group_lane_count;
         if plane_width < group_lanes || !plane_width.is_multiple_of(group_lanes) {
-            return Err(GATED_NVFP4_NEEDS_PLANES);
+            return Err(GATED_NVFP4_PLANE_WIDTH_UNALIGNED);
         }
         Ok(())
     }
@@ -712,14 +725,18 @@ mod tests {
         for setting in settings {
             let err = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
                 .expect_err("missing Plane::Ops should decline NVFP4 sink");
-            assert_eq!(err, GATED_NVFP4_NEEDS_PLANES);
+            assert_eq!(err, Decline::PlanesUnavailable, "{setting}");
         }
     }
 
-    /// NVFP4 sinks decline cleanly when the device lacks `e2m1x2` or `e4m3` conversions.
+    /// NVFP4 sinks decline a device that lacks the `e2m1x2` or the `e4m3` conversion, each
+    /// naming the one it lacks.
     #[test]
     fn fused_nvfp4_declines_without_fp4_or_fp8_conversions() {
-        for missing in [FloatKind::E2M1x2, FloatKind::E4M3] {
+        for (missing, cause) in [
+            (FloatKind::E2M1x2, GATED_NVFP4_NEEDS_E2M1_CONVERSION),
+            (FloatKind::E4M3, GATED_NVFP4_NEEDS_E4M3_CONVERSION),
+        ] {
             let mut hw = rtx_pro_6000_for_amax();
             let problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
             let settings = CubeStagedGatedProductRoutine::settings(&hw);
@@ -732,12 +749,13 @@ mod tests {
             for setting in settings {
                 let err = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
                     .expect_err("missing conversion type should decline NVFP4 sink");
-                assert_eq!(err, GATED_NVFP4_NEEDS_PLANES, "{missing:?} at {setting}");
+                assert_eq!(err, cause, "{missing:?} at {setting}");
             }
         }
     }
 
-    /// NVFP4 sinks decline cleanly when the device's plane width is narrower than 8 lanes.
+    /// NVFP4 sinks decline cleanly when the device's plane width is narrower than 8 lanes, with
+    /// `GATED_NVFP4_PLANE_WIDTH_UNALIGNED` where the product itself prepares.
     #[test]
     fn fused_nvfp4_declines_when_plane_width_narrower_than_eight() {
         let mut hw = rtx_pro_6000_for_amax();
@@ -747,10 +765,54 @@ mod tests {
         let topology = devices::topology(&mut hw);
         topology.plane_size_min = 4;
         topology.plane_size_max = 4;
+        let mut narrow = 0usize;
         for setting in settings {
             let err = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
                 .expect_err("4-lane planes cannot run 8-lane NVFP4 microkernel groups");
             assert!(!err.is_broken(), "{setting}: {err:?}");
+            narrow += usize::from(err == GATED_NVFP4_PLANE_WIDTH_UNALIGNED);
+        }
+        assert!(
+            narrow > 0,
+            "a setting the product prepares declines its planes"
+        );
+    }
+
+    /// Every sink declines a product whose rows, by its roles, by one role's columns, count past
+    /// `u32`.
+    #[test]
+    fn a_product_past_32_bits_is_declined_whatever_the_sink() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let (rows, n_half) = (1 << 16, 1 << 15);
+        let problem = GatedProductProblem {
+            product: MatmulRoutineProblem::dense(rows, 2 * n_half, 256, f16)
+                .in_roles(ColumnRoles::Pairs),
+            half_alignment: ElemAlignment::dense_rows(n_half),
+            half_start_bytes: 0,
+            sink: GatedSink::Swiglu,
+        };
+        let hw = devices::rtx_pro_6000();
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+        for setting in settings {
+            let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
+                .expect_err("2^16 rows by 2 roles of 2^15 columns count past u32");
+            assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{setting}");
+        }
+    }
+
+    /// NVFP4 sinks decline a product written in an element they do not gate.
+    #[test]
+    fn fused_nvfp4_declines_a_product_not_written_in_a_float_it_gates() {
+        let hw = rtx_pro_6000_for_amax();
+        let mut problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
+        problem.product.elements.out = ElemType::Int(cubecl::ir::IntKind::I32);
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+        for setting in settings {
+            let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
+                .expect_err("an i32 product is not one the NVFP4 sink gates");
+            assert_eq!(decline, GATED_NVFP4_OUT_ELEMENT_UNSERVED, "{setting}");
         }
     }
 
