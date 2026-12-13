@@ -157,7 +157,7 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// four cubes a worker. None where the routine's own list is empty: on a
     /// device whose cubes do not meet within a launch, or that reports no workers.
     pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
-        if HypercubeLastArrivalMatmulRoutine::settings(hw).is_empty() {
+        if !Self::runs_on(hw) {
             return Vec::new();
         }
         CubeStagedMatmulRoutine::packed_settings(hw)
@@ -178,10 +178,7 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// have fewer output boxes than hardware workers, so sharing each box's `K` across a
     /// worker-sized grid fills the device while keeping each stage one tile deep for TMA.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
-        if !hw.bulk_tensor_copy()
-            || !hw.properties.features.device_memory_scope
-            || !hw.workers().is_some_and(|workers| workers > 0)
-        {
+        if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
             return Vec::new();
         }
         let shape = |steps, planes, pipelining| StagedShape {
@@ -239,6 +236,14 @@ impl HypercubeLastArrivalMatmulRoutine {
 
     /// Cubes a worker the low-M block-scaled split-K settings race.
     const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
+
+    /// Whether its cubes can meet on `hw`: one cube's stores reach another within a launch, and
+    /// the device says it has at least one worker, the count its grid is sized by. Where not,
+    /// every setting declines, so none is listed.
+    fn runs_on(hw: &Hardware) -> bool {
+        hw.properties.features.device_memory_scope
+            && hw.workers().is_some_and(|workers| workers > 0)
+    }
 
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.
@@ -458,9 +463,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
     /// cube's stores do not reach another within a launch, or where the device does not say how
     /// many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        if !hw.properties.features.device_memory_scope
-            || !hw.workers().is_some_and(|workers| workers > 0)
-        {
+        if !Self::runs_on(hw) {
             return Vec::new();
         }
         let lead = Self::Settings::DEFAULT;
@@ -1086,6 +1089,26 @@ mod tests {
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings),
             Err(Decline::Unserved { .. })
         ));
+    }
+
+    /// Where one cube's stores do not reach another within a launch, or the device reports no
+    /// worker or none at all, it lists no setting for a float or a packed product; where its
+    /// cubes meet, it lists its seven and some packed ones.
+    #[test]
+    fn lists_nothing_where_cubes_cannot_meet_or_the_grid_has_no_size() {
+        let hw = offering(devices::strix_halo());
+        assert_eq!(HypercubeLastArrivalMatmulRoutine::settings(&hw).len(), 7);
+        assert!(!HypercubeLastArrivalMatmulRoutine::packed_settings(&hw).is_empty());
+        let mut no_scope = hw.clone();
+        devices::features(&mut no_scope).device_memory_scope = false;
+        let mut zero_workers = hw.clone();
+        devices::topology(&mut zero_workers).num_streaming_multiprocessors = Some(0);
+        let mut uncounted = hw.clone();
+        devices::topology(&mut uncounted).num_streaming_multiprocessors = None;
+        for disabled in [no_scope, zero_workers, uncounted] {
+            assert!(HypercubeLastArrivalMatmulRoutine::settings(&disabled).is_empty());
+            assert!(HypercubeLastArrivalMatmulRoutine::packed_settings(&disabled).is_empty());
+        }
     }
 
     #[test]
