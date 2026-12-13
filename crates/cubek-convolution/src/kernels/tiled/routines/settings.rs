@@ -151,7 +151,7 @@ impl CubeStagedConvSettings {
         }
         candidates
             .find(|plane| {
-                let [(_, rows), ..] = plane.instruction.shape();
+                let [(_, rows), ..] = plane.instruction().shape();
                 rows == self.rows.get()
             })
             .ok_or(ConvDecline::RowsNotPicked.into())
