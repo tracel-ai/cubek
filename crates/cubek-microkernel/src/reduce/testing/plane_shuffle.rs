@@ -1,7 +1,6 @@
 use crate::reduce::plane::PlaneShuffleReduceMicrokernel;
 use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, MicrokernelLauncher, a_plane_a_cube,
-    plane_lanes,
+    ComponentLaunch, LaunchedRows, MicrokernelLauncher, a_plane_a_cube, plane_lanes,
 };
 use crate::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::tile::Levels;
@@ -11,9 +10,9 @@ use cubek_std::Hardware;
 
 /// A plane reduces its rows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PlaneShuffleMatmulMicrokernelLauncher;
+pub struct PlaneShuffleMicrokernelLauncher;
 
-impl MicrokernelLauncher for PlaneShuffleMatmulMicrokernelLauncher {
+impl MicrokernelLauncher for PlaneShuffleMicrokernelLauncher {
     fn levels(&self, hw: &Hardware, rows: &LaunchedRows) -> Levels {
         a_plane_a_cube(of_rows(hw, rows).levels(&rows.owner()))
     }
@@ -38,8 +37,11 @@ impl MicrokernelLauncher for PlaneShuffleMatmulMicrokernelLauncher {
 
 /// The plane microkernel of `rows` on `hw`.
 fn of_rows(hw: &Hardware, rows: &LaunchedRows) -> PlaneShuffleReduceMicrokernel {
-    PlaneShuffleReduceMicrokernel::new(rows.item, rows.plane_lane_count, LANE_SLOT_COUNT)
-        .across_rows(hw, rows.line_lane_count, rows.row_count)
+    PlaneShuffleReduceMicrokernel::new(rows.item, rows.plane_lane_count).across_rows(
+        hw,
+        rows.line_lane_count,
+        rows.row_count,
+    )
 }
 
 region_reduce_kernel!(plane_reduce_kernel, PlaneShuffleReduceMicrokernel);

@@ -117,7 +117,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
             problem,
             &microkernel,
             LaneCountLimits {
-                widest_line: part.widest_line(),
+                widest_line: problem.work_item().widest_line(hw),
                 ..Default::default()
             },
         )?;
@@ -236,10 +236,7 @@ mod tests {
     use cubek_test_utils::ScopeChecker;
 
     declines_lacking_every_feature!(HypercubeAtomicReduceRoutine);
-    names_its_setting!(
-        HypercubeAtomicReduceRoutine,
-        "planes=4 lane_slots=32 unit_lines=32"
-    );
+    names_its_setting!(HypercubeAtomicReduceRoutine, "planes=4 unit_lines=32");
     estimates_its_microkernel!(
         HypercubeAtomicReduceRoutine,
         ReduceRoutineProblem::work_item

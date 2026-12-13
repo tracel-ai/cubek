@@ -1,4 +1,4 @@
-use crate::reduce::write::{UnitLinesWriteMicrokernel, unit_lines_write_microkernel};
+use crate::reduce::write::UnitLinesWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -13,33 +13,36 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 pub struct UnitCarrierWriteMicrokernel {
     #[cube(comptime)]
     item: ReduceWorkItem,
-    /// The lanes of a line that hold one row's values: the line's width along the row, one
-    /// across rows.
-    #[cube(comptime)]
-    row_lanes: usize,
 }
 
 impl UnitCarrierWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem, row_lanes: usize) -> Self {
-        Self { item, row_lanes }
+    /// The write of `item`'s carriers.
+    pub fn from_item(item: ReduceWorkItem) -> Self {
+        Self { item }
     }
 }
 
 #[cube]
 impl UnitCarrierWriteMicrokernel {
-    /// `acc` written to `out` and `indices`, `values` the values each of its rows holds
-    /// (`unit_carrier_write_microkernel`).
+    /// `acc`, one unit's carrier, written to `out` and `indices`, `values` the values each of its
+    /// rows holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     ///
+    /// # Guarantees
+    ///
+    /// - Each row's cells of `out` hold `acc`'s result, a mean divided by `values`, and `indices`
+    ///   its indices where the item writes both.
+    /// - It issues no barrier.
+    ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn write<Out: Numeric, Idx: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         acc: C,
@@ -47,26 +50,14 @@ impl UnitCarrierWriteMicrokernel {
         indices: &ComptimeOption<Tile>,
         values: usize,
     ) {
-        unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(
-            acc,
-            out,
-            indices,
-            values,
-            comptime!(UnitCarrierWriteMicrokernel {
-                item: self.item,
-                row_lanes: self.row_lanes
-            }),
-        )
+        unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(acc, out, indices, values, self.item)
     }
 }
 
-/// `acc` written by one unit to `out`, its window of the output, and `indices` beside it, slot by
-/// slot, `values` the values each of its rows holds. Where a line's lanes hold one row
-/// (`row_lanes` above one), the lanes are combined into
-/// the row's carrier first and each slot written as one cell; the whole line, a row a lane,
-/// otherwise.
+/// Where a line's lanes hold one row (more than one lane of it), the lanes are combined into the
+/// row's carrier first and each slot written as one cell; the whole line, a row a lane, otherwise.
 #[cube]
-pub(crate) fn unit_carrier_write_microkernel<
+fn unit_carrier_write_microkernel<
     Out: Numeric,
     Idx: Numeric,
     Acc: Numeric,
@@ -77,24 +68,20 @@ pub(crate) fn unit_carrier_write_microkernel<
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     values: usize,
-    #[comptime] microkernel: UnitCarrierWriteMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let item = microkernel.item;
-    match microkernel.row_lanes > 1 {
-        true => unit_lines_write_microkernel::<Out, Idx, Acc, N, Const<1>, C>(
+    let width = N::value();
+    let lines = comptime!(UnitLinesWriteMicrokernel::from_item(item));
+    match comptime!(item.row_lanes_at_lane_count(width) > 1) {
+        true => lines.runtime().write::<Out, Idx, Acc, N, Const<1>, C>(
             C::one_row(acc, item.operation.monoid()),
             out,
             indices,
             values,
-            comptime!(UnitLinesWriteMicrokernel::new(item)),
         ),
-        false => unit_lines_write_microkernel::<Out, Idx, Acc, N, N, C>(
-            acc,
-            out,
-            indices,
-            values,
-            comptime!(UnitLinesWriteMicrokernel::new(item)),
-        ),
+        false => lines
+            .runtime()
+            .write::<Out, Idx, Acc, N, N, C>(acc, out, indices, values),
     }
 }
 

@@ -4,8 +4,8 @@ use cubecl::tile::launch::TileOperand;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::reduce::ReduceCarrierFamily;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
+use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 
 /// The extents a hypercube launch is handed at run time, which its kernel does not compile.
 #[derive(CubeType, CubeLaunch, Debug, Clone, Copy)]
@@ -29,8 +29,8 @@ impl ReduceSplitExtents {
 }
 
 /// Where `cube` sits along its row: its box of rows' counter, its part, and its part's first line
-/// in the row, its lines `row_lanes` values of the row. A box of rows' cubes share its [`BATCH`]
-/// coordinate, which counts them in.
+/// in the row, as many of the row's values a line as `item` puts in a line `N` wide. A box of
+/// rows' cubes share its [`BATCH`] coordinate, which counts them in.
 #[derive(CubeType)]
 struct SplitPlace {
     pub counter: usize,
@@ -39,7 +39,9 @@ struct SplitPlace {
 }
 
 #[cube]
-fn split_place(cube: &Region, #[comptime] row_lanes: usize) -> SplitPlace {
+fn split_place<N: Size>(cube: &Region, #[comptime] item: ReduceWorkItem) -> SplitPlace {
+    let width = N::value();
+    let row_lanes = comptime!(item.row_lanes_at_lane_count(width));
     SplitPlace {
         counter: cube.coord(BATCH),
         part: cube.coord(REDUCED),
@@ -63,14 +65,12 @@ reduce_kernel! {
     ]: HypercubeLastArrivalReduceMicrokernel,
     |microkernel, partitioning, cube, x, o, i|
     {
-        let load = x.vector_tile();
-        let row_lanes = comptime!(load.extent_along(REDUCED));
         let p = partials.tile_mut(&partitioning);
         let pi: ComptimeOption<Tile> =
             partial_indices.map(|partial_indices| partial_indices.tile_mut(&partitioning));
     }
     {
-        let place = split_place(&cube, row_lanes);
+        let place = split_place::<N>(&cube, comptime!(microkernel.item()));
         microkernel
             .runtime()
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(

@@ -1,4 +1,4 @@
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -15,27 +15,36 @@ pub struct UnitGroupColumnWriteMicrokernel {
 }
 
 impl UnitGroupColumnWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    /// The write of `item`'s columns.
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
 
 #[cube]
 impl UnitGroupColumnWriteMicrokernel {
-    /// `total`, a column of rows' carrier, written to `out` and `indices` at the cell of
-    /// `region`'s walk its column's first unit holds, `values` the values each row holds
-    /// (`unit_group_column_write_microkernel`).
+    /// `total`, a column of rows' carrier, written to `out` and `indices`, `values` the values
+    /// each row holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Its item's lines run across the reduced dimension, each lane its own row's.
+    /// - `out`'s tile masks every write past its operand's edge.
+    ///
+    /// # Guarantees
+    ///
+    /// - The column's first unit writes `total`'s result, a mean divided by `values`, to the cell
+    ///   of `out` `region`'s walk gives it, and its indices to `indices` where the item writes
+    ///   both.
+    /// - It issues no barrier, and the column's other units touch nothing.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn write<
         Out: Numeric,
         Idx: Numeric,
@@ -51,19 +60,14 @@ impl UnitGroupColumnWriteMicrokernel {
         values: usize,
     ) {
         unit_group_column_write_microkernel::<Out, Idx, Acc, N, C>(
-            region,
-            total,
-            out,
-            indices,
-            values,
-            comptime!(UnitGroupColumnWriteMicrokernel { item: self.item }),
+            region, total, out, indices, values, self.item,
         )
     }
 }
 
 /// One write a column, a row a lane.
 #[cube]
-pub(crate) fn unit_group_column_write_microkernel<
+fn unit_group_column_write_microkernel<
     Out: Numeric,
     Idx: Numeric,
     Acc: Numeric,
@@ -75,21 +79,17 @@ pub(crate) fn unit_group_column_write_microkernel<
     out: &Tile,
     indices: &ComptimeOption<Tile>,
     values: usize,
-    #[comptime] microkernel: UnitGroupColumnWriteMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let a_row_a_lane = comptime!(1usize);
+    let write = comptime!(UnitRegionWriteMicrokernel::from_item(item));
     for unit in region.walk().region(0).leaves() {
-        unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
+        write.runtime().write::<Out, Idx, Acc, N, C>(
             &unit,
             total.clone(),
             out,
             indices,
             values,
             unit.origin(REDUCED) == 0,
-            comptime!(UnitRegionWriteMicrokernel::new(
-                microkernel.item,
-                a_row_a_lane
-            )),
         );
     }
 }

@@ -1,7 +1,5 @@
 use crate::reduce::cube::CubeStagedReduceMicrokernel;
-use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, MicrokernelLauncher, cube_lanes,
-};
+use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
 use crate::reduce::{BATCH, ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::tile::Levels;
 use cubecl::tile::launch::Decline;
@@ -10,17 +8,17 @@ use cubek_std::Hardware;
 
 /// A cube reduces its rows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CubeStagedMatmulMicrokernelLauncher {
+pub struct CubeStagedMicrokernelLauncher {
     planes: usize,
 }
 
-impl CubeStagedMatmulMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize) -> Self {
+impl CubeStagedMicrokernelLauncher {
+    pub const fn new(planes: usize) -> Self {
         Self { planes }
     }
 }
 
-impl MicrokernelLauncher for CubeStagedMatmulMicrokernelLauncher {
+impl MicrokernelLauncher for CubeStagedMicrokernelLauncher {
     fn levels(&self, hw: &Hardware, rows: &LaunchedRows) -> Levels {
         of_rows(hw, rows, self.planes)
             .levels(&rows.owner())
@@ -52,8 +50,11 @@ impl MicrokernelLauncher for CubeStagedMatmulMicrokernelLauncher {
 
 /// The cube microkernel of `planes` planes reducing `rows` on `hw`.
 fn of_rows(hw: &Hardware, rows: &LaunchedRows, planes: usize) -> CubeStagedReduceMicrokernel {
-    CubeStagedReduceMicrokernel::new(rows.item, rows.plane_lane_count, planes, LANE_SLOT_COUNT)
-        .across_rows(hw, rows.line_lane_count, rows.row_count)
+    CubeStagedReduceMicrokernel::new(rows.item, rows.plane_lane_count, planes).across_rows(
+        hw,
+        rows.line_lane_count,
+        rows.row_count,
+    )
 }
 
 region_reduce_kernel!(cube_reduce_kernel, CubeStagedReduceMicrokernel);

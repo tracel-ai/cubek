@@ -1,8 +1,4 @@
-use cubecl::tile::Monoid;
-
-/// The top-k slots a thread keeps across a line's lanes that autotune tries: a setting of every
-/// reduce microkernel.
-pub const TOP_K_LANE_SLOT_COUNTS: [usize; 1] = [32];
+use cubecl::tile::{Monoid, TOP_K_UNROLL_BUDGET};
 
 /// A reduction along one dimension: a map on each value as it is read, a monoid that combines the
 /// values, and a last step on the total.
@@ -49,6 +45,10 @@ pub enum ReadMap {
 }
 
 /// What a reduction accumulates its values into.
+///
+/// # Assumptions
+///
+/// - A top-k keeps at least one value (`k > 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceCarrier {
     /// The values themselves.
@@ -85,9 +85,40 @@ impl ReduceCarrier {
         };
         self.slots() * width * lane
     }
+
+    /// The widest line it keeps in `register_bytes` bytes of a unit's registers, its values
+    /// `value_bytes` each, where it bounds the line: a top-k keeps its [`bytes`](Self::bytes) in
+    /// every lane, so past the registers they spill and the line narrows, down to one value.
+    ///
+    /// # Guarantees
+    ///
+    /// - A power of two for a top-k, as the line a launch reads is.
+    /// - `None` for the carriers of one slot, which keep a line at every width.
+    ///
+    /// # Panics
+    ///
+    /// For a top-k of no value, which breaks the type's Assumption.
+    pub const fn widest_line_in_register_bytes(
+        self,
+        register_bytes: usize,
+        value_bytes: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::TopK { .. } | Self::TopValues { .. } => {
+                let lines = line_count_at_least_one(register_bytes / self.bytes(1, value_bytes));
+                Some(1 << lines.ilog2())
+            }
+            Self::Values | Self::Indexed => None,
+        }
+    }
 }
 
 impl ReduceCarrier {
+    /// Whether a walk of `slot_count` slots unrolls: where its steps are within the budget.
+    pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
+        slot_count * slot_count <= TOP_K_UNROLL_BUDGET
+    }
+
     /// The values it keeps of a row.
     const fn slots(self) -> usize {
         match self {
@@ -166,25 +197,6 @@ impl ReduceOperation {
         matches!(self, Self::Mean)
     }
 
-    /// The widest line its accumulator keeps apart, where the carrier bounds it, for a thread
-    /// keeping `lane_slots` top-k slots across a line's lanes. A top-k keeps `k` values, and their
-    /// indices where it writes them, for every lane of a line: past `lane_slots` they spill out of registers, so the line
-    /// narrows, down to one value for a list longer than `lane_slots`.
-    ///
-    /// # Assumptions
-    ///
-    /// - A top-k keeps at least one value (`k > 0`).
-    ///
-    /// # Panics
-    ///
-    /// Where its Assumption is broken.
-    pub const fn widest_line_at_lane_slot_count(self, lane_slots: usize) -> Option<usize> {
-        match self {
-            Self::TopK { k } | Self::ArgTopK { k } => Some(line_count_at_least_one(lane_slots / k)),
-            _ => None,
-        }
-    }
-
     /// Cells one reduced row writes: `k` for a top-k, one otherwise.
     pub const fn written_per_row(self) -> usize {
         match self {
@@ -198,19 +210,26 @@ impl ReduceOperation {
 /// microkernel is checked against.
 #[cfg(any(test, feature = "cpu-reference"))]
 impl ReduceOperation {
-    /// The cells it writes for `row`, computed on the host: one value, or `k` best first for a
-    /// top-k, and an index written as a number. A NaN ranks ahead of every number and the lower
-    /// index wins a tie, so a max or a min keeps a NaN. Past a row shorter than `k`, a top-k
-    /// writes what an empty slot holds: `-inf` for a value and `u32::MAX` for an index.
+    /// The cells it writes for `row`, computed on the host: one value, or `k` for a top-k, an
+    /// index written as a number.
     ///
     /// # Assumptions
     ///
     /// - `row` holds a value where the operation keeps one of them: a max, a min, their
     ///   magnitudes and their indices.
+    /// - `row` holds at most `2^24` values, so every index it writes is exact as an `f32`.
+    ///
+    /// # Guarantees
+    ///
+    /// - A top-k's cells are the `k` largest values, or their indices, in falling order.
+    /// - A NaN ranks ahead of every number, so a max or a min keeps a NaN.
+    /// - Of equal values, the lower index wins.
+    /// - Past a row shorter than `k`, a top-k writes what an empty slot holds: `-inf` for a value
+    ///   and `u32::MAX` for an index.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// Where its first Assumption is broken.
     pub fn reference_cells(self, row: &[f32]) -> Vec<f32> {
         match self {
             Self::Sum => vec![row.iter().sum()],
@@ -482,41 +501,50 @@ mod tests {
     /// No carrier but a top-k's bounds the line.
     #[test]
     fn a_line_is_unbounded_but_for_a_top_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         assert_eq!(
-            ReduceOperation::Sum.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::Indexed.widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             None
         );
     }
 
-    /// A top-k's line spreads its lane slots over its `k` values.
+    /// A top-k with indices keeps a `u32` beside each value: 256 bytes over 4 slots of 8.
     #[test]
-    fn a_top_k_line_spreads_its_slots_over_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+    fn a_top_k_line_spreads_the_bytes_over_its_values_and_indices() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         const KEPT_COUNT: usize = 4;
         assert_eq!(
-            ReduceOperation::TopK { k: KEPT_COUNT }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
-            Some(LANE_SLOT_COUNT / KEPT_COUNT)
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(8)
+        );
+    }
+
+    /// The bytes over the carrier's (here 5) round down to the power of two a line is.
+    #[test]
+    fn a_top_k_line_rounds_down_to_a_power_of_two() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 2;
+        const KEPT_COUNT: usize = 8;
+        assert_eq!(
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(4)
         );
     }
 
     #[test]
-    fn a_top_k_longer_than_its_lane_slots_reads_one_value_a_line() {
-        const LANE_SLOT_COUNT: usize = 32;
-        const KEPT_COUNT: usize = 64;
+    fn a_top_k_past_the_registers_reads_one_value_a_line() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
+        const KEPT_COUNT: usize = 65;
         assert_eq!(
-            ReduceOperation::ArgTopK { k: KEPT_COUNT }
-                .widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::TopValues { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             Some(1)
         );
-    }
-
-    /// A top-k keeping no value has no line: its documented panic.
-    #[test]
-    #[should_panic]
-    fn a_top_k_keeping_nothing_panics() {
-        const LANE_SLOT_COUNT: usize = 32;
-        ReduceOperation::TopK { k: 0 }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT);
     }
 
     #[test]

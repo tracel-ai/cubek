@@ -1,3 +1,4 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::cube::{CubePartialReduceMicrokernel, CubeStridedReduceMicrokernel};
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
 use crate::reduce::{BATCH, ReduceCarrierFamily, ReduceWorkItem};
@@ -9,12 +10,12 @@ use cubek_std::Hardware;
 
 /// A cube reduces its rows into their one partial.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CubePartialMicrokernelLauncher {
+pub struct CubePartialMicrokernelLauncher {
     planes: usize,
 }
 
 impl CubePartialMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize) -> Self {
+    pub const fn new(planes: usize) -> Self {
         Self { planes }
     }
 }
@@ -39,8 +40,8 @@ impl MicrokernelLauncher for CubePartialMicrokernelLauncher {
             launch,
             cube_partial_reduce_kernel,
             sizes: [],
-            [],
-            CubePartialReduceMicrokernel::new(CubeStridedReduceMicrokernel::new(launch.rows.item, launch.rows.plane_lane_count, self.planes)),
+            [launch.rows.item],
+            CubePartialReduceMicrokernel::from_strided(CubeStridedReduceMicrokernel::new(launch.rows.item, launch.rows.plane_lane_count, self.planes)),
             elements,
         );
     }
@@ -57,6 +58,7 @@ fn cube_partial_reduce_kernel<In: Numeric, Acc: Numeric, N: Size>(
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] item: ReduceWorkItem,
     #[comptime] microkernel: CubePartialReduceMicrokernel,
     #[define(In, Acc)] _elements: [ElemType; 2],
 ) {
@@ -66,12 +68,16 @@ fn cube_partial_reduce_kernel<In: Numeric, Acc: Numeric, N: Size>(
     for cube in &partitioning {
         let mut partials = o.at(&cube);
         let first = 0usize;
+        let window = x.at(&cube);
+        let lines = window.flat::<In, N>().shape();
+        let values = row_value_count::<N>(lines, item);
         microkernel.runtime().reduce::<In, Acc, N, Vector<Acc, N>>(
-            &x.at(&cube),
+            &window,
             &mut partials,
             &ComptimeOption::new_None(),
             first,
             first,
+            values,
         );
     }
 }

@@ -11,7 +11,7 @@ use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileTensorLaunch};
 use cubek_std::Hardware;
 
 /// Launches one reduce microkernel alone on rows.
-pub(crate) trait MicrokernelLauncher: Copy + core::fmt::Debug {
+pub trait MicrokernelLauncher: Copy + core::fmt::Debug {
     /// The launch its rows' owners are cut into.
     fn levels(&self, hw: &Hardware, rows: &LaunchedRows) -> Levels;
 
