@@ -22,6 +22,17 @@ pub struct GatedProductProblem {
     pub sink: GatedSink,
 }
 
+/// The order a quantized output's words and block scales lie in, as far as it tells two gated
+/// products apart: the strides that place them stay with the call's buffers
+/// ([`Nvfp4LayoutSpec`](crate::kernels::Nvfp4LayoutSpec)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GatedQuantizedLayout {
+    /// Row-major.
+    Rows,
+    /// Row-by-row tile order of `tile_k` columns by `tile_rows` rows.
+    TileOrder { tile_k: usize, tile_rows: usize },
+}
+
 impl GatedProductProblem {
     /// The operations gating one element of the half costs: the negation, the exponential, the
     /// sum, the division and the product.

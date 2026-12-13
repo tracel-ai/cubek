@@ -52,14 +52,14 @@ const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
 /// - Under [`GatedOutput::Half`], `half` is `[rows, n / 2]` of the product's element, and when
 ///   `amax` is `Some`, it holds at least one 4-byte aligned `f32`/`u32` word initialized to the
 ///   bit-pattern of a non-negative `f32` (typically `0`) and is disjoint from `half`.
-/// - Under [`GatedOutput::Nvfp4`], the output buffers match `layout`, `bound` holds one finite
+/// - Under [`GatedOutput::Quantized`], the output buffers match `layout`, `bound` holds one finite
 ///   float element on the call's device, and `out_words`, `out_scales`, `out_global_scale`, and
 ///   `bound` are pairwise disjoint.
 ///
 /// # Guarantees
 ///
 /// It writes what the plain product into a buffer, then SwiGLU (and NVFP4 quantization under
-/// `GatedOutput::Nvfp4`), writes. It allocates nothing, and the gate|up product never reaches
+/// `GatedOutput::Quantized`), writes. It allocates nothing, and the gate|up product never reaches
 /// global memory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedGatedProductRoutine;
@@ -111,8 +111,9 @@ impl CubeStagedGatedProductRoutine {
     /// # Errors
     ///
     /// A [`Broken`](Decline::Broken) decline before anything launches where the call does not
-    /// state the problem the blueprint was prepared on: sink mismatch
-    /// (`call.sink() != blueprint.mode`), invalid `amax`
+    /// state the problem the blueprint was prepared on: no sink (`call.sink()` declines, with
+    /// [`GATED_SCHEME_UNSERVED`](crate::kernels::GATED_SCHEME_UNSERVED) as its cause) or another
+    /// than the blueprint's (`call.sink() != blueprint.mode`), invalid `amax`
     /// ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), NVFP4 buffers or bound
     /// element misstated
     /// ([`GATED_NVFP4_BUFFER_MISSTATED`](crate::kernels::GATED_NVFP4_BUFFER_MISSTATED)), weight
@@ -126,17 +127,20 @@ impl CubeStagedGatedProductRoutine {
         blueprint: CubeStagedGatedProductRoutineBlueprint,
         _grid: Grid,
     ) -> Result<(), Decline> {
+        let sink = call.sink().or_broken(GATED_CALL_PREPARED)?;
         let sink_matches = matches!(
             (&call.output, blueprint.sink),
             (GatedOutput::Half { .. }, GatedSinkMicrokernel::Half(_))
-                | (GatedOutput::Nvfp4(_), GatedSinkMicrokernel::Nvfp4(_))
+                | (GatedOutput::Quantized(_), GatedSinkMicrokernel::Nvfp4(_))
         );
-        if call.sink() != blueprint.mode || !sink_matches {
+        if sink != blueprint.mode || !sink_matches {
             return Result::broken(GATED_CALL_PREPARED);
         }
-        let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
+        let tensors = call.served_tensors().or_broken(GATED_CALL_PREPARED)?;
         let nvfp4_output = match &call.output {
-            GatedOutput::Nvfp4(nvfp4) => Some(GatedNvfp4SinkOutput::try_from(nvfp4.clone())?),
+            GatedOutput::Quantized(quantized) => {
+                Some(GatedNvfp4SinkOutput::try_from(quantized.clone())?)
+            }
             GatedOutput::Half { .. } => None,
         };
         let sink_microkernel = blueprint.sink;
@@ -166,7 +170,7 @@ impl CubeStagedGatedProductRoutine {
                         microkernel,
                     ),
                     (
-                        GatedOutput::Nvfp4(_),
+                        GatedOutput::Quantized(_),
                         GatedSinkMicrokernel::Nvfp4(microkernel),
                         Some(output),
                     ) => GatedSwigluSinkOperand::Nvfp4 {
@@ -423,8 +427,8 @@ fn half_sink_operand(
     microkernel: CubeRegionSwigluMicrokernel,
 ) -> GatedSwigluSinkOperand {
     let amax = amax.map(|handle| {
-        // SAFETY: `call.tensors()` ran `validate_amax_handle()`, verifying `handle` is 4-byte
-        // aligned and holds at least one 32-bit word.
+        // SAFETY: the launch's `call.served_tensors()` ran `validate_amax_handle()`, verifying
+        // `handle` is 4-byte aligned and holds at least one 32-bit word.
         unsafe { cubecl::prelude::BufferArg::from_raw_parts(handle.handle.clone(), 1) }
     });
     GatedSwigluSinkOperand::Half {
@@ -879,5 +883,63 @@ mod tests {
             .launch(&call, blueprint, grid)
             .expect_err("sink mismatch should decline");
         assert!(decline.is_broken(), "{decline:?}");
+    }
+
+    /// `launch` declines a call quantized under another scheme than NVFP4 as `Broken`, the
+    /// scheme's decline its cause, before anything launches.
+    #[test]
+    fn launch_declines_a_call_quantized_under_another_scheme_as_broken() {
+        use crate::kernels::{GATED_SCHEME_UNSERVED, GatedQuantizedOutput, Nvfp4LayoutSpec};
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::zspace::{Shape, Strides};
+        use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+        use cubek_std::layout::tile_order;
+
+        let hw = rtx_pro_6000_for_amax();
+        let rows_problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
+        let (blueprint, grid) = CubeStagedGatedProductRoutine::settings(&hw)
+            .into_iter()
+            .find_map(|s| CubeStagedGatedProductRoutine::prepare(&hw, &rows_problem, &s).ok())
+            .expect("RTX PRO 6000 admits SwigluNvfp4Rows");
+
+        let client = cubecl::test_device().client();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let plain = |shape: [usize; 2]| {
+            let handle = client.empty(shape[0] * shape[1] * f16.size());
+            let strides = Strides::from([shape[1], 1]);
+            let tensor = TensorHandle::new(handle, Shape::from(shape), strides, f16);
+            StoredTensor::plain(PlainTensor::from_handle(tensor))
+        };
+        let layout = Nvfp4LayoutSpec::dense_rows(64, 256);
+        let words = layout.min_words().expect("the layout counts its words");
+        let scales = layout.min_scale_words().expect("the layout counts its scales");
+        let call = GatedProductCall {
+            hw: Hardware::from_client(&client),
+            client: client.clone(),
+            lhs: plain([64, 512]),
+            rhs: plain([512, 512]),
+            out: f16,
+            output: GatedOutput::Quantized(GatedQuantizedOutput {
+                scheme: tile_order::nvfp4_row_scheme(),
+                out_words: client.empty(words * 4),
+                out_words_len: words,
+                out_scales: client.empty(scales * 4),
+                out_scales_len: scales,
+                out_global_scale: client.empty(4),
+                bound: client.empty(4),
+                bound_elem: ElemType::Float(FloatKind::F32),
+                layout,
+            }),
+        };
+        let decline = CubeStagedGatedProductRoutine
+            .launch(&call, blueprint, grid)
+            .expect_err("a call under another scheme states no sink");
+        assert_eq!(
+            decline,
+            Decline::Broken {
+                condition: GATED_CALL_PREPARED,
+                cause: Some(Box::new(GATED_SCHEME_UNSERVED)),
+            }
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! shared memory, gated into either a float half (optionally recording `amax`) or packed NVFP4
 //! buffers directly in registers ([`GatedSwigluDestination`]).
 
-use crate::kernels::{BoundElement, GatedNvfp4Output};
+use crate::kernels::{BoundElement, GatedQuantizedOutput};
 use core::marker::PhantomData;
 use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::std::tensor::{
@@ -390,25 +390,25 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
     }
 }
 
-/// A [`GatedNvfp4Output`] an NVFP4 sink writes, beside the float element the launch binds the
-/// output's bound at.
+/// A [`GatedQuantizedOutput`] an NVFP4 sink writes, beside the float element the launch binds
+/// the output's bound at.
 ///
 /// # Guarantees
 ///
 /// - The element is the one the output's `bound_elem` names.
 pub struct GatedNvfp4SinkOutput {
-    output: GatedNvfp4Output,
+    output: GatedQuantizedOutput,
     bound: BoundElement,
 }
 
-impl TryFrom<GatedNvfp4Output> for GatedNvfp4SinkOutput {
+impl TryFrom<GatedQuantizedOutput> for GatedNvfp4SinkOutput {
     type Error = Decline;
 
     /// # Errors
     ///
     /// [`GATED_NVFP4_BUFFER_MISSTATED`](crate::kernels::GATED_NVFP4_BUFFER_MISSTATED) where the
     /// output's bound is stated in an element other than `f32`, `f16` and `bf16`.
-    fn try_from(output: GatedNvfp4Output) -> Result<Self, Decline> {
+    fn try_from(output: GatedQuantizedOutput) -> Result<Self, Decline> {
         let bound = BoundElement::try_from(output.bound_elem)?;
         Ok(Self { output, bound })
     }
@@ -488,7 +488,7 @@ impl DestinationLaunch for GatedSwigluDestination {
 }
 
 /// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from the sink output of a validated
-/// [`GatedNvfp4Output`].
+/// [`GatedQuantizedOutput`].
 fn nvfp4_sink_arg(
     output: GatedNvfp4SinkOutput,
     microkernel: CubeRegionSwigluNvfp4Microkernel,
@@ -497,10 +497,11 @@ fn nvfp4_sink_arg(
         output: nvfp4,
         bound,
     } = output;
-    // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
-    // usable byte capacity for `nvfp4.bound`, `out_words`, `out_scales`, and `out_global_scale`,
-    // the bound's for one element of what `nvfp4.bound_elem` names. `bound` is that element, as
-    // `GatedNvfp4SinkOutput` guarantees, so the one element bound here lies within those bytes.
+    // SAFETY: `GatedProductCall::quantized_tensors` ran `validate_handles()`, verifying alignment
+    // and usable byte capacity for `nvfp4.bound`, `out_words`, `out_scales`, and
+    // `out_global_scale`, the bound's for one element of what `nvfp4.bound_elem` names. `bound` is
+    // that element, as `GatedNvfp4SinkOutput` guarantees, so the one element bound here lies within
+    // those bytes.
     let bound = match bound {
         BoundElement::F32 => {
             BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
@@ -607,10 +608,11 @@ mod tests {
     }
 
     /// An NVFP4 output whose buffers hold its layout, its bound stated in `bound_elem`.
-    fn nvfp4_output(bound_elem: ElemType) -> GatedNvfp4Output {
+    fn nvfp4_output(bound_elem: ElemType) -> GatedQuantizedOutput {
         let client = cubecl::test_device().client();
         let layout = Nvfp4LayoutSpec::dense_rows(8, 128);
-        GatedNvfp4Output {
+        GatedQuantizedOutput {
+            scheme: cubecl::quant::scheme::QuantScheme::nvfp4(),
             out_words: client.empty(layout.min_words().unwrap() * 4),
             out_words_len: layout.min_words().unwrap(),
             out_scales: client.empty(layout.min_scale_words().unwrap() * 4),

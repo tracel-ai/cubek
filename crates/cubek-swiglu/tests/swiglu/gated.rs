@@ -24,8 +24,8 @@ use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedNvfp4Output, GatedOutput,
-    GatedProductCall, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
+    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedOutput, GatedProductCall,
+    GatedQuantizedOutput, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -389,7 +389,8 @@ fn check_gated_nvfp4_case(
             lhs: activation.clone(),
             rhs: weight.clone(),
             out: F16,
-            output: GatedOutput::Nvfp4(GatedNvfp4Output {
+            output: GatedOutput::Quantized(GatedQuantizedOutput {
+                scheme: QuantScheme::nvfp4(),
                 out_words: out_words.clone(),
                 out_words_len: words_len,
                 out_scales: out_scales.clone(),

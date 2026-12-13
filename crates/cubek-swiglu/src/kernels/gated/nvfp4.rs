@@ -1,7 +1,8 @@
 //! NVFP4 layout and output descriptors for fused gated SwiGLU + NVFP4 quantization.
 
-use crate::kernels::GatedSink;
+use crate::kernels::GatedQuantizedLayout;
 use cubecl::ir::{ElemType, FloatKind};
+use cubecl::quant::scheme::QuantScheme;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::swiglu::cube::{
@@ -132,13 +133,14 @@ impl Nvfp4LayoutSpec {
         }
     }
 
-    /// The sink tag distinguishing this layout in [`GatedProductKey`](crate::kernels::GatedProductKey).
-    pub fn sink(self) -> GatedSink {
+    /// The order this layout lays the words and block scales in, which tells two gated products
+    /// apart in their key ([`GatedProductKey`](crate::kernels::GatedProductKey)).
+    pub fn to_quantized_layout(self) -> GatedQuantizedLayout {
         match self {
-            Self::Rows { .. } => GatedSink::SwigluNvfp4Rows,
+            Self::Rows { .. } => GatedQuantizedLayout::Rows,
             Self::TileOrder {
                 tile_k, tile_rows, ..
-            } => GatedSink::SwigluNvfp4TileOrder { tile_k, tile_rows },
+            } => GatedQuantizedLayout::TileOrder { tile_k, tile_rows },
         }
     }
 
@@ -304,9 +306,13 @@ impl From<BoundElement> for ElemType {
     }
 }
 
-/// Output buffers and calibration bound for a fused gated SwiGLU + NVFP4 launch.
+/// A gated product's output, quantized in registers under `scheme`: its packed words, its
+/// block-scale words and its scale over the whole tensor, derived from a calibration bound, laid
+/// out as `layout`.
 #[derive(Clone)]
-pub struct GatedNvfp4Output {
+pub struct GatedQuantizedOutput {
+    /// The scheme the output is quantized under, which only NVFP4 serves.
+    pub scheme: QuantScheme,
     pub out_words: Handle,
     pub out_words_len: usize,
     pub out_scales: Handle,
@@ -317,7 +323,7 @@ pub struct GatedNvfp4Output {
     pub layout: Nvfp4LayoutSpec,
 }
 
-impl GatedNvfp4Output {
+impl GatedQuantizedOutput {
     /// Validates alignment and usable byte capacity of all four GPU handles against `self.layout`
     /// and `self.bound_elem` before constructing unchecked raw buffer launch arguments.
     ///
@@ -407,7 +413,7 @@ mod tests {
         assert_eq!(layout.validate(), Ok(()));
         assert_eq!(layout.min_words(), Some(16 * 16));
         assert_eq!(layout.min_scale_words(), Some(16 * 2));
-        assert_eq!(layout.sink(), GatedSink::SwigluNvfp4Rows);
+        assert_eq!(layout.to_quantized_layout(), GatedQuantizedLayout::Rows);
     }
 
     #[test]
@@ -458,6 +464,13 @@ mod tests {
         assert_eq!(valid.validate(), Ok(()));
         assert_eq!(valid.min_words(), Some(512));
         assert_eq!(valid.min_scale_words(), Some(64));
+        assert_eq!(
+            valid.to_quantized_layout(),
+            GatedQuantizedLayout::TileOrder {
+                tile_k: 128,
+                tile_rows: 8
+            }
+        );
     }
 
     #[test]
@@ -531,10 +544,11 @@ mod tests {
         }
     }
 
-    fn dummy_output() -> GatedNvfp4Output {
+    fn dummy_output() -> GatedQuantizedOutput {
         let client = cubecl::test_device().client();
         let layout = Nvfp4LayoutSpec::dense_rows(8, 128);
-        GatedNvfp4Output {
+        GatedQuantizedOutput {
+            scheme: QuantScheme::nvfp4(),
             out_words: client.empty(layout.min_words().unwrap() * 4),
             out_words_len: layout.min_words().unwrap(),
             out_scales: client.empty(layout.min_scale_words().unwrap() * 4),
