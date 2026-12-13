@@ -6,6 +6,7 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
 
@@ -42,13 +43,6 @@ pub enum HypercubeMerge {
     /// leaves its partials, and a strategy launches the merge after it.
     SecondLaunch,
 }
-
-/// What a merge on the last arrival declines on a device where one cube's stores do not reach
-/// another within a launch: the last cube of a box reads what the others stored.
-pub const HYPERCUBE_CUBES_UNMET: Decline = Decline::Unserved {
-    why: "merging on the last arrival needs a device where one cube's stores reach another \
-              within a launch",
-};
 
 impl HypercubeAttentionKernel {
     /// Every hypercube pin, in declaration order.
@@ -113,14 +107,12 @@ impl HypercubeMerge {
     ///
     /// # Errors
     ///
-    /// [`HYPERCUBE_CUBES_UNMET`] for the last arrival where one cube's stores do not reach another
-    /// within a launch.
+    /// The last arrival's merge's ([`HypercubeSplitKeysMergeMicrokernel::runs_on`]); a second
+    /// launch runs anywhere.
     pub fn admits(&self, hw: &Hardware) -> Result<(), Decline> {
         match self {
-            Self::LastArrival if !hw.properties.features.device_memory_scope => {
-                Err(HYPERCUBE_CUBES_UNMET)
-            }
-            Self::LastArrival | Self::SecondLaunch => Ok(()),
+            Self::LastArrival => HypercubeSplitKeysMergeMicrokernel::runs_on(hw),
+            Self::SecondLaunch => Ok(()),
         }
     }
 
@@ -130,7 +122,7 @@ impl HypercubeMerge {
     /// # Panics
     ///
     /// If `box_queries` is zero for the last arrival: a box holds a query.
-    pub fn queries(&self, box_queries: usize) -> NonZeroUsize {
+    pub fn plane_queries_of_box(&self, box_queries: usize) -> NonZeroUsize {
         match self {
             Self::LastArrival => NonZeroUsize::new(box_queries).expect("a box holds a query"),
             Self::SecondLaunch => NonZeroUsize::MIN,

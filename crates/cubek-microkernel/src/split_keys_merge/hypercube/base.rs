@@ -20,14 +20,14 @@ pub struct HypercubeSplitKeysMergeMicrokernel {
     plane: PlaneSplitKeysMergeMicrokernel,
 }
 
-/// What the merge declines on a device where one cube's stores do not reach another within a
-/// launch: the last cube of a box reads what the others stored.
-const CUBES_UNMET: Decline = Decline::Unserved {
-    why: "the hypercube split-keys merge needs one cube's stores to reach another within a \
-          launch (`device_memory_scope`)",
-};
-
 impl HypercubeSplitKeysMergeMicrokernel {
+    /// What the merge declines on a device where one cube's stores do not reach another within a
+    /// launch: the last cube of a box reads what the others stored.
+    pub const CUBES_UNMET: Decline = Decline::Unserved {
+        why: "the hypercube split-keys merge needs one cube's stores to reach another within a \
+              launch (`device_memory_scope`)",
+    };
+
     /// The merge of the cubes' slots by `plane`, its splits the cubes sharing a box and its
     /// queries a box's.
     pub fn new(plane: PlaneSplitKeysMergeMicrokernel) -> Self {
@@ -43,11 +43,12 @@ impl HypercubeSplitKeysMergeMicrokernel {
     ///
     /// # Errors
     ///
-    /// An Unserved where one cube's stores do not reach another within a launch.
+    /// [`CUBES_UNMET`](Self::CUBES_UNMET) where one cube's stores do not reach another within a
+    /// launch.
     pub fn runs_on(hw: &Hardware) -> Result<(), Decline> {
         match hw.properties.features.device_memory_scope {
             true => Ok(()),
-            false => Err(CUBES_UNMET),
+            false => Err(Self::CUBES_UNMET),
         }
     }
 }
@@ -111,7 +112,7 @@ mod tests {
         devices::features(&mut unmet).device_memory_scope = false;
         assert_eq!(
             HypercubeSplitKeysMergeMicrokernel::runs_on(&unmet),
-            Err(CUBES_UNMET)
+            Err(HypercubeSplitKeysMergeMicrokernel::CUBES_UNMET)
         );
         let mut met = devices::h100();
         devices::features(&mut met).device_memory_scope = true;

@@ -313,7 +313,7 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
         blueprint.microkernel.cubes_merge(
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
-            M::MERGE.queries(blueprint.microkernel.cube().seq_q()),
+            M::MERGE.plane_queries_of_box(blueprint.microkernel.cube().seq_q()),
         )
     }
 }
@@ -322,7 +322,7 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
 mod tests {
     use super::*;
     use crate::kernels::{
-        AttentionCacheLayout, HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
+        AttentionCacheLayout, HypercubeLastArrivalShuffleAttentionRoutine,
         HypercubeShufflePartialAttentionRoutine,
     };
     use cubecl::ir::{ElemType, FloatKind};
@@ -432,7 +432,10 @@ mod tests {
             &problem,
             &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
         );
-        assert_eq!(declined.err(), Some(HYPERCUBE_CUBES_UNMET));
+        assert_eq!(
+            declined.err(),
+            Some(HypercubeSplitKeysMergeMicrokernel::CUBES_UNMET)
+        );
     }
 
     /// The cubes sharing a box each walk a run of the keys: thirty-two on a decode step's box of

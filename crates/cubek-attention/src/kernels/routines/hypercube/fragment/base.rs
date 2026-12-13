@@ -172,7 +172,7 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         blueprint.microkernel.cubes_merge(
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
-            HypercubeMerge::SecondLaunch.queries(blueprint.microkernel.cube().seq_q()),
+            HypercubeMerge::SecondLaunch.plane_queries_of_box(blueprint.microkernel.cube().seq_q()),
         )
     }
 
