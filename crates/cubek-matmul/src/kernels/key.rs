@@ -1639,7 +1639,7 @@ mod tests {
         );
         assert!(
             past_ceiling.is_empty(),
-            "{} settings serve a packed product only aligned past the key's ceilings \
+            "{} cases serve a packed product only aligned past the key's ceilings \
              (k {}, n {}):\n{}",
             past_ceiling.len(),
             MatmulKey::MAX_PACKED_K_ALIGN_COUNT,
