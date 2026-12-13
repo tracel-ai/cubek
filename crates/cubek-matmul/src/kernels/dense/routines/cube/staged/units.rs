@@ -518,6 +518,29 @@ impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedMatmulRout
 }
 
 impl CubeStagedMatmulRoutine {
+    /// A launch of a routine whose cubes stage `settings`, prepared by `prepare` at the TMA
+    /// engine's fill first, where the device has a bulk tensor copy and the engine lands every
+    /// stage as `settings` asks; then, unless that attempt is [`Broken`](Decline::Broken), at the
+    /// fill [`CubeStagedFill::on`] picks. The engine lands its stages swizzled and drains its box
+    /// whole whatever the settings' layout and scratch, so only settings asking the default of
+    /// both try it: another landed by the engine would build the same kernel twice.
+    pub(crate) fn prepare_landed_first<P>(
+        hw: &Hardware,
+        settings: &CubeStagedMicrokernelSettings,
+        prepare: impl Fn(CubeStagedFill) -> Result<P, Decline>,
+    ) -> Result<P, Decline> {
+        let lands_as_asked = settings.stage_layout == CubeStagedMicrokernelSettings::SWIZZLED
+            && settings.scratch == CubeStagedMicrokernelSettings::DEFAULT.scratch;
+        if hw.bulk_tensor_copy() && lands_as_asked {
+            match prepare(CubeStagedFill::BY_TMA) {
+                Ok(prepared) => return Ok(prepared),
+                Err(decline) if decline.is_broken() => return Err(decline),
+                Err(_) => {}
+            }
+        }
+        prepare(CubeStagedFill::on(hw))
+    }
+
     /// The boxes measured best where the copy engine fills the stages: the units' lead and named
     /// boxes, and the lead two stages in flight. Whether the engine beats the units' loads moves
     /// with the box, by a few percent either way on an L4.

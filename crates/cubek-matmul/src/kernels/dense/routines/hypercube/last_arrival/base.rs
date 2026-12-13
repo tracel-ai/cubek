@@ -2,7 +2,7 @@ use super::super::blueprint::hypercube_blueprint;
 use super::kernel::hypercube_last_arrival_matmul_kernel;
 use crate::kernels::dense::routines::cube::{
     StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
-    check_tma_fill, estimate_in_blocks, prepare_landed_first,
+    check_tma_fill, estimate_in_blocks,
 };
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K,
@@ -329,7 +329,7 @@ impl HypercubeLastArrivalMatmulRoutine {
         ),
         Decline,
     > {
-        prepare_landed_first(hw, &settings.microkernel.cube, |fill| {
+        CubeStagedMatmulRoutine::prepare_landed_first(hw, &settings.microkernel.cube, |fill| {
             Self::prepare_filled_core(hw, problem, settings, fill)
         })
     }
