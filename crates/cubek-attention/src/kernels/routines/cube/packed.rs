@@ -52,6 +52,7 @@ impl PackedQueryGrid {
     /// # Assumptions
     ///
     /// - `q_block >= 1` and `g_block >= 1`.
+    /// - `problem` holds a query ([`AttentionRoutineProblem::admit_extents`]).
     pub fn for_problem(
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
@@ -445,32 +446,6 @@ mod tests {
         };
         let grid = PackedQueryGrid::for_problem(&hw, &serving, 32, 4);
         assert_eq!(compact_dims(grid), Some((156, 1, 8)));
-    }
-
-    #[test]
-    fn the_grid_compacts_zero_total_queries_to_one_idle_cube() {
-        let hw = devices::rtx_pro_6000();
-        let empty = AttentionRoutineProblem {
-            batch_count: 129,
-            query_count: 32,
-            queries: QueryLayout::EndToEnd { total_count: 0 },
-            ..base_problem()
-        };
-        let grid = PackedQueryGrid::for_problem(&hw, &empty, 32, 4);
-        assert_eq!(compact_dims(grid), Some((1, 1, 8)));
-    }
-
-    #[test]
-    fn the_grid_skips_compaction_when_batch_or_seq_q_is_zero() {
-        let hw = devices::rtx_pro_6000();
-        let empty = AttentionRoutineProblem {
-            batch_count: 0,
-            query_count: 32,
-            queries: QueryLayout::EndToEnd { total_count: 0 },
-            ..base_problem()
-        };
-        let grid = PackedQueryGrid::for_problem(&hw, &empty, 32, 4);
-        assert_eq!(compact_dims(grid), None);
     }
 
     #[test]

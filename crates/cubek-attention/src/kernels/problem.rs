@@ -193,8 +193,9 @@ impl AttentionRoutineProblem {
         }
     }
 
-    /// Nothing, where this problem has a sequence, a head, a query and a feature: what every
-    /// routine checks as it prepares, an empty output being no launch.
+    /// Nothing, where this problem has a sequence, a head, a query (among all the sequences', where
+    /// they lie end to end) and a feature: what every routine checks as it prepares, an empty
+    /// output being no launch.
     ///
     /// # Guarantees
     ///
@@ -205,11 +206,16 @@ impl AttentionRoutineProblem {
     ///
     /// [`ATTENTION_EXTENT_EMPTY`].
     pub fn admit_extents(&self) -> Result<(), Decline> {
+        let queries = match self.queries {
+            QueryLayout::EndToEnd { total_count } => total_count,
+            QueryLayout::Dense { .. } => self.query_count,
+        };
         let extents = [
             self.batch_count,
             self.kv_head_count,
             self.group_count,
             self.query_count,
+            queries,
             self.head_dim_count,
             self.value_dim_count,
         ];
@@ -501,7 +507,8 @@ mod tests {
         assert_eq!(problem.admit_on(&storing_fp8(devices::m2_pro())), Ok(()));
     }
 
-    /// A problem of no sequence or no query is declined; one of each is admitted.
+    /// A problem of no sequence or no query, a sequence's or all of them end to end, is declined;
+    /// one of each is admitted.
     #[test]
     fn an_empty_problem_declines() {
         let one = qwen(1, 1);
@@ -514,6 +521,10 @@ mod tests {
             },
             AttentionRoutineProblem {
                 query_count: 0,
+                ..one.clone()
+            },
+            AttentionRoutineProblem {
+                queries: QueryLayout::EndToEnd { total_count: 0 },
                 ..one.clone()
             },
         ] {
