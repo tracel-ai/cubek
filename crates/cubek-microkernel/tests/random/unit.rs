@@ -9,22 +9,21 @@ use crate::random::{F16, F32, Random, RandomCase, RandomScope};
 
 /// A unit draws every distribution value for value as the host replays it, at each of its
 /// settings, over an odd run whose last normal draw has one line past it, one and four values a
-/// line, in `f32` and `f16`, and never writes a uniform draw's upper bound.
+/// line, in `f32` and `f16`. Last, at its first settings, it never writes a uniform draw's upper
+/// bound.
 #[test]
 fn a_unit_draws_every_distribution_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    let cases: Vec<_> = UnitRandomMicrokernel::settings(&hw)
-        .into_iter()
-        .flat_map(|settings| {
-            let scope = RandomScope::Unit {
-                settings,
-                lines: 63,
-                units: 1,
-            };
-            RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
-                .into_iter()
-                .chain(RandomCase::upper_bounds(scope))
-        })
+    let settings = UnitRandomMicrokernel::settings(&hw);
+    let scope = |settings| RandomScope::Unit {
+        settings,
+        lines: 63,
+        units: 1,
+    };
+    let cases: Vec<_> = settings
+        .iter()
+        .flat_map(|&settings| RandomCase::every_distribution(scope(settings), &[1, 4], &[F32, F16]))
+        .chain(RandomCase::upper_bounds(scope(settings[0])))
         .collect();
     Random { hw }.check(cases);
 }

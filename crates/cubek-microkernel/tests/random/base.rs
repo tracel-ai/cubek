@@ -242,12 +242,13 @@ impl RandomCase {
     }
 
     /// A uniform draw by `scope`, four values a line, at each bound the element rounds half the
-    /// interval up to: a step of one at 1024 in `f16`, at 128 in `bf16` and at 2^23 in `f32`.
+    /// interval up to: a step of one at 1024 in `f16`, at 2^23 in `f32` and at 128 in `bf16`, last,
+    /// as a device without `bf16` stops a strict run there.
     pub fn upper_bounds(scope: RandomScope) -> [Self; 3] {
         [
             (F16, 1024.0, 1025.0),
-            (BF16, 128.0, 129.0),
             (F32, 8_388_608.0, 8_388_609.0),
+            (BF16, 128.0, 129.0),
         ]
         .map(|(element, lower, upper)| Self {
             distribution: HostDistribution::Uniform { lower, upper },

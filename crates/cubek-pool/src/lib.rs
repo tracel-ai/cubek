@@ -1,3 +1,10 @@
+//! Pooling over channels-last tensors: max, average and adaptive average over NHWC in
+//! [`pool2d`] and [`pool2d_with_indices`], adaptive average over NDHWC in [`pool3d`], and their
+//! gradients, [`pool2d_backward`], [`pool2d_with_indices_backward`] and [`pool3d_backward`].
+//!
+//! A 2-D max pool launches through [`kernels::PoolTensors`], the input, the output and their
+//! problem, on [`kernels::CubeMaxPoolRoutine`], a routine of [`kernels::PoolRoutine`].
+
 use core::result::Result;
 
 use cubek_std::Hardware;

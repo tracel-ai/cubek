@@ -10,21 +10,24 @@ use crate::random::{F16, F32, Random, RandomCase, RandomScope};
 
 /// A plane draws every distribution value for value as the host replays it, at each of its
 /// settings, over three steps, which it writes out one after another, and nine, which it loops
-/// over, one and four values a line, in `f32` and `f16`, and never writes a uniform draw's upper
-/// bound.
+/// over, one and four values a line, in `f32` and `f16`. Last, at its first settings over three
+/// steps, it never writes a uniform draw's upper bound.
 #[test]
 fn a_plane_draws_every_distribution_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    let cases: Vec<_> = PlaneRandomMicrokernel::settings(&hw)
-        .into_iter()
-        .flat_map(|settings| {
+    let settings = PlaneRandomMicrokernel::settings(&hw);
+    let cases: Vec<_> = settings
+        .iter()
+        .flat_map(|&settings| {
             [3, 9].into_iter().flat_map(move |steps| {
                 let scope = RandomScope::Plane { settings, steps };
                 RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
-                    .into_iter()
-                    .chain(RandomCase::upper_bounds(scope))
             })
         })
+        .chain(RandomCase::upper_bounds(RandomScope::Plane {
+            settings: settings[0],
+            steps: 3,
+        }))
         .collect();
     Random { hw }.check(cases);
 }

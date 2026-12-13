@@ -1,3 +1,11 @@
+//! Resampling an NHWC tensor's rows and columns by nearest, bilinear, bicubic or Lanczos3
+//! filtering: [`interpolate`], and its gradient, [`interpolate_backward`].
+//!
+//! The forward pass launches through [`kernels::InterpolateTensors`], the input, the output and
+//! their problem, on a routine of [`kernels::InterpolateRoutine`]:
+//! [`kernels::CubeInterpolateRoutine`] or [`kernels::CubeStagedInterpolateRoutine`], as
+//! [`InterpolateStrategy`] picks.
+
 pub mod definition;
 #[cfg(any(feature = "cpu-reference", feature = "benchmarks"))]
 pub mod eval;

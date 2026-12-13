@@ -176,3 +176,32 @@ impl RandomRoutine for PlaneRandomRoutine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+    use cubek_std::devices;
+
+    /// A problem whose distribution writes no value of its element declines first, naming why.
+    #[test]
+    fn an_unserved_element_declines() {
+        let hw = devices::m2_pro();
+        let problem = RandomRoutineProblem {
+            values: 64,
+            element: ElemType::Float(FloatKind::E4M3),
+            lines_per_draw: 1,
+            unserved: Some("a uniform draw writes no e4m3"),
+            alignment: ElemAlignment::dense_rows(64),
+        };
+        let settings = PlaneRandomRoutine::settings(&hw)[0];
+        let declined = PlaneRandomRoutine::prepare(&hw, &problem, &settings);
+        assert_eq!(
+            declined.err(),
+            Some(Decline::Unserved {
+                why: "a uniform draw writes no e4m3"
+            })
+        );
+    }
+}
