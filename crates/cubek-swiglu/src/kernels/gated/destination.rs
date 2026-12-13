@@ -434,6 +434,8 @@ pub enum GatedSwigluSinkOperand {
     },
     Nvfp4 {
         output: GatedNvfp4Output,
+        /// The element `output.bound_elem` was validated as, at which the launch binds the bound
+        /// buffer unchecked: the validated bytes hold one element of it.
         bound: BoundElement,
         microkernel: CubeRegionSwigluNvfp4Microkernel,
     },
@@ -508,7 +510,10 @@ fn nvfp4_sink_arg(
     microkernel: CubeRegionSwigluNvfp4Microkernel,
 ) -> GatedSwigluSinkArgArgs {
     // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
-    // usable byte capacity for `bound`, `out_words`, `out_scales`, and `out_global_scale`.
+    // usable byte capacity for `nvfp4.bound`, `out_words`, `out_scales`, and `out_global_scale`,
+    // the bound's for one element of what `nvfp4.bound_elem` was validated as. `bound` is that
+    // element, as `GatedSwigluSinkOperand::Nvfp4` states, so the one element bound here lies
+    // within the validated bytes.
     let bound = match bound {
         BoundElement::F32 => {
             BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
