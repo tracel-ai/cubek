@@ -15,6 +15,7 @@ use cubek_std::microkernel::Microkernel;
 /// of the sum the cubes meet in and aligned with the partials workspace start (`partials_start_bytes`).
 /// Over a block-split space, the widths a cube staged routine binds there ([`widths_in_blocks`]),
 /// constrained by the same sum-element and partials-start requirements.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hypercube_blueprint(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,

@@ -196,7 +196,7 @@ impl ReduceOperation {
 
 /// The host's answer for each operation, the Reference Implementation every reduce kernel and
 /// microkernel is checked against.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 impl ReduceOperation {
     /// The cells it writes for `row`, computed on the host: one value, or `k` best first for a
     /// top-k, and an index written as a number. A NaN ranks ahead of every number and the lower
@@ -231,7 +231,7 @@ impl ReduceOperation {
 
 /// The `k` largest values of `row`, best first, each written as `cell` writes it, and `past_row`
 /// for each of the `k` the row is too short to hold.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn best_k(row: &[f32], k: usize, cell: fn((f32, usize)) -> f32, past_row: f32) -> Vec<f32> {
     let mut cells: Vec<f32> = ranked(row, Rank::Largest)
         .into_iter()
@@ -243,7 +243,7 @@ fn best_k(row: &[f32], k: usize, cell: fn((f32, usize)) -> f32, past_row: f32) -
 }
 
 /// Which end of a row ranks first.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 #[derive(Clone, Copy)]
 enum Rank {
     Largest,
@@ -252,7 +252,7 @@ enum Rank {
 
 /// Every value of `row` with its index, best first under `rank`: a NaN ahead of every number,
 /// then the larger (smaller) value, then the lower index.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn ranked(row: &[f32], rank: Rank) -> Vec<(f32, usize)> {
     let mut order: Vec<(f32, usize)> = row.iter().copied().zip(0..).collect();
     order.sort_by(|a, b| {
@@ -269,13 +269,13 @@ fn ranked(row: &[f32], rank: Rank) -> Vec<(f32, usize)> {
 }
 
 /// The magnitude of every value of `row`, in order.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn magnitudes(row: &[f32]) -> Vec<f32> {
     row.iter().map(|value| value.abs()).collect()
 }
 
 /// One where `holds`, zero where not: how a reduction writes a truth.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn flag_of_holds(holds: bool) -> f32 {
     f32::from(u8::from(holds))
 }
@@ -520,7 +520,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_sum_adds_the_row() {
         assert_eq!(
             ReduceOperation::Sum.reference_cells(&[1.0, 2.0, 4.0]),
@@ -529,7 +528,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_product_multiplies_the_row() {
         assert_eq!(
             ReduceOperation::Prod.reference_cells(&[2.0, 3.0, 4.0]),
@@ -538,7 +536,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_mean_divides_the_sum_by_the_rows_length() {
         assert_eq!(
             ReduceOperation::Mean.reference_cells(&[1.0, 2.0, 6.0]),
@@ -547,7 +544,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_min_is_the_smallest_value() {
         assert_eq!(
             ReduceOperation::Min.reference_cells(&[2.0, -1.0, 3.0]),
@@ -556,7 +552,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_abs_is_the_largest_magnitude() {
         assert_eq!(
             ReduceOperation::MaxAbs.reference_cells(&[2.0, -5.0, 3.0]),
@@ -565,7 +560,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_min_tie_is_its_lower_index() {
         assert_eq!(
             ReduceOperation::ArgMin.reference_cells(&[3.0, 1.0, 1.0]),
@@ -575,7 +569,6 @@ mod tests {
 
     /// A row with a value that is not zero holds any.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn any_of_a_row_with_one_value_set_is_one() {
         assert_eq!(
             ReduceOperation::Any.reference_cells(&[0.0, 1.0, 0.0, 0.0]),
@@ -585,7 +578,6 @@ mod tests {
 
     /// A row of zeros holds none.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn any_of_a_row_of_zeros_is_zero() {
         assert_eq!(
             ReduceOperation::Any.reference_cells(&[0.0, 0.0, 0.0, 0.0]),
@@ -595,7 +587,6 @@ mod tests {
 
     /// A row with one zero does not hold all.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn all_of_a_row_with_one_value_set_is_zero() {
         assert_eq!(
             ReduceOperation::All.reference_cells(&[0.0, 1.0, 0.0, 0.0]),
@@ -605,7 +596,6 @@ mod tests {
 
     /// A row with no zero holds all.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn all_of_a_row_of_ones_is_one() {
         assert_eq!(
             ReduceOperation::All.reference_cells(&[1.0, 1.0, 1.0, 1.0]),
@@ -615,7 +605,6 @@ mod tests {
 
     /// A max keeps a NaN ahead of every number.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_keeps_a_nan() {
         let cells = ReduceOperation::Max.reference_cells(&[1.0, f32::NAN, 3.0]);
         assert!(cells[0].is_nan());
@@ -623,7 +612,6 @@ mod tests {
 
     /// Of two equal values, the lower index wins.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_max_tie_keeps_the_lower_index() {
         assert_eq!(
             ReduceOperation::ArgMax.reference_cells(&[1.0, 3.0, 3.0]),
@@ -632,7 +620,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_top_k_keeps_the_largest_first() {
         assert_eq!(
             ReduceOperation::TopK { k: 2 }.reference_cells(&[1.0, 4.0, 2.0, 3.0]),
@@ -642,7 +629,6 @@ mod tests {
 
     /// Past a row shorter than `k`, a top-k writes `-inf`.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_top_k_past_a_short_row_writes_the_lowest_value() {
         assert_eq!(
             ReduceOperation::TopK { k: 3 }.reference_cells(&[2.0]),
@@ -652,7 +638,6 @@ mod tests {
 
     /// Past a row shorter than `k`, an arg top-k writes `u32::MAX`.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_top_k_past_a_short_row_writes_the_largest_index() {
         assert_eq!(
             ReduceOperation::ArgTopK { k: 2 }.reference_cells(&[2.0]),
@@ -663,7 +648,6 @@ mod tests {
     /// A max of an empty row has no value to keep: its documented panic.
     #[test]
     #[should_panic]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_of_an_empty_row_panics() {
         ReduceOperation::Max.reference_cells(&[]);
     }

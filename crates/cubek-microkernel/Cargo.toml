@@ -18,9 +18,11 @@ std = ["cubecl/std", "cubek-std/std"]
 
 # A family's microkernels, each usable without the next one's.
 matmul = []
-attention = ["matmul"]
+attention = ["matmul", "split-keys-merge"]
 attention-backward = ["attention"]
 random = []
+# How the cubes of a split-keys attention merge their partial rows.
+split-keys-merge = []
 reduce = []
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
@@ -41,7 +43,5 @@ half = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]
-# Enable the reduce reference for tests without publishing a versioned self-dependency.
-cubek-microkernel = { path = ".", default-features = false, features = ["cpu-reference"] }
 cubek-test-utils = { workspace = true }
 half = { workspace = true }
