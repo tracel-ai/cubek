@@ -30,18 +30,22 @@ pub struct CubeStagedMatmulResolved {
     /// What each plane runs on its tile of a stage.
     #[cube(comptime)]
     plane: PlaneFragmentMatmulMicrokernel,
+    /// How its planes reach its output once the walk ends.
     #[cube(comptime)]
     drain: CubeStagedDrain,
+    /// Planes set aside to fill its stages, beside the ones that contract.
     #[cube(comptime)]
     filling_planes: usize,
     /// Stages in flight while its planes contract one, that one included.
     #[cube(comptime)]
     pipelining: Pipelining,
+    /// The window each plane's fragments bounce through as its sum drains.
     #[cube(comptime)]
     scratch: Scratch,
     /// The inputs its stages hold, the other read where it lies.
     #[cube(comptime)]
     staged: StagedOperands,
+    /// Who stores its box of the output.
     #[cube(comptime)]
     store: CubeStagedStore,
     /// How the planes read each operand: as bound, or dequantized at the element they contract,
@@ -102,17 +106,7 @@ impl CubeStagedMatmulResolved {
         cube: &Region,
         #[comptime] storage: StageStorage,
     ) {
-        let walk = comptime!(CubeStagedMatmulResolved {
-            plane: self.plane,
-            drain: self.drain,
-            filling_planes: self.filling_planes,
-            pipelining: self.pipelining,
-            scratch: self.scratch,
-            staged: self.staged,
-            store: self.store,
-            reads: self.reads,
-            room: self.room,
-        });
+        let walk = self.decisions();
         CubeStagedMatmulResolved::matmul_box::<EA, D>(run, a, b, dest, cube, walk, storage)
     }
 
@@ -135,7 +129,16 @@ impl CubeStagedMatmulResolved {
         b: &Tile,
         #[comptime] storage: StageStorage,
     ) {
-        let walk = comptime!(CubeStagedMatmulResolved {
+        let walk = self.decisions();
+        CubeStagedMatmulResolved::sum_walk(run, sum, a, b, walk, storage)
+    }
+}
+
+#[cube]
+impl CubeStagedMatmulResolved {
+    /// The decisions it was compiled with, as one value known before its kernel compiles.
+    fn decisions(&self) -> comptime_type!(CubeStagedMatmulResolved) {
+        comptime!(CubeStagedMatmulResolved {
             plane: self.plane,
             drain: self.drain,
             filling_planes: self.filling_planes,
@@ -145,17 +148,13 @@ impl CubeStagedMatmulResolved {
             store: self.store,
             reads: self.reads,
             room: self.room,
-        });
-        CubeStagedMatmulResolved::sum_walk(run, sum, a, b, walk, storage)
+        })
     }
-}
 
-#[cube]
-impl CubeStagedMatmulResolved {
     /// A zeroed sum over `over`'s box, its planes reading `a` and `b` as `walk` says: opened on
     /// the factor the instruction's rows lie along first, which fills its `A`, in the instruction
     /// the tile layer picks for them.
-    pub(crate) fn open_sum<EA: Numeric>(
+    fn open_sum<EA: Numeric>(
         over: &Tile,
         a: &Tile,
         b: &Tile,
@@ -173,7 +172,7 @@ impl CubeStagedMatmulResolved {
     /// `input` as the walk's stages hold it: as it lies, its scales kept beside its values, where
     /// the fill copies the inputs as stored and the planes decode them as they load; as it is
     /// where the fill decodes it. A float input carries no scales and stages as before.
-    pub(crate) fn as_staged(input: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
+    fn as_staged(input: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
         if walk.decoded().is_none() {
             input.scales_kept_beside()
         } else {
@@ -184,7 +183,7 @@ impl CubeStagedMatmulResolved {
     /// `sum`, walked, bouncing its fragments through the scratch `walk` holds as it drains. The
     /// scratch is opened once the walk has freed its stages, past a cube barrier, so it takes
     /// their bytes rather than its own.
-    pub(crate) fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
+    fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
         if walk.scratch != Scratch::None {
             sync_cube();
         }
@@ -202,7 +201,7 @@ impl CubeStagedMatmulResolved {
         over: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
-    ) -> PlanesSum {
+    ) -> PlanesSumDrainer {
         if walk.filling_planes == 0 {
             Self::every_plane_fills::<EA>(run, a, b, over, walk, storage)
         } else {
@@ -219,7 +218,24 @@ impl CubeStagedMatmulResolved {
         over: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
-    ) -> PlanesSum {
+    ) -> PlanesSumDrainer {
+        PlanesSumDrainer {
+            sum: Self::scaled_sum::<EA>(run, a, b, over, walk, storage),
+            role: Role::new_Compute(),
+        }
+    }
+
+    /// The sum of `a · b` over `run`, opened over `over` and walked with every plane filling, its
+    /// fragments ready to drain and the inputs' outermost scales riding it: the inputs factored
+    /// and staged as the walk holds them ([`as_staged`](Self::as_staged)).
+    pub(crate) fn scaled_sum<EA: Numeric>(
+        run: Walk,
+        a: &Tile,
+        b: &Tile,
+        over: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+        #[comptime] storage: StageStorage,
+    ) -> Tile {
         let (a, a_scale) = a.factor();
         let (b, b_scale) = b.factor();
         let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
@@ -227,10 +243,7 @@ impl CubeStagedMatmulResolved {
 
         Self::sum_walk(run, &sum, &a, &b, walk, storage);
 
-        PlanesSum {
-            sum: Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale),
-            role: Role::new_Compute(),
-        }
+        Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale)
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, planes set aside to fill the stages:
@@ -252,7 +265,7 @@ impl CubeStagedMatmulResolved {
         over: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
-    ) -> PlanesSum {
+    ) -> PlanesSumDrainer {
         let (a, a_scale) = a.factor();
         let (b, b_scale) = b.factor();
         let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
@@ -270,61 +283,125 @@ impl CubeStagedMatmulResolved {
             walk.decoded(),
         );
 
-        // Both sets drive the same ring, so both count its laps alike: a stage a slot a lap, the
-        // last lap short wherever the walk ends. Beside filling planes every stage in flight
-        // waits in a slot of its own.
-        let ring = stages.ring();
-        let depth = comptime!(ring.slot_count);
-        let total = run.total();
-        let laps = total.div_ceil(depth);
-
         match stages.role() {
-            Role::Fill => {
-                for lap in 0..laps {
-                    #[unroll]
-                    for slot in 0..depth {
-                        let index = lap * depth + slot;
-                        if index < total {
-                            stages.fill(slot, &run.region(index));
-                        }
-                    }
-                }
-            }
-            Role::Compute => {
-                let instruction = sum.sum_instruction();
-                if comptime!(instruction == Instruction::Wgmma) {
-                    let issue = PlaneGroupStages {
-                        sum: sum.clone(),
-                        walk,
-                    };
-
-                    stages.consume_async::<PlaneGroupStages>(&run, &issue);
-                } else {
-                    for lap in 0..laps {
-                        #[unroll]
-                        for slot in 0..depth {
-                            let index = lap * depth + slot;
-                            if index < total {
-                                let stage = run.region(index);
-                                let sum_stage = sum.at(&stage);
-                                stages.consume(slot, &stage, |a_stage, b_stage| {
-                                    Self::contract_stage(
-                                        &stage, &sum_stage, a_stage, b_stage, walk,
-                                    );
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+            Role::Fill => Self::fill_laps(&run, &mut stages),
+            Role::Compute => Self::contract_laps(&run, &mut stages, &sum, walk),
         }
 
         Self::free_ring_for_box(&stages, walk);
 
-        PlanesSum {
+        PlanesSumDrainer {
             sum: sum.mul(&a_scale).mul(&b_scale),
             role: stages.role(),
         }
+    }
+
+    /// A filling plane's walk of the ring: each slot filled a lap ahead of its read. Both sets
+    /// drive the same ring, so both count its laps alike: a stage a slot a lap, the last lap short
+    /// wherever the walk ends. Beside filling planes every stage in flight waits in a slot of its
+    /// own.
+    fn fill_laps(run: &Walk, stages: &mut Stages<OperandPair>) {
+        let ring = stages.ring();
+        let depth = comptime!(ring.slot_count);
+        let total = run.total();
+        for lap in 0..total.div_ceil(depth) {
+            #[unroll]
+            for slot in 0..depth {
+                Self::fill_slot(run, stages, lap * depth + slot, total, slot);
+            }
+        }
+    }
+
+    /// Stage `index` of `total` filled into `slot`, where the walk reaches it.
+    fn fill_slot(
+        run: &Walk,
+        stages: &mut Stages<OperandPair>,
+        index: usize,
+        total: usize,
+        #[comptime] slot: usize,
+    ) {
+        if index < total {
+            stages.fill(slot, &run.region(index));
+        }
+    }
+
+    /// A contracting plane's walk of the ring: a plane group MMA issues each stage and the ring
+    /// frees it once the reads it issued complete ([`Stages::consume_async`]); any other
+    /// instruction contracts the slots in the laps the filling planes fill them in.
+    fn contract_laps(
+        run: &Walk,
+        stages: &mut Stages<OperandPair>,
+        sum: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        let instruction = sum.sum_instruction();
+        if comptime!(instruction == Instruction::Wgmma) {
+            Self::issue_stages(run, stages, sum, walk)
+        } else {
+            Self::consume_laps(run, stages, sum, walk)
+        }
+    }
+
+    /// Every stage of the ring issued as a plane group's MMAs into `sum`.
+    fn issue_stages(
+        run: &Walk,
+        stages: &mut Stages<OperandPair>,
+        sum: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        let issue = PlaneGroupAsyncStage {
+            sum: sum.clone(),
+            walk,
+        };
+        stages.consume_async::<PlaneGroupAsyncStage>(run, &issue);
+    }
+
+    /// Every slot of the ring contracted into `sum` in turn, lap by lap as
+    /// [`fill_laps`](Self::fill_laps) fills them.
+    fn consume_laps(
+        run: &Walk,
+        stages: &mut Stages<OperandPair>,
+        sum: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        let ring = stages.ring();
+        let depth = comptime!(ring.slot_count);
+        let total = run.total();
+        for lap in 0..total.div_ceil(depth) {
+            #[unroll]
+            for slot in 0..depth {
+                Self::consume_slot(run, stages, sum, lap * depth + slot, total, slot, walk);
+            }
+        }
+    }
+
+    /// Stage `index` of `total` contracted out of `slot` into `sum`, where the walk reaches it.
+    fn consume_slot(
+        run: &Walk,
+        stages: &mut Stages<OperandPair>,
+        sum: &Tile,
+        index: usize,
+        total: usize,
+        #[comptime] slot: usize,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        if index < total {
+            Self::contract_slot(&run.region(index), stages, sum, slot, walk);
+        }
+    }
+
+    /// The stage at `stage`, waiting in `slot`, contracted into `sum`'s window of it.
+    fn contract_slot(
+        stage: &Region,
+        stages: &mut Stages<OperandPair>,
+        sum: &Tile,
+        #[comptime] slot: usize,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        let sum_stage = sum.at(stage);
+        stages.consume(slot, stage, |a_stage, b_stage| {
+            Self::contract_stage(stage, &sum_stage, a_stage, b_stage, walk);
+        });
     }
 
     /// Under the TMA store, the ring freed and the cube met on a barrier, so the box declared next
@@ -340,7 +417,9 @@ impl CubeStagedMatmulResolved {
     /// `c = a · b` over `run`, its `planes` along `along` each contracting their slice of every
     /// step: every plane fills the stages, and once the walk has freed them each plane replaces
     /// its own slot in shared memory, opened in the stages' bytes, with its partial. The cube
-    /// adds the slots as it hands their sum to `dest` at `cube`.
+    /// adds the slots as it hands their sum to `dest` at `cube`, storing the box by its fragments:
+    /// resolving declines a box the TMA engine stores beside planes split along `K`
+    /// ([`CubeStagedBoxDecline::SplitAlongK`](crate::matmul::cube::CubeStagedBoxDecline::SplitAlongK)).
     #[allow(clippy::too_many_arguments)]
     fn merge_planes<EA: Numeric, D: ServedDestination>(
         run: Walk,
@@ -355,12 +434,12 @@ impl CubeStagedMatmulResolved {
     ) {
         let c = dest.tile().at(cube);
         let stage = run.region(0);
-        let sum = Self::every_plane_fills::<EA>(run, a, b, &c, walk, storage);
+        let sum = Self::scaled_sum::<EA>(run, a, b, &c, walk, storage);
         let accumulator = c.smem_slots_accumulation::<EA>(planes.get());
         // A unit lies in one plane of the stage, whose place along the split is its slot among
         // the writers.
         for plane in stage {
-            accumulator.drain(&sum.sum, plane.coord(along));
+            accumulator.drain(&sum, plane.coord(along));
         }
         accumulator.source().consumed_by::<D>(dest, cube);
     }
@@ -397,7 +476,7 @@ impl CubeStagedMatmulResolved {
         let c = dest.tile().at(cube);
         let sum = Self::sum_planes::<EA>(run, a, b, &c, walk, storage);
         let staged = c.smem_box();
-        sum.drained_into(&staged);
+        sum.drain_into(&staged);
         staged.consumed_by::<D>(dest, cube);
     }
 
@@ -411,7 +490,7 @@ impl CubeStagedMatmulResolved {
         #[comptime] storage: StageStorage,
     ) {
         let staged = dest.tile().at(cube).smem_box();
-        Self::sum_planes::<EA>(run, a, b, &staged, walk, storage).drained_into(&staged);
+        Self::sum_planes::<EA>(run, a, b, &staged, walk, storage).drain_into(&staged);
         staged.consumed_by::<D>(dest, cube);
     }
 
@@ -451,20 +530,17 @@ impl CubeStagedMatmulResolved {
     ) {
         let c = dest.tile().at(cube);
 
-        match (walk.drain, walk.store) {
-            (CubeStagedDrain::EachPlane, CubeStagedStore::Fragments) => {
-                Self::sum_planes::<EA>(run, a, b, &c, walk, storage).consumed_by::<D>(dest, cube);
-            }
-            (CubeStagedDrain::EachPlane, CubeStagedStore::Tma) => {
-                Self::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage);
-            }
-            (CubeStagedDrain::Merged { along, planes }, CubeStagedStore::Fragments) => {
-                Self::merge_planes::<EA, D>(run, a, b, dest, cube, along, planes, walk, storage);
-            }
-            (CubeStagedDrain::Merged { .. }, CubeStagedStore::Tma) => {
-                comptime!(panic!(
-                    "a resolved cube merging its planes along K stores by its fragments"
-                ));
+        match walk.drain {
+            CubeStagedDrain::EachPlane => match walk.store {
+                CubeStagedStore::Fragments => {
+                    Self::sum_planes::<EA>(run, a, b, &c, walk, storage).drain_to::<D>(dest, cube)
+                }
+                CubeStagedStore::Tma => {
+                    Self::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage)
+                }
+            },
+            CubeStagedDrain::Merged { along, planes } => {
+                Self::merge_planes::<EA, D>(run, a, b, dest, cube, along, planes, walk, storage)
             }
         }
     }
@@ -613,14 +689,14 @@ impl StepContractor for CubeStagedStepContractor {
         let unstaged = comptime!(self.walk.unstaged_side());
         let mut sum = step.sum.clone();
         match unstaged {
-            Side::Lhs => {
-                let rhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs);
-                sum.mma(held, &rhs)
-            }
-            Side::Rhs => {
-                let lhs = step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs);
-                sum.mma(&lhs, held)
-            }
+            Side::Lhs => sum.mma(
+                held,
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs),
+            ),
+            Side::Rhs => sum.mma(
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs),
+                held,
+            ),
         }
     }
 }
@@ -629,14 +705,14 @@ impl StepContractor for CubeStagedStepContractor {
 /// group's MMAs of the stage into `sum`, whose completion frees the stage once they are done with
 /// it ([`Stages::consume_async`]).
 #[derive(CubeType)]
-struct PlaneGroupStages {
+struct PlaneGroupAsyncStage {
     sum: Tile,
     #[cube(comptime)]
     walk: CubeStagedMatmulResolved,
 }
 
 #[cube]
-impl AsyncStage for PlaneGroupStages {
+impl AsyncStage for PlaneGroupAsyncStage {
     fn issue(&self, region: &Region, lhs: &Tile, rhs: &Tile) -> Pending<()> {
         let sum_stage = self.sum.at(region);
         CubeStagedMatmulResolved::contract_stage(region, &sum_stage, lhs, rhs, self.walk);
@@ -648,29 +724,33 @@ impl AsyncStage for PlaneGroupStages {
     }
 }
 
-/// A cube's finished sum, its scales riding it, and whether this plane holds a share of it.
+/// What drains a cube's finished sum, its scales riding it: a plane that contracted drains its
+/// share, and a plane set aside to fill holds none.
 #[derive(CubeType)]
-struct PlanesSum {
+struct PlanesSumDrainer {
     sum: Tile,
     role: Role,
 }
 
-impl core::fmt::Debug for PlanesSum {
+impl core::fmt::Debug for PlanesSumDrainer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PlanesSum").finish_non_exhaustive()
+        f.debug_struct("PlanesSumDrainer").finish_non_exhaustive()
     }
 }
 
 #[cube]
-impl PlanesSum {
-    fn drained_into(self, into: &Tile) {
+impl PlanesSumDrainer {
+    /// The sum drained into the box `into`, this plane's share of it where it holds one.
+    fn drain_into(self, into: &Tile) {
         match self.role {
             Role::Compute => self.sum.drained_into(into),
             Role::Fill => {}
         }
     }
 
-    fn consumed_by<D: ServedDestination>(self, dest: &D, cube: &Region) {
+    /// The sum handed to `dest` at `cube`, which every plane opens and closes, this plane's share
+    /// consumed where it holds one.
+    fn drain_to<D: ServedDestination>(self, dest: &D, cube: &Region) {
         let mut opened = dest.open(cube, &self.sum);
         match self.role {
             Role::Compute => opened.consume(cube, &self.sum),

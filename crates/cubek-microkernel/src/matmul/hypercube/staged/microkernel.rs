@@ -41,19 +41,7 @@ impl HypercubeStagedMatmulResolved {
     ) {
         let walk = comptime!(self.cube);
         let slot = merge.tile();
-        let (a, a_scale) = a.factor();
-        let (b, b_scale) = b.factor();
-        let (a, b) = (
-            CubeStagedMatmulResolved::as_staged(&a, walk),
-            CubeStagedMatmulResolved::as_staged(&b, walk),
-        );
-
-        let sum = CubeStagedMatmulResolved::open_sum::<EA>(&slot, &a, &b, walk);
-        walk.runtime().matmul_sum(run, &sum, &a, &b, storage);
-
-        let sum = CubeStagedMatmulResolved::drain_sum(sum, walk)
-            .mul(&a_scale)
-            .mul(&b_scale);
+        let sum = CubeStagedMatmulResolved::scaled_sum::<EA>(run, a, b, &slot, walk, storage);
         merge.hand_on::<D>(&sum, dest);
         sync_cube();
     }
