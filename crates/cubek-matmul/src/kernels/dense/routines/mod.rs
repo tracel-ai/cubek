@@ -11,6 +11,8 @@ mod composition;
 #[cfg(test)]
 mod estimates;
 #[cfg(test)]
+mod packed_alignment;
+#[cfg(test)]
 mod tests;
 
 pub use cube::*;

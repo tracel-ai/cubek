@@ -986,8 +986,12 @@ const _: () = assert!(
 impl MatmulKey {
     const MAX_M_BUCKET_COUNT: usize = 8192;
     const MAX_BATCH_BUCKET_COUNT: usize = 64;
-    const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
-    const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
+    /// Divisibility ceiling along `k` for packed products, covering every packed routine's stage
+    /// depth, block-scale grouping, and plane/cube shuffle unit distribution.
+    pub(crate) const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
+    /// Divisibility ceiling along `n` for packed products, covering every packed routine's read
+    /// width, paired-role stage columns, and plane shuffle column grouping.
+    pub(crate) const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
     /// Maximum streamed rows (`m * batches`) whose exact product is preserved so the few-rows
     /// admission boundaries ([`FLOAT_FEW_ROWS`], [`QUANTIZED_FEW_ROWS`]) never cross when
     /// anchoring `m` and `batches`: the larger of the two.
