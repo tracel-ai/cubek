@@ -465,10 +465,9 @@ mod tests {
     }
 
     /// Block scales along the row are a packed store, its scales as many a word as their width
-    /// fits, under one scale over the whole tensor or none; a second level over less than the
-    /// tensor, a block across the rows, or a row of a part-word of scales is not.
+    /// fits, under one scale over the whole tensor or none.
     #[test]
-    fn a_packed_store_is_block_scales_along_the_row_in_whole_words() {
+    fn a_packed_store_is_block_scales_along_the_row() {
         let mxfp8 = scheme(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
         assert_eq!(
             RowStore::packed(&mxfp8, 2560),
@@ -485,8 +484,6 @@ mod tests {
                 scales_per_word: NonZeroUsize::MIN
             })
         );
-        // Three blocks of 8-bit scales are part of a word.
-        assert_eq!(RowStore::packed(&mxfp8, 96), Err(PACKED_STORE_UNSERVED));
         let nvfp4 = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(0)).with_levels([
             BlockScale::per_block([16], ScaleDtype::UE4M3),
             BlockScale::per_tensor(ScaleDtype::F32),
@@ -498,15 +495,58 @@ mod tests {
                 scales_per_word: NonZeroUsize::new(4).unwrap()
             })
         );
+    }
+
+    /// A row of part of a word of scales is no packed store: three blocks of 8-bit scales.
+    #[test]
+    fn a_row_of_a_part_word_of_scales_is_no_packed_store() {
+        let mxfp8 = scheme(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
+        assert_eq!(RowStore::packed(&mxfp8, 96), Err(PACKED_STORE_UNSERVED));
+    }
+
+    /// A second level over less than the whole tensor is no packed store.
+    #[test]
+    fn a_second_level_short_of_the_tensor_is_no_packed_store() {
         assert_eq!(
             RowStore::packed(&QuantScheme::mxfp4_row_factored(), 2560),
             Err(PACKED_STORE_UNSERVED)
         );
+    }
+
+    /// A block across the rows is no packed store.
+    #[test]
+    fn a_block_across_the_rows_is_no_packed_store() {
         let across = QuantScheme::default()
             .with_value(QuantValue::E4M3)
             .with_levels([BlockScale::per_block([32, 32], ScaleDtype::UE8M0)])
             .with_store(QuantStore::PackedU32(0));
         assert_eq!(RowStore::packed(&across, 2560), Err(PACKED_STORE_UNSERVED));
+    }
+
+    /// A scheme of no level, or of a third, is no packed store.
+    #[test]
+    fn a_scheme_of_no_level_or_three_is_no_packed_store() {
+        let none = QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_levels([])
+            .with_store(QuantStore::PackedU32(0));
+        assert_eq!(RowStore::packed(&none, 2560), Err(PACKED_STORE_UNSERVED));
+        let three = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(0)).with_levels([
+            BlockScale::per_block([16], ScaleDtype::UE4M3),
+            BlockScale::per_block([64], ScaleDtype::UE8M0),
+            BlockScale::per_tensor(ScaleDtype::F32),
+        ]);
+        assert_eq!(RowStore::packed(&three, 2560), Err(PACKED_STORE_UNSERVED));
+    }
+
+    /// A scale a value is no packed store: a block of one value has no run to share a scale.
+    #[test]
+    fn a_scale_a_value_is_no_packed_store() {
+        let per_value = scheme(QuantValue::E4M3, 1, ScaleDtype::UE8M0);
+        assert_eq!(
+            RowStore::packed(&per_value, 2560),
+            Err(PACKED_STORE_UNSERVED)
+        );
     }
 
     /// A packed store states its rows over the dimensions a packed lhs binds over, the row split

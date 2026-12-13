@@ -301,4 +301,23 @@ mod tests {
         let per_group = 4096 * 2 + blueprint.microkernel.shared_memory();
         assert_eq!(grid.planes().count, hw.shared_memory_budget() / per_group);
     }
+
+    /// A packed store's encoding meets through plane instructions, so on a device without them the
+    /// groups decline it, though they run a plain store there.
+    #[test]
+    fn an_encoding_store_needs_plane_instructions() {
+        use cubek_microkernel::row_store::RowStore;
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let problem = RmsNormRoutineProblem::dense(512, 4096, F16).stored(store);
+        let declined = CubeGroupsRmsNormRoutine::prepare(
+            &devices::wgpu_no_subgroups(),
+            &problem,
+            &CubeGroupsRmsNormRoutineSettings::DEFAULT,
+        )
+        .err();
+        assert_eq!(declined, Some(Decline::PlanesUnavailable));
+    }
 }

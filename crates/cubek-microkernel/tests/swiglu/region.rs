@@ -191,20 +191,14 @@ fn overhanging_sentinel_data(
     data
 }
 
-/// Multi-cube `swiglu_with_amax` in `f32` excludes out-of-bounds sentinels past
-/// `[0..valid_rows, 0..valid_cols)`.
+/// Multi-cube `swiglu_with_amax` excludes out-of-bounds sentinels past
+/// `[0..valid_rows, 0..valid_cols)`, in `f32` and in `f16`, whose magnitudes widen to `f32`
+/// before the plane reduction.
 #[test]
-fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f32() {
-    let data = overhanging_sentinel_data(32, 32, 21, 24);
-    assert_swiglu_with_amax(F32, data, 21, 24);
-}
-
-/// Multi-cube `swiglu_with_amax` in `f16` widens magnitudes to `f32` before plane reduction
-/// and excludes out-of-bounds sentinels.
-#[test]
-fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f16() {
-    let data = overhanging_sentinel_data(32, 32, 21, 24);
-    assert_swiglu_with_amax(F16, data, 21, 24);
+fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
+    for element in [F32, F16] {
+        assert_swiglu_with_amax(element, overhanging_sentinel_data(32, 32, 21, 24), 21, 24);
+    }
 }
 
 /// Multi-cube `swiglu_with_amax` leaves `amax[0]` at `0.0` on an all-zero box.

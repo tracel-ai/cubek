@@ -370,6 +370,25 @@ mod tests {
         }
     }
 
+    /// A packed store's encoding meets through plane instructions, so on a device without them the
+    /// gate declines it, though it runs a plain store there.
+    #[test]
+    fn an_encoding_store_needs_plane_instructions() {
+        use cubek_microkernel::row_store::RowStore;
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let problem = SwigluRoutineProblem::dense(1, 8192, F32).stored(store);
+        let declined = CubeSwigluRoutine::prepare(
+            &devices::wgpu_no_subgroups(),
+            &problem,
+            &CubeSwigluRoutineSettings::DEFAULT,
+        )
+        .err();
+        assert_eq!(declined, Some(Decline::PlanesUnavailable));
+    }
+
     /// A decode step's `d_ff`, a prompt's rows, a prime half that binds one element at a time, a
     /// half one line past a power of two, a prime half longer than a group unrolls, and more rows
     /// than a grid's `x` holds cubes on wgpu and CUDA.

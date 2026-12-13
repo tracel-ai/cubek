@@ -213,4 +213,22 @@ mod tests {
             PlaneRmsNormRoutine::prepare(&hw, &long, &PlaneRmsNormRoutineSettings::DEFAULT);
         assert!(prepared.is_ok(), "{prepared:?}");
     }
+
+    /// A store that encodes its rows needs a cube to encode its stage, so the plane declines it,
+    /// even on a device its plane runs on.
+    #[test]
+    fn an_encoding_store_needs_a_cube() {
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let problem = RmsNormRoutineProblem::dense(1, 2560, F16).stored(store);
+        let declined = PlaneRmsNormRoutine::prepare(
+            &devices::strix_halo(),
+            &problem,
+            &PlaneRmsNormRoutineSettings::DEFAULT,
+        )
+        .err();
+        assert_eq!(declined, Some(ENCODED_STORE_NEEDS_A_CUBE));
+    }
 }
