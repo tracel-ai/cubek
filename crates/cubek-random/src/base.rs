@@ -39,7 +39,7 @@ pub(crate) fn random<D: Distribution>(
     }
     let seeds: [u32; 4] = StdRng::seed_from_u64(seed).random();
     let hw = Hardware::from_client(client);
-    let tensor = RandomTensor::new(client, output, element, D::LINES_PER_DRAW);
+    let tensor = RandomTensor::<D>::new(client, output, element);
     select(strategy, &hw).launch::<D>(
         &hw,
         &tensor,
@@ -58,6 +58,7 @@ mod tests {
         assert_normal_respects_68_95_99_rule, assert_wald_wolfowitz_runs_test,
         random_bernoulli_with_strategy, random_normal_with_strategy, random_uniform_with_strategy,
     };
+    use cubek_microkernel::random::Uniform;
     use cubek_std::UnitDispatch;
     use cubek_std::routine::Routine;
 
@@ -155,11 +156,10 @@ mod tests {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
         let shape = vec![100_003];
-        let tensor = RandomTensor::new(
+        let tensor = RandomTensor::<Uniform>::new(
             &client,
             TensorHandle::empty(&client, shape.clone(), f32::elem_type_native()).binding(),
             f32::elem_type_native(),
-            1,
         );
         let (plane, _) = PlaneRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();
         let (unit, _) = UnitRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();

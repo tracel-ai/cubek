@@ -39,7 +39,7 @@ impl RandomKernel {
     pub fn launch<D: Distribution>(
         &self,
         hw: &Hardware,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
     ) -> Result<(), Decline> {

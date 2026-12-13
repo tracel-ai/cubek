@@ -121,9 +121,9 @@ impl Routine for UnitRandomRoutine {
 }
 
 impl RandomRoutine for UnitRandomRoutine {
-    fn bind(
+    fn bind<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         blueprint: &UnitRandomRoutineBlueprint,
         grid: &Grid,
     ) -> Result<RandomBinding, Decline> {
@@ -132,7 +132,7 @@ impl RandomRoutine for UnitRandomRoutine {
 
     fn dispatch<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         binding: RandomBinding,
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,

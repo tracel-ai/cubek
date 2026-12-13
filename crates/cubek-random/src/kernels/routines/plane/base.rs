@@ -139,9 +139,9 @@ impl Routine for PlaneRandomRoutine {
 }
 
 impl RandomRoutine for PlaneRandomRoutine {
-    fn bind(
+    fn bind<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         blueprint: &PlaneRandomRoutineBlueprint,
         grid: &Grid,
     ) -> Result<RandomBinding, Decline> {
@@ -150,7 +150,7 @@ impl RandomRoutine for PlaneRandomRoutine {
 
     fn dispatch<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         binding: RandomBinding,
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
