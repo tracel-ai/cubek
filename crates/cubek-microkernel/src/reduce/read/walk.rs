@@ -39,6 +39,7 @@ impl UnitWalkReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Its item's lines run across the reduced dimension, each lane its own row's.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         region: &Region,

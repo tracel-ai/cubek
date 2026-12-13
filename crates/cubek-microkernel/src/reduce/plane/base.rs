@@ -48,7 +48,7 @@ impl PlaneShuffleReduceMicrokernel {
                 rows.div_ceil(width),
                 self.lanes,
             )
-            .columns,
+            .column_count,
             ..self
         }
     }
@@ -63,8 +63,8 @@ impl PlaneShuffleReduceMicrokernel {
     /// of which the plane walks.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
         RowColumns {
-            lanes: self.lanes,
-            columns: self.lines_across,
+            lane_count: self.lanes,
+            column_count: self.lines_across,
         }
         .plane_levels(owner)
     }

@@ -52,7 +52,8 @@ impl CubeStagedReduceMicrokernel {
     /// Where its Assumption is broken.
     pub fn across_rows(self, hw: &Hardware, width: usize, rows: usize) -> Self {
         let mut lines_across =
-            RowColumns::across(hw, &self.item, width, rows.div_ceil(width), self.lanes).columns;
+            RowColumns::across(hw, &self.item, width, rows.div_ceil(width), self.lanes)
+                .column_count;
         let budget = hw.shared_memory_budget();
         while lines_across > 1 && self.item.staged_bytes(self.planes * lines_across, width) > budget
         {
@@ -74,24 +75,13 @@ impl CubeStagedReduceMicrokernel {
     /// across them and in turns along the reduced dimension, the planes after one another along
     /// it, every step of which the cube walks.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        RowColumns {
-            lanes: self.lanes,
-            columns: self.lines_across,
-        }
-        .cube_levels(owner, self.planes)
+        self.row_columns().cube_levels(owner, self.planes)
     }
 
-    /// The units its levels make a plane of the launch: the whole cube where they state no
-    /// plane, its planes' lanes where they split the units into planes.
+    /// The units its levels make a plane of the launch: the whole cube where they state no plane,
+    /// one line of rows across, and a plane's lanes where they split the units into planes.
     pub fn launch_plane_width(&self) -> usize {
-        match self.lines_across {
-            1 => self.units(),
-            _ => self.lanes,
-        }
-    }
-
-    pub fn item(&self) -> ReduceWorkItem {
-        self.item
+        self.row_columns().launch_plane_width(self.planes)
     }
 
     pub fn lanes(&self) -> usize {
@@ -118,8 +108,9 @@ impl CubeStagedReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - Each plane of the cube that runs it is [`lanes`](CubeStagedReduceMicrokernel::lanes)
-    ///   wide, the width the device commits to, and that width is a power of two.
+    /// - The cube that runs it holds the planes it was built with, each
+    ///   [`lanes`](CubeStagedReduceMicrokernel::lanes) wide, the width the device commits to, and
+    ///   that width is a power of two.
     /// - Its shared memory at the launch's width
     ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
     ///   device's budget.
@@ -256,8 +247,7 @@ impl Microkernel for CubeStagedReduceMicrokernel {
         vectorization.require(self.item.requirement());
     }
 
-    /// Each unit holds its carrier and one line, a lower bound; the cube a slot of the carrier a
-    /// plane.
+    /// Each unit holds its carrier and one line, a lower bound.
     fn estimate(
         &self,
         _item: &ReduceWorkItem,
@@ -303,6 +293,16 @@ fn cube_staged_reduce_microkernel<
         ))
         .runtime()
         .reduce::<In, Acc, Out, Idx, N, C>(cube, input, out, indices),
+    }
+}
+
+impl CubeStagedReduceMicrokernel {
+    /// The lines of rows its planes lie across.
+    fn row_columns(&self) -> RowColumns {
+        RowColumns {
+            lane_count: self.lanes,
+            column_count: self.lines_across,
+        }
     }
 }
 

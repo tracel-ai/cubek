@@ -5,12 +5,14 @@ use crate::reduce::{BATCH, REDUCED, ReduceWorkItem};
 use cubecl::tile::{Dimension, Levels};
 use cubek_std::Hardware;
 
-/// The lines of rows, `columns` of them side by side, that a plane of `lanes` units lies across,
-/// a column of units a line, each column's units taking the reduced dimension in turns.
+/// The lines of rows a plane's units lie across side by side, a column of units a line, each
+/// column's units taking the reduced dimension in turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowColumns {
-    pub lanes: usize,
-    pub columns: usize,
+    /// Units of the plane.
+    pub lane_count: usize,
+    /// Lines of rows the plane lies across.
+    pub column_count: usize,
 }
 
 impl RowColumns {
@@ -32,7 +34,10 @@ impl RowColumns {
         lanes: usize,
     ) -> Self {
         if item.lines_along == REDUCED {
-            return Self { lanes, columns: 1 };
+            return Self {
+                lane_count: lanes,
+                column_count: 1,
+            };
         }
         let line_bytes = width * item.input.size();
         let filling = (hw.transaction_bytes() / line_bytes)
@@ -40,20 +45,32 @@ impl RowColumns {
             .min(row_lines)
             .max(1);
         Self {
-            lanes,
-            columns: 1 << filling.ilog2(),
+            lane_count: lanes,
+            column_count: 1 << filling.ilog2(),
         }
     }
 
-    /// Whether the lanes lie across the columns, a run of lane bits a column.
+    /// Whether the plane's units lie across its columns, a run of lane bits a column.
     pub const fn spreads(&self) -> bool {
-        self.lanes.is_power_of_two() && self.columns.is_power_of_two() && self.columns <= self.lanes
+        self.lane_count.is_power_of_two()
+            && self.column_count.is_power_of_two()
+            && self.column_count <= self.lane_count
+    }
+
+    /// The units a plane of the launch holds, a cube of `planes` such planes: the whole cube where
+    /// its levels ([`cube_levels`](Self::cube_levels)) state no plane, one line across, and a
+    /// plane's units where they split the cube into planes.
+    pub fn launch_plane_width(&self, planes: usize) -> usize {
+        match self.column_count {
+            1 => self.lane_count * planes,
+            _ => self.lane_count,
+        }
     }
 
     /// The levels of a plane that lie across boxes of rows `owner` side by side: the one box, read
     /// flat, or a column of units a box ([`plane_columns`](Self::plane_columns)).
     pub fn plane_levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        match self.columns {
+        match self.column_count {
             1 => Levels::leaf(owner),
             _ => self.plane_columns(owner),
         }
@@ -69,7 +86,7 @@ impl RowColumns {
     /// side: the one box, read flat by all of its units, or a column of each plane's units a box
     /// ([`cube_columns`](Self::cube_columns)).
     pub fn cube_levels(&self, owner: &[(Dimension, usize)], planes: usize) -> Levels {
-        match self.columns {
+        match self.column_count {
             1 => Levels::leaf(owner),
             _ => self.cube_columns(owner, planes),
         }
@@ -90,7 +107,10 @@ impl RowColumns {
     fn units_across(&self, owner: &[(Dimension, usize)]) -> Levels {
         let mut leaf = owner.to_vec();
         leaf.push((REDUCED, 1));
-        Levels::leaf(&leaf).units(&[(BATCH, self.columns), (REDUCED, self.lanes / self.columns)])
+        Levels::leaf(&leaf).units(&[
+            (BATCH, self.column_count),
+            (REDUCED, self.lane_count / self.column_count),
+        ])
     }
 }
 
@@ -110,8 +130,8 @@ mod tests {
     fn a_column_a_lane_spreads_across() {
         assert!(
             RowColumns {
-                lanes: LANE_COUNT,
-                columns: LANE_COUNT
+                lane_count: LANE_COUNT,
+                column_count: LANE_COUNT
             }
             .spreads()
         );
@@ -121,8 +141,8 @@ mod tests {
     fn more_columns_than_lanes_do_not() {
         assert!(
             !RowColumns {
-                lanes: LANE_COUNT,
-                columns: 2 * LANE_COUNT
+                lane_count: LANE_COUNT,
+                column_count: 2 * LANE_COUNT
             }
             .spreads()
         );
@@ -133,8 +153,8 @@ mod tests {
     fn lanes_short_of_a_power_of_two_do_not() {
         assert!(
             !RowColumns {
-                lanes: 48,
-                columns: 4
+                lane_count: 48,
+                column_count: 4
             }
             .spreads()
         );
@@ -157,7 +177,7 @@ mod tests {
         let hw = devices::m2_pro();
         assert_eq!(
             RowColumns::across(&hw, &item(REDUCED), LINE_LANE_COUNT, LANE_COUNT, LANE_COUNT)
-                .columns,
+                .column_count,
             1
         );
     }
@@ -168,7 +188,8 @@ mod tests {
         let hw = devices::m2_pro();
         let line_bytes = LINE_LANE_COUNT * size_of::<f32>();
         assert_eq!(
-            RowColumns::across(&hw, &item(BATCH), LINE_LANE_COUNT, LANE_COUNT, LANE_COUNT).columns,
+            RowColumns::across(&hw, &item(BATCH), LINE_LANE_COUNT, LANE_COUNT, LANE_COUNT)
+                .column_count,
             hw.transaction_bytes() / line_bytes
         );
     }
@@ -177,7 +198,7 @@ mod tests {
     fn no_more_lines_than_there_are() {
         let hw = devices::m2_pro();
         assert_eq!(
-            RowColumns::across(&hw, &item(BATCH), LINE_LANE_COUNT, 1, LANE_COUNT).columns,
+            RowColumns::across(&hw, &item(BATCH), LINE_LANE_COUNT, 1, LANE_COUNT).column_count,
             1
         );
     }
@@ -186,7 +207,7 @@ mod tests {
     #[test]
     fn as_many_lines_as_a_power_of_two() {
         let hw = devices::m2_pro();
-        let lines = RowColumns::across(&hw, &item(BATCH), 1, 3, LANE_COUNT).columns;
+        let lines = RowColumns::across(&hw, &item(BATCH), 1, 3, LANE_COUNT).column_count;
         assert_eq!(lines, 2);
     }
 
@@ -199,8 +220,8 @@ mod tests {
             (REDUCED, COLUMN_LANE_COUNT),
         ]);
         let levels = RowColumns {
-            lanes: COLUMN_COUNT * COLUMN_LANE_COUNT,
-            columns: COLUMN_COUNT,
+            lane_count: COLUMN_COUNT * COLUMN_LANE_COUNT,
+            column_count: COLUMN_COUNT,
         }
         .units_across(&[(BATCH, LINE_LANE_COUNT)])
         .planes(&[(BATCH, 1)]);
@@ -216,8 +237,8 @@ mod tests {
     #[test]
     fn one_line_across_is_the_owners_box() {
         let levels = RowColumns {
-            lanes: LANE_COUNT,
-            columns: 1,
+            lane_count: LANE_COUNT,
+            column_count: 1,
         }
         .plane_levels(&[(BATCH, LINE_LANE_COUNT)])
         .build();
@@ -235,8 +256,8 @@ mod tests {
             (REDUCED, positions),
         ]);
         let levels = RowColumns {
-            lanes: LANE_COUNT,
-            columns: COLUMN_COUNT,
+            lane_count: LANE_COUNT,
+            column_count: COLUMN_COUNT,
         }
         .cube_columns(&[(BATCH, LINE_LANE_COUNT)], PLANE_COUNT)
         .cubes(&[BATCH]);
@@ -250,8 +271,8 @@ mod tests {
     fn one_line_across_a_cube_is_the_owners_box() {
         const PLANE_COUNT: usize = 4;
         let levels = RowColumns {
-            lanes: LANE_COUNT,
-            columns: 1,
+            lane_count: LANE_COUNT,
+            column_count: 1,
         }
         .cube_levels(&[(BATCH, LINE_LANE_COUNT)], PLANE_COUNT)
         .build();
@@ -264,16 +285,16 @@ mod tests {
         const COLUMN_COUNT: usize = 2;
         let owner = [(BATCH, LINE_LANE_COUNT)];
         let levels = RowColumns {
-            lanes: LANE_COUNT,
-            columns: COLUMN_COUNT,
+            lane_count: LANE_COUNT,
+            column_count: COLUMN_COUNT,
         }
         .plane_levels(&owner)
         .build();
         assert_eq!(
             levels,
             RowColumns {
-                lanes: LANE_COUNT,
-                columns: COLUMN_COUNT
+                lane_count: LANE_COUNT,
+                column_count: COLUMN_COUNT
             }
             .plane_columns(&owner)
             .build()
@@ -287,14 +308,14 @@ mod tests {
         const PLANE_COUNT: usize = 4;
         let owner = [(BATCH, LINE_LANE_COUNT)];
         let levels = RowColumns {
-            lanes: LANE_COUNT,
-            columns: COLUMN_COUNT,
+            lane_count: LANE_COUNT,
+            column_count: COLUMN_COUNT,
         }
         .cube_levels(&owner, PLANE_COUNT)
         .build();
         let columns = RowColumns {
-            lanes: LANE_COUNT,
-            columns: COLUMN_COUNT,
+            lane_count: LANE_COUNT,
+            column_count: COLUMN_COUNT,
         }
         .cube_columns(&owner, PLANE_COUNT)
         .build();

@@ -34,6 +34,7 @@ impl UnitStridedReduceMicrokernel {
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - `first` is below the stride, the units that read the row together: one step past the full
     ///   ones then covers the rest.
+    /// - Past `values`, `input` reads the edge monoid's identity.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         input: &Tile,

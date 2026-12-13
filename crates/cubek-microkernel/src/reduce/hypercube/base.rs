@@ -52,6 +52,8 @@ impl HypercubeLastArrivalReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the part's
+    ///   lanes, the width the device commits to.
     /// - `arrivals[counter]` holds zero when the launch starts, and exactly `parts` cubes of the
     ///   launch count themselves in at it, each once, each with its own `part` below `parts`.
     /// - No other row's cubes write the slots of `partials` and `partial_indices` this row's

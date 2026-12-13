@@ -19,6 +19,10 @@ pub struct HypercubeAtomicReduceMicrokernel {
 
 impl HypercubeAtomicReduceMicrokernel {
     /// The microkernel each cube sums its part with.
+    ///
+    /// # Guarantees
+    ///
+    /// - The part it was built with, whose plane width and count its cubes run at.
     pub fn part(&self) -> CubeStagedReduceMicrokernel {
         self.part
     }
@@ -33,6 +37,12 @@ impl HypercubeAtomicReduceMicrokernel {
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its part's item.
     /// - Its part's item is a sum, what [`admits`](Microkernel::admits) accepts.
+    /// - The cube that runs it holds its [`part`](Self::part)'s planes, each as wide as the part's
+    ///   lanes, the width the device commits to, a power of two, and `cube` is a region of the
+    ///   levels the part states.
+    /// - Its part's shared memory at the launch's width
+    ///   ([`CubeStagedReduceMicrokernel::shared_memory_bytes_at_lane_count`]) fits the device's
+    ///   budget.
     /// - `out` is bound so that a write adds into its cell atomically, in the output's element.
     /// - Every cell of `out` holds zero before the launch: each cube only adds into it.
     /// - The cubes of the launch split each row into parts, each part some cube's alone.
@@ -132,7 +142,6 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
     }
 }
 
-/// A cube adds into cells other cubes of the launch add into too: the sum is whole once all have.
 #[cfg(test)]
 impl HypercubeAtomicReduceMicrokernel {
     /// The microkernel whose cubes sum their part with `part`: what the component tests launch.
@@ -141,6 +150,7 @@ impl HypercubeAtomicReduceMicrokernel {
     }
 }
 
+/// A cube adds into cells other cubes of the launch add into too: the sum is whole once all have.
 #[cube]
 fn hypercube_atomic_reduce_microkernel<
     In: Numeric,

@@ -21,6 +21,11 @@ pub struct CubeStridedReduceMicrokernel {
 }
 
 impl CubeStridedReduceMicrokernel {
+    /// The read of `item` by a cube of `planes` planes of `lanes` units.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its [`reduce`](Self::reduce) runs on that cube, and its figures count it.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize) -> Self {
         Self {
             item,
@@ -30,13 +35,21 @@ impl CubeStridedReduceMicrokernel {
     }
 
     /// The units of its cube.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its planes times its lanes, the cube its [`reduce`](Self::reduce) runs on.
     pub fn units(&self) -> usize {
         self.lanes * self.planes
     }
 
-    /// Bytes of shared memory it allocates with its lines `width` lanes wide: one slot of the
-    /// carrier a plane, which its planes meet through, and one line in place of the indices of a
-    /// carrier that keeps none.
+    /// Bytes of shared memory it allocates with its lines `width` lanes wide.
+    ///
+    /// # Guarantees
+    ///
+    /// - What its [`reduce`](Self::reduce) allocates at that width: one slot of the carrier a
+    ///   plane, which its planes meet through, and one line in place of the indices of a carrier
+    ///   that keeps none.
     pub fn shared_memory_bytes_at_lane_count(&self, width: usize) -> usize {
         self.item.staged_bytes(self.planes, width)
     }
@@ -63,6 +76,7 @@ impl CubeStridedReduceMicrokernel {
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
     ///   wide as the lanes it was built with, the width the device commits to.
+    /// - Past `values`, `input` reads the edge monoid's identity.
     /// - Its shared memory at the launch's width
     ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
     ///   device's budget.

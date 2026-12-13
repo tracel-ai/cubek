@@ -33,6 +33,10 @@ impl CubePartialReduceMicrokernel {
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - The cube that runs it is its part's: each plane as wide, as many planes.
+    /// - Past `values`, `input` reads the edge monoid's identity.
+    /// - Its part's shared memory at the launch's width
+    ///   ([`CubeStridedReduceMicrokernel::shared_memory_bytes_at_lane_count`]) fits the device's
+    ///   budget.
     ///
     /// # Panics
     ///

@@ -29,14 +29,23 @@ impl CubeColumnsReduceMicrokernel {
     /// # Assumptions
     ///
     /// - `lanes` and `columns` are powers of two, `columns` at most `lanes`.
+    /// - `item`'s lines run across the reduced dimension, each lane its own row's.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// Where an Assumption is broken.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize, columns: usize) -> Self {
         assert!(
-            RowColumns { lanes, columns }.spreads(),
+            RowColumns {
+                lane_count: lanes,
+                column_count: columns,
+            }
+            .spreads(),
             "CubeColumnsReduceMicrokernel: {columns} columns of {lanes} lanes"
+        );
+        assert!(
+            item.lines_along != REDUCED,
+            "CubeColumnsReduceMicrokernel: lines along the reduced dimension"
         );
         Self {
             item,
@@ -51,8 +60,8 @@ impl CubeColumnsReduceMicrokernel {
     /// of each plane.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
         RowColumns {
-            lanes: self.lanes,
-            columns: self.columns,
+            lane_count: self.lanes,
+            column_count: self.columns,
         }
         .cube_columns(owner, self.planes)
     }
@@ -66,6 +75,7 @@ impl CubeColumnsReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Its item's lines run across the reduced dimension, each lane its own row's.
     /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
     ///   wide as the lanes it was built with, the width the device commits to, and `cube` is a
     ///   region of the levels [`levels`](CubeColumnsReduceMicrokernel::levels) states.
@@ -159,11 +169,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "64 columns of 32 lanes")]
     fn more_columns_than_lanes_panic() {
+        let across = ReduceWorkItem {
+            lines_along: BATCH,
+            ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+        };
+        CubeColumnsReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT, 2 * LANE_COUNT);
+    }
+
+    #[test]
+    #[should_panic(expected = "lines along the reduced dimension")]
+    fn lines_along_the_row_panic() {
         CubeColumnsReduceMicrokernel::new(
             ReduceWorkItem::along_f32(ReduceOperation::Sum),
             LANE_COUNT,
             PLANE_COUNT,
-            2 * LANE_COUNT,
+            2,
         );
     }
 
