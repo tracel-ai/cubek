@@ -27,9 +27,6 @@ use cubek_std::routine::{Breakable, Grid, Routine};
 const GATED_CALL_PREPARED: &str =
     "the call a gated launch is handed is the one whose problem its blueprint was prepared on";
 
-/// Shared memory reserved for the 1-word cube-local `Atomic<u32>` reduction plus alignment.
-const AMAX_SHARED_BYTES: usize = 16;
-
 /// Declined when `GatedSink::SwigluAmax` is requested on a device without shared/global `Atomic<u32>` max.
 const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
     why: "fused SwiGLU amax requires shared and global u32 atomic max",
@@ -184,7 +181,7 @@ impl CubeStagedGatedProductRoutine {
                 GatedSink::Swiglu
                 | GatedSink::SwigluNvfp4Rows
                 | GatedSink::SwigluNvfp4TileOrder { .. } => 0,
-                GatedSink::SwigluAmax => AMAX_SHARED_BYTES,
+                GatedSink::SwigluAmax => CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES,
             },
         }
     }
@@ -604,8 +601,9 @@ mod tests {
         }
     }
 
-    /// `prepare` accounts for `AMAX_SHARED_BYTES` in `grid.shared_memory` and declines with
-    /// `SharedMemoryPastDevice` when that addition exceeds the device budget.
+    /// `prepare` accounts for the amax reduction's shared memory
+    /// ([`CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES`]) in `grid.shared_memory` and declines
+    /// with `SharedMemoryPastDevice` when that addition exceeds the device budget.
     #[test]
     fn fused_amax_reserves_shared_memory_and_declines_past_budget() {
         let hw = rtx_pro_6000_for_amax();
@@ -625,7 +623,7 @@ mod tests {
             .expect("SwigluAmax should prepare on RTX PRO 6000");
         assert_eq!(
             amax_grid.shared_memory,
-            plain_grid.shared_memory + AMAX_SHARED_BYTES
+            plain_grid.shared_memory + CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES
         );
 
         let mut tight_hw = hw.clone();
