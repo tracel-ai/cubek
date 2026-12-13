@@ -6,8 +6,7 @@ mod shuffle;
 mod slots;
 
 pub use fragment::{
-    PlaneFragmentAttention, PlaneFragmentAttentionExpand, plane_fragment_attention_microkernel,
-    query_for_planes,
+    PlaneFragmentAttention, PlaneFragmentAttentionExpand, StageScore, StagedCache, query_for_planes,
 };
 pub use shuffle::{PlaneShuffleAttention, PlaneShuffleAttentionExpand};
 pub use slots::{split_planes_in_slots, store_plane_partials};

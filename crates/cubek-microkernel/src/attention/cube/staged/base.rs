@@ -9,7 +9,7 @@ use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
-use cubecl::tile::{Dimension, Levels, Partitioning, Region, Space, StageStorage, Tile, Walk};
+use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -120,110 +120,6 @@ impl CubeStagedAttentionMicrokernel {
             storage,
         )
     }
-
-    /// [`HypercubeStagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_partial)
-    /// on this cube, one plane along its keys.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_partial<EA: Float, EV: Float>(
-        &self,
-        partitioning: &Partitioning,
-        out: &Tile,
-        query: &Tile,
-        key: &Tile,
-        value: &Tile,
-        bias: &StepBias,
-        steps: usize,
-        scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
-        slot_max: &mut Tensor<EA>,
-        slot_sum: &mut Tensor<EA>,
-        #[comptime] splits: usize,
-        #[comptime] storage: StageStorage,
-    ) -> SlotBox {
-        microkernel::cube_staged_attention_partial_microkernel::<EA, EV>(
-            partitioning,
-            out,
-            query,
-            key,
-            value,
-            bias,
-            steps,
-            scale,
-            slot_out,
-            slot_max,
-            slot_sum,
-            comptime!(CubeStagedAttentionMicrokernel {
-                plane: self.plane,
-                layout: self.layout,
-                pipelining: self.pipelining,
-                stage_layout: self.stage_layout,
-                ring: self.ring,
-                engine: self.engine,
-                units: self.units,
-            }),
-            splits,
-            storage,
-        )
-    }
-
-    /// [`HypercubeStagedAttentionMicrokernel::attention_shared`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_shared)
-    /// on this cube, one plane along its keys.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
-        &self,
-        cube: &Region,
-        first: usize,
-        steps: usize,
-        run: &Walk,
-        out: &Tile,
-        logsumexp: &ComptimeOption<Tile>,
-        query: &Tile,
-        key: &Tile,
-        value: &Tile,
-        bias: &StepBias,
-        scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
-        slot_max: &mut Tensor<EA>,
-        slot_sum: &mut Tensor<EA>,
-        arrivals: &[Atomic<u32>],
-        counter: usize,
-        holder: usize,
-        holders: usize,
-        #[comptime] splits: usize,
-        #[comptime] storage: StageStorage,
-    ) {
-        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
-            cube,
-            first,
-            steps,
-            run,
-            out,
-            logsumexp,
-            query,
-            key,
-            value,
-            bias,
-            scale,
-            slot_out,
-            slot_max,
-            slot_sum,
-            arrivals,
-            counter,
-            holder,
-            holders,
-            comptime!(CubeStagedAttentionMicrokernel {
-                plane: self.plane,
-                layout: self.layout,
-                pipelining: self.pipelining,
-                stage_layout: self.stage_layout,
-                ring: self.ring,
-                engine: self.engine,
-                units: self.units,
-            }),
-            splits,
-            storage,
-        )
-    }
 }
 
 impl CubeStagedAttentionMicrokernel {
@@ -231,13 +127,7 @@ impl CubeStagedAttentionMicrokernel {
     /// states: its heads and the planes along their queries and keys, each running the plane
     /// fragments' box.
     pub fn tiling(&self) -> Levels {
-        self.plane.tiling().planes(&self.planes())
-    }
-
-    /// Its planes along each dimension of its box: a plane for every head it holds, along every
-    /// plane of a head's queries, along every plane of the same rows' keys.
-    pub fn planes(&self) -> Vec<(Dimension, usize)> {
-        self.layout.counts().into()
+        self.plane.tiling().planes(&self.layout.counts())
     }
 
     /// Query positions of one head a cube's box holds.
@@ -293,11 +183,9 @@ impl CubeStagedAttentionMicrokernel {
 
     /// Its stages of keys and values of `item`, each moved by the engine the tile chooses for it
     /// on `hw` ([`StagedOperand::moved_on`]).
-    pub fn staged_cache(&self, hw: &Hardware, item: &AttentionWorkItem) -> Vec<StagedOperand> {
+    pub fn staged_cache(&self, hw: &Hardware, item: &AttentionWorkItem) -> [StagedOperand; 2] {
         item.stage(self.seq_kv(), self.cache_order())
-            .into_iter()
             .map(|operand| operand.moved_on(hw))
-            .collect()
     }
 
     /// How the tile lays out its ring of keys and values of `item` on `hw`, each held as
@@ -460,6 +348,113 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         }
         estimate.staging = Some(self.staging(item).staging(item, cube_space));
         self.count_shared(estimate);
+    }
+}
+
+#[cube]
+impl CubeStagedAttentionMicrokernel {
+    /// [`HypercubeStagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_partial)
+    /// on this cube, one plane along its keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_partial<EA: Float, EV: Float>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        steps: usize,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) -> SlotBox {
+        microkernel::cube_staged_attention_partial_microkernel::<EA, EV>(
+            partitioning,
+            out,
+            query,
+            key,
+            value,
+            bias,
+            steps,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            comptime!(CubeStagedAttentionMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                pipelining: self.pipelining,
+                stage_layout: self.stage_layout,
+                ring: self.ring,
+                engine: self.engine,
+                units: self.units,
+            }),
+            splits,
+            storage,
+        )
+    }
+
+    /// [`HypercubeStagedAttentionMicrokernel::attention_shared`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_shared)
+    /// on this cube, one plane along its keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
+        &self,
+        cube: &Region,
+        first: usize,
+        steps: usize,
+        run: &Walk,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        counter: usize,
+        holder: usize,
+        holders: usize,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
+            cube,
+            first,
+            steps,
+            run,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            bias,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            counter,
+            holder,
+            holders,
+            comptime!(CubeStagedAttentionMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                pipelining: self.pipelining,
+                stage_layout: self.stage_layout,
+                ring: self.ring,
+                engine: self.engine,
+                units: self.units,
+            }),
+            splits,
+            storage,
+        )
     }
 }
 

@@ -31,9 +31,8 @@ pub struct CubeStagedAttentionMicrokernelSettings {
 impl CubeStagedAttentionMicrokernelSettings {
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
     /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
-    /// stages in padded rows. A row a chunk longer puts the rows a fragment reads together in
-    /// other banks: on a Radeon 8060S (2048 packed queries over 65536 keys, 16/8 heads, head dim
-    /// 128, `f16`, last first), the lead takes 2.41 ms in padded rows against 3.79 ms strided.
+    /// stages in padded rows: a row a chunk longer puts the rows a fragment reads together in
+    /// other banks.
     pub const DEFAULT: Self = Self {
         plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
         heads: NonZeroUsize::new(4).unwrap(),
@@ -78,7 +77,8 @@ impl CubeStagedAttentionMicrokernelSettings {
     /// score in fragments reads without bank conflicts (`laid_as_named`), the one-by-eight box
     /// among them also on two planes along a head's queries, and the one-by-two box on two heads
     /// and two planes along their queries; then the lead's box with its score the whole head
-    /// dim deep; then the one-by-four box two stages in flight, over two and four heads; then eight planes a cube, four heads by two planes along their queries, on the boxes
+    /// dim deep; then the one-by-four box two stages in flight, over two and four heads; then
+    /// eight planes a cube, four heads by two planes along their queries, on the boxes
     /// and layouts a long causal prompt runs fastest on; then the one-by-two box of the
     /// four-plane split two and three stages in flight; then the lead's box on four planes in
     /// padded rows, two heads by two planes along their queries and one head by four, which a

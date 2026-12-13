@@ -182,7 +182,7 @@ impl HypercubeStagedAttentionMicrokernel {
     }
 }
 
-/// Its cube.
+/// Its planes.
 impl core::fmt::Display for HypercubeStagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.cube.plane())

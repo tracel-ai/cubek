@@ -237,7 +237,7 @@ fn open_fragment_planes<EA: Float, EV: Float>(
         key,
         value,
         plane,
-        microkernel.planes(),
+        comptime!(microkernel.layout.counts().to_vec()),
         microkernel.pipelining.fragments,
     )
 }
@@ -489,7 +489,7 @@ fn staged_walk<EA: Float, EV: Float>(
 
     sync_cube();
 
-    let decoded = microkernel.plane.decoded_stage();
+    let decoded = comptime!(Some(microkernel.plane.decoded_stage()));
     let cache = planes.cache();
     // The stages hold the keys and values as stored, without the scales the planes' sums take
     // out of them.

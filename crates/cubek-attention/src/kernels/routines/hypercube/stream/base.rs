@@ -175,7 +175,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     /// the setting's count, sharing the line of every box's steps
     /// ([`AttentionPartitioning::shared`]), each cube holding the shared memory its microkernel
     /// asks for, its stages laid out as its planes read them, and the word it learns it came last in.
-    /// Declines a cache of pages, which a run would walk across, and a packed one.
+    /// Declines a packed cache.
     fn prepare(
         hw: &Hardware,
         problem: &AttentionRoutineProblem,

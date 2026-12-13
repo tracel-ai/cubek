@@ -1,7 +1,6 @@
 use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
 };
-use crate::attention::walkers::plane_fragment_attention_microkernel;
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead, AttentionWorkItem, B,
     CacheLines, CacheOrder, D, DV, G, KV, Q, S,
@@ -10,7 +9,6 @@ use crate::matmul::plane::{
     PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
-use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
@@ -34,11 +32,10 @@ use cubek_std::microkernel::{
 /// columns of the one and the contracted dimension of the other, cut by the score's `n` in the one
 /// and by the value's `k` in the other. Where the plane keeps the score between them is the score's
 /// [`ScoreHolder`], which also says whether the two cuts are one grid.
+mod microkernel;
+
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentAttentionMicrokernel {
-    /// The fragments asked for along the queries and the keys, in the device's matrix unit.
-    #[cube(comptime)]
-    fragments: [NonZeroUsize; 2],
     /// Where the plane keeps the score, which the tile picked its instructions for.
     #[cube(comptime)]
     score_holder: ScoreHolder,
@@ -97,6 +94,8 @@ impl PlaneFragmentAttentionMicrokernel {
     ///
     /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), and `steps` is at most
     ///   the walk's.
+    /// - Every plane of the cube takes the same `steps`: a backend may lower `sync_plane` to a
+    ///   barrier of the whole cube, as WGSL does.
     ///
     /// # Guarantees
     ///
@@ -116,7 +115,7 @@ impl PlaneFragmentAttentionMicrokernel {
         #[comptime] pipelining: Pipelining,
         #[comptime] planes: usize,
     ) {
-        plane_fragment_attention_microkernel::<EA, EV>(
+        microkernel::plane_fragment_attention_microkernel::<EA, EV>(
             rows,
             out,
             logsumexp,
@@ -127,7 +126,6 @@ impl PlaneFragmentAttentionMicrokernel {
             steps,
             scale,
             comptime!(PlaneFragmentAttentionMicrokernel {
-                fragments: self.fragments,
                 score_holder: self.score_holder,
                 query_holder: self.query_holder,
                 value_lines: self.value_lines,
@@ -337,14 +335,14 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The element a stage of its query decodes into where the query is converted: the score's,
     /// as an `f16` query multiplied with `e4m3` keys on the FP8 instruction, or an `f32` one read
     /// at tf32, whose stage at `f32` would be fragments the device does not offer.
-    pub fn decoded_query(&self) -> Option<ElemType> {
-        Some(self.read.score)
+    pub fn decoded_query(&self) -> ElemType {
+        self.read.score
     }
 
     /// The element a stage of its keys and values decodes into where either is converted
     /// ([`cache_stage`](Self::cache_stage)); one bound as stored is staged as it lies.
-    pub fn decoded_stage(&self) -> Option<ElemType> {
-        Some(self.cache_stage)
+    pub fn decoded_stage(&self) -> ElemType {
+        self.cache_stage
     }
 
     /// The tile one plane holds: its queries of one head, a stage's keys, and the
@@ -399,8 +397,8 @@ impl PlaneFragmentAttentionMicrokernel {
 
     /// The tile one fragment of the score reads of the staged query: one batch, one head of keys
     /// and one of its queries, the score's rows by its depth along the head dim.
-    pub fn query_tile(&self) -> Vec<(Dimension, usize)> {
-        vec![
+    pub fn query_tile(&self) -> [(Dimension, usize); 5] {
+        [
             (B, 1),
             (KV, 1),
             (G, 1),
@@ -413,8 +411,8 @@ impl PlaneFragmentAttentionMicrokernel {
     /// keys' rows by the score's `n` and the value's `k`, whichever is longer, and along the head
     /// and value dims a run of the steps the score and the value take along them
     /// (`block_edge`).
-    pub fn stage_tile(&self) -> Vec<(Dimension, usize)> {
-        vec![
+    pub fn stage_tile(&self) -> [(Dimension, usize); 5] {
+        [
             (B, 1),
             (KV, 1),
             (
@@ -463,7 +461,7 @@ impl PlaneFragmentAttentionMicrokernel {
         engine: CopyEngine,
         stage: &Space,
     ) -> StageStorage {
-        let stated = layout.storage(stage, self.stage_tile());
+        let stated = layout.storage(stage, self.stage_tile().to_vec());
         self.value
             .read_by(self.score.read_by(stated, engine), engine)
     }
@@ -478,7 +476,7 @@ impl PlaneFragmentAttentionMicrokernel {
         stage: &Space,
     ) -> StageStorage {
         self.score
-            .read_by(layout.storage(stage, self.query_tile()), engine)
+            .read_by(layout.storage(stage, self.query_tile().to_vec()), engine)
     }
 }
 
@@ -598,10 +596,10 @@ impl PlaneFragmentAttentionMicrokernel {
 
     /// The settings it was resolved from, which tell its candidates apart.
     pub(crate) fn listed_as(&self) -> PlaneFragmentAttentionMicrokernelSettings {
-        let [seq_q, seq_kv] = self.fragments;
+        let grid = self.score.grid();
         PlaneFragmentAttentionMicrokernelSettings {
-            seq_q,
-            seq_kv,
+            seq_q: grid.along_m,
+            seq_kv: grid.along_n,
             scratch: self.scratch,
             score: self.score_holder,
             query: self.query_holder,
@@ -614,16 +612,16 @@ impl PlaneFragmentAttentionMicrokernel {
 /// the device's matrix unit, each product's item and the elements its stages decode into.
 #[derive(Debug, Clone)]
 struct PlaneFragmentAttentionPlan {
-    settings: PlaneFragmentAttentionMicrokernelSettings,
-    read: AttentionRead,
-    cache_stage: ElemType,
-    probability_scale_exponent: u32,
-    values: FragmentSource,
-    score_item: MatmulWorkItem,
-    value_item: MatmulWorkItem,
-    grid: PlaneFragmentMatmulMicrokernelSettings,
-    score_tile: [usize; 3],
-    value_tile: [usize; 3],
+    pub settings: PlaneFragmentAttentionMicrokernelSettings,
+    pub read: AttentionRead,
+    pub cache_stage: ElemType,
+    pub probability_scale_exponent: u32,
+    pub values: FragmentSource,
+    pub score_item: MatmulWorkItem,
+    pub value_item: MatmulWorkItem,
+    pub grid: PlaneFragmentMatmulMicrokernelSettings,
+    pub score_tile: [usize; 3],
+    pub value_tile: [usize; 3],
 }
 
 impl PlaneFragmentAttentionPlan {
@@ -699,7 +697,6 @@ impl PlaneFragmentAttentionPlan {
             self.value_tile,
         )?;
         Some(PlaneFragmentAttentionMicrokernel {
-            fragments: [self.settings.seq_q, self.settings.seq_kv],
             score_holder: holder,
             query_holder: self.settings.query,
             value_lines: self.settings.value_lines,

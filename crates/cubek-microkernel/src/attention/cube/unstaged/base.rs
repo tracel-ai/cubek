@@ -8,7 +8,7 @@ use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
-use cubecl::tile::{Dimension, Levels, Region, Space, Tile, Walk};
+use cubecl::tile::{Levels, Region, Space, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StagedOperand};
@@ -98,52 +98,6 @@ impl CubeUnstagedAttentionMicrokernel {
             }),
         )
     }
-
-    /// [`HypercubeUnstagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeUnstagedAttentionMicrokernel::attention_partial)
-    /// on this cube.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_partial<
-        EA: Float,
-        E: Float,
-        N: Size,
-        K: StepReads<N>,
-        L: StepReads<N>,
-    >(
-        &self,
-        run: Walk,
-        query: &Tile,
-        key: &K,
-        value: &L,
-        visible: &VisibleKeys,
-        steps: usize,
-        scale: EA,
-        slot_out: &mut Tensor<Vector<EA, N>>,
-        slot_max: &mut Tensor<EA>,
-        slot_sum: &mut Tensor<EA>,
-        #[comptime] splits: usize,
-        #[comptime] value_dim: usize,
-    ) -> SlotBox {
-        microkernel::cube_unstaged_attention_partial_microkernel::<EA, E, N, K, L>(
-            run,
-            query,
-            key,
-            value,
-            visible,
-            steps,
-            scale,
-            slot_out,
-            slot_max,
-            slot_sum,
-            comptime!(CubeUnstagedAttentionMicrokernel {
-                plane: self.plane,
-                layout: self.layout,
-                units: self.units,
-                page_steps: self.page_steps,
-            }),
-            splits,
-            value_dim,
-        )
-    }
 }
 
 impl CubeUnstagedAttentionMicrokernel {
@@ -162,13 +116,7 @@ impl CubeUnstagedAttentionMicrokernel {
     /// states: its heads and the planes along their queries and keys, each running the plane
     /// shuffle's box.
     pub fn tiling(&self) -> Levels {
-        self.plane.tiling().planes(&self.planes())
-    }
-
-    /// Its planes along each dimension of its box: a plane for every head it holds, along every
-    /// plane of a head's queries, along every plane of the same rows' keys.
-    pub fn planes(&self) -> Vec<(Dimension, usize)> {
-        self.layout.counts().into()
+        self.plane.tiling().planes(&self.layout.counts())
     }
 
     /// Query positions of one head a cube's box holds.
@@ -276,6 +224,55 @@ impl Microkernel for CubeUnstagedAttentionMicrokernel {
     ) {
         self.plane.estimate(item, cube_space, planes, estimate);
         estimate.staging = Some(self.staging(item).staging(item, cube_space));
+    }
+}
+
+#[cube]
+impl CubeUnstagedAttentionMicrokernel {
+    /// [`HypercubeUnstagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeUnstagedAttentionMicrokernel::attention_partial)
+    /// on this cube.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_partial<
+        EA: Float,
+        E: Float,
+        N: Size,
+        K: StepReads<N>,
+        L: StepReads<N>,
+    >(
+        &self,
+        run: Walk,
+        query: &Tile,
+        key: &K,
+        value: &L,
+        visible: &VisibleKeys,
+        steps: usize,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        #[comptime] splits: usize,
+        #[comptime] value_dim: usize,
+    ) -> SlotBox {
+        microkernel::cube_unstaged_attention_partial_microkernel::<EA, E, N, K, L>(
+            run,
+            query,
+            key,
+            value,
+            visible,
+            steps,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            comptime!(CubeUnstagedAttentionMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                units: self.units,
+                page_steps: self.page_steps,
+            }),
+            splits,
+            value_dim,
+        )
     }
 }
 

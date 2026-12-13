@@ -4,8 +4,8 @@ use crate::matmul::MatmulOperands;
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use core::marker::PhantomData;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
-use cubecl::tile::stage::{FragmentLoads, Pipelining};
-use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk};
+use cubecl::tile::stage::FragmentLoads;
+use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The keys and values a plane fragment attention stages: the keys without the scale they are
@@ -131,38 +131,13 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         );
     }
 
-    /// The output's accumulator every stage's product adds into, at `EA`, opened at zero on `out`
-    /// against what each stage contracts with the value, `score`'s probabilities, its rows scaled
-    /// by each stage's correction ([`Tile::rescaled_accumulator`]): where the tile holds it in the
-    /// fragment API, a window's sum bounces each correction through the settings' scratch.
-    fn open_sum(
-        out: &Tile,
-        score: &StageScore,
-        value: &Tile,
-        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
-    ) -> Tile {
-        let scratch = comptime!(match microkernel.score_holder() {
-            ScoreHolder::Window => microkernel.scratch(),
-            ScoreHolder::Fragments => Scratch::None,
-        });
-        let mut sum = out.rescaled_accumulator::<EA>(
-            &score.probabilities(),
-            value,
-            Semiring::SumProd,
-            scratch,
-        );
-
-        sum.zero();
-        sum
-    }
-
-    /// `plane`'s rows of the sum its stages' products add into, undivided, under the part of the
-    /// values' scale their decode leaves it, which it is multiplied by as it drains.
     /// The keys and values its stages are filled from.
     pub fn cache(&self) -> StagedCache {
         self.cache.clone()
     }
 
+    /// `plane`'s rows of the sum its stages' products add into, undivided, under the part of the
+    /// values' scale their decode leaves it, which it is multiplied by as it drains.
     pub fn sum_at(&self, plane: &Region) -> Tile {
         self.sum.at(plane)
     }
@@ -247,6 +222,31 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
             }
         }
     }
+
+    /// The output's accumulator every stage's product adds into, at `EA`, opened at zero on `out`
+    /// against what each stage contracts with the value, `score`'s probabilities, its rows scaled
+    /// by each stage's correction ([`Tile::rescaled_accumulator`]): where the tile holds it in the
+    /// fragment API, a window's sum bounces each correction through the settings' scratch.
+    pub fn open_sum(
+        out: &Tile,
+        score: &StageScore,
+        value: &Tile,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    ) -> Tile {
+        let scratch = comptime!(match microkernel.score_holder() {
+            ScoreHolder::Window => microkernel.scratch(),
+            ScoreHolder::Fragments => Scratch::None,
+        });
+        let mut sum = out.rescaled_accumulator::<EA>(
+            &score.probabilities(),
+            value,
+            Semiring::SumProd,
+            scratch,
+        );
+
+        sum.zero();
+        sum
+    }
 }
 
 /// A stage's score as its plane keeps it between the two multiplications ([`ScoreHolder`]): the
@@ -258,7 +258,7 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     reason = "built only in its expanded form, by the plane's #[cube] code"
 )]
 #[derive(CubeType, Clone)]
-enum StageScore {
+pub enum StageScore {
     Window(Tile, Tile),
     Fragments(Tile),
 }
@@ -430,7 +430,7 @@ impl StageScore {
     /// landing and the softmax reading it, and between the probabilities landing and the value's
     /// fragments reading them.
     #[allow(clippy::too_many_arguments)]
-    fn window_step<EA: Float>(
+    pub fn window_step<EA: Float>(
         stage: &Region,
         sum: &mut Tile,
         scores: &Tile,
@@ -490,7 +490,7 @@ impl StageScore {
     /// with the values, which read runs of them as each call's `A`. Nothing crosses the plane's
     /// units but the row reductions' shuffles, so the plane never meets.
     #[allow(clippy::too_many_arguments)]
-    fn fragments_step<EA: Float, E: Float>(
+    pub fn fragments_step<EA: Float, E: Float>(
         stage: &Region,
         sum: &mut Tile,
         logits: &Tile,
@@ -547,95 +547,11 @@ pub fn query_for_planes(
 ) -> Tile {
     match microkernel.query_holder() {
         QueryHolder::Stage => {
-            let mut staged = query.stage_for(walk, storage, microkernel.decoded_query());
+            let mut staged =
+                query.stage_for(walk, storage, comptime!(Some(microkernel.decoded_query())));
             staged.copy_from(query);
             staged
         }
         QueryHolder::Registers => query.clone(),
-    }
-}
-
-/// One plane's rows: the plane stages its query once and its keys and values a stage at a time,
-/// the keys without the scale the softmax takes out of them ([`StagedCache`]), holding as many
-/// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of its first `steps`
-/// steps, drains its rows into `out` normalized under the values' scale, and writes each row's
-/// logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
-/// are windowed to `rows`; `planes` is how many planes along the queries share the cube, which a
-/// score read through windows is placed under.
-#[cube]
-pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
-    rows: &Region,
-    out: &Tile,
-    logsumexp: &ComptimeOption<Tile>,
-    query: &Tile,
-    key: &Tile,
-    value: &Tile,
-    bias: &Tile,
-    steps: usize,
-    scale: EA,
-    #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
-    #[comptime] pipelining: Pipelining,
-    #[comptime] planes: usize,
-) {
-    let walk = rows.walk().range(0, steps);
-    let decoded = microkernel.decoded_stage();
-    let staged = query_for_planes(query, &walk, microkernel, StageStorage::STRIDED);
-    if microkernel.query_holder() == QueryHolder::Stage {
-        sync_plane();
-    }
-
-    let score = StageScore::open::<EA, EV>(&walk, &staged, microkernel);
-    let query = match microkernel.query_holder() {
-        QueryHolder::Stage => staged,
-        QueryHolder::Registers => {
-            let mut held = score.held_query(&staged, microkernel);
-            held.copy_cast_from(&staged);
-            held
-        }
-    };
-    let mut softmax = score.softmax::<EA>(microkernel);
-    let cache = StagedCache::new(key, value);
-    let mut sum =
-        PlaneFragmentAttention::<EA, EV>::open_sum(out, &score, &cache.value, microkernel);
-
-    let mut stages = Stages::smem(
-        &walk,
-        &cache.key,
-        &cache.value,
-        StageStorage::STRIDED,
-        pipelining,
-        decoded,
-    );
-
-    stages.walk(walk, |slot, stage| {
-        let bias_stage = bias.at(stage);
-        slot.consume(|key, value| {
-            score.step::<EA, EV>(
-                stage,
-                &mut sum,
-                &mut softmax,
-                &query,
-                key,
-                &cache.key_scale,
-                value,
-                &bias_stage,
-                scale,
-                microkernel.score_levels(&[(Q, planes)]),
-                pipelining.fragments,
-                microkernel.score(),
-                microkernel.value(),
-            );
-        });
-    });
-
-    score.rescale::<EA>(&sum, &softmax.recip_l());
-    sum.drained_into(out);
-
-    #[comptime]
-    match logsumexp {
-        ComptimeOption::Some(logsumexp) => {
-            softmax.store_logsumexp(&score.scores(), &mut logsumexp.clone())
-        }
-        ComptimeOption::None => {}
     }
 }
