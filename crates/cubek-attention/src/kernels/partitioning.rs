@@ -302,8 +302,8 @@ impl AttentionPartitioning {
         boxes(Q) * boxes(G)
     }
 
-    /// The partitioning a kernel compiles against: every extent a launch varies — the batches, the
-    /// key heads, the queries and the keys — left to the launch, and the group and the dims a row
+    /// The partitioning a kernel compiles against: every extent a launch varies (the batches, the
+    /// key heads, the queries and the keys) left to the launch, and the group and the dims a row
     /// spans compiled in, which a row's registers and fragments are sized by.
     pub fn kernel(&self) -> Partitioning {
         Partitioning::new(

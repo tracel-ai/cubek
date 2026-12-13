@@ -88,7 +88,7 @@ impl Routine for UnitAttentionRoutine {
     }
 
     /// Its units' steps: each unit reads its rows of the query once a step, and every key and
-    /// value of the walk, straight from global memory — each unit of the cube reading them again —
+    /// value of the walk, straight from global memory, each unit of the cube reading them again,
     /// and writes its rows once. Then its microkernel, for the work.
     fn estimate(
         problem: &AttentionRoutineProblem,
