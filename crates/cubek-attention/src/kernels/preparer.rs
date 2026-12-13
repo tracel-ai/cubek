@@ -16,7 +16,7 @@ type Prepared = Result<AttentionPrepared, Decline>;
 /// candidate launching the same problem again and again reads instead of preparing it again.
 ///
 /// Preparing is pure, so the launches prepared once are those every later call of the same problem
-/// would prepare. It keeps the [`CAPACITY`](Self::CAPACITY) problems prepared last.
+/// would prepare. It keeps the [`CAPACITY_COUNT`](Self::CAPACITY_COUNT) problems prepared last.
 #[derive(Default)]
 pub struct AttentionLaunchPreparer {
     /// The problems prepared last, oldest first, each beside what it prepared: looked up by its
@@ -27,7 +27,7 @@ pub struct AttentionLaunchPreparer {
 
 impl AttentionLaunchPreparer {
     /// The most problems kept: a model's handful of shapes per winner.
-    pub const CAPACITY: usize = 16;
+    pub const CAPACITY_COUNT: usize = 16;
 
     /// The launches `settings` prepare for `problem` on `hw`, or why they decline it: the ones kept
     /// for `problem`, or prepared now and kept.
@@ -52,7 +52,7 @@ impl AttentionLaunchPreparer {
             return prepared.clone();
         }
         let prepared = AttentionExecutor::prepare(hw, settings, problem);
-        if recent.len() == Self::CAPACITY {
+        if recent.len() == Self::CAPACITY_COUNT {
             recent.pop_front();
         }
         recent.push_back((problem.clone(), prepared.clone()));
@@ -97,12 +97,12 @@ mod tests {
     #[test]
     fn the_oldest_problem_is_dropped_past_capacity() {
         let (hw, preparer) = (devices::m2_pro(), AttentionLaunchPreparer::default());
-        for keys in 1..=AttentionLaunchPreparer::CAPACITY + 1 {
+        for keys in 1..=AttentionLaunchPreparer::CAPACITY_COUNT + 1 {
             let _ = preparer.prepare(&hw, &unit(), &qwen(1, keys));
         }
 
         let kept = preparer.recent.lock().expect("the lock should be whole");
-        assert_eq!(kept.len(), AttentionLaunchPreparer::CAPACITY);
+        assert_eq!(kept.len(), AttentionLaunchPreparer::CAPACITY_COUNT);
         assert_eq!(kept.front().map(|(problem, _)| problem.key_count), Some(2));
     }
 }

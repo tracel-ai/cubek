@@ -10,6 +10,11 @@ use core::fmt::{Display, Formatter};
 /// One attention kernel at one of its settings: what a
 /// [`Configured`](crate::AttentionStrategy::Configured) strategy runs, and what a candidate
 /// launches.
+///
+/// # Guarantees
+///
+/// [`kernel`](Self::kernel) is the kernel whose routine lists the settings each variant holds, and
+/// the settings display as that kernel's name, then their knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttentionRoutineSettings {
     Unit(UnitAttentionRoutineSettings),
@@ -39,18 +44,16 @@ impl AttentionRoutineSettings {
 /// The kernel's name, then its knobs.
 impl Display for AttentionRoutineSettings {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        let kernel = self.kernel();
-        match self {
-            Self::Unit(settings) => write!(f, "{kernel} {settings}"),
-            Self::CubeStaged(settings) => write!(f, "{kernel} {settings}"),
-            Self::CubeShuffle(settings) => write!(f, "{kernel} {settings}"),
+        let knobs: &dyn Display = match self {
+            Self::Unit(settings) => settings,
+            Self::CubeStaged(settings) => settings,
+            Self::CubeShuffle(settings) => settings,
             Self::HypercubeLastArrivalShuffle(settings)
-            | Self::HypercubeShufflePartial(settings) => {
-                write!(f, "{kernel} {settings}")
-            }
-            Self::HypercubeFragmentPartial(settings) => write!(f, "{kernel} {settings}"),
-            Self::HypercubeStreamFragment(settings) => write!(f, "{kernel} {settings}"),
-        }
+            | Self::HypercubeShufflePartial(settings) => settings,
+            Self::HypercubeFragmentPartial(settings) => settings,
+            Self::HypercubeStreamFragment(settings) => settings,
+        };
+        write!(f, "{} {knobs}", self.kernel())
     }
 }
 

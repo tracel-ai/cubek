@@ -112,10 +112,7 @@ impl AttentionKey {
         masked: bool,
         depth_count: usize,
     ) -> Self {
-        let (group, queries) = problem
-            .queries
-            .dimension()
-            .caller_extents(problem.group_count, problem.query_count);
+        let (_, heads, queries) = problem.caller_dims();
         let query_layout = match problem.queries {
             QueryLayout::EndToEnd { total_count } => QueryLayout::EndToEnd {
                 total_count: Self::positions_bucket(total_count),
@@ -133,7 +130,7 @@ impl AttentionKey {
                 key: elements.key,
                 value: elements.value,
             },
-            problem.kv_head_count * group,
+            heads,
             problem.kv_head_count,
             problem.head_dim_count,
             problem.value_dim_count,
@@ -150,9 +147,12 @@ impl AttentionKey {
     }
 
     /// The extent a key holds for a call of `positions` query or key positions: the power of two
-    /// at or above them.
+    /// at or above them, and none for none, so a call of no position is keyed apart from one.
     pub fn positions_bucket(positions: usize) -> usize {
-        positions.next_power_of_two()
+        match positions {
+            0 => 0,
+            positions => positions.next_power_of_two(),
+        }
     }
 
     /// Query heads per key head, where some heads split evenly over them.
@@ -279,11 +279,11 @@ mod tests {
     }
 
     /// A power of two is its own bucket, so a chunk of 512 queries is keyed at 512, and any
-    /// extent past it at the next.
+    /// extent past it at the next; no position is a bucket of its own.
     #[test]
     fn a_bucket_is_the_power_of_two_at_or_above() {
-        let buckets = [1, 300, 512, 513, 2048, 2049].map(AttentionKey::positions_bucket);
-        assert_eq!(buckets, [1, 512, 512, 1024, 2048, 4096]);
+        let buckets = [0, 1, 300, 512, 513, 2048, 2049].map(AttentionKey::positions_bucket);
+        assert_eq!(buckets, [0, 1, 512, 512, 1024, 2048, 4096]);
     }
 
     /// **A key holds the depth its call attends.** A chunk of 512 queries and a decode step,
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn a_decode_costs_two_contractions() {
         let (heads, _, head_dim) = HEADS;
-        let work = problem(1, 4096, None).one_query_work(256);
+        let work = problem(1, 4096, None).one_query_work_at_depth(256);
         let one_contraction = 2 * heads * 256 * head_dim;
         assert_eq!(work.compute_ops, 2 * one_contraction);
     }
@@ -421,8 +421,8 @@ mod tests {
     #[test]
     fn a_decode_is_priced_at_its_depth() {
         let (heads, kv_heads, head_dim) = HEADS;
-        let small = problem(1, 2048, None).one_query_work(2048);
-        let large = problem(1, 65536, None).one_query_work(2048);
+        let small = problem(1, 2048, None).one_query_work_at_depth(2048);
+        let large = problem(1, 65536, None).one_query_work_at_depth(2048);
         assert_eq!(small.bytes, large.bytes);
         let kv_bytes = 2 * kv_heads * 2048 * head_dim * F16.size();
         let query_and_out_bytes = 2 * heads * head_dim * F16.size();
@@ -434,12 +434,12 @@ mod tests {
     #[test]
     fn a_decode_is_priced_within_its_buffers() {
         assert_eq!(
-            problem(1, 300, None).one_query_work(512),
-            problem(1, 300, None).one_query_work(300)
+            problem(1, 300, None).one_query_work_at_depth(512),
+            problem(1, 300, None).one_query_work_at_depth(300)
         );
         assert_eq!(
-            problem(1, 320, Some(16)).one_query_work(512),
-            problem(1, 320, Some(16)).one_query_work(320)
+            problem(1, 320, Some(16)).one_query_work_at_depth(512),
+            problem(1, 320, Some(16)).one_query_work_at_depth(320)
         );
     }
 }

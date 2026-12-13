@@ -52,6 +52,10 @@ pub struct AttentionRoutineProblem {
 }
 
 /// How an attention's queries lie.
+///
+/// # Guarantees
+///
+/// Queries end to end are read along their positions ([`dimension`](Self::dimension)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueryLayout {
     /// The same count of queries in every sequence, read along `dimension`.
@@ -250,16 +254,10 @@ impl AttentionRoutineProblem {
     /// What one query of each head costs over the first `depth_count` keys, or every key the
     /// buffers hold where fewer: both contractions, and every operand's elements read or written
     /// once.
-    pub fn one_query_work(&self, depth_count: usize) -> Work {
-        let (group, _) = self
-            .queries
-            .dimension()
-            .caller_extents(self.group_count, self.query_count);
+    pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
+        let (batch, heads, _) = self.caller_dims();
         let depth = depth_count.min(self.key_count);
-        let (queries, keys) = (
-            self.batch_count * self.kv_head_count * group,
-            self.batch_count * self.kv_head_count * depth,
-        );
+        let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
         let size = |operand: AttentionOperand| self.elements.get(operand).size();
         Work {
             // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
@@ -271,6 +269,16 @@ impl AttentionRoutineProblem {
                 + keys * self.value_dim_count * size(AttentionOperand::Value)
                 + queries * self.value_dim_count * size(AttentionOperand::Out),
         }
+    }
+
+    /// The batch, the query heads and the queries of a sequence as the caller states them: a group's
+    /// heads read along the queries are heads of one position.
+    pub fn caller_dims(&self) -> (usize, usize, usize) {
+        let (group, queries) = self
+            .queries
+            .dimension()
+            .caller_extents(self.group_count, self.query_count);
+        (self.batch_count, self.kv_head_count * group, queries)
     }
 }
 

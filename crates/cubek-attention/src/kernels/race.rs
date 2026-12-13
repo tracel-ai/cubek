@@ -6,6 +6,11 @@ use crate::kernels::{
 
 /// The kind of call a measurement races, and the kernels it races: a single query of dense
 /// queries, or any other call. Queries lying end to end race as many, whatever their count.
+///
+/// # Guarantees
+///
+/// A problem and its key race alike: [`from_key`](Self::from_key) of the key
+/// [`AttentionKey::at_depth`] builds from a problem is [`from_problem`](Self::from_problem) of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttentionRace {
     /// One query a sequence, dense: a decode step.

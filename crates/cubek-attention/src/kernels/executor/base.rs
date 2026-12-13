@@ -52,7 +52,7 @@ pub enum CacheKind {
 
 impl CacheKind {
     /// The cache `problem` reads.
-    pub fn of(problem: &AttentionRoutineProblem) -> Self {
+    pub fn from_problem(problem: &AttentionRoutineProblem) -> Self {
         match problem.cache {
             AttentionCacheLayout::Packed(_) => Self::Packed,
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Pages { .. } => Self::Float,
@@ -120,7 +120,7 @@ impl AttentionExecutor {
         let steps = Self::steps(
             strategy,
             AttentionRace::from_problem(problem),
-            CacheKind::of(problem),
+            CacheKind::from_problem(problem),
         )?;
         first_served(
             steps.iter().map(|step| {
@@ -142,7 +142,7 @@ impl AttentionExecutor {
         let steps = Self::steps(
             strategy,
             AttentionRace::from_problem(&problem),
-            CacheKind::of(&problem),
+            CacheKind::from_problem(&problem),
         )
         .unwrap_or_default();
         steps
@@ -773,7 +773,7 @@ mod tests {
             ..problem.clone()
         };
         let race = AttentionRace::from_problem(problem);
-        let steps = AttentionExecutor::steps(strategy, race, CacheKind::of(problem))
+        let steps = AttentionExecutor::steps(strategy, race, CacheKind::from_problem(problem))
             .expect("the strategy should read the cache");
         for step in steps {
             let unbounded = AttentionExecutor::prepare_step(hw, step, &problem.unbounded());
@@ -912,6 +912,58 @@ mod tests {
         let declined = AttentionExecutor::prepare(&hw, &settings, &short);
 
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_SHORT));
+    }
+
+    /// A partial kernel's launches prepare, its merge with them, wherever the partial launch alone
+    /// prepares: at every setting, on devices whose cubes meet within a launch or not, at decode
+    /// depths and on a prompt.
+    #[test]
+    fn a_split_prepares_wherever_its_partial_does() {
+        let mut unmet = offering(devices::m2_pro(), 8);
+        devices::features(&mut unmet).device_memory_scope = false;
+        let problems = [qwen(1, 1), qwen(1, 100), qwen(1, 4096), qwen(512, 512)];
+        for hw in [
+            offering(devices::m2_pro(), 8),
+            offering(devices::h100(), 16),
+            unmet,
+        ] {
+            for problem in problems.iter().map(AttentionRoutineProblem::unbounded) {
+                for settings in
+                    AttentionExecutor::settings(&hw, AttentionKernel::HypercubeShufflePartial)
+                {
+                    let AttentionRoutineSettings::HypercubeShufflePartial(partial) = settings
+                    else {
+                        panic!("the shuffle partial lists its own settings");
+                    };
+                    let alone =
+                        HypercubeShufflePartialAttentionRoutine::prepare(&hw, &problem, &partial);
+                    let split = AttentionExecutor::prepare(&hw, &settings, &problem);
+                    assert_eq!(
+                        alone.is_ok(),
+                        split.is_ok(),
+                        "{settings}: {:?}",
+                        split.err()
+                    );
+                }
+                for settings in
+                    AttentionExecutor::settings(&hw, AttentionKernel::HypercubeFragmentPartial)
+                {
+                    let AttentionRoutineSettings::HypercubeFragmentPartial(partial) = settings
+                    else {
+                        panic!("the fragment partial lists its own settings");
+                    };
+                    let alone =
+                        HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &partial);
+                    let split = AttentionExecutor::prepare(&hw, &settings, &problem);
+                    assert_eq!(
+                        alone.is_ok(),
+                        split.is_ok(),
+                        "{settings}: {:?}",
+                        split.err()
+                    );
+                }
+            }
+        }
     }
 
     /// A partial launch on no workspace declines it.

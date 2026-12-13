@@ -4,9 +4,9 @@
 use crate::kernels::CACHE_SEQUENCES_DISAGREE;
 use crate::kernels::conversion::distinct_elements;
 use crate::kernels::{
-    AttentionCache, AttentionKey, AttentionQueries, AttentionRoutineProblem, AttentionScoring,
-    AttentionWorkspace, KvSource, PackedAttentionCache, QueryDimension, QueryLayout,
-    SCALED_PACKED_UNREAD,
+    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionQueries,
+    AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
+    QueryDimension, QueryLayout, SCALED_PACKED_UNREAD,
 };
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
@@ -296,6 +296,10 @@ impl AttentionTensors {
     /// The same attention, its launches keeping their partials, counters and converted query in
     /// `workspace` ([`AttentionWorkspace`]): a launch that keeps any declines where none is
     /// attached, or where this one is too small.
+    ///
+    /// # Guarantees
+    ///
+    /// The problem changes in the workspace's capacity alone.
     pub fn with_workspace(mut self, workspace: AttentionWorkspace) -> Self {
         self.problem.workspace = Some(workspace.capacity());
         self.workspace = Some(workspace);
@@ -329,7 +333,7 @@ impl AttentionTensors {
         if self.query_runs.is_some() {
             return Err(ATTENTION_MASK_UNREAD);
         }
-        let (batch, heads, queries) = self.caller_dims();
+        let (batch, heads, queries) = self.problem.caller_dims();
         if mask.shape().as_slice() != [batch, heads, queries, self.kv.seq_kv()] {
             return Err(ATTENTION_MASK_UNREAD);
         }
@@ -351,7 +355,7 @@ impl AttentionTensors {
         if self.query_runs.is_some() || matches!(self.kv.cache, AttentionCache::Packed(_)) {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
-        let (batch, heads, queries) = self.caller_dims();
+        let (batch, heads, queries) = self.problem.caller_dims();
         if logsumexp.shape().as_slice() != [batch, heads, queries]
             || logsumexp.elem() != AttentionRoutineProblem::SUM
         {
@@ -381,20 +385,36 @@ impl AttentionTensors {
     }
 
     /// The key of this call over the first `depth_count` keys, as its caller buckets its depth
-    /// ([`AttentionKey::at_depth`]).
-    pub fn key(&self, depth_count: usize) -> AttentionKey {
-        AttentionKey::at_depth(
+    /// ([`AttentionKey::at_depth`]): what a caller measuring the kernels races a float call under.
+    ///
+    /// # Guarantees
+    ///
+    /// Only a float call is keyed: a packed call is no call a caller races, and runs
+    /// [`AttentionStrategy::Heuristic`](crate::AttentionStrategy::Heuristic).
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache.
+    pub fn key_at_depth(&self, depth_count: usize) -> Result<AttentionKey, Decline> {
+        self.float_cache()?;
+        Ok(AttentionKey::at_depth(
             &self.problem,
             self.scoring,
             self.mask.is_some(),
             depth_count,
-        )
+        ))
     }
 
     /// What one query of each head costs over the first `depth_count` keys
-    /// ([`AttentionRoutineProblem::one_query_work`]).
-    pub fn one_query_work(&self, depth_count: usize) -> Work {
-        self.problem.one_query_work(depth_count)
+    /// ([`AttentionRoutineProblem::one_query_work_at_depth`]), as a caller racing a float call
+    /// weighs it.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache, which no caller races.
+    pub fn one_query_work_at_depth(&self, depth_count: usize) -> Result<Work, Decline> {
+        self.float_cache()?;
+        Ok(self.problem.one_query_work_at_depth(depth_count))
     }
 
     /// The client the operands live on, which a launch submits to.
@@ -404,14 +424,16 @@ impl AttentionTensors {
 }
 
 impl AttentionTensors {
-    /// The batch, the query heads and the queries of a sequence as the caller states them.
-    fn caller_dims(&self) -> (usize, usize, usize) {
-        let problem = &self.problem;
-        let (group, queries) = problem
-            .queries
-            .dimension()
-            .caller_extents(problem.group_count, problem.query_count);
-        (problem.batch_count, problem.kv_head_count * group, queries)
+    /// Nothing, where the keys and values are a float cache.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache.
+    fn float_cache(&self) -> Result<(), Decline> {
+        match self.kv.cache {
+            AttentionCache::Packed(_) => Err(ATTENTION_PACKED_UNREAD),
+            AttentionCache::Float { .. } => Ok(()),
+        }
     }
 
     /// `out` where it is what the attention of `query` writes, values of `value` elements: the
@@ -1188,6 +1210,19 @@ mod tests {
         assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
     }
 
+    /// A packed call is no call a caller races: neither its key nor its work is stated.
+    #[test]
+    fn a_packed_call_is_not_keyed() {
+        let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
+        let tensors = attend_over(kv).expect("an attention");
+
+        assert_eq!(tensors.key_at_depth(3).err(), Some(ATTENTION_PACKED_UNREAD));
+        assert_eq!(
+            tensors.one_query_work_at_depth(3).err(),
+            Some(ATTENTION_PACKED_UNREAD)
+        );
+    }
+
     /// Queries of `2^32` elements, views of one: a head dim at stride zero counts each.
     #[test]
     fn queries_past_a_u32_decline() {
@@ -1268,6 +1303,7 @@ mod tests {
         let (tensors, _) = attention_into(&client, queries, kv, scoring)
             .expect("listed blocks within a page, attended whole");
 
-        assert_eq!(tensors.key(12).page_size, Some(4));
+        let key = tensors.key_at_depth(12).expect("a float cache is keyed");
+        assert_eq!(key.page_size, Some(4));
     }
 }

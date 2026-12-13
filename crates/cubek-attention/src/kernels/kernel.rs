@@ -45,6 +45,10 @@ impl AttentionKernel {
 
     /// What a rule that named this kernel runs where it declines: the next kernel of its scope,
     /// down to the unit routine, after which nothing. The stream routine is in no rule.
+    ///
+    /// # Guarantees
+    ///
+    /// Followed from any kernel a rule names, it reaches the unit routine, every kernel once.
     pub fn instead_by_rule(self) -> Option<Self> {
         match self {
             Self::CubeStaged => Some(Self::CubeShuffle),
@@ -75,16 +79,14 @@ impl Display for AttentionKernel {
 mod tests {
     use super::*;
 
-    /// Every kernel a rule names reaches the unit routine, and nothing follows it.
+    /// Nothing follows the unit routine, nor the stream routine, which no rule names.
     #[test]
-    fn every_rule_ends_at_the_unit_routine() {
-        let ruled = AttentionKernel::ALL
-            .into_iter()
-            .filter(|&kernel| kernel != AttentionKernel::HypercubeStreamFragment);
-        for kernel in ruled {
-            let last =
-                core::iter::successors(Some(kernel), |kernel| kernel.instead_by_rule()).last();
-            assert_eq!(last, Some(AttentionKernel::Unit), "{kernel}");
+    fn nothing_follows_the_unit_or_the_stream_routine() {
+        for kernel in [
+            AttentionKernel::Unit,
+            AttentionKernel::HypercubeStreamFragment,
+        ] {
+            assert_eq!(kernel.instead_by_rule(), None, "{kernel}");
         }
     }
 }

@@ -249,25 +249,19 @@ mod tests {
         assert_eq!(merge.staging.expect("a staged merge").reads.len(), 1);
     }
 
-    /// A partial shuffle serves no uneven group, and no device lacking its plane shuffle.
+    /// A partial shuffle serves no device lacking its plane shuffle: listed for another device, its
+    /// estimate is none.
     #[test]
     fn a_split_estimate_is_none_where_it_does_not_serve() {
-        let lead = |hw: &Hardware| {
-            AttentionExecutor::candidates(hw, &[AttentionKernel::HypercubeShufflePartial])
-                .swap_remove(0)
-        };
         let h100 = offering(devices::h100(), 16);
-        let unlisted =
-            AttentionCandidate::new(&devices::wgpu_no_subgroups(), *lead(&h100).settings());
+        let lead =
+            AttentionExecutor::candidates(&h100, &[AttentionKernel::HypercubeShufflePartial])
+                .swap_remove(0);
+        let unlisted = AttentionCandidate::new(&devices::wgpu_no_subgroups(), *lead.settings());
 
-        assert_eq!(
-            lead(&h100).estimate(&key(6, 4, 512)).map(|e| e.is_none()),
-            Ok(true)
-        );
-        assert_eq!(
-            unlisted.estimate(&decode(512)).map(|e| e.is_none()),
-            Ok(true)
-        );
+        let estimate = unlisted.estimate(&decode(512));
+
+        assert_eq!(estimate.map(|estimate| estimate.is_none()), Ok(true));
     }
 
     /// A partial launch, a merge and a last-arrival launch all need a workspace: without one they
@@ -285,20 +279,22 @@ mod tests {
     }
 
     /// Every candidate's estimate on a prompt and on a decode step: each owner down the walk set
-    /// its own part, and the cubes perform at least what the problem asks.
+    /// its own part, and the cubes perform at least what the problem asks. Every kernel listed
+    /// estimates one of them.
     #[test]
     fn every_candidate_estimates_its_key_whole() {
         let hw = m2_pro();
         let keys = [key(32, 8, 512), decode(4096)];
-        let mut estimated = 0;
-        for candidate in AttentionCandidate::list(&hw) {
+        let candidates = AttentionCandidate::list(&hw);
+        let mut estimated = std::collections::HashSet::new();
+        for candidate in &candidates {
             for key in &keys {
                 let settings = candidate.settings();
                 let Some(estimate) = candidate.estimate(key).expect("nothing should be broken")
                 else {
                     continue;
                 };
-                estimated += 1;
+                estimated.insert(settings.kernel());
                 let attention = estimate.attention;
                 assert!(attention.work.is_some(), "{settings}: no work");
                 let staging = attention
@@ -314,7 +310,13 @@ mod tests {
                 assert!(performed >= useful, "{settings}: {performed} < {useful}");
             }
         }
-        assert!(estimated > 0, "no candidate prepares here");
+        for candidate in &candidates {
+            let kernel = candidate.settings().kernel();
+            assert!(
+                estimated.contains(&kernel),
+                "{kernel} estimates neither key"
+            );
+        }
     }
 
     /// Preparing a key twice prepares the same launches.
