@@ -96,9 +96,10 @@ impl PlaneShuffleAttentionMicrokernel {
     fn registers_per_unit(&self, item: &AttentionWorkItem) -> u32 {
         let units_per_key = self.units_per_key;
         let held = self.seq_q() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
-        let in_flight =
-            self.keys_in_flight * (item.head_dim + item.val_dim).div_ceil(units_per_key);
-        (held * item.sum.size() + in_flight * item.elements.key.size()).div_ceil(4) as u32
+        let key_bytes = item.head_dim.div_ceil(units_per_key) * item.elements.key.size();
+        let value_bytes = item.val_dim.div_ceil(units_per_key) * item.elements.value.size();
+        let in_flight = self.keys_in_flight * (key_bytes + value_bytes);
+        (held * item.sum.size() + in_flight).div_ceil(4) as u32
     }
 }
 
@@ -260,5 +261,47 @@ impl PlaneShuffleAttentionMicrokernel {
             units_per_key: count(self.units_per_key),
             keys_in_flight: count(self.keys_in_flight),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::{AttentionCacheKind, AttentionReading};
+    use cubecl::ir::{ElemType, FloatKind};
+
+    /// A unit's values in flight count at the value's element: an `e4m3` cache's keys beside
+    /// `f16` values keep more registers than the same keys beside `e4m3` values.
+    #[test]
+    fn values_in_flight_count_at_their_own_element() {
+        let (e4m3, f16) = (
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::Float(FloatKind::F16),
+        );
+        let item = |value| AttentionWorkItem {
+            elements: AttentionOperands {
+                query: f16,
+                key: e4m3,
+                value,
+                out: f16,
+            },
+            sum: ElemType::Float(FloatKind::F32),
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let plane = PlaneShuffleAttentionMicrokernel {
+            seq_q: 4,
+            units_per_key: 16,
+            keys_in_flight: 2,
+            teams: 2,
+        };
+        // Two keys in flight, each unit holding 8 of a value's 128 elements, one byte more each.
+        assert_eq!(
+            plane.registers_per_unit(&item(f16)) - plane.registers_per_unit(&item(e4m3)),
+            2 * 8 / 4
+        );
     }
 }

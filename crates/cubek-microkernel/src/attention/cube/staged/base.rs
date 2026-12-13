@@ -60,6 +60,12 @@ pub struct CubeStagedAttentionMicrokernel {
     units: usize,
 }
 
+/// Why a cube declines planes that split the keys of several groups of rows: the softmax state
+/// they merge in lies in slots indexed by their place along the keys alone.
+const ROW_GROUPS_SHARE_SLOTS: &str = "planes that split the keys merge their softmax state in \
+     slots indexed by their place along the keys alone, so they hold one head and one plane along \
+     its queries";
+
 #[cube]
 impl CubeStagedAttentionMicrokernel {
     /// One cube's box: its keys and values walked a stage at a time with planes that read the
@@ -385,9 +391,9 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
 
     /// The plane fragments' candidates, a plane each for every head the cube holds along every
     /// plane of its queries and of their keys, the ring resolved against the stages the cube's
-    /// units fill. Planes that split the keys merge their rows' softmax state: the candidates end
-    /// at the first plane that keeps its score in its fragments, each unit holding the state of
-    /// its own rows.
+    /// units fill. Planes that split the keys merge their rows' softmax state: they hold one group
+    /// of rows, and the candidates end at the first plane that keeps its score in its fragments,
+    /// each unit holding the state of its own rows.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
@@ -399,7 +405,10 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
             planes_along_keys: settings.planes_along_keys.get(),
         };
         let merges = layout.planes_along_keys > 1;
-        let units = hw.plane_dim().ok();
+        let units = hw
+            .plane_dim()
+            .ok()
+            .filter(|_| !merges || layout.row_groups() == 1);
         let (pipelining, stage_layout) = (settings.pipelining, settings.layout);
         PlaneFragmentAttentionMicrokernel::candidates(hw, item, &settings.plane)
             .take_while(move |plane| !merges || plane.merges_rows().is_ok())
@@ -421,8 +430,10 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
     /// fragments' reason.
     fn decline(settings: &Self::Settings) -> &'static str {
         let merges = settings.planes_along_keys.get() > 1;
-        match (merges, settings.plane.score) {
-            (true, ScoreHolder::Fragments) => {
+        let row_groups = settings.heads.get() * settings.planes_along_queries.get();
+        match (merges, row_groups > 1, settings.plane.score) {
+            (true, true, _) => ROW_GROUPS_SHARE_SLOTS,
+            (true, false, ScoreHolder::Fragments) => {
                 PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED
             }
             _ => PlaneFragmentAttentionMicrokernel::DECLINE,
@@ -455,7 +466,7 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
 impl CubeStagedAttentionMicrokernel {
     /// Bytes of shared memory its planes that split the same rows' keys meet in once the walk
     /// ends; none where no planes split them: the sum of the products of the planes holding the
-    /// same rows, and every plane's softmax state, beside the stages, since
+    /// same rows, and the maxima and sums of every plane's softmax state, beside the stages, since
     /// the compiler does not hand a freed stage's bytes to what is declared after it.
     fn merge_bytes(&self, item: &AttentionWorkItem) -> usize {
         let layout = self.layout;
@@ -463,7 +474,7 @@ impl CubeStagedAttentionMicrokernel {
             return 0;
         }
         let rows = layout.row_groups() * self.plane.seq_q();
-        let softmax = layout.planes() * self.plane.seq_q();
+        let softmax = 2 * layout.planes_along_keys * self.plane.seq_q();
         (rows * item.val_dim + softmax) * item.sum.size()
     }
 
@@ -594,6 +605,7 @@ mod tests {
     use crate::attention::{AttentionCacheKind, AttentionReading, G, Q};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
     use cubecl::tile::stage::Pipelining;
     use cubek_std::devices;
     use cubek_std::microkernel::CubeFootprint;
@@ -767,6 +779,41 @@ mod tests {
                 assert_eq!(total, plane, "{pipelining}");
             }
         }
+    }
+
+    /// Planes that split the keys of two groups of rows would merge their softmax state in the
+    /// same slots: the cube declines them, naming the shared slots.
+    #[test]
+    fn planes_splitting_the_keys_of_two_row_groups_decline() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                .held_in(ScoreHolder::Window),
+            heads: NonZeroUsize::MIN,
+            planes_along_queries: NonZeroUsize::new(2).unwrap(),
+            planes_along_keys: NonZeroUsize::new(2).unwrap(),
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        assert_eq!(
+            CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &settings).err(),
+            Some(Decline::Unserved {
+                why: ROW_GROUPS_SHARE_SLOTS
+            })
+        );
+    }
+
+    /// Planes splitting the keys meet in every row's sum and in the maxima and sums of every
+    /// plane's softmax state: four planes of sixteen rows over a value dim of 128, in `f32`.
+    #[test]
+    fn the_merge_counts_every_planes_softmax_state() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = f16_item();
+        let microkernel = CubeStagedAttentionMicrokernel::best(&hw, &item, &split_keys(4))
+            .expect("the device runs four planes along the keys");
+        let rows = microkernel.plane.seq_q();
+        let softmax = 2 * 4 * rows * item.sum.size();
+        let sums = rows * item.val_dim * item.sum.size();
+        assert_eq!(microkernel.merge_bytes(&item), softmax + sums);
     }
 
     /// The merge its planes meet in reads the slots they leave: one for each plane along the
