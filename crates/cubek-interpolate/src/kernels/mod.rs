@@ -3,7 +3,7 @@
 //! tensors and their binding, the filters a kernel weighs the taps with, the selector, and the
 //! routines, one folder each.
 //!
-//! Each output position expands into a square of source taps. A gathered input tile holds those
+//! Each output position expands into a window of source taps. A gathered input tile holds those
 //! samples, a procedural tile supplies separable filter weights, and the microkernel reduces the
 //! taps into the output's channels.
 

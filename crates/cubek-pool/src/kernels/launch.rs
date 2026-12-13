@@ -37,9 +37,15 @@ pub trait PoolRoutine: Routine<Problem = PoolRoutineProblem> {
         grid: &Grid,
     ) -> Result<PoolBinding, Decline>;
 
-    /// Launch its kernel on `grid` over `binding`, `tensors`' operands as [`bind`](Self::bind)
-    /// bound them, which carry every decision of its blueprint.
-    fn dispatch(&self, tensors: &PoolTensors, binding: PoolBinding, grid: Grid);
+    /// Launch the kernel `blueprint` compiles on `grid` over `binding`, `tensors`' operands as
+    /// [`bind`](Self::bind) bound them.
+    fn dispatch(
+        &self,
+        tensors: &PoolTensors,
+        binding: PoolBinding,
+        blueprint: Self::Blueprint,
+        grid: Grid,
+    );
 }
 
 /// `tensors` pooled by `routine` at `settings` on `hw`.
@@ -55,7 +61,7 @@ pub fn launch_pool_routine<R: PoolRoutine>(
 ) -> Result<(), Decline> {
     let (blueprint, grid) = R::prepare(hw, tensors.problem(), settings)?;
     let binding = routine.bind(tensors, &blueprint, &grid)?;
-    routine.dispatch(tensors, binding, grid);
+    routine.dispatch(tensors, binding, blueprint, grid);
     Ok(())
 }
 

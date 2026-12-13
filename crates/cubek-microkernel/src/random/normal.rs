@@ -1,30 +1,38 @@
-use crate::random::{
-    Distribution, DistributionArgs, DrawnLines, PrngState, Transcendentals, polynomial,
-    to_unit_interval_open,
-};
-use core::f32::consts::PI;
+use crate::random::interval::to_unit_interval_open;
+use crate::random::{Distribution, PrngState, TranscendentalForm, polynomial};
+use core::f32::consts::TAU;
 use cubecl::prelude::*;
-use cubecl::tile::Tile;
 
-/// Values of mean `mean` and standard deviation `std`, two lines a draw by the Box-Muller
-/// transform.
+/// Values of the mean and standard deviation of its [`NormalArgs`], two lines a draw by the
+/// Box-Muller transform, each converted to the output's element.
+///
+/// # Assumptions
+///
+/// - The standard deviation is at least zero.
+#[derive(Debug, Clone, Copy)]
+pub struct Normal;
+
+/// A normal draw's parameters.
 #[derive(CubeLaunch, CubeType)]
-pub struct Normal {
+pub struct NormalArgs {
     pub mean: f32,
     pub std: f32,
 }
 
+/// A normal draw's parameters, splat to the line.
 #[derive(CubeType)]
 pub struct NormalParams<N: Size> {
-    mean: Vector<f32, N>,
-    std: Vector<f32, N>,
+    pub mean: Vector<f32, N>,
+    pub std: Vector<f32, N>,
 }
 
 #[cube]
 impl Distribution for Normal {
+    type Args = NormalArgs;
     type Params<N: Size> = NormalParams<N>;
+    const LINES_PER_DRAW: usize = 2;
 
-    fn params<N: Size>(args: &Normal) -> NormalParams<N> {
+    fn params<E: Numeric, N: Size>(args: &NormalArgs) -> NormalParams<N> {
         NormalParams::<N> {
             mean: Vector::new(args.mean),
             std: Vector::new(args.std),
@@ -34,44 +42,42 @@ impl Distribution for Normal {
     fn draw<E: Numeric, N: Size>(
         params: &NormalParams<N>,
         state: &mut PrngState<N>,
-        out: &mut Tile,
-        lines: &DrawnLines,
-        nth: usize,
-        #[comptime] transcendentals: Transcendentals,
-    ) {
-        // Both arms need the open interval: `ln(0)` is `-inf` in hardware and a large
-        // finite value in the polynomial arm, so a closed draw would disagree.
+        #[comptime] form: TranscendentalForm,
+    ) -> Sequence<Vector<E, N>> {
+        // Both forms need the open interval: `ln(0)` is `-inf` as an instruction and a large
+        // finite value as a polynomial, so a closed draw would disagree.
         let unit_0 = to_unit_interval_open(state.advance());
         let unit_1 = to_unit_interval_open(state.advance());
 
-        let (log, cosine, sine) = match transcendentals {
-            Transcendentals::Instructions => {
-                let angle = Vector::new(2.0f32 * PI) * unit_1;
-                (unit_0.ln(), angle.cos(), angle.sin())
-            }
-            Transcendentals::Polynomial => {
-                let (cosine, sine) = polynomial::cos_sin_turns(unit_1);
-                (polynomial::ln(unit_0), cosine, sine)
-            }
+        let (log, cosine, sine) = match form {
+            TranscendentalForm::Instructions => instruction_transcendentals(unit_0, unit_1),
+            TranscendentalForm::Polynomial => polynomial_transcendentals(unit_0, unit_1),
         };
+        let radius = (log * Vector::new(-2.0f32)).sqrt() * params.std;
 
-        // Box-Muller transform
-        let coeff = (log * Vector::new(-2.0f32)).sqrt() * params.std;
-
-        let normal_0 = fma(cosine, coeff, params.mean);
-        let normal_1 = fma(sine, coeff, params.mean);
-
-        lines.write(out, 2 * nth, Vector::<E, N>::cast_from(normal_0));
-        lines.write(out, 2 * nth + 1, Vector::<E, N>::cast_from(normal_1));
+        let mut drawn = Sequence::new();
+        drawn.push(Vector::<E, N>::cast_from(fma(cosine, radius, params.mean)));
+        drawn.push(Vector::<E, N>::cast_from(fma(sine, radius, params.mean)));
+        drawn
     }
 }
 
-impl DistributionArgs for Normal {
-    type Args = Self;
+/// `ln(log_of)`, then the cosine and sine of `turns` of a full turn, as the device's instructions.
+#[cube]
+fn instruction_transcendentals<N: Size>(
+    log_of: Vector<f32, N>,
+    turns: Vector<f32, N>,
+) -> (Vector<f32, N>, Vector<f32, N>, Vector<f32, N>) {
+    let angle = Vector::new(TAU) * turns;
+    (log_of.ln(), angle.cos(), angle.sin())
+}
 
-    const LINES_PER_DRAW: usize = 2;
-
-    fn args(self) -> NormalLaunch {
-        NormalLaunch::new(self.mean, self.std)
-    }
+/// `ln(log_of)`, then the cosine and sine of `turns` of a full turn, as polynomials.
+#[cube]
+fn polynomial_transcendentals<N: Size>(
+    log_of: Vector<f32, N>,
+    turns: Vector<f32, N>,
+) -> (Vector<f32, N>, Vector<f32, N>, Vector<f32, N>) {
+    let (cosine, sine) = polynomial::cos_sin_turns(turns);
+    (polynomial::ln(log_of), cosine, sine)
 }

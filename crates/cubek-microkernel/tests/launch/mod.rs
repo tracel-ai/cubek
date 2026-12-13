@@ -35,3 +35,5 @@ mod window;
 pub use lines::Lines;
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 pub use row_batch::RowBatch;
+#[cfg(any(feature = "pool", feature = "interpolate"))]
+pub use window::{Channels, WindowDimension};
