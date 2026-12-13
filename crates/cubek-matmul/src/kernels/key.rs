@@ -480,9 +480,12 @@ mod destination_serde {
     }
 }
 
-/// Unified, idempotent autotune key for tiled matrix multiplication.
+/// Unified, idempotent autotune key for tiled matrix multiplication, its extents bucketed
+/// logarithmically (`O(log N)` distinct keys).
 ///
-/// Extents are bucketed logarithmically (`O(log N)` distinct keys) while preserving:
+/// # Guarantees
+///
+/// Bucketing preserves:
 /// - Zero extents (`0` is never clamped to `1`).
 /// - Exact power-of-two divisibility along `k`, `n`, and col-major `m` (so re-keying any
 ///   representative produces the identical key across row, col, pitched, and tiled layouts).
@@ -760,7 +763,7 @@ impl MatmulKey {
         };
 
         // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches` is at most
-        // `EXACT_STREAMED_PRODUCT_CEILING`, so the few-rows admission thresholds
+        // `MAX_EXACT_STREAMED_ROW_COUNT`, so the few-rows admission thresholds
         // (`FLOAT_FEW_ROWS`, `QUANTIZED_FEW_ROWS`) are never crossed by independent anchoring;
         // otherwise anchor `m` preserving divisibility along `M` for col-major LHS idempotency.
         let m_align = match lhs_raw.layout == OperandLayout::Along(M) {
@@ -770,7 +773,7 @@ impl MatmulKey {
         let preserve_streamed_product = rhs_batching == MatmulBatching::Shared
             && m > 0
             && batches > 1
-            && m.saturating_mul(batches) <= Self::EXACT_STREAMED_PRODUCT_CEILING;
+            && m.saturating_mul(batches) <= Self::MAX_EXACT_STREAMED_ROW_COUNT;
         let (m_count, batch_count) = if preserve_streamed_product {
             (m, batches)
         } else {
@@ -973,15 +976,27 @@ impl MatmulKey {
     }
 }
 
-// The key anchors `batches` to its power-of-two bucket and `m` to a representative in
-// `(bucket / 2, bucket]` of its own, which lies on the same side of every power of two as `m`;
-// past `EXACT_STREAMED_PRODUCT_CEILING`, their product then lies past every power of two
-// `m * batches` is past. It keeps the side of a few-rows boundary only where the boundary is a
+// The key anchors `batches` to its power-of-two bucket, capped at `MAX_BATCH_BUCKET_COUNT`, and
+// `m` to a representative in `(bucket / 2, bucket]` of its own bucket, capped at
+// `MAX_M_BUCKET_COUNT`. Past `MAX_EXACT_STREAMED_ROW_COUNT` rows, their product then lies past
+// every power of two `m * batches` lies past that is below the batch cap and at most half the `m`
+// cap: a capped `batches` alone makes the product the batch cap, and a capped `m` alone passes
+// half the `m` cap. It keeps the side of a few-rows boundary only where the boundary is such a
 // power of two.
-const _: () = assert!(
-    FLOAT_FEW_ROWS.is_power_of_two() && QUANTIZED_FEW_ROWS.is_power_of_two(),
-    "the key keeps the few-rows boundaries only where they are powers of two"
-);
+const _: () = {
+    assert!(
+        FLOAT_FEW_ROWS.is_power_of_two() && QUANTIZED_FEW_ROWS.is_power_of_two(),
+        "the key keeps the few-rows boundaries only where they are powers of two"
+    );
+    assert!(
+        MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT < MatmulKey::MAX_BATCH_BUCKET_COUNT,
+        "a capped batch count keeps the product past a few-rows boundary only below the batch cap"
+    );
+    assert!(
+        2 * MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT <= MatmulKey::MAX_M_BUCKET_COUNT,
+        "a capped m keeps the product past a few-rows boundary only up to half the m cap"
+    );
+};
 
 impl MatmulKey {
     const MAX_M_BUCKET_COUNT: usize = 8192;
@@ -995,7 +1010,7 @@ impl MatmulKey {
     /// Maximum streamed rows (`m * batches`) whose exact product is preserved so the few-rows
     /// admission boundaries ([`FLOAT_FEW_ROWS`], [`QUANTIZED_FEW_ROWS`]) never cross when
     /// anchoring `m` and `batches`: the larger of the two.
-    const EXACT_STREAMED_PRODUCT_CEILING: usize = if FLOAT_FEW_ROWS > QUANTIZED_FEW_ROWS {
+    const MAX_EXACT_STREAMED_ROW_COUNT: usize = if FLOAT_FEW_ROWS > QUANTIZED_FEW_ROWS {
         FLOAT_FEW_ROWS
     } else {
         QUANTIZED_FEW_ROWS
@@ -1380,7 +1395,7 @@ mod tests {
     fn few_rows_boundaries_keep_their_values() {
         assert_eq!(FLOAT_FEW_ROWS, 8);
         assert_eq!(QUANTIZED_FEW_ROWS, 16);
-        assert_eq!(MatmulKey::EXACT_STREAMED_PRODUCT_CEILING, 16);
+        assert_eq!(MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT, 16);
     }
 
     #[test]
