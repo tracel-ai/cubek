@@ -229,7 +229,8 @@ impl Routine for UnitBlockPagesAttentionRoutine {
             plane_width,
             shared_memory: 0,
         };
-        let grid = Grid::new(hw, &partitioning, resources)?;
+        let cubes = partitioning.cube_count_for(&hw.properties.hardware);
+        let grid = Grid::with_cube_count(hw, &partitioning, resources, cubes)?;
         Ok((UnitBlockPagesAttentionBlueprint { partitioning }, grid))
     }
 

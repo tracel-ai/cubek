@@ -2,7 +2,9 @@
 
 mod base;
 mod block_pages;
+mod convert_query;
 mod kernel;
 
 pub use base::*;
 pub use block_pages::*;
+pub use convert_query::*;

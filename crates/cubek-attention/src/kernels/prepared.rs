@@ -5,11 +5,12 @@ use crate::kernels::{
     AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
     CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
     HypercubeShuffleAttentionRoutineBlueprint, HypercubeStreamFragmentAttentionRoutineBlueprint,
-    PlaneSplitKeysMergeBlueprint, QueryLayout, UnitAttentionRoutineBlueprint,
+    PlaneSplitKeysMergeBlueprint, UnitAttentionRoutineBlueprint,
+    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
+    UnitConvertQueryAttentionRoutine,
 };
-use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::AttentionOperand;
+use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::Grid;
 
 /// The launches one attention kernel at one setting makes for a problem: the query converted where
@@ -56,8 +57,8 @@ impl AttentionPrepared {
     }
 
     /// How the launches read the query.
-    pub(crate) fn query(&self) -> PreparedQueryRead {
-        self.query
+    pub(crate) fn query(&self) -> &PreparedQueryRead {
+        &self.query
     }
 
     /// The bytes the launches keep in the workspace, the converted query's included.
@@ -84,47 +85,52 @@ impl AttentionPrepared {
     }
 }
 
-/// How a launch reads its query: where it lies, or converted ahead into the workspace at the
-/// element its microkernel serves it in, where it is not bound as words of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a launch reads its query: where it lies, or converted ahead into the workspace, at the
+/// element its microkernel serves it in, by the conversion routine's launch on its grid.
+#[derive(Clone, Debug)]
 pub enum PreparedQueryRead {
     AsStored,
-    Converted { served: ElemType },
+    Converted(
+        Box<(
+            UnitConvertQueryAttentionProblem,
+            UnitConvertQueryAttentionBlueprint,
+            Grid,
+        )>,
+    ),
 }
 
 impl PreparedQueryRead {
-    /// How a launch of `problem` reads a query its microkernel serves at `served`: a query of
-    /// `f32` words is bound as words and decoded as read, any other is converted ahead.
-    pub fn of(problem: &AttentionRoutineProblem, served: ElemType) -> Self {
-        let stored = problem.elements.query;
-        match (stored, served == stored) {
-            (_, true) => Self::AsStored,
-            (ElemType::Float(_), false) if stored.size() == size_of::<u32>() => Self::AsStored,
-            _ => Self::Converted { served },
+    /// The workspace bytes the converted query takes: none where it is read as stored.
+    pub fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
+        match self {
+            Self::AsStored => AttentionWorkspaceBytes::ZERO,
+            Self::Converted(conversion) => conversion.0.workspace_bytes(),
         }
     }
 
-    /// The element the query is converted to, where it is.
-    pub fn served(self) -> Option<ElemType> {
+    /// The estimate of the conversion's launch, where the query is converted.
+    pub fn estimate(&self) -> Option<KernelEstimate> {
         match self {
             Self::AsStored => None,
-            Self::Converted { served } => Some(served),
+            Self::Converted(conversion) => Some(UnitConvertQueryAttentionRoutine::estimate_launch(
+                conversion,
+            )),
         }
     }
+}
 
-    /// The workspace bytes the converted query of `problem` takes: every value it holds once,
-    /// queries end to end counted once and not once a sequence.
-    pub fn bytes(self, problem: &AttentionRoutineProblem) -> u64 {
-        let Some(served) = self.served() else {
-            return 0;
-        };
-        let values = match problem.queries {
-            QueryLayout::EndToEnd { total_count } => {
-                problem.heads() * total_count * problem.head_dim_count
+/// Two reads compared with the conversion's cube, whatever workspace each was prepared against.
+impl PartialEq for PreparedQueryRead {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::AsStored, Self::AsStored) => true,
+            (Self::Converted(this), Self::Converted(that)) => {
+                (this.0.element_count, this.0.stored, this.0.served)
+                    == (that.0.element_count, that.0.stored, that.0.served)
+                    && (&this.1, this.2.launch.cube_dim) == (&that.1, that.2.launch.cube_dim)
             }
-            QueryLayout::Dense { .. } => problem.elements_of(AttentionOperand::Query),
-        };
-        (values * served.size()) as u64
+            _ => false,
+        }
     }
 }
 

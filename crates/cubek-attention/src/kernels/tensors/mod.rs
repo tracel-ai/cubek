@@ -6,7 +6,6 @@ mod tests;
 pub use base::*;
 
 pub(crate) use base::binder::{
-    AttentionArrivingSlots, AttentionBinder, AttentionPartialSlots, AttentionQueryArg,
-    AttentionWorkspaceArgs,
+    AttentionArrivingSlots, AttentionBinder, AttentionPartialSlots, AttentionWorkspaceArgs,
 };
 pub(crate) use binding::*;

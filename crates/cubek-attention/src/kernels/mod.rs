@@ -12,7 +12,6 @@
 
 mod blueprint;
 mod candidate;
-mod conversion;
 mod estimate;
 mod executor;
 mod kernel;

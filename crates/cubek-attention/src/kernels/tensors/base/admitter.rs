@@ -1,12 +1,12 @@
 //! How the operands of an attention are admitted into its tensors ([`AttentionAdmitter`]).
 
 use super::{AdmittedQueries, AttentionTensors};
-use crate::kernels::conversion::distinct_elements;
 use crate::kernels::{
     ATTENTION_ELEMENT_UNVERIFIED, ATTENTION_GROUP_UNEVEN, ATTENTION_LENGTHS_UNREAD,
     ATTENTION_OUTPUT_OVERLAPS, ATTENTION_OUTPUT_UNWRITTEN, ATTENTION_QUERIES_UNCOUNTED,
     ATTENTION_QUERIES_UNREAD, AttentionCache, AttentionQueries, AttentionRoutineProblem,
     AttentionScoring, BlockPageReader, KvSource, PackedAttentionCache, QueryDimension, QueryLayout,
+    UnitConvertQueryAttentionRoutine,
 };
 use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
@@ -62,7 +62,11 @@ impl AttentionAdmitter {
         if query.shape().rank() != 4 {
             return Err(ATTENTION_QUERIES_UNREAD);
         }
-        if u32::try_from(distinct_elements(&query)).is_err() {
+        if u32::try_from(UnitConvertQueryAttentionRoutine::distinct_element_count(
+            &query,
+        ))
+        .is_err()
+        {
             return Err(ATTENTION_QUERIES_UNCOUNTED);
         }
         kv.admit()?;

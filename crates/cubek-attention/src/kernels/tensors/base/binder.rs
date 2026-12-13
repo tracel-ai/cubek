@@ -2,11 +2,11 @@
 //! ([`AttentionBinder`]).
 
 use super::{AdmittedQueries, AttentionTensors};
-use crate::kernels::conversion::{convert, converted_view};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionWorkspace, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
-    CacheScales, PreparedQueryRead, QueryLayout,
+    CacheScales, PreparedQueryRead, QueryLayout, UnitConvertQueryAttentionBlueprint,
+    UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
@@ -304,27 +304,33 @@ impl<'a> AttentionBinder<'a> {
         })
     }
 
-    /// The query as a launch reading it as `query` says reads it: where it lies, or its view in the
-    /// workspace, to convert it into.
+    /// The query as a launch reading it as `query` says reads it, where it lies or its view in
+    /// the workspace, and the conversion into that view, to run once every launch is bound: it
+    /// runs nothing where the query is read as stored.
     ///
     /// # Errors
     ///
     /// [`Decline::Broken`] where the workspace does not hold the converted query: its preparation
     /// read the capacity off these tensors.
-    pub fn query_arg(&self, query: PreparedQueryRead) -> Result<AttentionQueryArg, Decline> {
-        let Some(served) = query.served() else {
-            return Ok(AttentionQueryArg::AsStored);
+    pub fn query_arg<'q>(
+        &'q self,
+        query: &'q PreparedQueryRead,
+    ) -> Result<(AttentionQueryArg, impl FnOnce() + 'q), Decline> {
+        let converted = match query {
+            PreparedQueryRead::AsStored => None,
+            PreparedQueryRead::Converted(conversion) => Some(self.converted_query(conversion)?),
         };
-        let required = AttentionWorkspaceBytes {
-            query_bytes: query.bytes(&self.tensors.problem),
-            ..AttentionWorkspaceBytes::ZERO
+        let arg = match &converted {
+            None => AttentionQueryArg::AsStored,
+            Some((view, _)) => AttentionQueryArg::Converted(view.clone()),
         };
-        let workspace = self.workspace_holding(required)?;
-        Ok(AttentionQueryArg::Converted(converted_view(
-            &workspace.query,
-            &self.tensors.query,
-            served,
-        )))
+        let convert = move || {
+            if let Some((view, grid)) = converted {
+                let (client, query) = (&self.tensors.client, &self.tensors.query);
+                UnitConvertQueryAttentionRoutine::launch(client, grid, query, &view);
+            }
+        };
+        Ok((arg, convert))
     }
 
     /// The partials of `split_count` slots a query, each region where its offset starts.
@@ -364,16 +370,32 @@ impl<'a> AttentionBinder<'a> {
             ),
         })
     }
-
-    /// The query converted into `query`'s view of the workspace, where the launch reads one there.
-    pub fn convert_query(&self, query: &AttentionQueryArg) {
-        if let AttentionQueryArg::Converted(converted) = query {
-            convert(&self.tensors.client, &self.tensors.query, converted);
-        }
-    }
 }
 
 impl AttentionBinder<'_> {
+    /// The query's view in the workspace `conversion` converts it into, and the grid it launches
+    /// on.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold the converted query.
+    fn converted_query<'c>(
+        &self,
+        (problem, _, grid): &'c (
+            UnitConvertQueryAttentionProblem,
+            UnitConvertQueryAttentionBlueprint,
+            Grid,
+        ),
+    ) -> Result<(PlainTensor, &'c Grid), Decline> {
+        let workspace = self.workspace_holding(problem.workspace_bytes())?;
+        let view = UnitConvertQueryAttentionRoutine::converted_view(
+            &workspace.query,
+            &self.tensors.query,
+            problem.served,
+        );
+        Ok((view, grid))
+    }
+
     /// The attached workspace, where it holds `required`.
     ///
     /// # Errors

@@ -4,16 +4,17 @@
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionCandidate,
     AttentionEstimate, AttentionKernel, AttentionKey, AttentionLaunchPreparer, AttentionPrepared,
-    AttentionPreparedBlueprint, AttentionQueryArg, AttentionRace, AttentionRoutine,
-    AttentionRoutineProblem, AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs,
-    AttentionWorkspaceBytes, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
+    AttentionPreparedBlueprint, AttentionRace, AttentionRoutine, AttentionRoutineProblem,
+    AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceBytes,
+    CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
     PartialAttentionRoutine, PlaneSplitKeysMergeRoutine, PreparedQueryRead, PreparedSplitKeys,
-    UnitAttentionRoutine,
+    UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
+use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
 use cubek_std::Hardware;
@@ -366,7 +367,7 @@ impl AttentionExecutor {
     /// The [`Decline::Broken`] of a binding, which runs nothing.
     pub fn launch(prepared: &AttentionPrepared, tensors: &AttentionTensors) -> Result<(), Decline> {
         let binder = AttentionBinder::new(tensors);
-        let query = binder.query_arg(prepared.query())?;
+        let query = prepared.query();
         match prepared.blueprint() {
             AttentionPreparedBlueprint::Unit(launch) => {
                 Self::launch_one::<UnitAttentionRoutine, _, _>(&binder, tensors, query, launch)
@@ -409,27 +410,36 @@ impl AttentionExecutor {
         problem: &AttentionRoutineProblem,
         prepared: &AttentionPrepared,
     ) -> AttentionEstimate {
+        let query = prepared.query().estimate();
         match prepared.blueprint() {
             AttentionPreparedBlueprint::Unit(launch) => {
-                Self::estimate_one::<UnitAttentionRoutine>(problem, launch)
+                Self::estimate_one::<UnitAttentionRoutine>(problem, query, launch)
             }
             AttentionPreparedBlueprint::CubeStaged(launch) => {
-                Self::estimate_one::<CubeStagedAttentionRoutine>(problem, launch)
+                Self::estimate_one::<CubeStagedAttentionRoutine>(problem, query, launch)
             }
             AttentionPreparedBlueprint::CubeShuffle(launch) => {
-                Self::estimate_one::<CubeShuffleAttentionRoutine>(problem, launch)
+                Self::estimate_one::<CubeShuffleAttentionRoutine>(problem, query, launch)
             }
             AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(launch) => {
-                Self::estimate_one::<HypercubeLastArrivalShuffleAttentionRoutine>(problem, launch)
+                Self::estimate_one::<HypercubeLastArrivalShuffleAttentionRoutine>(
+                    problem, query, launch,
+                )
             }
             AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
-                Self::estimate_split::<HypercubeShufflePartialAttentionRoutine>(problem, split)
+                Self::estimate_split::<HypercubeShufflePartialAttentionRoutine>(
+                    problem, query, split,
+                )
             }
             AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
-                Self::estimate_split::<HypercubeFragmentPartialAttentionRoutine>(problem, split)
+                Self::estimate_split::<HypercubeFragmentPartialAttentionRoutine>(
+                    problem, query, split,
+                )
             }
             AttentionPreparedBlueprint::HypercubeStreamFragment(launch) => {
-                Self::estimate_one::<HypercubeStreamFragmentAttentionRoutine>(problem, launch)
+                Self::estimate_one::<HypercubeStreamFragmentAttentionRoutine>(
+                    problem, query, launch,
+                )
             }
         }
     }
@@ -479,24 +489,59 @@ impl AttentionExecutor {
         R::settings(hw).into_iter().map(into).collect()
     }
 
-    /// How a launch of `blueprint` for `problem` reads its query.
-    fn query_read<M: AttentionMicrokernel, SM>(
-        problem: &AttentionRoutineProblem,
-        blueprint: &AttentionBlueprint<M, SM>,
-    ) -> PreparedQueryRead {
-        let served = blueprint.microkernel.served(&problem.work_item());
-        PreparedQueryRead::of(problem, served.elements.get(AttentionOperand::Query))
-    }
-
-    /// How a launch of routine `R`'s `blueprint` for `problem` reads its query, and the bytes it
-    /// keeps in the workspace, where `problem`'s workspace holds the converted query: the routine
-    /// declined what it keeps there itself.
+    /// How a launch of `blueprint` for `problem` on `hw` reads its query: where it lies where its
+    /// microkernel serves it at its stored element or it is bound as `f32` words, decoded as read;
+    /// converted ahead otherwise.
     ///
     /// # Errors
     ///
-    /// [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) and
-    /// [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT), for the converted query.
+    /// What the conversion routine declines.
+    fn query_read<M: AttentionMicrokernel, SM>(
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        blueprint: &AttentionBlueprint<M, SM>,
+    ) -> Result<PreparedQueryRead, Decline> {
+        let served = blueprint.microkernel.served(&problem.work_item());
+        let (stored, served) = (
+            problem.elements.query,
+            served.elements.get(AttentionOperand::Query),
+        );
+        match (stored, served == stored) {
+            (_, true) => Ok(PreparedQueryRead::AsStored),
+            (ElemType::Float(_), false) if stored.size() == size_of::<u32>() => {
+                Ok(PreparedQueryRead::AsStored)
+            }
+            _ => Self::converted(
+                hw,
+                UnitConvertQueryAttentionProblem::for_query(problem, served),
+            ),
+        }
+    }
+
+    /// The query read converted ahead, as the conversion routine prepares `conversion` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// What the conversion routine declines.
+    fn converted(
+        hw: &Hardware,
+        conversion: UnitConvertQueryAttentionProblem,
+    ) -> Result<PreparedQueryRead, Decline> {
+        let (blueprint, grid) =
+            UnitConvertQueryAttentionRoutine::prepare_first_served(hw, &conversion)?;
+        Ok(PreparedQueryRead::Converted(Box::new((
+            conversion, blueprint, grid,
+        ))))
+    }
+
+    /// How a launch of routine `R`'s `blueprint` for `problem` on `hw` reads its query, and the
+    /// bytes it keeps in the workspace: the routine and the conversion declined their own shares.
+    ///
+    /// # Errors
+    ///
+    /// What the conversion routine declines.
     fn kept<R, M, SM>(
+        hw: &Hardware,
         problem: &AttentionRoutineProblem,
         blueprint: &AttentionBlueprint<M, SM>,
     ) -> Result<(PreparedQueryRead, AttentionWorkspaceBytes), Decline>
@@ -504,14 +549,9 @@ impl AttentionExecutor {
         R: AttentionRoutine<M, SM>,
         M: AttentionMicrokernel,
     {
-        let query = Self::query_read(problem, blueprint);
-        let converted = AttentionWorkspaceBytes {
-            query_bytes: query.bytes(problem),
-            ..AttentionWorkspaceBytes::ZERO
-        };
-        problem.admit_workspace(converted)?;
+        let query = Self::query_read(hw, problem, blueprint)?;
         let required = AttentionWorkspaceBytes {
-            query_bytes: converted.query_bytes,
+            query_bytes: query.workspace_bytes().query_bytes,
             ..R::workspace_slots(problem, blueprint).bytes(problem)
         };
         Ok((query, required))
@@ -529,7 +569,7 @@ impl AttentionExecutor {
         M: AttentionMicrokernel,
     {
         let launch = R::prepare(hw, problem, settings)?;
-        let (query, required) = Self::kept::<R, M, SM>(problem, &launch.0)?;
+        let (query, required) = Self::kept::<R, M, SM>(hw, problem, &launch.0)?;
         Ok(AttentionPrepared::new(
             query,
             required,
@@ -558,7 +598,7 @@ impl AttentionExecutor {
             R::merge_shape(problem, &partial.0),
             R::slot_width(&partial.0),
         )?;
-        let (query, required) = Self::kept::<R, M, SM>(problem, &partial.0)?;
+        let (query, required) = Self::kept::<R, M, SM>(hw, problem, &partial.0)?;
         let split = PreparedSplitKeys { partial, merge };
         Ok(AttentionPrepared::new(
             query,
@@ -572,7 +612,7 @@ impl AttentionExecutor {
     fn launch_one<R, M, SM>(
         binder: &AttentionBinder,
         tensors: &AttentionTensors,
-        query: AttentionQueryArg,
+        query: &PreparedQueryRead,
         launch: &(AttentionBlueprint<M, SM>, Grid),
     ) -> Result<(), Decline>
     where
@@ -582,16 +622,17 @@ impl AttentionExecutor {
     {
         let (blueprint, grid) = launch.clone();
         let kept = R::carve(binder, tensors.problem(), &blueprint)?;
+        let (converted, convert) = binder.query_arg(query)?;
         let attention = R::bind(
             tensors,
             AttentionWorkspaceArgs {
                 kept,
-                query: query.clone(),
+                query: converted,
             },
             blueprint,
             grid,
         )?;
-        binder.convert_query(&query);
+        convert();
         attention();
         Ok(())
     }
@@ -602,7 +643,7 @@ impl AttentionExecutor {
     fn launch_split<R, M, SM>(
         binder: &AttentionBinder,
         tensors: &AttentionTensors,
-        query: AttentionQueryArg,
+        query: &PreparedQueryRead,
         split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
     ) -> Result<(), Decline>
     where
@@ -613,16 +654,17 @@ impl AttentionExecutor {
         let (blueprint, grid) = split.partial.clone();
         let slots = R::carve(binder, tensors.problem(), &blueprint)?;
         let merge = PlaneSplitKeysMergeRoutine.bind(tensors, &slots, split.merge.clone());
+        let (converted, convert) = binder.query_arg(query)?;
         let partial = R::bind(
             tensors,
             AttentionWorkspaceArgs {
                 kept: slots,
-                query: query.clone(),
+                query: converted,
             },
             blueprint,
             grid,
         )?;
-        binder.convert_query(&query);
+        convert();
         partial();
         merge();
         Ok(())
@@ -642,10 +684,11 @@ impl AttentionExecutor {
     /// The estimate of routine `R`'s one launch for `problem`.
     fn estimate_one<R: Routine<Problem = AttentionRoutineProblem>>(
         problem: &AttentionRoutineProblem,
+        query: Option<KernelEstimate>,
         launch: &(R::Blueprint, Grid),
     ) -> AttentionEstimate {
         AttentionEstimate {
-            query: None,
+            query,
             attention: Self::kernel_estimate::<R>(problem, launch),
             merge: None,
         }
@@ -654,10 +697,11 @@ impl AttentionExecutor {
     /// The estimate of partial routine `R`'s launch for `problem`, and the merge's after it.
     fn estimate_split<R: Routine<Problem = AttentionRoutineProblem>>(
         problem: &AttentionRoutineProblem,
+        query: Option<KernelEstimate>,
         split: &PreparedSplitKeys<R::Blueprint>,
     ) -> AttentionEstimate {
         AttentionEstimate {
-            query: None,
+            query,
             attention: Self::kernel_estimate::<R>(problem, &split.partial),
             merge: Some(PlaneSplitKeysMergeRoutine.estimate(problem, &split.merge)),
         }
