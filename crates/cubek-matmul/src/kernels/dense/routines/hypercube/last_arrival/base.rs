@@ -390,7 +390,7 @@ impl HypercubeLastArrivalMatmulRoutine {
         if microkernel.cube.decoded().is_some() {
             view.check_reads(hw)?;
         }
-        if microkernel.cube.plane.instruction.block_scaled() {
+        if microkernel.cube.plane.instruction().block_scaled() {
             CubeStagedMatmulRoutine::check_block_scaled_step(
                 hw,
                 &item.packings(),

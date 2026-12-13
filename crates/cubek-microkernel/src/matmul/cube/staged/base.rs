@@ -208,7 +208,7 @@ impl CubeStagedMatmulMicrokernel {
         // A packed rhs's plane reads the stage as the rhs is stored, `K` in its blocks.
         candidates.extend(
             PlaneFragmentMatmulMicrokernel::candidates(hw, item, &settings.plane)
-                .map(|plane| match plane.blocks {
+                .map(|plane| match plane.blocks() {
                     Some(_) => plane.reading_a_stage_as_stored(),
                     None => plane,
                 })
@@ -240,7 +240,7 @@ impl CubeStagedMatmulMicrokernel {
             Some(stored) if one_step => Self::as_stored_candidates(hw, &stored, settings)
                 .into_iter()
                 .map(|candidate| Self {
-                    planned: candidate.plane.blocks,
+                    planned: candidate.plane.blocks(),
                     ..candidate
                 })
                 .collect(),
@@ -288,27 +288,21 @@ impl CubeStagedMatmulMicrokernel {
             })
             .into_iter()
             .filter_map(|plane| {
-                let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
+                let [(_, m), (_, n), (_, k)] = plane.instruction().shape();
                 let region =
                     BaseRegion::new(vectors.as_ref()?, Space::new(&[(M, m), (N, n), (K, k)]));
                 let block = Space::new(&[(K, block?)]);
                 let blocks = region.space().count_along(K, &block)?;
                 let depth = block.count_along(K, region.instruction())?;
-                let plane = PlaneFragmentMatmulMicrokernel {
-                    settings: PlaneFragmentMatmulMicrokernelSettings {
-                        along_m: settings
-                            .plane
-                            .along_m
-                            .checked_mul(NonZeroUsize::new(region.instructions(M))?)?,
-                        along_n: settings
-                            .plane
-                            .along_n
-                            .checked_mul(NonZeroUsize::new(region.instructions(N))?)?,
-                        depth: NonZeroUsize::new(depth)?,
-                        ..plane.settings
-                    },
-                    ..plane
-                };
+                let along_m = settings
+                    .plane
+                    .along_m
+                    .checked_mul(NonZeroUsize::new(region.instructions(M))?)?;
+                let along_n = settings
+                    .plane
+                    .along_n
+                    .checked_mul(NonZeroUsize::new(region.instructions(N))?)?;
+                let plane = plane.widened(along_m, along_n, NonZeroUsize::new(depth)?);
                 let stage_blocks = NonZeroUsize::new(blocks)?.checked_mul(settings.stage_steps)?;
                 let window = stage_blocks.get() * block.along(K);
                 Some(Self {
@@ -371,7 +365,7 @@ impl CubeStagedMatmulMicrokernel {
             staged: self.staged,
             store: self.store,
             reads: self.reads,
-            rows_along: self.plane.settings.rows_along,
+            rows_along: self.plane.grid().rows_along,
             contracted: K,
             room,
         }
@@ -451,7 +445,10 @@ impl CubeStagedMatmulMicrokernel {
                 .is_some_and(|blocks| blocks.packings.get(operand).is_some())
                 || self.reads.get(operand) != MatmulRead::AsBound
         };
-        let units_load = matches!(self.plane.instruction, PlaneFragmentInstruction::Mma { .. });
+        let units_load = matches!(
+            self.plane.instruction(),
+            PlaneFragmentInstruction::Mma { .. }
+        );
         MatmulOperand::INPUTS
             .into_iter()
             .filter(|&operand| !self.stages(operand))
@@ -461,7 +458,7 @@ impl CubeStagedMatmulMicrokernel {
     /// Planes one cube holds that contract: its layout along `m` and `n` times the planes along
     /// `K`, each a group of the planes its instruction spans.
     fn contracting_planes(&self) -> usize {
-        self.planes.count() * self.planes_along_k.get() * self.plane.instruction.planes()
+        self.planes.count() * self.planes_along_k.get() * self.plane.instruction().planes()
     }
 
     /// The box one step of its walk through `K` stages, in the space `cube_space` its cube covers:
@@ -517,11 +514,11 @@ impl CubeStagedMatmulMicrokernel {
             CubeStagedDepth::Steps => self.plane.statement().tiling,
             CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
         };
-        let mut planes = self.planes.counts_in(roles, self.plane.dimensions);
+        let mut planes = self.planes.counts_in(roles, self.plane.dimensions());
         if self.planes_along_k.get() > 1 {
             planes.push((walked, self.planes_along_k.get()));
         }
-        let tiling = match self.plane.instruction.planes() {
+        let tiling = match self.plane.instruction().planes() {
             1 => tiling.planes(&planes),
             group => tiling.plane_groups(group, &planes),
         };
@@ -532,7 +529,7 @@ impl CubeStagedMatmulMicrokernel {
     /// instruction bounces its cells and the planes store their fragments into the output
     /// itself. The one place the rule lives; a launch that must bounce masks its output.
     pub fn bounces_masked_output(&self) -> bool {
-        self.plane.cost.bounced_cell.is_some() && self.store == CubeStagedStore::Fragments
+        self.plane.cost().bounced_cell.is_some() && self.store == CubeStagedStore::Fragments
     }
 
     /// This microkernel as `hw` runs it for `item`, handed the box `cube_space` (of its
@@ -626,7 +623,7 @@ impl CubeStagedMatmulMicrokernel {
         placed: &CubeStagedBox,
     ) -> Result<CubeStagedResolved, Decline> {
         let stage = &placed.stage;
-        let plane_width = self.plane.instruction.units(hw)?;
+        let plane_width = self.plane.instruction().units(hw)?;
         let operands = self.staged_operands(item, stage, packings);
         let by_engine = operands
             .iter()
@@ -634,12 +631,12 @@ impl CubeStagedMatmulMicrokernel {
         if self.staged != StagedOperands::Both && by_engine {
             return Err(Self::IN_PLACE_BY_ENGINE);
         }
-        let instruction = self.plane.instruction;
+        let instruction = self.plane.instruction();
         let merges = matches!(self.drain(), CubeStagedDrain::Merged { .. });
         // A box the TMA engine stores is drained whole into shared memory first, and the
         // descriptor clips it at the output's edge: no fragment's window is cut short there.
         let cut_short = placed.masks_output && self.bounces_masked_output();
-        let window = match self.plane.cost.bounced_cell {
+        let window = match self.plane.cost().bounced_cell {
             Some(_) => self.scratch.at_least_bouncing(true),
             None => Scratch::None,
         };
@@ -714,7 +711,7 @@ impl CubeStagedMatmulMicrokernel {
         let operands = stage.operands(
             self.staged,
             item.elements,
-            self.plane.orders,
+            self.plane.statement().orders,
             self.reads,
             packings,
         );
@@ -972,12 +969,13 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
         let stage = self.stage(cube_space);
-        for requirement in stage.runs(self.staged, self.plane.statement().orders) {
+        let orders = self.plane.statement().orders;
+        for requirement in stage.runs(self.staged, orders) {
             vectorization.require(requirement);
         }
         self.fill.vectorize(vectorization);
         self.store.vectorize(vectorization);
-        let innermost = self.plane.orders.innermost(MatmulOperand::Out);
+        let innermost = orders.innermost(MatmulOperand::Out);
         vectorization.require(VectorRequirement::Access {
             operand: MatmulOperand::Out,
             elements: cube_space.leaf.extent(MatmulDimensions::MNK.of(innermost)),
@@ -989,7 +987,11 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
             MatmulDim::N => MatrixLayout::RowMajor,
             MatmulDim::M | MatmulDim::K => MatrixLayout::ColMajor,
         };
-        vectorization.require(self.plane.cost.line_requirement(MatmulOperand::Out, lines));
+        vectorization.require(
+            self.plane
+                .cost()
+                .line_requirement(MatmulOperand::Out, lines),
+        );
         self.plane.vectorize(&(), vectorization);
     }
 
@@ -1026,7 +1028,7 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
             ..MatmulStagingCount::new(
                 &cube_space.space,
                 stage,
-                self.plane.orders,
+                self.plane.statement().orders,
                 self.estimated_ring(item, stage),
                 out_run,
             )
@@ -1229,17 +1231,19 @@ impl MatmulMicrokernel for CubeStagedMatmulMicrokernel {
     /// planes load it, kept beside the values: MXFP8's word of four `ue8m0` scales covers four of
     /// its steps of 32. Its outer scale is its planes', its decoded stage [`Self::decoded`].
     fn statement(&self) -> MatmulStatement {
-        let block_scales = match self.plane.instruction.form() {
-            Some(form) if self.plane.instruction.scale_word_is_a_step(form) => BlockScales::Words,
+        let instruction = self.plane.instruction();
+        let block_scales = match instruction.form() {
+            Some(form) if instruction.scale_word_is_a_step(form) => BlockScales::Words,
             Some(_) | None => BlockScales::Fields,
         };
+        let plane = self.plane.statement();
         MatmulStatement {
             fill_engine: self.fill.engine,
             block_scales,
-            outer_scale: self.plane.statement().outer_scale,
+            outer_scale: plane.outer_scale,
             planned_space: self.planned,
             decoded_stage: self.decoded(),
-            ..MatmulStatement::new(self.tiling_in(1), self.plane.orders)
+            ..MatmulStatement::new(self.tiling_in(1), plane.orders)
         }
     }
 
@@ -1276,13 +1280,12 @@ impl CubeStagedMatmulMicrokernel {
         window: Scratch,
     ) -> CubeStagedSharedMemory {
         let (stage, planes) = (&placed.stage, placed.contracting_planes);
+        let orders = self.plane.statement().orders;
         let accumulator = match self.drain() {
             CubeStagedDrain::EachPlane => 0,
             CubeStagedDrain::Merged { planes, .. } => {
                 planes.get()
-                    * stage
-                        .operand_space(MatmulOperand::Out, self.plane.orders)
-                        .cells()
+                    * stage.operand_space(MatmulOperand::Out, orders).cells()
                     * item.sum.size()
             }
         };
@@ -1296,7 +1299,7 @@ impl CubeStagedMatmulMicrokernel {
             self.staged,
             item,
             storage,
-            self.plane.orders,
+            orders,
             self.reads,
             packings,
             |fill| self.fill.engine_of(fill),
@@ -1589,7 +1592,7 @@ mod tests {
             &CubeStagedMatmulMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        let [_, _, (_, k)] = staged.plane.instruction.shape();
+        let [_, _, (_, k)] = staged.plane.instruction().shape();
         assert_eq!(k, 16);
     }
 
@@ -1958,7 +1961,7 @@ mod tests {
         .next()
         .expect("a staged candidate exists");
         cube.reads = MatmulOperands::AS_BOUND;
-        cube.plane.blocks = item.blocks;
+        cube.plane = cube.plane.with_blocks(item.blocks);
         assert_eq!(
             cube.contraction_fill(&item, &stage),
             MoveFill::Decoded { value_bits: 4 }
@@ -1981,7 +1984,7 @@ mod tests {
         .next()
         .expect("a staged candidate exists");
         cube.reads = MatmulOperands::AS_BOUND;
-        cube.plane.blocks = item.blocks;
+        cube.plane = cube.plane.with_blocks(item.blocks);
         let boxes = MatmulOperands {
             lhs: 16 * 64,
             rhs: 16 * 64,

@@ -1,7 +1,7 @@
 use super::base::CubeStagedDrain;
 use crate::matmul::cube::CubeStagedStore;
+use crate::matmul::plane::PlaneStep;
 use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_fragment_microkernel};
-use crate::matmul::plane::{PlaneStep, plane_step};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{
@@ -478,7 +478,7 @@ impl CubeStagedStepContractor {
         for plane in stage.walk().unrolled() {
             let (sum, a, b) = (sum_stage.at(&plane), a.at(&plane), b.at(&plane));
             for step in plane.walk().unrolled() {
-                steps.push(plane_step(&step, &sum, &a, &b, self.walk.reads));
+                steps.push(PlaneStep::new(&step, &sum, &a, &b, self.walk.reads));
             }
         }
         steps

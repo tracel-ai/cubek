@@ -90,12 +90,12 @@ impl UnitAttentionMicrokernel {
 
     /// The head dim a row of the query spans: the score's depth.
     fn head_dim(&self) -> usize {
-        self.score.settings.depth.get()
+        self.score.block().depth.get()
     }
 
     /// The value dim a row of the output spans: the value's columns.
     fn val_dim(&self) -> usize {
-        self.value.settings.columns.get()
+        self.value.block().columns.get()
     }
 
     /// The score as the shared microkernel is handed it: summed into a register block.

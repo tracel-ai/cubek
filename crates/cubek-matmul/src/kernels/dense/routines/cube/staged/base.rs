@@ -172,7 +172,7 @@ impl<'a> CubeStagedPlacement<'a> {
         if microkernel.decoded().is_some() {
             view.check_reads(hw)?;
         }
-        if microkernel.plane.instruction.block_scaled() {
+        if microkernel.plane.instruction().block_scaled() {
             CubeStagedMatmulRoutine::check_block_scaled_step(
                 hw,
                 &item.packings(),
@@ -385,7 +385,7 @@ pub(crate) fn check_tma_fill(
     microkernel: &CubeStagedMatmulMicrokernel,
 ) -> Result<(), Decline> {
     CopyEngine::Tma.runs_on(&hw.properties)?;
-    let orders = microkernel.plane.orders;
+    let orders = microkernel.plane.statement().orders;
     let laid = problem
         .inputs
         .rhs
@@ -441,7 +441,7 @@ fn tile_engine(
     microkernel: &CubeStagedMatmulMicrokernel,
     operand: MatmulOperand,
 ) -> CopyEngine {
-    let orders = microkernel.plane.orders;
+    let orders = microkernel.plane.statement().orders;
     let element = contracted.elements.get(operand);
     let bits = element.size_bits().max(1);
     let buffers = problem.buffers(orders);
@@ -491,7 +491,7 @@ fn check_tma_store(
     cube_space: &MatmulCubeSpace,
     microkernel: &CubeStagedMatmulMicrokernel,
 ) -> Result<(), Decline> {
-    let orders = microkernel.plane.orders;
+    let orders = microkernel.plane.statement().orders;
     if let Some(decline) = CubeStagedTmaStoreDecline::new(
         hw,
         contracted,
@@ -655,7 +655,9 @@ pub(crate) fn bind_tma_inputs_for<Out: MatmulLanding>(
                 statement.planned_space,
             )?)
         }
-        CopyEngine::Tma => Some(tensors.tma_operands(&stage, storage, microkernel.plane.orders)?),
+        CopyEngine::Tma => {
+            Some(tensors.tma_operands(&stage, storage, microkernel.plane.statement().orders)?)
+        }
     };
     Ok(inputs)
 }
@@ -771,7 +773,7 @@ pub(crate) fn estimate_in_blocks(
         .map(|dimension| stage.extent(dimension))
         .product();
     let size = |operand: MatmulOperand| item.elements.get(operand).size();
-    let orders = microkernel.plane.orders;
+    let orders = microkernel.plane.statement().orders;
     // Elements an operand's reads run contiguously over the cube's walk: the whole of `K` where
     // it is bound innermost along `K`, since its stages continue each other's rows, one stage's
     // extent otherwise.
@@ -980,7 +982,7 @@ fn out_width_in_blocks(
     vectorization.require(
         microkernel
             .plane
-            .cost
+            .cost()
             .line_requirement(operand, MatrixLayout::RowMajor),
     );
     vectorization.require(VectorRequirement::Aligned {

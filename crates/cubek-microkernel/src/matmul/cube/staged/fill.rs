@@ -1,7 +1,8 @@
 use crate::matmul::cube::{CubeStagedMatmulMicrokernel, MatmulCubeSpace};
 use crate::matmul::plane::{PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel};
 use crate::matmul::{
-    MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulOperand, MatmulStage, MatmulWorkItem,
+    MatmulBlocks, MatmulBuffers, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulStage,
+    MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, UIntKind};
@@ -109,7 +110,7 @@ impl CubeStagedTmaDecline {
     ) -> Option<Self> {
         let stage = &microkernel.stage(cube_space);
         let storage = &microkernel.plane.landed_stage_storage(stage);
-        let microkernel = &microkernel.plane;
+        let orders = microkernel.plane.statement().orders;
         // Bits rather than bytes: an `e2m1` value is half of one.
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits().max(1);
         // A stage of whole stored tiles along its rows, bound rows first, `K` along them, at most
@@ -117,7 +118,7 @@ impl CubeStagedTmaDecline {
         // tiles lands row by row, a box's inner row a stage row padded to the swizzle's span. A
         // stage shallower than a tile lands part of each tile's run, which never straddles two.
         let lands_tiles = |operand: MatmulOperand| {
-            let space = stage.operand_space(operand, microkernel.orders);
+            let space = stage.operand_space(operand, orders);
             buffers.stored_tiles.get(operand).is_some_and(|tile| {
                 space.dimension_at(1) == K
                     && space.extent_at(0).is_multiple_of(tile.rows)
@@ -136,7 +137,7 @@ impl CubeStagedTmaDecline {
         // Each operand's stage lands one cell the descriptor moves a line, as
         // `CubeStagedFill::vectorize` binds it.
         let landed = |operand: MatmulOperand| {
-            let space = stage.operand_space(operand, microkernel.orders);
+            let space = stage.operand_space(operand, orders);
             let element = item.elements.get(operand);
             // A value under a byte moves in the word it is packed in, which is what a packed
             // operand's descriptor is built over.
@@ -168,7 +169,7 @@ impl CubeStagedTmaDecline {
         } else if roles_apart {
             Some(Self::RolesApart)
         } else if let Some(blocks) = &item.blocks {
-            Self::of_blocks(item, blocks, buffers, stage, storage, microkernel)
+            Self::of_blocks(item, blocks, buffers, stage, storage, &microkernel.plane)
         } else if item.layouts.rhs == MatmulLayout::Strided {
             Some(Self::StridedWeight)
         } else if let Some(operand) = staged
@@ -217,6 +218,7 @@ impl CubeStagedTmaDecline {
         microkernel: &PlaneFragmentMatmulMicrokernel,
     ) -> Option<Self> {
         let dimensions = stage.dimensions();
+        let orders = microkernel.statement().orders;
         let rows_of = |operand: MatmulOperand| -> Dimension {
             match operand {
                 MatmulOperand::Lhs => dimensions.m,
@@ -231,7 +233,7 @@ impl CubeStagedTmaDecline {
                 .into_iter()
                 .chain([rows_of(operand), KB, KI])
                 .collect();
-            stage.landed_space(operand, microkernel.orders, &dimensions)
+            stage.landed_space(operand, orders, &dimensions)
         };
         let (lhs, rhs) = (landed(MatmulOperand::Lhs), landed(MatmulOperand::Rhs));
         let bits = |operand: MatmulOperand| item.elements.get(operand).size_bits();
@@ -286,7 +288,7 @@ impl CubeStagedTmaDecline {
                 .admits(TMA_ALIGNMENT_BYTES * 8 / bits(MatmulOperand::Lhs)),
         };
         let inputs = [(MatmulOperand::Lhs, &lhs), (MatmulOperand::Rhs, &rhs)];
-        if microkernel.k_stated != PlaneFragmentKStatement::Blocks {
+        if microkernel.k_stated() != PlaneFragmentKStatement::Blocks {
             Some(Self::Decoded)
         } else if blocks.packings.rhs.is_none() || !lands_tiles(MatmulOperand::Rhs, &rhs) {
             Some(Self::StoredInTiles(MatmulOperand::Rhs))

@@ -69,8 +69,8 @@ impl UnitQueryGradientMicrokernel {
             (Q, self.seq_q()),
             (G, 1),
             (S, self.seq_kv()),
-            (D, self.score.settings.depth.get()),
-            (DV, self.score_gradient.settings.depth.get()),
+            (D, self.score.block().depth.get()),
+            (DV, self.score_gradient.block().depth.get()),
         ])
         .walk_every(&[D])
         .walk_every(&[S])

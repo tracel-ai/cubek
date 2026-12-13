@@ -1,3 +1,4 @@
+use crate::matmul::plane::PlaneStep;
 use crate::matmul::{MatmulOperands, MatmulRead};
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Instruction, Region, Space, Tile, Walk};
@@ -132,31 +133,7 @@ impl KWalk {
         #[comptime] reads: MatmulOperands<MatmulRead>,
         #[comptime] fragments: FragmentLoads,
     ) {
-        let mut step = plane_step(step, sum, a, b, reads);
+        let mut step = PlaneStep::new(step, sum, a, b, reads);
         step.sum.mma_loading(&step.lhs, &step.rhs, fragments)
     }
-}
-
-/// One step of a plane's walk of `K`: the accumulator's window at it and the factors it
-/// contracts, each read as `reads` says.
-#[derive(CubeType)]
-pub(crate) struct PlaneStep {
-    pub sum: Tile,
-    pub lhs: Tile,
-    pub rhs: Tile,
-}
-
-/// The [`PlaneStep`] at `step` of a plane contracting `a · b` into `sum`.
-#[cube]
-pub(crate) fn plane_step(
-    step: &Region,
-    sum: &Tile,
-    a: &Tile,
-    b: &Tile,
-    #[comptime] reads: MatmulOperands<MatmulRead>,
-) -> PlaneStep {
-    let sum = sum.at(step);
-    let rhs = MatmulRead::leaf(&sum, &b.at(step), reads.rhs);
-    let lhs = MatmulRead::leaf(&sum, &a.at(step), reads.lhs);
-    PlaneStep { sum, lhs, rhs }
 }

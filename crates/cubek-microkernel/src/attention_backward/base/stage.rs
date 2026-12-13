@@ -16,7 +16,7 @@ use cubecl::tile::{StageOrder, StageStorage};
 pub fn stage_storage(holder: ScoreHolder, score: PlaneFragmentMatmulMicrokernel) -> StageStorage {
     match holder {
         ScoreHolder::Fragments => {
-            let [_, _, (_, depth)] = score.instruction.shape();
+            let [_, _, (_, depth)] = score.instruction().shape();
             let block = [B, KV, G]
                 .map(|dimension| (dimension, 1))
                 .into_iter()

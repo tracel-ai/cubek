@@ -1,12 +1,15 @@
-use crate::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings};
+use crate::matmul::plane::{
+    PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings, plane_shuffle_microkernel,
+};
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
-    MatmulOperands, MatmulRows, MatmulStatement, MatmulWorkItem,
+    MatmulOperands, MatmulRead, MatmulRows, MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::Run;
-use cubecl::tile::{Dimension, Levels, SoftwareMatmul};
+use cubecl::tile::{Dimension, Levels, Region, SoftwareMatmul, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{Spread, Walked};
@@ -37,8 +40,9 @@ const WORD_BYTES: usize = core::mem::size_of::<u32>();
 /// over them sits above the units; where they do not, each unit takes a contiguous run of `K`. A
 /// unit's columns are whole reads of the rhs, or whole words of scales where the scales group
 /// `N`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulMicrokernel {
+    #[cube(comptime)]
     pub settings: PlaneShuffleMatmulMicrokernelSettings,
     /// Rows of the lhs one unit holds, each against every column it reads: every row of the
     /// product, or the settings' share of them.
@@ -46,33 +50,65 @@ pub struct PlaneShuffleMatmulMicrokernel {
     /// An extent a blueprint holds, an exception to the crate's rule: every row sits in registers
     /// beside each step of the rhs, so each row count is a kernel of its own whatever the
     /// binding says.
+    #[cube(comptime)]
     pub rows: usize,
     /// Units side by side along `M`, each holding its own `rows`: one where a unit holds every
     /// row.
+    #[cube(comptime)]
     pub units_along_m: usize,
     /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
     /// `K`: its settings' `k_split`, resolved against the plane's share left by the units along
     /// `M`, the device's transaction size and the element.
+    #[cube(comptime)]
     pub units_along_k: usize,
     /// Groups of `units_along_m × units_along_k` units the plane holds beside each other along
     /// `N`: the rest of the width the device commits to, so the groups and their units fill the
     /// plane exactly.
+    #[cube(comptime)]
     pub groups_along_n: usize,
     /// The widest vector the device reads the rhs's element in, which sizes a read along the
     /// rhs's dimension and the accumulator's register budget: a col rhs's cell holds a vector of
     /// partials, and the widths are settled after the microkernel, so the budget covers the widest
     /// vector it could bind. A narrower bound vector inlines inside it.
+    #[cube(comptime)]
     pub rhs_vector_ceiling: usize,
     /// The order each operand is read in. The rhs's is the dimension each unit's step runs along:
     /// [`InBufferOrder`](BindingOrder::InBufferOrder) for a col rhs, contiguous along `K`,
     /// and [`Stated`](BindingOrder::Stated) for a row rhs, contiguous along `N`; the others are
     /// read as the product names them.
+    #[cube(comptime)]
     pub orders: MatmulOperands<BindingOrder>,
     /// The caller's dimensions its levels are stated along.
+    #[cube(comptime)]
     pub dimensions: MatmulDimensions,
     /// The rhs's scale blocks and the step a unit moves in, where it is packed; none for a
     /// float rhs.
+    #[cube(comptime)]
     pub blocks: Option<PlaneShuffleBlocks>,
+}
+
+#[cube]
+impl PlaneShuffleMatmulMicrokernel {
+    /// `sum += a · b` over one step `step` of one plane, each unit adding its block
+    /// (`plane_shuffle_microkernel`). Run by one plane, each unit on its own block; it reads `a`
+    /// and `b` and adds into `sum`, and issues no barrier. Each unit reads its window of each
+    /// operand as `reads` says.
+    ///
+    /// # Assumptions
+    ///
+    /// - `sum` is the plane's register accumulator of its units' blocks, which the caller opens,
+    ///   walks through `K` and drains, the drain summing the units' partials across the plane.
+    /// - `step` is one step of that walk, inside the regions `sum`, `a` and `b` cover.
+    pub fn matmul(
+        &self,
+        step: &Region,
+        sum: &Tile,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] reads: MatmulOperands<MatmulRead>,
+    ) {
+        plane_shuffle_microkernel(step, sum, a, b, reads)
+    }
 }
 
 /// A packed rhs as the plane shuffle reads it: its blocks, and the step a unit's columns and its
@@ -423,6 +459,24 @@ impl core::fmt::Display for PlaneShuffleMatmulMicrokernel {
             BindingOrder::Stated => "row",
         };
         write!(f, "rows={} {} rhs={weight}", self.rows, self.settings)
+    }
+}
+
+impl PlaneShuffleMatmulMicrokernel {
+    /// The rhs's scale blocks and the step a unit moves in, where it is packed.
+    pub(crate) fn blocks(&self) -> Option<PlaneShuffleBlocks> {
+        self.blocks
+    }
+
+    /// The caller's dimensions its levels are stated along.
+    pub(crate) fn dimensions(&self) -> MatmulDimensions {
+        self.dimensions
+    }
+
+    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
+    /// `K`.
+    pub(crate) fn units_along_k(&self) -> usize {
+        self.units_along_k
     }
 }
 

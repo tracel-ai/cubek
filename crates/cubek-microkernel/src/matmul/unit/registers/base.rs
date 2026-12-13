@@ -1,11 +1,13 @@
 use crate::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use crate::matmul::unit::{UnitRegistersBlock, unit_registers_microkernel};
 use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
     MatmulRows, MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
-use cubecl::tile::{Levels, SoftwareMatmul, Space};
+use cubecl::tile::{Levels, Region, SoftwareMatmul, Space, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube};
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{
@@ -20,15 +22,34 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// It reads the rhs along the dimension its buffer runs: a col rhs down `K`, a line of it merged
 /// with a line of the lhs into each cell, and a row rhs, or one lined along neither dimension,
 /// along `N`, lined with the output's cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRegistersMatmulMicrokernel {
+    #[cube(comptime)]
     pub settings: UnitRegistersMatmulMicrokernelSettings,
     /// The block's rows: the settings', or every row of a work item that holds them whole.
+    #[cube(comptime)]
     pub rows: usize,
     /// The order each operand is read in.
+    #[cube(comptime)]
     pub orders: MatmulOperands<BindingOrder>,
     /// The caller's dimensions its levels are stated along.
+    #[cube(comptime)]
     pub dimensions: MatmulDimensions,
+}
+
+#[cube]
+impl UnitRegistersMatmulMicrokernel {
+    /// `sum += a · b` over one step `step` of one unit's block (`unit_registers_microkernel`),
+    /// run by one unit alone, which reads `a` and `b` and adds into `sum`; no barrier.
+    ///
+    /// # Assumptions
+    ///
+    /// - `sum` is the unit's register accumulator of its block, which the caller opens, walks
+    ///   through `K` and drains.
+    /// - `step` is one step of that walk, inside the regions `sum`, `a` and `b` cover.
+    pub fn matmul(&self, step: &Region, sum: &Tile, a: &Tile, b: &Tile) {
+        unit_registers_microkernel(step, sum, a, b)
+    }
 }
 
 /// The size of the block a unit owns, and how deep one step of its walk reads.
@@ -51,6 +72,26 @@ impl UnitRegistersMatmulMicrokernelSettings {
 impl core::fmt::Display for UnitRegistersMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "block={}x{}x{}", self.rows, self.columns, self.depth)
+    }
+}
+
+impl UnitRegistersMatmulMicrokernel {
+    /// The block one unit owns, and how deep one step of its walk reads.
+    ///
+    /// # Assumptions
+    ///
+    /// - It was built by [`best`](Microkernel::best), whose `admits` declines a work item holding
+    ///   no rows whole.
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken: a block of no rows.
+    pub fn block(&self) -> UnitRegistersBlock {
+        UnitRegistersBlock {
+            rows: NonZeroUsize::new(self.rows).expect("a unit's block holds a row"),
+            columns: self.settings.columns,
+            depth: self.settings.depth,
+        }
     }
 }
 

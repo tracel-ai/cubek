@@ -275,12 +275,12 @@ impl CubeStagedMatmulRoutine {
         plane: &PlaneFragmentMatmulMicrokernel,
     ) -> Result<(), Decline> {
         let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
-        let [(_, m), (_, n), (_, k)] = plane.instruction.shape();
-        let settings = &plane.settings;
+        let [(_, m), (_, n), (_, k)] = plane.instruction().shape();
+        let grid = plane.grid();
         let step = [
-            (M, settings.along_m.get() * m),
-            (N, settings.along_n.get() * n),
-            (K, settings.depth.get() * k),
+            (M, grid.along_m.get() * m),
+            (N, grid.along_n.get() * n),
+            (K, grid.depth.get() * k),
         ];
         match step
             .into_iter()

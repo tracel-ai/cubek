@@ -120,7 +120,7 @@ impl Routine for CubeStagedConvRoutine {
         };
         let placed = CubeStagedBox {
             stage: partitioning.block().stage(&roles),
-            contracting_planes: settings.planes() * plane.instruction.planes(),
+            contracting_planes: settings.planes() * plane.instruction().planes(),
             masks_output: bounces,
             storage: Some(partitioning.storage()),
             neighbours: CubeStagedNeighbours::NONE,

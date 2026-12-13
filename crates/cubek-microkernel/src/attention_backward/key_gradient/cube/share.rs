@@ -58,11 +58,9 @@ impl QueryGradientShare {
         // the stage's queries, its columns along the head dim, the plane's place in it its place
         // along the keys.
         let product = comptime!(self.product);
-        let [(_, m), (_, n), _] = product.instruction.shape();
-        let (share, columns) = comptime!((
-            product.settings.along_m.get() * m,
-            product.settings.along_n.get() * n
-        ));
+        let [(_, m), (_, n), _] = product.instruction().shape();
+        let grid = comptime!(product.grid());
+        let (share, columns) = comptime!((grid.along_m.get() * m, grid.along_n.get() * n));
 
         let sum = self.sum.at(stage);
         let along_columns = comptime!(sum.space().extent(D) / columns);
@@ -123,7 +121,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
         #[comptime] rows: usize,
         #[comptime] fragments: FragmentLoads,
     ) {
-        let scratch = comptime!(match self.product.cost.bounced_cell {
+        let scratch = comptime!(match self.product.cost().bounced_cell {
             Some(_) => scratch,
             None => Scratch::None,
         });

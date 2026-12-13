@@ -6,7 +6,7 @@ use crate::attention::{
     CacheLines, CacheOrder, D, DV, G, KV, Q, S,
 };
 use crate::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use cubecl::cmma::MatrixLayout;
@@ -185,9 +185,7 @@ impl PlaneFragmentAttentionMicrokernel {
             along_n: settings.seq_kv,
             ..PlaneFragmentMatmulMicrokernelSettings::DEFAULT
         };
-        let Some([queries, keys]) =
-            PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)
-        else {
+        let Some([queries, keys]) = PlaneFragmentGrid::from(grid).unit_tile(hw, &score_item) else {
             return Vec::new();
         };
         let score_tile = [queries, keys, item.head_dim];
@@ -229,7 +227,7 @@ impl PlaneFragmentAttentionMicrokernel {
 /// Its instruction and fragments.
 impl core::fmt::Display for PlaneFragmentAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {}", self.score.instruction, self.settings)
+        write!(f, "{} {}", self.score.instruction(), self.settings)
     }
 }
 
@@ -310,7 +308,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
         // The value's sum drains in the lines the tile writes it in, along the output's rows.
         vectorization.require(
             self.value
-                .cost
+                .cost()
                 .line_requirement(AttentionOperand::Out, MatrixLayout::RowMajor),
         );
     }

@@ -5,7 +5,7 @@ use crate::attention_backward::{
 };
 use crate::matmul::MatmulDim;
 use crate::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
@@ -26,9 +26,8 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// against the probabilities, `out_gradient · valueᵀ`, the same grid walking the value dim; and the
 /// query's gradient, `score_gradient · key`, its queries by the head dim walking the stage's keys.
 /// The first two are contracted on their own grids into the windows; the third is the walk's.
-/// Each of the plane's products is its tile in elements ([`PlaneUnit::Elements`]).
-///
-/// [`PlaneUnit::Elements`]: crate::matmul::plane::PlaneUnit::Elements
+/// Each of the plane's products states its tile in elements, which the tile cuts into its
+/// instruction's calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneQueryGradientMicrokernel {
     pub settings: PlaneQueryGradientMicrokernelSettings,
@@ -140,7 +139,7 @@ impl PlaneQueryGradientMicrokernel {
     /// settings', for a sum that drains by bouncing through shared memory, a cmma one; none for
     /// one whose units hold their own cells and scale them in place.
     pub fn sum_scratch(&self) -> Scratch {
-        match self.query_gradient.cost.bounced_cell {
+        match self.query_gradient.cost().bounced_cell {
             Some(_) => self.settings.scratch,
             None => Scratch::None,
         }
@@ -185,7 +184,7 @@ impl PlaneQueryGradientMicrokernel {
         let (score_item, gradient_item) = (item.score(Q), item.score_gradient(Q));
         let query_item = item.query_gradient(item.element);
         let (head, value) = (item.head_dim, item.val_dim);
-        let [queries, keys] = PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)?;
+        let [queries, keys] = PlaneFragmentGrid::from(grid).unit_tile(hw, &score_item)?;
         let (score_tile, gradient_tile) = ([queries, keys, head], [queries, keys, value]);
         let query_tile = [queries, head, keys];
         let holder = settings.score;
@@ -210,7 +209,7 @@ impl PlaneQueryGradientMicrokernel {
 /// Its instruction and fragments.
 impl core::fmt::Display for PlaneQueryGradientMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {}", self.score.instruction, self.settings)
+        write!(f, "{} {}", self.score.instruction(), self.settings)
     }
 }
 
@@ -301,7 +300,7 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
         // Its sum drains in the lines the tile writes it in, along the gradient's rows.
         vectorization.require(
             self.query_gradient
-                .cost
+                .cost()
                 .line_requirement(Operand::QueryGradient, MatrixLayout::RowMajor),
         );
         vectorization.require(VectorRequirement::Together {

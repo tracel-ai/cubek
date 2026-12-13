@@ -208,7 +208,7 @@ mod base {
             StagedOperands::Both,
             &work_item_of(&col_rhs()),
             &blueprint.shared_memory,
-            blueprint.microkernel.plane.orders,
+            blueprint.microkernel.plane.statement().orders,
             blueprint.microkernel.reads,
             MatmulOperands::all(None),
             |fill| blueprint.microkernel.fill.engine_of(fill),
@@ -325,7 +325,10 @@ mod base {
         let settings = CubeStagedMatmulRoutineSettings::DEFAULT;
         let (blueprint, grid) = CubeStagedMatmulRoutine::prepare(&hw, problem, &settings)
             .expect("the plane routine prepares everywhere");
-        (blueprint.microkernel.plane.instruction, grid.planes().width)
+        (
+            blueprint.microkernel.plane.instruction(),
+            grid.planes().width,
+        )
     }
 
     /// The tile layer's pick alone: the vendor's transport for a sum written out, and not the tile
@@ -339,7 +342,7 @@ mod base {
         let settings = PlaneFragmentMatmulMicrokernelSettings::DEFAULT;
         let instructions: Vec<_> =
             PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
-                .map(|candidate| candidate.instruction)
+                .map(|candidate| candidate.instruction())
                 .collect();
         assert_eq!(
             instructions,
@@ -552,7 +555,7 @@ mod base {
             let prepared = CubeStagedWgmmaMatmulRoutine::prepare(&hw, &problem, &wgmma[0]);
             match (col, prepared) {
                 (true, Ok((blueprint, _))) => assert!(matches!(
-                    blueprint.microkernel.plane.instruction,
+                    blueprint.microkernel.plane.instruction(),
                     PlaneFragmentInstruction::Wgmma { n: 128, .. }
                 )),
                 (false, Err(Decline::Unserved { .. })) => {}
@@ -562,7 +565,7 @@ mod base {
                 match CubeStagedMatmulRoutine::prepare(&hw, &problem, settings) {
                     Ok((blueprint, _)) => assert!(
                         !matches!(
-                            blueprint.microkernel.plane.instruction,
+                            blueprint.microkernel.plane.instruction(),
                             PlaneFragmentInstruction::Wgmma { .. }
                         ),
                         "{settings}"
@@ -610,10 +613,10 @@ mod base {
         let mma = prepared(devices::offering_mma(devices::strix_halo(), [SHAPE]));
         for blueprint in [cmma, mma] {
             assert_eq!(
-                blueprint.microkernel.plane.orders.rhs,
+                blueprint.microkernel.plane.statement().orders.rhs,
                 BindingOrder::InBufferOrder,
                 "{}",
-                blueprint.microkernel.plane.instruction
+                blueprint.microkernel.plane.instruction()
             );
             assert!(blueprint.widths.rhs > 1, "{:?}", blueprint.widths);
         }
@@ -630,7 +633,10 @@ mod base {
             &CubeStagedMatmulRoutineSettings::DEFAULT,
         )
         .expect("the routine runs here");
-        assert_eq!(blueprint.microkernel.plane.orders.rhs, BindingOrder::Stated);
+        assert_eq!(
+            blueprint.microkernel.plane.statement().orders.rhs,
+            BindingOrder::Stated
+        );
     }
 
     /// No instruction for the elements, or a plane whose width the device will not commit to, which
@@ -690,7 +696,7 @@ mod base {
             StagedOperands::Both,
             &work_item_of(&problem),
             &single.shared_memory,
-            single.microkernel.plane.orders,
+            single.microkernel.plane.statement().orders,
             single.microkernel.reads,
             MatmulOperands::all(None),
             |fill| single.microkernel.fill.engine_of(fill),
@@ -1346,7 +1352,7 @@ mod base {
                 .expect("the routine runs here");
             assert_eq!(blueprint.microkernel.fill.engine, CopyEngine::Tma);
             assert_eq!(
-                blueprint.microkernel.plane.orders.rhs,
+                blueprint.microkernel.plane.statement().orders.rhs,
                 BindingOrder::InBufferOrder
             );
             let depth = blueprint.partitioning.stage().extent(K);
@@ -1639,7 +1645,7 @@ mod base {
         )
         .expect("the default prepares here");
         assert!(matches!(
-            blueprint.microkernel.plane.instruction,
+            blueprint.microkernel.plane.instruction(),
             PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. }
         ));
         assert_eq!(blueprint.microkernel.scratch, Scratch::OneTile);
@@ -1700,7 +1706,7 @@ mod base {
                     StagedOperands::Both,
                     &work_item_of(&problem),
                     storage,
-                    blueprint.microkernel.plane.orders,
+                    blueprint.microkernel.plane.statement().orders,
                     blueprint.microkernel.reads,
                     MatmulOperands::all(None),
                     |fill| blueprint.microkernel.fill.engine_of(fill),
@@ -1746,7 +1752,7 @@ mod base {
             StagedOperands::Both,
             &work_item_of(&problem()),
             &blueprint.shared_memory,
-            blueprint.microkernel.plane.orders,
+            blueprint.microkernel.plane.statement().orders,
             blueprint.microkernel.reads,
             MatmulOperands::all(None),
             |fill| blueprint.microkernel.fill.engine_of(fill),
@@ -1770,7 +1776,7 @@ mod base {
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem(), &swizzled)
             .expect("a swizzled stage prepares under cmma");
         assert!(matches!(
-            blueprint.microkernel.plane.instruction,
+            blueprint.microkernel.plane.instruction(),
             PlaneFragmentInstruction::Cmma { .. }
         ));
         assert!(matches!(
@@ -1926,7 +1932,7 @@ mod base {
                 .collect();
             assert!(!prepared.is_empty(), "{form:?}");
             for (blueprint, _) in prepared {
-                let instruction = blueprint.microkernel.plane.instruction;
+                let instruction = blueprint.microkernel.plane.instruction();
                 assert_eq!(instruction.form(), Some(form), "{form:?}");
                 assert_eq!(instruction.shape()[2].1, k, "{form:?}");
                 assert_eq!(
@@ -2366,12 +2372,12 @@ mod base {
                 continue;
             };
             let plane = &blueprint.microkernel.plane;
-            if !plane.instruction.block_scaled() {
+            if !plane.instruction().block_scaled() {
                 continue;
             }
             assert_eq!(
                 plane.leaf_extent(MatmulDim::K),
-                plane.instruction.shape()[2].1,
+                plane.instruction().shape()[2].1,
                 "{settings}"
             );
             block_scaled += 1;

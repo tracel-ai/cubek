@@ -3,10 +3,10 @@ use crate::attention::{D, DV, G, Q, S};
 use crate::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardWorkItem, BoundProduct, estimate_beside,
 };
+use crate::matmul::MatmulDim;
 use crate::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
-use crate::matmul::{MatmulDim, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
@@ -27,9 +27,8 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// values' gradient, `probabilities · out_gradient`, its keys by the value dim walking the stage's
 /// queries; and the keys' gradient, `score_gradient · query`, its keys by the head dim walking
 /// them. The keys' gradient is the walk's; the other three are contracted on their own grids.
-/// Each of the plane's products is its tile in elements ([`PlaneUnit::Elements`]).
-///
-/// [`PlaneUnit::Elements`]: crate::matmul::plane::PlaneUnit::Elements
+/// Each of the plane's products states its tile in elements, which the tile cuts into its
+/// instruction's calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneKeyGradientMicrokernel {
     pub settings: PlaneKeyGradientMicrokernelSettings,
@@ -152,7 +151,7 @@ impl PlaneKeyGradientMicrokernel {
     /// a sum that drains by bouncing through shared memory, a cmma one; none for one whose units
     /// hold their own cells and scale them in place.
     pub fn sum_scratch(&self) -> Scratch {
-        match self.key_gradient.cost.bounced_cell {
+        match self.key_gradient.cost().bounced_cell {
             Some(_) => self.settings.scratch,
             None => Scratch::None,
         }
@@ -201,7 +200,7 @@ impl PlaneKeyGradientMicrokernel {
         let value_item = item.value_gradient(item.element);
         let key_item = item.key_gradient(item.element);
         let (head, value) = (item.head_dim, item.val_dim);
-        let [keys, queries] = PlaneFragmentMatmulMicrokernel::unit_tile(hw, &score_item, &grid)?;
+        let [keys, queries] = PlaneFragmentGrid::from(grid).unit_tile(hw, &score_item)?;
         let (score_tile, gradient_tile) = ([keys, queries, head], [keys, queries, value]);
         let (value_tile, key_tile) = ([keys, value, queries], [keys, head, queries]);
         let holder = settings.score;
@@ -230,36 +229,8 @@ impl PlaneKeyGradientMicrokernel {
         })
     }
 
-    /// `product` on the score's instruction, `along_m` by `along_n` fragments, `depth` steps of its
-    /// contraction: a product that states its fragments. The hypercube's share of the query's
-    /// gradient states its own this way: its planes split a stage's part in a grid of whole
-    /// fragments, which a plane's tile alone does not say.
-    pub(crate) fn beside(
-        hw: &Hardware,
-        score: PlaneFragmentMatmulMicrokernel,
-        product: &MatmulWorkItem,
-        (along_m, along_n, depth): (NonZeroUsize, NonZeroUsize, NonZeroUsize),
-    ) -> PlaneFragmentMatmulMicrokernel {
-        PlaneFragmentMatmulMicrokernel {
-            instruction: score.instruction,
-            step: None,
-            cost: score.instruction.cost(&hw.target),
-            orders: score.instruction.orders(product.layouts),
-            settings: PlaneFragmentMatmulMicrokernelSettings {
-                along_m,
-                along_n,
-                depth,
-                ..score.settings
-            },
-            dimensions: product.dimensions,
-            blocks: None,
-            k_stated: crate::matmul::plane::PlaneFragmentKStatement::Caller,
-            unit: crate::matmul::plane::PlaneUnit::Instruction,
-        }
-    }
-
     /// `extent` in steps of `step`, where they divide it: the hypercube share's fragments of the
-    /// part its planes split ([`beside`](Self::beside)).
+    /// part its planes split ([`PlaneFragmentMatmulMicrokernel::beside`]).
     pub(crate) fn steps(extent: usize, step: usize) -> Option<NonZeroUsize> {
         NonZeroUsize::new(extent / step).filter(|_| extent.is_multiple_of(step))
     }
@@ -268,7 +239,7 @@ impl PlaneKeyGradientMicrokernel {
 /// Its instruction and fragments.
 impl core::fmt::Display for PlaneKeyGradientMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {}", self.score.instruction, self.settings)
+        write!(f, "{} {}", self.score.instruction(), self.settings)
     }
 }
 
@@ -372,7 +343,7 @@ impl Microkernel for PlaneKeyGradientMicrokernel {
             // Its sum drains in the lines the tile writes it in, along the gradient's rows.
             vectorization.require(
                 product
-                    .cost
+                    .cost()
                     .line_requirement(operand, MatrixLayout::RowMajor),
             );
         }

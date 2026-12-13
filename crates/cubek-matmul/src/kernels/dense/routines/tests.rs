@@ -247,7 +247,7 @@ mod cube_staged {
                 if name.starts_with("nvfp4 tile order") {
                     tile_order_prepared += 1;
                 }
-                let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane.instruction.shape();
+                let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane.instruction().shape();
                 let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                 let region = BaseRegion::new(
                     &vector_region(&hw, &read),

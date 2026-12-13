@@ -248,8 +248,8 @@ impl CubeShuffleMatmulMicrokernel {
     /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
     pub fn split(&self) -> Dimension {
         match self.plane {
-            CubeShufflePlane::Shuffle(plane) => match plane.blocks {
-                None => plane.dimensions.k,
+            CubeShufflePlane::Shuffle(plane) => match plane.blocks() {
+                None => plane.dimensions().k,
                 Some(_) => blocked(K).0,
             },
             CubeShufflePlane::Fragment(_) => blocked(K).0,
@@ -289,7 +289,7 @@ impl CubeShuffleMatmulMicrokernel {
                 PlaneShuffleMatmulMicrokernel::candidates(hw, item, &settings).collect::<Vec<_>>()
             });
         planes.into_iter().flatten().filter_map(move |plane| {
-            let planes = match plane.blocks {
+            let planes = match plane.blocks() {
                 None => col_weight.then_some(target)?,
                 Some(_) => target.min(plane.turns()?),
             };
@@ -317,7 +317,7 @@ impl CubeShuffleMatmulMicrokernel {
             .is_ok()
             .then(|| PlaneFragmentMatmulMicrokernel::candidates(hw, item, settings));
         planes.into_iter().flatten().filter_map(move |plane| {
-            let windows = item.blocks?.k / plane.tile_extent(plane.dimensions.k);
+            let windows = item.blocks?.k / plane.tile_extent(plane.dimensions().k);
             Some(Self {
                 plane: CubeShufflePlane::Fragment(plane),
                 planes_along_k: NonZeroUsize::new(target.min(windows))?,
@@ -342,7 +342,7 @@ impl CubeShufflePlane {
     pub fn column_dimension(&self) -> Dimension {
         match self {
             CubeShufflePlane::Shuffle(plane) => plane.column_cut().0,
-            CubeShufflePlane::Fragment(plane) => plane.dimensions.n,
+            CubeShufflePlane::Fragment(plane) => plane.dimensions().n,
         }
     }
 
@@ -350,7 +350,7 @@ impl CubeShufflePlane {
     pub fn columns(&self) -> usize {
         match self {
             CubeShufflePlane::Shuffle(plane) => plane.columns(),
-            CubeShufflePlane::Fragment(plane) => plane.tile_extent(plane.dimensions.n),
+            CubeShufflePlane::Fragment(plane) => plane.tile_extent(plane.dimensions().n),
         }
     }
 
@@ -360,16 +360,16 @@ impl CubeShufflePlane {
     pub fn step_depth(&self, leaf: &Space) -> usize {
         match self {
             CubeShufflePlane::Shuffle(plane) => {
-                let depth = match plane.blocks {
-                    None => leaf.extent(plane.dimensions.k),
+                let depth = match plane.blocks() {
+                    None => leaf.extent(plane.dimensions().k),
                     Some(_) => {
                         let (blocks, inside) = blocked(K);
                         leaf.extent(blocks) * leaf.extent(inside)
                     }
                 };
-                depth * plane.units_along_k
+                depth * plane.units_along_k()
             }
-            CubeShufflePlane::Fragment(plane) => plane.tile_extent(plane.dimensions.k),
+            CubeShufflePlane::Fragment(plane) => plane.tile_extent(plane.dimensions().k),
         }
     }
 
@@ -501,14 +501,15 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     /// packing. A tensor-core plane states its own.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MatmulOperand>) {
         let plane = match self.plane {
-            CubeShufflePlane::Shuffle(plane) if plane.blocks.is_none() => plane,
+            CubeShufflePlane::Shuffle(plane) if plane.blocks().is_none() => plane,
             CubeShufflePlane::Shuffle(_) => return,
             CubeShufflePlane::Fragment(plane) => return plane.vectorize(&(), vectorization),
         };
+        let orders = plane.statement().orders;
         for operand in MatmulOperand::INPUTS {
             vectorization.require(VectorRequirement::Access {
                 operand,
-                elements: plane.leaf_extent(plane.orders.innermost(operand)),
+                elements: plane.leaf_extent(orders.innermost(operand)),
             });
         }
         vectorization.require(VectorRequirement::Together {
@@ -564,7 +565,7 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
                 let statement = plane.statement();
                 (
                     levels.interleaved(self.split()),
-                    plane.orders,
+                    statement.orders,
                     statement.outer_scale,
                     statement.planned_space,
                 )
@@ -573,7 +574,7 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
                 levels,
                 MatmulOperands::all(BindingOrder::Stated),
                 plane.statement().outer_scale,
-                plane.blocks,
+                plane.blocks(),
             ),
         };
         MatmulStatement {
