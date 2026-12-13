@@ -986,11 +986,13 @@ impl MatmulKey {
 
 // The key anchors `batches` to its power-of-two bucket, capped at `MAX_BATCH_BUCKET_COUNT`, and
 // `m` to a representative in `(bucket / 2, bucket]` of its own bucket, capped at
-// `MAX_M_BUCKET_COUNT`. Past `MAX_EXACT_STREAMED_ROW_COUNT` rows, their product then lies past
-// every power of two `m * batches` lies past that is below the batch cap and at most half the `m`
-// cap: a capped `batches` alone makes the product the batch cap, and a capped `m` alone passes
-// half the `m` cap. It keeps the side of a few-rows boundary only where the boundary is such a
-// power of two.
+// `MAX_M_BUCKET_COUNT`. With one batch, the anchored product is `m`'s representative, which lies
+// on `m`'s side of every power of two up to half the `m` cap: below the cap it shares `m`'s
+// bucket, and past it, it passes half the cap as `m` does. Past `MAX_EXACT_STREAMED_ROW_COUNT`
+// rows, the anchored product lies past every power of two `m * batches` lies past that is below
+// the batch cap and at most half the `m` cap: a capped `batches` alone makes the product at least
+// the batch cap, and a capped `m` alone passes half the `m` cap. It keeps the side of a few-rows
+// boundary only where the boundary is such a power of two.
 const _: () = {
     assert!(
         FLOAT_FEW_ROWS.is_power_of_two() && QUANTIZED_FEW_ROWS.is_power_of_two(),
