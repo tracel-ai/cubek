@@ -65,6 +65,19 @@ pub enum PlaneFragmentDepth {
 impl PlaneFragmentMatmulMicrokernelSettings {
     pub const DEFAULT: Self = Self::grid(4, 4, 1);
 
+    /// The default two units of `K` deep a stage.
+    pub const DEEP: Self = Self::grid(4, 4, 2);
+
+    /// The default with half its units along `m`.
+    pub const HALF_ALONG_M: Self = Self::grid(2, 4, 1);
+
+    /// The default with half its units along `m` and along `n`.
+    pub const HALF: Self = Self::grid(2, 2, 1);
+
+    /// The default grid, then one deeper and larger, and two smaller ones, which hold fewer
+    /// registers and leave more planes room.
+    pub const RACED: [Self; 4] = [Self::DEFAULT, Self::DEEP, Self::HALF_ALONG_M, Self::HALF];
+
     /// `along_m` by `along_n` units a plane, `depth` units of `K` a stage.
     ///
     /// # Panics
@@ -125,17 +138,36 @@ const PLANE_GROUP_DECLINE: &str = "the plane group MMA needs a device offering i
 impl core::fmt::Display for PlaneFragmentMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "units={}x{}x{}", self.along_m, self.along_n, self.depth)?;
-        match self.holder {
-            ComputeScope::Plane => {}
-            ComputeScope::PlaneGroup { planes } => write!(f, " plane_groups={planes}")?,
-            other => write!(f, " holder={other:?}")?,
-        }
-        if self.fragment_depth == PlaneFragmentDepth::Stage {
-            write!(f, " fragments_through_stage")?;
-        }
-        if self.rows_along == PlaneFragmentRowsAlong::N {
-            write!(f, " rows_along=n")?;
-        }
-        Ok(())
+        holder_token(f, self.holder)?;
+        depth_token(f, self.fragment_depth)?;
+        rows_token(f, self.rows_along)
+    }
+}
+
+/// The token naming who holds the tiles, none for a plane.
+fn holder_token(f: &mut core::fmt::Formatter<'_>, holder: ComputeScope) -> core::fmt::Result {
+    match holder {
+        ComputeScope::Plane => Ok(()),
+        ComputeScope::PlaneGroup { planes } => write!(f, " plane_groups={planes}"),
+        other => write!(f, " holder={other:?}"),
+    }
+}
+
+/// The token naming fragments a stage deep, none for one instruction deep.
+fn depth_token(f: &mut core::fmt::Formatter<'_>, depth: PlaneFragmentDepth) -> core::fmt::Result {
+    match depth {
+        PlaneFragmentDepth::Instruction => Ok(()),
+        PlaneFragmentDepth::Stage => write!(f, " fragments_through_stage"),
+    }
+}
+
+/// The token naming rows along `n`, none along `m`.
+fn rows_token(
+    f: &mut core::fmt::Formatter<'_>,
+    rows_along: PlaneFragmentRowsAlong,
+) -> core::fmt::Result {
+    match rows_along {
+        PlaneFragmentRowsAlong::M => Ok(()),
+        PlaneFragmentRowsAlong::N => write!(f, " rows_along=n"),
     }
 }

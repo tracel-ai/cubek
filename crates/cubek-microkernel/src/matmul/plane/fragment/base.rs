@@ -44,10 +44,6 @@ pub struct PlaneFragmentMatmulMicrokernel {
     /// What its fragments contract through.
     #[cube(comptime)]
     instruction: PlaneFragmentInstruction,
-    /// The Step it hands the tile, opened on the sources its kernel opens the sum on: its whole
-    /// tile where it states its tile; none where it states its instruction.
-    #[cube(comptime)]
-    step: Option<ProductStep>,
     /// What computing its Step spends where its sum is drained, as the tile answers it
     /// ([`ProductStep::cost`]); for a plane that states its instruction, what that instruction
     /// spends ([`PlaneFragmentInstruction::cost`]).
@@ -160,7 +156,7 @@ impl PlaneFragmentMatmulMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Its orders and dimensions are `product`'s; it hands the tile no Step, reads no packed
+    /// - Its orders and dimensions are `product`'s; it reads no packed
     ///   input and states its instruction.
     pub fn beside(
         &self,
@@ -172,7 +168,6 @@ impl PlaneFragmentMatmulMicrokernel {
     ) -> Self {
         Self {
             instruction: self.instruction,
-            step: None,
             cost: self.instruction.cost(&hw.target),
             orders: self.instruction.orders(product.layouts),
             grid: PlaneFragmentGrid {
@@ -410,11 +405,10 @@ impl PlaneFragmentMatmulMicrokernel {
                 return self.tiles_pick(hw, item.sum, lhs, rhs).then_some(self);
             }
         };
-        let (instruction, step, cost) =
+        let (instruction, cost) =
             Self::tiles_cut(hw, &self.grid, self.tile_edges(), elements, lhs, rhs)?;
         Some(Self {
             instruction,
-            step: Some(step),
             cost,
             orders: instruction.orders(item.layouts),
             ..self
@@ -710,7 +704,6 @@ impl PlaneFragmentMatmulMicrokernel {
             .filter_map(move |along_n| {
                 Some(Self {
                     instruction,
-                    step: None,
                     cost: instruction.cost(&hw.target),
                     orders: instruction.orders(item.layouts),
                     grid: PlaneFragmentGrid {
@@ -841,7 +834,7 @@ impl PlaneFragmentMatmulMicrokernel {
     }
 
     /// A plane stating `instruction` against the float `item`, its settings counting `unit`: it
-    /// hands the tile no Step, and spends what the instruction does.
+    /// spends what the instruction does.
     fn stating(
         hw: &Hardware,
         instruction: PlaneFragmentInstruction,
@@ -849,21 +842,13 @@ impl PlaneFragmentMatmulMicrokernel {
         item: &MatmulWorkItem,
         grid: PlaneFragmentGrid,
     ) -> Self {
-        Self::over(
-            instruction,
-            None,
-            instruction.cost(&hw.target),
-            unit,
-            item,
-            grid,
-        )
+        Self::over(instruction, instruction.cost(&hw.target), unit, item, grid)
     }
 
-    /// A plane over `instruction` against the float `item`, handing the tile `step`, which spends
-    /// `cost`, its settings counting `unit`.
+    /// A plane over `instruction` against the float `item`, spending `cost`, its settings
+    /// counting `unit`.
     fn over(
         instruction: PlaneFragmentInstruction,
-        step: Option<ProductStep>,
         cost: StepCost,
         unit: PlaneUnit,
         item: &MatmulWorkItem,
@@ -871,7 +856,6 @@ impl PlaneFragmentMatmulMicrokernel {
     ) -> Self {
         Self {
             instruction,
-            step,
             cost,
             orders: instruction.orders(item.layouts),
             grid,
@@ -908,13 +892,13 @@ impl PlaneFragmentMatmulMicrokernel {
             n: 0,
             k: k as u32,
         };
-        let (instruction, step, cost) = Self::tiles_cut(hw, grid, tile, elements, lhs, rhs)?;
+        let (instruction, cost) = Self::tiles_cut(hw, grid, tile, elements, lhs, rhs)?;
         let unit = PlaneUnit::Matrix { unit, calls };
-        Some(Self::over(instruction, Some(step), cost, unit, item, *grid))
+        Some(Self::over(instruction, cost, unit, item, *grid))
     }
 
-    /// The Step of a plane's tile of `tile` along the caller's `m` and `n`, `elements.k` deep, its
-    /// operands' fragments loaded from `lhs` and `rhs`, what computing it spends, and the
+    /// What computing the Step of a plane's tile of `tile` along the caller's `m` and `n`,
+    /// `elements.k` deep, spends, its operands' fragments loaded from `lhs` and `rhs`, and the
     /// instruction the tile picks for it, `elements` cut into the cell each call fills, where the
     /// tile picks the fragment API or the crate's own transport over plain values.
     fn tiles_cut(
@@ -924,7 +908,7 @@ impl PlaneFragmentMatmulMicrokernel {
         elements: MmaConfig,
         lhs: FragmentSource,
         rhs: FragmentSource,
-    ) -> Option<(PlaneFragmentInstruction, ProductStep, StepCost)> {
+    ) -> Option<(PlaneFragmentInstruction, StepCost)> {
         let [rows_edge, columns_edge] = match grid.rows_along {
             PlaneFragmentRowsAlong::M => tile,
             PlaneFragmentRowsAlong::N => [tile[1], tile[0]],
@@ -948,7 +932,7 @@ impl PlaneFragmentMatmulMicrokernel {
             step.shape,
         )?;
         let instruction = Self::picked(call, [elements.a_type, elements.b_type, elements.cd_type])?;
-        Some((instruction, step, step.cost(device, target)?))
+        Some((instruction, step.cost(device, target)?))
     }
 
     /// The tile's `call` as one of its fragments, of the lhs, rhs and sum `types`, at the call's
@@ -987,7 +971,7 @@ impl PlaneFragmentMatmulMicrokernel {
     ) -> Option<Self> {
         let instruction = Self::picked(pick, [item.elements.lhs, item.elements.rhs, item.sum])?;
         let unit = PlaneUnit::Elements { tile: step.shape };
-        Some(Self::over(instruction, Some(step), cost, unit, item, grid))
+        Some(Self::over(instruction, cost, unit, item, grid))
     }
 
     /// Whether the tile picks this plane's instruction for one of its fragments, as deep as its
@@ -1082,7 +1066,6 @@ impl PlaneFragmentMatmulMicrokernel {
                 let [_, _, (_, k)] = instruction.shape();
                 Some(Self {
                     instruction,
-                    step: None,
                     cost: instruction.cost(&hw.target),
                     orders: instruction.orders(item.layouts),
                     grid,
@@ -1485,15 +1468,10 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
         settings.decline()
     }
 
-    /// The default grid, then one deeper and larger, and two smaller ones, which hold fewer
-    /// registers and leave more planes room.
+    /// Its [`RACED`](PlaneFragmentMatmulMicrokernelSettings::RACED) grids, the same on every
+    /// device.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![
-            Self::Settings::DEFAULT,
-            Self::Settings::grid(4, 4, 2),
-            Self::Settings::grid(2, 4, 1),
-            Self::Settings::grid(2, 2, 1),
-        ]
+        Self::Settings::RACED.to_vec()
     }
 
     /// Any float item. A packed one ([`MatmulWorkItem::blocks`]) whose rows a stage tiles, or that
@@ -1501,20 +1479,7 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     /// contracts (`OPERANDS_UNSERVED`): a 16-bit lhs against an rhs it decodes, or, rows tiled,
     /// two inputs read as the codes they store.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
-        let Some(space) = &item.blocks else {
-            return Ok(());
-        };
-        let served = match item.rows {
-            MatmulRows::Whole(rows) if !(1..=Self::MAX_PACKED_ROWS).contains(&rows) => {
-                return Err(Self::ROWS_OUT_OF_RANGE);
-            }
-            MatmulRows::Whole(_) => Self::serves(item, space),
-            MatmulRows::Tiled => item.both_stored_as_codes() || Self::serves(item, space),
-        };
-        match served {
-            true => Ok(()),
-            false => Err(Self::OPERANDS_UNSERVED),
-        }
+        admitted(item)
     }
 
     /// Every matrix instruction this device offers for these elements and this sum at a shape the
@@ -1614,6 +1579,28 @@ impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
             }
             _ => MatmulOutputWrite::Direct,
         }
+    }
+}
+
+/// Why `item` is one no plane fragment serves on any device, if it is.
+fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
+    let Some(space) = &item.blocks else {
+        return Ok(());
+    };
+    let served = match item.rows {
+        MatmulRows::Whole(rows)
+            if !(1..=PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS).contains(&rows) =>
+        {
+            return Err(PlaneFragmentMatmulMicrokernel::ROWS_OUT_OF_RANGE);
+        }
+        MatmulRows::Whole(_) => PlaneFragmentMatmulMicrokernel::serves(item, space),
+        MatmulRows::Tiled => {
+            item.both_stored_as_codes() || PlaneFragmentMatmulMicrokernel::serves(item, space)
+        }
+    };
+    match served {
+        true => Ok(()),
+        false => Err(PlaneFragmentMatmulMicrokernel::OPERANDS_UNSERVED),
     }
 }
 
@@ -1724,7 +1711,6 @@ mod tests {
     ) -> PlaneFragmentMatmulMicrokernel {
         PlaneFragmentMatmulMicrokernel {
             instruction,
-            step: None,
             cost: instruction.cost(&cubecl::ir::TargetProperties::default()),
             orders: MatmulOperands::all(BindingOrder::Stated),
             grid: PlaneFragmentGrid::from(settings.rows_along(rows)),
@@ -2116,7 +2102,6 @@ mod tests {
         assert_eq!(beside.cost, score.instruction.cost(&hw.target));
         assert_eq!(beside.orders, score.instruction.orders(product.layouts));
         assert_eq!(beside.dimensions, product.dimensions);
-        assert_eq!(beside.step, None);
         assert_eq!(beside.blocks, None);
         assert_eq!(beside.unit, PlaneUnit::Instruction);
         assert_eq!(
