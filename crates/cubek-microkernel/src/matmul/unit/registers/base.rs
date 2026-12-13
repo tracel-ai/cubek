@@ -289,3 +289,37 @@ impl MatmulMicrokernel for UnitRegistersMatmulMicrokernel {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::{MatmulDestination, MatmulReading};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+    use cubek_std::matmul_dimensions::{KI, MI, NI};
+    use cubek_std::microkernel::OperandSource;
+
+    /// A unit's block spans the dimensions its item states the product along, inside a packed
+    /// input's blocks as well as over `M`, `N` and `K`.
+    #[test]
+    fn region_spans_the_items_dimensions() {
+        let f32 = ElemType::Float(FloatKind::F32);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f32),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let settings = UnitRegistersMatmulMicrokernelSettings::DEFAULT;
+        let unit =
+            UnitRegistersMatmulMicrokernel::candidates(&devices::strix_halo(), &item, &settings)
+                .next()
+                .expect("a unit holds any tiled item");
+        assert_eq!(unit.region(), Space::new(&[(MI, 4), (NI, 4), (KI, 4)]));
+    }
+}

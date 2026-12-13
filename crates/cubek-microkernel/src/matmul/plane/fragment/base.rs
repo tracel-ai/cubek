@@ -2134,4 +2134,48 @@ mod tests {
             MatmulOutputWrite::Direct
         );
     }
+
+    /// A plane reads each float operand in runs along the dimension it is bound innermost along:
+    /// a col lhs's down `M`, not `K`.
+    #[test]
+    fn vectorize_reads_the_lhs_along_its_innermost_dimension() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let cmma = PlaneFragmentInstruction::Cmma {
+            shape: MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 8,
+            },
+        };
+        let plane = PlaneFragmentMatmulMicrokernel {
+            orders: MatmulOperands {
+                lhs: BindingOrder::InBufferOrder,
+                ..MatmulOperands::all(BindingOrder::Stated)
+            },
+            ..plane(
+                cmma,
+                PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
+                PlaneFragmentRowsAlong::M,
+            )
+        };
+        assert_ne!(
+            plane.leaf_extent(MatmulDim::M),
+            plane.leaf_extent(MatmulDim::K)
+        );
+        let mut stated = Vectorization::new();
+        plane.vectorize(&(), &mut stated);
+        let mut expected = Vectorization::new();
+        expected.require(VectorRequirement::Access {
+            operand: MatmulOperand::Lhs,
+            elements: plane.leaf_extent(MatmulDim::M),
+        });
+        expected.require(VectorRequirement::Access {
+            operand: MatmulOperand::Rhs,
+            elements: plane.leaf_extent(MatmulDim::N),
+        });
+        assert_eq!(stated, expected);
+    }
 }
