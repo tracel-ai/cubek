@@ -431,19 +431,13 @@ mod tests {
 
     #[test]
     fn its_settings_are_its_plane_counts() {
-        let settings = CubeStagedReduceMicrokernel::settings(&devices::m2_pro());
+        let plane_counts: Vec<usize> = CubeStagedReduceMicrokernel::settings(&devices::m2_pro())
+            .iter()
+            .map(|settings| settings.plane_count)
+            .collect();
         assert_eq!(
-            settings.len(),
-            CubeStagedReduceMicrokernelSettings::PLANE_COUNTS.len()
-        );
-    }
-
-    #[test]
-    fn its_first_setting_is_its_first_plane_count() {
-        let settings = CubeStagedReduceMicrokernel::settings(&devices::m2_pro());
-        assert_eq!(
-            settings[0].plane_count,
-            CubeStagedReduceMicrokernelSettings::PLANE_COUNTS[0]
+            plane_counts,
+            CubeStagedReduceMicrokernelSettings::PLANE_COUNTS
         );
     }
 
