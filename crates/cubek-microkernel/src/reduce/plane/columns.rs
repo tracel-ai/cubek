@@ -1,6 +1,7 @@
-use crate::reduce::read::{UnitWalkReduceMicrokernel, unit_walk_reduce_microkernel};
-use crate::reduce::write::{UnitGroupColumnWriteMicrokernel, unit_group_column_write_microkernel};
-use crate::reduce::{Accumulable, ReduceWorkItem, plane_columns, spreads_across};
+use crate::reduce::columns::RowColumns;
+use crate::reduce::read::UnitWalkReduceMicrokernel;
+use crate::reduce::write::UnitGroupColumnWriteMicrokernel;
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -30,7 +31,7 @@ impl PlaneColumnsReduceMicrokernel {
     /// Where its Assumption is broken.
     pub fn new(item: ReduceWorkItem, lanes: usize, columns: usize) -> Self {
         assert!(
-            spreads_across(lanes, columns),
+            RowColumns { lanes, columns }.spreads(),
             "PlaneColumnsReduceMicrokernel: {columns} columns of {lanes} lanes"
         );
         Self {
@@ -42,18 +43,25 @@ impl PlaneColumnsReduceMicrokernel {
 
     /// The levels below its plane from `owner`, the box of rows one line wide a row's window holds.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        plane_columns(owner, self.columns, self.lanes)
+        RowColumns {
+            lanes: self.lanes,
+            columns: self.columns,
+        }
+        .plane_columns(owner)
     }
 }
 
 #[cube]
 impl PlaneColumnsReduceMicrokernel {
     /// As [`PlaneShuffleReduceMicrokernel::reduce`](crate::reduce::plane::PlaneShuffleReduceMicrokernel::reduce),
-    /// several lines of rows wide (`plane_columns_reduce_microkernel`).
+    /// several lines of rows wide. Each column's units meet within it in the plane's instructions;
+    /// it issues no barrier.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The plane that runs it is its `lanes` wide, the width the device commits to, and `plane`
+    ///   is a region of the levels [`levels`](PlaneColumnsReduceMicrokernel::levels) states.
     ///
     /// # Panics
     ///
@@ -80,11 +88,9 @@ impl PlaneColumnsReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(PlaneColumnsReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                columns: self.columns
-            }),
+            self.item,
+            self.lanes,
+            self.columns,
         )
     }
 }
@@ -93,7 +99,7 @@ impl PlaneColumnsReduceMicrokernel {
 /// transactions, and meet within the column. They hold the low bits of the lane, as `plane`'s units
 /// level lays the reduced dimension innermost, so a column meets across those bits alone.
 #[cube]
-pub(crate) fn plane_columns_reduce_microkernel<
+fn plane_columns_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -105,28 +111,21 @@ pub(crate) fn plane_columns_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: PlaneColumnsReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] columns: usize,
 ) {
-    let item = microkernel.item;
-    let columns = microkernel.columns;
-    let per_column = microkernel.lanes / columns;
-    let read = unit_walk_reduce_microkernel::<In, Acc, N, C>(
-        plane,
-        input,
-        comptime!(UnitWalkReduceMicrokernel::new(item, per_column, columns)),
-    );
+    let per_column = comptime!(lanes / columns);
+    let read = comptime!(UnitWalkReduceMicrokernel::new(item, per_column, columns))
+        .runtime()
+        .reduce::<In, Acc, N, C>(plane, input);
     let column = comptime!(UnitShare::Group {
         unit_bits: per_column - 1
     });
     let total = C::across(read.carrier, column, item.operation.monoid());
-    unit_group_column_write_microkernel::<Out, Idx, Acc, N, C>(
-        plane,
-        total,
-        out,
-        indices,
-        read.value_count,
-        comptime!(UnitGroupColumnWriteMicrokernel::new(item)),
-    );
+    comptime!(UnitGroupColumnWriteMicrokernel::new(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(plane, total, out, indices, read.value_count);
 }
 
 #[cfg(test)]

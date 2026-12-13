@@ -1,7 +1,4 @@
-use crate::reduce::cube::{
-    CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
-    cube_staged_reduce_microkernel,
-};
+use crate::reduce::cube::{CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings};
 use crate::reduce::{Accumulable, ReduceOperand, ReduceOperation, ReduceWorkItem};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Region, Tile};
@@ -21,10 +18,6 @@ pub struct HypercubeAtomicReduceMicrokernel {
 }
 
 impl HypercubeAtomicReduceMicrokernel {
-    pub fn new(part: CubeStagedReduceMicrokernel) -> Self {
-        Self { part }
-    }
-
     /// The microkernel each cube sums its part with.
     pub fn part(&self) -> CubeStagedReduceMicrokernel {
         self.part
@@ -33,13 +26,14 @@ impl HypercubeAtomicReduceMicrokernel {
 
 #[cube]
 impl HypercubeAtomicReduceMicrokernel {
-    /// `cube`'s part of the rows of `input` added into their cells of `out`
-    /// (`hypercube_atomic_reduce_microkernel`).
+    /// `cube`'s part of the rows of `input` added into their cells of `out` by the cube's first
+    /// unit. Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its part's item.
     /// - Its part's item is a sum, what [`admits`](Microkernel::admits) accepts.
+    /// - `out` is bound so that a write adds into its cell atomically, in the output's element.
     /// - Every cell of `out` holds zero before the launch: each cube only adds into it.
     /// - The cubes of the launch split each row into parts, each part some cube's alone.
     ///
@@ -60,12 +54,7 @@ impl HypercubeAtomicReduceMicrokernel {
         input: &Tile,
         out: &Tile,
     ) {
-        hypercube_atomic_reduce_microkernel::<In, Acc, Out, N, C>(
-            cube,
-            input,
-            out,
-            comptime!(HypercubeAtomicReduceMicrokernel { part: self.part }),
-        )
+        hypercube_atomic_reduce_microkernel::<In, Acc, Out, N, C>(cube, input, out, self.part)
     }
 }
 
@@ -102,7 +91,7 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
         let admitted = Self::admits(item).is_ok();
         CubeStagedReduceMicrokernel::candidates(hw, item, settings)
             .filter(move |_| admitted)
-            .map(Self::new)
+            .map(|part| Self { part })
     }
 
     fn admits(item: &ReduceWorkItem) -> Result<(), Decline> {
@@ -120,7 +109,7 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
         settings: &Self::Settings,
     ) -> Result<Self, Decline> {
         Self::admits(item)?;
-        CubeStagedReduceMicrokernel::best(hw, item, settings).map(Self::new)
+        CubeStagedReduceMicrokernel::best(hw, item, settings).map(|part| Self { part })
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
@@ -139,8 +128,16 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
 }
 
 /// A cube adds into cells other cubes of the launch add into too: the sum is whole once all have.
+#[cfg(test)]
+impl HypercubeAtomicReduceMicrokernel {
+    /// The microkernel whose cubes sum their part with `part`: what the component tests launch.
+    pub(crate) fn new(part: CubeStagedReduceMicrokernel) -> Self {
+        Self { part }
+    }
+}
+
 #[cube]
-pub(crate) fn hypercube_atomic_reduce_microkernel<
+fn hypercube_atomic_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -150,15 +147,10 @@ pub(crate) fn hypercube_atomic_reduce_microkernel<
     cube: &Region,
     input: &Tile,
     out: &Tile,
-    #[comptime] microkernel: HypercubeAtomicReduceMicrokernel,
+    #[comptime] part: CubeStagedReduceMicrokernel,
 ) {
-    cube_staged_reduce_microkernel::<In, Acc, Out, Out, N, C>(
-        cube,
-        input,
-        out,
-        &ComptimeOption::new_None(),
-        microkernel.part,
-    );
+    part.runtime()
+        .reduce::<In, Acc, Out, Out, N, C>(cube, input, out, &ComptimeOption::new_None());
 }
 
 #[cfg(test)]
@@ -204,9 +196,9 @@ mod tests {
 
     #[test]
     fn its_part_is_the_cube_it_is_built_from() {
-        let (lanes, planes, lane_slots) = (32, 4, 32);
+        let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes, lane_slots);
+        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes);
         assert_eq!(HypercubeAtomicReduceMicrokernel::new(part).part(), part);
     }
 
@@ -228,9 +220,9 @@ mod tests {
 
     #[test]
     fn it_displays_its_part() {
-        let (lanes, planes, lane_slots) = (32, 4, 32);
+        let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes, lane_slots);
+        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes);
         let hypercube = HypercubeAtomicReduceMicrokernel::new(part);
         assert_eq!(hypercube.to_string(), part.to_string());
     }

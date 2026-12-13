@@ -1,9 +1,9 @@
 use crate::reduce::cube::{
     CubePartialReduceMicrokernel, CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
-    cube_partial_reduce_microkernel,
+    CubeStridedReduceMicrokernel,
 };
-use crate::reduce::read::{UnitPartialsReduceMicrokernel, unit_partials_reduce_microkernel};
-use crate::reduce::{Accumulable, REDUCED, ReduceOperand, ReduceWorkItem};
+use crate::reduce::read::UnitPartialsReduceMicrokernel;
+use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -13,7 +13,7 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// Bytes of the slot of shared memory a cube's first unit hands it its arrival through.
 const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
 
-/// A row split across cubes, each reducing its part with the cube's microkernel, then storing its
+/// A row split across cubes, each reducing its part with the cube's strided read, then storing its
 /// partial apart: the last of the row's cubes to finish merges the partials and writes the row.
 ///
 /// It runs where the cube's microkernel runs and where one cube's stores reach another within a
@@ -22,34 +22,23 @@ const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
 /// zero it stored before the write.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeLastArrivalReduceMicrokernel {
-    /// The cube microkernel each cube reduces its part with.
+    /// The cube read each cube reduces its part with.
     #[cube(comptime)]
-    part: CubeStagedReduceMicrokernel,
+    part: CubeStridedReduceMicrokernel,
 }
 
 impl HypercubeLastArrivalReduceMicrokernel {
-    pub fn new(part: CubeStagedReduceMicrokernel) -> Self {
-        Self { part }
-    }
-
-    /// The widest line its part's carrier keeps apart.
-    ///
-    /// # Panics
-    ///
-    /// Where its item breaks an Assumption of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem): a
-    /// top-k that keeps no value.
-    pub fn widest_line(&self) -> Option<usize> {
-        self.part.widest_line()
-    }
-
-    pub fn part(&self) -> CubeStagedReduceMicrokernel {
+    /// The read each cube reduces its part with.
+    pub fn part(&self) -> CubeStridedReduceMicrokernel {
         self.part
     }
 }
 
 #[cube]
 impl HypercubeLastArrivalReduceMicrokernel {
-    /// One cube's part of a row of `input`, the row's last cube writing it to `out` and `indices` (`hypercube_last_arrival_reduce_microkernel`).
+    /// One cube's part of a row of `input`, the row's last cube writing it to `out` and `indices`.
+    /// Its cube barriers span the cube, every unit of which reaches them; its storage barriers
+    /// order the cube's stores before its arrival, and the last cube's loads after every arrival.
     ///
     /// # Assumptions
     ///
@@ -108,7 +97,7 @@ impl HypercubeLastArrivalReduceMicrokernel {
             parts,
             first_line,
             values,
-            comptime!(HypercubeLastArrivalReduceMicrokernel { part: self.part }),
+            self.part,
         )
     }
 }
@@ -124,6 +113,14 @@ impl HypercubeLastArrivalReduceMicrokernel {
 impl core::fmt::Display for HypercubeLastArrivalReduceMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.part)
+    }
+}
+
+#[cfg(test)]
+impl HypercubeLastArrivalReduceMicrokernel {
+    /// The microkernel whose cubes reduce their part with `part`: what the component tests launch.
+    pub(crate) fn new(part: CubeStridedReduceMicrokernel) -> Self {
+        Self { part }
     }
 }
 
@@ -154,7 +151,9 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
         let meets = meets_in_device_memory(hw);
         CubeStagedReduceMicrokernel::candidates(hw, item, settings)
             .filter(move |_| meets)
-            .map(Self::new)
+            .map(|cube| Self {
+                part: cube.strided(),
+            })
     }
 
     /// The hypercube of the cube's best where the cubes meet in device memory, the cube's own
@@ -168,15 +167,17 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
         if !meets_in_device_memory(hw) {
             return Err(Decline::Unserved { why: Self::DECLINE });
         }
-        Ok(Self::new(part))
+        Ok(Self {
+            part: part.strided(),
+        })
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
-        self.part.vectorize(&(), vectorization);
+        vectorization.require(self.part.item().requirement());
     }
 
     /// The merging unit holds the merged carrier and one partial, beside two registers of its own:
-    /// a lower bound.
+    /// a lower bound, above what a unit of its part's read holds.
     fn estimate(
         &self,
         _item: &ReduceWorkItem,
@@ -189,7 +190,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
 }
 
 /// One cube's part of a row its `parts` cubes split: the cube reduces `input`, its window of the
-/// part, with the cube's microkernel, each line indexed `first_line` lines further, its place in
+/// part, with the cube's strided read, each line indexed `first_line` lines further, its place in
 /// the whole row; a part the row's end cuts short reads the edge monoid's identity past it. Its first unit
 /// stores the partial as partial `part` of the row's `partials` and `partial_indices`, its
 /// carrier's lines a slot apart, and the cube counts itself in at the row's `counter` of
@@ -200,7 +201,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
 /// The cube meets on `sync_storage` before it counts, so its partial lands first, and again before
 /// the last cube reads the others'.
 #[cube]
-pub(crate) fn hypercube_last_arrival_reduce_microkernel<
+fn hypercube_last_arrival_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -219,36 +220,29 @@ pub(crate) fn hypercube_last_arrival_reduce_microkernel<
     parts: usize,
     first_line: usize,
     values: usize,
-    #[comptime] microkernel: HypercubeLastArrivalReduceMicrokernel,
+    #[comptime] cube: CubeStridedReduceMicrokernel,
 ) {
-    let cube = microkernel.part;
-    cube_partial_reduce_microkernel::<In, Acc, N, C>(
-        input,
-        partials,
-        partial_indices,
-        part,
-        first_line,
-        comptime!(CubePartialReduceMicrokernel::new(cube.strided())),
-    );
+    comptime!(CubePartialReduceMicrokernel::new(cube))
+        .runtime()
+        .reduce::<In, Acc, N, C>(input, partials, partial_indices, part, first_line);
 
     // The partial lands at device scope before the cube counts itself in.
     sync_storage();
     let last = counts_in_last(arrivals, counter, parts);
     sync_storage_where_last(last);
 
-    let load = input.vector_tile();
-    let row_lanes = comptime!(load.extent_along(REDUCED));
     let merges = last && UNIT_POS == 0;
     if merges {
-        unit_partials_reduce_microkernel::<Out, Idx, Acc, N, C>(
-            &*partials,
-            partial_indices,
-            parts,
-            out,
-            indices,
-            values,
-            comptime!(UnitPartialsReduceMicrokernel::new(cube.item(), row_lanes)),
-        );
+        comptime!(UnitPartialsReduceMicrokernel::new(cube.item()))
+            .runtime()
+            .reduce::<Out, Idx, Acc, N, C>(
+                &*partials,
+                partial_indices,
+                parts,
+                out,
+                indices,
+                values,
+            );
     }
     reset_count_where(arrivals, counter, merges);
 }
@@ -287,9 +281,8 @@ fn reset_count_where(arrivals: &[Atomic<u32>], counter: usize, merges: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reduce::cube::CubeStagedReduceMicrokernel;
-    use crate::reduce::testing::{HypercubeLastArrivalMicrokernelLauncher, LANE_SLOT_COUNT};
-    use crate::reduce::{ReduceOperation, ReduceWorkItem, empty_estimate};
+    use crate::reduce::testing::{HypercubeLastArrivalMicrokernelLauncher, empty_estimate};
+    use crate::reduce::{ReduceOperation, ReduceWorkItem};
     use cubek_std::devices;
 
     /// A hypercube's cube holds its part's shared memory and one arrival slot beside it.
@@ -297,26 +290,14 @@ mod tests {
     fn a_cube_holds_its_parts_memory_and_an_arrival_slot() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
         const LINE_LANE_COUNT: usize = 4;
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT);
+        let part = CubeStridedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT);
         let hypercube = HypercubeLastArrivalReduceMicrokernel::new(part);
         assert_eq!(
             hypercube.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT),
             part.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT) + size_of::<u32>()
         );
-    }
-
-    #[test]
-    fn its_widest_line_is_its_parts() {
-        const LANE_COUNT: usize = 32;
-        const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
-        let item = ReduceWorkItem::along_f32(ReduceOperation::TopK { k: 4 });
-        let part = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT);
-        let hypercube = HypercubeLastArrivalReduceMicrokernel::new(part);
-        assert_eq!(hypercube.widest_line(), part.widest_line());
     }
 
     /// Its cubes meet through device memory, so without device memory scope it has no candidate.
@@ -338,7 +319,7 @@ mod tests {
     #[test]
     fn its_estimate_counts_the_merged_carrier_and_a_partial() {
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, 32, 4, 32);
+        let part = CubeStridedReduceMicrokernel::new(item, 32, 4);
         let planes = CubePlanes {
             count: 4,
             width: 32,
@@ -402,7 +383,7 @@ mod tests {
     fn along_the_row_its_output_takes_a_cell_a_row() {
         let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes, LANE_SLOT_COUNT);
+        let part = CubeStridedReduceMicrokernel::new(item, lanes, planes);
         let mut vectorization = Vectorization::new();
         HypercubeLastArrivalReduceMicrokernel::new(part).vectorize(&(), &mut vectorization);
         assert_eq!(vectorization.width(ReduceOperand::Out, |_| 8), 1);
@@ -412,7 +393,7 @@ mod tests {
     fn it_displays_its_part() {
         let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let part = CubeStagedReduceMicrokernel::new(item, lanes, planes, LANE_SLOT_COUNT);
+        let part = CubeStridedReduceMicrokernel::new(item, lanes, planes);
         let hypercube = HypercubeLastArrivalReduceMicrokernel::new(part);
         assert_eq!(hypercube.to_string(), part.to_string());
     }

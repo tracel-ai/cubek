@@ -2,9 +2,8 @@ use crate::reduce::{REDUCED, ReduceOperand, ReduceOperation, ReduceWrites};
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::VectorRequirement;
+use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
-#[cfg(test)]
-use cubek_std::microkernel::{CubeFootprint, KernelEstimate};
 
 /// A reduced row as its microkernels see it: what it reduces with, what it reads and accumulates,
 /// and which dimension its lines run along. Not how long it is: a microkernel reads its row's length off its tile, so
@@ -78,9 +77,48 @@ impl ReduceWorkItem {
             with: ReduceOperand::Out,
         }
     }
+
+    /// The widest line its carrier keeps in a unit's registers on `hw`, where the carrier bounds
+    /// it ([`ReduceCarrier::widest_line_in_register_cells`](crate::reduce::ReduceCarrier::widest_line_in_register_cells)):
+    /// the device's vector registers, as many accumulator values as each holds.
+    ///
+    /// # Assumptions
+    ///
+    /// - A top-k keeps at least one value (`k > 0`).
+    ///
+    /// # Panics
+    ///
+    /// Where its Assumption is broken.
+    pub fn widest_line(&self, hw: &Hardware) -> Option<usize> {
+        let register_cells =
+            hw.vector_registers(self.accumulator).count() * hw.register_values(self.accumulator);
+        self.operation
+            .carrier()
+            .widest_line_in_register_cells(register_cells)
+    }
+
+    /// Lanes of a line `width` lanes wide that hold one row's values: all of them along the row,
+    /// one across rows, each lane its own row's.
+    pub fn row_lanes(&self, width: usize) -> usize {
+        match self.lines_along == REDUCED {
+            true => width,
+            false => 1,
+        }
+    }
 }
 
 impl ReduceWorkItem {
+    /// Bytes of shared memory a cube stages `partials` partials of its carrier in, its lines
+    /// `width` lanes wide: the carriers, and one line in place of the indices of one that keeps none.
+    pub(crate) fn staged_bytes(&self, partials: usize, width: usize) -> usize {
+        let carrier = self.operation.carrier();
+        let absent_indices = match carrier.carries_indices() {
+            true => 0,
+            false => width * size_of::<u32>(),
+        };
+        partials * carrier.bytes(width, self.accumulator.size()) + absent_indices
+    }
+
     /// Whether its carrier keeps the indices it writes, or it writes none.
     pub(crate) fn has_indices_to_write(&self) -> bool {
         self.writes() == ReduceWrites::Values || self.operation.carrier().carries_indices()
@@ -106,21 +144,6 @@ impl ReduceWorkItem {
             lines_along: REDUCED,
             with_indices: false,
         }
-    }
-}
-
-/// An estimate nothing has been added to.
-#[cfg(test)]
-pub(crate) fn empty_estimate() -> KernelEstimate {
-    KernelEstimate {
-        cubes: None,
-        cube: CubeFootprint {
-            units: 1,
-            shared_memory: 0,
-        },
-        demand: None,
-        staging: None,
-        work: None,
     }
 }
 

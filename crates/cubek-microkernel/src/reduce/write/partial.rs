@@ -1,4 +1,4 @@
-use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices};
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -21,8 +21,8 @@ impl UnitPartialStoreMicrokernel {
 
 #[cube]
 impl UnitPartialStoreMicrokernel {
-    /// `acc` stored as partial `part` of `partials` and `partial_indices`
-    /// (`unit_partial_store_microkernel`).
+    /// `acc`, one unit's carrier, stored as partial `part` of `partials` and `partial_indices`. It
+    /// issues no barrier.
     ///
     /// # Assumptions
     ///
@@ -40,30 +40,23 @@ impl UnitPartialStoreMicrokernel {
         partial_indices: &ComptimeOption<Tile>,
         part: usize,
     ) {
-        unit_partial_store_microkernel::<Acc, N, C>(
-            acc,
-            partials,
-            partial_indices,
-            part,
-            comptime!(UnitPartialStoreMicrokernel { item: self.item }),
-        )
+        unit_partial_store_microkernel::<Acc, N, C>(acc, partials, partial_indices, part, self.item)
     }
 }
 
 /// A partial is its slots' lines side by side.
 #[cube]
-pub(crate) fn unit_partial_store_microkernel<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
+fn unit_partial_store_microkernel<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     acc: C,
     partials: &mut Tile,
     partial_indices: &ComptimeOption<Tile>,
     part: usize,
-    #[comptime] microkernel: UnitPartialStoreMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let item = microkernel.item;
     let slots = item.operation.written_per_row();
     let handed = partial_indices.is_some();
     comptime!(assert!(
-        takes_partial_indices(item.operation.carrier(), handed),
+        item.operation.carrier().takes_partial_indices(handed),
         "UnitPartialStoreMicrokernel: {:?} takes its partials' indices exactly where it keeps any",
         item.operation.carrier()
     ));

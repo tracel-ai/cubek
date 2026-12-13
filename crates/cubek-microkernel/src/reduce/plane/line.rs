@@ -1,5 +1,5 @@
-use crate::reduce::read::{UnitStridedReduceMicrokernel, unit_strided_reduce_microkernel};
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::read::UnitStridedReduceMicrokernel;
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Region, Tile};
@@ -27,11 +27,13 @@ impl PlaneLineReduceMicrokernel {
 #[cube]
 impl PlaneLineReduceMicrokernel {
     /// As [`PlaneShuffleReduceMicrokernel::reduce`](crate::reduce::plane::PlaneShuffleReduceMicrokernel::reduce),
-    /// one line of rows wide (`plane_line_reduce_microkernel`).
+    /// one line of rows wide. The plane's units meet across it in its instructions; it issues no
+    /// barrier.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The plane that runs it is its `lanes` wide, the width the device commits to.
     ///
     /// # Panics
     ///
@@ -54,14 +56,7 @@ impl PlaneLineReduceMicrokernel {
         indices: &ComptimeOption<Tile>,
     ) {
         plane_line_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            plane,
-            input,
-            out,
-            indices,
-            comptime!(PlaneLineReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes
-            }),
+            plane, input, out, indices, self.item, self.lanes,
         )
     }
 }
@@ -70,7 +65,7 @@ impl PlaneLineReduceMicrokernel {
 /// consecutive lines, the lanes meet across the plane
 /// ([`Carrier::across`](cubecl::tile::Carrier::across)) and the first lane writes the total.
 #[cube]
-pub(crate) fn plane_line_reduce_microkernel<
+fn plane_line_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -82,25 +77,23 @@ pub(crate) fn plane_line_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: PlaneLineReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
 ) {
-    let item = microkernel.item;
-    let read = unit_strided_reduce_microkernel::<In, Acc, N, C>(
-        &input.at(plane),
-        UNIT_POS_PLANE as usize,
-        0,
-        comptime!(UnitStridedReduceMicrokernel::new(item, microkernel.lanes)),
-    );
+    let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(&input.at(plane), UNIT_POS_PLANE as usize, 0);
     let total = C::across(read.carrier, UnitShare::Plane, item.operation.monoid());
-    unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
-        plane,
-        total,
-        out,
-        indices,
-        read.value_count,
-        UNIT_POS_PLANE == 0,
-        comptime!(UnitRegionWriteMicrokernel::new(item, read.row_lane_count)),
-    );
+    comptime!(UnitRegionWriteMicrokernel::new(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(
+            plane,
+            total,
+            out,
+            indices,
+            read.value_count,
+            UNIT_POS_PLANE == 0,
+        );
 }
 
 #[cfg(test)]

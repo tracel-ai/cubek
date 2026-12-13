@@ -1,6 +1,4 @@
-use crate::reduce::read::{
-    RowsRead, UnitStridedReduceMicrokernel, unit_strided_reduce_microkernel,
-};
+use crate::reduce::read::{RowsRead, UnitStridedReduceMicrokernel};
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::tile::space::UnitShare;
@@ -30,16 +28,43 @@ impl CubeStridedReduceMicrokernel {
             planes,
         }
     }
+
+    /// The units of its cube.
+    pub fn units(&self) -> usize {
+        self.lanes * self.planes
+    }
+
+    /// Bytes of shared memory it allocates with its lines `width` lanes wide: one slot of the
+    /// carrier a plane, which its planes meet through, and one line in place of the indices of a
+    /// carrier that keeps none.
+    pub fn shared_memory_bytes_at_lane_count(&self, width: usize) -> usize {
+        self.item.staged_bytes(self.planes, width)
+    }
+}
+
+impl core::fmt::Display for CubeStridedReduceMicrokernel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{:?} {:?} lanes={} planes={}",
+            self.item.operation, self.item.lines_along, self.lanes, self.planes
+        )
+    }
 }
 
 #[cube]
 impl CubeStridedReduceMicrokernel {
     /// The lines of `input` accumulated by the cube into `C`, the line at `l` read as line
-    /// `first_line + l` of its row (`cube_strided_reduce_microkernel`).
+    /// `first_line + l` of its row. Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Each plane of the cube that runs it is its `lanes` wide, its `planes` planes in all.
+    ///
+    /// # Guarantees
+    ///
+    /// - The cube's first unit holds the total; the others hold a partial or the identity.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         input: &Tile,
@@ -48,11 +73,9 @@ impl CubeStridedReduceMicrokernel {
         cube_strided_reduce_microkernel::<In, Acc, N, C>(
             input,
             first_line,
-            comptime!(CubeStridedReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes
-            }),
+            self.item,
+            self.lanes,
+            self.planes,
         )
     }
 }
@@ -66,54 +89,26 @@ impl CubeStridedReduceMicrokernel {
 /// Consecutive units read consecutive lines, each plane's lanes meet in the plane's instructions and
 /// the planes in shared memory ([`across_planes`]).
 #[cube]
-pub(crate) fn cube_strided_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn cube_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     first_line: usize,
-    #[comptime] microkernel: CubeStridedReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
 ) -> RowsRead<C> {
-    let monoid = microkernel.item.operation.monoid();
-    let unit = PLANE_POS as usize * microkernel.lanes + UNIT_POS_PLANE as usize;
-    let read = unit_strided_reduce_microkernel::<In, Acc, N, C>(
-        input,
-        unit,
-        first_line,
-        comptime!(UnitStridedReduceMicrokernel::new(
-            microkernel.item,
-            microkernel.lanes * microkernel.planes
-        )),
-    );
+    let monoid = item.operation.monoid();
+    let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
+    let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes * planes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(input, unit, first_line);
 
     let plane = C::across(read.carrier, UnitShare::Plane, monoid);
     let one_column = comptime!(1usize);
-    let total = across_planes::<Acc, N, C>(
-        plane,
-        0,
-        UNIT_POS_PLANE == 0,
-        one_column,
-        microkernel.planes,
-        microkernel.item,
-    );
+    let total = across_planes::<Acc, N, C>(plane, 0, UNIT_POS_PLANE == 0, one_column, planes, item);
     RowsRead::<C> {
         carrier: total,
         value_count: read.value_count,
-        row_lane_count: read.row_lane_count,
     }
-}
-
-/// Bytes of shared memory [`across_planes`] allocates for `partials` partials of `item`'s carrier, its
-/// lines `width` lanes wide: the carriers, and one line in place of the indices of one that keeps none.
-pub(crate) fn staged_bytes(item: ReduceWorkItem, partials: usize, width: usize) -> usize {
-    let carrier = item.operation.carrier();
-    let absent_indices = match carrier.carries_indices() {
-        true => 0,
-        false => width * size_of::<u32>(),
-    };
-    partials * carrier.bytes(width, item.accumulator.size()) + absent_indices
 }
 
 /// The partials of the cube's planes, each already met across its own lanes, met in shared
@@ -123,7 +118,7 @@ pub(crate) fn staged_bytes(item: ReduceWorkItem, partials: usize, width: usize) 
 /// meets again so the slots may be staged anew. Only the first plane's units are left with their
 /// column's total; the others hold the identity.
 #[cube]
-pub(crate) fn across_planes<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
+pub fn across_planes<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     acc: C,
     column: usize,
     stages: bool,
@@ -273,7 +268,7 @@ mod tests {
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let line = LINE_LANE_COUNT * size_of::<f32>();
         assert_eq!(
-            staged_bytes(item, PARTIAL_COUNT, LINE_LANE_COUNT),
+            item.staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
             PARTIAL_COUNT * line + line
         );
     }
@@ -283,7 +278,7 @@ mod tests {
         let item = ReduceWorkItem::along_f32(ReduceOperation::ArgMax);
         let line = LINE_LANE_COUNT * size_of::<f32>();
         assert_eq!(
-            staged_bytes(item, PARTIAL_COUNT, LINE_LANE_COUNT),
+            item.staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
             2 * PARTIAL_COUNT * line
         );
     }

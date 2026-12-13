@@ -1,4 +1,4 @@
-use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
+use crate::reduce::write::UnitCarrierWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -10,24 +10,23 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 pub struct UnitRegionWriteMicrokernel {
     #[cube(comptime)]
     item: ReduceWorkItem,
-    #[cube(comptime)]
-    row_lanes: usize,
 }
 
 impl UnitRegionWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem, row_lanes: usize) -> Self {
-        Self { item, row_lanes }
+    pub fn new(item: ReduceWorkItem) -> Self {
+        Self { item }
     }
 }
 
 #[cube]
 impl UnitRegionWriteMicrokernel {
     /// `total` written to `region`'s cells of `out` and `indices` by the unit that `writes`, `values`
-    /// the values each row holds (`unit_region_write_microkernel`).
+    /// the values each row holds. It issues no barrier; every other unit touches nothing.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - `region` lies within `out`'s and `indices`' tiles: the write clips nothing.
     ///
     /// # Panics
     ///
@@ -45,22 +44,13 @@ impl UnitRegionWriteMicrokernel {
         writes: bool,
     ) {
         unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
-            region,
-            total,
-            out,
-            indices,
-            values,
-            writes,
-            comptime!(UnitRegionWriteMicrokernel {
-                item: self.item,
-                row_lanes: self.row_lanes
-            }),
+            region, total, out, indices, values, writes, self.item,
         )
     }
 }
 
 #[cube]
-pub(crate) fn unit_region_write_microkernel<
+fn unit_region_write_microkernel<
     Out: Numeric,
     Idx: Numeric,
     Acc: Numeric,
@@ -73,21 +63,14 @@ pub(crate) fn unit_region_write_microkernel<
     indices: &ComptimeOption<Tile>,
     values: usize,
     writes: bool,
-    #[comptime] microkernel: UnitRegionWriteMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
     let mut cells = out.at(region);
     let cell_indices = indices.clone().map(|tile| tile.at(region));
     if writes {
-        unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(
-            total,
-            &mut cells,
-            &cell_indices,
-            values,
-            comptime!(UnitCarrierWriteMicrokernel::new(
-                microkernel.item,
-                microkernel.row_lanes
-            )),
-        );
+        comptime!(UnitCarrierWriteMicrokernel::new(item))
+            .runtime()
+            .write::<Out, Idx, Acc, N, C>(total, &mut cells, &cell_indices, values);
     }
 }
 

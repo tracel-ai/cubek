@@ -176,7 +176,7 @@ macro_rules! estimates_its_items_work {
                 count: 4,
                 width: 32,
             };
-            let mut estimate = $crate::reduce::empty_estimate();
+            let mut estimate = $crate::reduce::testing::empty_estimate();
             $microkernel.estimate(&item, &(), planes, &mut estimate);
             assert_eq!(estimate.work, Some(item.unit_work()));
         }

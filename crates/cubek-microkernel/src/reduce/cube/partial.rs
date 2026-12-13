@@ -1,6 +1,6 @@
 use crate::reduce::Accumulable;
-use crate::reduce::cube::{CubeStridedReduceMicrokernel, cube_strided_reduce_microkernel};
-use crate::reduce::write::{UnitPartialStoreMicrokernel, unit_partial_store_microkernel};
+use crate::reduce::cube::CubeStridedReduceMicrokernel;
+use crate::reduce::write::UnitPartialStoreMicrokernel;
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -25,11 +25,13 @@ impl CubePartialReduceMicrokernel {
 #[cube]
 impl CubePartialReduceMicrokernel {
     /// The lines of `input`, the line at `l` read as line `first_line + l` of its row, reduced into
-    /// partial `part` of `partials` and `partial_indices` (`cube_partial_reduce_microkernel`).
+    /// partial `part` of `partials` and `partial_indices` by the cube's first unit. Its barriers
+    /// span the cube, every unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The cube that runs it is its part's: each plane as wide, as many planes.
     ///
     /// # Panics
     ///
@@ -50,7 +52,7 @@ impl CubePartialReduceMicrokernel {
             partial_indices,
             part,
             first_line,
-            comptime!(CubePartialReduceMicrokernel { cube: self.cube }),
+            self.cube,
         )
     }
 }
@@ -60,30 +62,20 @@ impl CubePartialReduceMicrokernel {
 /// and `partial_indices`. A part the row's end cuts short reads the edge monoid's identity past it,
 /// which leaves the carrier as it is: every line of the window is read.
 #[cube]
-pub(crate) fn cube_partial_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn cube_partial_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     partials: &mut Tile,
     partial_indices: &ComptimeOption<Tile>,
     part: usize,
     first_line: usize,
-    #[comptime] microkernel: CubePartialReduceMicrokernel,
+    #[comptime] cube: CubeStridedReduceMicrokernel,
 ) {
-    let cube = microkernel.cube;
-    let read = cube_strided_reduce_microkernel::<In, Acc, N, C>(input, first_line, cube);
+    let read = cube.runtime().reduce::<In, Acc, N, C>(input, first_line);
 
     if UNIT_POS == 0 {
-        unit_partial_store_microkernel::<Acc, N, C>(
-            read.carrier,
-            partials,
-            partial_indices,
-            part,
-            comptime!(UnitPartialStoreMicrokernel::new(cube.item())),
-        );
+        comptime!(UnitPartialStoreMicrokernel::new(cube.item()))
+            .runtime()
+            .store::<Acc, N, C>(read.carrier, partials, partial_indices, part);
     }
 }
 

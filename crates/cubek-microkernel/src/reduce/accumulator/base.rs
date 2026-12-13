@@ -8,15 +8,14 @@ use cubecl::{self as cubecl, cube, prelude::*};
 pub trait Accumulable<Acc: Numeric, N: Size>:
     Carrier + CubeType<ExpandType: Assign + Copy>
 {
-    /// `line` accumulated into `acc`, the line read `line_index` lines into the row, `row_lanes`
-    /// of its lanes holding one row's values (all of them along the row, one across rows), under
-    /// `monoid`. In place, since it runs once a line read: a carrier returned anew is copied back
-    /// slot by slot, which for a top-k's `K` slots costs more than the accumulation.
+    /// `line` accumulated into `acc` under `monoid`, each lane read at its index in `indices`, its
+    /// position along its row. In place, since it runs once a line read: a carrier returned anew is
+    /// copied back slot by slot, which for a top-k's `K` slots costs more than the accumulation.
     ///
     /// # Assumptions
     ///
-    /// - `line_index` is above that of every earlier call on `acc`, as a unit's reads along a row
-    ///   are.
+    /// - Each lane of `indices` is above that lane's in every earlier call on `acc`, as a unit's
+    ///   reads along a row are.
     ///
     /// # Guarantees
     ///
@@ -24,8 +23,7 @@ pub trait Accumulable<Acc: Numeric, N: Size>:
     fn accumulate(
         acc: &mut Self,
         line: Vector<Acc, N>,
-        line_index: usize,
-        #[comptime] row_lanes: usize,
+        indices: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     );
 

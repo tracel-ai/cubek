@@ -152,7 +152,7 @@ mod tests {
 
     prepares_more_row_axes_than_the_grid_holds!(UnitDirectReduceRoutine);
     prepares_lacking_every_feature!(UnitDirectReduceRoutine);
-    names_its_setting!(UnitDirectReduceRoutine, "lane_slots=32 planes=4");
+    names_its_setting!(UnitDirectReduceRoutine, "default planes=4");
     estimates_its_microkernel!(UnitDirectReduceRoutine, ReduceRoutineProblem::work_item);
 
     fn prepares_every_problem(hw: &Hardware) {

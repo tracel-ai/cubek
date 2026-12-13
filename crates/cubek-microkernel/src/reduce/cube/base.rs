@@ -1,10 +1,8 @@
+use crate::reduce::columns::RowColumns;
 use crate::reduce::cube::{
     CubeColumnsReduceMicrokernel, CubeLineReduceMicrokernel, CubeStridedReduceMicrokernel,
-    cube_columns_reduce_microkernel, cube_line_reduce_microkernel, staged_bytes,
 };
-use crate::reduce::{
-    Accumulable, ReduceOperand, ReduceWorkItem, TOP_K_LANE_SLOT_COUNTS, cube_levels, lines_across,
-};
+use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -28,8 +26,6 @@ pub struct CubeStagedReduceMicrokernel {
     /// Planes of the cube.
     #[cube(comptime)]
     planes: usize,
-    #[cube(comptime)]
-    lane_slots: usize,
     /// Lines of rows each plane's units lie across side by side
     /// ([`across_rows`](Self::across_rows)).
     #[cube(comptime)]
@@ -37,16 +33,6 @@ pub struct CubeStagedReduceMicrokernel {
 }
 
 impl CubeStagedReduceMicrokernel {
-    pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize, lane_slots: usize) -> Self {
-        Self {
-            item,
-            lanes,
-            planes,
-            lane_slots,
-            lines_across: 1,
-        }
-    }
-
     /// This microkernel with each plane's units across as many lines of rows, `width` wide, as
     /// one memory transaction of `hw` holds and `hw`'s shared-memory budget fits, where its lines
     /// run across the reduced dimension and `rows` rows there are; one line of rows where its
@@ -56,15 +42,19 @@ impl CubeStagedReduceMicrokernel {
     ///
     /// - `width` is at least one.
     ///
+    /// # Guarantees
+    ///
+    /// - Its shared memory fits `hw`'s budget wherever one line of rows across fits it; past that,
+    ///   one line across, which the launch's placement then declines.
+    ///
     /// # Panics
     ///
     /// Where its Assumption is broken.
     pub fn across_rows(self, hw: &Hardware, width: usize, rows: usize) -> Self {
         let mut lines_across =
-            lines_across(hw, &self.item, width, rows.div_ceil(width), self.lanes);
+            RowColumns::across(hw, &self.item, width, rows.div_ceil(width), self.lanes).columns;
         let budget = hw.shared_memory_budget();
-        while lines_across > 1
-            && staged_bytes(self.item, self.planes * lines_across, width) > budget
+        while lines_across > 1 && self.item.staged_bytes(self.planes * lines_across, width) > budget
         {
             lines_across /= 2;
         }
@@ -84,7 +74,11 @@ impl CubeStagedReduceMicrokernel {
     /// across them and in turns along the reduced dimension, the planes after one another along
     /// it, every step of which the cube walks.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        cube_levels(owner, self.lines_across, self.lanes, self.planes)
+        RowColumns {
+            lanes: self.lanes,
+            columns: self.lines_across,
+        }
+        .cube_levels(owner, self.planes)
     }
 
     /// The units its levels make a plane of the launch: the whole cube where they state no
@@ -113,29 +107,19 @@ impl CubeStagedReduceMicrokernel {
     pub fn units(&self) -> usize {
         self.lanes * self.planes
     }
-
-    /// As [`UnitDirectReduceMicrokernel::widest_line`](crate::reduce::unit::UnitDirectReduceMicrokernel::widest_line), at its own lane slots.
-    ///
-    /// # Panics
-    ///
-    /// Where its item breaks an Assumption of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem): a
-    /// top-k that keeps no value.
-    pub fn widest_line(&self) -> Option<usize> {
-        self.item
-            .operation
-            .widest_line_at_lane_slot_count(self.lane_slots)
-    }
 }
 
 #[cube]
 impl CubeStagedReduceMicrokernel {
-    /// `cube`'s rows of `input` reduced into `out` and `indices` at the same region
-    /// (`cube_staged_reduce_microkernel`), `cube` a region of the levels
-    /// [`levels`](CubeStagedReduceMicrokernel::levels) states.
+    /// `cube`'s rows of `input` reduced into `out` and `indices` at the same region, `cube` a
+    /// region of the levels [`levels`](CubeStagedReduceMicrokernel::levels) states. Its barriers
+    /// span the cube, every unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Each plane of the cube that runs it is [`lanes`](CubeStagedReduceMicrokernel::lanes)
+    ///   wide, the width the device commits to, and that width is a power of two.
     ///
     /// # Panics
     ///
@@ -162,22 +146,18 @@ impl CubeStagedReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(CubeStagedReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes,
-                lane_slots: self.lane_slots,
-                lines_across: self.lines_across
-            }),
+            self.item,
+            self.lanes,
+            self.planes,
+            self.lines_across,
         )
     }
 }
 
-/// How many planes a cube runs, and its top-k lane slots.
+/// How many planes a cube runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedReduceMicrokernelSettings {
     pub plane_count: usize,
-    pub lane_slot_count: usize,
 }
 
 impl CubeStagedReduceMicrokernelSettings {
@@ -190,17 +170,14 @@ impl CubeStagedReduceMicrokernel {
     /// carrier a plane and a column of rows, which its planes meet through, and one line in place
     /// of the indices of a carrier that keeps none.
     pub fn shared_memory_bytes_at_lane_count(&self, width: usize) -> usize {
-        staged_bytes(self.item, self.planes * self.lines_across, width)
+        self.item
+            .staged_bytes(self.planes * self.lines_across, width)
     }
 }
 
 impl core::fmt::Display for CubeStagedReduceMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "planes={} lane_slots={}",
-            self.plane_count, self.lane_slot_count
-        )
+        write!(f, "planes={}", self.plane_count)
     }
 }
 
@@ -212,20 +189,6 @@ impl core::fmt::Display for CubeStagedReduceMicrokernel {
             self.item.operation, self.item.lines_along, self.lanes, self.planes, self.lines_across
         )
     }
-}
-
-/// Each plane count worth trying with each lane-slot count.
-fn settings_of_each_plane_count() -> Vec<CubeStagedReduceMicrokernelSettings> {
-    let each_lane_slots = |plane_count| {
-        TOP_K_LANE_SLOT_COUNTS.map(|lane_slot_count| CubeStagedReduceMicrokernelSettings {
-            plane_count,
-            lane_slot_count,
-        })
-    };
-    CubeStagedReduceMicrokernelSettings::PLANE_COUNTS
-        .into_iter()
-        .flat_map(each_lane_slots)
-        .collect()
 }
 
 /// The cube microkernel at `settings` on `hw`.
@@ -245,12 +208,12 @@ fn candidate_of(
             why: CubeStagedReduceMicrokernel::DECLINE,
         });
     }
-    Ok(CubeStagedReduceMicrokernel::new(
+    Ok(CubeStagedReduceMicrokernel {
         item,
-        lanes as usize,
-        settings.plane_count,
-        settings.lane_slot_count,
-    ))
+        lanes: lanes as usize,
+        planes: settings.plane_count,
+        lines_across: 1,
+    })
 }
 
 impl Microkernel for CubeStagedReduceMicrokernel {
@@ -263,7 +226,9 @@ impl Microkernel for CubeStagedReduceMicrokernel {
         "the cube reduce runs more planes than a cube of the device holds";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        settings_of_each_plane_count()
+        CubeStagedReduceMicrokernelSettings::PLANE_COUNTS
+            .map(|plane_count| CubeStagedReduceMicrokernelSettings { plane_count })
+            .to_vec()
     }
 
     fn candidates(
@@ -306,7 +271,7 @@ impl Microkernel for CubeStagedReduceMicrokernel {
 /// [`lines_across`](CubeStagedReduceMicrokernel::lines_across) lines of rows wide
 /// ([`CubeColumnsReduceMicrokernel`]).
 #[cube]
-pub(crate) fn cube_staged_reduce_microkernel<
+fn cube_staged_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -318,32 +283,37 @@ pub(crate) fn cube_staged_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: CubeStagedReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
+    #[comptime] lines_across: usize,
 ) {
-    match microkernel.lines_across == 1 {
-        true => cube_line_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            cube,
-            input,
-            out,
-            indices,
-            comptime!(CubeLineReduceMicrokernel::new(
-                microkernel.item,
-                microkernel.lanes,
-                microkernel.planes
-            )),
-        ),
-        false => cube_columns_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            cube,
-            input,
-            out,
-            indices,
-            comptime!(CubeColumnsReduceMicrokernel::new(
-                microkernel.item,
-                microkernel.lanes,
-                microkernel.planes,
-                microkernel.lines_across
-            )),
-        ),
+    match lines_across == 1 {
+        true => comptime!(CubeLineReduceMicrokernel::new(item, lanes, planes))
+            .runtime()
+            .reduce::<In, Acc, Out, Idx, N, C>(cube, input, out, indices),
+        false => comptime!(CubeColumnsReduceMicrokernel::new(
+            item,
+            lanes,
+            planes,
+            lines_across
+        ))
+        .runtime()
+        .reduce::<In, Acc, Out, Idx, N, C>(cube, input, out, indices),
+    }
+}
+
+#[cfg(test)]
+impl CubeStagedReduceMicrokernel {
+    /// The microkernel of `item` on a cube of `planes` planes of `lanes` units, across one line of
+    /// rows: what the component tests launch.
+    pub(crate) fn new(item: ReduceWorkItem, lanes: usize, planes: usize) -> Self {
+        Self {
+            item,
+            lanes,
+            planes,
+            lines_across: 1,
+        }
     }
 }
 
@@ -351,7 +321,7 @@ pub(crate) fn cube_staged_reduce_microkernel<
 mod tests {
     use super::*;
     use crate::reduce::cube::{CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings};
-    use crate::reduce::testing::{CubeStagedMatmulMicrokernelLauncher, LANE_SLOT_COUNT};
+    use crate::reduce::testing::CubeStagedMatmulMicrokernelLauncher;
     use crate::reduce::{BATCH, ReduceOperation};
     use cubek_std::devices;
 
@@ -363,7 +333,6 @@ mod tests {
     fn cube_settings() -> CubeStagedReduceMicrokernelSettings {
         CubeStagedReduceMicrokernelSettings {
             plane_count: CubeStagedReduceMicrokernelSettings::PLANE_COUNTS[0],
-            lane_slot_count: TOP_K_LANE_SLOT_COUNTS[0],
         }
     }
 
@@ -393,7 +362,6 @@ mod tests {
         let planes = hw.full_cube_planes() + 1;
         let settings = CubeStagedReduceMicrokernelSettings {
             plane_count: planes,
-            lane_slot_count: TOP_K_LANE_SLOT_COUNTS[0],
         };
         assert_eq!(
             CubeStagedReduceMicrokernel::best(&hw, &item(), &settings),
@@ -407,9 +375,8 @@ mod tests {
     fn a_cubes_units_are_its_planes_lanes() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
         let item = ReduceWorkItem::along_f32(ReduceOperation::ArgMax);
-        let cube = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT);
+        let cube = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT);
         assert_eq!(cube.units(), LANE_COUNT * PLANE_COUNT);
     }
 
@@ -418,9 +385,7 @@ mod tests {
     fn one_line_wide_the_plane_of_the_launch_is_the_cube() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
-        let cube =
-            CubeStagedReduceMicrokernel::new(item(), LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT);
+        let cube = CubeStagedReduceMicrokernel::new(item(), LANE_COUNT, PLANE_COUNT);
         assert_eq!(cube.launch_plane_width(), cube.units());
     }
 
@@ -429,16 +394,17 @@ mod tests {
     fn several_lines_wide_the_plane_of_the_launch_is_its_planes_lanes() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
         const LINE_LANE_COUNT: usize = 4;
         const ROW_COUNT: usize = 64;
         let across = ReduceWorkItem {
             lines_along: BATCH,
             ..item()
         };
-        let cube =
-            CubeStagedReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT)
-                .across_rows(&devices::m2_pro(), LINE_LANE_COUNT, ROW_COUNT);
+        let cube = CubeStagedReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT).across_rows(
+            &devices::m2_pro(),
+            LINE_LANE_COUNT,
+            ROW_COUNT,
+        );
         assert_eq!(cube.launch_plane_width(), LANE_COUNT);
     }
 
@@ -447,10 +413,9 @@ mod tests {
     fn a_cube_holds_a_slot_a_plane() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 32;
         const LINE_LANE_COUNT: usize = 4;
         let item = ReduceWorkItem::along_f32(ReduceOperation::ArgMax);
-        let cube = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT);
+        let cube = CubeStagedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT);
         let slot = item
             .operation
             .carrier()
@@ -462,11 +427,11 @@ mod tests {
     }
 
     #[test]
-    fn its_settings_cross_planes_with_lane_slots() {
+    fn its_settings_are_its_plane_counts() {
         let settings = CubeStagedReduceMicrokernel::settings(&devices::m2_pro());
         assert_eq!(
             settings.len(),
-            CubeStagedReduceMicrokernelSettings::PLANE_COUNTS.len() * TOP_K_LANE_SLOT_COUNTS.len()
+            CubeStagedReduceMicrokernelSettings::PLANE_COUNTS.len()
         );
     }
 
@@ -482,7 +447,7 @@ mod tests {
     fn sum() -> CubeStagedReduceMicrokernel {
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let (lanes, planes) = (32, 4);
-        CubeStagedReduceMicrokernel::new(item, lanes, planes, TOP_K_LANE_SLOT_COUNTS[0])
+        CubeStagedReduceMicrokernel::new(item, lanes, planes)
     }
 
     #[test]
@@ -546,28 +511,15 @@ mod tests {
     }
 
     #[test]
-    fn a_top_k_bounds_its_line_to_its_slots_over_k() {
-        const KEPT_COUNT: usize = 4;
-        let (lanes, planes) = (32, 4);
-        let item = ReduceWorkItem::along_f32(ReduceOperation::TopK { k: KEPT_COUNT });
-        let cube = CubeStagedReduceMicrokernel::new(item, lanes, planes, LANE_SLOT_COUNT);
-        assert_eq!(cube.widest_line(), Some(LANE_SLOT_COUNT / KEPT_COUNT));
-    }
-
-    #[test]
-    fn its_settings_display_their_planes_and_lane_slots() {
-        let settings = CubeStagedReduceMicrokernelSettings {
-            plane_count: 4,
-            lane_slot_count: 32,
-        };
-        assert_eq!(settings.to_string(), "planes=4 lane_slots=32");
+    fn its_settings_display_their_planes() {
+        let settings = CubeStagedReduceMicrokernelSettings { plane_count: 4 };
+        assert_eq!(settings.to_string(), "planes=4");
     }
 
     #[test]
     fn across_rows_caps_lines_to_shared_memory_budget() {
         const LANE_COUNT: usize = 32;
         const PLANE_COUNT: usize = 4;
-        const LANE_SLOT_COUNT: usize = 64;
         const LINE_LANE_COUNT: usize = 1;
         const ROW_COUNT: usize = 64;
         let hw = devices::m2_pro();
@@ -575,9 +527,11 @@ mod tests {
             lines_along: BATCH,
             ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 64 })
         };
-        let cube =
-            CubeStagedReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT, LANE_SLOT_COUNT)
-                .across_rows(&hw, LINE_LANE_COUNT, ROW_COUNT);
+        let cube = CubeStagedReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT).across_rows(
+            &hw,
+            LINE_LANE_COUNT,
+            ROW_COUNT,
+        );
         assert!(
             cube.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT) <= hw.shared_memory_budget()
         );

@@ -22,8 +22,8 @@ impl UnitLinesWriteMicrokernel {
 
 #[cube]
 impl UnitLinesWriteMicrokernel {
-    /// `acc` written to `out` and `indices` in lines `W` wide, `values` the values each of its rows
-    /// holds (`unit_lines_write_microkernel`).
+    /// `acc`, one unit's carrier, written to `out` and `indices` in lines `W` wide, `values` the
+    /// values each of its rows holds. It issues no barrier.
     ///
     /// # Assumptions
     ///
@@ -49,20 +49,14 @@ impl UnitLinesWriteMicrokernel {
         indices: &ComptimeOption<Tile>,
         values: usize,
     ) {
-        unit_lines_write_microkernel::<Out, Idx, Acc, N, W, C>(
-            acc,
-            out,
-            indices,
-            values,
-            comptime!(UnitLinesWriteMicrokernel { item: self.item }),
-        )
+        unit_lines_write_microkernel::<Out, Idx, Acc, N, W, C>(acc, out, indices, values, self.item)
     }
 }
 
 /// The lines of `acc`, whose lanes are met, written by one unit to `out` and `indices`, each slot a
 /// line `W` wide: one cell, or `acc`'s own line. `values` is what a mean divides by.
 #[cube]
-pub(crate) fn unit_lines_write_microkernel<
+fn unit_lines_write_microkernel<
     Out: Numeric,
     Idx: Numeric,
     Acc: Numeric,
@@ -74,17 +68,17 @@ pub(crate) fn unit_lines_write_microkernel<
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     values: usize,
-    #[comptime] microkernel: UnitLinesWriteMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let operation = microkernel.item.operation;
-    let writes = microkernel.item.writes();
+    let operation = item.operation;
+    let writes = item.writes();
     let handed = indices.is_some();
     comptime!(assert!(
-        microkernel.item.has_indices_to_write(),
+        item.has_indices_to_write(),
         "UnitLinesWriteMicrokernel: {operation:?} keeps no index to write"
     ));
     comptime!(assert!(
-        microkernel.item.takes_handed_indices(handed),
+        item.takes_handed_indices(handed),
         "UnitLinesWriteMicrokernel: an output of indices is handed over exactly where they are \
          written beside the values"
     ));

@@ -1,6 +1,6 @@
 use crate::reduce::cube::CubeStridedReduceMicrokernel;
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{BATCH, ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -75,14 +75,15 @@ fn cube_strided_reduce_kernel<
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, F::Carrier<Acc, N, K>>(&x.at(&cube), first_line);
-        unit_region_write_microkernel::<Out, Out, Acc, N, F::Carrier<Acc, N, K>>(
-            &cube,
-            read.carrier,
-            &o,
-            &ComptimeOption::new_None(),
-            read.value_count,
-            UNIT_POS == 0,
-            comptime!(UnitRegionWriteMicrokernel::new(item, read.row_lane_count)),
-        );
+        comptime!(UnitRegionWriteMicrokernel::new(item))
+            .runtime()
+            .write::<Out, Out, Acc, N, F::Carrier<Acc, N, K>>(
+                &cube,
+                read.carrier,
+                &o,
+                &ComptimeOption::new_None(),
+                read.value_count,
+                UNIT_POS == 0,
+            );
     }
 }

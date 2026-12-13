@@ -23,7 +23,7 @@ impl MicrokernelLauncher for UnitRegionMicrokernelLauncher {
             unit_region_write_kernel,
             sizes: [],
             [launch.rows.value_count],
-            UnitRegionWriteMicrokernel::new(launch.rows.item, launch.rows.row_lanes()),
+            UnitRegionWriteMicrokernel::new(launch.rows.item),
             elements,
         );
     }

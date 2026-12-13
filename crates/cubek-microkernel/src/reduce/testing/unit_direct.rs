@@ -1,5 +1,5 @@
 use crate::reduce::ReduceCarrierFamily;
-use crate::reduce::testing::{ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, MicrokernelLauncher};
+use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher};
 use crate::reduce::unit::UnitDirectReduceMicrokernel;
 use cubecl::ir::ElemType;
 use cubecl::tile::{Levels, Partitioning, TileTensor};
@@ -22,7 +22,7 @@ impl MicrokernelLauncher for UnitDirectMicrokernelLauncher {
             unit_reduce_kernel::<F>,
             sizes: [launch.rows.cells()],
             [],
-            UnitDirectReduceMicrokernel::new(launch.rows.item, LANE_SLOT_COUNT),
+            UnitDirectReduceMicrokernel::new(launch.rows.item),
             elements,
         );
     }

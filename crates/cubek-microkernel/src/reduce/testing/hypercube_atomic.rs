@@ -1,8 +1,6 @@
 use crate::reduce::cube::CubeStagedReduceMicrokernel;
 use crate::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
-use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, MicrokernelLauncher, cube_lanes,
-};
+use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
 use crate::reduce::{BATCH, REDUCED, ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::features::AtomicUsage;
 use cubecl::ir::{ElemType, Type};
@@ -74,12 +72,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
             rows.owned(),
             TileSpec::direct(&dimensions).boundary(boundary),
         );
-        let part = CubeStagedReduceMicrokernel::new(
-            rows.item,
-            rows.plane_lane_count,
-            self.planes,
-            LANE_SLOT_COUNT,
-        );
+        let part = CubeStagedReduceMicrokernel::new(rows.item, rows.plane_lane_count, self.planes);
         // SAFETY: both operands are bound at the problem's own extents, the kernel indexes no buffer
         // but through its tiles, and the output only receives atomic adds.
         unsafe {

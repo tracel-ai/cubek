@@ -1,7 +1,7 @@
-use crate::reduce::cube::{CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings};
+use crate::reduce::cube::{CubeStagedReduceMicrokernelSettings, CubeStridedReduceMicrokernel};
 use crate::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, LineDirection, MicrokernelLauncher, bound,
+    ComponentLaunch, LaunchedRows, LineDirection, MicrokernelLauncher, bound, cube_lanes,
 };
 use crate::reduce::{BATCH, REDUCED, ReduceCarrierFamily, ReduceWorkItem, SLOTS};
 use cubecl::ir::{ElemType, UIntKind};
@@ -56,10 +56,9 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn plane_width(&self, hw: &Hardware, item: &ReduceWorkItem) -> Result<usize, Decline> {
         let settings = CubeStagedReduceMicrokernelSettings {
             plane_count: self.planes,
-            lane_slot_count: LANE_SLOT_COUNT,
         };
-        HypercubeLastArrivalReduceMicrokernel::best(hw, item, &settings)
-            .map(|hypercube| hypercube.part().lanes())
+        HypercubeLastArrivalReduceMicrokernel::best(hw, item, &settings)?;
+        cube_lanes(hw, item, self.planes)
     }
 
     fn launch_plane_width(&self, _hw: &Hardware, rows: &LaunchedRows) -> usize {
@@ -113,12 +112,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
         let arrivals = TensorHandle::zeros(launch.client, [rows.row_count], counter);
         let part_lines = rows.value_count / self.parts / rows.row_lanes();
         let indexed = rows.item.operation.carrier().carries_indices();
-        let part = CubeStagedReduceMicrokernel::new(
-            rows.item,
-            rows.plane_lane_count,
-            self.planes,
-            LANE_SLOT_COUNT,
-        );
+        let part = CubeStridedReduceMicrokernel::new(rows.item, rows.plane_lane_count, self.planes);
         // SAFETY: every operand but the counters is bound through the launcher at the problem's
         // own extents, and the kernel indexes no buffer but through its tiles and the counters,
         // one a row, each owner's at its first row.

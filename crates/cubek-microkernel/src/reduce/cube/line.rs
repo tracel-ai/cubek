@@ -1,5 +1,5 @@
-use crate::reduce::cube::{CubeStridedReduceMicrokernel, cube_strided_reduce_microkernel};
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::cube::CubeStridedReduceMicrokernel;
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -31,11 +31,12 @@ impl CubeLineReduceMicrokernel {
 #[cube]
 impl CubeLineReduceMicrokernel {
     /// As [`CubeStagedReduceMicrokernel::reduce`](crate::reduce::cube::CubeStagedReduceMicrokernel::reduce),
-    /// one line of rows wide (`cube_line_reduce_microkernel`).
+    /// one line of rows wide. Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Each plane of the cube that runs it is its `lanes` wide, its `planes` planes in all.
     ///
     /// # Panics
     ///
@@ -62,11 +63,9 @@ impl CubeLineReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(CubeLineReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes
-            }),
+            self.item,
+            self.lanes,
+            self.planes,
         )
     }
 }
@@ -75,7 +74,7 @@ impl CubeLineReduceMicrokernel {
 /// [`CubeStridedReduceMicrokernel`](crate::reduce::cube::CubeStridedReduceMicrokernel) does, and its
 /// first unit writes the total.
 #[cube]
-pub(crate) fn cube_line_reduce_microkernel<
+fn cube_line_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -87,27 +86,23 @@ pub(crate) fn cube_line_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: CubeLineReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
 ) {
-    let item = microkernel.item;
-    let read = cube_strided_reduce_microkernel::<In, Acc, N, C>(
-        &input.at(cube),
-        0,
-        comptime!(CubeStridedReduceMicrokernel::new(
-            item,
-            microkernel.lanes,
-            microkernel.planes
-        )),
-    );
-    unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
-        cube,
-        read.carrier,
-        out,
-        indices,
-        read.value_count,
-        UNIT_POS == 0,
-        comptime!(UnitRegionWriteMicrokernel::new(item, read.row_lane_count)),
-    );
+    let read = comptime!(CubeStridedReduceMicrokernel::new(item, lanes, planes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(&input.at(cube), 0);
+    comptime!(UnitRegionWriteMicrokernel::new(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(
+            cube,
+            read.carrier,
+            out,
+            indices,
+            read.value_count,
+            UNIT_POS == 0,
+        );
 }
 
 #[cfg(test)]

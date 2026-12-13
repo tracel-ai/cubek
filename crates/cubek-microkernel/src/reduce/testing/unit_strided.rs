@@ -1,6 +1,6 @@
 use crate::reduce::read::UnitStridedReduceMicrokernel;
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher};
-use crate::reduce::write::{UnitLinesWriteMicrokernel, unit_lines_write_microkernel};
+use crate::reduce::write::UnitLinesWriteMicrokernel;
 use crate::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::{Levels, Partitioning, TileTensor};
@@ -65,12 +65,13 @@ fn unit_strided_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first);
-        unit_lines_write_microkernel::<Out, Out, Acc, N, N, Vector<Acc, N>>(
-            read.carrier,
-            &mut row_out,
-            &ComptimeOption::new_None(),
-            read.value_count,
-            comptime!(UnitLinesWriteMicrokernel::new(item)),
-        );
+        comptime!(UnitLinesWriteMicrokernel::new(item))
+            .runtime()
+            .write::<Out, Out, Acc, N, N, Vector<Acc, N>>(
+                read.carrier,
+                &mut row_out,
+                &ComptimeOption::new_None(),
+                read.value_count,
+            );
     }
 }

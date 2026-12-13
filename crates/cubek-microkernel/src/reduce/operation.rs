@@ -1,8 +1,4 @@
-use cubecl::tile::Monoid;
-
-/// The top-k slots a thread keeps across a line's lanes that autotune tries: a setting of every
-/// reduce microkernel.
-pub const TOP_K_LANE_SLOT_COUNTS: [usize; 1] = [32];
+use cubecl::tile::{Monoid, TOP_K_UNROLL_BUDGET};
 
 /// A reduction along one dimension: a map on each value as it is read, a monoid that combines the
 /// values, and a last step on the total.
@@ -85,9 +81,36 @@ impl ReduceCarrier {
         };
         self.slots() * width * lane
     }
+
+    /// The widest line it keeps in `register_cells` cells of a unit's registers, where it bounds
+    /// the line: a top-k keeps its [`lines`](Self::lines) in every lane, so past the cells they
+    /// spill out of registers and the line narrows, down to one value.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` for the carriers of one slot, which keep a line at every width.
+    pub const fn widest_line_in_register_cells(self, register_cells: usize) -> Option<usize> {
+        match self {
+            Self::TopK { .. } | Self::TopValues { .. } => {
+                Some(line_count_at_least_one(register_cells / self.lines()))
+            }
+            Self::Values | Self::Indexed => None,
+        }
+    }
 }
 
 impl ReduceCarrier {
+    /// Whether partials of this carrier are rightly handed indices beside them (`handed`): exactly
+    /// where it keeps any.
+    pub(crate) const fn takes_partial_indices(self, handed: bool) -> bool {
+        handed == self.carries_indices()
+    }
+
+    /// Whether a walk of `slot_count` slots unrolls: where its steps are within the budget.
+    pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
+        slot_count * slot_count <= TOP_K_UNROLL_BUDGET
+    }
+
     /// The values it keeps of a row.
     const fn slots(self) -> usize {
         match self {
@@ -164,25 +187,6 @@ impl ReduceOperation {
     /// Whether the total is divided by the count of values reduced.
     pub const fn divides_by_count(self) -> bool {
         matches!(self, Self::Mean)
-    }
-
-    /// The widest line its accumulator keeps apart, where the carrier bounds it, for a thread
-    /// keeping `lane_slots` top-k slots across a line's lanes. A top-k keeps `k` values, and their
-    /// indices where it writes them, for every lane of a line: past `lane_slots` they spill out of registers, so the line
-    /// narrows, down to one value for a list longer than `lane_slots`.
-    ///
-    /// # Assumptions
-    ///
-    /// - A top-k keeps at least one value (`k > 0`).
-    ///
-    /// # Panics
-    ///
-    /// Where its Assumption is broken.
-    pub const fn widest_line_at_lane_slot_count(self, lane_slots: usize) -> Option<usize> {
-        match self {
-            Self::TopK { k } | Self::ArgTopK { k } => Some(line_count_at_least_one(lane_slots / k)),
-            _ => None,
-        }
     }
 
     /// Cells one reduced row writes: `k` for a top-k, one otherwise.
@@ -482,41 +486,48 @@ mod tests {
     /// No carrier but a top-k's bounds the line.
     #[test]
     fn a_line_is_unbounded_but_for_a_top_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+        const REGISTER_CELLS: usize = 64;
         assert_eq!(
-            ReduceOperation::Sum.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::Indexed.widest_line_in_register_cells(REGISTER_CELLS),
             None
         );
     }
 
-    /// A top-k's line spreads its lane slots over its `k` values.
+    /// A top-k with indices keeps two lines a slot.
     #[test]
-    fn a_top_k_line_spreads_its_slots_over_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+    fn a_top_k_line_spreads_the_cells_over_its_lines() {
+        const REGISTER_CELLS: usize = 64;
         const KEPT_COUNT: usize = 4;
         assert_eq!(
-            ReduceOperation::TopK { k: KEPT_COUNT }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
-            Some(LANE_SLOT_COUNT / KEPT_COUNT)
+            ReduceCarrier::TopK { k: KEPT_COUNT }.widest_line_in_register_cells(REGISTER_CELLS),
+            Some(REGISTER_CELLS / (2 * KEPT_COUNT))
         );
     }
 
     #[test]
-    fn a_top_k_longer_than_its_lane_slots_reads_one_value_a_line() {
-        const LANE_SLOT_COUNT: usize = 32;
-        const KEPT_COUNT: usize = 64;
+    fn a_top_k_past_the_cells_reads_one_value_a_line() {
+        const REGISTER_CELLS: usize = 64;
+        const KEPT_COUNT: usize = 65;
         assert_eq!(
-            ReduceOperation::ArgTopK { k: KEPT_COUNT }
-                .widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::TopValues { k: KEPT_COUNT }
+                .widest_line_in_register_cells(REGISTER_CELLS),
             Some(1)
         );
     }
 
-    /// A top-k keeping no value has no line: its documented panic.
     #[test]
-    #[should_panic]
-    fn a_top_k_keeping_nothing_panics() {
-        const LANE_SLOT_COUNT: usize = 32;
-        ReduceOperation::TopK { k: 0 }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT);
+    fn a_carrier_of_indices_takes_them() {
+        assert!(ReduceCarrier::Indexed.takes_partial_indices(true));
+    }
+
+    #[test]
+    fn a_carrier_of_indices_refuses_to_do_without() {
+        assert!(!ReduceCarrier::Indexed.takes_partial_indices(false));
+    }
+
+    #[test]
+    fn a_carrier_of_values_refuses_indices() {
+        assert!(!ReduceCarrier::Values.takes_partial_indices(true));
     }
 
     #[test]

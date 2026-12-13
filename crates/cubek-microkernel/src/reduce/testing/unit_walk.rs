@@ -3,7 +3,7 @@ use crate::reduce::read::UnitWalkReduceMicrokernel;
 use crate::reduce::testing::{
     ComponentLaunch, LaunchedRows, MicrokernelLauncher, a_plane_a_cube, plane_lanes,
 };
-use crate::reduce::write::{UnitGroupColumnWriteMicrokernel, unit_group_column_write_microkernel};
+use crate::reduce::write::UnitGroupColumnWriteMicrokernel;
 use crate::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -73,13 +73,14 @@ fn unit_walk_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, Vector<Acc, N>>(&plane, &x);
-        unit_group_column_write_microkernel::<Out, Out, Acc, N, Vector<Acc, N>>(
-            &plane,
-            read.carrier,
-            &o,
-            &ComptimeOption::new_None(),
-            read.value_count,
-            comptime!(UnitGroupColumnWriteMicrokernel::new(item)),
-        );
+        comptime!(UnitGroupColumnWriteMicrokernel::new(item))
+            .runtime()
+            .write::<Out, Out, Acc, N, Vector<Acc, N>>(
+                &plane,
+                read.carrier,
+                &o,
+                &ComptimeOption::new_None(),
+                read.value_count,
+            );
     }
 }

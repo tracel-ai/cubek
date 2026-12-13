@@ -10,10 +10,7 @@ use cubecl::tile::launch::{BoundaryPolicy, Decline};
 use cubecl::tile::space::{CubeOrder, PlaneOrder, UnitCube};
 use cubecl::tile::{Dimension, Launcher, Levels, Space, TileSpec, TileTensorLaunch};
 use cubek_std::Hardware;
-use cubek_std::microkernel::Microkernel;
-
-/// The top-k slots a thread keeps, the first the microkernels' settings list.
-pub(crate) const LANE_SLOT_COUNT: usize = crate::reduce::TOP_K_LANE_SLOT_COUNTS[0];
+use cubek_std::microkernel::{CubeFootprint, KernelEstimate, Microkernel};
 
 /// The rows one launch reduces: how many of them, how many values long, how many of them a line holds
 /// and how many units the planes that read them do, and the element they are written in.
@@ -184,10 +181,8 @@ impl ComponentLaunch<'_> {
 ///
 /// Why the device commits to no plane width.
 pub(crate) fn plane_lanes(hw: &Hardware, item: &ReduceWorkItem) -> Result<usize, Decline> {
-    let settings = PlaneShuffleReduceMicrokernelSettings {
-        lane_slot_count: LANE_SLOT_COUNT,
-    };
-    PlaneShuffleReduceMicrokernel::best(hw, item, &settings).map(|plane| plane.lanes())
+    PlaneShuffleReduceMicrokernel::best(hw, item, &PlaneShuffleReduceMicrokernelSettings)
+        .map(|plane| plane.lanes())
 }
 
 /// The units of a plane a cube of `planes` planes reduces `item` with on `hw`.
@@ -202,7 +197,20 @@ pub(crate) fn cube_lanes(
 ) -> Result<usize, Decline> {
     let settings = CubeStagedReduceMicrokernelSettings {
         plane_count: planes,
-        lane_slot_count: LANE_SLOT_COUNT,
     };
     CubeStagedReduceMicrokernel::best(hw, item, &settings).map(|cube| cube.lanes())
+}
+
+/// An estimate nothing has been added to.
+pub(crate) fn empty_estimate() -> KernelEstimate {
+    KernelEstimate {
+        cubes: None,
+        cube: CubeFootprint {
+            units: 1,
+            shared_memory: 0,
+        },
+        demand: None,
+        staging: None,
+        work: None,
+    }
 }

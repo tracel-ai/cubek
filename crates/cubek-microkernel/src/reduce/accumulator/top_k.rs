@@ -1,6 +1,6 @@
 //! The `K` best values with their indices: the top-k.
 
-use crate::reduce::{Accumulable, ReduceCarrierFamily, lane_indices, unrolls_a_walk_of_count};
+use crate::reduce::{Accumulable, ReduceCarrier, ReduceCarrierFamily};
 use cubecl::tile::{Carrier, Monoid, TopK};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -16,11 +16,10 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopK<Acc, N, K> {
     fn accumulate(
         acc: &mut Self,
         line: Vector<Acc, N>,
-        line_index: usize,
-        #[comptime] row_lanes: usize,
+        indices: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
-        acc.insert(line, lane_indices::<N>(line_index, row_lanes), monoid);
+        acc.insert(line, indices, monoid);
     }
 
     fn value_line(acc: &Self, slot: usize) -> Vector<Acc, N> {
@@ -39,7 +38,7 @@ impl<Acc: Numeric, N: Size, K: Size> Accumulable<Acc, N> for TopK<Acc, N, K> {
     /// row's list where the lanes hold one row.
     fn one_row(acc: Self, #[comptime] monoid: Monoid) -> Self {
         let k = K::value();
-        let unrolled = comptime!(unrolls_a_walk_of_count(k));
+        let unrolled = comptime!(ReduceCarrier::unrolls_a_walk_of_count(k));
         let mut best = TopK::<Acc, Const<1>, K>::identity(monoid);
         #[unroll]
         for lane in 0..N::value() {
@@ -77,10 +76,19 @@ mod tests {
         second: Vector<f32, N>,
         #[comptime] slot: usize,
     ) -> Vector<f32, N> {
-        let a_row_a_lane = comptime!(1usize);
         let mut acc = TopK::<f32, N, Const<2>>::identity(Monoid::Max);
-        TopK::<f32, N, Const<2>>::accumulate(&mut acc, first, 0, a_row_a_lane, Monoid::Max);
-        TopK::<f32, N, Const<2>>::accumulate(&mut acc, second, 1, a_row_a_lane, Monoid::Max);
+        TopK::<f32, N, Const<2>>::accumulate(
+            &mut acc,
+            first,
+            Vector::<u32, N>::new(0),
+            Monoid::Max,
+        );
+        TopK::<f32, N, Const<2>>::accumulate(
+            &mut acc,
+            second,
+            Vector::<u32, N>::new(1),
+            Monoid::Max,
+        );
         TopK::<f32, N, Const<2>>::value_line(&acc, slot)
     }
 
@@ -124,10 +132,19 @@ mod tests {
         second: Vector<f32, N>,
         #[comptime] slot: usize,
     ) -> Vector<u32, N> {
-        let a_row_a_lane = comptime!(1usize);
         let mut acc = TopK::<f32, N, Const<2>>::identity(Monoid::Max);
-        TopK::<f32, N, Const<2>>::accumulate(&mut acc, first, 0, a_row_a_lane, Monoid::Max);
-        TopK::<f32, N, Const<2>>::accumulate(&mut acc, second, 1, a_row_a_lane, Monoid::Max);
+        TopK::<f32, N, Const<2>>::accumulate(
+            &mut acc,
+            first,
+            Vector::<u32, N>::new(0),
+            Monoid::Max,
+        );
+        TopK::<f32, N, Const<2>>::accumulate(
+            &mut acc,
+            second,
+            Vector::<u32, N>::new(1),
+            Monoid::Max,
+        );
         TopK::<f32, N, Const<2>>::index_line(&acc, slot)
     }
 

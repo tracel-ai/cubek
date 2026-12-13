@@ -1,7 +1,6 @@
-use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
-use crate::reduce::{
-    Accumulable, REDUCED, ReduceOperand, ReduceWorkItem, TOP_K_LANE_SLOT_COUNTS, accumulate_read,
-};
+use crate::reduce::accumulator::accumulate_read;
+use crate::reduce::write::UnitCarrierWriteMicrokernel;
+use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::Vectorization;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -16,35 +15,16 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 pub struct UnitDirectReduceMicrokernel {
     #[cube(comptime)]
     item: ReduceWorkItem,
-    #[cube(comptime)]
-    lane_slots: usize,
-}
-
-impl UnitDirectReduceMicrokernel {
-    pub fn new(item: ReduceWorkItem, lane_slots: usize) -> Self {
-        Self { item, lane_slots }
-    }
-
-    /// The widest line its carrier keeps apart at its lane slots, where the carrier bounds it.
-    ///
-    /// # Panics
-    ///
-    /// Where its item breaks an Assumption of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem): a
-    /// top-k that keeps no value.
-    pub fn widest_line(&self) -> Option<usize> {
-        self.item
-            .operation
-            .widest_line_at_lane_slot_count(self.lane_slots)
-    }
 }
 
 #[cube]
 impl UnitDirectReduceMicrokernel {
-    /// One unit's row of `input` reduced into `out` and `indices` (`unit_direct_reduce_microkernel`).
+    /// One unit's row of `input` reduced into `out` and `indices`. It issues no barrier.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - `input` is the unit's whole rows: its lines stop at the rows' end.
     ///
     /// # Panics
     ///
@@ -65,29 +45,17 @@ impl UnitDirectReduceMicrokernel {
         out: &mut Tile,
         indices: &ComptimeOption<Tile>,
     ) {
-        unit_direct_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            input,
-            out,
-            indices,
-            comptime!(UnitDirectReduceMicrokernel {
-                item: self.item,
-                lane_slots: self.lane_slots
-            }),
-        )
+        unit_direct_reduce_microkernel::<In, Acc, Out, Idx, N, C>(input, out, indices, self.item)
     }
 }
 
-/// What a measurement settles for a unit's microkernel: its top-k lane slots.
+/// A unit's microkernel settles nothing by measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitDirectReduceMicrokernelSettings {
-    /// Top-k slots a thread keeps across a line's lanes, which bound a top-k's line width
-    /// ([`ReduceOperation::widest_line_at_lane_slot_count`](crate::reduce::ReduceOperation::widest_line_at_lane_slot_count)).
-    pub lane_slot_count: usize,
-}
+pub struct UnitDirectReduceMicrokernelSettings;
 
 impl core::fmt::Display for UnitDirectReduceMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "lane_slots={}", self.lane_slot_count)
+        write!(f, "default")
     }
 }
 
@@ -106,20 +74,15 @@ impl Microkernel for UnitDirectReduceMicrokernel {
     const DECLINE: &'static str = "the unit reduce runs on every device";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        TOP_K_LANE_SLOT_COUNTS
-            .map(|lane_slot_count| UnitDirectReduceMicrokernelSettings { lane_slot_count })
-            .to_vec()
+        vec![UnitDirectReduceMicrokernelSettings]
     }
 
     fn candidates(
         _hw: &Hardware,
         item: &ReduceWorkItem,
-        settings: &Self::Settings,
+        _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        core::iter::once(Self {
-            item: *item,
-            lane_slots: settings.lane_slot_count,
-        })
+        core::iter::once(Self { item: *item })
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
@@ -138,11 +101,19 @@ impl Microkernel for UnitDirectReduceMicrokernel {
     }
 }
 
+#[cfg(test)]
+impl UnitDirectReduceMicrokernel {
+    /// The microkernel of `item`, as its one candidate is: what the component tests launch.
+    pub(crate) fn new(item: ReduceWorkItem) -> Self {
+        Self { item }
+    }
+}
+
 /// One unit's row: every line of `input`, the unit's window of the rows it reduces, read in
 /// `In`, mapped and accumulated in `Acc` into its carrier, and the total written to `out`, its window of the
 /// output, in `Out`.
 #[cube]
-pub(crate) fn unit_direct_reduce_microkernel<
+fn unit_direct_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -153,11 +124,11 @@ pub(crate) fn unit_direct_reduce_microkernel<
     input: &Tile,
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: UnitDirectReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let monoid = microkernel.item.operation.monoid();
-    let load = input.vector_tile();
-    let row_lanes = comptime!(load.extent_along(REDUCED));
+    let monoid = item.operation.monoid();
+    let width = N::value();
+    let row_lanes = comptime!(item.row_lanes(width));
 
     let lines = input.flat::<In, N>();
     let count = lines.shape();
@@ -165,65 +136,20 @@ pub(crate) fn unit_direct_reduce_microkernel<
     let first_line = 0usize;
     let mut acc = C::identity(monoid);
     for line in 0..count {
-        accumulate_read::<In, Acc, N, C>(
-            &mut acc,
-            lines.read(line),
-            first_line,
-            line,
-            row_lanes,
-            microkernel.item,
-        );
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), first_line, line, item);
     }
 
-    unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(
-        acc,
-        out,
-        indices,
-        count * row_lanes,
-        comptime!(UnitCarrierWriteMicrokernel::new(
-            microkernel.item,
-            row_lanes
-        )),
-    );
+    comptime!(UnitCarrierWriteMicrokernel::new(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(acc, out, indices, count * row_lanes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reduce::ReduceOperation;
     use crate::reduce::testing::UnitDirectMicrokernelLauncher;
-    use crate::reduce::{ReduceOperation, TOP_K_LANE_SLOT_COUNTS};
     use cubek_std::devices;
-
-    #[test]
-    fn a_sum_bounds_no_line() {
-        const LANE_SLOT_COUNT: usize = 32;
-        let sum = UnitDirectReduceMicrokernel::new(
-            ReduceWorkItem::along_f32(ReduceOperation::Sum),
-            LANE_SLOT_COUNT,
-        );
-        assert_eq!(sum.widest_line(), None);
-    }
-
-    #[test]
-    fn a_top_k_bounds_the_line_to_its_slots_over_k() {
-        const LANE_SLOT_COUNT: usize = 32;
-        const KEPT_COUNT: usize = 4;
-        let top_k = UnitDirectReduceMicrokernel::new(
-            ReduceWorkItem::along_f32(ReduceOperation::TopK { k: KEPT_COUNT }),
-            LANE_SLOT_COUNT,
-        );
-        assert_eq!(top_k.widest_line(), Some(LANE_SLOT_COUNT / KEPT_COUNT));
-    }
-
-    /// One setting a lane-slot count.
-    #[test]
-    fn it_lists_a_setting_a_lane_slot_count() {
-        let hw = devices::m2_pro();
-        assert_eq!(
-            UnitDirectReduceMicrokernel::settings(&hw).len(),
-            TOP_K_LANE_SLOT_COUNTS.len()
-        );
-    }
 
     #[test]
     fn it_runs_on_a_device_lacking_every_feature() {
@@ -234,8 +160,7 @@ mod tests {
     }
 
     fn sum() -> UnitDirectReduceMicrokernel {
-        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        UnitDirectReduceMicrokernel::new(item, TOP_K_LANE_SLOT_COUNTS[0])
+        UnitDirectReduceMicrokernel::new(ReduceWorkItem::along_f32(ReduceOperation::Sum))
     }
 
     #[test]
@@ -289,10 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn its_settings_display_their_lane_slots() {
-        let settings = UnitDirectReduceMicrokernelSettings {
-            lane_slot_count: 32,
-        };
-        assert_eq!(settings.to_string(), "lane_slots=32");
+    fn its_settings_display_as_the_default() {
+        assert_eq!(UnitDirectReduceMicrokernelSettings.to_string(), "default");
     }
 }

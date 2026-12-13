@@ -1,5 +1,6 @@
+use crate::reduce::accumulator::accumulate_read;
 use crate::reduce::read::RowsRead;
-use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem, accumulate_read};
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -24,8 +25,8 @@ impl UnitStridedReduceMicrokernel {
 
 #[cube]
 impl UnitStridedReduceMicrokernel {
-    /// The lines of `input` from `first` on, a turn apart, accumulated from the identity, line `l` as
-    /// line `offset + l` of its row (`unit_strided_reduce_microkernel`).
+    /// The lines of `input` from `first` on, a turn apart, accumulated by one unit from the
+    /// identity, line `l` as line `offset + l` of its row. It issues no barrier.
     ///
     /// # Assumptions
     ///
@@ -42,10 +43,8 @@ impl UnitStridedReduceMicrokernel {
             input,
             first,
             offset,
-            comptime!(UnitStridedReduceMicrokernel {
-                item: self.item,
-                stride: self.stride
-            }),
+            self.item,
+            self.stride,
         )
     }
 }
@@ -54,38 +53,31 @@ impl UnitStridedReduceMicrokernel {
 /// consecutive loads, and a unit then waits on each line before it asks for the next. `first`
 /// must be below `stride`, so that one step past the full ones covers the rest.
 #[cube]
-pub(crate) fn unit_strided_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn unit_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     first: usize,
     offset: usize,
-    #[comptime] microkernel: UnitStridedReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] stride: usize,
 ) -> RowsRead<C> {
-    let item = microkernel.item;
-    let stride = microkernel.stride;
     let lines = input.flat::<In, N>();
     let count = lines.shape();
-    let load = input.vector_tile();
-    let row_lanes = comptime!(load.extent_along(REDUCED));
+    let width = N::value();
+    let row_lanes = comptime!(item.row_lanes(width));
     let mut acc = C::identity(item.operation.monoid());
     let full_steps = count / stride;
     for step in 0..full_steps {
         let line = first + step * stride;
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, row_lanes, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, item);
     }
 
     let last = first + full_steps * stride;
     if last < count {
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, row_lanes, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, item);
     }
     RowsRead::<C> {
         carrier: acc,
         value_count: count * row_lanes,
-        row_lane_count: row_lanes,
     }
 }
 

@@ -1,5 +1,6 @@
+use crate::reduce::accumulator::accumulate_read;
 use crate::reduce::read::RowsRead;
-use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem, accumulate_read};
+use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -32,8 +33,8 @@ impl UnitWalkReduceMicrokernel {
 
 #[cube]
 impl UnitWalkReduceMicrokernel {
-    /// The cells of `input` `region`'s walk gives this unit, accumulated from the identity
-    /// (`unit_walk_reduce_microkernel`).
+    /// The cells of `input` `region`'s walk gives this unit, accumulated from the identity. It
+    /// issues no barrier.
     ///
     /// # Assumptions
     ///
@@ -46,35 +47,26 @@ impl UnitWalkReduceMicrokernel {
         unit_walk_reduce_microkernel::<In, Acc, N, C>(
             region,
             input,
-            comptime!(UnitWalkReduceMicrokernel {
-                item: self.item,
-                per_step: self.per_step,
-                columns: self.columns
-            }),
+            self.item,
+            self.per_step,
+            self.columns,
         )
     }
 }
 
-/// Every step but the last reads without a check, as
-/// [`unit_strided_reduce_microkernel`](crate::reduce::read::unit_strided_reduce_microkernel)'s do.
+/// Every step but the last reads without a check, as the strided read's do.
 #[cube]
-pub(crate) fn unit_walk_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn unit_walk_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     region: &Region,
     input: &Tile,
-    #[comptime] microkernel: UnitWalkReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] per_step: usize,
+    #[comptime] columns: usize,
 ) -> RowsRead<C> {
-    let item = microkernel.item;
     let walk = region.walk();
     let window = input.at(region);
-    let values = window.flat::<In, N>().shape() / microkernel.columns;
-    let load = input.vector_tile();
-    let row_lanes = comptime!(load.extent_along(REDUCED));
-    let full_steps = values / microkernel.per_step;
+    let values = window.flat::<In, N>().shape() / columns;
+    let full_steps = values / per_step;
     let mut acc = C::identity(item.operation.monoid());
     let first_cell = 0usize;
     for step in 0..full_steps {
@@ -82,12 +74,12 @@ pub(crate) fn unit_walk_reduce_microkernel<
             let cell = input.at(&unit);
             let line = cell.flat::<In, N>().read(first_cell);
             let position = unit.origin(REDUCED);
-            accumulate_read::<In, Acc, N, C>(&mut acc, line, position, first_cell, row_lanes, item);
+            accumulate_read::<In, Acc, N, C>(&mut acc, line, position, first_cell, item);
         }
     }
 
     // The step the rows' end cuts short, where one is: each unit checks its own position.
-    for step in full_steps..values.div_ceil(microkernel.per_step) {
+    for step in full_steps..values.div_ceil(per_step) {
         for unit in walk.region(step).leaves() {
             let cell = input.at(&unit);
             let lines = cell.flat::<In, N>();
@@ -98,7 +90,6 @@ pub(crate) fn unit_walk_reduce_microkernel<
                     lines.read(first_cell),
                     position,
                     first_cell,
-                    row_lanes,
                     item,
                 );
             }
@@ -107,7 +98,6 @@ pub(crate) fn unit_walk_reduce_microkernel<
     RowsRead::<C> {
         carrier: acc,
         value_count: values,
-        row_lane_count: row_lanes,
     }
 }
 
