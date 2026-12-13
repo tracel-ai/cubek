@@ -19,8 +19,8 @@ use cubek_microkernel::split_keys_merge::hypercube::{
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
 /// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
-///   slot for every cube sharing its box
-///   ([`AttentionSplitSlots`](crate::kernels::AttentionSplitSlots)).
+///   slot for every cube sharing its box, carved from the caller's workspace
+///   ([`AttentionPartialSlots`](crate::kernels::AttentionPartialSlots)).
 /// - `arrivals`: a `u32` counter a box, at zero, where its cubes count themselves in.
 #[cube(launch_unchecked)]
 pub fn hypercube_attention_arrival_kernel<

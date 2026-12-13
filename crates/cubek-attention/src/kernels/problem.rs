@@ -1,6 +1,6 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
-use crate::kernels::{AttentionVisibility, PackedLayout, QueryPlacement};
+use crate::kernels::{AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
@@ -13,6 +13,7 @@ use cubek_microkernel::attention::{
 };
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::PlainTensor;
+use serde::{Deserialize, Serialize};
 
 /// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / group]ᵀ · scale) · value[b, h / group]`, as
 /// the host describes it, its queries along the dimension [`QueryDimension`] says: a single
@@ -42,12 +43,33 @@ pub struct AttentionRoutineProblem {
     pub start_bytes: AttentionOperands<u64>,
     /// How the keys and values lie.
     pub cache: AttentionCacheLayout,
-    /// Whether every sequence's queries lie end to end, each sequence's run placed by its
-    /// cumulative count: `seq_q` is then the longest run.
-    pub packed_queries: bool,
-    /// Total queries across all sequences when [`packed_queries`](Self::packed_queries) is set
-    /// and the caller's packed query buffer is known; `None` for dense queries or abstract keys.
-    pub packed_query_count: Option<usize>,
+    /// How the queries lie: `seq_q` of every sequence along their dimension, or end to end, `seq_q`
+    /// then the longest run.
+    pub queries: QueryLayout,
+    /// The bytes of the caller's workspace where one is attached: what a launch that keeps
+    /// partials, counters or a converted query there needs.
+    pub workspace: Option<AttentionWorkspaceBytes>,
+}
+
+/// How an attention's queries lie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QueryLayout {
+    /// The same count of queries in every sequence, read along `dimension`.
+    Dense { dimension: QueryDimension },
+    /// Every sequence's queries one after another, `total_count` of them, each sequence's run
+    /// placed by its cumulative count.
+    EndToEnd { total_count: usize },
+}
+
+impl QueryLayout {
+    /// The dimension the queries are read along: queries end to end are read along their
+    /// positions.
+    pub fn dimension(self) -> QueryDimension {
+        match self {
+            Self::Dense { dimension } => dimension,
+            Self::EndToEnd { .. } => QueryDimension::Positions,
+        }
+    }
 }
 
 /// How an attention's keys and values lie.
@@ -184,8 +206,10 @@ impl AttentionRoutineProblem {
                 out: 0,
             },
             cache: AttentionCacheLayout::Sequences,
-            packed_queries: false,
-            packed_query_count: None,
+            queries: QueryLayout::Dense {
+                dimension: QueryDimension::Positions,
+            },
+            workspace: None,
         }
     }
 
@@ -200,6 +224,32 @@ impl AttentionRoutineProblem {
             AttentionOperand::Key => keys * self.head_dim,
             AttentionOperand::Value => keys * self.val_dim,
             AttentionOperand::Out => queries * self.val_dim,
+        }
+    }
+
+    /// What one query of each head costs over the first `depth_count` keys, or every key the
+    /// buffers hold where fewer: both contractions, and every operand's elements read or written
+    /// once.
+    pub fn one_query_work(&self, depth_count: usize) -> Work {
+        let (group, _) = self
+            .queries
+            .dimension()
+            .caller_extents(self.group, self.seq_q);
+        let depth = depth_count.min(self.seq_kv);
+        let (queries, keys) = (
+            self.batch * self.num_kv_heads * group,
+            self.batch * self.num_kv_heads * depth,
+        );
+        let size = |operand: AttentionOperand| self.elements.get(operand).size();
+        Work {
+            // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
+            // multiply-accumulate, two operations, per key and dim: one query sits at the end of
+            // the attended keys, so every key it scores is one it attends.
+            compute_ops: 2 * queries * depth * (self.head_dim + self.val_dim),
+            bytes: queries * self.head_dim * size(AttentionOperand::Query)
+                + keys * self.head_dim * size(AttentionOperand::Key)
+                + keys * self.val_dim * size(AttentionOperand::Value)
+                + queries * self.val_dim * size(AttentionOperand::Out),
         }
     }
 }
@@ -233,7 +283,7 @@ pub const ATTENTION_PACKED_UNREAD: Decline = Decline::Unserved {
 /// same keys. Walked along `Q`, the group fills the part of a fragment one position would leave
 /// empty, and its keys are walked once for all of it; the heads are read at their own stride, so
 /// nothing is copied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueryDimension {
     /// The query positions of one head, the heads of a group beside them.
     Positions,
@@ -265,6 +315,15 @@ impl QueryDimension {
         match self {
             Self::Positions => (group, queries, visibility),
             Self::GroupHeads => (1, group * queries, visibility.of_last_position()),
+        }
+    }
+
+    /// The heads a key head and the queries of the attention a problem along this dimension states
+    /// as `group` and `queries`: what [`read`](Self::read) took.
+    pub fn caller_extents(self, group: usize, queries: usize) -> (usize, usize) {
+        match self {
+            Self::Positions => (group, queries),
+            Self::GroupHeads => (queries, 1),
         }
     }
 

@@ -40,17 +40,17 @@ pub enum AttentionQueries {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::AttentionStrategy;
+    use crate::kernels::test_support::written;
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
     use cubecl::prelude::*;
-    use cubecl::std::tensor::TensorHandle;
     use cubecl::tile::launch::Decline;
     use cubecl::zspace::Shape;
     use cubek_std::Hardware;
-    use cubek_std::routine::Routine;
     use cubek_std::tensor::PlainTensor;
-    use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
+    use cubek_test_utils::{HostData, TestInput, TestOutcome, ValidationResult};
 
     const HEAD_COUNT: usize = 4;
     const KV_HEAD_COUNT: usize = 2;
@@ -121,81 +121,50 @@ pub(crate) mod tests {
         },
     ];
 
-    /// How a check launches one attention: its output, or `None` where it declines.
-    type Launch<'a> =
-        &'a dyn Fn(&Client, AttentionQueries, KvSource, AttentionScoring) -> Option<TensorHandle>;
-
     /// The cube routines, the only ones that read packed queries, write each sequence's queries
     /// as one launch of that sequence alone does, under the causal mask placed at the sequence's
     /// own length, in every case.
     #[test]
     fn packed_queries_match_a_launch_per_sequence() {
-        let launches: [(&str, Launch); 3] = [
-            ("cube staged", &|client, queries, kv, scoring| {
-                lead(
-                    DirectAttention(CubeStagedAttentionRoutine),
-                    client,
-                    queries,
-                    kv,
-                    scoring,
-                )
-            }),
-            ("cube staged last-first", &|client, queries, kv, scoring| {
-                let tensors = AttentionTensors::attention(client, queries, kv, scoring)
-                    .expect("the case's tensors are verified");
-                let hw = Hardware::from_client(client);
-                let settings = CubeStagedAttentionRoutineSettings {
-                    queries: QueryOrder::LastFirst,
-                    ..CubeStagedAttentionRoutineSettings::DEFAULT
-                };
-                let (blueprint, grid) =
-                    match CubeStagedAttentionRoutine::prepare(&hw, &tensors.problem(), &settings) {
-                        Ok(prepared) => prepared,
-                        Err(broken) if broken.is_broken() => panic!("{broken}"),
-                        Err(decline) => {
-                            let why = format!("declined on this device: {decline}");
-                            TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-                            return None;
-                        }
-                    };
-                CubeStagedAttentionRoutine
-                    .dispatch(&tensors, blueprint, grid)
-                    .unwrap_or_else(|decline| panic!("{decline}"));
-                Some(tensors.into_out())
-            }),
-            ("cube shuffle", &|client, queries, kv, scoring| {
-                lead(
-                    DirectAttention(CubeShuffleAttentionRoutine),
-                    client,
-                    queries,
-                    kv,
-                    scoring,
-                )
-            }),
+        let last_first = CubeStagedAttentionRoutineSettings {
+            queries: QueryOrder::LastFirst,
+            ..CubeStagedAttentionRoutineSettings::DEFAULT
+        };
+        let launches = [
+            (
+                "cube staged",
+                AttentionStrategy::Specific(AttentionKernel::CubeStaged),
+            ),
+            (
+                "cube staged last-first",
+                AttentionStrategy::Configured(last_first.into()),
+            ),
+            (
+                "cube shuffle",
+                AttentionStrategy::Specific(AttentionKernel::CubeShuffle),
+            ),
         ];
         let failures: Vec<String> = CASES
             .iter()
             .flat_map(|case| {
                 launches
                     .iter()
-                    .filter_map(move |(name, launch)| check(case, name, *launch))
+                    .filter_map(move |(name, strategy)| check(case, name, *strategy))
             })
             .collect();
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// `launch` at its lead, or `None` where it declines on this device, which reports a skip. A
+    /// What `strategy` writes, or `None` where it declines on this device, which reports a skip. A
     /// broken launch fails.
     fn lead(
-        launch: impl AttentionLaunch,
+        strategy: AttentionStrategy,
         client: &Client,
         queries: AttentionQueries,
         kv: KvSource,
         scoring: AttentionScoring,
-    ) -> Option<TensorHandle> {
-        let tensors = AttentionTensors::attention(client, queries, kv, scoring)
-            .expect("the case's tensors are verified");
-        match launch.launch_lead_on(&Hardware::from_client(client), tensors) {
+    ) -> Option<HostData> {
+        match written(client, strategy, queries, kv, scoring) {
             Ok(out) => Some(out),
             Err(broken) if broken.is_broken() => panic!("{broken}"),
             Err(decline) => {
@@ -208,7 +177,7 @@ pub(crate) mod tests {
 
     /// Where `launch` writes another value for `case`'s packed queries than for a launch per
     /// sequence, the first such value.
-    fn check(case: &Case, name: &str, launch: Launch) -> Option<String> {
+    fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String> {
         let client: Client = cubecl::test_device().client();
         let (f16, u32) = (half::f16::elem_type_native(), u32::elem_type_native());
         let tensor = |shape: &[usize], element, data: Vec<f32>| {
@@ -303,13 +272,13 @@ pub(crate) mod tests {
             longest: *case.queries.iter().max().unwrap(),
             lengths: lengths(case.lengths),
         };
-        let out = launch(
+        let packed = lead(
+            strategy,
             &client,
             packed,
             cache(&keys, &cached_values, sequences),
             scoring,
         )?;
-        let packed = HostData::from_tensor_handle(&client, out, HostDataType::F32);
 
         let mut start = 0;
         for (sequence, &count) in case.queries.iter().enumerate() {
@@ -331,9 +300,8 @@ pub(crate) mod tests {
                 lengths: lengths(&case.lengths[sequence..=sequence]),
             };
             let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-            let out = launch(&client, dense, kv, scoring)
+            let dense = lead(strategy, &client, dense, kv, scoring)
                 .expect("what reads packed queries reads dense ones");
-            let dense = HostData::from_tensor_handle(&client, out, HostDataType::F32);
             for query in 0..count {
                 for head in 0..HEAD_COUNT {
                     for c in 0..HEAD_DIM {
@@ -433,34 +401,19 @@ pub(crate) mod tests {
             ),
             lengths: tensor(&[SEQUENCE_COUNT], u32, lengths.clone()),
         };
-        type Routine<'a> = &'a dyn Fn(AttentionQueries) -> Option<TensorHandle>;
-        let routines: [(&str, Routine); 2] = [
-            ("cube staged", &|queries| {
-                lead(
-                    DirectAttention(CubeStagedAttentionRoutine),
-                    &client,
-                    queries,
-                    cache(),
-                    scoring,
-                )
-            }),
-            ("cube shuffle", &|queries| {
-                lead(
-                    DirectAttention(CubeShuffleAttentionRoutine),
-                    &client,
-                    queries,
-                    cache(),
-                    scoring,
-                )
-            }),
+        let routines = [
+            ("cube staged", AttentionKernel::CubeStaged),
+            ("cube shuffle", AttentionKernel::CubeShuffle),
         ];
-        for (name, launch) in routines {
+        for (name, kernel) in routines {
+            let launch = |queries| {
+                let strategy = AttentionStrategy::Specific(kernel);
+                lead(strategy, &client, queries, cache(), scoring)
+            };
             let Some(packed) = launch(packed()) else {
                 continue;
             };
             let batch = launch(batch()).expect("what reads packed queries reads dense ones");
-            let packed = HostData::from_tensor_handle(&client, packed, HostDataType::F32);
-            let batch = HostData::from_tensor_handle(&client, batch, HostDataType::F32);
             for sequence in 0..SEQUENCE_COUNT {
                 for head in 0..HEAD_COUNT {
                     for c in 0..HEAD_DIM {
@@ -477,8 +430,8 @@ pub(crate) mod tests {
     }
 
     /// A length past the keys attends as a length of the keys there are, on every kernel at its
-    /// lead and on the hypercube stream routine: one query seeing every key, and several queries
-    /// under a causal visibility, which the length places. The key head after another's keys in the
+    /// lead: one query seeing every key, and several queries under a causal visibility, which the
+    /// length places. The key head after another's keys in the
     /// buffer is what a read past them would reach.
     #[test]
     fn a_length_past_the_keys_attends_the_keys() {
@@ -500,17 +453,16 @@ pub(crate) mod tests {
                     true => LENGTH_PAST_THE_KEYS,
                     false => KEY_COUNT as u32,
                 };
-                let tensors = AttentionTensors::new(
-                    &client,
-                    random(&client, &[1, HEAD_COUNT, queries, HEAD_DIM], 1),
-                    random(&client, &cache_shape, 2),
-                    random(&client, &cache_shape, 3),
-                    PlainTensor::from_u32s(&client, &[1], &[length]),
-                    AttentionScoring::standard(visibility, HEAD_DIM),
-                )
-                .expect("the case's tensors are verified");
-                launch(&Hardware::from_client(&client), tensors)
-                    .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
+                let queries = AttentionQueries::Dense {
+                    query: random(&client, &[1, HEAD_COUNT, queries, HEAD_DIM], 1),
+                    lengths: PlainTensor::from_u32s(&client, &[1], &[length]),
+                };
+                let kv = KvSource::new(AttentionCache::Float {
+                    key: random(&client, &cache_shape, 2),
+                    value: random(&client, &cache_shape, 3),
+                });
+                let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+                written(&client, launch, queries, kv, scoring)
             },
         );
     }
@@ -529,18 +481,21 @@ pub(crate) mod tests {
             if past {
                 table[POOL_PAGE_COUNT - 1] = PAGE_PAST_THE_POOL;
             }
-            let tensors = AttentionTensors::paged(
+            let queries = AttentionQueries::Dense {
+                query: random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
+                lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
+            };
+            let kv = KvSource::new(AttentionCache::Float {
+                key: random(&client, &pool_shape, 2),
+                value: random(&client, &pool_shape, 3),
+            })
+            .paged(PlainTensor::from_u32s(
                 &client,
-                random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
-                random(&client, &pool_shape, 2),
-                random(&client, &pool_shape, 3),
-                PlainTensor::from_u32s(&client, &[1, POOL_PAGE_COUNT], &table),
-                PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
-                AttentionScoring::standard(visibility, HEAD_DIM),
-            )
-            .expect("the case's tensors are verified");
-            launch(&Hardware::from_client(&client), tensors)
-                .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
+                &[1, POOL_PAGE_COUNT],
+                &table,
+            ));
+            let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+            written(&client, launch, queries, kv, scoring)
         });
     }
 
@@ -582,7 +537,7 @@ pub(crate) mod tests {
     /// `launch` on one query attending the keys `blocks` lists, of a pool of two pages of
     /// [`KEY_COUNT`] positions each, through the table `pages`.
     fn launch_listed(
-        launch: &LeadLaunch,
+        launch: AttentionStrategy,
         pages: &[u32],
         blocks: &[u32],
     ) -> Result<HostData, Decline> {
@@ -602,10 +557,7 @@ pub(crate) mod tests {
             lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, HEAD_DIM);
-        let tensors = AttentionTensors::attention(&client, queries, kv, scoring)
-            .expect("the case's tensors are verified");
-        launch(&Hardware::from_client(&client), tensors)
-            .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
+        written(&client, launch, queries, kv, scoring)
     }
 
     /// Queries lying end to end whose last end is past their count read and write no query past
@@ -619,20 +571,8 @@ pub(crate) mod tests {
         let client: Client = cubecl::test_device().client();
         let count = RUNS.iter().sum::<u32>() as usize;
         let cache_shape = [RUNS.len(), KV_HEAD_COUNT, KEY_COUNT, HEAD_DIM];
-        let launches: Vec<(String, LeadLaunch)> = vec![
-            (
-                "cube staged".to_string(),
-                Box::new(|hw, tensors| {
-                    DirectAttention(CubeStagedAttentionRoutine).launch_lead_on(hw, tensors)
-                }),
-            ),
-            (
-                "cube shuffle".to_string(),
-                Box::new(|hw, tensors| {
-                    DirectAttention(CubeShuffleAttentionRoutine).launch_lead_on(hw, tensors)
-                }),
-            ),
-        ];
+        let launches = [AttentionKernel::CubeStaged, AttentionKernel::CubeShuffle]
+            .map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)));
         let cases = [
             AttentionVisibility::Attended,
             AttentionVisibility::new(true, None, QueryPlacement::Last),
@@ -652,39 +592,14 @@ pub(crate) mod tests {
                 key: random(&client, &cache_shape, 2),
                 value: random(&client, &cache_shape, 3),
             });
-            let tensors = AttentionTensors::attention(
-                &client,
-                queries,
-                kv,
-                AttentionScoring::standard(visibility, HEAD_DIM),
-            )
-            .expect("the case's tensors are verified");
-            launch(&Hardware::from_client(&client), tensors)
-                .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
+            let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+            written(&client, launch, queries, kv, scoring)
         });
     }
 
-    /// A launch of the tensors at its lead on a device.
-    pub(crate) type LeadLaunch =
-        Box<dyn Fn(&Hardware, AttentionTensors) -> Result<TensorHandle, Decline>>;
-
-    /// Every kernel at its lead, and the hypercube stream routine, which no kernel names.
-    fn every_launch() -> Vec<(String, LeadLaunch)> {
-        let mut launches: Vec<(String, LeadLaunch)> = AttentionKernel::all()
-            .into_iter()
-            .map(|kernel| {
-                let launch: LeadLaunch =
-                    Box::new(move |hw, tensors| kernel.launch_lead_on(hw, tensors));
-                (format!("{kernel:?}"), launch)
-            })
-            .collect();
-        launches.push((
-            "hypercube stream".to_string(),
-            Box::new(|hw, tensors| {
-                DirectAttention(HypercubeStreamFragmentAttentionRoutine).launch_lead_on(hw, tensors)
-            }),
-        ));
-        launches
+    /// Every kernel at its lead.
+    fn every_launch() -> [(String, AttentionStrategy); 7] {
+        AttentionKernel::ALL.map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)))
     }
 
     /// `f32` values of `shape` drawn uniformly from `[-1, 1)` under `seed`, on `client`.
@@ -701,15 +616,15 @@ pub(crate) mod tests {
     /// value past its range where told so, against the same within range. A launch that declines
     /// on this device is a skip, and a broken one fails.
     pub(crate) fn assert_past_reads_as_within<C: core::fmt::Debug + Copy>(
-        launches: &[(String, LeadLaunch)],
+        launches: &[(String, AttentionStrategy)],
         cases: &[C],
-        attend: impl Fn(&LeadLaunch, C, bool) -> Result<HostData, Decline>,
+        attend: impl Fn(AttentionStrategy, C, bool) -> Result<HostData, Decline>,
     ) {
         let (mut wrong, mut declined) = (Vec::new(), Vec::new());
         for (name, launch) in launches {
             for &case in cases {
                 let case_name = format!("{name}, {case:?}");
-                match (attend(launch, case, false), attend(launch, case, true)) {
+                match (attend(*launch, case, false), attend(*launch, case, true)) {
                     (Ok(expected), Ok(actual)) => {
                         let checked =
                             cubek_test_utils::assert_equals_approx(&actual, &expected, 1e-4);

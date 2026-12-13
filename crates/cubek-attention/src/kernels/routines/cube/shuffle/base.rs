@@ -2,8 +2,8 @@ use super::kernel::cube_shuffle_attention_kernel;
 use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
-    QueryOrder,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+    PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -26,8 +26,7 @@ pub struct CubeShuffleAttentionRoutine;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleAttentionRoutineSettings {
     pub microkernel: CubeAttentionMicrokernelSettings,
-    /// The order the cubes take the boxes of queries in: part of the partitioning
-    /// ([`AttentionPartitioning::new`]).
+    /// The order the cubes take the boxes of queries in: part of the partitioning.
     pub queries: QueryOrder,
 }
 
@@ -41,11 +40,7 @@ impl CubeShuffleAttentionRoutineSettings {
 
 impl core::fmt::Display for CubeShuffleAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "cube-shuffle-attention {}{}",
-            self.microkernel, self.queries
-        )
+        write!(f, "{}{}", self.microkernel, self.queries)
     }
 }
 
@@ -166,12 +161,12 @@ impl Routine for CubeShuffleAttentionRoutine {
 
 impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAttentionRoutine {
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }

@@ -2,17 +2,19 @@
 
 #[cfg(doc)]
 use crate::kernels::CACHE_SEQUENCES_DISAGREE;
-use crate::kernels::conversion::{converted, distinct_elements};
+use crate::kernels::conversion::{convert, converted_view, distinct_elements};
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding, AttentionQueries,
-    AttentionRoutineProblem, AttentionScoring, KvSource, PackedAttentionCache, QueryDimension,
-    SCALED_PACKED_UNREAD, page_table,
+    ATTENTION_WORKSPACE_FITS, AttentionBinding, AttentionBlueprint, AttentionCache,
+    AttentionCacheBinding, AttentionKey, AttentionPartialSlots, AttentionQueries,
+    AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, AttentionWorkspaceArgs,
+    AttentionWorkspaceBytes, AttentionWorkspaceSlots, KvSource, PackedAttentionCache,
+    PreparedQueryRead, QueryDimension, QueryLayout, SCALED_PACKED_UNREAD, page_table,
 };
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
-use cubecl::prelude::TensorArg;
-use cubecl::std::tensor::TensorHandle;
+use cubecl::prelude::{TensorArg, TensorBinding};
+use cubecl::server::Handle;
 use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::layout::PhysicalAxisMap;
@@ -20,7 +22,10 @@ use cubecl::tile::{
     Dimension, Indexing, Launcher, Projection, TileSpec, TileTensorLaunch,
     launch::Grid as LaunchGrid,
 };
+use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::striding::row_major_contiguous_strides;
+use cubecl::zspace::{Shape, Tiling};
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, B, CacheLines, D, DV, G, KV, Q, S,
 };
@@ -72,20 +77,32 @@ pub const ATTENTION_MASK_UNREAD: Decline = Decline::Unserved {
     why: "a mask is [b, h, q, s], one cell a score, over queries [b, h, q, d]",
 };
 
-/// What an attention declines of a logsumexp: one over a packed cache, or of queries that lie end
-/// to end.
+/// What an attention declines of a logsumexp: one over a packed cache, of queries that lie end
+/// to end, or another than `[b, h, q]` in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
-    why: "an attention writes its logsumexp over a float cache, for queries [b, h, q, d]",
+    why: "an attention writes its logsumexp [b, h, q] in f32 over a float cache, for queries \
+          [b, h, q, d]",
 };
 
+/// What a launch declines before preparing anything: an output of another shape or element than
+/// the attention writes.
+pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::Unserved {
+    why: "the output is [b, q, h, dv], or [Σ q_b, h, dv] for queries end to end, at the query's \
+          element",
+};
+
+/// What a launch reading its query at another element than stored rests on.
+const QUERY_CONVERTED: &str =
+    "a query read at another element than it is stored in is converted before the launch";
+
 /// The tensors of one attention on one client: the query, the cache it reads, each sequence's
-/// attended length, and the output.
+/// attended length, the caller's output, and what the caller attaches beside them.
 ///
 /// Every operand is read where it lies, by its strides: the query's heads are viewed as a group per
-/// key head, `[b, kv, g, q, d]`, and the output, allocated `[b, q, h, dv]` so that a token's heads
-/// are adjacent, is written through the same view. At a single position the group's heads lie along
-/// the query dimension instead ([`QueryDimension`]). Nothing is copied. The problem the tensors
-/// state is read off them ([`problem`](Self::problem)).
+/// key head, `[b, kv, g, q, d]`, and the output, `[b, q, h, dv]` at the caller's strides, is
+/// written through the same view. At a single position the group's heads lie along the query
+/// dimension instead ([`QueryDimension`]). Nothing is copied. The problem the tensors state is
+/// read off them once, at admission ([`problem`](Self::problem)).
 #[derive(Clone)]
 pub struct AttentionTensors {
     client: Client,
@@ -98,22 +115,20 @@ pub struct AttentionTensors {
     /// Where every sequence's queries lie end to end: their `u32` cumulative counts `[b]`, and the
     /// most queries any sequence has, which the launch covers.
     query_runs: Option<(PlainTensor, usize)>,
-    /// The output, `[b, q, h, dv]`.
-    out: TensorHandle,
-    /// The output as the kernel writes it, `[b, kv, g, q, dv]` over `out`'s buffer.
+    /// The output as the kernel writes it, `[b, kv, g, q, dv]` over the caller's buffer.
     out_view: PlainTensor,
     scoring: AttentionScoring,
-    dimension: QueryDimension,
-    /// The `u32` counters the cubes of a box count themselves in at, kept by the caller across
-    /// launches ([`with_arrivals`](Self::with_arrivals)); `None` where each launch makes its own.
-    arrivals: Option<PlainTensor>,
-    /// Each query's logsumexp, `[b, h, q]`, and the same buffer as the kernel writes it,
-    /// `[b, kv, g, q]`, where the caller asks for it ([`with_logsumexp`](Self::with_logsumexp)).
-    logsumexp: Option<(TensorHandle, PlainTensor)>,
+    /// Each query's logsumexp as the kernel writes it, `[b, kv, g, q]` over the caller's `[b, h, q]`
+    /// buffer ([`with_logsumexp`](Self::with_logsumexp)).
+    logsumexp: Option<PlainTensor>,
     /// Which keys each query of each head does not see, `[b, kv, g, q, s]` over the caller's
     /// buffer as the query is ([`with_mask`](Self::with_mask)); `None` where it sees every key
     /// its visibility admits.
     mask: Option<PlainTensor>,
+    /// The caller's scratch memory ([`with_workspace`](Self::with_workspace)).
+    workspace: Option<AttentionWorkspace>,
+    /// The problem the tensors state, read off them at admission.
+    problem: AttentionRoutineProblem,
 }
 
 impl core::fmt::Debug for AttentionTensors {
@@ -124,21 +139,20 @@ impl core::fmt::Debug for AttentionTensors {
             .field("kv", &self.kv)
             .field("lengths", &self.lengths)
             .field("query_runs", &self.query_runs)
-            .field("out", &self.out)
             .field("out_view", &self.out_view)
             .field("scoring", &self.scoring)
-            .field("dimension", &self.dimension)
-            .field("arrivals", &self.arrivals)
             .field("logsumexp", &self.logsumexp)
             .field("mask", &self.mask)
+            .field("workspace", &self.workspace)
+            .field("problem", &self.problem)
             .finish()
     }
 }
 
 impl AttentionTensors {
-    /// Attention of `queries` over `kv`, each query scoring the keys as `scoring` says; the output
-    /// `[b, q, h, dv]` allocated, `dv` the values' head dim. Every way of stating an attention
-    /// comes through here: [`new`](Self::new), [`paged`](Self::paged) and
+    /// Attention of `queries` over `kv`, each query scoring the keys as `scoring` says, written
+    /// into `out`, `[b, q, h, dv]` at any strides, `dv` the values' head dim, or `[Σ q_b, h, dv]`
+    /// where the queries lie end to end. Every way of stating an attention comes through here: [`new`](Self::new), [`paged`](Self::paged) and
     /// [`packed`](Self::packed) are this call on one kind of source. A source listing blocks of
     /// keys is read as pages of one block each ([`KvSource::read_as_block_pages`]).
     ///
@@ -168,13 +182,14 @@ impl AttentionTensors {
     /// [`KvSource::read_as_block_pages`] declines: sources no routine reads;
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run; and
     /// [`ATTENTION_QUERIES_UNREAD`], [`ATTENTION_QUERIES_UNCOUNTED`],
-    /// [`ATTENTION_LENGTHS_UNREAD`] and [`CACHE_SEQUENCES_DISAGREE`]: operands that state no
-    /// attention.
+    /// [`ATTENTION_LENGTHS_UNREAD`], [`CACHE_SEQUENCES_DISAGREE`] and
+    /// [`ATTENTION_OUTPUT_UNWRITTEN`]: operands that state no attention.
     pub fn attention(
         client: &Client,
         queries: AttentionQueries,
         kv: KvSource,
         scoring: AttentionScoring,
+        out: PlainTensor,
     ) -> Result<Self, Decline> {
         let (query, lengths, query_runs) = match queries {
             AttentionQueries::Dense { query, lengths } => (query, lengths, None),
@@ -205,16 +220,18 @@ impl AttentionTensors {
         kv.admit_sequences(sequences)?;
         let lengths = Self::one_per_sequence(lengths, sequences)?;
         let group = Self::group(&query, kv.num_kv_heads())?;
+        Self::admit_out(&query, &out, kv.val_dim(), query_runs.is_some())?;
         let kv = kv.into_block_pages(client, pools);
         Ok(Self::assemble(
-            client, query, group, kv, lengths, scoring, query_runs,
+            client, query, group, kv, lengths, scoring, query_runs, out,
         ))
     }
 
     /// Attention of `query` (`[b, h, q, d]`) over each sequence's first `lengths[b]` of `key`
     /// (`[b, kv, s, d]`) and `value` (`[b, kv, s, dv]`), the queries the last `q` positions of the
-    /// attended keys, each scoring the keys as `scoring` says: [`attention`](Self::attention) over
-    /// float keys and values laid out as sequences.
+    /// attended keys, each scoring the keys as `scoring` says, written into `out`
+    /// (`[b, q, h, dv]`): [`attention`](Self::attention) over float keys and values laid out as
+    /// sequences.
     ///
     /// # Errors
     ///
@@ -226,10 +243,11 @@ impl AttentionTensors {
         value: PlainTensor,
         lengths: PlainTensor,
         scoring: AttentionScoring,
+        out: PlainTensor,
     ) -> Result<Self, Decline> {
         let queries = AttentionQueries::Dense { query, lengths };
         let kv = KvSource::new(AttentionCache::Float { key, value });
-        Self::attention(client, queries, kv, scoring)
+        Self::attention(client, queries, kv, scoring, out)
     }
 
     /// Attention of `query` (`[b, h, q, d]`) over each sequence's first `lengths[b]` of the keys
@@ -241,6 +259,7 @@ impl AttentionTensors {
     /// # Errors
     ///
     /// As [`attention`](Self::attention).
+    #[allow(clippy::too_many_arguments)]
     pub fn paged(
         client: &Client,
         query: PlainTensor,
@@ -249,10 +268,11 @@ impl AttentionTensors {
         pages: PlainTensor,
         lengths: PlainTensor,
         scoring: AttentionScoring,
+        out: PlainTensor,
     ) -> Result<Self, Decline> {
         let queries = AttentionQueries::Dense { query, lengths };
         let kv = KvSource::new(AttentionCache::Float { key, value }).paged(pages);
-        Self::attention(client, queries, kv, scoring)
+        Self::attention(client, queries, kv, scoring, out)
     }
 
     /// Attention of `query` (`[b, h, q, d]`) over each sequence's first `lengths[b]` of a packed
@@ -268,10 +288,11 @@ impl AttentionTensors {
         cache: PackedAttentionCache,
         lengths: PlainTensor,
         scoring: AttentionScoring,
+        out: PlainTensor,
     ) -> Result<Self, Decline> {
         let queries = AttentionQueries::Dense { query, lengths };
         let kv = KvSource::new(AttentionCache::Packed(cache));
-        Self::attention(client, queries, kv, scoring)
+        Self::attention(client, queries, kv, scoring, out)
     }
 
     /// The elements the routines are verified at.
@@ -286,36 +307,27 @@ impl AttentionTensors {
     /// stage it.
     pub const VERIFIED_CACHE: [ElemType; 1] = [ElemType::Float(FloatKind::E4M3)];
 
-    /// The element of every count the kernels read: a length, a page, an arrival.
+    /// The element of every count the kernels read: a length, a page, an end.
     const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
 
-    /// The same attention, its cubes counting themselves in at `arrivals`, `u32` counters at zero
-    /// that the caller keeps from one launch to the next: every launch leaves them at zero, so a
-    /// launch that keeps them spends no fill on them. As many as the boxes of the largest problem
-    /// the caller attends, or more.
-    ///
-    /// # Assumptions
-    ///
-    /// The counters are zero when a launch starts, and no other launch counts at them meanwhile.
-    ///
-    /// # Guarantees
-    ///
-    /// A launch fills counters of its own where it is given `None`, or counters that are not `u32`
-    /// or are fewer than its boxes.
-    pub fn with_arrivals(mut self, arrivals: Option<PlainTensor>) -> Self {
-        self.arrivals = arrivals;
+    /// The same attention, its launches keeping their partials, counters and converted query in
+    /// `workspace` ([`AttentionWorkspace`]): a launch that keeps any declines where none is
+    /// attached, or where this one is too small.
+    pub fn with_workspace(mut self, workspace: AttentionWorkspace) -> Self {
+        self.problem.workspace = Some(workspace.capacity());
+        self.workspace = Some(workspace);
         self
     }
 
-    /// The same attention, each sequence attending `lengths[b]` keys in place of its own.
+    /// The same attention, each sequence attending `lengths[b]` keys in place of its own: `u32`,
+    /// one value a sequence, or one value for all of them.
     ///
-    /// # Assumptions
+    /// # Errors
     ///
-    /// `lengths` is `u32`, one per sequence, each no more than the keys the sequence's cache or
-    /// pages hold.
-    pub fn with_lengths(mut self, lengths: PlainTensor) -> Self {
-        self.lengths = lengths;
-        self
+    /// [`ATTENTION_LENGTHS_UNREAD`].
+    pub fn with_lengths(mut self, lengths: PlainTensor) -> Result<Self, Decline> {
+        self.lengths = Self::one_per_sequence(lengths, self.problem.batch)?;
+        Ok(self)
     }
 
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
@@ -334,152 +346,99 @@ impl AttentionTensors {
         if self.query_runs.is_some() {
             return Err(ATTENTION_MASK_UNREAD);
         }
-        let [batch, queries, heads, _] = self.out.shape().dims::<4>();
+        let (batch, heads, queries) = self.caller_dims();
         if mask.shape().as_slice() != [batch, heads, queries, self.kv.seq_kv()] {
             return Err(ATTENTION_MASK_UNREAD);
         }
         let group = heads / self.kv.num_kv_heads();
-        self.mask = Some(self.dimension.view(&mask, group, [0, 1, 2, 3]));
+        let dimension = self.problem.queries.dimension();
+        self.mask = Some(dimension.view(&mask, group, [0, 1, 2, 3]));
         Ok(self)
     }
 
-    /// The same attention, writing beside its output each query's logsumexp of its scaled scores,
-    /// `[b, h, q]` in the sum's element ([`logsumexp`](Self::logsumexp)): what a backward pass
+    /// The same attention, writing beside its output each query's logsumexp of its scaled scores
+    /// into `logsumexp`, `[b, h, q]` at any strides in the sum's element: what a backward pass
     /// reads its probabilities back from. A query that sees no key holds the minimum value.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_LOGSUMEXP_UNWRITTEN`]. A packed cache is read for inference: no backward pass
     /// reads its logsumexp.
-    pub fn with_logsumexp(mut self) -> Result<Self, Decline> {
+    pub fn with_logsumexp(mut self, logsumexp: PlainTensor) -> Result<Self, Decline> {
         if self.query_runs.is_some() || matches!(self.kv.cache, AttentionCache::Packed(_)) {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
-        let [batch, queries, heads, _] = self.out.shape().dims::<4>();
-        let (handle, rows) = PlainTensor::empty_contiguous(
-            &self.client,
-            [batch, heads, queries].into(),
-            AttentionRoutineProblem::SUM,
-        );
+        let (batch, heads, queries) = self.caller_dims();
+        if logsumexp.shape().as_slice() != [batch, heads, queries]
+            || logsumexp.elem() != AttentionRoutineProblem::SUM
+        {
+            return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
+        }
         // Viewed along the query dimension as the output is: a last dim one wide, then left out.
-        let strides = &rows.binding().strides;
-        let widened = rows.viewed(Metadata::new(
+        let strides = &logsumexp.binding().strides;
+        let widened = logsumexp.viewed(Metadata::new(
             [batch, heads, queries, 1],
             [strides[0], strides[1], strides[2], 1],
         ));
         let group = heads / self.kv.num_kv_heads();
-        let view = self.dimension.view(&widened, group, [0, 1, 2, 3]);
+        let view = self
+            .problem
+            .queries
+            .dimension()
+            .view(&widened, group, [0, 1, 2, 3]);
         let (shape, strides) = (&view.binding().shape, &view.binding().strides);
         let view = view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()));
-        self.logsumexp = Some((handle, view));
+        self.logsumexp = Some(view);
         Ok(self)
     }
 
-    /// Each query's logsumexp, `[b, h, q]`, where the attention writes it
-    /// ([`with_logsumexp`](Self::with_logsumexp)).
-    pub fn logsumexp(&self) -> Option<TensorHandle> {
-        self.logsumexp.as_ref().map(|(handle, _)| handle.clone())
+    /// The problem the tensors state, read off them at admission.
+    pub fn problem(&self) -> &AttentionRoutineProblem {
+        &self.problem
     }
 
-    /// Each query's logsumexp, `[b, kv, g, q]` at its own strides, bound as a plain tensor where
-    /// the attention writes it: what a kernel that writes it by hand addresses.
-    pub fn logsumexp_arg(&self) -> Option<TensorArg> {
-        self.logsumexp
-            .as_ref()
-            .map(|(_, view)| view.binding().clone().into_tensor_arg())
+    /// The key of this call over the first `depth_count` keys, as its caller buckets its depth
+    /// ([`AttentionKey::at_depth`]).
+    pub fn key(&self, depth_count: usize) -> AttentionKey {
+        AttentionKey::at_depth(
+            &self.problem,
+            self.scoring,
+            self.mask.is_some(),
+            depth_count,
+        )
     }
 
-    /// The problem the tensors state.
-    pub fn problem(&self) -> AttentionRoutineProblem {
-        let ([batch, queries, heads, value], packed_query_count) = match &self.query_runs {
-            None => (self.out.shape().dims::<4>(), None),
-            Some((ends, longest)) => self.packed_query_dims(ends, *longest),
-        };
-        let kv_heads = self.kv.num_kv_heads();
-        let (group, queries, visibility) =
-            self.dimension
-                .read(heads / kv_heads, queries, self.scoring.visibility);
-        let head = self.query.shape()[4];
-        let start = PlainTensor::start_bytes;
-        let query_elem = self.query.elem();
-        let (key_alignment, value_alignment, key_start, value_start, key_elem, value_elem) =
-            match &self.kv.cache {
-                AttentionCache::Float { key, value } => (
-                    key.elem_alignment(),
-                    value.elem_alignment(),
-                    start(key),
-                    start(value),
-                    key.elem(),
-                    value.elem(),
-                ),
-                // The decoded lines lie as dense rows of the head dim, at the query's element.
-                AttentionCache::Packed(_) => (
-                    ElemAlignment::dense_rows(head),
-                    ElemAlignment::dense_rows(value),
-                    0,
-                    0,
-                    query_elem,
-                    query_elem,
-                ),
-            };
-        AttentionRoutineProblem {
-            batch,
-            num_kv_heads: kv_heads,
-            group,
-            seq_q: queries,
-            seq_kv: self.kv.seq_kv(),
-            head_dim: head,
-            val_dim: value,
-            visibility,
-            elements: AttentionOperands {
-                query: query_elem,
-                key: key_elem,
-                value: value_elem,
-                out: self.out_view.elem(),
-            },
-            elem_alignments: AttentionOperands {
-                query: self.query.elem_alignment(),
-                key: key_alignment,
-                value: value_alignment,
-                out: self.out_view.elem_alignment(),
-            },
-            start_bytes: AttentionOperands {
-                query: start(&self.query),
-                key: key_start,
-                value: value_start,
-                out: start(&self.out_view),
-            },
-            cache: self.kv.layout(),
-            packed_queries: self.query_runs.is_some(),
-            packed_query_count,
-        }
-    }
-
-    /// Where the keys and values are read from.
-    pub fn kv(&self) -> &KvSource {
-        &self.kv
+    /// What one query of each head costs over the first `depth_count` keys
+    /// ([`AttentionRoutineProblem::one_query_work`]).
+    pub fn one_query_work(&self, depth_count: usize) -> Work {
+        self.problem.one_query_work(depth_count)
     }
 
     /// The client the operands live on, which a launch submits to.
     pub fn client(&self) -> &Client {
         &self.client
     }
+}
 
+impl AttentionTensors {
     /// The scale each dot product takes before the softmax: a launch argument, no part of the
     /// problem a routine plans.
-    pub fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         self.scoring.scale.value()
-    }
-
-    /// The output, `[b, q, h, dv]`; `[Σ q_b, h, dv]` where the queries lie end to end.
-    pub fn into_out(self) -> TensorHandle {
-        self.out
     }
 
     /// The output, `[b, kv, g, q, dv]` at its own strides, bound as a plain tensor: what a kernel
     /// that writes it by hand addresses.
-    pub fn out_arg(&self) -> TensorArg {
+    pub(crate) fn out_arg(&self) -> TensorArg {
         self.out_view.binding().clone().into_tensor_arg()
+    }
+
+    /// Each query's logsumexp, `[b, kv, g, q]` at its own strides, bound as a plain tensor where
+    /// the attention writes it: what a kernel that writes it by hand addresses.
+    pub(crate) fn logsumexp_arg(&self) -> Option<TensorArg> {
+        self.logsumexp
+            .as_ref()
+            .map(|view| view.binding().clone().into_tensor_arg())
     }
 
     /// The operands bound as `blueprint` states them, on `grid`: under its partitioning, at its
@@ -489,22 +448,22 @@ impl AttentionTensors {
     /// ([`KvSource::scales`]). A packed cache binds no tile: its kernel decodes it as it reads it
     /// ([`AttentionCacheBinding::Packed`]).
     ///
+    /// A query read at another element than stored is read from `args`, where the launch
+    /// converted it.
+    ///
     /// # Assumptions
     ///
     /// `blueprint` and `grid` were prepared for [`problem`](Self::problem).
     ///
-    /// # Guarantees
-    ///
-    /// A Broken binding launches nothing but a conversion of the query, read at another element,
-    /// where the query's own binding is the one refused.
-    ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub fn bind<M: AttentionMicrokernel, SM>(
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or where the
+    /// query is read at another element and `args` hold no converted one.
+    pub(crate) fn bind<M: AttentionMicrokernel, SM>(
         &self,
         blueprint: &AttentionBlueprint<M, SM>,
         grid: &Grid,
+        args: &AttentionWorkspaceArgs,
     ) -> Result<AttentionBinding, Decline> {
         let partitioning = &blueprint.partitioning;
         let launcher = Launcher::new(
@@ -518,7 +477,7 @@ impl AttentionTensors {
         )
         .or_broken(ADMITTED_PLAN_RUNS)?;
         let widths = blueprint.widths;
-        let problem = self.problem();
+        let problem = &self.problem;
         let read = blueprint.microkernel.served(&problem.work_item()).elements;
         // Read at another element than the float it is stored in, a side of the cache is bound as
         // its u32 words, which its stage decodes at the read element as it fills: the cache is
@@ -527,7 +486,8 @@ impl AttentionTensors {
         // plans for the others; the stages meet on a barrier where two operands' moves differ.
         // The query is bound so only where each of its values is a word of its own. A query of
         // narrower values is a few megabytes against a cache of gigabytes: it is converted ahead
-        // into a buffer of its own (`converted`) and moves into its stage as the microkernel plans.
+        // into the workspace ([`PreparedQueryRead`]) and moves into its stage as the microkernel
+        // plans.
         // Decoded by its stage instead, Devstral Small 2's 128k prompt over an `e4m3` cache took
         // 24.1 s to its first token on an RTX PRO 6000, against 22.1 s converted ahead, under the
         // same tuned routine.
@@ -610,7 +570,7 @@ impl AttentionTensors {
         let logsumexp = self
             .logsumexp
             .as_ref()
-            .map(|(_, view)| {
+            .map(|view| {
                 arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
                     .build()
                     .or_broken(ADMITTED_PLAN_RUNS)
@@ -628,18 +588,18 @@ impl AttentionTensors {
                     .map(Bound::arg)
             })
             .transpose()?;
-        // The query last: one read at another element is converted into a buffer of its own, the
-        // one launch a binding makes.
-        let query_read = read.get(AttentionOperand::Query);
-        let query = match query_read != problem.elements.get(AttentionOperand::Query)
-            && words(AttentionOperand::Query).is_none()
-        {
-            true => converted(&self.client, &self.query, query_read),
-            false => self.query.clone(),
+        // The query last: one read at another element was converted into the workspace.
+        let query = match (
+            PreparedQueryRead::of(problem, read.get(AttentionOperand::Query)),
+            &args.query,
+        ) {
+            (PreparedQueryRead::AsStored, _) => &self.query,
+            (PreparedQueryRead::Converted { .. }, Some(converted)) => converted,
+            (PreparedQueryRead::Converted { .. }, None) => return Result::broken(QUERY_CONVERTED),
         };
         let query = runs(
             read_operand(
-                &query,
+                query,
                 &[B, KV, G, Q, D],
                 widths.query,
                 AttentionOperand::Query,
@@ -664,57 +624,128 @@ impl AttentionTensors {
         })
     }
 
-    /// The slots the cubes sharing a box of queries leave their partials in, one for each of the
-    /// `splits` cubes.
-    pub fn split_slots(&self, splits: usize) -> AttentionSplitSlots {
-        let problem = self.problem();
-        let slots = [
+    /// The views of the workspace a launch keeping `slots` and reading its query as `query`
+    /// says reads and writes: the partials, each region where its offset starts, the counters,
+    /// and the converted query, repeated over the dims the query repeats at stride zero.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold what the launch keeps: its
+    /// preparation read the capacity off these tensors.
+    pub(crate) fn workspace_args(
+        &self,
+        slots: AttentionWorkspaceSlots,
+        query: PreparedQueryRead,
+    ) -> Result<AttentionWorkspaceArgs, Decline> {
+        let problem = &self.problem;
+        let required = AttentionWorkspaceBytes {
+            query_bytes: query.bytes(problem),
+            ..slots.bytes(problem)
+        };
+        if required == AttentionWorkspaceBytes::ZERO {
+            return Ok(AttentionWorkspaceArgs::NONE);
+        }
+        let Some(workspace) = &self.workspace else {
+            return Result::broken(ATTENTION_WORKSPACE_FITS);
+        };
+        let capacity = workspace.capacity();
+        if !capacity.fits(required) {
+            return Result::broken(ATTENTION_WORKSPACE_FITS);
+        }
+        let rows = [
             problem.batch,
             problem.num_kv_heads,
             problem.group,
             problem.seq_q,
-            splits,
+            slots.split_count,
         ];
-        let output = |shape: &[usize]| {
-            let shape = shape.into();
-            PlainTensor::empty_contiguous(&self.client, shape, AttentionRoutineProblem::SUM).0
+        let [out, max, sum, _] = slots.partial_starts(problem);
+        let carve = |handle: &Handle, start: u64, shape: Vec<usize>, element: ElemType| {
+            let bytes = (shape.iter().product::<usize>() * element.size()) as u64;
+            let used = handle.size_in_used();
+            let region = handle
+                .clone()
+                .offset_start(start)
+                .offset_end(used - start - bytes);
+            let strides = row_major_contiguous_strides(&shape);
+            let binding = TensorBinding {
+                handle: region.binding(),
+                strides,
+                shape: Shape::from(shape),
+                tiling: Tiling::UNTILED,
+            };
+            PlainTensor::new(binding, element)
         };
-        AttentionSplitSlots {
-            out: output(&[slots.as_slice(), &[problem.val_dim]].concat()),
-            max: output(&slots),
-            sum: output(&slots),
-        }
+        let sum_element = AttentionRoutineProblem::SUM;
+        let partials = (slots.split_count > 0).then(|| AttentionPartialSlots {
+            out: carve(
+                &workspace.partials,
+                out,
+                [rows.as_slice(), &[problem.val_dim]].concat(),
+                sum_element,
+            ),
+            max: carve(&workspace.partials, max, rows.to_vec(), sum_element),
+            sum: carve(&workspace.partials, sum, rows.to_vec(), sum_element),
+        });
+        let arrivals = (slots.arrival_count > 0).then(|| {
+            carve(
+                &workspace.arrivals,
+                0,
+                vec![slots.arrival_count],
+                Self::COUNTER,
+            )
+        });
+        let query = query
+            .served()
+            .map(|served| converted_view(&workspace.query, &self.query, served));
+        Ok(AttentionWorkspaceArgs {
+            partials,
+            arrivals,
+            query,
+        })
     }
 
-    /// A counter for every box of `box_queries` queries, holding zero: where the cubes sharing a
-    /// box count themselves in. The caller's ([`with_arrivals`](Self::with_arrivals)) where it
-    /// keeps one for every box, otherwise filled for this launch.
-    pub fn box_arrivals(&self, box_queries: usize) -> PlainTensor {
-        let problem = self.problem();
-        let boxes = problem.batch
-            * problem.num_kv_heads
-            * problem.group
-            * problem.seq_q.div_ceil(box_queries);
-        let covers = |kept: &&PlainTensor| {
-            kept.elem() == Self::COUNTER && kept.shape().num_elements() >= boxes
-        };
-        self.arrivals
-            .as_ref()
-            .filter(covers)
-            .cloned()
-            .unwrap_or_else(|| {
-                PlainTensor::from_handle(TensorHandle::zeros(&self.client, [boxes], Self::COUNTER))
-            })
+    /// The query converted into `args`' converted query, where the launch reads one.
+    pub(crate) fn convert_query(&self, args: &AttentionWorkspaceArgs) {
+        if let Some(converted) = &args.query {
+            convert(&self.client, &self.query, converted);
+        }
     }
 }
 
 impl AttentionTensors {
-    fn packed_query_dims(&self, ends: &PlainTensor, longest: usize) -> ([usize; 4], Option<usize>) {
-        let [total_queries, heads, value] = self.out.shape().dims::<3>();
-        (
-            [ends.shape()[0], longest, heads, value],
-            Some(total_queries),
-        )
+    /// The batch, the query heads and the queries of a sequence as the caller states them.
+    fn caller_dims(&self) -> (usize, usize, usize) {
+        let problem = &self.problem;
+        let (group, queries) = problem
+            .queries
+            .dimension()
+            .caller_extents(problem.group, problem.seq_q);
+        (problem.batch, problem.num_kv_heads * group, queries)
+    }
+
+    /// `out` where it is what the attention of `query` writes, values of `value` elements: the
+    /// query's batch, queries and heads, `[b, q, h, dv]`, or, where the queries lie end to end,
+    /// `[Σ q_b, h, dv]`, at the query's element.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_OUTPUT_UNWRITTEN`].
+    fn admit_out(
+        query: &PlainTensor,
+        out: &PlainTensor,
+        value: usize,
+        end_to_end: bool,
+    ) -> Result<(), Decline> {
+        let [batch, heads, queries, _] = query.shape().dims::<4>();
+        let shape: &[usize] = match end_to_end {
+            true => &[queries, heads, value],
+            false => &[batch, queries, heads, value],
+        };
+        if out.shape().as_slice() != shape || out.elem() != query.elem() {
+            return Err(ATTENTION_OUTPUT_UNWRITTEN);
+        }
+        Ok(())
     }
 
     /// The elements of float operands, where the routines take them and `client`'s device runs
@@ -768,24 +799,26 @@ impl AttentionTensors {
         Ok(())
     }
 
-    /// Query heads per key head, of `query`'s heads over `kv_heads`.
+    /// Query heads per key head, of `query`'s heads over `kv_heads`, some query heads over some
+    /// key heads.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_GROUP_UNEVEN`].
     fn group(query: &PlainTensor, kv_heads: usize) -> Result<usize, Decline> {
         let heads = query.shape()[1];
-        if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        if kv_heads == 0 || heads == 0 || !heads.is_multiple_of(kv_heads) {
             return Err(ATTENTION_GROUP_UNEVEN);
         }
         Ok(heads / kv_heads)
     }
 
-    /// The tensors of an attention of `query`, `group` heads a key head, over `kv`: the output
-    /// allocated, and the query and the output viewed along the query dimension. Where `query_runs`
-    /// says every sequence's queries lie end to end, the output does too, `[Σ q_b, h, dv]`, viewed
-    /// as the query is, and the queries are read along
+    /// The tensors of an attention of `query`, `group` heads a key head, over `kv`, written into
+    /// `out`: the query and the output viewed along the query dimension, and the problem they
+    /// state. Where `query_runs` says every sequence's queries lie end to end, the output does too,
+    /// `[Σ q_b, h, dv]`, viewed once a sequence as the query is, and the queries are read along
     /// their positions.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         client: &Client,
         query: PlainTensor,
@@ -794,53 +827,129 @@ impl AttentionTensors {
         lengths: PlainTensor,
         scoring: AttentionScoring,
         query_runs: Option<(PlainTensor, usize)>,
+        out: PlainTensor,
     ) -> Self {
-        let q_shape = query.shape();
-        let (batch, heads, queries) = (q_shape[0], q_shape[1], q_shape[2]);
+        let [batch, heads, queries, _] = query.shape().dims::<4>();
         let value = kv.val_dim();
-        // The output is at the query's element, the one the model computes in, whatever each
-        // side of the cache is stored in.
-        let out_elem = query.elem();
-        // Dense, as every arm of the attention seam allocates it: a token's heads are one row, so
-        // the caller merges them by a reshape. The views below are a factorization of these
-        // strides, which a pitched allocation would invalidate.
-        let (dimension, out, out_plain) = match &query_runs {
-            None => {
-                let (out, out_plain) = PlainTensor::empty_contiguous(
-                    client,
-                    [batch, queries, heads, value].into(),
-                    out_elem,
-                );
-                (
-                    QueryDimension::new(queries, scoring.visibility),
-                    out,
-                    out_plain,
-                )
-            }
+        let (layout, out_plain) = match &query_runs {
+            None => (
+                QueryLayout::Dense {
+                    dimension: QueryDimension::new(queries, scoring.visibility),
+                },
+                out,
+            ),
             Some(_) => {
-                let (out, end_to_end) =
-                    PlainTensor::empty_contiguous(client, [queries, heads, value].into(), out_elem);
-                let strides = &end_to_end.binding().strides;
-                let out_plain = end_to_end.viewed(Metadata::new(
+                let strides = &out.binding().strides;
+                let out_plain = out.viewed(Metadata::new(
                     [batch, queries, heads, value],
                     [0, strides[0], strides[1], strides[2]],
                 ));
-                (QueryDimension::Positions, out, out_plain)
+                (
+                    QueryLayout::EndToEnd {
+                        total_count: queries,
+                    },
+                    out_plain,
+                )
             }
         };
+        let dimension = layout.dimension();
+        let query = dimension.view(&query, group, [0, 1, 2, 3]);
+        let out_view = dimension.view(&out_plain, group, [0, 2, 1, 3]);
+        let longest = match &query_runs {
+            Some((_, longest)) => *longest,
+            None => queries,
+        };
+        let problem = Self::stated_problem(
+            &query,
+            &kv,
+            &out_view,
+            scoring,
+            layout,
+            (batch, heads, longest),
+        );
         Self {
             client: client.clone(),
-            query: dimension.view(&query, group, [0, 1, 2, 3]),
-            out_view: dimension.view(&out_plain, group, [0, 2, 1, 3]),
-            out,
+            query,
+            out_view,
             kv,
             lengths,
             query_runs,
             scoring,
-            dimension,
-            arrivals: None,
             logsumexp: None,
             mask: None,
+            workspace: None,
+            problem,
+        }
+    }
+
+    /// The problem of `query`, viewed `[b, kv, g, q, d]` along `layout`'s dimension, over `kv`,
+    /// written into `out_view`, scored as `scoring` says, of the batch, the query heads and a
+    /// sequence's queries the caller states, the longest where they lie end to end.
+    fn stated_problem(
+        query: &PlainTensor,
+        kv: &KvSource,
+        out_view: &PlainTensor,
+        scoring: AttentionScoring,
+        layout: QueryLayout,
+        (batch, heads, queries): (usize, usize, usize),
+    ) -> AttentionRoutineProblem {
+        let (kv_heads, head, value) = (kv.num_kv_heads(), query.shape()[4], kv.val_dim());
+        let (group, queries, visibility) =
+            layout
+                .dimension()
+                .read(heads / kv_heads, queries, scoring.visibility);
+        let start = PlainTensor::start_bytes;
+        let query_elem = query.elem();
+        let (key_alignment, value_alignment, key_start, value_start, key_elem, value_elem) =
+            match &kv.cache {
+                AttentionCache::Float { key, value } => (
+                    key.elem_alignment(),
+                    value.elem_alignment(),
+                    start(key),
+                    start(value),
+                    key.elem(),
+                    value.elem(),
+                ),
+                // The decoded lines lie as dense rows of the head dim, at the query's element.
+                AttentionCache::Packed(_) => (
+                    ElemAlignment::dense_rows(head),
+                    ElemAlignment::dense_rows(value),
+                    0,
+                    0,
+                    query_elem,
+                    query_elem,
+                ),
+            };
+        AttentionRoutineProblem {
+            batch,
+            num_kv_heads: kv_heads,
+            group,
+            seq_q: queries,
+            seq_kv: kv.seq_kv(),
+            head_dim: head,
+            val_dim: value,
+            visibility,
+            elements: AttentionOperands {
+                query: query_elem,
+                key: key_elem,
+                value: value_elem,
+                out: out_view.elem(),
+            },
+            elem_alignments: AttentionOperands {
+                query: query.elem_alignment(),
+                key: key_alignment,
+                value: value_alignment,
+                out: out_view.elem_alignment(),
+            },
+            start_bytes: AttentionOperands {
+                query: start(query),
+                key: key_start,
+                value: value_start,
+                out: start(out_view),
+            },
+            cache: kv.layout(),
+            queries: layout,
+            workspace: None,
         }
     }
 
@@ -864,9 +973,9 @@ impl AttentionTensors {
 
     /// The queries a sequence has, or, where they lie end to end, all of them.
     fn query_count(&self) -> usize {
-        match &self.query_runs {
-            Some(_) => self.out.shape()[0],
-            None => self.problem().seq_q,
+        match self.problem.queries {
+            QueryLayout::EndToEnd { total_count } => total_count,
+            QueryLayout::Dense { .. } => self.problem.seq_q,
         }
     }
 
@@ -1013,26 +1122,9 @@ impl AttentionTensors {
     }
 }
 
-/// Where the cubes sharing a box of queries leave their partials, in the sum's element
-/// ([`AttentionTensors::split_slots`]).
-pub struct AttentionSplitSlots {
-    /// Each query's unnormalized output in every slot, `[b, kv, g, q, splits, dv]`.
-    pub out: TensorHandle,
-    /// Each query's running max in every slot, `[b, kv, g, q, splits]`.
-    pub max: TensorHandle,
-    /// Each query's running sum of probabilities in every slot, beside the max.
-    pub sum: TensorHandle,
-}
-
-impl AttentionSplitSlots {
-    /// The outputs, the maxes and the sums, as a kernel's launch arguments.
-    pub fn to_args(&self) -> [TensorArg; 3] {
-        [&self.out, &self.max, &self.sum].map(|slot| slot.clone().binding().into_tensor_arg())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::kernels::test_support::attention_into;
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
@@ -1088,7 +1180,7 @@ mod tests {
             lengths: tensor(&[1], u32),
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
-        AttentionTensors::attention(&client, queries, kv, scoring).err()
+        attention_into(&client, queries, kv, scoring).err()
     }
 
     /// Packed buffers that disagree on their positions state no cache.
@@ -1163,14 +1255,16 @@ mod tests {
     ) -> Result<AttentionTensors, Decline> {
         let client: Client = cubecl::test_device().client();
         let f32 = f32::elem_type_native();
-        AttentionTensors::new(
-            &client,
-            zeros(query, f32),
-            zeros(&[1, 2, 4, 8], f32),
-            zeros(value, f32),
+        let queries = AttentionQueries::Dense {
+            query: zeros(query, f32),
             lengths,
-            AttentionScoring::standard(AttentionVisibility::Attended, 8),
-        )
+        };
+        let kv = KvSource::new(AttentionCache::Float {
+            key: zeros(&[1, 2, 4, 8], f32),
+            value: zeros(value, f32),
+        });
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
     const QUERY: [usize; 4] = [1, 4, 3, 8];
@@ -1251,7 +1345,7 @@ mod tests {
             value: zeros(&[2, 2, 4, 8], f32),
         });
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
-        AttentionTensors::attention(&client, queries, kv, scoring)
+        attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
     #[test]
@@ -1278,26 +1372,63 @@ mod tests {
         let ends = zeros(&[2], u32::elem_type_native());
         let tensors = attend_packed_queries(ends).expect("an attention");
 
-        let declined = tensors.with_logsumexp().err();
+        let declined = tensors
+            .with_logsumexp(zeros(&[2, 4, 2], f32::elem_type_native()))
+            .err();
 
         assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
     }
 
-    /// Kept counters fewer than the launch's twelve boxes, or not counters, are left for counters
-    /// of the launch's own.
+    /// A logsumexp is `[b, h, q]` in the sum's element.
     #[test]
-    fn arrivals_that_do_not_cover_the_boxes_are_left() {
-        let (u32, f32) = (u32::elem_type_native(), f32::elem_type_native());
-        for kept in [zeros(&[11], u32), zeros(&[12], f32)] {
+    fn a_logsumexp_of_the_wrong_shape_declines() {
+        let f32 = f32::elem_type_native();
+        for logsumexp in [
+            zeros(&[1, 4, 4], f32),
+            zeros(&[1, 4, 3], u32::elem_type_native()),
+        ] {
             let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
 
-            let arrivals = tensors.with_arrivals(Some(kept)).box_arrivals(1);
+            let declined = tensors.with_logsumexp(logsumexp).err();
 
-            assert_eq!(
-                (arrivals.shape().num_elements(), arrivals.elem()),
-                (12, u32)
-            );
+            assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
         }
+    }
+
+    /// An output is `[b, q, h, dv]` at the query's element.
+    #[test]
+    fn an_output_of_the_wrong_shape_declines() {
+        let client: Client = cubecl::test_device().client();
+        let f32 = f32::elem_type_native();
+        for out in [
+            zeros(&[1, 4, 3, 8], f32),
+            zeros(&[1, 3, 4, 8], u32::elem_type_native()),
+        ] {
+            let declined = AttentionTensors::new(
+                &client,
+                zeros(&QUERY, f32),
+                zeros(&VALUE, f32),
+                zeros(&VALUE, f32),
+                one_length(),
+                AttentionScoring::standard(AttentionVisibility::Attended, 8),
+                out,
+            )
+            .err();
+
+            assert_eq!(declined, Some(ATTENTION_OUTPUT_UNWRITTEN));
+        }
+    }
+
+    /// Lengths are one `u32` a sequence, or one for every sequence.
+    #[test]
+    fn a_lengths_tensor_not_one_per_sequence_declines() {
+        let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+
+        let declined = tensors
+            .with_lengths(zeros(&[2], u32::elem_type_native()))
+            .err();
+
+        assert_eq!(declined, Some(ATTENTION_LENGTHS_UNREAD));
     }
 
     /// A cache's scale is one `f32`.
@@ -1319,7 +1450,7 @@ mod tests {
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
 
-        let declined = AttentionTensors::attention(&client, queries, kv, scoring).err();
+        let declined = attention_into(&client, queries, kv, scoring).err();
 
         assert_eq!(declined, Some(CACHE_SCALE_UNREAD));
     }
@@ -1360,7 +1491,7 @@ mod tests {
             lengths: one_length(),
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
-        AttentionTensors::attention(&client, queries, kv, scoring)
+        attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
     fn declined_packed(cache: PackedAttentionCache) -> Option<Decline> {
@@ -1429,7 +1560,7 @@ mod tests {
         let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 16);
 
-        let declined = AttentionTensors::attention(&client, queries, kv, scoring).err();
+        let declined = attention_into(&client, queries, kv, scoring).err();
 
         assert_eq!(declined, Some(ATTENTION_QUERIES_UNREAD));
     }
@@ -1439,7 +1570,9 @@ mod tests {
         let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
         let tensors = attend_over(kv).expect("an attention");
 
-        let declined = tensors.with_logsumexp().err();
+        let declined = tensors
+            .with_logsumexp(zeros(&[1, 4, 3], f32::elem_type_native()))
+            .err();
 
         assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
     }
@@ -1455,8 +1588,12 @@ mod tests {
             lengths: one_length(),
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        // An output of as many values, viewed over one: the queries decline before it is read.
+        let out = zeros(&[1], f32::elem_type_native())
+            .viewed(Metadata::new([1, 1 << 27, 4, 8], [0, 0, 0, 0]));
 
-        let declined = AttentionTensors::attention(&client, queries, float_kv(), scoring).err();
+        let declined =
+            AttentionTensors::attention(&client, queries, float_kv(), scoring, out).err();
 
         assert_eq!(declined, Some(ATTENTION_QUERIES_UNCOUNTED));
     }
@@ -1500,46 +1637,26 @@ mod tests {
         assert_eq!(attend_over(kv).err(), Some(KEY_BLOCKS_UNPLACED));
     }
 
-    /// What `lengths` holds.
-    fn lengths_of(lengths: &PlainTensor) -> Vec<u32> {
-        let client: Client = cubecl::test_device().client();
-        let bytes =
-            client.read_one_unchecked_tensor(lengths.binding().clone().into_copy_descriptor(4));
-        u32::from_bytes(&bytes).to_vec()
-    }
-
-    /// One query of one sequence, attending the keys `lengths` says of the four its cache holds,
-    /// keyed at a depth of four.
-    fn decode_at_depth_four(lengths: PlainTensor) -> AttentionTuneInputs {
+    /// A source listing blocks of keys is keyed as the pages of one block each the routines read,
+    /// not as the cache it lists them from.
+    #[test]
+    fn listed_blocks_are_keyed_as_the_pages_read() {
         let client: Client = cubecl::test_device().client();
         let f32 = f32::elem_type_native();
-        AttentionTuneInputs::new(
-            &client,
-            zeros(&[1, 4, 1, 8], f32),
-            zeros(&[1, 2, 4, 8], f32),
-            zeros(&VALUE, f32),
-            None,
-            lengths,
-            4,
-            None,
-            AttentionScoring::standard(AttentionVisibility::Attended, 8),
-        )
-        .expect("a float attention of an even group")
-    }
+        let block = NonZeroUsize::new(4).expect("a block holds a position");
+        let kv = KvSource::new(AttentionCache::Float {
+            key: zeros(&[1, 2, 32, 8], f32),
+            value: zeros(&[1, 2, 32, 8], f32),
+        })
+        .indexed(PlainTensor::from_u32s(&client, &[1, 3], &[5, 0, 6]), block);
+        let queries = AttentionQueries::Dense {
+            query: zeros(&[1, 4, 1, 8], f32),
+            lengths: PlainTensor::from_u32s(&client, &[1], &[12]),
+        };
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let (tensors, _) = attention_into(&client, queries, kv, scoring)
+            .expect("listed blocks within a page, attended whole");
 
-    #[test]
-    fn a_race_attends_its_depth() {
-        let raced = decode_at_depth_four(one_length()).raced_at_depth();
-
-        assert_eq!(lengths_of(&raced.tensors.lengths), [4]);
-    }
-
-    #[test]
-    fn a_race_leaves_the_calls_lengths() {
-        let client: Client = cubecl::test_device().client();
-        let lengths = PlainTensor::from_u32s(&client, &[1], &[0]);
-        let _raced = decode_at_depth_four(lengths.clone()).raced_at_depth();
-
-        assert_eq!(lengths_of(&lengths), [0]);
+        assert_eq!(tensors.key(12).page_size, Some(4));
     }
 }

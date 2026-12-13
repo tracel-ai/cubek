@@ -1,7 +1,7 @@
 use core::num::NonZeroUsize;
 use cubecl::tile::{
     Dimension, Levels, Partitioning, Space,
-    space::{ComputeScope, Coverage, PlaneOrder, UnitCube},
+    space::{ComputeScope, Coverage, UnitCube},
 };
 use cubek_microkernel::attention::{B, G, KV, Q, S};
 
@@ -15,10 +15,8 @@ use cubek_microkernel::attention::{B, G, KV, Q, S};
 /// Over a cache of pages, the walk takes a page at a time, the steps inside it, and cubes sharing
 /// a box take the pages in turns.
 ///
-/// Or, for a routine whose planes share nothing, a plane of the launch for every box of queries
-/// and heads, the launch grouping its planes in cubes as an order says
-/// ([`over_planes`](Self::over_planes)); and for one whose units share nothing, a unit of the
-/// launch for every box ([`over_units`](Self::over_units)).
+/// Or, for a routine whose units share nothing, a unit of the launch for every box
+/// ([`over_units`](Self::over_units)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttentionPartitioning {
     partitioning: Partitioning,
@@ -190,15 +188,6 @@ impl AttentionPartitioning {
         Self::spanning_launch(space, levels, ComputeScope::Unit, units)
     }
 
-    /// `space`, every dimension of the problem, partitioned with `inside` a plane's box, every box
-    /// of queries and heads a plane of the launch's, one batch and key head each, the planes taking
-    /// them in `order`. A cube's box is the planes it holds, laid along the queries.
-    pub fn over_planes(space: Space, inside: Levels, order: PlaneOrder) -> Self {
-        let planes = order.planes_per_cube();
-        let levels = inside.launch_planes(&[Q, G, B, KV], order);
-        Self::spanning_launch(space, levels, ComputeScope::Plane, planes)
-    }
-
     /// `space` partitioned by `levels`, whose outermost hands every box of queries and heads to an
     /// instance of `scope` of the launch, `per_cube` of them a cube. A cube's box is its
     /// instances' laid along the queries.
@@ -302,8 +291,8 @@ impl AttentionPartitioning {
         boxes(Q) * boxes(G)
     }
 
-    /// The partitioning a kernel compiles against: every extent a launch varies — the batches, the
-    /// key heads, the queries and the keys — left to the launch, and the group and the dims a row
+    /// The partitioning a kernel compiles against: every extent a launch varies (the batches, the
+    /// key heads, the queries and the keys) left to the launch, and the group and the dims a row
     /// spans compiled in, which a row's registers and fragments are sized by.
     pub fn kernel(&self) -> Partitioning {
         Partitioning::new(

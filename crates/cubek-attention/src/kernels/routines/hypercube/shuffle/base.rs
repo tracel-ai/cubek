@@ -1,7 +1,7 @@
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors,
-    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
+    AttentionPartitioning, AttentionRoutineProblem, AttentionTensors, HypercubeMerge,
+    PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryLayout, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -42,8 +42,6 @@ pub struct HypercubeShuffleAttentionRoutine<M> {
 /// kernel it launches.
 pub trait HypercubeShuffleMerge: core::fmt::Debug + Copy + Eq + core::hash::Hash {
     const MERGE: HypercubeMerge;
-    /// What a report calls the routine, in kebab-case.
-    const NAME: &'static str;
 }
 
 /// What a hypercube shuffle's kernel takes alike whether it reads its keys and values as tiles or
@@ -82,7 +80,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
         shape: HypercubeMergeShape,
-        slots: &AttentionSplitSlots,
+        slots: [TensorArg; 3],
     ) -> (Self, AttentionCacheBinding) {
         let problem = tensors.problem();
         let launch = Self {
@@ -94,7 +92,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             query: binding.query,
             mask: binding.mask,
             lengths: binding.lengths,
-            slots: slots.to_args(),
+            slots,
             query_count: problem.seq_q as u32,
             key_count: problem.seq_kv as u32,
             scale: tensors.scale(),
@@ -111,13 +109,13 @@ impl<'a> HypercubeShuffleLaunch<'a> {
 pub type HypercubeShuffleAttentionRoutineBlueprint =
     AttentionBlueprint<HypercubeAttentionMicrokernel, StageStorage>;
 
+/// The settings of either hypercube shuffle: they differ only in where the partials meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HypercubeShuffleAttentionRoutineSettings<M> {
+pub struct HypercubeShuffleAttentionRoutineSettings {
     pub microkernel: HypercubeAttentionMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
-    /// distributes it whatever the keys ([`AttentionPartitioning::new`]).
+    /// distributes it whatever the keys.
     pub cubes_along_keys: NonZeroUsize,
-    pub merge: PhantomData<M>,
 }
 
 impl<M> HypercubeShuffleAttentionRoutine<M> {
@@ -132,24 +130,21 @@ impl<M> Default for HypercubeShuffleAttentionRoutine<M> {
     }
 }
 
-impl<M> HypercubeShuffleAttentionRoutineSettings<M> {
+impl HypercubeShuffleAttentionRoutineSettings {
     /// The plane shuffle's default on thirty-two cubes a box: a decode step's group of four over a
     /// cache of thousands of keys, on a device of a few dozen cores.
     pub const DEFAULT: Self = Self {
         microkernel: HypercubeAttentionMicrokernelSettings::SHUFFLE,
         cubes_along_keys: NonZeroUsize::new(32).unwrap(),
-        merge: PhantomData,
     };
 }
 
-impl<M: HypercubeShuffleMerge> core::fmt::Display for HypercubeShuffleAttentionRoutineSettings<M> {
+impl core::fmt::Display for HypercubeShuffleAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} {} cubes_along_keys={}",
-            M::NAME,
-            self.microkernel,
-            self.cubes_along_keys
+            "{} cubes_along_keys={}",
+            self.microkernel, self.cubes_along_keys
         )
     }
 }
@@ -157,7 +152,7 @@ impl<M: HypercubeShuffleMerge> core::fmt::Display for HypercubeShuffleAttentionR
 impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     type Problem = AttentionRoutineProblem;
     type Microkernel = HypercubeAttentionMicrokernel;
-    type Settings = HypercubeShuffleAttentionRoutineSettings<M>;
+    type Settings = HypercubeShuffleAttentionRoutineSettings;
     type Blueprint = HypercubeShuffleAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
@@ -188,7 +183,6 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                     .map(move |microkernel| Self::Settings {
                         microkernel,
                         cubes_along_keys: count(cubes),
-                        ..lead
                     })
             })
             .collect();
@@ -275,7 +269,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         M::MERGE.admits(hw)?;
@@ -318,8 +312,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
 
 impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
     /// How `blueprint` lays out the slots its cubes leave for `problem`, as its merge reads them.
-    pub(crate) fn merge_shape(
-        &self,
+    pub(crate) fn slots_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
     ) -> HypercubeMergeShape {

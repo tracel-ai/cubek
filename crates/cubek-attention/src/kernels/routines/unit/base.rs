@@ -1,7 +1,8 @@
 use super::kernel::unit_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PACKED_QUERIES_UNREAD,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+    PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -43,11 +44,7 @@ impl UnitAttentionRoutineSettings {
 
 impl core::fmt::Display for UnitAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "unit-attention {} planes={}",
-            self.microkernel, self.planes
-        )
+        write!(f, "{} planes={}", self.microkernel, self.planes)
     }
 }
 
@@ -88,7 +85,7 @@ impl Routine for UnitAttentionRoutine {
     }
 
     /// Its units' steps: each unit reads its rows of the query once a step, and every key and
-    /// value of the walk, straight from global memory — each unit of the cube reading them again —
+    /// value of the walk, straight from global memory (each unit of the cube reading them again),
     /// and writes its rows once. Then its microkernel, for the work.
     fn estimate(
         problem: &AttentionRoutineProblem,
@@ -135,7 +132,7 @@ impl Routine for UnitAttentionRoutine {
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let microkernel =
@@ -167,12 +164,12 @@ impl Routine for UnitAttentionRoutine {
 
 impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of

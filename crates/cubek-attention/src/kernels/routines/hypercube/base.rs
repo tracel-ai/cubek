@@ -1,31 +1,6 @@
-use crate::kernels::{
-    AttentionKernel, AttentionLaunch, AttentionTensors, DirectAttention,
-    HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
-    HypercubeShufflePartialAttentionRoutine, SplitKeysAttention,
-};
-use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_std::Hardware;
-use serde::{Deserialize, Serialize};
-
-/// What a pin of the hypercube names, at its lead setting, at any query length: a box's keys cut
-/// across cubes. A routine whose last cube of a box merges it, or a partial routine merged by a
-/// second launch, the split-keys merge ([`SplitKeysAttention`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum HypercubeAttentionKernel {
-    /// [`HypercubeLastArrivalShuffleAttentionRoutine`]: each cube's planes shuffling their part
-    /// of its run, over a float cache or a packed one decoded as it is read, the last cube of a
-    /// box merging it.
-    LastArrivalShuffle,
-    /// [`HypercubeShufflePartialAttentionRoutine`]: the same cubes, each leaving its partial in
-    /// its slot, then the split-keys merge.
-    SecondLaunchShuffle,
-    /// [`HypercubeFragmentPartialAttentionRoutine`], over a float cache: each cube staging its run
-    /// for plane fragments on a square matrix instruction and leaving its partial in its slot,
-    /// then the split-keys merge.
-    SecondLaunchFragment,
-}
 
 /// How the slots of a box are merged into its queries of the output, by
 /// [`plane_split_keys_merge_microkernel()`](fn@cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkernel)
@@ -38,8 +13,8 @@ pub enum HypercubeMerge {
     LastArrival,
     /// By a second launch, the split-keys merge
     /// ([`PlaneSplitKeysMergeRoutine`](crate::kernels::PlaneSplitKeysMergeRoutine)), one plane a
-    /// query of a head: every query is merged at once, and no cube counts itself in anywhere. The routine
-    /// leaves its partials, and a strategy launches the merge after it.
+    /// query of a head: every query is merged at once, and no cube counts itself in anywhere. The
+    /// routine leaves its partials, and the prepared launches run the merge after it.
     SecondLaunch,
 }
 
@@ -49,64 +24,6 @@ pub const HYPERCUBE_CUBES_UNMET: Decline = Decline::Unserved {
     why: "merging on the last arrival needs a device where one cube's stores reach another \
               within a launch",
 };
-
-impl HypercubeAttentionKernel {
-    /// Every hypercube pin, in declaration order.
-    pub fn all() -> Vec<Self> {
-        vec![
-            Self::LastArrivalShuffle,
-            Self::SecondLaunchShuffle,
-            Self::SecondLaunchFragment,
-        ]
-    }
-
-    /// What a rule that named this pin runs where it declines on geometry the rules cannot
-    /// see: the shuffle merged by a second launch after the one merged on the last arrival, which
-    /// declines where one cube's stores do not reach another within a launch, and the unit routine
-    /// after any other.
-    pub fn instead_by_rule(&self) -> AttentionKernel {
-        match self {
-            Self::LastArrivalShuffle => AttentionKernel::Hypercube(Self::SecondLaunchShuffle),
-            Self::SecondLaunchShuffle | Self::SecondLaunchFragment => AttentionKernel::Unit,
-        }
-    }
-
-    /// What a report calls this pin, in kebab-case.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::LastArrivalShuffle => "hypercube-last-arrival-shuffle-attention",
-            Self::SecondLaunchShuffle => "hypercube-second-launch-shuffle-attention",
-            Self::SecondLaunchFragment => "hypercube-second-launch-fragment-attention",
-        }
-    }
-
-    /// This pin's lead on `tensors` ([`AttentionLaunch::launch_lead_on`]): its routine's, or its
-    /// partial routine's merged by a second launch.
-    ///
-    /// # Errors
-    ///
-    /// Why it declines this problem on this device.
-    pub fn launch_lead_on(
-        &self,
-        hw: &Hardware,
-        tensors: AttentionTensors,
-    ) -> Result<TensorHandle, Decline> {
-        match self {
-            Self::LastArrivalShuffle => {
-                DirectAttention(HypercubeLastArrivalShuffleAttentionRoutine::new())
-                    .launch_lead_on(hw, tensors)
-            }
-            Self::SecondLaunchShuffle => SplitKeysAttention {
-                partial: HypercubeShufflePartialAttentionRoutine::new(),
-            }
-            .launch_lead_on(hw, tensors),
-            Self::SecondLaunchFragment => SplitKeysAttention {
-                partial: HypercubeFragmentPartialAttentionRoutine,
-            }
-            .launch_lead_on(hw, tensors),
-        }
-    }
-}
 
 impl HypercubeMerge {
     /// Whether `hw` can merge this way.

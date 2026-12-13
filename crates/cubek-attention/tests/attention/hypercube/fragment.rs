@@ -1,7 +1,7 @@
 //! The hypercube of plane fragments: each box's keys cut across its cubes, the split-keys merge
 //! launched after it merging the partials they leave.
 
-use cubek_attention::kernels::HypercubeFragmentPartialAttentionRoutine;
+use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
@@ -11,7 +11,7 @@ use crate::attention::{
 /// The routine's lead, merged, on every prompt case.
 #[test]
 fn the_hypercube_fragment_routine_matches_the_host() {
-    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
     forward.check(forward.at_its_lead(&PROMPTS));
 }
 
@@ -19,7 +19,7 @@ fn the_hypercube_fragment_routine_matches_the_host() {
 /// partial it leaves are each a different kernel.
 #[test]
 fn every_hypercube_fragment_setting_matches_the_host_at_a_head_dim_of_128() {
-    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
     forward.check(forward.at_every_setting(&[PROMPT_WIDE]));
 }
 
@@ -30,11 +30,11 @@ fn every_hypercube_fragment_setting_matches_the_host_at_a_head_dim_of_128() {
 /// The cubes a box splits over change the merge, not the score, so one count stands for them.
 #[test]
 fn every_hypercube_fragment_microkernel_reads_every_fp8_cache() {
-    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
-    let eight_cubes = forward
-        .settings()
-        .into_iter()
-        .filter(|settings| settings.cubes_along_keys.get() == 8);
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let eight_cubes = forward.settings().into_iter().filter(|settings| {
+        matches!(settings, AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                if settings.cubes_along_keys.get() == 8)
+    });
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_FP8));
 }
 
@@ -44,11 +44,11 @@ fn every_hypercube_fragment_microkernel_reads_every_fp8_cache() {
 /// probabilities' scale, which merge as any other pair.
 #[test]
 fn every_hypercube_fragment_microkernel_keeps_the_weight_beside_an_fp8_sink() {
-    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
-    let eight_cubes = forward
-        .settings()
-        .into_iter()
-        .filter(|settings| settings.cubes_along_keys.get() == 8);
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let eight_cubes = forward.settings().into_iter().filter(|settings| {
+        matches!(settings, AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                if settings.cubes_along_keys.get() == 8)
+    });
     forward.check(forward.at(eight_cubes, &[PROMPT_SUNK_FP8]));
 }
 
@@ -57,10 +57,10 @@ fn every_hypercube_fragment_microkernel_keeps_the_weight_beside_an_fp8_sink() {
 /// max and sum under none, so the merge reads them as any other.
 #[test]
 fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
-    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
-    let eight_cubes = forward
-        .settings()
-        .into_iter()
-        .filter(|settings| settings.cubes_along_keys.get() == 8);
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let eight_cubes = forward.settings().into_iter().filter(|settings| {
+        matches!(settings, AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                if settings.cubes_along_keys.get() == 8)
+    });
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PER_TENSOR));
 }

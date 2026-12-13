@@ -9,15 +9,16 @@ use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
+use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
-use cubek_attention::kernels::{
-    AttentionCache, AttentionLaunch, AttentionQueries, AttentionScoring, AttentionTensors,
-    CacheScales, DirectAttention, KvSource, ScoreScale, SplitKeysAttention,
+use cubek_attention::{
+    Attention, AttentionCache, AttentionCandidate, AttentionKernel, AttentionQueries,
+    AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
+    AttentionWorkspace, CacheScales, KvSource, ScoreScale,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_std::routine::Routine;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
@@ -454,9 +455,10 @@ impl AttentionCase {
         ]
     }
 
-    /// The case's tensors on `client`, asking for each query's logsumexp, its cache under its
-    /// scales and the scores under its mask where it has them, the mask stored as `u32` cells.
-    fn tensors(&self, client: &Client) -> AttentionTensors {
+    /// The case's tensors on `client`, writing each query's logsumexp, its cache under its scales
+    /// and the scores under its mask where it has them, the mask stored as `u32` cells; and the
+    /// output and logsumexp they write into.
+    fn tensors(&self, client: &Client) -> (AttentionTensors, TensorHandle, TensorHandle) {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
@@ -503,6 +505,16 @@ impl AttentionCase {
             }
             None => source,
         };
+        let (out_handle, out) = PlainTensor::empty_contiguous(
+            client,
+            shape![self.batch, self.seq_q, self.heads, self.val_dim],
+            f16::elem_type_native(),
+        );
+        let (logsumexp_handle, logsumexp) = PlainTensor::empty_contiguous(
+            client,
+            shape![self.batch, self.heads, self.seq_q],
+            f32::elem_type_native(),
+        );
         let tensors = AttentionTensors::attention(
             client,
             AttentionQueries::Dense { query, lengths },
@@ -511,11 +523,12 @@ impl AttentionCase {
                 visibility: self.visibility,
                 scale: ScoreScale::Custom(self.scale() as f32),
             },
+            out,
         )
         .expect("the case's tensors are verified")
-        .with_logsumexp()
+        .with_logsumexp(logsumexp)
         .expect("a float cache's attention writes its logsumexp");
-        match self.hidden {
+        let tensors = match self.hidden {
             Some(hidden) => {
                 let (batch, heads, queries, keys) =
                     (self.batch, self.heads, self.seq_q, self.seq_kv);
@@ -538,100 +551,92 @@ impl AttentionCase {
                     .expect("the mask is a cell a score")
             }
             None => tensors,
-        }
+        };
+        (tensors, out_handle, logsumexp_handle)
     }
 }
 
-/// A routine at one of its settings on one case.
+/// A kernel run as a strategy says on one case.
 #[derive(Clone)]
-pub(crate) struct ForwardCase<S> {
-    pub settings: S,
+pub(crate) struct ForwardCase {
+    pub strategy: AttentionStrategy,
     pub case: AttentionCase,
 }
 
-impl<S: core::fmt::Display> Debug for ForwardCase<S> {
+impl Debug for ForwardCase {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {:?}", self.settings, self.case)
-    }
-}
-
-/// The settings of the routine `L` launches at.
-type SettingsOf<L> = <<L as AttentionLaunch>::Routine as Routine>::Settings;
-
-/// An attention against the host's forward.
-pub(crate) struct Forward<L> {
-    launched: L,
-    hw: Hardware,
-}
-
-impl<R> Forward<DirectAttention<R>> {
-    /// `routine`, which writes the attention, launched alone.
-    pub(crate) fn new(routine: R) -> Self {
-        Self::of(DirectAttention(routine))
-    }
-}
-
-impl<R> Forward<SplitKeysAttention<R>> {
-    /// The partial routine `partial`, then the split-keys merge.
-    pub(crate) fn split_keys(partial: R) -> Self {
-        Self::of(SplitKeysAttention { partial })
-    }
-}
-
-impl<L> Forward<L> {
-    fn of(launched: L) -> Self {
-        Self {
-            launched,
-            hw: Hardware::from_client(&cubecl::test_device().client()),
+        match self.strategy {
+            AttentionStrategy::Specific(kernel) => write!(f, "{kernel}@lead {:?}", self.case),
+            AttentionStrategy::Configured(settings) => write!(f, "{settings} {:?}", self.case),
+            AttentionStrategy::Heuristic => write!(f, "heuristic {:?}", self.case),
         }
     }
 }
 
-impl<L: AttentionLaunch> Forward<L> {
-    /// The routine's lead, the first setting it lists on the test device, on each of `cases`;
-    /// none where the device lists none.
-    pub(crate) fn at_its_lead(&self, cases: &[AttentionCase]) -> Vec<ForwardCase<SettingsOf<L>>> {
-        self.at(L::Routine::settings(&self.hw).into_iter().take(1), cases)
+/// An attention kernel against the host's forward.
+pub(crate) struct Forward {
+    kernel: AttentionKernel,
+    hw: Hardware,
+}
+
+impl Forward {
+    /// `kernel`, against the host.
+    pub(crate) fn new(kernel: AttentionKernel) -> Self {
+        Self {
+            kernel,
+            hw: Hardware::from_client(&cubecl::test_device().client()),
+        }
     }
 
-    /// Every setting the routine lists on the test device, on each of `cases`.
-    pub(crate) fn at_every_setting(
-        &self,
-        cases: &[AttentionCase],
-    ) -> Vec<ForwardCase<SettingsOf<L>>> {
-        self.at(L::Routine::settings(&self.hw), cases)
+    /// The kernel at its lead on each of `cases`.
+    pub(crate) fn at_its_lead(&self, cases: &[AttentionCase]) -> Vec<ForwardCase> {
+        let strategy = AttentionStrategy::Specific(self.kernel);
+        cases
+            .iter()
+            .map(|&case| ForwardCase { strategy, case })
+            .collect()
+    }
+
+    /// Every setting the kernel lists on the test device, on each of `cases`.
+    pub(crate) fn at_every_setting(&self, cases: &[AttentionCase]) -> Vec<ForwardCase> {
+        self.at(self.settings(), cases)
     }
 
     /// Each of `settings` on each of `cases`.
     pub(crate) fn at(
         &self,
-        settings: impl IntoIterator<Item = SettingsOf<L>>,
+        settings: impl IntoIterator<Item = impl Into<AttentionRoutineSettings>>,
         cases: &[AttentionCase],
-    ) -> Vec<ForwardCase<SettingsOf<L>>> {
+    ) -> Vec<ForwardCase> {
         settings
             .into_iter()
             .flat_map(|settings| {
-                cases.iter().map(move |&case| ForwardCase {
-                    settings: settings.clone(),
-                    case,
-                })
+                let strategy = AttentionStrategy::Configured(settings.into());
+                cases
+                    .iter()
+                    .map(move |&case| ForwardCase { strategy, case })
             })
             .collect()
     }
 
-    /// The settings the routine lists on the test device.
-    pub(crate) fn settings(&self) -> Vec<SettingsOf<L>> {
-        L::Routine::settings(&self.hw)
+    /// The settings the kernel lists on the test device, its lead first.
+    pub(crate) fn settings(&self) -> Vec<AttentionRoutineSettings> {
+        AttentionCandidate::list(&self.hw)
+            .into_iter()
+            .map(|candidate| *candidate.settings())
+            .filter(|settings| settings.kernel() == self.kernel)
+            .collect()
     }
 }
 
-impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
-    type Case = ForwardCase<SettingsOf<L>>;
+impl ScopeChecker for Forward {
+    type Case = ForwardCase;
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        let tensors = case.case.tensors(client);
-        let logsumexp = tensors.logsumexp().expect("asked for");
-        let out = self.launched.launch_on(&self.hw, tensors, &case.settings)?;
+        let (tensors, out, logsumexp) = case.case.tensors(client);
+        let attention = Attention::new(case.strategy);
+        let workspace = AttentionWorkspace::allocate(client, attention.workspace_bytes(&tensors));
+        attention.execute(&tensors.with_workspace(workspace))?;
         Ok(vec![
             Written {
                 name: "out",

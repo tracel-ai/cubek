@@ -1,57 +1,78 @@
 //! Attention: `out = softmax(query · keyᵀ · scale) · value` over a float or a packed cache, at
 //! any number of query positions.
 //!
-//! [`select`] picks how a call runs; the routines in `routines`, one folder per scope, are what
-//! runs, each one kernel. A routine writes the output `[b, q, h, dv]`, a token's heads adjacent,
-//! so the caller merges them with a reshape. A partial routine writes only the partials of each
-//! run of the keys ([`PartialAttentionRoutine`]), and the split-keys merge after it the output
-//! ([`SplitKeysAttention`]).
+//! The executor runs a call under a strategy; the routines in `routines`, one folder per scope,
+//! are what runs, each one kernel. A routine writes the output `[b, q, h, dv]` at the caller's
+//! strides. A partial routine writes only the partials of each run of the keys
+//! ([`PartialAttentionRoutine`]), and the split-keys merge after it the output.
 //!
-//! cubek measures nothing. A caller that does races every setting of the routines it lists
-//! ([`AttentionRoutineCandidate`]) on a call's [`AttentionTuneInputs`], keyed by [`AttentionKey`],
-//! and hands [`select`] the plan of the measured choice.
-
-pub mod plan;
-pub mod select;
+//! cubek measures nothing. A caller that does races every candidate it lists
+//! ([`AttentionCandidate`]) on a call's tensors, keyed by [`AttentionKey`], and runs the measured
+//! choice as a configured strategy.
 
 mod binding;
 mod blueprint;
 mod candidate;
 mod conversion;
+mod estimate;
+mod executor;
+mod kernel;
 mod key;
 mod kv_source;
-mod launch;
 mod packed;
 mod partitioning;
+mod prepared;
+mod preparer;
 mod problem;
 mod queries;
-mod routine_prepared;
+mod race;
+mod routine;
 mod routines;
 mod scoring;
-mod split_keys;
+mod settings;
 mod tensors;
-mod tune_inputs;
+mod workspace;
 
-pub use binding::*;
-pub use blueprint::*;
 pub use candidate::*;
+pub use estimate::*;
+pub use executor::PACKED_PIN_UNREAD;
+pub use kernel::*;
 pub use key::*;
 pub use kv_source::*;
-pub use launch::*;
 pub use packed::*;
-pub use partitioning::*;
+pub use partitioning::QueryOrder;
+pub use prepared::AttentionPrepared;
 pub use problem::*;
 pub use queries::*;
-pub use routine_prepared::*;
-pub use routines::*;
+pub use race::*;
+pub use routines::{
+    CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings, HYPERCUBE_CUBES_UNMET,
+    HypercubeFragmentPartialAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+    HypercubeStreamFragmentAttentionRoutineSettings, STAGED_FIXUP_UNREAD, STAGED_PACKED_TRANSPOSED,
+    UnitAttentionRoutineSettings,
+};
 pub use scoring::*;
-pub use split_keys::*;
+pub use settings::*;
 pub use tensors::*;
-pub use tune_inputs::*;
+pub use workspace::{
+    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionWorkspace,
+    AttentionWorkspaceBytes,
+};
+
+pub(crate) use binding::*;
+pub(crate) use blueprint::*;
+pub(crate) use executor::AttentionExecutor;
+pub(crate) use partitioning::*;
+pub(crate) use prepared::{AttentionPreparedBlueprint, PreparedQueryRead, PreparedSplitKeys};
+pub(crate) use preparer::*;
+pub(crate) use routine::*;
+pub(crate) use routines::*;
+pub(crate) use workspace::{
+    ATTENTION_WORKSPACE_FITS, AttentionPartialSlots, AttentionWorkspaceArgs,
+    AttentionWorkspaceSlots,
+};
 
 pub use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
-
-pub use select::{AttentionKernel, AttentionKernelHeuristic, AttentionOpStrategy};
 
 #[cfg(test)]
 mod test_support;

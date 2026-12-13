@@ -1,5 +1,5 @@
 use super::kernel::plane_split_keys_merge_kernel;
-use crate::kernels::{AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors};
+use crate::kernels::{AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs};
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
@@ -16,8 +16,8 @@ use cubek_std::routine::LaunchSettings;
 /// ([`PartialAttentionRoutine`](crate::kernels::PartialAttentionRoutine)) into the output, and
 /// into its logsumexp where the tensors ask for it.
 ///
-/// Every query is merged at once, and no cube waits on another. What a strategy launches after the
-/// partial routine ([`SplitKeysAttention`](crate::kernels::SplitKeysAttention)).
+/// Every query is merged at once, and no cube waits on another. What a prepared attention launches
+/// after the partial routine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneSplitKeysMergeRoutine;
 
@@ -114,14 +114,19 @@ impl PlaneSplitKeysMergeRoutine {
         }
     }
 
-    /// Every query's `slots` merged into `tensors`' output, and into its logsumexp where the
-    /// tensors ask for it.
+    /// Every query's partials in `args` merged into `tensors`' output, and into its logsumexp
+    /// where the tensors ask for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where `args` hold no partial.
     pub fn dispatch(
         &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: PlaneSplitKeysMergeBlueprint,
-        slots: AttentionSplitSlots,
-    ) {
+    ) -> Result<(), Decline> {
+        let [slot_out, slot_max, slot_sum] = args.partial_args()?;
         // SAFETY: a plane for every query, `(q, kv · group + g, b)`, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
         unsafe {
@@ -132,12 +137,13 @@ impl PlaneSplitKeysMergeRoutine {
                 blueprint.slot_width,
                 tensors.out_arg(),
                 tensors.logsumexp_arg().into(),
-                slots.out.binding().into_tensor_arg(),
-                slots.max.binding().into_tensor_arg(),
-                slots.sum.binding().into_tensor_arg(),
+                slot_out,
+                slot_max,
+                slot_sum,
                 blueprint.merge,
                 tensors.problem().work_item().written_elements(),
             );
         }
+        Ok(())
     }
 }

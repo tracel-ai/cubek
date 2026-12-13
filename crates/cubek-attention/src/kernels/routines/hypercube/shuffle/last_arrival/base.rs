@@ -2,15 +2,16 @@ use super::kernel::{
     hypercube_attention_arrival_kernel, hypercube_attention_arrival_packed_kernel,
 };
 use crate::kernels::{
-    AttentionCacheBinding, AttentionRoutine, AttentionTensors, HypercubeMerge,
+    AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
     HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
+use cubecl::prelude::BufferArg;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{StageStorage, TileTensorLaunch};
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_std::routine::Grid;
-use cubek_std::tensor::PlainTensor;
 
 /// The hypercube shuffle merged in its own launch: every cube counts itself in at its box, and
 /// the last to arrive merges the box's slots into the output ([`HypercubeMerge::LastArrival`]).
@@ -24,27 +25,39 @@ pub struct HypercubeLastArrivalShuffle;
 
 impl HypercubeShuffleMerge for HypercubeLastArrivalShuffle {
     const MERGE: HypercubeMerge = HypercubeMerge::LastArrival;
-    const NAME: &'static str = "hypercube-last-arrival-shuffle-attention";
 }
 
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeLastArrivalShuffleAttentionRoutine
 {
+    /// A slot for each cube sharing a box, for every query, and a counter for every box of the
+    /// cube's queries.
+    fn workspace_slots(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+    ) -> AttentionWorkspaceSlots {
+        AttentionWorkspaceSlots::arriving(
+            problem,
+            Self::slots_shape(problem, blueprint).slots.splits,
+            blueprint.microkernel.cube.seq_q(),
+        )
+    }
+
     /// Every cube leaving its partial in its slot and counting itself in at its box, the last of a
     /// box's cubes merging the box. The keys and values are tiles, or a packed cache decoded as
-    /// the planes read it. The slots and the counters are allocated before the launch.
+    /// the planes read it.
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: HypercubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
-        let shape = self.merge_shape(&tensors.problem(), &blueprint);
-        let slots = tensors.split_slots(shape.slots.splits);
-        let arrivals = tensors.box_arrivals(blueprint.microkernel.cube.seq_q());
+        let slots = args.partial_args()?;
+        let arrivals = args.arrival_arg()?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let shape = Self::slots_shape(tensors.problem(), &blueprint);
         let (launch, cache) =
-            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, &slots);
+            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
         match cache {
             AttentionCacheBinding::Tiles { key, value } => {
                 arrive_over_tiles(tensors, launch, key, value, arrivals)
@@ -63,7 +76,7 @@ fn arrive_over_tiles(
     launch: HypercubeShuffleLaunch,
     key: TileTensorLaunch,
     value: TileTensorLaunch,
-    arrivals: PlainTensor,
+    arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
     // SAFETY: the query, keys and values are bound through the launcher, which masks the reads of a
@@ -88,7 +101,7 @@ fn arrive_over_tiles(
             slot_out,
             slot_max,
             slot_sum,
-            arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
+            arrivals,
             launch.mask.into(),
             launch.lengths,
             launch.query_count,
@@ -109,7 +122,7 @@ fn arrive_over_packed(
     tensors: &AttentionTensors,
     launch: HypercubeShuffleLaunch,
     cache: PackedCacheBinding,
-    arrivals: PlainTensor,
+    arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
     // SAFETY: as the tiles' launch; a field indexes its codebook, which holds an entry for every
@@ -128,7 +141,7 @@ fn arrive_over_packed(
             slot_out,
             slot_max,
             slot_sum,
-            arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
+            arrivals,
             launch.mask.into(),
             launch.lengths,
             launch.query_count,

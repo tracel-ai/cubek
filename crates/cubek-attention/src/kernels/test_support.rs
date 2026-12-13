@@ -1,13 +1,20 @@
 //! The devices and problems the family's host-side tests run against.
 
 use crate::kernels::{
-    AttentionKey, AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
-    QueryPlacement, ScoreScale,
+    AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutineProblem,
+    AttentionScoring, AttentionTensors, AttentionVisibility, AttentionWorkspace, KvSource,
+    QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
 };
+use crate::{Attention, AttentionStrategy};
+use cubecl::client::Client;
 use cubecl::features::MmaConfig;
 use cubecl::ir::{ElemType, FloatKind};
+use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::devices;
+use cubek_std::tensor::PlainTensor;
+use cubek_test_utils::{HostData, HostDataType};
 
 /// `hw` offering the square `edge`-wide instruction for `f16`, `bf16` and `f32` operands summed in
 /// `f32`.
@@ -33,12 +40,18 @@ pub(crate) fn offering(hw: Hardware, edge: u32) -> Hardware {
 /// Qwen3-8B's attention at `f16`, 32 heads over 8 of 128: `queries` positions over `keys`, causal
 /// past one position.
 pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
+    AttentionRoutineProblem::try_from(&qwen_key(queries, keys)).expect("an even group")
+}
+
+/// The key of [`qwen`]'s attention: `queries` positions over `keys`, no mask and no workspace.
+pub(crate) fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
     let f16 = ElemType::Float(FloatKind::F16);
     let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
-    let key = AttentionKey::new(
+    AttentionKey::new(
         AttentionKeyElements::one(f16),
         32,
         8,
+        128,
         128,
         queries,
         keys,
@@ -47,7 +60,85 @@ pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
         ScoreScale::standard(128),
         None,
         false,
+        QueryLayout::Dense {
+            dimension: QueryDimension::new(queries, visibility),
+        },
         false,
-    );
-    AttentionRoutineProblem::try_from(&key).expect("an even group")
+    )
+}
+
+/// A buffer for the output of `queries` over values of `value_dim` elements, at the query's
+/// element: `[b, q, h, dv]`, or `[Σ q_b, h, dv]` where the queries lie end to end. A query of
+/// another rank gets a buffer of one value, which its admission declines before reading.
+pub(crate) fn output_for(
+    client: &Client,
+    queries: &AttentionQueries,
+    value_dim: usize,
+) -> (TensorHandle, PlainTensor) {
+    let query = match queries {
+        AttentionQueries::Dense { query, .. } | AttentionQueries::Packed { query, .. } => query,
+    };
+    let shape = match (queries, query.shape().as_slice()) {
+        (AttentionQueries::Dense { .. }, &[batch, heads, positions, _]) => {
+            vec![batch, positions, heads, value_dim]
+        }
+        (AttentionQueries::Packed { .. }, &[total, heads, _]) => vec![total, heads, value_dim],
+        _ => vec![1],
+    };
+    PlainTensor::empty_contiguous(client, shape.into(), query.elem())
+}
+
+/// The tensors of `queries` over `kv`, scored as `scoring` says, written into a buffer of their
+/// own ([`output_for`]), and that buffer.
+///
+/// # Errors
+///
+/// As [`AttentionTensors::attention`].
+pub(crate) fn attention_into(
+    client: &Client,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+) -> Result<(AttentionTensors, TensorHandle), Decline> {
+    let (handle, out) = output_for(client, &queries, kv.val_dim());
+    let tensors = AttentionTensors::attention(client, queries, kv, scoring, out)?;
+    Ok((tensors, handle))
+}
+
+/// The attention `tensors` state, run as `strategy` says on a workspace that covers it.
+///
+/// # Errors
+///
+/// As [`Attention::execute`].
+pub(crate) fn execute(
+    strategy: AttentionStrategy,
+    tensors: AttentionTensors,
+) -> Result<(), Decline> {
+    let attention = Attention::new(strategy);
+    let bytes = attention.workspace_bytes(&tensors);
+    let workspace = AttentionWorkspace::allocate(tensors.client(), bytes);
+    attention.execute(&tensors.with_workspace(workspace))
+}
+
+/// What `strategy` writes for the attention of `queries` over `kv`, scored as `scoring` says,
+/// read back as `f32`.
+///
+/// # Errors
+///
+/// As [`execute`].
+///
+/// # Panics
+///
+/// Where the operands state no attention: a case's tensors are verified.
+pub(crate) fn written(
+    client: &Client,
+    strategy: AttentionStrategy,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+) -> Result<HostData, Decline> {
+    let (tensors, out) =
+        attention_into(client, queries, kv, scoring).expect("the case's tensors are verified");
+    execute(strategy, tensors)?;
+    Ok(HostData::from_tensor_handle(client, out, HostDataType::F32))
 }

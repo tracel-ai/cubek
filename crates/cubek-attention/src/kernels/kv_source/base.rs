@@ -498,14 +498,15 @@ impl BlockPool {
 
 #[cfg(test)]
 mod tests {
+    use crate::AttentionStrategy;
+    use crate::kernels::test_support::{attention_into, written};
     use crate::kernels::*;
     use core::num::NonZeroUsize;
     use cubecl::client::Client;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
-    use cubek_std::Hardware;
     use cubek_std::tensor::PlainTensor;
-    use cubek_test_utils::{HostData, HostDataType, TestInput, ValidationResult};
+    use cubek_test_utils::{HostData, TestInput, ValidationResult};
 
     /// A packed cache under per-tensor scales, and blocks of keys listed over a packed cache, at a
     /// causal visibility or straddling a page, are each declined by the one entry, before any
@@ -536,7 +537,7 @@ mod tests {
         };
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
         let attention = |queries, kv| {
-            AttentionTensors::attention(&client, queries, kv, scoring)
+            attention_into(&client, queries, kv, scoring)
                 .map(|_| ())
                 .err()
         };
@@ -558,12 +559,13 @@ mod tests {
             8,
         );
         assert_eq!(
-            AttentionTensors::attention(
+            attention_into(
                 &client,
                 dense(),
                 float().indexed(tensor(&[1, 2], u32), block(4)),
                 causal
             )
+            .map(|_| ())
             .err(),
             Some(INDEXED_VISIBILITY_UNREAD)
         );
@@ -610,7 +612,6 @@ mod tests {
         // Each sequence's pages of the pool, in order.
         const PAGES: [[u32; SEQ / PAGE]; SEQUENCES] = [[3, 0, 6, 1], [7, 2, 5, 4]];
         let client: Client = cubecl::test_device().client();
-        let hw = Hardware::from_client(&client);
         let random = |shape: Vec<usize>, seed| {
             let (_, host) = TestInput::builder(client.clone(), Shape::from(shape))
                 .dtype(f32::elem_type_native())
@@ -669,12 +670,9 @@ mod tests {
         let float = |key, value| KvSource::new(AttentionCache::Float { key, value });
         let scoring = AttentionScoring::standard(AttentionVisibility::Attended, DIM);
         let mut served = Vec::new();
-        for kernel in AttentionKernel::all() {
-            let run = |kv: KvSource| {
-                AttentionTensors::attention(&client, queries(), kv, scoring)
-                    .and_then(|tensors| kernel.launch_lead_on(&hw, tensors))
-                    .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
-            };
+        for kernel in AttentionKernel::ALL {
+            let strategy = AttentionStrategy::Specific(kernel);
+            let run = |kv: KvSource| written(&client, strategy, queries(), kv, scoring);
             let Ok(expected) = run(float(gathered(&key), gathered(&value))) else {
                 continue;
             };

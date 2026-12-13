@@ -1,57 +1,83 @@
-//! An operand converted to another element ahead of a launch, into a buffer of its own: what a
-//! routine reads at an element its stage cannot decode it into, where the operand is small
-//! enough that one pass over it is nothing beside the attention. The query of a prompt chunk read
-//! at its keys' `e4m3` is one: a few megabytes, against a cache of gigabytes.
+//! An operand converted to another element ahead of a launch, into the workspace: what a routine
+//! reads at an element its stage cannot decode it into, where the operand is small enough that one
+//! pass over it is nothing beside the attention. The query of a prompt chunk read at its keys'
+//! `e4m3` is one: a few megabytes, against a cache of gigabytes.
 
 use super::kernel::converted_kernel;
 use cubecl::calculate_cube_count_elemwise;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
+use cubecl::server::Handle;
+use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubek_std::tensor::PlainTensor;
 
-/// `tensor` converted to `element`, every value cast, into a buffer of its own that holds once
-/// each value of `tensor` it reaches: contiguous, except that a dim `tensor` repeats at stride
-/// zero is repeated the same way over the converted buffer. Queries packed end to end and viewed
-/// once per sequence, the batch at stride zero, convert as the packed queries, not once per
-/// sequence.
+/// Where `tensor` converted to `element` lies in `handle`: from its start, contiguous over what
+/// `tensor` holds once ([`distinct_elements`]), viewed at `tensor`'s shape, a dim `tensor`
+/// repeats at stride zero repeated the same way. Queries packed end to end and viewed once per
+/// sequence, the batch at stride zero, convert as the packed queries, not once per sequence.
 ///
 /// # Assumptions
 ///
-/// A `u32` counts the [`distinct_elements`] of `tensor`.
-pub(crate) fn converted(client: &Client, tensor: &PlainTensor, element: ElemType) -> PlainTensor {
+/// `handle` holds the [`distinct_elements`] of `tensor` at `element`.
+pub(crate) fn converted_view(
+    handle: &Handle,
+    tensor: &PlainTensor,
+    element: ElemType,
+) -> PlainTensor {
     let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
     let distinct = distinct_shape(shape, strides);
-    let elements: usize = distinct.iter().product();
-    let (_, converted) = PlainTensor::empty_contiguous(client, distinct.clone().into(), element);
-    if elements > 0 {
-        let source = tensor.viewed(Metadata::new(distinct, strides.clone()));
-        let cube_dim = CubeDim::new_1d(256);
-        let cube_count = calculate_cube_count_elemwise(client, elements, cube_dim);
-        // SAFETY: every unit past `elements` returns before it reads; each reads `source` at its
-        // own coordinate through its strides and writes its own element of `converted`.
-        unsafe {
-            converted_kernel::launch_unchecked(
-                client,
-                cube_count,
-                cube_dim,
-                source.binding().clone().into_tensor_arg(),
-                converted.binding().clone().into_tensor_arg(),
-                elements as u32,
-                [tensor.elem(), element],
-            );
-        }
-    }
+    let bytes = (distinct.iter().product::<usize>() * element.size()) as u64;
+    let region = handle.clone().offset_end(handle.size_in_used() - bytes);
+    let contiguous = row_major_contiguous_strides(&distinct);
     let repeated = strides
         .iter()
-        .zip(converted.binding().strides.iter())
+        .zip(contiguous.iter())
         .map(|(&stride, &distinct)| match stride {
             0 => 0,
             _ => distinct,
         })
         .collect::<Vec<_>>();
-    converted.viewed(Metadata::new(shape.clone(), repeated))
+    let binding = TensorBinding {
+        handle: region.binding(),
+        strides: repeated.into(),
+        shape: shape.clone(),
+        tiling: Tiling::UNTILED,
+    };
+    PlainTensor::new(binding, element)
+}
+
+/// Every value `tensor` holds cast into `converted`, a [`converted_view`] of it.
+///
+/// # Assumptions
+///
+/// A `u32` counts the [`distinct_elements`] of `tensor`.
+pub(crate) fn convert(client: &Client, tensor: &PlainTensor, converted: &PlainTensor) {
+    let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
+    let distinct = distinct_shape(shape, strides);
+    let elements: usize = distinct.iter().product();
+    if elements == 0 {
+        return;
+    }
+    let source = tensor.viewed(Metadata::new(distinct.clone(), strides.clone()));
+    let target = converted.viewed(Metadata::new(distinct, converted.binding().strides.clone()));
+    let cube_dim = CubeDim::new_1d(256);
+    let cube_count = calculate_cube_count_elemwise(client, elements, cube_dim);
+    // SAFETY: every unit past `elements` returns before it reads; each reads `source` at its own
+    // coordinate through its strides and writes its own element of `target`.
+    unsafe {
+        converted_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            source.binding().clone().into_tensor_arg(),
+            target.binding().clone().into_tensor_arg(),
+            elements as u32,
+            [tensor.elem(), converted.elem()],
+        );
+    }
 }
 
 /// How many elements `tensor` has in memory, each counted once however often its view repeats it.
@@ -76,7 +102,7 @@ fn distinct_shape(shape: &[usize], strides: &[usize]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{converted, distinct_shape};
+    use super::{convert, converted_view, distinct_shape};
     use cubecl::client::Client;
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
@@ -105,9 +131,12 @@ mod tests {
             [sequences, heads, queries, head],
             [0, head, heads * head, 1],
         ));
-        let out = converted(&client, &view, f32);
+        let bytes = queries * heads * head * f32.size();
+        let handle = client.empty(bytes);
+        let out = converted_view(&handle, &view, f32);
+        convert(&client, &view, &out);
         // The packed queries' bytes: never one copy a sequence.
-        assert_eq!(out.bytes(), queries * heads * head * f32.size());
+        assert_eq!(out.binding().handle.size_in_used(), bytes as u64);
         assert_eq!(
             out.binding().shape.as_slice(),
             [sequences, heads, queries, head]

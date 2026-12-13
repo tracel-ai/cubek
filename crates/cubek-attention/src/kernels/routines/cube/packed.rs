@@ -7,7 +7,7 @@
 //! empty sequences; collapsing `(B, Q)` onto the grid's X axis launches at most
 //! [`PackedQueryGrid`]'s tile bound and routes each active cube to its `(sequence, q_block)`.
 
-use crate::kernels::AttentionRoutineProblem;
+use crate::kernels::{AttentionRoutineProblem, QueryLayout};
 use cubecl::prelude::*;
 use cubecl::tile::Partitioning;
 use cubek_microkernel::attention::Q;
@@ -40,7 +40,7 @@ impl PackedQueryGrid {
     /// Decides in Kernel Selection whether a packed-query launch should use the compact
     /// `(tiles, g_blocks, kv_heads)` cube grid instead of the dense `default_count`.
     ///
-    /// Compaction is enabled only when `problem` carries a known `packed_query_count`, the
+    /// Compaction is enabled only where `problem`'s queries lie end to end, the
     /// compact grid fits `hw.properties.hardware.max_cube_count`, and either:
     /// - `max_tiles < batch * ceil(longest / q_block)` (strictly fewer cubes, avoiding an
     ///   `O(batch)` scan when dense decode batches or `batch == 1` save zero cubes), or
@@ -56,9 +56,9 @@ impl PackedQueryGrid {
         g_block: usize,
         default_count: CubeCount,
     ) -> (CubeCount, bool) {
-        let Some(total_queries) = problem
-            .packed_query_count
-            .filter(|_| problem.packed_queries)
+        let QueryLayout::EndToEnd {
+            total_count: total_queries,
+        } = problem.queries
         else {
             return (default_count, false);
         };
@@ -399,8 +399,7 @@ mod tests {
     fn cube_count_skips_compaction_when_single_sequence_saves_no_cubes() {
         let hw = devices::rtx_pro_6000();
         let single = AttentionRoutineProblem {
-            packed_queries: true,
-            packed_query_count: Some(1024),
+            queries: QueryLayout::EndToEnd { total_count: 1024 },
             seq_q: 1024,
             ..base_problem()
         };
@@ -415,8 +414,7 @@ mod tests {
         let decode = AttentionRoutineProblem {
             batch: 128,
             seq_q: 1,
-            packed_queries: true,
-            packed_query_count: Some(128),
+            queries: QueryLayout::EndToEnd { total_count: 128 },
             ..base_problem()
         };
         let (count, compact) =
@@ -430,8 +428,7 @@ mod tests {
         let serving = AttentionRoutineProblem {
             batch: 129,
             seq_q: 1024,
-            packed_queries: true,
-            packed_query_count: Some(1024),
+            queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };
         let (count, compact) =
@@ -445,8 +442,7 @@ mod tests {
         let empty = AttentionRoutineProblem {
             batch: 129,
             seq_q: 32,
-            packed_queries: true,
-            packed_query_count: Some(0),
+            queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
         let (count, compact) =
@@ -460,8 +456,7 @@ mod tests {
         let empty = AttentionRoutineProblem {
             batch: 0,
             seq_q: 32,
-            packed_queries: true,
-            packed_query_count: Some(0),
+            queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
         let (count, compact) =
@@ -476,8 +471,9 @@ mod tests {
         let wide_decode = AttentionRoutineProblem {
             batch: (max_z as usize) + 1,
             seq_q: 1,
-            packed_queries: true,
-            packed_query_count: Some((max_z as usize) + 1),
+            queries: QueryLayout::EndToEnd {
+                total_count: (max_z as usize) + 1,
+            },
             ..base_problem()
         };
         let (count, compact) = PackedQueryGrid::cube_count(
@@ -500,8 +496,7 @@ mod tests {
         let serving = AttentionRoutineProblem {
             batch: 129,
             seq_q: 1024,
-            packed_queries: true,
-            packed_query_count: Some(1024),
+            queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };
         let (count, compact) =

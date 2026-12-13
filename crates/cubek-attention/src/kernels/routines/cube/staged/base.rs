@@ -2,7 +2,8 @@ use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
     AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning, AttentionRoutine,
-    AttentionRoutineProblem, AttentionTensors, KeyFixup, PackedLayout, QueryOrder,
+    AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, KeyFixup, PackedLayout,
+    QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -38,8 +39,7 @@ pub struct CubeStagedAttentionRoutine;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedAttentionRoutineSettings {
     pub microkernel: CubeAttentionMicrokernelSettings,
-    /// The order the cubes take the boxes of queries in: part of the partitioning
-    /// ([`AttentionPartitioning::new`]).
+    /// The order the cubes take the boxes of queries in: part of the partitioning.
     pub queries: QueryOrder,
 }
 
@@ -56,13 +56,7 @@ impl CubeStagedAttentionRoutineSettings {
 
 impl core::fmt::Display for CubeStagedAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "cube-{}-attention {}{}",
-            self.microkernel.plane.name(),
-            self.microkernel,
-            self.queries
-        )
+        write!(f, "{}{}", self.microkernel, self.queries)
     }
 }
 
@@ -192,12 +186,12 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
     /// Every cube staging its keys and values once for its planes, which read the stage, laid
     /// out as the blueprint's storage.
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: CubeStagedAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }

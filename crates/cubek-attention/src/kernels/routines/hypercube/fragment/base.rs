@@ -1,8 +1,9 @@
 use super::kernel::hypercube_fragment_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, QueryOrder,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, PartialAttentionRoutine,
+    QueryLayout, QueryOrder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
@@ -33,7 +34,7 @@ pub struct HypercubeFragmentPartialAttentionRoutine;
 pub struct HypercubeFragmentPartialAttentionRoutineSettings {
     pub microkernel: HypercubeAttentionMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
-    /// distributes it whatever the keys ([`AttentionPartitioning::new`]).
+    /// distributes it whatever the keys.
     pub cubes_along_keys: NonZeroUsize,
 }
 
@@ -49,7 +50,7 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "hypercube-fragment-partial-attention {} cubes_along_keys={}",
+            "{} cubes_along_keys={}",
             self.microkernel, self.cubes_along_keys
         )
     }
@@ -128,7 +129,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let item = problem.work_item();
@@ -164,7 +165,6 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
     fn merge_shape(
-        &self,
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
     ) -> HypercubeMergeShape {
@@ -175,21 +175,36 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         )
     }
 
-    fn slot_width(&self, _blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
+    fn slot_width(_blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
         SLOT_WIDTH
+    }
+}
+
+impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+    for HypercubeFragmentPartialAttentionRoutine
+{
+    /// A slot for each cube sharing a box, for every query.
+    fn workspace_slots(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
+    ) -> AttentionWorkspaceSlots {
+        AttentionWorkspaceSlots {
+            split_count: Self::merge_shape(problem, blueprint).slots.splits,
+            arrival_count: 0,
+        }
     }
 
     /// Every plane leaving its partial in its slot.
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: HypercubeFragmentPartialAttentionRoutineBlueprint,
         grid: Grid,
-        slots: &AttentionSplitSlots,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let [slot_out, slot_max, slot_sum] = args.partial_args()?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
         let problem = tensors.problem();
-        let shape = self.merge_shape(&problem, &blueprint);
+        let shape = Self::merge_shape(problem, &blueprint);
         let microkernel = blueprint.microkernel;
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -198,7 +213,6 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         let [sum, _, staged, probabilities] = microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
-        let [slot_out, slot_max, slot_sum] = slots.to_args();
         // SAFETY: every operand is bound through the launcher, which masks the reads of a tile the
         // problem's edge cuts short, the keys and values are read no further than the attended
         // length, capped at the keys the launch is given, the problem's positions the buffers or

@@ -1,8 +1,8 @@
 use super::kernel::hypercube_stream_fragment_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, HypercubeMerge,
-    PACKED_QUERIES_UNREAD,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -55,7 +55,7 @@ impl core::fmt::Display for HypercubeStreamFragmentAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "hypercube-stream-fragment-attention {} cubes_per_worker={}",
+            "{} cubes_per_worker={}",
             self.microkernel, self.cubes_per_worker
         )
     }
@@ -100,7 +100,7 @@ impl HypercubeStreamFragmentAttentionRoutine {
     /// more ends in it.
     fn splits(problem: &AttentionRoutineProblem, partitioning: &AttentionPartitioning) -> usize {
         let boxes = problem.batch * problem.num_kv_heads * partitioning.boxes();
-        partitioning.cubes().div_ceil(boxes) + 1
+        partitioning.cubes().div_ceil(boxes.max(1)) + 1
     }
 }
 
@@ -185,7 +185,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         HypercubeMerge::LastArrival.admits(hw)?;
@@ -231,21 +231,34 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeStreamFragmentAttentionRoutine
 {
+    /// A slot for every run that can share a box, for every query, and a counter for every box
+    /// of the cube's queries.
+    fn workspace_slots(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeStreamFragmentAttentionRoutineBlueprint,
+    ) -> AttentionWorkspaceSlots {
+        AttentionWorkspaceSlots::arriving(
+            problem,
+            Self::splits(problem, &blueprint.partitioning),
+            blueprint.microkernel.cube.seq_q(),
+        )
+    }
+
     /// One launch: every cube walks its run, writing a box it holds whole into the output and
     /// leaving its part of a shared one in its slot, the box's last arrival merging the slots.
     fn dispatch(
-        &self,
         tensors: &AttentionTensors,
+        args: &AttentionWorkspaceArgs,
         blueprint: HypercubeStreamFragmentAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let [slot_out, slot_max, slot_sum] = args.partial_args()?;
+        let arrivals = args.arrival_arg()?;
+        let binding = tensors.bind(&blueprint, &grid, args)?;
         let microkernel = blueprint.microkernel;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
-        let splits = Self::splits(&problem, &blueprint.partitioning);
-        let [slot_out, slot_max, slot_sum] = tensors.split_slots(splits).to_args();
-        let arrivals = tensors.box_arrivals(microkernel.cube.seq_q());
+        let splits = Self::splits(problem, &blueprint.partitioning);
         // Its planes keep their sums in the first, write the output in the second, read the
         // query and the keys' stage in the third and cast their probabilities to the values'
         // element in the last.
@@ -274,7 +287,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 slot_out,
                 slot_max,
                 slot_sum,
-                arrivals.into_binding().into_tensor_arg().into_buffer_arg(),
+                arrivals,
                 binding.mask.into(),
                 binding.lengths,
                 problem.seq_q as u32,

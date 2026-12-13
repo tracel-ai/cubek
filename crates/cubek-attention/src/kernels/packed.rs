@@ -321,10 +321,13 @@ const CHECKED_BY_ATTENTION: &str =
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::queries::tests::{LeadLaunch, assert_past_reads_as_within};
+    use crate::AttentionStrategy;
+    use crate::kernels::queries::tests::assert_past_reads_as_within;
+    use crate::kernels::test_support::{attention_into, execute};
     use crate::kernels::*;
     use cubecl::client::Client;
     use cubecl::prelude::*;
+    use cubecl::std::tensor::TensorHandle;
     use cubecl::zspace::Shape;
     use cubek_std::Hardware;
     use cubek_std::tensor::PlainTensor;
@@ -359,11 +362,9 @@ mod tests {
     /// The most an output differs from the host's, its query and decoded lines rounded to `f16`.
     const TOLERANCE: f32 = 5e-3;
 
-    const STAGED_CUBE: AttentionKernel = AttentionKernel::Cube(CubeAttentionKernel::Fragment);
-    const LAST_ARRIVAL_SHUFFLE: AttentionKernel =
-        AttentionKernel::Hypercube(HypercubeAttentionKernel::LastArrivalShuffle);
-    const SECOND_LAUNCH_SHUFFLE: AttentionKernel =
-        AttentionKernel::Hypercube(HypercubeAttentionKernel::SecondLaunchShuffle);
+    const STAGED_CUBE: AttentionKernel = AttentionKernel::CubeStaged;
+    const LAST_ARRIVAL_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeLastArrivalShuffle;
+    const SECOND_LAUNCH_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeShufflePartial;
     /// The kernels that read round-only keys at a decode step.
     const ROUND_ONLY_DECODE_READERS: [AttentionKernel; 3] =
         [STAGED_CUBE, LAST_ARRIVAL_SHUFFLE, SECOND_LAUNCH_SHUFFLE];
@@ -651,8 +652,12 @@ mod tests {
         }
     }
 
-    /// The attention `kind` states over a paged pool, on `client`.
-    fn paged_attention(client: &Client, pool: &PagedPool, kind: PagedCaseKind) -> AttentionTensors {
+    /// The attention `kind` states over a paged pool, on `client`, and its output.
+    fn paged_attention(
+        client: &Client,
+        pool: &PagedPool,
+        kind: PagedCaseKind,
+    ) -> (AttentionTensors, TensorHandle) {
         attention_attending(client, pool, kind, &LENGTHS)
     }
 
@@ -662,8 +667,8 @@ mod tests {
         pool: &PagedPool,
         kind: PagedCaseKind,
         lengths: &[u32; SEQUENCES_COUNT],
-    ) -> AttentionTensors {
-        AttentionTensors::attention(
+    ) -> (AttentionTensors, TensorHandle) {
+        attention_into(
             client,
             kind.queries(client, lengths),
             pool.source(client, kind.fixup()),
@@ -683,8 +688,10 @@ mod tests {
             return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
         }
         let pool = PagedPool::new();
-        match kernel.launch_lead_on(&hw, paged_attention(&client, &pool, kind)) {
-            Ok(out) => cubek_test_utils::assert_equals_approx(
+        let (tensors, out) = paged_attention(&client, &pool, kind);
+        match execute(AttentionStrategy::Specific(kernel), tensors) {
+            Err(broken) if broken.is_broken() => panic!("{kernel}: {broken}"),
+            Ok(()) => cubek_test_utils::assert_equals_approx(
                 &HostData::from_tensor_handle(&client, out, HostDataType::F32),
                 &pool.reference(kind),
                 TOLERANCE,
@@ -762,25 +769,28 @@ mod tests {
     /// told so, against the same within range
     /// ([`assert_past_reads_as_within`](crate::kernels::queries::tests::assert_past_reads_as_within)).
     /// A device without the committed plane width every packed reader runs on reports a skip.
-    fn check_past_reads(attend: impl Fn(&Client, PagedCaseKind, bool) -> AttentionTensors) {
+    fn check_past_reads(
+        attend: impl Fn(&Client, PagedCaseKind, bool) -> (AttentionTensors, TensorHandle),
+    ) {
         let client: Client = cubecl::test_device().client();
         if let Err(decline) = Hardware::from_client(&client).plane_dim() {
             let why = format!("no packed reader runs on this device: {decline:?}");
             return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
         }
         for kind in PagedCaseKind::ALL {
-            let readers: Vec<(String, LeadLaunch)> = kind
+            let readers: Vec<(String, AttentionStrategy)> = kind
                 .readers()
                 .iter()
-                .map(|&kernel| {
-                    let launch: LeadLaunch =
-                        Box::new(move |hw, tensors| kernel.launch_lead_on(hw, tensors));
-                    (format!("{kernel:?}"), launch)
-                })
+                .map(|&kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)))
                 .collect();
-            assert_past_reads_as_within(&readers, &[kind], |launch, kind, past| {
-                launch(&Hardware::from_client(&client), attend(&client, kind, past))
-                    .map(|out| HostData::from_tensor_handle(&client, out, HostDataType::F32))
+            assert_past_reads_as_within(&readers, &[kind], |strategy, kind, past| {
+                let (tensors, out) = attend(&client, kind, past);
+                execute(strategy, tensors)?;
+                Ok(HostData::from_tensor_handle(
+                    &client,
+                    out,
+                    HostDataType::F32,
+                ))
             });
         }
     }
@@ -789,20 +799,14 @@ mod tests {
     #[test]
     fn no_kernel_but_the_readers_reads_a_paged_pool() {
         let client: Client = cubecl::test_device().client();
-        let hw = Hardware::from_client(&client);
         let pool = PagedPool::new();
         let read: Vec<(PagedCaseKind, AttentionKernel)> = PagedCaseKind::ALL
             .into_iter()
-            .flat_map(|kind| {
-                AttentionKernel::all()
-                    .into_iter()
-                    .map(move |kernel| (kind, kernel))
-            })
+            .flat_map(|kind| AttentionKernel::ALL.map(move |kernel| (kind, kernel)))
             .filter(|(kind, kernel)| !kind.readers().contains(kernel))
             .filter(|&(kind, kernel)| {
-                kernel
-                    .launch_lead_on(&hw, paged_attention(&client, &pool, kind))
-                    .is_ok()
+                let (tensors, _) = paged_attention(&client, &pool, kind);
+                execute(AttentionStrategy::Specific(kernel), tensors).is_ok()
             })
             .collect();
         assert!(
