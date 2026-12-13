@@ -3,7 +3,7 @@ use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, Packed
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
-    PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
+    QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -151,14 +151,6 @@ impl Routine for CubeShuffleAttentionRoutine {
                 storage,
             )
         };
-        // The plane shuffle lines every operand alike (`vectorize`), and the kernel binds them at
-        // one width.
-        let widths = &blueprint.widths;
-        assert_eq!(
-            [widths.key, widths.value, widths.out],
-            [widths.query; 3],
-            "{PLANE_SHUFFLE_ONE_WIDTH}"
-        );
         Ok((blueprint, grid))
     }
 }
@@ -267,6 +259,31 @@ mod tests {
                         "{settings} on {hw:?}: {prepared:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Every setting that prepares lines the query, the keys, the values and the output at one
+    /// width: the kernel binds them at the query's.
+    #[test]
+    fn every_setting_lines_its_operands_at_one_width() {
+        for hw in [devices::m2_pro(), devices::h100()] {
+            let settings = CubeShuffleAttentionRoutine::settings(&hw);
+            let prepared = settings
+                .iter()
+                .flat_map(|settings| {
+                    problems().map(|problem| {
+                        CubeShuffleAttentionRoutine::prepare(&hw, &problem, settings)
+                    })
+                })
+                .filter_map(Result::ok);
+            for (blueprint, _) in prepared {
+                let widths = &blueprint.widths;
+                assert_eq!(
+                    [widths.key, widths.value, widths.out],
+                    [widths.query; 3],
+                    "{hw:?}"
+                );
             }
         }
     }

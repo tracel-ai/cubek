@@ -1,8 +1,7 @@
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors,
-    AttentionWorkspaceView, HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH,
-    QueryLayout, QueryOrder,
+    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionPartitioning,
+    AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors, AttentionWorkspaceView,
+    HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -303,14 +302,6 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             vectorization,
             storage,
         );
-        // The plane shuffle lines every operand alike (`vectorize`), so its tiles share one width;
-        // a packed cache binds no tile.
-        let widths = &blueprint.widths;
-        let packed = matches!(problem.cache, AttentionCacheLayout::Packed(_));
-        assert!(
-            packed || [widths.key, widths.value] == [widths.query; 2],
-            "{PLANE_SHUFFLE_ONE_WIDTH}"
-        );
         problem.admit_workspace(M::Kept::bytes(problem, Self::slots(problem, &blueprint)))?;
         Ok((blueprint, grid))
     }
@@ -348,7 +339,8 @@ mod tests {
     use super::*;
     use crate::kernels::{
         AttentionCacheLayout, HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
-        HypercubeShufflePartialAttentionRoutine,
+        HypercubeShufflePartialAttentionRoutine, LastArrivalHypercubeShuffleMerge,
+        PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::{Q, S};
@@ -402,6 +394,32 @@ mod tests {
             devices::h100(),
             unmet(devices::m2_pro()),
         ]);
+    }
+
+    /// Every setting of either routine lines the query, the keys and the values at one width:
+    /// the plane shuffle binds its tiles at the query's.
+    #[test]
+    fn every_setting_lines_its_tiles_at_one_width() {
+        fn assert_one_width<M: HypercubeShuffleMerge>() {
+            for hw in [devices::m2_pro(), devices::h100()] {
+                for settings in HypercubeShuffleAttentionRoutine::<M>::settings(&hw) {
+                    for problem in problems() {
+                        let (blueprint, _) = HypercubeShuffleAttentionRoutine::<M>::prepare(
+                            &hw, &problem, &settings,
+                        )
+                        .expect("every setting should prepare");
+                        let widths = &blueprint.widths;
+                        assert_eq!(
+                            [widths.key, widths.value],
+                            [widths.query; 2],
+                            "{settings} on {hw:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_one_width::<PartialHypercubeShuffleMerge>();
+        assert_one_width::<LastArrivalHypercubeShuffleMerge>();
     }
 
     /// Every setting serves a cache of any length, down to one key, and a prompt whose boxes of
