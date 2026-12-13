@@ -8,7 +8,7 @@ use crate::attention::{
 use crate::matmul::plane::{
     PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
-use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
+use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
@@ -585,19 +585,11 @@ impl PlaneFragmentAttentionPlan<'_> {
     fn vectorize(&self, vectorization: &mut Vectorization<AttentionOperand>) {
         let mut score = Vectorization::new();
         self.plane.score.vectorize(&(), &mut score);
-        vectorization.restate(score, |operand| match operand {
-            MatmulOperand::Lhs => Some(AttentionOperand::Query),
-            MatmulOperand::Rhs => Some(AttentionOperand::Key),
-            MatmulOperand::Out => None,
-        });
+        vectorization.restate(score, AttentionOperand::of_score);
 
         let mut value = Vectorization::new();
         self.plane.value.vectorize(&(), &mut value);
-        vectorization.restate(value, |operand| match operand {
-            MatmulOperand::Lhs => None,
-            MatmulOperand::Rhs => Some(AttentionOperand::Value),
-            MatmulOperand::Out => Some(AttentionOperand::Out),
-        });
+        vectorization.restate(value, AttentionOperand::of_value);
 
         vectorization.require(VectorRequirement::Access {
             operand: AttentionOperand::Out,

@@ -581,9 +581,12 @@ impl CubeStagedAttentionPlan<'_> {
     /// every stage.
     fn staging(&self, item: &AttentionWorkItem, cube_space: &Space) -> CubeStaging {
         let mut staging = self.staging_count(item).staging(item, cube_space);
-        let staged: u64 = staging.reads[1..].iter().map(|stream| stream.bytes).sum();
+        let [query, keys, values] = staging.reads.as_slice() else {
+            unreachable!("an attention staging reads its query, keys and values")
+        };
+        let staged = keys.bytes + values.bytes;
         let query = match self.cube.plane.query_holder() {
-            QueryHolder::Stage => staging.reads[0].bytes,
+            QueryHolder::Stage => query.bytes,
             QueryHolder::Registers => 0,
         };
         let query_reads = staging.stages * self.cube.layout.planes_along_keys as u64 * query;

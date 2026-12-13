@@ -1,4 +1,5 @@
 use crate::attention::{D, DV, S};
+use crate::matmul::MatmulOperand;
 use cubecl::tile::Dimension;
 use cubek_std::layout::BindingOrder;
 
@@ -18,6 +19,26 @@ pub enum AttentionOperand {
 impl AttentionOperand {
     /// The four operands, in the order this kind names them.
     pub const ALL: [Self; 4] = [Self::Query, Self::Key, Self::Value, Self::Out];
+
+    /// The operand the score `query · keyᵀ` binds as its matmul's `operand`: its sum is no
+    /// operand of the attention.
+    pub fn of_score(operand: MatmulOperand) -> Option<Self> {
+        match operand {
+            MatmulOperand::Lhs => Some(Self::Query),
+            MatmulOperand::Rhs => Some(Self::Key),
+            MatmulOperand::Out => None,
+        }
+    }
+
+    /// The operand the value `probabilities · value` binds as its matmul's `operand`: its
+    /// probabilities are no operand of the attention.
+    pub fn of_value(operand: MatmulOperand) -> Option<Self> {
+        match operand {
+            MatmulOperand::Lhs => None,
+            MatmulOperand::Rhs => Some(Self::Value),
+            MatmulOperand::Out => Some(Self::Out),
+        }
+    }
 
     /// The lines this operand is bound in, the cache's sides in `order`.
     pub fn lines(self, order: CacheOrder) -> CacheLines {

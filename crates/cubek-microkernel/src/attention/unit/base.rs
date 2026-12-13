@@ -5,7 +5,7 @@ use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
 };
 use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
-use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
+use crate::matmul::{MatmulMicrokernel, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Levels, Region, Space, Tile};
@@ -203,18 +203,10 @@ impl Microkernel for UnitAttentionMicrokernel {
     fn vectorize(&self, _cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
         let mut score = Vectorization::new();
         self.score.vectorize(&(), &mut score);
-        vectorization.restate(score, |operand| match operand {
-            MatmulOperand::Lhs => Some(AttentionOperand::Query),
-            MatmulOperand::Rhs => Some(AttentionOperand::Key),
-            MatmulOperand::Out => None,
-        });
+        vectorization.restate(score, AttentionOperand::of_score);
         let mut value = Vectorization::new();
         self.value.vectorize(&(), &mut value);
-        vectorization.restate(value, |operand| match operand {
-            MatmulOperand::Lhs => None,
-            MatmulOperand::Rhs => Some(AttentionOperand::Value),
-            MatmulOperand::Out => Some(AttentionOperand::Out),
-        });
+        vectorization.restate(value, AttentionOperand::of_value);
     }
 
     /// Each multiplication's shared microkernel sets the work of its block; the unit holds both

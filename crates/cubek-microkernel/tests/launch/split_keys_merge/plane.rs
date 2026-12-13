@@ -302,7 +302,7 @@ fn plane_merge_rows_partial_kernel<EA: Float>(
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
-    #[define(EA)] _sum: ElemType,
+    #[define(EA)] _element: ElemType,
 ) {
     let splits = comptime!(merge.splits());
     for split in 0..splits {
