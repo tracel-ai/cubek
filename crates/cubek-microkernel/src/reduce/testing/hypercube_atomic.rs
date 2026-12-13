@@ -59,7 +59,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
 
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {
         let [(batch, owned), slots] = rows.owner();
-        let part = rows.value_count / self.parts;
+        let part = rows.value_count.div_ceil(self.parts);
         Levels::leaf(&[(batch, owned), (REDUCED, part), slots]).cubes(&[BATCH, REDUCED])
     }
 

@@ -24,7 +24,8 @@ impl CubePartialReduceMicrokernel {
 
 #[cube]
 impl CubePartialReduceMicrokernel {
-    /// The lines of `input`, the line at `l` read as line `first_line + l` of its row, reduced into
+    /// The lines of `input`, the line at `l` read as line `first_line + l` of its row, a row of
+    /// `values` values, reduced into
     /// partial `part` of `partials` and `partial_indices` by the cube's first unit. Its barriers
     /// span the cube, every unit of which reaches them.
     ///
@@ -45,6 +46,7 @@ impl CubePartialReduceMicrokernel {
         partial_indices: &ComptimeOption<Tile>,
         part: usize,
         first_line: usize,
+        values: usize,
     ) {
         cube_partial_reduce_microkernel::<In, Acc, N, C>(
             input,
@@ -52,6 +54,7 @@ impl CubePartialReduceMicrokernel {
             partial_indices,
             part,
             first_line,
+            values,
             self.cube,
         )
     }
@@ -60,7 +63,7 @@ impl CubePartialReduceMicrokernel {
 /// One cube's part of a row: the lines of `input`, the line at `l` read as line `first_line + l` of
 /// the row, reduced by the cube, whose first unit stores the carrier as partial `part` of `partials`
 /// and `partial_indices`. A part the row's end cuts short reads the edge monoid's identity past it,
-/// which leaves the carrier as it is: every line of the window is read.
+/// at the identity's index, which leaves the carrier as it is: every line of the window is read.
 #[cube]
 fn cube_partial_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
@@ -68,9 +71,12 @@ fn cube_partial_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
     partial_indices: &ComptimeOption<Tile>,
     part: usize,
     first_line: usize,
+    values: usize,
     #[comptime] cube: CubeStridedReduceMicrokernel,
 ) {
-    let read = cube.runtime().reduce::<In, Acc, N, C>(input, first_line);
+    let read = cube
+        .runtime()
+        .reduce::<In, Acc, N, C>(input, first_line, values);
 
     if UNIT_POS == 0 {
         comptime!(UnitPartialStoreMicrokernel::new(cube.item()))

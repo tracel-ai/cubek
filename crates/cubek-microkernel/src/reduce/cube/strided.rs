@@ -55,7 +55,8 @@ impl core::fmt::Display for CubeStridedReduceMicrokernel {
 #[cube]
 impl CubeStridedReduceMicrokernel {
     /// The lines of `input` accumulated by the cube into `C`, the line at `l` read as line
-    /// `first_line + l` of its row. Its barriers span the cube, every unit of which reaches them.
+    /// `first_line + l` of its row, a row of `values` values. Its barriers span the cube, every
+    /// unit of which reaches them.
     ///
     /// # Assumptions
     ///
@@ -69,10 +70,12 @@ impl CubeStridedReduceMicrokernel {
         &self,
         input: &Tile,
         first_line: usize,
+        values: usize,
     ) -> RowsRead<C> {
         cube_strided_reduce_microkernel::<In, Acc, N, C>(
             input,
             first_line,
+            values,
             self.item,
             self.lanes,
             self.planes,
@@ -92,6 +95,7 @@ impl CubeStridedReduceMicrokernel {
 fn cube_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     first_line: usize,
+    values: usize,
     #[comptime] item: ReduceWorkItem,
     #[comptime] lanes: usize,
     #[comptime] planes: usize,
@@ -100,7 +104,7 @@ fn cube_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
     let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
     let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes * planes))
         .runtime()
-        .reduce::<In, Acc, N, C>(input, unit, first_line);
+        .reduce::<In, Acc, N, C>(input, unit, first_line, values);
 
     let plane = C::across(read.carrier, UnitShare::Plane, monoid);
     let one_column = comptime!(1usize);

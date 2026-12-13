@@ -68,7 +68,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn space(&self, rows: &LaunchedRows) -> Space {
         Space::new(&[
             (BATCH, rows.row_count),
-            (REDUCED, rows.value_count / self.parts),
+            (REDUCED, rows.value_count.div_ceil(self.parts)),
             (SLOTS, rows.cells()),
             (PARTS, self.parts),
             (PARTIAL_LINES, self.partial_lines(rows)),
@@ -85,7 +85,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {
         Levels::leaf(&[
             (BATCH, rows.owned()),
-            (REDUCED, rows.value_count / self.parts),
+            (REDUCED, rows.value_count.div_ceil(self.parts)),
             (SLOTS, rows.cells()),
             (PARTS, 1),
             (PARTIAL_LINES, self.partial_lines(rows)),
@@ -110,7 +110,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
             )
         };
         let arrivals = TensorHandle::zeros(launch.client, [rows.row_count], counter);
-        let part_lines = rows.value_count / self.parts / rows.row_lanes();
+        let part_lines = rows.value_count.div_ceil(self.parts) / rows.row_lanes();
         let indexed = rows.item.operation.carrier().carries_indices();
         let part = CubeStridedReduceMicrokernel::new(rows.item, rows.plane_lane_count, self.planes);
         // SAFETY: every operand but the counters is bound through the launcher at the problem's
@@ -142,7 +142,8 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
 /// Every row's part, reduced by its cube; the row's last cube merges the parts.
 ///
 /// Its operands' leaves:
-/// - `input`: the rows, each split into `parts` equal parts.
+/// - `input`: the rows, each split into `parts` equal parts, the last filled past the row's end
+///   with the identity.
 /// - `out`: the hypercube last arrival's cells, one a row (`k` for a top-k).
 /// - `partials`: every part's carrier of every row, in the accumulator's element.
 /// - `partial_indices`: the index of every value `partials` keeps, in `u32`, where it keeps any.

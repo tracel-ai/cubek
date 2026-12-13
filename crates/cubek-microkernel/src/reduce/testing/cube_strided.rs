@@ -72,9 +72,12 @@ fn cube_strided_reduce_kernel<
 
     for cube in &partitioning {
         let first_line = 0usize;
+        let window = x.at(&cube);
+        let width = N::value();
+        let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
         let read = microkernel
             .runtime()
-            .reduce::<In, Acc, N, F::Carrier<Acc, N, K>>(&x.at(&cube), first_line);
+            .reduce::<In, Acc, N, F::Carrier<Acc, N, K>>(&window, first_line, values);
         comptime!(UnitRegionWriteMicrokernel::new(item))
             .runtime()
             .write::<Out, Out, Acc, N, F::Carrier<Acc, N, K>>(

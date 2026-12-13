@@ -62,9 +62,11 @@ fn unit_strided_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let mut row_out = o.at(&unit);
         let row = x.at(&unit);
         let first = 0usize;
+        let width = N::value();
+        let values = row.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
         let read = microkernel
             .runtime()
-            .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first);
+            .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first, values);
         comptime!(UnitLinesWriteMicrokernel::new(item))
             .runtime()
             .write::<Out, Out, Acc, N, N, Vector<Acc, N>>(

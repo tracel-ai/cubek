@@ -224,7 +224,7 @@ fn hypercube_last_arrival_reduce_microkernel<
 ) {
     comptime!(CubePartialReduceMicrokernel::new(cube))
         .runtime()
-        .reduce::<In, Acc, N, C>(input, partials, partial_indices, part, first_line);
+        .reduce::<In, Acc, N, C>(input, partials, partial_indices, part, first_line, values);
 
     // The partial lands at device scope before the cube counts itself in.
     sync_storage();
@@ -332,6 +332,38 @@ mod tests {
             &mut estimate,
         );
         assert_eq!(estimate.work.map(|work| work.registers), Some(4));
+    }
+
+    /// Rows 10 values long along the reduced dimension, a value a line, in three parts: the row's end
+    /// cuts the last part short.
+    mod along_an_overhanging_part {
+        use super::*;
+
+        const MICROKERNEL: HypercubeLastArrivalMicrokernelLauncher =
+            HypercubeLastArrivalMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Along, 10, 1);
+
+        /// Rows 2 values long, shorter than a top 3: the last part lies wholly past the row's end,
+        /// and the slots no value fills keep the identity.
+        mod shorter_than_k {
+            use super::*;
+            reduce_tests!(MICROKERNEL, Along, 2, 1, Plain, [
+                top_3: ReduceOperation::TopK { k: 3 },
+                arg_top_3: ReduceOperation::ArgTopK { k: 3 },
+            ]);
+        }
+    }
+
+    /// Rows 10 values long across the reduced dimension, each lane its own row, in three parts: the
+    /// row's end cuts the last part short.
+    mod across_an_overhanging_part {
+        use super::*;
+
+        const MICROKERNEL: HypercubeLastArrivalMicrokernelLauncher =
+            HypercubeLastArrivalMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Across, 10, 4);
     }
 
     /// Rows 64 values long along the reduced dimension, a value a line, in two parts each shorter than

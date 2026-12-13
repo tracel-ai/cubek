@@ -1,6 +1,7 @@
 use crate::reduce::testing::{LineDirection, Rows};
 use crate::reduce::{ReduceOperation, ReduceWrites};
 use cubecl::ir::{ElemType, FloatKind, IntKind};
+use cubecl::tile::Monoid;
 use cubecl::zspace::{Shape, shape};
 use cubek_test_utils::{HostData, HostDataVec};
 
@@ -66,36 +67,57 @@ impl HostReduce {
         Self { case, share, rows }
     }
 
-    /// The input's shape and its values in that order.
+    /// The input's shape and its values in that order: each row split into equal parts where a
+    /// row is shared by several, the last part filled past the row's end with the identity, as a
+    /// read past the problem's edge returns it.
     pub(crate) fn input(&self) -> (Shape, Vec<f32>) {
+        let rows = self.padded_rows();
         match self.case.lines {
-            LineDirection::Along => (self.input_along(), self.rows.concat()),
-            LineDirection::Across => (self.input_across(), self.values_across()),
+            LineDirection::Along => (self.input_along(), rows.concat()),
+            LineDirection::Across => (self.input_across(), side_by_side(&rows, self.padded_len())),
         }
+    }
+
+    /// Values of a part of a row.
+    fn part_len(&self) -> usize {
+        self.case.value_count.div_ceil(self.share.part_count)
+    }
+
+    /// Values of a row with its last part filled up.
+    fn padded_len(&self) -> usize {
+        self.part_len() * self.share.part_count
+    }
+
+    /// The rows, each filled up to its parts' end with the identity.
+    fn padded_rows(&self) -> Vec<Vec<f32>> {
+        let identity = edge_identity(self.case.operation);
+        self.rows
+            .iter()
+            .map(|row| {
+                let mut padded = row.clone();
+                padded.resize(self.padded_len(), identity);
+                padded
+            })
+            .collect()
     }
 
     /// The input's shape, its rows along the reduced dimension, split into their parts where there are
     /// several.
     fn input_along(&self) -> Shape {
-        let (rows, len) = (self.rows.len(), self.case.value_count);
+        let rows = self.rows.len();
         match self.share.part_count {
-            1 => shape![rows, len],
-            parts => shape![rows, parts, len / parts],
+            1 => shape![rows, self.case.value_count],
+            parts => shape![rows, parts, self.part_len()],
         }
     }
 
     /// The input's shape, its rows across the reduced dimension.
     fn input_across(&self) -> Shape {
-        let (rows, len) = (self.rows.len(), self.case.value_count);
+        let rows = self.rows.len();
         match self.share.part_count {
-            1 => shape![len, rows],
-            parts => shape![parts, len / parts, rows],
+            1 => shape![self.case.value_count, rows],
+            parts => shape![parts, self.part_len(), rows],
         }
-    }
-
-    /// The rows' values, a row a column.
-    fn values_across(&self) -> Vec<f32> {
-        side_by_side(&self.rows, self.case.value_count)
     }
 
     /// The output's shape: a row's cells along its row, or down its column.
@@ -136,4 +158,14 @@ fn side_by_side(rows: &[Vec<f32>], value_count: usize) -> Vec<f32> {
     (0..value_count)
         .flat_map(|at| rows.iter().map(move |row| row[at]))
         .collect()
+}
+
+/// The identity of what `operation` combines a row's edge with, as an f32.
+fn edge_identity(operation: ReduceOperation) -> f32 {
+    match operation.edge_monoid() {
+        Monoid::Sum => 0.0,
+        Monoid::Prod => 1.0,
+        Monoid::Max => f32::NEG_INFINITY,
+        Monoid::Min => f32::INFINITY,
+    }
 }

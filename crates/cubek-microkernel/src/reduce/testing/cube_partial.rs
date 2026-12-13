@@ -39,7 +39,7 @@ impl MicrokernelLauncher for CubePartialMicrokernelLauncher {
             launch,
             cube_partial_reduce_kernel,
             sizes: [],
-            [],
+            [launch.rows.item],
             CubePartialReduceMicrokernel::new(CubeStridedReduceMicrokernel::new(launch.rows.item, launch.rows.plane_lane_count, self.planes)),
             elements,
         );
@@ -57,6 +57,7 @@ fn cube_partial_reduce_kernel<In: Numeric, Acc: Numeric, N: Size>(
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] item: ReduceWorkItem,
     #[comptime] microkernel: CubePartialReduceMicrokernel,
     #[define(In, Acc)] _elements: [ElemType; 2],
 ) {
@@ -66,12 +67,16 @@ fn cube_partial_reduce_kernel<In: Numeric, Acc: Numeric, N: Size>(
     for cube in &partitioning {
         let mut partials = o.at(&cube);
         let first = 0usize;
+        let window = x.at(&cube);
+        let width = N::value();
+        let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
         microkernel.runtime().reduce::<In, Acc, N, Vector<Acc, N>>(
-            &x.at(&cube),
+            &window,
             &mut partials,
             &ComptimeOption::new_None(),
             first,
             first,
+            values,
         );
     }
 }

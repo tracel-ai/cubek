@@ -90,9 +90,12 @@ fn cube_line_reduce_microkernel<
     #[comptime] lanes: usize,
     #[comptime] planes: usize,
 ) {
+    let window = input.at(cube);
+    let width = N::value();
+    let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
     let read = comptime!(CubeStridedReduceMicrokernel::new(item, lanes, planes))
         .runtime()
-        .reduce::<In, Acc, N, C>(&input.at(cube), 0);
+        .reduce::<In, Acc, N, C>(&window, 0, values);
     comptime!(UnitRegionWriteMicrokernel::new(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(

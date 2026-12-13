@@ -40,7 +40,8 @@ pub(crate) enum Rows {
     /// Plain rows whose largest value sits at positions 1 and `len - 1` and smallest at 2 and
     /// `len - 2`: the lower index must win the tie.
     Ties,
-    /// Plain rows with a NaN halfway and at the end.
+    /// Rows with a NaN halfway and at the end, so the NaNs alone set a flag: zeros for `Any`,
+    /// ones for `All`, plain rows otherwise.
     Nan,
     /// Every value `-inf`.
     NegativeInfinity,
@@ -57,7 +58,7 @@ impl Rows {
         match self {
             Rows::Plain => plain_row(operation, len, r),
             Rows::Ties => with_values(plain_row(operation, len, r), &ties_of_value_count(len)),
-            Rows::Nan => with_values(plain_row(operation, len, r), &nans_of_value_count(len)),
+            Rows::Nan => with_values(nan_free_row(operation, len, r), &nans_of_value_count(len)),
             Rows::NegativeInfinity => vec![f32::NEG_INFINITY; len],
             Rows::Zeros => vec![0.0; len],
         }
@@ -71,6 +72,15 @@ fn plain_row(operation: ReduceOperation, len: usize, r: usize) -> Vec<f32> {
         _ => (r..r + len)
             .map(|i| ((i * 7) % 11) as f32 - 5.0 + r as f32)
             .collect(),
+    }
+}
+
+/// Row `r` of [`Rows::Nan`] before its NaNs are written in.
+fn nan_free_row(operation: ReduceOperation, len: usize, r: usize) -> Vec<f32> {
+    match operation {
+        ReduceOperation::Any => vec![0.0; len],
+        ReduceOperation::All => vec![1.0; len],
+        _ => plain_row(operation, len, r),
     }
 }
 

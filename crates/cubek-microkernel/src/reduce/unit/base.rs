@@ -133,15 +133,24 @@ fn unit_direct_reduce_microkernel<
     let lines = input.flat::<In, N>();
     let count = lines.shape();
 
+    let values = count * row_lanes;
+
     let first_line = 0usize;
     let mut acc = C::identity(monoid);
     for line in 0..count {
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), first_line, line, item);
+        accumulate_read::<In, Acc, N, C>(
+            &mut acc,
+            lines.read(line),
+            first_line,
+            line,
+            values,
+            item,
+        );
     }
 
     comptime!(UnitCarrierWriteMicrokernel::new(item))
         .runtime()
-        .write::<Out, Idx, Acc, N, C>(acc, out, indices, count * row_lanes);
+        .write::<Out, Idx, Acc, N, C>(acc, out, indices, values);
 }
 
 #[cfg(test)]

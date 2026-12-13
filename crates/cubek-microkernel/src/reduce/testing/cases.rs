@@ -63,11 +63,14 @@ macro_rules! edge_rows {
             ]);
         }
 
-        /// A NaN twice: it ranks ahead of every number, so an extremum keeps the first.
+        /// A NaN twice: it ranks ahead of every number, so an extremum keeps the first; and it is
+        /// not zero, so it is set.
         mod nan {
             use super::*;
             use $crate::reduce::ReduceOperation;
             reduce_tests!($microkernel, $lines, $len, $width, Nan, [
+                any: ReduceOperation::Any,
+                all: ReduceOperation::All,
                 max: ReduceOperation::Max,
                 min: ReduceOperation::Min,
                 max_abs: ReduceOperation::MaxAbs,

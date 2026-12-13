@@ -26,7 +26,8 @@ impl UnitStridedReduceMicrokernel {
 #[cube]
 impl UnitStridedReduceMicrokernel {
     /// The lines of `input` from `first` on, a turn apart, accumulated by one unit from the
-    /// identity, line `l` as line `offset + l` of its row. It issues no barrier.
+    /// identity, line `l` as line `offset + l` of its row, a row of `values` values. It issues no
+    /// barrier.
     ///
     /// # Assumptions
     ///
@@ -38,11 +39,13 @@ impl UnitStridedReduceMicrokernel {
         input: &Tile,
         first: usize,
         offset: usize,
+        values: usize,
     ) -> RowsRead<C> {
         unit_strided_reduce_microkernel::<In, Acc, N, C>(
             input,
             first,
             offset,
+            values,
             self.item,
             self.stride,
         )
@@ -57,6 +60,7 @@ fn unit_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
     input: &Tile,
     first: usize,
     offset: usize,
+    values: usize,
     #[comptime] item: ReduceWorkItem,
     #[comptime] stride: usize,
 ) -> RowsRead<C> {
@@ -68,12 +72,12 @@ fn unit_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
     let full_steps = count / stride;
     for step in 0..full_steps {
         let line = first + step * stride;
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, values, item);
     }
 
     let last = first + full_steps * stride;
     if last < count {
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, values, item);
     }
     RowsRead::<C> {
         carrier: acc,

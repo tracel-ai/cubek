@@ -74,7 +74,7 @@ fn unit_walk_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulab
             let cell = input.at(&unit);
             let line = cell.flat::<In, N>().read(first_cell);
             let position = unit.origin(REDUCED);
-            accumulate_read::<In, Acc, N, C>(&mut acc, line, position, first_cell, item);
+            accumulate_read::<In, Acc, N, C>(&mut acc, line, position, first_cell, values, item);
         }
     }
 
@@ -90,6 +90,7 @@ fn unit_walk_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulab
                     lines.read(first_cell),
                     position,
                     first_cell,
+                    values,
                     item,
                 );
             }

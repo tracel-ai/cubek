@@ -80,9 +80,12 @@ fn plane_line_reduce_microkernel<
     #[comptime] item: ReduceWorkItem,
     #[comptime] lanes: usize,
 ) {
+    let window = input.at(plane);
+    let width = N::value();
+    let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
     let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes))
         .runtime()
-        .reduce::<In, Acc, N, C>(&input.at(plane), UNIT_POS_PLANE as usize, 0);
+        .reduce::<In, Acc, N, C>(&window, UNIT_POS_PLANE as usize, 0, values);
     let total = C::across(read.carrier, UnitShare::Plane, item.operation.monoid());
     comptime!(UnitRegionWriteMicrokernel::new(item))
         .runtime()
