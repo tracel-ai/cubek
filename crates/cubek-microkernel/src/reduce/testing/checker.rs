@@ -45,7 +45,7 @@ impl<M: MicrokernelLauncher> ScopeChecker for ReduceMicrokernelScopeChecker<M> {
             input: F32,
             accumulator: F32,
             lines_along: case.lines.to_lines_along(),
-            with_indices: false,
+            writes: case.operation.writes(),
         };
         let rows = LaunchedRows {
             item,

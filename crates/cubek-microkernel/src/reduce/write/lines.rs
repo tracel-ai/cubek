@@ -72,7 +72,7 @@ fn unit_lines_write_microkernel<
     #[comptime] item: ReduceWorkItem,
 ) {
     let operation = item.operation;
-    let writes = item.writes();
+    let writes = item.writes;
     let handed = indices.is_some();
     comptime!(assert!(
         item.has_indices_to_write(),

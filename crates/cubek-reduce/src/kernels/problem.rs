@@ -8,7 +8,9 @@ use cubecl::tile::launch::BoundaryPolicy;
 use cubecl::tile::layout::{ElemAlignment, VectorTile};
 use cubecl::tile::{Dimension, Geometry, Partitioning, Space};
 use cubecl::tune::Work;
-use cubek_microkernel::reduce::{BATCH, REDUCED, ReduceOperation, ReduceWorkItem, SLOTS};
+use cubek_microkernel::reduce::{
+    BATCH, REDUCED, ReduceOperation, ReduceWorkItem, ReduceWrites, SLOTS,
+};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tune_key::LineAlignment;
 
@@ -451,7 +453,10 @@ impl ReduceRoutineProblem {
             input: self.elements.input,
             accumulator: self.elements.accumulator,
             lines_along: self.lines_along(),
-            with_indices: self.indices.is_some(),
+            writes: match self.indices {
+                Some(_) => ReduceWrites::Both,
+                None => self.operation.writes(),
+            },
         }
     }
 
@@ -830,6 +835,24 @@ mod tests {
         let read = ROW_COUNT * ROW_VALUE_COUNT * problem.elements.input.size();
         let written = ROW_COUNT * (problem.elements.out.size() + U32.size());
         assert_eq!(problem.demand().bytes, read + written);
+    }
+
+    #[test]
+    fn a_work_item_handed_indices_writes_both_halves() {
+        let problem = ReduceRoutineProblem {
+            indices: Some(ReduceIndices {
+                element: U32,
+                layout: ReduceOperandLayout::dense_rows_of_value_count(1),
+            }),
+            ..ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::ArgMax)
+        };
+        assert_eq!(problem.work_item().writes, ReduceWrites::Both);
+    }
+
+    #[test]
+    fn a_work_item_without_indices_writes_its_operations_half() {
+        let problem = ReduceRoutineProblem::dense(&[4, 8], 1, ReduceOperation::ArgMax);
+        assert_eq!(problem.work_item().writes, ReduceWrites::Indices);
     }
 
     #[test]

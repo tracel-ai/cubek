@@ -1,6 +1,6 @@
 use crate::reduce::testing::{F32, LaunchedRows, bound};
 use crate::reduce::write::UnitLinesWriteMicrokernel;
-use crate::reduce::{Accumulable, BATCH, ReduceOperation, ReduceWorkItem};
+use crate::reduce::{Accumulable, BATCH, ReduceOperation, ReduceWorkItem, ReduceWrites};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, IntKind};
 use cubecl::tile::kind::Boundary;
@@ -41,7 +41,7 @@ impl ScopeChecker for BothHalvesScopeChecker {
                 input: F32,
                 accumulator: F32,
                 lines_along: BATCH,
-                with_indices: true,
+                writes: ReduceWrites::Both,
             },
             row_count: LINE_LANE_COUNT,
             value_count: 1,

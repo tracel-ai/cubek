@@ -97,7 +97,7 @@ impl RowColumns {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reduce::ReduceOperation;
+    use crate::reduce::{ReduceOperation, ReduceWrites};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::space::ComputeScope;
     use cubecl::tile::{Partitioning, Space};
@@ -148,7 +148,7 @@ mod tests {
             input: f32,
             accumulator: f32,
             lines_along,
-            with_indices: false,
+            writes: ReduceWrites::Values,
         }
     }
 
