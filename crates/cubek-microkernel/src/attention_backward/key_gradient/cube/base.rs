@@ -201,6 +201,20 @@ impl CubeKeyGradientMicrokernel {
     pub(crate) fn plane(&self) -> PlaneKeyGradientMicrokernel {
         self.plane
     }
+
+    /// The cube over its plane's pick at `settings`, its sums' scratch kept even where it changes
+    /// nothing on them ([`PlaneKeyGradientMicrokernel::picked`]): what a share beside the cube
+    /// builds on. `None` where the plane runs no pick.
+    pub(crate) fn picked(
+        hw: &Hardware,
+        item: &AttentionBackwardWorkItem,
+        settings: CubeKeyGradientMicrokernelSettings,
+    ) -> Option<Self> {
+        PlaneKeyGradientMicrokernel::picked(hw, item, settings.plane).map(|plane| Self {
+            plane,
+            planes_along_keys: settings.planes_along_keys,
+        })
+    }
 }
 
 impl CubeKeyGradientMicrokernel {

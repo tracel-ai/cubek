@@ -40,8 +40,6 @@ impl AttentionBackwardWorkItem {
         Ok([head, self.value_dim()?])
     }
 
-    /// The value dim.
-    ///
     /// # Errors
     ///
     /// [`ATTENTION_BACKWARD_NO_DIMS`], where it is zero.

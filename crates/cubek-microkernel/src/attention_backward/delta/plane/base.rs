@@ -89,13 +89,17 @@ impl Microkernel for PlaneDeltaMicrokernel {
     }
 
     /// One, a query a unit of the device's plane; none on a device that commits to no plane
-    /// width.
+    /// width, or for an item with no value dim.
     fn candidates(
         hw: &Hardware,
-        _item: &AttentionBackwardWorkItem,
+        item: &AttentionBackwardWorkItem,
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        queries(hw).map(|queries| Self { queries }).into_iter()
+        item.value_dim()
+            .ok()
+            .and(queries(hw))
+            .map(|queries| Self { queries })
+            .into_iter()
     }
 
     /// The output and its gradient are read a line of each at a time, so they share a width; the

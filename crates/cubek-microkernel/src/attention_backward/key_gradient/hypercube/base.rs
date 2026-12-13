@@ -1,5 +1,5 @@
 use crate::attention::plane::ScoreHolder;
-use crate::attention_backward::base::{HeldProduct, ProductBinder};
+use crate::attention_backward::base::{HeldProduct, ProductBinder, ScoreHolding};
 use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
 use crate::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernelSettings;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
@@ -168,11 +168,13 @@ impl HypercubeKeyGradientMicrokernel {
     /// differ. A cube reading its score through windows has each plane take every query of a
     /// stage over its own keys; one holding it has each take its own rows of them over all the
     /// cube's keys, which the planes split evenly ([`held_split`]). Its
-    /// parts bounce through the settings' `scratch` where the share's instruction bounces any.
+    /// parts bounce through the settings' `scratch` where the share's instruction bounces any
+    /// ([`ScoreHolding::new`]).
     ///
     /// `None` where the head dim, `head`, is no whole count of the instruction's `n`, a held
-    /// cube's planes split no stage evenly, a plane's part is one fragment, or the keys it
-    /// contracts are no whole count of the instruction's `k`.
+    /// cube's planes split no stage evenly, a plane's part is one fragment, the keys it
+    /// contracts are no whole count of the instruction's `k`, or `scratch` asks a whole grid that
+    /// neither the cube's sums nor the share bounce ([`ScoreHolding::keeping`]).
     fn sharing(
         hw: &Hardware,
         query_item: &MatmulWorkItem,
@@ -202,9 +204,15 @@ impl HypercubeKeyGradientMicrokernel {
             plane
                 .score()
                 .beside(hw, query_item, query_rows, part_columns, key_steps);
+        let share = ScoreHolding::new(plane.holder(), scratch, &query_gradient);
+        // A whole grid that neither the sums nor the share bounce runs as one tile does.
+        plane
+            .holding()
+            .keeping(scratch)
+            .or(share.keeping(scratch))?;
         Some(Self {
             cube,
-            share_scratch: share_scratch(scratch, &query_gradient),
+            share_scratch: share.scratch,
             query_gradient,
         })
     }
@@ -227,12 +235,12 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
          on a cmma instruction, or a manual mma of 16-bit operands whose accumulator the device \
          reads as its A, of the operands' element summing in f32, whose k divides the head and \
          value dims and a stage's queries and whose n divides the head and value dims, on a \
-         device that commits to one plane width, its scratch bouncing the sums through shared \
-         memory only where the instruction drains so; and its share of the query's gradient on \
+         device that commits to one plane width; its share of the query's gradient on \
          the score's instruction, whose n divides the head dim and whose k divides the keys a \
          plane contracts, each plane's part a whole count of its m along a stage's rows and more \
          than one fragment, a held cube's planes splitting each stage's rows in whole fragments \
-         and the head dim evenly";
+         and the head dim evenly; and a whole grid of scratch asked only where the sums' or the \
+         share's instruction drains through shared memory";
 
     /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
@@ -244,9 +252,10 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
         CubeKeyGradientMicrokernel::admits(item)
     }
 
-    /// The cube microkernel's candidates, each sharing the query's gradient on its score's
+    /// The cube microkernel's pick, its sums' scratch kept where it changes nothing on them
+    /// ([`CubeKeyGradientMicrokernel::picked`]), sharing the query's gradient on its score's
     /// instruction: a stage's queries by the head dim, walking the plane's keys in steps of its
-    /// `k`.
+    /// `k`. None where a whole grid asked bounces neither the sums nor the share.
     fn candidates(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
@@ -254,8 +263,9 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let query_item = item.summed_query_gradient(item.element);
         let (head, scratch) = (item.head_dim, settings.cube.plane.scratch);
-        CubeKeyGradientMicrokernel::candidates(hw, item, &settings.cube)
-            .filter_map(move |cube| Self::sharing(hw, &query_item, head, cube, scratch))
+        CubeKeyGradientMicrokernel::picked(hw, item, settings.cube)
+            .and_then(|cube| Self::sharing(hw, &query_item, head, cube, scratch))
+            .into_iter()
     }
 
     /// Its cube's, and the query's gradient's on the operands the share binds.
@@ -301,16 +311,6 @@ fn held_split(
     columns
         .is_multiple_of(along_columns)
         .then(|| (rows / along_rows, columns / along_columns))
-}
-
-/// The settings' `scratch` for a share drained through `product`'s instruction: as asked where it
-/// bounces its cells through shared memory, a cmma one; none where its units scale their own cells
-/// in place.
-fn share_scratch(scratch: Scratch, product: &PlaneFragmentMatmulMicrokernel) -> Scratch {
-    match product.cost().bounced_cell {
-        Some(_) => scratch,
-        None => Scratch::None,
-    }
 }
 
 /// [`HypercubeKeyGradientMicrokernel::window_bytes`].
@@ -454,8 +454,9 @@ mod tests {
     }
 
     /// On NVIDIA, planes reading their score through windows over a head dim of 16 share the
-    /// query's gradient on the score's cmma, which bounces its cells, whatever their keys'
-    /// gradient drains on: the share's bytes count every plane's one tile of scratch.
+    /// query's gradient on the score's cmma, which bounces its cells, while their keys' gradient
+    /// drains on a manual `mma`, which bounces none: the share's bytes count every plane's one
+    /// tile of scratch.
     #[test]
     fn the_share_counts_the_scratch_its_own_instruction_bounces() {
         let item = item(16);
@@ -464,6 +465,8 @@ mod tests {
             .expect("NVIDIA runs the default hypercube over a head dim of 16");
         assert_eq!(hypercube.cube.holder(), ScoreHolder::Window);
         assert_ne!(hypercube.seq_q(), 16);
+        // One tile asked of sums that bounce nothing resolves to none.
+        assert_eq!(hypercube.cube.plane().holding().scratch, Scratch::None);
         let product = item.summed_query_gradient(item.element);
         let bounced = hypercube
             .query_gradient
@@ -474,6 +477,53 @@ mod tests {
             hypercube.share_bytes(&item),
             hypercube.plane_count() * bounced + met
         );
+    }
+
+    /// On the same device and head dim, the listed whole grid declines in the cube, whose sums
+    /// bounce nothing, but runs in the hypercube, whose share bounces it: the share's bytes count
+    /// every plane's whole grid.
+    #[test]
+    fn the_listed_whole_grid_runs_where_the_share_bounces_it() {
+        let (hw, item) = (nvidia(), item(16));
+        let settings = on(CubeKeyGradientMicrokernelSettings {
+            plane: PlaneKeyGradientMicrokernelSettings::DEFAULT.whole_grid(),
+            ..CubeKeyGradientMicrokernelSettings::DEFAULT
+        });
+        assert!(HypercubeKeyGradientMicrokernelSettings::listed().contains(&settings));
+        let cubes = CubeKeyGradientMicrokernel::candidates(&hw, &item, &settings.cube).count();
+        assert_eq!(cubes, 0);
+        let hypercube = HypercubeKeyGradientMicrokernel::best(&hw, &item, &settings)
+            .expect("NVIDIA runs the listed whole grid's hypercube over a head dim of 16");
+        assert_eq!(hypercube.cube.plane().holding().scratch, Scratch::None);
+        assert_eq!(hypercube.share_scratch, Scratch::WholeGrid);
+        let product = item.summed_query_gradient(item.element);
+        let bounced = hypercube
+            .query_gradient
+            .scratch_bytes(&product, Scratch::WholeGrid);
+        let one_tile = hypercube
+            .query_gradient
+            .scratch_bytes(&product, Scratch::OneTile);
+        assert!(bounced > one_tile);
+        let met = hypercube.seq_q() * item.head_dim * item.sum.size();
+        assert_eq!(
+            hypercube.share_bytes(&item),
+            hypercube.plane_count() * bounced + met
+        );
+    }
+
+    /// On NVIDIA, held planes and their share run on the manual `mma`, which bounces nothing: a
+    /// whole grid there runs as one tile does, and declines while one tile runs.
+    #[test]
+    fn a_whole_grid_nothing_bounces_declines() {
+        let (hw, item) = (nvidia(), item(64));
+        let held = PlaneKeyGradientMicrokernelSettings::DEFAULT.score_in_fragments();
+        let one_tile = planes(held, 2);
+        let hypercubes = HypercubeKeyGradientMicrokernel::candidates(&hw, &item, &one_tile).count();
+        assert_ne!(hypercubes, 0);
+        let whole_grid = planes(held.whole_grid(), 2);
+        let hypercubes =
+            HypercubeKeyGradientMicrokernel::candidates(&hw, &item, &whole_grid).count();
+        assert_eq!(hypercubes, 0);
     }
 
     /// Planes splitting a cube's keys and reading their score through windows meet in shared

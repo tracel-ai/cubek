@@ -259,7 +259,7 @@ impl PlaneQueryGradientMicrokernel {
     /// The plane over the tile's picks for its three products, `settings` counting the device's
     /// matrix unit ([`candidates`](Microkernel::candidates)). `None` where the tile picks no
     /// instruction for one of them, or where the settings' scratch changes nothing on the query
-    /// gradient's instruction ([`ScoreHolding::new`]).
+    /// gradient's instruction ([`ScoreHolding::keeping`]).
     fn picked(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
@@ -288,7 +288,8 @@ impl PlaneQueryGradientMicrokernel {
             query_tile,
         )?;
         Some(Self {
-            holding: ScoreHolding::new(holder, settings.scratch, &query_gradient)?,
+            holding: ScoreHolding::new(holder, settings.scratch, &query_gradient)
+                .keeping(settings.scratch)?,
             score,
             score_gradient,
             query_gradient,
@@ -364,7 +365,14 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = HeldProduct::plane_work(&held(self, item), planes.width);
+        let held = HeldProduct::owned_by_queries(
+            item,
+            item.element,
+            self.score,
+            self.score_gradient,
+            self.query_gradient,
+        );
+        estimate.work = HeldProduct::plane_work(&held, planes.width);
     }
 }
 
@@ -397,19 +405,6 @@ fn vectorize(
         product.bind(vectorization);
     }
     vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
-}
-
-/// Its three multiplications on `item`, which the plane's units hold at once.
-fn held(
-    plane: &PlaneQueryGradientMicrokernel,
-    item: &AttentionBackwardWorkItem,
-) -> [HeldProduct<PlaneFragmentMatmulMicrokernel>; 3] {
-    [
-        (plane.score, item.score(Q)),
-        (plane.score_gradient, item.score_gradient(Q)),
-        (plane.query_gradient, item.query_gradient(item.element)),
-    ]
-    .map(|(microkernel, item)| HeldProduct { microkernel, item })
 }
 
 /// The query gradient's tiling of its fragments, one head, the value dim the score gradient's

@@ -204,7 +204,15 @@ impl Microkernel for UnitKeyGradientMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = HeldProduct::unit_work(&held(self, item));
+        let held = HeldProduct::owned_by_keys(
+            item,
+            item.sum,
+            self.score,
+            self.score_gradient,
+            self.value_gradient,
+            self.key_gradient,
+        );
+        estimate.work = HeldProduct::unit_work(&held);
     }
 }
 
@@ -233,20 +241,6 @@ fn vectorize(
         product.bind(vectorization);
     }
     vectorization.restate(AttentionBackwardOperand::key_rows(), Some);
-}
-
-/// Its four multiplications on `item`, which a unit holds at once.
-fn held(
-    unit: &UnitKeyGradientMicrokernel,
-    item: &AttentionBackwardWorkItem,
-) -> [HeldProduct<UnitRegistersMatmulMicrokernel>; 4] {
-    [
-        (unit.score, item.score(S)),
-        (unit.score_gradient, item.score_gradient(S)),
-        (unit.value_gradient, item.value_gradient(item.sum)),
-        (unit.key_gradient, item.key_gradient(item.sum)),
-    ]
-    .map(|(microkernel, item)| HeldProduct { microkernel, item })
 }
 
 #[cfg(test)]

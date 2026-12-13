@@ -2,7 +2,8 @@
 //! their blueprint, and how they place their cubes.
 
 use crate::kernels::{
-    AttentionBackwardProblem, AttentionBackwardWalk, KeyGradientElement, WalkStages, key_walk_count,
+    AttentionBackwardProblem, AttentionBackwardWalk, KeyGradientElement, WalkSharing, WalkStages,
+    key_walk_count,
 };
 use cubecl::features::AtomicUsage;
 use cubecl::ir::Type;
@@ -104,10 +105,20 @@ pub(super) fn key_walk_estimate(
     )
     .adding_query_gradient();
     if let Some(sharing) = count.sharing.as_mut() {
-        sharing.window_bytes += microkernel.share_bytes(&item) as u64;
-        sharing.drain_atomics = met_atomics(microkernel, &item);
+        add_share(sharing, microkernel, &item);
     }
     walk.estimate(problem, &count)
+}
+
+/// `sharing` with `microkernel`'s share added: the shared memory it opens beside the walk's, and
+/// the atomic adds it drains with ([`met_atomics`]).
+fn add_share(
+    sharing: &mut WalkSharing,
+    microkernel: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) {
+    sharing.window_bytes += microkernel.share_bytes(item) as u64;
+    sharing.drain_atomics = met_atomics(microkernel, item);
 }
 
 /// The atomic adds a stage's share drains with where `microkernel`'s planes meet in shared memory:

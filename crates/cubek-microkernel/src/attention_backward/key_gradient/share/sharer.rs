@@ -1,13 +1,10 @@
+use super::QueryGradientAdder;
 use crate::attention::{D, Q, S};
 use crate::attention_backward::base::{contract_held, scale_rows};
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Level, Region, Scratch, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-
-mod adder;
-
-pub use adder::QueryGradientAdder;
 
 /// What shares a walk owned by keys out into the query's gradient beside its own gradients:
 /// `scale · score_gradient · key` for each stage's queries, into a sum every cube that sees those

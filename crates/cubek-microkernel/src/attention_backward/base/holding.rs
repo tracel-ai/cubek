@@ -14,21 +14,26 @@ pub struct ScoreHolding {
 impl ScoreHolding {
     /// `holder`, and `scratch` for sums drained through `sum`'s instruction: as asked where the
     /// instruction drains by bouncing its cells through shared memory, a cmma one; none for one
-    /// whose units hold their own cells and scale them in place, where one tile at a time is the
-    /// least it bounces. `None` for a whole grid on such an instruction, which would bounce
-    /// nothing either.
+    /// whose units hold their own cells and scale them in place.
     pub fn new(
         holder: ScoreHolder,
         scratch: Scratch,
         sum: &PlaneFragmentMatmulMicrokernel,
-    ) -> Option<Self> {
-        let bounces = sum.cost().bounced_cell.is_some();
-        let scratch = match (bounces, scratch) {
-            (true, scratch) => Some(scratch),
-            (false, Scratch::None | Scratch::OneTile) => Some(Scratch::None),
-            (false, Scratch::WholeGrid) => None,
+    ) -> Self {
+        let scratch = match sum.cost().bounced_cell {
+            Some(_) => scratch,
+            None => Scratch::None,
         };
-        scratch.map(|scratch| Self { holder, scratch })
+        Self { holder, scratch }
+    }
+
+    /// Itself where it bounces what `asked` asks of it. `None` where a whole grid was asked of
+    /// sums that bounce nothing, which runs as one tile does.
+    pub fn keeping(self, asked: Scratch) -> Option<Self> {
+        match asked {
+            Scratch::WholeGrid => (self.scratch == Scratch::WholeGrid).then_some(self),
+            Scratch::None | Scratch::OneTile => Some(self),
+        }
     }
 
     /// Bytes of a plane's windows over a step's score of `cells` cells: the scores and the
@@ -135,7 +140,7 @@ mod tests {
         let sum = score(ScoreHolder::Window);
         assert!(sum.cost().bounced_cell.is_some());
         for scratch in [Scratch::None, Scratch::OneTile, Scratch::WholeGrid] {
-            let holding = ScoreHolding::new(ScoreHolder::Window, scratch, &sum);
+            let holding = ScoreHolding::new(ScoreHolder::Window, scratch, &sum).keeping(scratch);
             assert_eq!(holding.map(|holding| holding.scratch), Some(scratch));
         }
     }
@@ -146,17 +151,19 @@ mod tests {
     fn a_sum_bouncing_nothing_takes_no_scratch_for_one_tile() {
         let sum = score(ScoreHolder::Fragments);
         assert!(sum.cost().bounced_cell.is_none());
-        let holding = ScoreHolding::new(ScoreHolder::Fragments, Scratch::OneTile, &sum);
+        let holding = ScoreHolding::new(ScoreHolder::Fragments, Scratch::OneTile, &sum)
+            .keeping(Scratch::OneTile);
         assert_eq!(holding.map(|holding| holding.scratch), Some(Scratch::None));
     }
 
-    /// A whole grid on a sum whose units scale their own cells declines: it would bounce nothing
-    /// either.
+    /// A whole grid on a sum whose units scale their own cells resolves to none, and is not kept:
+    /// it would bounce nothing either.
     #[test]
-    fn a_whole_grid_on_a_sum_bouncing_nothing_declines() {
+    fn a_whole_grid_on_a_sum_bouncing_nothing_is_not_kept() {
         let sum = score(ScoreHolder::Fragments);
         let holding = ScoreHolding::new(ScoreHolder::Fragments, Scratch::WholeGrid, &sum);
-        assert_eq!(holding, None);
+        assert_eq!(holding.scratch, Scratch::None);
+        assert_eq!(holding.keeping(Scratch::WholeGrid), None);
     }
 
     /// Windows over a step hold the scores and the gradient against the probabilities at the

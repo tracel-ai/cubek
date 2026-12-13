@@ -183,8 +183,10 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     }
 
     for plane in cube.planes() {
+        let sums = sums.at(&plane);
         plane_microkernel.runtime().store::<EA>(
-            &sums.at(&plane),
+            &sums.key,
+            &sums.value,
             &key_gradient.at(&plane),
             &value_gradient.at(&plane),
             scale,

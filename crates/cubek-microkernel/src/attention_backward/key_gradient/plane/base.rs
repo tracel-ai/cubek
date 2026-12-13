@@ -260,17 +260,19 @@ impl PlaneKeyGradientMicrokernel {
         )
     }
 
-    /// The keys' sum scaled, and both drained into the gradients, all windowed to one plane's
-    /// keys.
+    /// The keys' sum `key_sum` scaled and drained into `key_gradient`, and the values' sum
+    /// `value_sum` into `value_gradient`, all windowed to one plane's keys.
     pub(crate) fn store<EA: Float>(
         &self,
-        sums: &KeyGradientSums,
+        key_sum: &Tile,
+        value_sum: &Tile,
         key_gradient: &Tile,
         value_gradient: &Tile,
         scale: EA,
     ) {
         microkernel::store::<EA>(
-            sums,
+            key_sum,
+            value_sum,
             key_gradient,
             value_gradient,
             scale,
@@ -294,14 +296,18 @@ impl PlaneKeyGradientMicrokernel {
     pub(crate) fn score_gradient_levels(&self, planes: &[(Dimension, usize)]) -> Vec<Level> {
         self.score_gradient.tile_levels(planes)
     }
-}
 
-impl PlaneKeyGradientMicrokernel {
+    /// Where it holds the score, and what its sums bounce through.
+    pub(crate) fn holding(&self) -> ScoreHolding {
+        self.holding
+    }
+
     /// The plane over the tile's picks for its four products, `settings` counting the device's
-    /// matrix unit ([`candidates`](Microkernel::candidates)). `None` where the tile picks no
-    /// instruction for one of them, or where the settings' scratch changes nothing on the keys'
-    /// gradient's instruction ([`ScoreHolding::new`]).
-    fn picked(
+    /// matrix unit ([`candidates`](Microkernel::candidates)), its sums' scratch resolved on the
+    /// keys' gradient's instruction ([`ScoreHolding::new`]) but kept even where it changes
+    /// nothing there: a share of the query's gradient beside the plane may still bounce it.
+    /// `None` where the tile picks no instruction for one of them.
+    pub(crate) fn picked(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
         settings: PlaneKeyGradientMicrokernelSettings,
@@ -328,7 +334,7 @@ impl PlaneKeyGradientMicrokernel {
         let value_gradient = reader(&score, &value_item, value_tile)?;
         let key_gradient = reader(&score_gradient, &key_item, key_tile)?;
         Some(Self {
-            holding: ScoreHolding::new(holder, settings.scratch, &key_gradient)?,
+            holding: ScoreHolding::new(holder, settings.scratch, &key_gradient),
             score,
             score_gradient,
             value_gradient,
@@ -379,13 +385,16 @@ impl Microkernel for PlaneKeyGradientMicrokernel {
     /// settings' counts of the device's matrix unit. Each is asked of the tile with the sources its
     /// kernel opens the sum on: in windows, two drained sums and two of their cast windows; held,
     /// two sums contracted again, each gradient reading runs of its sum's cells. None where the
-    /// tile picks no instruction for one of them.
+    /// tile picks no instruction for one of them, or where the settings ask a whole grid of sums
+    /// that bounce nothing ([`ScoreHolding::keeping`]).
     fn candidates(
         hw: &Hardware,
         item: &AttentionBackwardWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        Self::picked(hw, item, *settings).into_iter()
+        Self::picked(hw, item, *settings)
+            .and_then(|plane| plane.holding.keeping(settings.scratch).map(|_| plane))
+            .into_iter()
     }
 
     /// Each multiplication's own, on the operands it binds, and each gradient's sum's drain
@@ -410,7 +419,15 @@ impl Microkernel for PlaneKeyGradientMicrokernel {
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = HeldProduct::plane_work(&held(self, item), planes.width);
+        let held = HeldProduct::owned_by_keys(
+            item,
+            item.element,
+            self.score,
+            self.score_gradient,
+            self.value_gradient,
+            self.key_gradient,
+        );
+        estimate.work = HeldProduct::plane_work(&held, planes.width);
     }
 }
 
@@ -469,20 +486,6 @@ fn vectorize(
         product.bind(vectorization);
     }
     vectorization.restate(AttentionBackwardOperand::key_rows(), Some);
-}
-
-/// Its four multiplications on `item`, which the plane's units hold at once.
-fn held(
-    plane: &PlaneKeyGradientMicrokernel,
-    item: &AttentionBackwardWorkItem,
-) -> [HeldProduct<PlaneFragmentMatmulMicrokernel>; 4] {
-    [
-        (plane.score, item.score(S)),
-        (plane.score_gradient, item.score_gradient(S)),
-        (plane.value_gradient, item.value_gradient(item.element)),
-        (plane.key_gradient, item.key_gradient(item.element)),
-    ]
-    .map(|(microkernel, item)| HeldProduct { microkernel, item })
 }
 
 #[cfg(test)]

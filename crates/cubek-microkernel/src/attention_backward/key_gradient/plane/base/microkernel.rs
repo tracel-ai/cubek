@@ -101,7 +101,8 @@ pub fn plane_key_gradient<EA: Float, ES: Float>(
     }
 
     store::<EA>(
-        &sums,
+        &sums.key,
+        &sums.value,
         key_gradient,
         value_gradient,
         scale,
@@ -109,18 +110,20 @@ pub fn plane_key_gradient<EA: Float, ES: Float>(
     );
 }
 
-/// [`PlaneKeyGradientMicrokernel::store`]: the keys' sum scaled, its `keys` rows, and both sums
-/// drained into the gradients, all windowed to one plane's keys.
+/// [`PlaneKeyGradientMicrokernel::store`]: the keys' sum `key_sum` scaled, its `keys` rows,
+/// drained into `key_gradient`, and the values' sum `value_sum` into `value_gradient`, all
+/// windowed to one plane's keys.
 #[cube]
 pub fn store<EA: Float>(
-    sums: &KeyGradientSums,
+    key_sum: &Tile,
+    value_sum: &Tile,
     key_gradient: &Tile,
     value_gradient: &Tile,
     scale: EA,
     #[comptime] keys: usize,
 ) {
-    drain_scaled::<EA>(&sums.key, key_gradient, scale, keys);
-    sums.value.drained_into(value_gradient);
+    drain_scaled::<EA>(key_sum, key_gradient, scale, keys);
+    value_sum.drained_into(value_gradient);
 }
 
 /// [`PlaneKeyGradientMicrokernel::step`], through the windows where there are any, held in the
