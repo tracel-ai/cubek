@@ -29,13 +29,6 @@ pub const ENCODED_STORE_NEEDS_PLANES: Decline = Decline::Unserved {
           device has no plane instructions",
 };
 
-/// What a routine whose owners meet in no cube declines a store that encodes its rows with: the
-/// cube is where a stage of its rows is encoded.
-pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
-    why: "a store that encodes its rows encodes a cube's stage once its owners have written it, \
-          and this routine walks the launch's planes, which no cube holds",
-};
-
 /// How a producer stores the rows it computes: as its element, packed under block scales of
 /// `block` elements along each row, `scales_per_word` of them a word, or as 8-bit floats under one
 /// scale a row, each as the lhs of a product reads it.

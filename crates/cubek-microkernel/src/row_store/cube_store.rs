@@ -1,6 +1,5 @@
-use super::CubeStage;
-use cubecl::tile::launch::{Destination, DestinationLaunch};
-use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor, TileTensorLaunch};
+use super::{CubeStage, OwnerLines};
+use cubecl::tile::{Region, StageStorage, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// A cube's window of a producer's output, and where the cube's owners write their lines: the
@@ -35,11 +34,8 @@ impl CubeStore {
     /// stage, which starts `first` lines into it.
     pub fn owner(&self, region: &Region, first: usize) -> OwnerLines {
         match comptime!(self.form.clone()) {
-            CubeStage::Direct => OwnerLines::window(self.out.at(region)),
-            CubeStage::Encoded { .. } => OwnerLines {
-                tile: self.stage.clone(),
-                first,
-            },
+            CubeStage::Direct => OwnerLines::from_window(self.out.at(region)),
+            CubeStage::Encoded { .. } => OwnerLines::from_stage_run(self.stage.clone(), first),
         }
     }
 
@@ -50,52 +46,5 @@ impl CubeStore {
             sync_cube();
             self.out.quantize_from(&self.stage);
         }
-    }
-}
-
-/// Where one owner writes the lines of its box, in the order its box lays them out: a window it
-/// writes at its own positions, or a run of a cube's stage starting `first` lines in.
-#[derive(CubeType)]
-pub struct OwnerLines {
-    tile: Tile,
-    first: usize,
-}
-
-#[cube]
-impl OwnerLines {
-    /// The lines of `window`, an owner's window of an output, written where they lie.
-    pub fn window(window: Tile) -> OwnerLines {
-        OwnerLines {
-            tile: window,
-            first: 0usize,
-        }
-    }
-
-    /// Line `line` of the owner's box written as `value`.
-    pub fn write<E: Float, N: Size>(&mut self, line: usize, value: Vector<E, N>) {
-        let mut lines = self.tile.flat_mut::<E, N>();
-        lines.write(self.first + line, value);
-    }
-}
-
-/// A packed output a producer's cubes encode their rows into ([`CubeStore`]): bound as one tile of
-/// its words under their block scales, as a product reads its packed lhs.
-pub struct Encoded;
-
-#[cube]
-impl Destination for Encoded {
-    type Arg<E: Numeric> = TileTensor<'static>;
-    type Served<E: Numeric> = Tile;
-
-    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
-        arg.tile_mut(partitioning)
-    }
-}
-
-impl DestinationLaunch for Encoded {
-    type Operand = TileTensorLaunch;
-
-    fn arg<E: Numeric>(operand: TileTensorLaunch) -> TileTensorLaunch {
-        operand
     }
 }

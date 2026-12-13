@@ -1,4 +1,5 @@
 use super::kernel::cube_swiglu_kernel;
+use crate::kernels::SwigluPartitioning;
 use crate::kernels::{
     SwigluBinding, SwigluBlueprint, SwigluRoutine, SwigluRoutineProblem, SwigluTensors,
 };
@@ -9,7 +10,7 @@ use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_microkernel::row_store::OwnerMemory;
 use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
-use cubek_microkernel::swiglu::{H, R, SwigluOperand, SwigluPartitioning};
+use cubek_microkernel::swiglu::{H, R, SwigluOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};

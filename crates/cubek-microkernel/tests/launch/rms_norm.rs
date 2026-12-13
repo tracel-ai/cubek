@@ -16,7 +16,7 @@ use cubek_microkernel::rms_norm::cube::{
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings, plane_rms_norm_microkernel,
 };
-use cubek_microkernel::rms_norm::{B, D, R, RmsNormPartitioning, RmsNormScale, RmsNormWorkItem};
+use cubek_microkernel::rms_norm::{B, D, R, RmsNormScale, RmsNormWorkItem};
 use cubek_microkernel::row_store::{CubeStage, OwnerLines, RowStore};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -108,34 +108,29 @@ impl RmsNormLaunch {
     ) -> Result<(), Decline> {
         let (store, dim) = (self.item.store, self.item.dim);
         let space = Space::new(&[(B, 1), (R, self.rows), (D, dim)]);
-        let (partitioning, plane_width) = match self.microkernel {
+        // A cube for every box of rows of the batch entry, or a plane of the launch for every row.
+        let (levels, plane_width) = match self.microkernel {
             RmsNormMicrokernel::Plane(microkernel) => (
-                RmsNormPartitioning::over_planes(
-                    space.clone(),
-                    Levels::leaf(&[(R, 1), (D, dim)]),
-                    PlaneOrder::new(&[(R, 1)], CubeOrder::RowMajor),
-                ),
+                Levels::leaf(&[(R, 1), (D, dim)])
+                    .launch_planes(&[R, B], PlaneOrder::new(&[(R, 1)], CubeOrder::RowMajor)),
                 microkernel.lanes,
             ),
             RmsNormMicrokernel::Cube(microkernel) => (
-                RmsNormPartitioning::new(
-                    space.clone(),
-                    Levels::leaf(&[(R, 1), (D, microkernel.plane.run)])
-                        .planes(&[(store.cut(), microkernel.planes)]),
-                    store,
-                ),
+                Levels::leaf(&[(R, 1), (D, microkernel.plane.run)])
+                    .planes(&[(store.cut(), microkernel.planes)])
+                    .cubes(&[R])
+                    .batches(&[B]),
                 microkernel.plane.lanes,
             ),
             RmsNormMicrokernel::CubeGroups(microkernel) => (
-                RmsNormPartitioning::new(
-                    space.clone(),
-                    Levels::leaf(&[(R, 1), (D, dim)]).planes(&[(R, 1)]),
-                    store,
-                ),
+                Levels::leaf(&[(R, 1), (D, dim)])
+                    .planes(&[(R, 1)])
+                    .cubes(&[R])
+                    .batches(&[B]),
                 microkernel.units,
             ),
         };
-        let partitioning = partitioning.as_tile().clone();
+        let partitioning = Partitioning::new(space.clone(), levels.build());
         let grid = Grid::Stated {
             cube_count: partitioning.cube_count(),
             cube_dim: partitioning.cube_dim(plane_width as u32),
@@ -219,7 +214,7 @@ fn plane_rms_norm_kernel<E: Float, N: Size>(
     );
     let scale = RmsNormScale::new(epsilon, microkernel.dim);
     for plane in &partitioning {
-        let mut row_out = OwnerLines::window(o.at(&plane));
+        let mut row_out = OwnerLines::from_window(o.at(&plane));
         plane_rms_norm_microkernel::<E, N>(
             &x.at(&plane),
             &w.at(&plane),

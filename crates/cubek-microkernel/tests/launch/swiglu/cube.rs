@@ -10,7 +10,7 @@ use cubek_microkernel::row_store::{CubeStage, RowStore};
 use cubek_microkernel::swiglu::cube::{
     CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings, cube_swiglu_microkernel,
 };
-use cubek_microkernel::swiglu::{D, H, R, SwigluPartitioning, SwigluWorkItem};
+use cubek_microkernel::swiglu::{D, H, R, SwigluWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -72,13 +72,14 @@ impl SwigluLaunch {
             store.width_dimensions(self.microkernel.run()),
         ]
         .concat();
-        let partitioning = SwigluPartitioning::new(
+        // A cube for every box of rows and of a run of their width, both halves of it.
+        let partitioning = Partitioning::new(
             space.clone(),
-            Levels::leaf(&run_box).planes(&[(R, 1)]),
-            store,
-        )
-        .as_tile()
-        .clone();
+            Levels::leaf(&run_box)
+                .planes(&[(R, 1)])
+                .cubes(&[R, store.cut()])
+                .build(),
+        );
         let grid = Grid::Stated {
             cube_count: partitioning.cube_count(),
             cube_dim: partitioning.cube_dim(self.microkernel.units as u32),

@@ -1,4 +1,5 @@
 use super::kernel::cube_groups_rms_norm_kernel;
+use crate::kernels::RmsNormPartitioning;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
     RmsNormTensors,
@@ -11,7 +12,7 @@ use cubecl::tile::launch::Vectorization;
 use cubek_microkernel::rms_norm::cube::{
     UnitGroupRmsNormMicrokernel, UnitGroupRmsNormMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{R, RmsNormOperand, RmsNormPartitioning};
+use cubek_microkernel::rms_norm::{R, RmsNormOperand};
 use cubek_microkernel::row_store::OwnerMemory;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};

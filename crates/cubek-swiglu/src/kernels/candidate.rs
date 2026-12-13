@@ -9,7 +9,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
-use cubek_microkernel::row_store::Encoded;
+use cubek_microkernel::row_store::EncodedDestination;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, PreparedLaunches, Routine};
 use std::sync::Arc;
@@ -133,7 +133,9 @@ where
     /// Why this device cannot encode the gate at this setting, or why `out` cannot hold it.
     pub fn launch_encoded(&self, call: &SwigluCall, out: StoredTensor) -> Result<(), Decline> {
         let tensors = SwigluTensors::encoded(&call.client, &self.hw, call.both.clone(), out)?;
-        self.launch_on::<Encoded, _>(&tensors, |blueprint, grid| tensors.bind(blueprint, grid))
+        self.launch_on::<EncodedDestination, _>(&tensors, |blueprint, grid| {
+            tensors.bind(blueprint, grid)
+        })
     }
 
     /// The gate of [`launch`](Self::launch), written into `out` as a product reads its lhs:

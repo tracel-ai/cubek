@@ -1,11 +1,12 @@
 //! A SwiGLU launch's compile-time decisions.
 
+use crate::kernels::SwigluPartitioning;
 use crate::kernels::SwigluRoutineProblem;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::row_store::CubeStage;
-use cubek_microkernel::swiglu::{SwigluOperand, SwigluPartitioning};
+use cubek_microkernel::swiglu::SwigluOperand;
 use cubek_std::Hardware;
 
 /// What a routine declines with where a blueprint binds its operands at a width other than the

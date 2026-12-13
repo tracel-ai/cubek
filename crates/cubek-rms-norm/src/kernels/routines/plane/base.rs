@@ -1,7 +1,7 @@
 use super::kernel::plane_rms_norm_kernel;
 use crate::kernels::{
-    RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
-    RmsNormTensors,
+    RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormPartitioning, RmsNormRoutine,
+    RmsNormRoutineProblem, RmsNormTensors,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Levels;
@@ -12,11 +12,18 @@ use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{D, R, RmsNormOperand, RmsNormPartitioning};
-use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_A_CUBE, RowStore};
+use cubek_microkernel::rms_norm::{D, R, RmsNormOperand};
+use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+
+/// What the plane routine declines a store that encodes its rows with: the cube is where a stage
+/// of the rows is encoded, and its owners meet in no cube.
+pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
+    why: "a store that encodes its rows encodes a cube's stage once its owners have written it, \
+          and this routine walks the launch's planes, which no cube holds",
+};
 
 /// The norm with every row owned by a plane of the launch, which groups its planes in cubes of
 /// several, consecutive rows a cube. Each plane reads its row once and sums its lanes' partials

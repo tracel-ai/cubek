@@ -20,10 +20,8 @@ use cubek_std::microkernel::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeSwigluMicrokernel {
     /// Lines of the row one run spans ([`candidates`](Self::candidates)). An extent the kernel
-    /// compiles, as the width a [`SwigluPartitioning`] compiles in is: the units walk their share
-    /// of it, and the autotune key holds the width exactly.
-    ///
-    /// [`SwigluPartitioning`]: crate::swiglu::SwigluPartitioning
+    /// compiles, as the width its routine's partitioning compiles in is: the units walk their
+    /// share of it, and the autotune key holds the width exactly.
     pub run_lines: usize,
     /// Units sharing a run: the settings' target snapped to a power of two, no larger than a cube
     /// holds, nor than the run has lines, so no unit holds nothing while the others hold several.

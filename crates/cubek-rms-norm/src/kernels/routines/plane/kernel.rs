@@ -23,7 +23,7 @@ pub fn plane_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     let o = dest.tile();
     let scale = RmsNormScale::new(epsilon, microkernel.dim);
     for plane in &partitioning {
-        let mut row_out = OwnerLines::window(o.at(&plane));
+        let mut row_out = OwnerLines::from_window(o.at(&plane));
         plane_rms_norm_microkernel::<E, N>(
             &x.at(&plane),
             &w.at(&plane),

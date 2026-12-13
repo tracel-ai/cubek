@@ -1,10 +1,11 @@
 //! An RMS-norm launch's compile-time decisions.
 
+use crate::kernels::RmsNormPartitioning;
 use crate::kernels::RmsNormRoutineProblem;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubek_microkernel::rms_norm::{RmsNormOperand, RmsNormPartitioning};
+use cubek_microkernel::rms_norm::RmsNormOperand;
 use cubek_microkernel::row_store::CubeStage;
 use cubek_std::Hardware;
 
@@ -86,11 +87,11 @@ impl<M> RmsNormBlueprint<M> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kernels::RmsNormPartitioning;
     use crate::kernels::{
         CubeGroupsRmsNormRoutine, CubeRmsNormRoutine, PlaneRmsNormRoutine, RmsNormRoutineProblem,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::rms_norm::RmsNormPartitioning;
     use cubek_microkernel::row_store::WIDTH;
     use cubek_std::devices;
     use cubek_std::routine::Routine;

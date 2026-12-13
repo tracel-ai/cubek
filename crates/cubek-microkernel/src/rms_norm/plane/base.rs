@@ -21,8 +21,7 @@ pub struct PlaneRmsNormMicrokernel {
     pub lanes: usize,
     /// Elements of the row the plane holds: the whole row, or a cube's plane's run of it. Like
     /// `dim`, an extent the kernel compiles, the exception
-    /// [`RmsNormPartitioning::kernel`](crate::rms_norm::RmsNormPartitioning::kernel)
-    /// argues: the lanes size their registers by it, and the autotune key holds the dim exactly.
+    /// its routine's partitioning argues: the lanes size their registers by it, and the autotune key holds the dim exactly.
     pub run: usize,
     /// The dim the whole row spans, which its scale divides by.
     pub dim: usize,

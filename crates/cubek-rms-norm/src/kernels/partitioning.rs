@@ -1,17 +1,11 @@
-use crate::row_store::{ROWS, RowStore, WIDTH};
+//! How an RMS-norm routine places its microkernel's rows over a problem.
+
 use cubecl::tile::{
-    Dimension, Levels, Partitioning, Space,
+    Levels, Partitioning, Space,
     space::{ComputeScope, PlaneOrder},
 };
-use cubek_std::matmul_dimensions::batch_dimension;
-
-/// A row: the dimension the norm is taken independently along, the rows of the product it feeds.
-pub const R: Dimension = ROWS;
-/// The normalized dim, which every row spans and the weight runs along: the contraction of the
-/// product it feeds. A packed store states it as its blocks ([`RowStore::width_dimensions`]).
-pub const D: Dimension = WIDTH;
-/// The batch the rows come in: each entry's rows lie at their own stride from the last entry's.
-pub const B: Dimension = batch_dimension(0);
+use cubek_microkernel::rms_norm::{B, D, R};
+use cubek_microkernel::row_store::RowStore;
 
 /// How a routine of this kind places its microkernel's rows over a problem: a cube for every box
 /// of rows of every batch entry, and inside the cube's box the levels the routine and its
