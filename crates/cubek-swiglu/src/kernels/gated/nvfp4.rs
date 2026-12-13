@@ -1,7 +1,7 @@
 //! NVFP4 layout and output descriptors for fused gated SwiGLU + NVFP4 quantization.
 
-use crate::kernels::{BoundElement, GatedSink};
-use cubecl::ir::ElemType;
+use crate::kernels::GatedSink;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::swiglu::cube::{
@@ -269,6 +269,41 @@ impl Nvfp4LayoutSpec {
     }
 }
 
+/// The float element an NVFP4 sink's calibration bound holds, which picks the
+/// [`BoundScalar`](cubek_microkernel::swiglu::cube::BoundScalar) its launch binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundElement {
+    F32,
+    F16,
+    Bf16,
+}
+
+impl TryFrom<ElemType> for BoundElement {
+    type Error = Decline;
+
+    /// # Errors
+    ///
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] for an element other than `f32`, `f16` and `bf16`.
+    fn try_from(element: ElemType) -> Result<Self, Decline> {
+        match element {
+            ElemType::Float(FloatKind::F32) => Ok(Self::F32),
+            ElemType::Float(FloatKind::F16) => Ok(Self::F16),
+            ElemType::Float(FloatKind::BF16) => Ok(Self::Bf16),
+            _ => Err(GATED_NVFP4_BUFFER_MISSTATED),
+        }
+    }
+}
+
+impl From<BoundElement> for ElemType {
+    fn from(element: BoundElement) -> Self {
+        match element {
+            BoundElement::F32 => ElemType::Float(FloatKind::F32),
+            BoundElement::F16 => ElemType::Float(FloatKind::F16),
+            BoundElement::Bf16 => ElemType::Float(FloatKind::BF16),
+        }
+    }
+}
+
 /// Output buffers and calibration bound for a fused gated SwiGLU + NVFP4 launch.
 #[derive(Clone)]
 pub struct GatedNvfp4Output {
@@ -354,7 +389,6 @@ pub(crate) fn handle_fits(handle: &Handle, min_bytes: u64, align_bytes: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::FloatKind;
 
     fn valid_tile_order() -> Nvfp4LayoutSpec {
         Nvfp4LayoutSpec::TileOrder {
@@ -468,6 +502,33 @@ mod tests {
             strip_scale_words: 2 * 8 * 2 - 1,
         };
         assert_eq!(short_scales.validate(), Err(GATED_NVFP4_LAYOUT_UNSERVED));
+    }
+
+    #[test]
+    fn bound_element_reads_the_floats_a_bound_holds() {
+        for (element, bound) in [
+            (ElemType::Float(FloatKind::F32), BoundElement::F32),
+            (ElemType::Float(FloatKind::F16), BoundElement::F16),
+            (ElemType::Float(FloatKind::BF16), BoundElement::Bf16),
+        ] {
+            assert_eq!(BoundElement::try_from(element), Ok(bound));
+            assert_eq!(ElemType::from(bound), element);
+        }
+    }
+
+    #[test]
+    fn bound_element_declines_any_other_element_as_misstated() {
+        for element in [
+            ElemType::Float(FloatKind::F64),
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::UInt(cubecl::ir::UIntKind::U32),
+        ] {
+            assert_eq!(
+                BoundElement::try_from(element),
+                Err(GATED_NVFP4_BUFFER_MISSTATED),
+                "{element:?}"
+            );
+        }
     }
 
     fn dummy_output() -> GatedNvfp4Output {
