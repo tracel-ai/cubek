@@ -2,8 +2,8 @@ use super::kernel::cube_shuffle_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceArgs, PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
+    PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -166,22 +166,19 @@ impl Routine for CubeShuffleAttentionRoutine {
 impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAttentionRoutine {
     type Kept = ();
 
-    fn carve(
-        _binder: &AttentionBinder,
+    fn kept_shape(
         _problem: &AttentionRoutineProblem,
         _blueprint: &CubeShuffleAttentionRoutineBlueprint,
-    ) -> Result<(), Decline> {
-        Ok(())
+    ) {
     }
 
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<()>,
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binder = AttentionBinder::new(tensors);
-        let scale = binder.scale();
+        let tensors = binder.tensors();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(COMPACT_REQUIRES_QUERY_ENDS);
@@ -216,7 +213,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                scale,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.value_dim_count,

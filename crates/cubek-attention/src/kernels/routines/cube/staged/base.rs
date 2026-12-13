@@ -2,8 +2,8 @@ use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, KeyFixup,
-    PackedLayout, QueryOrder,
+    AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs, KeyFixup, PackedLayout,
+    QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -186,24 +186,21 @@ impl Routine for CubeStagedAttentionRoutine {
 impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
     type Kept = ();
 
-    fn carve(
-        _binder: &AttentionBinder,
+    fn kept_shape(
         _problem: &AttentionRoutineProblem,
         _blueprint: &CubeStagedAttentionRoutineBlueprint,
-    ) -> Result<(), Decline> {
-        Ok(())
+    ) {
     }
 
     /// Every cube staging its keys and values once for its planes, which read the stage, laid
     /// out as the blueprint's storage.
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<()>,
         blueprint: CubeStagedAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binder = AttentionBinder::new(tensors);
-        let scale = binder.scale();
+        let tensors = binder.tensors();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(COMPACT_REQUIRES_QUERY_ENDS);
@@ -244,7 +241,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                scale,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 blueprint.shared_memory.clone(),

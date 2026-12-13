@@ -3,8 +3,7 @@
 
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionPartialSlots, AttentionRoutineProblem,
-    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
-    PlaneSplitKeysMergeAttentionProblem,
+    AttentionWorkspaceArgs, AttentionWorkspaceView, PlaneSplitKeysMergeAttentionProblem,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
@@ -26,45 +25,31 @@ use cubek_std::routine::{Grid, Routine};
 /// - A `prepare` whose launch keeps anything in the workspace declines
 ///   [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) and
 ///   [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT) itself, the capacity read off
-///   its problem.
+///   its problem, for the bytes its [`kept_shape`](Self::kept_shape) counts.
 /// - [`bind`](Self::bind) launches nothing: it returns the launch, every operand bound, and
 ///   every decline met before it runs.
 pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     Routine<Problem = AttentionRoutineProblem, Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
 {
     /// The views of the workspace a launch reads and writes: `()` where it keeps nothing there.
-    type Kept;
+    type Kept: AttentionWorkspaceView;
 
-    /// What a launch of `blueprint` for `problem` keeps in the caller's workspace, counted in slots
-    /// and counters rather than bytes, since its bytes and the views [`carve`](Self::carve) cuts
-    /// both read the count: nothing unless the routine says otherwise.
-    fn workspace_slots(
-        _problem: &AttentionRoutineProblem,
-        _blueprint: &AttentionBlueprint<M, SM>,
-    ) -> AttentionWorkspaceSlots {
-        AttentionWorkspaceSlots::Nothing
-    }
-
-    /// The views `binder` carves out of the workspace for a launch of `blueprint` for `problem`:
-    /// what [`workspace_slots`](Self::workspace_slots) states.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold them.
-    fn carve(
-        binder: &AttentionBinder,
+    /// What the views a launch of `blueprint` for `problem` keeps are counted from: the bytes its
+    /// preparation checks and the views carved for its bind both read it.
+    fn kept_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &AttentionBlueprint<M, SM>,
-    ) -> Result<Self::Kept, Decline>;
+    ) -> <Self::Kept as AttentionWorkspaceView>::Shape;
 
-    /// The launch of the kernel `blueprint` compiles, on `grid`, over `tensors` bound as
-    /// `blueprint` states them, keeping in `args` what [`carve`](Self::carve) carved.
+    /// The launch of the kernel `blueprint` compiles, on `grid`, over the tensors `binder` binds
+    /// as `blueprint` states them, keeping in `args` the views carved for its
+    /// [`kept_shape`](Self::kept_shape).
     ///
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<Self::Kept>,
         blueprint: AttentionBlueprint<M, SM>,
         grid: Grid,

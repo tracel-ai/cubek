@@ -3,13 +3,13 @@ use super::kernel::{
     hypercube_last_arrival_shuffle_attention_packed_kernel,
 };
 use crate::kernels::{
-    AttentionArrivingSlots, AttentionBinder, AttentionCacheBinding, AttentionRoutine,
-    AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
+    AttentionArrivingSlots, AttentionBinder, AttentionCacheBinding, AttentionMergeArgs,
+    AttentionRoutine, AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs,
     HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
     PackedCacheBinding,
 };
-use cubecl::prelude::BufferArg;
+use cubecl::prelude::{BufferArg, TensorArg};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{StageStorage, TileTensorLaunch};
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
@@ -35,65 +35,63 @@ pub struct LastArrivalHypercubeShuffleMerge;
 
 impl HypercubeShuffleMerge for LastArrivalHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::LastArrival;
+    type Kept = AttentionArrivingSlots;
 }
 
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeLastArrivalShuffleAttentionRoutine
 {
-    type Kept = AttentionArrivingSlots;
+    type Kept = <LastArrivalHypercubeShuffleMerge as HypercubeShuffleMerge>::Kept;
 
     /// A slot for each cube sharing a box, for every query, and a counter for every box of the
     /// cube's queries.
-    fn workspace_slots(
+    fn kept_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
-    ) -> AttentionWorkspaceSlots {
+    ) -> AttentionSlotsShape {
         Self::slots(problem, blueprint)
-    }
-
-    fn carve(
-        binder: &AttentionBinder,
-        problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
-    ) -> Result<AttentionArrivingSlots, Decline> {
-        binder.arriving(
-            Self::slots_shape(problem, blueprint).slots.splits,
-            blueprint.microkernel.cube.seq_q(),
-        )
     }
 
     /// Every cube leaving its partial in its slot and counting itself in at its box, the last of a
     /// box's cubes merging the box. The keys and values are tiles, or a packed cache decoded as
     /// the planes read it.
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<AttentionArrivingSlots>,
         blueprint: HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, &args.query)?;
+        let tensors = binder.tensors();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let shape = Self::slots_shape(tensors.problem(), &blueprint);
-        let slots = args.kept.partials.to_args();
+        let AttentionMergeArgs {
+            out,
+            logsumexp,
+            slots,
+        } = binder.merge_args(&args.kept.partials);
         let arrivals = args.kept.to_arrivals_arg();
         let (launch, cache) =
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
         Ok(move || match cache {
             AttentionCacheBinding::Tiles { key, value } => {
-                arrive_over_tiles(tensors, launch, key, value, arrivals)
+                arrive_over_tiles(launch, key, value, out, logsumexp, arrivals)
             }
             AttentionCacheBinding::Packed(cache) => {
-                arrive_over_packed(tensors, launch, cache, arrivals)
+                arrive_over_packed(launch, cache, out, arrivals)
             }
         })
     }
 }
 
-/// `launch` over keys and values bound as tiles, its cubes counting themselves in at `arrivals`.
+/// `launch` over keys and values bound as tiles, its cubes counting themselves in at `arrivals`,
+/// the last of a box's merging it into `out`, the output bound as a plain tensor, and into
+/// `logsumexp` where the attention writes it.
 fn arrive_over_tiles(
-    tensors: &AttentionTensors,
     launch: HypercubeShuffleLaunch,
     key: TileTensorLaunch,
     value: TileTensorLaunch,
+    out: TensorArg,
+    logsumexp: Option<TensorArg>,
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
@@ -114,8 +112,8 @@ fn arrive_over_tiles(
             launch.query,
             key,
             value,
-            AttentionBinder::new(tensors).out_arg(),
-            AttentionBinder::new(tensors).logsumexp_arg().into(),
+            out,
+            logsumexp.into(),
             slot_out,
             slot_max,
             slot_sum,
@@ -135,11 +133,12 @@ fn arrive_over_tiles(
 }
 
 /// `launch` over a packed cache, which the planes decode as they read it, its cubes counting
-/// themselves in at `arrivals`.
+/// themselves in at `arrivals`, the last of a box's merging it into `out`, the output bound as a
+/// plain tensor.
 fn arrive_over_packed(
-    tensors: &AttentionTensors,
     launch: HypercubeShuffleLaunch,
     cache: PackedCacheBinding,
+    out: TensorArg,
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
@@ -155,7 +154,7 @@ fn arrive_over_packed(
             cache.key,
             cache.value,
             cache.fixup.into(),
-            AttentionBinder::new(tensors).out_arg(),
+            out,
             slot_out,
             slot_max,
             slot_sum,

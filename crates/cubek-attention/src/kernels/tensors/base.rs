@@ -18,7 +18,7 @@ use cubecl::zspace::metadata::Metadata;
 use cubek_std::tensor::PlainTensor;
 
 mod admitter;
-pub mod binder;
+pub(crate) mod binder;
 
 use admitter::AttentionAdmitter;
 

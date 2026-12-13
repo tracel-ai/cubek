@@ -2,7 +2,7 @@ use super::kernel::hypercube_fragment_partial_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
-    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
+    AttentionSlotsShape, AttentionWorkspaceArgs, AttentionWorkspaceView, HypercubeMerge,
     PACKED_QUERIES_UNREAD, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
     QueryLayout, QueryOrder,
 };
@@ -160,7 +160,10 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             vectorization,
             storage,
         );
-        problem.admit_workspace(Self::workspace_slots(problem, &blueprint).bytes(problem))?;
+        problem.admit_workspace(AttentionPartialSlots::bytes(
+            problem,
+            Self::kept_shape(problem, &blueprint),
+        ))?;
         Ok((blueprint, grid))
     }
 }
@@ -190,34 +193,24 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     type Kept = AttentionPartialSlots;
 
     /// A slot for each cube sharing a box, for every query.
-    fn workspace_slots(
+    fn kept_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> AttentionWorkspaceSlots {
-        HypercubeMerge::SecondLaunch.slots(
-            problem,
-            Self::slots_shape(problem, blueprint).slots.splits,
-            blueprint.microkernel.cube.seq_q(),
-        )
-    }
-
-    fn carve(
-        binder: &AttentionBinder,
-        problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> Result<AttentionPartialSlots, Decline> {
-        binder.partials(Self::slots_shape(problem, blueprint).slots.splits)
+    ) -> AttentionSlotsShape {
+        AttentionSlotsShape {
+            split_count: Self::slots_shape(problem, blueprint).slots.splits,
+            box_query_count: blueprint.microkernel.cube.seq_q(),
+        }
     }
 
     /// Every plane leaving its partial in its slot.
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<AttentionPartialSlots>,
         blueprint: HypercubeFragmentPartialAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binder = AttentionBinder::new(tensors);
-        let scale = binder.scale();
+        let tensors = binder.tensors();
         let [slot_out, slot_max, slot_sum] = args.kept.to_args();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
@@ -251,7 +244,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                scale,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 microkernel,
                 shape,

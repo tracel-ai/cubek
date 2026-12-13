@@ -153,64 +153,23 @@ impl AttentionWorkspace {
     }
 }
 
-/// What one launch keeps in the workspace, counted: nothing, the slots every query of the problem
-/// holds, one for each cube sharing its box, or those slots and the counters the cubes of a box
-/// count themselves in at. The bytes of a launch and the views carved for it both read it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AttentionWorkspaceSlots {
-    /// No slot and no counter: a launch whose cube holds its box alone.
-    #[default]
-    Nothing,
-    /// `split_count` slots a query, merged by a second launch.
-    Partials { split_count: usize },
-    /// `split_count` slots a query and `arrival_count` counters, the last cube to arrive at a box
-    /// merging it.
-    Arriving {
-        split_count: usize,
-        arrival_count: usize,
-    },
+/// What the slots of a launch whose cubes share its boxes are counted from: `split_count` slots
+/// a query, one for each cube sharing its box, and boxes of `box_query_count` queries, whose cubes
+/// count themselves in at a counter where the last to arrive merges the box. The bytes of a launch
+/// and the views carved for it both read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionSlotsShape {
+    pub split_count: usize,
+    pub box_query_count: usize,
 }
 
-impl AttentionWorkspaceSlots {
-    /// `split_count` slots a query of `problem`, and a counter for every box of `box_query_count`
-    /// of its queries: what a launch whose last cube to arrive at a box merges it keeps.
-    pub fn arriving(
-        problem: &AttentionRoutineProblem,
-        split_count: usize,
-        box_query_count: usize,
-    ) -> Self {
-        Self::Arriving {
-            split_count,
-            arrival_count: problem.batch_count
-                * problem.kv_head_count
-                * problem.group_count
-                * problem.query_count.div_ceil(box_query_count),
-        }
-    }
-
-    /// Slots every query holds: none where the launch keeps nothing.
-    pub fn split_count(&self) -> usize {
-        match *self {
-            Self::Nothing => 0,
-            Self::Partials { split_count } | Self::Arriving { split_count, .. } => split_count,
-        }
-    }
-
-    /// Counters the cubes of a box count themselves in at: none but on the last arrival.
-    pub fn arrival_count(&self) -> usize {
-        match *self {
-            Self::Nothing | Self::Partials { .. } => 0,
-            Self::Arriving { arrival_count, .. } => arrival_count,
-        }
-    }
-
-    /// The bytes these slots and counters take for `problem`, no query converted.
-    pub fn bytes(&self, problem: &AttentionRoutineProblem) -> AttentionWorkspaceBytes {
-        AttentionWorkspaceBytes {
-            partials_bytes: self.partial_starts(problem)[3],
-            arrivals_bytes: (self.arrival_count() * size_of::<u32>()) as u64,
-            query_bytes: 0,
-        }
+impl AttentionSlotsShape {
+    /// Counters the cubes of `problem`'s boxes count themselves in at: one a box.
+    pub fn arrival_count(&self, problem: &AttentionRoutineProblem) -> usize {
+        problem.batch_count
+            * problem.kv_head_count
+            * problem.group_count
+            * problem.query_count.div_ceil(self.box_query_count)
     }
 
     /// Where each region of the partials starts in the workspace's partials buffer, in bytes: the
@@ -222,7 +181,7 @@ impl AttentionWorkspaceSlots {
             * problem.group_count
             * problem.query_count) as u64;
         let element = AttentionRoutineProblem::SUM.size() as u64;
-        let slots = rows * self.split_count() as u64 * element;
+        let slots = rows * self.split_count as u64 * element;
         let max =
             (slots * problem.value_dim_count as u64).next_multiple_of(PARTIALS_ALIGNMENT_BYTES);
         let sum = max + slots.next_multiple_of(PARTIALS_ALIGNMENT_BYTES);
@@ -262,20 +221,21 @@ mod tests {
     #[test]
     fn the_partials_lie_aligned_one_after_another() {
         let problem = AttentionRoutineProblem::dense((1, 4, 2), (3, 64), (32, 24), F16);
-        let slots = AttentionWorkspaceSlots::Arriving {
+        let shape = AttentionSlotsShape {
             split_count: 5,
-            arrival_count: 7,
+            box_query_count: 2,
         };
-        let [out, max, sum, end] = slots.partial_starts(&problem);
+        let [out, max, sum, end] = shape.partial_starts(&problem);
         let rows = 4 * 3 * 5 * 4;
         assert_eq!(out, 0);
         assert!(max >= rows * 24 && max.is_multiple_of(PARTIALS_ALIGNMENT_BYTES));
         assert!(sum >= max + rows && sum.is_multiple_of(PARTIALS_ALIGNMENT_BYTES));
         assert_eq!(end, sum + rows);
-        assert_eq!(slots.bytes(&problem).arrivals_bytes, 28);
-        assert_eq!(
-            AttentionWorkspaceSlots::Nothing.bytes(&problem),
-            AttentionWorkspaceBytes::ZERO
-        );
+        assert_eq!(shape.arrival_count(&problem), 2 * 2 * 2);
+        let none = AttentionSlotsShape {
+            split_count: 0,
+            ..shape
+        };
+        assert_eq!(none.partial_starts(&problem), [0; 4]);
     }
 }

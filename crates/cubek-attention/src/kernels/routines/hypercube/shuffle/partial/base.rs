@@ -3,8 +3,8 @@ use super::kernel::{
 };
 use crate::kernels::{
     AttentionBinder, AttentionCacheBinding, AttentionPartialSlots, AttentionRoutine,
-    AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
-    HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
+    AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs, HypercubeMerge,
+    HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
     PackedCacheBinding, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
 };
@@ -33,6 +33,7 @@ pub struct PartialHypercubeShuffleMerge;
 
 impl HypercubeShuffleMerge for PartialHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::SecondLaunch;
+    type Kept = AttentionPartialSlots;
 }
 
 impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
@@ -58,33 +59,26 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeShufflePartialAttentionRoutine
 {
-    type Kept = AttentionPartialSlots;
+    type Kept = <PartialHypercubeShuffleMerge as HypercubeShuffleMerge>::Kept;
 
     /// A slot for each cube sharing a box, for every query.
-    fn workspace_slots(
+    fn kept_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint,
-    ) -> AttentionWorkspaceSlots {
+    ) -> AttentionSlotsShape {
         Self::slots(problem, blueprint)
-    }
-
-    fn carve(
-        binder: &AttentionBinder,
-        problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint,
-    ) -> Result<AttentionPartialSlots, Decline> {
-        binder.partials(Self::slots_shape(problem, blueprint).slots.splits)
     }
 
     /// Every cube leaving its partial in its slot. The keys and values are tiles, or a packed
     /// cache decoded as the planes read it.
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<AttentionPartialSlots>,
         blueprint: HypercubeShufflePartialAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, &args.query)?;
+        let tensors = binder.tensors();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let shape = Self::slots_shape(tensors.problem(), &blueprint);
         let slots = args.kept.to_args();
         let (launch, cache) =

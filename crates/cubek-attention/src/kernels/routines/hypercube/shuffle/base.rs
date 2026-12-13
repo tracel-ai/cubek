@@ -1,7 +1,7 @@
 use crate::kernels::{
-    AttentionBinder, AttentionBinding, AttentionBlueprint, AttentionCacheBinding,
-    AttentionCacheLayout, AttentionPartitioning, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH,
+    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors,
+    AttentionWorkspaceView, HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH,
     QueryLayout, QueryOrder,
 };
 use core::marker::PhantomData;
@@ -43,6 +43,8 @@ pub struct HypercubeShuffleAttentionRoutine<M> {
 /// kernel it launches.
 pub trait HypercubeShuffleMerge: core::fmt::Debug + Copy + Eq + core::hash::Hash {
     const MERGE: HypercubeMerge;
+    /// What a launch merging this way keeps in the workspace.
+    type Kept: AttentionWorkspaceView<Shape = AttentionSlotsShape>;
 }
 
 /// What a hypercube shuffle's kernel takes alike whether it reads its keys and values as tiles or
@@ -96,7 +98,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             slots,
             query_count: problem.query_count as u32,
             key_count: problem.key_count as u32,
-            scale: AttentionBinder::new(tensors).scale(),
+            scale: binding.scale,
             microkernel: blueprint.microkernel,
             shape,
             visibility: problem.visibility,
@@ -309,7 +311,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             packed || [widths.key, widths.value] == [widths.query; 2],
             "{PLANE_SHUFFLE_ONE_WIDTH}"
         );
-        problem.admit_workspace(Self::slots(problem, &blueprint).bytes(problem))?;
+        problem.admit_workspace(M::Kept::bytes(problem, Self::slots(problem, &blueprint)))?;
         Ok((blueprint, grid))
     }
 }
@@ -327,18 +329,17 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
         )
     }
 
-    /// What a launch of `blueprint` keeps in the workspace for `problem`: a slot for each cube
-    /// sharing a box, for every query, and for the last arrival a counter for every box of the
-    /// cube's queries.
+    /// What a launch of `blueprint` keeps in the workspace for `problem` is counted from: a slot
+    /// for each cube sharing a box, for every query, and the boxes of the cube's queries, which
+    /// the last arrival counts its cubes in at.
     pub fn slots(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> AttentionWorkspaceSlots {
-        M::MERGE.slots(
-            problem,
-            Self::slots_shape(problem, blueprint).slots.splits,
-            blueprint.microkernel.cube.seq_q(),
-        )
+    ) -> AttentionSlotsShape {
+        AttentionSlotsShape {
+            split_count: Self::slots_shape(problem, blueprint).slots.splits,
+            box_query_count: blueprint.microkernel.cube.seq_q(),
+        }
     }
 }
 

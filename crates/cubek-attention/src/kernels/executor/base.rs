@@ -6,7 +6,7 @@ use crate::kernels::{
     AttentionEstimate, AttentionKernel, AttentionKey, AttentionLaunchPreparer, AttentionPrepared,
     AttentionPreparedBlueprint, AttentionRace, AttentionRoutine, AttentionRoutineProblem,
     AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceBytes,
-    CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
+    AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
     PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead,
@@ -371,36 +371,32 @@ impl AttentionExecutor {
         let query = prepared.query();
         match prepared.blueprint() {
             AttentionPreparedBlueprint::Unit(launch) => {
-                Self::launch_one::<UnitAttentionRoutine, _, _>(&binder, tensors, query, launch)
+                Self::launch_one::<UnitAttentionRoutine, _, _>(&binder, query, launch)
             }
             AttentionPreparedBlueprint::CubeStaged(launch) => {
-                Self::launch_one::<CubeStagedAttentionRoutine, _, _>(
-                    &binder, tensors, query, launch,
-                )
+                Self::launch_one::<CubeStagedAttentionRoutine, _, _>(&binder, query, launch)
             }
             AttentionPreparedBlueprint::CubeShuffle(launch) => {
-                Self::launch_one::<CubeShuffleAttentionRoutine, _, _>(
-                    &binder, tensors, query, launch,
-                )
+                Self::launch_one::<CubeShuffleAttentionRoutine, _, _>(&binder, query, launch)
             }
             AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(launch) => {
                 Self::launch_one::<HypercubeLastArrivalShuffleAttentionRoutine, _, _>(
-                    &binder, tensors, query, launch,
+                    &binder, query, launch,
                 )
             }
             AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
                 Self::launch_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
-                    &binder, tensors, query, split,
+                    &binder, query, split,
                 )
             }
             AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
                 Self::launch_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
-                    &binder, tensors, query, split,
+                    &binder, query, split,
                 )
             }
             AttentionPreparedBlueprint::HypercubeStreamFragment(launch) => {
                 Self::launch_one::<HypercubeStreamFragmentAttentionRoutine, _, _>(
-                    &binder, tensors, query, launch,
+                    &binder, query, launch,
                 )
             }
         }
@@ -553,7 +549,7 @@ impl AttentionExecutor {
         let query = Self::query_read(hw, problem, blueprint)?;
         let required = AttentionWorkspaceBytes {
             query_bytes: query.workspace_bytes().query_bytes,
-            ..R::workspace_slots(problem, blueprint).bytes(problem)
+            ..R::Kept::bytes(problem, R::kept_shape(problem, blueprint))
         };
         Ok((query, required))
     }
@@ -606,11 +602,10 @@ impl AttentionExecutor {
         ))
     }
 
-    /// Routine `R`'s launch of `launch` over `tensors`, reading the query as `query` says: bound,
-    /// then the query converted where `query` asks, then run.
+    /// Routine `R`'s launch of `launch` over the tensors `binder` binds, reading the query as
+    /// `query` says: bound, then the query converted where `query` asks, then run.
     fn launch_one<R, M, SM>(
         binder: &AttentionBinder,
-        tensors: &AttentionTensors,
         query: &PreparedQueryRead,
         launch: &(AttentionBlueprint<M, SM>, Grid),
     ) -> Result<(), Decline>
@@ -620,10 +615,13 @@ impl AttentionExecutor {
         AttentionBlueprint<M, SM>: Clone,
     {
         let (blueprint, grid) = launch.clone();
-        let kept = R::carve(binder, tensors.problem(), &blueprint)?;
+        let kept = R::Kept::carve(
+            binder,
+            R::kept_shape(binder.tensors().problem(), &blueprint),
+        )?;
         let (converted, convert) = binder.query_arg(query)?;
         let attention = R::bind(
-            tensors,
+            binder,
             AttentionWorkspaceArgs {
                 kept,
                 query: converted,
@@ -636,12 +634,11 @@ impl AttentionExecutor {
         Ok(())
     }
 
-    /// Partial routine `R`'s launch over `tensors`, then the merge of its partials, reading the
-    /// query as `query` says: both bound, then the query converted where `query` asks, then both
-    /// run.
+    /// Partial routine `R`'s launch over the tensors `binder` binds, then the merge of its
+    /// partials, reading the query as `query` says: both bound, then the query converted where
+    /// `query` asks, then both run.
     fn launch_split<R, M, SM>(
         binder: &AttentionBinder,
-        tensors: &AttentionTensors,
         query: &PreparedQueryRead,
         split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
     ) -> Result<(), Decline>
@@ -651,16 +648,17 @@ impl AttentionExecutor {
         AttentionBlueprint<M, SM>: Clone,
     {
         let (blueprint, grid) = split.partial.clone();
-        let slots = R::carve(binder, tensors.problem(), &blueprint)?;
+        let problem = binder.tensors().problem();
+        let slots = R::Kept::carve(binder, R::kept_shape(problem, &blueprint))?;
         let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
-            tensors,
+            binder,
             &slots,
-            &R::merge_problem(tensors.problem(), &blueprint),
+            &R::merge_problem(problem, &blueprint),
             split.merge.clone(),
         );
         let (converted, convert) = binder.query_arg(query)?;
         let partial = R::bind(
-            tensors,
+            binder,
             AttentionWorkspaceArgs {
                 kept: slots,
                 query: converted,

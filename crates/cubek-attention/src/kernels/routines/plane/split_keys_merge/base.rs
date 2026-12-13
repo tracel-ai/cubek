@@ -1,7 +1,7 @@
 use super::kernel::plane_split_keys_merge_attention_kernel;
 use crate::kernels::{
-    ATTENTION_EXTENT_EMPTY, AttentionBinder, AttentionPartialSlots, AttentionRoutineProblem,
-    AttentionTensors,
+    ATTENTION_EXTENT_EMPTY, AttentionBinder, AttentionMergeArgs, AttentionPartialSlots,
+    AttentionRoutineProblem,
 };
 use core::fmt::{self, Display};
 use cubecl::ir::ElemType;
@@ -312,28 +312,31 @@ impl PlaneSplitKeysMergeAttentionRoutine {
         estimate
     }
 
-    /// The launch merging every query's partials in `slots` into `tensors`' output, and into its
-    /// logsumexp where the tensors ask for it.
+    /// The launch merging every query's partials in `slots` into the output of the tensors
+    /// `binder` binds, and into its logsumexp where the tensors ask for it.
     ///
     /// # Assumptions
     ///
     /// `(blueprint, grid)` is what [`prepare`](Routine::prepare) gave for `problem`, the merge of
-    /// the slots `slots` holds for `tensors`.
+    /// the slots `slots` holds for the tensors.
     pub fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         slots: &AttentionPartialSlots,
         problem: &PlaneSplitKeysMergeAttentionProblem,
         (blueprint, grid): (PlaneSplitKeysMergeAttentionBlueprint, Grid),
     ) -> impl FnOnce() + 'a {
-        let binder = AttentionBinder::new(tensors);
-        let (out, logsumexp) = (binder.out_arg(), binder.logsumexp_arg());
-        let [slot_out, slot_max, slot_sum] = slots.to_args();
+        let client = binder.tensors().client();
+        let AttentionMergeArgs {
+            out,
+            logsumexp,
+            slots: [slot_out, slot_max, slot_sum],
+        } = binder.merge_args(slots);
         let (slot_width, elements) = (problem.slot_width, problem.elements);
         // SAFETY: a plane for every query, `(q, kv · group + g, b)`, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
         move || unsafe {
             plane_split_keys_merge_attention_kernel::launch_unchecked(
-                tensors.client(),
+                client,
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 slot_width,

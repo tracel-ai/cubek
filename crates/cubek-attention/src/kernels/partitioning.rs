@@ -29,7 +29,6 @@ pub struct AttentionPartitioning {
     /// The box one step of the walk through `S` covers, where the cubes walk `S`.
     stage: Option<Space>,
     cubes_along_keys: NonZeroUsize,
-    boxes: usize,
     line_boxes: usize,
     cubes: usize,
     split_count: usize,
@@ -262,11 +261,6 @@ impl AttentionPartitioning {
         self.cubes
     }
 
-    /// Boxes of queries and heads one batch and key head of the problem holds.
-    pub fn boxes(&self) -> usize {
-        self.boxes
-    }
-
     /// Boxes of queries and heads of every batch and key head of the problem.
     pub fn line_boxes(&self) -> usize {
         self.line_boxes
@@ -341,7 +335,6 @@ impl AttentionPartitioning {
             cube_space,
             stage,
             cubes_along_keys,
-            boxes,
             line_boxes,
             cubes,
             split_count,

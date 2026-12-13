@@ -1,8 +1,8 @@
 use super::kernel::unit_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceArgs, PACKED_QUERIES_UNREAD, QueryLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
+    PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -167,22 +167,15 @@ impl Routine for UnitAttentionRoutine {
 impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
     type Kept = ();
 
-    fn carve(
-        _binder: &AttentionBinder,
-        _problem: &AttentionRoutineProblem,
-        _blueprint: &UnitAttentionRoutineBlueprint,
-    ) -> Result<(), Decline> {
-        Ok(())
-    }
+    fn kept_shape(_problem: &AttentionRoutineProblem, _blueprint: &UnitAttentionRoutineBlueprint) {}
 
     fn bind<'a>(
-        tensors: &'a AttentionTensors,
+        binder: &AttentionBinder<'a>,
         args: AttentionWorkspaceArgs<()>,
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline> {
-        let binder = AttentionBinder::new(tensors);
-        let scale = binder.scale();
+        let tensors = binder.tensors();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
@@ -205,7 +198,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                scale,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.visibility,

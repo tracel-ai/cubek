@@ -36,6 +36,9 @@ pub struct AttentionBinding {
     /// The queries a sequence has, or, where they lie end to end, all of them: what caps their
     /// ends.
     pub query_count: u32,
+    /// The scale each dot product takes before the softmax: a launch argument, no part of the
+    /// problem a routine plans.
+    pub scale: f32,
 }
 
 /// How a launch's keys and values are bound.

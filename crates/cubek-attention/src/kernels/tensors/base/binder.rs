@@ -1,10 +1,10 @@
-//! How a launch binds the tensors of an attention, and carves its views out of the workspace
-//! ([`AttentionBinder`]).
+//! How a launch binds the tensors of an attention ([`AttentionBinder`]), and carves its views
+//! out of the workspace ([`AttentionWorkspaceView`]).
 
 use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
-    AttentionRoutineProblem, AttentionWorkspace, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
+    AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
     CacheScales, PreparedQueryRead, QueryLayout, UnitConvertQueryAttentionBlueprint,
     UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
@@ -86,6 +86,96 @@ impl AttentionArrivingSlots {
     }
 }
 
+/// The plain tensors a merge written by hand reads and writes: the output, `[b, kv, g, q, dv]` at
+/// its own strides, each query's logsumexp, `[b, kv, g, q]` at its own, where the attention writes
+/// it, and the slots' outputs, maxes and sums.
+pub struct AttentionMergeArgs {
+    pub out: TensorArg,
+    pub logsumexp: Option<TensorArg>,
+    pub slots: [TensorArg; 3],
+}
+
+/// A launch's views of the caller's workspace, carved from the one shape its routine states: the
+/// bytes its preparation checks and the views its bind carves both read that shape.
+pub trait AttentionWorkspaceView: Sized {
+    /// What the views are counted from.
+    type Shape: Copy;
+
+    /// The bytes the views of `shape` take for `problem`, no query converted.
+    fn bytes(problem: &AttentionRoutineProblem, shape: Self::Shape) -> AttentionWorkspaceBytes;
+
+    /// The views of `shape` `binder` carves out of the attached workspace, each region where its
+    /// offset starts.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
+    /// capacity off the same tensors.
+    fn carve(binder: &AttentionBinder, shape: Self::Shape) -> Result<Self, Decline>;
+}
+
+/// Nothing kept: a launch whose cube holds its box alone.
+impl AttentionWorkspaceView for () {
+    type Shape = ();
+
+    fn bytes(_problem: &AttentionRoutineProblem, _shape: ()) -> AttentionWorkspaceBytes {
+        AttentionWorkspaceBytes::ZERO
+    }
+
+    fn carve(_binder: &AttentionBinder, _shape: ()) -> Result<(), Decline> {
+        Ok(())
+    }
+}
+
+/// The slots a second launch merges.
+impl AttentionWorkspaceView for AttentionPartialSlots {
+    type Shape = AttentionSlotsShape;
+
+    fn bytes(
+        problem: &AttentionRoutineProblem,
+        shape: AttentionSlotsShape,
+    ) -> AttentionWorkspaceBytes {
+        AttentionWorkspaceBytes {
+            partials_bytes: shape.partial_starts(problem)[3],
+            ..AttentionWorkspaceBytes::ZERO
+        }
+    }
+
+    fn carve(binder: &AttentionBinder, shape: AttentionSlotsShape) -> Result<Self, Decline> {
+        let workspace = binder.workspace_holding(Self::bytes(&binder.tensors.problem, shape))?;
+        Ok(binder.partial_slots(workspace, shape))
+    }
+}
+
+/// The slots and the counters of a launch whose last cube to arrive at a box merges it.
+impl AttentionWorkspaceView for AttentionArrivingSlots {
+    type Shape = AttentionSlotsShape;
+
+    fn bytes(
+        problem: &AttentionRoutineProblem,
+        shape: AttentionSlotsShape,
+    ) -> AttentionWorkspaceBytes {
+        AttentionWorkspaceBytes {
+            arrivals_bytes: (shape.arrival_count(problem) * size_of::<u32>()) as u64,
+            ..AttentionPartialSlots::bytes(problem, shape)
+        }
+    }
+
+    fn carve(binder: &AttentionBinder, shape: AttentionSlotsShape) -> Result<Self, Decline> {
+        let problem = &binder.tensors.problem;
+        let workspace = binder.workspace_holding(Self::bytes(problem, shape))?;
+        Ok(Self {
+            partials: binder.partial_slots(workspace, shape),
+            arrivals: carve(
+                &workspace.arrivals,
+                0,
+                vec![shape.arrival_count(problem)],
+                AttentionTensors::COUNTER,
+            ),
+        })
+    }
+}
+
 /// Binds the tensors of one attention as a launch reads them, and carves the views a launch keeps
 /// in the caller's workspace.
 pub struct AttentionBinder<'a> {
@@ -98,29 +188,23 @@ impl<'a> AttentionBinder<'a> {
         Self { tensors }
     }
 
-    /// The scale each dot product takes before the softmax: a launch argument, no part of the
-    /// problem a routine plans. The standard scale is read off the keys' head dim, not the query's,
-    /// which the QJL fix-up widens.
-    pub fn scale(&self) -> f32 {
+    /// The tensors it binds.
+    pub fn tensors(&self) -> &'a AttentionTensors {
         self.tensors
-            .scoring
-            .scale
-            .value_for_head_dim(self.tensors.kv.key_dim())
     }
 
-    /// The output, `[b, kv, g, q, dv]` at its own strides, bound as a plain tensor: what a kernel
-    /// that writes it by hand addresses.
-    pub fn out_arg(&self) -> TensorArg {
-        self.tensors.out_view.binding().clone().into_tensor_arg()
-    }
-
-    /// Each query's logsumexp, `[b, kv, g, q]` at its own strides, bound as a plain tensor where
-    /// the attention writes it: what a kernel that writes it by hand addresses.
-    pub fn logsumexp_arg(&self) -> Option<TensorArg> {
-        self.tensors
-            .logsumexp
-            .as_ref()
-            .map(|view| view.binding().clone().into_tensor_arg())
+    /// The output, the logsumexp and `slots` bound as plain tensors: what a merge that writes the
+    /// output by hand addresses.
+    pub fn merge_args(&self, slots: &AttentionPartialSlots) -> AttentionMergeArgs {
+        AttentionMergeArgs {
+            out: self.tensors.out_view.binding().clone().into_tensor_arg(),
+            logsumexp: self
+                .tensors
+                .logsumexp
+                .as_ref()
+                .map(|view| view.binding().clone().into_tensor_arg()),
+            slots: slots.to_args(),
+        }
     }
 
     /// The operands bound as `blueprint` states them, on `grid`: under its partitioning, at its
@@ -129,7 +213,9 @@ impl<'a> AttentionBinder<'a> {
     /// ([`AttentionMicrokernel::served`]), each side of a float cache under its per-tensor scale
     /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it.
     ///
-    /// The query is read as `query` says: where it lies, or converted into the workspace.
+    /// The query is read as `query` says: where it lies, or converted into the workspace. The
+    /// scale each dot product takes before the softmax is read off the keys' head dim, not the
+    /// query's, which the QJL fix-up widens.
     ///
     /// # Assumptions
     ///
@@ -300,6 +386,11 @@ impl<'a> AttentionBinder<'a> {
                 AdmittedQueries::Dense => None,
             },
             query_count: self.query_count() as u32,
+            scale: self
+                .tensors
+                .scoring
+                .scale
+                .value_for_head_dim(self.tensors.kv.key_dim()),
         })
     }
 
@@ -330,44 +421,6 @@ impl<'a> AttentionBinder<'a> {
             }
         };
         Ok((arg, convert))
-    }
-
-    /// The partials of `split_count` slots a query, each region where its offset starts.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
-    /// capacity off these tensors.
-    pub fn partials(&self, split_count: usize) -> Result<AttentionPartialSlots, Decline> {
-        let slots = AttentionWorkspaceSlots::Partials { split_count };
-        let workspace = self.workspace_holding(slots.bytes(&self.tensors.problem))?;
-        Ok(self.partial_slots(workspace, slots))
-    }
-
-    /// The partials of `split_count` slots a query, and a counter for every box of
-    /// `box_query_count` queries.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
-    /// capacity off these tensors.
-    pub fn arriving(
-        &self,
-        split_count: usize,
-        box_query_count: usize,
-    ) -> Result<AttentionArrivingSlots, Decline> {
-        let slots =
-            AttentionWorkspaceSlots::arriving(&self.tensors.problem, split_count, box_query_count);
-        let workspace = self.workspace_holding(slots.bytes(&self.tensors.problem))?;
-        Ok(AttentionArrivingSlots {
-            partials: self.partial_slots(workspace, slots),
-            arrivals: carve(
-                &workspace.arrivals,
-                0,
-                vec![slots.arrival_count()],
-                AttentionTensors::COUNTER,
-            ),
-        })
     }
 }
 
@@ -414,7 +467,7 @@ impl AttentionBinder<'_> {
     fn partial_slots(
         &self,
         workspace: &AttentionWorkspace,
-        slots: AttentionWorkspaceSlots,
+        shape: AttentionSlotsShape,
     ) -> AttentionPartialSlots {
         let problem = &self.tensors.problem;
         let rows = vec![
@@ -422,9 +475,9 @@ impl AttentionBinder<'_> {
             problem.kv_head_count,
             problem.group_count,
             problem.query_count,
-            slots.split_count(),
+            shape.split_count,
         ];
-        let [out, max, sum, _] = slots.partial_starts(problem);
+        let [out, max, sum, _] = shape.partial_starts(problem);
         let element = AttentionRoutineProblem::SUM;
         let mut out_shape = rows.clone();
         out_shape.push(problem.value_dim_count);
@@ -434,6 +487,7 @@ impl AttentionBinder<'_> {
             sum: carve(&workspace.partials, sum, rows, element),
         }
     }
+
     /// The queries a sequence has, or, where they lie end to end, all of them.
     fn query_count(&self) -> usize {
         match self.tensors.problem.queries {
