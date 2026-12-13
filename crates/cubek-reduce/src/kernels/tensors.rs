@@ -9,7 +9,9 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Bound, Decline};
+use cubecl::tune::Work;
 use cubek_microkernel::reduce::ReduceOperation;
+use cubek_std::routine::EstimatedProblem;
 
 #[cfg(test)]
 use crate::kernels::testing::zeros;
@@ -58,6 +60,13 @@ impl<In> ReduceTensors<In> {
     /// input nothing to read.
     pub fn is_empty(&self) -> bool {
         self.problem.is_empty()
+    }
+}
+
+impl<In> EstimatedProblem for ReduceTensors<In> {
+    /// What the reduction these tensors state asks for, whichever routine runs it.
+    fn demand(&self) -> Work {
+        self.problem.demand()
     }
 }
 
