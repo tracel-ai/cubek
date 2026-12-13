@@ -107,11 +107,17 @@ mod tests {
             .collect()
     }
 
+    /// The moduli and offsets seeding the lhs and the rhs: coprime moduli, so no two cells of the
+    /// sum and no mirrored pair are equal.
+    const LHS_SEED: (usize, f32) = (23, 1.375);
+    const RHS_SEED: (usize, f32) = (19, 1.125);
+
     /// The sum's operands, row-major: `[ROWS, KEYS]` and `[KEYS, COLUMNS]`.
     fn operands() -> [Vec<f32>; 2] {
+        let [(lhs_modulo, lhs_offset), (rhs_modulo, rhs_offset)] = [LHS_SEED, RHS_SEED];
         [
-            eighths(ROWS * KEYS, 23, 1.375),
-            eighths(KEYS * COLUMNS, 19, 1.125),
+            eighths(ROWS * KEYS, lhs_modulo, lhs_offset),
+            eighths(KEYS * COLUMNS, rhs_modulo, rhs_offset),
         ]
     }
 

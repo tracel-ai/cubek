@@ -83,6 +83,19 @@ impl QueryGradientSharer {
         sync_cube();
     }
 
+    /// The adder of `stage`'s share, whose planes each add theirs.
+    pub fn open<EA: Float>(&self, stage: &Region) -> QueryGradientAdder<EA> {
+        QueryGradientAdder::<EA>::new(
+            &self.sum.at(stage),
+            stage,
+            comptime!(self.product),
+            comptime!(self.scratch),
+        )
+    }
+}
+
+#[cube]
+impl QueryGradientSharer {
     /// `plane`'s rows of `stage`'s query gradient, `planes` planes sharing the stage's `rows`
     /// queries: `score_gradient · key` contracted over all the cube's keys, `score_gradient` the
     /// window every plane left its part of the score's gradient in and `key` the cube's staged
@@ -137,15 +150,5 @@ impl QueryGradientSharer {
         // The window on the part's grid is the plane's part of the sum: drained at the depth the
         // part sits.
         part.drained_into(&sum.with_levels(1usize, levels));
-    }
-
-    /// The adder of `stage`'s share, whose planes each add theirs.
-    pub fn open<EA: Float>(&self, stage: &Region) -> QueryGradientAdder<EA> {
-        QueryGradientAdder::<EA>::new(
-            &self.sum.at(stage),
-            stage,
-            comptime!(self.product),
-            comptime!(self.scratch),
-        )
     }
 }
