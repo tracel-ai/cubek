@@ -243,13 +243,17 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
 
-    /// A group of one sums nothing, and a group within one plane sums by shuffles, in no shared
-    /// memory.
+    /// A group of one unit sums nothing: the unit owns its row.
+    #[test]
+    fn a_group_of_one_sums_alone() {
+        assert_eq!(GroupSum::of(&devices::m2_pro(), 1), GroupSum::Alone);
+    }
+
+    /// A group within one plane sums by shuffles, in no shared memory.
     #[test]
     fn a_group_within_a_plane_sums_by_shuffles() {
         let m2 = devices::m2_pro();
         let lanes = m2.plane_dim().unwrap() as usize;
-        assert_eq!(GroupSum::of(&m2, 1), GroupSum::Alone);
         assert_eq!(GroupSum::of(&m2, lanes / 2), GroupSum::Shuffles);
         assert_eq!(GroupSum::of(&m2, lanes), GroupSum::Shuffles);
         assert_eq!(GroupSum::Shuffles.bytes_for_units(lanes), 0);

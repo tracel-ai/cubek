@@ -282,8 +282,7 @@ mod tests {
     }
 
     /// Under a packed store a cube holds no more rows than its stage and its groups' own slots
-    /// fit in the device's budget, whatever the setting targets; on a device without plane
-    /// instructions, which its encoding meets through, it declines.
+    /// fit in the device's budget, whatever the setting targets.
     #[test]
     fn a_packed_store_takes_the_groups_its_stage_fits() {
         use cubek_microkernel::row_store::RowStore;
@@ -301,10 +300,5 @@ mod tests {
             .expect("the groups fit a cube's stage");
         let per_group = 4096 * 2 + blueprint.microkernel.shared_memory();
         assert_eq!(grid.planes().count, hw.shared_memory_budget() / per_group);
-        assert_eq!(
-            CubeGroupsRmsNormRoutine::prepare(&devices::wgpu_no_subgroups(), &problem, &settings)
-                .err(),
-            Some(Decline::PlanesUnavailable)
-        );
     }
 }

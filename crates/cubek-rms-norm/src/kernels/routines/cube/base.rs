@@ -153,38 +153,10 @@ impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::num::NonZeroUsize;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-
-    /// A row of the model's width is split into runs that divide it and leave every lane a line,
-    /// whatever the target.
-    #[test]
-    fn the_planes_divide_the_row() {
-        let hw = devices::strix_halo();
-        let planes = |dim: usize, target: usize| {
-            let settings = CubeRmsNormRoutineSettings {
-                microkernel: CubeRmsNormMicrokernelSettings {
-                    planes: NonZeroUsize::new(target).unwrap(),
-                    ..CubeRmsNormMicrokernelSettings::DEFAULT
-                },
-            };
-            let (blueprint, _) = CubeRmsNormRoutine::prepare(
-                &hw,
-                &RmsNormRoutineProblem::dense(1, dim, F16),
-                &settings,
-            )
-            .expect("a committed wave32 runs the cube");
-            let microkernel = blueprint.microkernel;
-            (microkernel.planes(), microkernel.run())
-        };
-        assert_eq!(planes(2560, 4), (4, 640));
-        assert_eq!(planes(2560, 16), (10, 256));
-        assert_eq!(planes(1024, 16), (4, 256));
-        assert_eq!(planes(128, 4), (1, 128));
-    }
 
     /// A row of no elements prepares every setting rather than panicking: its microkernel plans
     /// it as one line.

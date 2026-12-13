@@ -514,8 +514,7 @@ mod tests {
         assert!(RowStore::Scaled.dynamic_dimensions().is_empty());
     }
 
-    /// A packed store's owner runs are whole blocks and its cube runs whole words of scales; a
-    /// plain store's runs come in single elements.
+    /// A packed store's owner runs are whole blocks and its cube runs whole words of scales.
     #[test]
     fn a_packed_store_runs_in_blocks_and_words_of_scales() {
         let packed = RowStore::Packed {
@@ -524,6 +523,11 @@ mod tests {
         };
         assert_eq!(packed.owner_run_step(), 32);
         assert_eq!(packed.cube_run_step_of_row(2560), 128);
+    }
+
+    /// A plain store's runs, an owner's or a cube's, come in single elements.
+    #[test]
+    fn a_plain_store_runs_in_single_elements() {
         assert_eq!(RowStore::Plain.owner_run_step(), 1);
         assert_eq!(RowStore::Plain.cube_run_step_of_row(2560), 1);
     }

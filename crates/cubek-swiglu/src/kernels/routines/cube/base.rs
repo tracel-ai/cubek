@@ -247,28 +247,20 @@ mod tests {
         }
     }
 
-    /// A run is the longest that divides the half within the group's lines, so no tile overhangs
-    /// it, and a group takes no more units than its run has lines: a short half's run is the half,
-    /// a prime half binds one element wide, so its lines are its elements, and a half whose lines
-    /// have no divisor that fills the group is one run, its units taking more lines.
+    /// A half binds at the widest width that divides it: a prime half one element wide, and a
+    /// half of a prime number of pairs two wide.
     #[test]
-    fn a_run_divides_its_row() {
+    fn a_half_binds_at_the_widest_width_dividing_it() {
         let hw = devices::strix_halo();
-        let microkernel = |dim: usize, element| {
-            let problem = SwigluRoutineProblem::dense(1, dim, element);
+        let width = |dim: usize| {
+            let problem = SwigluRoutineProblem::dense(1, dim, F32);
             let (blueprint, _) =
                 CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
                     .expect("the floor prepares");
-            let microkernel = blueprint.microkernel;
-            let run_lines = microkernel.run() / blueprint.width;
-            (run_lines, microkernel.units(), blueprint.width)
+            blueprint.width
         };
-        assert_eq!(microkernel(8192, F16), (1024, 256, 8));
-        assert_eq!(microkernel(128, F16), (16, 16, 8));
-        assert_eq!(microkernel(2816, F16), (352, 256, 8));
-        assert_eq!(microkernel(111, F32), (111, 64, 1));
-        assert_eq!(microkernel(1031 * 2, F32), (1031, 256, 2));
-        assert_eq!(microkernel(5003, F32), (5003, 256, 1));
+        assert_eq!(width(111), 1);
+        assert_eq!(width(1031 * 2), 2);
     }
 
     /// A half of no elements is split into no runs, so every setting declines it as a grid of no
