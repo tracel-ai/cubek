@@ -163,13 +163,25 @@ impl Routine for UnitAttentionRoutine {
 }
 
 impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
-    fn dispatch(
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+    type Kept = ();
+
+    fn carve(
+        _binder: &AttentionBinder,
+        _problem: &AttentionRoutineProblem,
+        _blueprint: &UnitAttentionRoutineBlueprint,
+    ) -> Result<(), Decline> {
+        Ok(())
+    }
+
+    fn bind<'a>(
+        tensors: &'a AttentionTensors,
+        args: AttentionWorkspaceArgs<()>,
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let binder = AttentionBinder::new(tensors);
+        let scale = binder.scale();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
@@ -177,7 +189,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         // attended length, capped at the keys the launch is given, the problem's positions the
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths.
-        unsafe {
+        Ok(move || unsafe {
             unit_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -191,14 +203,13 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                AttentionBinder::new(tensors).scale(),
+                scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.visibility,
                 problem.work_item().sum,
             );
-        }
-        Ok(())
+        })
     }
 }
 

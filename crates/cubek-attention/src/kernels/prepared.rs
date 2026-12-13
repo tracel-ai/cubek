@@ -1,11 +1,11 @@
 //! The launches one attention kernel at one setting prepares for a problem ([`AttentionPrepared`]).
 
 use crate::kernels::{
-    AttentionExecutor, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceSlots,
-    CubeShuffleAttentionRoutineBlueprint, CubeStagedAttentionRoutineBlueprint,
-    HypercubeFragmentPartialAttentionRoutineBlueprint, HypercubeShuffleAttentionRoutineBlueprint,
-    HypercubeStreamFragmentAttentionRoutineBlueprint, PlaneSplitKeysMergeBlueprint, QueryLayout,
-    UnitAttentionRoutineBlueprint,
+    AttentionEstimate, AttentionExecutor, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
+    CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
+    HypercubeShuffleAttentionRoutineBlueprint, HypercubeStreamFragmentAttentionRoutineBlueprint,
+    PlaneSplitKeysMergeBlueprint, QueryLayout, UnitAttentionRoutineBlueprint,
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -14,45 +14,43 @@ use cubek_std::routine::Grid;
 
 /// The launches one attention kernel at one setting makes for a problem: the query converted where
 /// its microkernel reads it at another element, then the kernel, and the split-keys merge after a
-/// partial one. Two prepared launches compile alike where they are equal.
+/// partial one. It serves comparisons and estimates; the candidate that prepared it launches it
+/// ([`AttentionCandidate::launch`](crate::AttentionCandidate::launch)).
 ///
 /// # Guarantees
 ///
-/// Every launch makes the same launches, in the same order, and allocates nothing.
-#[derive(Clone, Debug)]
+/// Two prepared launches are equal where they compile the same kernels on the same cubes, read
+/// the query alike and keep the same bytes in the workspace: a caller racing candidates measures
+/// one of them for all.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttentionPrepared {
     query: PreparedQueryRead,
-    slots: AttentionWorkspaceSlots,
+    required: AttentionWorkspaceBytes,
     blueprint: AttentionPreparedBlueprint,
 }
 
 impl AttentionPrepared {
-    /// The launches on `tensors`.
+    /// What the launches are estimated to cost.
     ///
     /// # Assumptions
     ///
-    /// The tensors state the problem these launches were prepared for.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where a launch finds false what its preparation claimed: no launch
-    /// runs after it.
-    pub fn launch(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
-        AttentionExecutor::launch(self.query, self.slots, &self.blueprint, tensors)
+    /// `problem` is the problem the launches were prepared for.
+    pub fn estimate(&self, problem: &AttentionRoutineProblem) -> AttentionEstimate {
+        AttentionExecutor::estimated(problem, self)
     }
 }
 
 impl AttentionPrepared {
-    /// The launches of `blueprint`, reading the query as `query` says and keeping `slots` in the
-    /// workspace.
+    /// The launches of `blueprint`, reading the query as `query` says and keeping `required` in
+    /// the workspace.
     pub(crate) fn new(
         query: PreparedQueryRead,
-        slots: AttentionWorkspaceSlots,
+        required: AttentionWorkspaceBytes,
         blueprint: AttentionPreparedBlueprint,
     ) -> Self {
         Self {
             query,
-            slots,
+            required,
             blueprint,
         }
     }
@@ -62,23 +60,27 @@ impl AttentionPrepared {
         self.query
     }
 
-    /// What the launches keep in the workspace beside the converted query.
-    pub(crate) fn slots(&self) -> AttentionWorkspaceSlots {
-        self.slots
+    /// The bytes the launches keep in the workspace, the converted query's included.
+    pub(crate) fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
+        self.required
     }
 
     /// What the launches compile, and their grids.
     pub(crate) fn blueprint(&self) -> &AttentionPreparedBlueprint {
         &self.blueprint
     }
-}
 
-/// Two launches compile alike where their blueprints and cubes do: the cube is kept out of a
-/// blueprint, two settings preparing one blueprint can still launch different cubes, and the count
-/// of cubes is a runtime value.
-impl PartialEq for AttentionPrepared {
-    fn eq(&self, other: &Self) -> bool {
-        self.query == other.query && self.slots == other.slots && self.blueprint == other.blueprint
+    /// The launches on `tensors`, every one bound before the first runs.
+    ///
+    /// # Assumptions
+    ///
+    /// The tensors state the problem these launches were prepared for.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where a launch finds false what its preparation claimed: nothing runs.
+    pub(crate) fn launch(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
+        AttentionExecutor::launch(self, tensors)
     }
 }
 

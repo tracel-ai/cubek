@@ -183,15 +183,27 @@ impl Routine for CubeStagedAttentionRoutine {
 }
 
 impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
+    type Kept = ();
+
+    fn carve(
+        _binder: &AttentionBinder,
+        _problem: &AttentionRoutineProblem,
+        _blueprint: &CubeStagedAttentionRoutineBlueprint,
+    ) -> Result<(), Decline> {
+        Ok(())
+    }
+
     /// Every cube staging its keys and values once for its planes, which read the stage, laid
     /// out as the blueprint's storage.
-    fn dispatch(
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+    fn bind<'a>(
+        tensors: &'a AttentionTensors,
+        args: AttentionWorkspaceArgs<()>,
         blueprint: CubeStagedAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let binder = AttentionBinder::new(tensors);
+        let scale = binder.scale();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }
@@ -215,7 +227,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths and of the query ends; each plane's windows are its
         // own.
-        unsafe {
+        Ok(move || unsafe {
             cube_staged_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -231,7 +243,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                AttentionBinder::new(tensors).scale(),
+                scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 blueprint.shared_memory.clone(),
@@ -239,7 +251,6 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 blueprint.compact_packed_queries,
                 [sum, staged, probabilities],
             );
-        }
-        Ok(())
+        })
     }
 }

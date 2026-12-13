@@ -130,6 +130,26 @@ impl AttentionRoutineProblem {
         classes
     }
 
+    /// Nothing, where the workspace attached to this problem holds `required`, or where `required`
+    /// is nothing: what a routine keeping anything there checks as it prepares.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) where none is attached,
+    /// and [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT) where the attached one is
+    /// too small.
+    pub fn admit_workspace(&self, required: AttentionWorkspaceBytes) -> Result<(), Decline> {
+        required.held_by(self.workspace)
+    }
+
+    /// This problem on a workspace of any size: what the bytes a launch keeps are counted on.
+    pub fn unbounded(&self) -> Self {
+        Self {
+            workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
+            ..self.clone()
+        }
+    }
+
     /// What every microkernel of this problem is handed.
     pub fn work_item(&self) -> AttentionWorkItem {
         AttentionWorkItem {
@@ -517,7 +537,7 @@ mod tests {
         };
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(layout),
-            ..qwen(1, 4096)
+            ..qwen(1, 4096).unbounded()
         };
         assert!(reads::<HypercubeLastArrivalShuffleAttentionRoutine>(
             &hw, &packed
@@ -556,7 +576,7 @@ mod tests {
                 Blueprint = AttentionBlueprint<M, SM>,
             >,
     {
-        let problems = [qwen(512, 512), qwen(1, 4096)];
+        let problems = [qwen(512, 512).unbounded(), qwen(1, 4096).unbounded()];
         let mut prepared = 0;
         for settings in R::settings(hw) {
             for problem in &problems {

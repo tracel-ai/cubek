@@ -1,3 +1,4 @@
+use crate::kernels::{AttentionRoutineProblem, AttentionWorkspaceSlots};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_std::Hardware;
@@ -47,6 +48,22 @@ impl HypercubeMerge {
         match self {
             Self::LastArrival => microkernel.cube.seq_q(),
             Self::SecondLaunch => 1,
+        }
+    }
+
+    /// What a launch merging this way keeps in the workspace for `problem`: `split_count` slots a
+    /// query, and for the last arrival a counter for every box of `box_query_count` queries.
+    pub fn slots(
+        &self,
+        problem: &AttentionRoutineProblem,
+        split_count: usize,
+        box_query_count: usize,
+    ) -> AttentionWorkspaceSlots {
+        match self {
+            Self::LastArrival => {
+                AttentionWorkspaceSlots::arriving(problem, split_count, box_query_count)
+            }
+            Self::SecondLaunch => AttentionWorkspaceSlots::Partials { split_count },
         }
     }
 

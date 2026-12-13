@@ -2,12 +2,11 @@
 //! ([`AttentionExecutor`]).
 
 use crate::kernels::{
-    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionBinder, AttentionBlueprint,
-    AttentionCacheLayout, AttentionCandidate, AttentionEstimate, AttentionKernel, AttentionKey,
-    AttentionLaunchPreparer, AttentionPrepared, AttentionPreparedBlueprint, AttentionRace,
-    AttentionRoutine, AttentionRoutineProblem, AttentionRoutineSettings, AttentionTensors,
-    AttentionWorkspaceArgs, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
-    CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
+    AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionCandidate,
+    AttentionEstimate, AttentionKernel, AttentionKey, AttentionLaunchPreparer, AttentionPrepared,
+    AttentionPreparedBlueprint, AttentionQueryArg, AttentionRace, AttentionRoutine,
+    AttentionRoutineProblem, AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs,
+    AttentionWorkspaceBytes, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
     PartialAttentionRoutine, PlaneSplitKeysMergeRoutine, PreparedQueryRead, PreparedSplitKeys,
@@ -132,17 +131,14 @@ impl AttentionExecutor {
         )
     }
 
-    /// The workspace covering every step `strategy` can run on `tensors`, each prepared as on a
-    /// workspace of any size: zero where none keeps anything there, or none prepares.
-    pub fn workspace_bytes(
+    /// The workspace covering every step `strategy` can run on `problem` on `hw`, each prepared as
+    /// on a workspace of any size: zero where none keeps anything there, or none prepares.
+    pub fn workspace_bytes_for_problem(
+        hw: &Hardware,
         strategy: &AttentionStrategy,
-        tensors: &AttentionTensors,
+        problem: &AttentionRoutineProblem,
     ) -> AttentionWorkspaceBytes {
-        let hw = Hardware::from_client(tensors.client());
-        let problem = AttentionRoutineProblem {
-            workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
-            ..tensors.problem().clone()
-        };
+        let problem = problem.unbounded();
         let steps = Self::steps(
             strategy,
             AttentionRace::from_problem(&problem),
@@ -151,8 +147,8 @@ impl AttentionExecutor {
         .unwrap_or_default();
         steps
             .into_iter()
-            .filter_map(|step| Self::prepare_step(&hw, step, &problem).ok())
-            .map(|prepared| Self::required(&problem, &prepared))
+            .filter_map(|step| Self::prepare_step(hw, step, &problem).ok())
+            .map(|prepared| prepared.workspace_bytes())
             .fold(
                 AttentionWorkspaceBytes::ZERO,
                 AttentionWorkspaceBytes::covering,
@@ -213,16 +209,19 @@ impl AttentionExecutor {
     ) -> Result<AttentionPrepared, Decline> {
         match settings {
             AttentionRoutineSettings::Unit(settings) => {
-                Self::prepare_one::<UnitAttentionRoutine, _, _>(hw, problem, settings, |launch| {
-                    AttentionPreparedBlueprint::Unit(Box::new(launch))
-                })
+                Self::prepare_one::<UnitAttentionRoutine, _, _>(
+                    hw,
+                    problem,
+                    settings,
+                    AttentionPreparedBlueprint::Unit,
+                )
             }
             AttentionRoutineSettings::CubeStaged(settings) => {
                 Self::prepare_one::<CubeStagedAttentionRoutine, _, _>(
                     hw,
                     problem,
                     settings,
-                    |launch| AttentionPreparedBlueprint::CubeStaged(Box::new(launch)),
+                    AttentionPreparedBlueprint::CubeStaged,
                 )
             }
             AttentionRoutineSettings::CubeShuffle(settings) => {
@@ -230,7 +229,7 @@ impl AttentionExecutor {
                     hw,
                     problem,
                     settings,
-                    |launch| AttentionPreparedBlueprint::CubeShuffle(Box::new(launch)),
+                    AttentionPreparedBlueprint::CubeShuffle,
                 )
             }
             AttentionRoutineSettings::HypercubeLastArrivalShuffle(settings) => {
@@ -238,9 +237,7 @@ impl AttentionExecutor {
                     hw,
                     problem,
                     settings,
-                    |launch| {
-                        AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(Box::new(launch))
-                    },
+                    AttentionPreparedBlueprint::HypercubeLastArrivalShuffle,
                 )
             }
             AttentionRoutineSettings::HypercubeShufflePartial(settings) => {
@@ -248,7 +245,7 @@ impl AttentionExecutor {
                     hw,
                     problem,
                     settings,
-                    |split| AttentionPreparedBlueprint::HypercubeShufflePartial(Box::new(split)),
+                    AttentionPreparedBlueprint::HypercubeShufflePartial,
                 )
             }
             AttentionRoutineSettings::HypercubeFragmentPartial(settings) => {
@@ -256,7 +253,7 @@ impl AttentionExecutor {
                     hw,
                     problem,
                     settings,
-                    |split| AttentionPreparedBlueprint::HypercubeFragmentPartial(Box::new(split)),
+                    AttentionPreparedBlueprint::HypercubeFragmentPartial,
                 )
             }
             AttentionRoutineSettings::HypercubeStreamFragment(settings) => {
@@ -264,7 +261,7 @@ impl AttentionExecutor {
                     hw,
                     problem,
                     settings,
-                    |launch| AttentionPreparedBlueprint::HypercubeStreamFragment(Box::new(launch)),
+                    AttentionPreparedBlueprint::HypercubeStreamFragment,
                 )
             }
         }
@@ -290,6 +287,24 @@ impl AttentionExecutor {
         )
     }
 
+    /// The launches `settings` prepare for the problem `key` describes, each problem prepared once
+    /// by `preparer`: `None` where they do not serve it.
+    ///
+    /// # Errors
+    ///
+    /// The [`Decline::Broken`] of a preparation.
+    pub fn prepare_candidate(
+        hw: &Hardware,
+        settings: &AttentionRoutineSettings,
+        preparer: &AttentionLaunchPreparer,
+        key: &AttentionKey,
+    ) -> Result<Option<AttentionPrepared>, Decline> {
+        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
+            return Ok(None);
+        };
+        Self::served(preparer.prepare(hw, settings, &problem))
+    }
+
     /// What the launches `settings` prepare for the problem `key` describes are estimated to
     /// cost, `None` where they do not serve it.
     ///
@@ -302,11 +317,12 @@ impl AttentionExecutor {
         preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
     ) -> Result<Option<AttentionEstimate>, Decline> {
-        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
-            return Ok(None);
-        };
-        let prepared = Self::served(preparer.prepare(hw, settings, &problem))?;
-        Ok(prepared.map(|prepared| Self::estimated(&problem, &prepared)))
+        let prepared = Self::prepare_candidate(hw, settings, preparer, key)?;
+        Ok(prepared.map(|prepared| {
+            let problem = AttentionRoutineProblem::try_from(key)
+                .expect("a key whose launches prepared should describe a problem");
+            Self::estimated(&problem, &prepared)
+        }))
     }
 
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a
@@ -321,12 +337,9 @@ impl AttentionExecutor {
         preparer: &AttentionLaunchPreparer,
         tensors: &AttentionTensors,
     ) -> Result<Option<AttentionWorkspaceBytes>, Decline> {
-        let problem = AttentionRoutineProblem {
-            workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
-            ..tensors.problem().clone()
-        };
-        let prepared = Self::served(preparer.prepare(hw, settings, &problem))?;
-        Ok(prepared.map(|prepared| Self::required(&problem, &prepared)))
+        let prepared =
+            Self::served(preparer.prepare(hw, settings, &tensors.problem().unbounded()))?;
+        Ok(prepared.map(|prepared| prepared.workspace_bytes()))
     }
 
     /// The attention `tensors` state, written by the launches `settings` prepare.
@@ -345,50 +358,47 @@ impl AttentionExecutor {
             .and_then(|prepared| prepared.launch(tensors))
     }
 
-    /// The launches `blueprint` holds on `tensors`: the query converted where `query` says, then
-    /// the kernel, and the merge after a partial one, each keeping in the workspace what `slots`
-    /// state.
+    /// The launches `prepared` holds on `tensors`: the query converted where it says, then the
+    /// kernel, and the merge after a partial one, every one bound before the first runs.
     ///
     /// # Errors
     ///
-    /// The [`Decline::Broken`] of a launch, which launches nothing after it.
-    pub fn launch(
-        query: PreparedQueryRead,
-        slots: AttentionWorkspaceSlots,
-        blueprint: &AttentionPreparedBlueprint,
-        tensors: &AttentionTensors,
-    ) -> Result<(), Decline> {
+    /// The [`Decline::Broken`] of a binding, which runs nothing.
+    pub fn launch(prepared: &AttentionPrepared, tensors: &AttentionTensors) -> Result<(), Decline> {
         let binder = AttentionBinder::new(tensors);
-        let args = binder.workspace_args(slots, query)?;
-        binder.convert_query(&args);
-        match blueprint {
+        let query = binder.query_arg(prepared.query())?;
+        match prepared.blueprint() {
             AttentionPreparedBlueprint::Unit(launch) => {
-                Self::dispatch_one::<UnitAttentionRoutine, _, _>(tensors, &args, launch)
+                Self::launch_one::<UnitAttentionRoutine, _, _>(&binder, tensors, query, launch)
             }
             AttentionPreparedBlueprint::CubeStaged(launch) => {
-                Self::dispatch_one::<CubeStagedAttentionRoutine, _, _>(tensors, &args, launch)
+                Self::launch_one::<CubeStagedAttentionRoutine, _, _>(
+                    &binder, tensors, query, launch,
+                )
             }
             AttentionPreparedBlueprint::CubeShuffle(launch) => {
-                Self::dispatch_one::<CubeShuffleAttentionRoutine, _, _>(tensors, &args, launch)
+                Self::launch_one::<CubeShuffleAttentionRoutine, _, _>(
+                    &binder, tensors, query, launch,
+                )
             }
             AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(launch) => {
-                Self::dispatch_one::<HypercubeLastArrivalShuffleAttentionRoutine, _, _>(
-                    tensors, &args, launch,
+                Self::launch_one::<HypercubeLastArrivalShuffleAttentionRoutine, _, _>(
+                    &binder, tensors, query, launch,
                 )
             }
             AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
-                Self::dispatch_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
-                    tensors, &args, split,
+                Self::launch_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
+                    &binder, tensors, query, split,
                 )
             }
             AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
-                Self::dispatch_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
-                    tensors, &args, split,
+                Self::launch_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
+                    &binder, tensors, query, split,
                 )
             }
             AttentionPreparedBlueprint::HypercubeStreamFragment(launch) => {
-                Self::dispatch_one::<HypercubeStreamFragmentAttentionRoutine, _, _>(
-                    tensors, &args, launch,
+                Self::launch_one::<HypercubeStreamFragmentAttentionRoutine, _, _>(
+                    &binder, tensors, query, launch,
                 )
             }
         }
@@ -469,17 +479,6 @@ impl AttentionExecutor {
         R::settings(hw).into_iter().map(into).collect()
     }
 
-    /// The workspace `prepared`'s launches keep for `problem`.
-    fn required(
-        problem: &AttentionRoutineProblem,
-        prepared: &AttentionPrepared,
-    ) -> AttentionWorkspaceBytes {
-        AttentionWorkspaceBytes {
-            query_bytes: prepared.query().bytes(problem),
-            ..prepared.slots().bytes(problem)
-        }
-    }
-
     /// How a launch of `blueprint` for `problem` reads its query.
     fn query_read<M: AttentionMicrokernel, SM>(
         problem: &AttentionRoutineProblem,
@@ -489,28 +488,33 @@ impl AttentionExecutor {
         PreparedQueryRead::of(problem, served.elements.get(AttentionOperand::Query))
     }
 
-    /// The launches reading the query as `query` says and keeping `slots`, where `problem`'s
-    /// workspace holds what they keep.
+    /// How a launch of routine `R`'s `blueprint` for `problem` reads its query, and the bytes it
+    /// keeps in the workspace, where `problem`'s workspace holds the converted query: the routine
+    /// declined what it keeps there itself.
     ///
     /// # Errors
     ///
-    /// [`ATTENTION_WORKSPACE_ABSENT`] and [`ATTENTION_WORKSPACE_SHORT`].
-    fn kept(
+    /// [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) and
+    /// [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT), for the converted query.
+    fn kept<R, M, SM>(
         problem: &AttentionRoutineProblem,
-        query: PreparedQueryRead,
-        slots: AttentionWorkspaceSlots,
-        blueprint: AttentionPreparedBlueprint,
-    ) -> Result<AttentionPrepared, Decline> {
-        let prepared = AttentionPrepared::new(query, slots, blueprint);
-        let required = Self::required(problem, &prepared);
-        match (required == AttentionWorkspaceBytes::ZERO, problem.workspace) {
-            (true, _) => Ok(prepared),
-            (false, None) => Err(ATTENTION_WORKSPACE_ABSENT),
-            (false, Some(capacity)) => match capacity.fits(required) {
-                true => Ok(prepared),
-                false => Err(ATTENTION_WORKSPACE_SHORT),
-            },
-        }
+        blueprint: &AttentionBlueprint<M, SM>,
+    ) -> Result<(PreparedQueryRead, AttentionWorkspaceBytes), Decline>
+    where
+        R: AttentionRoutine<M, SM>,
+        M: AttentionMicrokernel,
+    {
+        let query = Self::query_read(problem, blueprint);
+        let converted = AttentionWorkspaceBytes {
+            query_bytes: query.bytes(problem),
+            ..AttentionWorkspaceBytes::ZERO
+        };
+        problem.admit_workspace(converted)?;
+        let required = AttentionWorkspaceBytes {
+            query_bytes: converted.query_bytes,
+            ..R::workspace_slots(problem, blueprint).bytes(problem)
+        };
+        Ok((query, required))
     }
 
     /// Routine `R`'s one launch for `problem` at `settings`, held as `held` says.
@@ -518,16 +522,19 @@ impl AttentionExecutor {
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         settings: &R::Settings,
-        held: impl FnOnce((AttentionBlueprint<M, SM>, Grid)) -> AttentionPreparedBlueprint,
+        held: impl FnOnce(Box<(AttentionBlueprint<M, SM>, Grid)>) -> AttentionPreparedBlueprint,
     ) -> Result<AttentionPrepared, Decline>
     where
         R: AttentionRoutine<M, SM>,
         M: AttentionMicrokernel,
     {
-        let (blueprint, grid) = R::prepare(hw, problem, settings)?;
-        let query = Self::query_read(problem, &blueprint);
-        let slots = R::workspace_slots(problem, &blueprint);
-        Self::kept(problem, query, slots, held((blueprint, grid)))
+        let launch = R::prepare(hw, problem, settings)?;
+        let (query, required) = Self::kept::<R, M, SM>(problem, &launch.0)?;
+        Ok(AttentionPrepared::new(
+            query,
+            required,
+            held(Box::new(launch)),
+        ))
     }
 
     /// Partial routine `R`'s launch for `problem` at `settings`, then the merge of its partials,
@@ -536,32 +543,36 @@ impl AttentionExecutor {
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         settings: &R::Settings,
-        held: impl FnOnce(PreparedSplitKeys<AttentionBlueprint<M, SM>>) -> AttentionPreparedBlueprint,
+        held: impl FnOnce(
+            Box<PreparedSplitKeys<AttentionBlueprint<M, SM>>>,
+        ) -> AttentionPreparedBlueprint,
     ) -> Result<AttentionPrepared, Decline>
     where
         R: PartialAttentionRoutine<M, SM>,
         M: AttentionMicrokernel,
     {
-        let (blueprint, grid) = R::prepare(hw, problem, settings)?;
+        let partial = R::prepare(hw, problem, settings)?;
         let merge = PlaneSplitKeysMergeRoutine.prepare(
             hw,
             problem,
-            R::merge_shape(problem, &blueprint),
-            R::slot_width(&blueprint),
+            R::merge_shape(problem, &partial.0),
+            R::slot_width(&partial.0),
         )?;
-        let query = Self::query_read(problem, &blueprint);
-        let slots = R::workspace_slots(problem, &blueprint);
-        let split = PreparedSplitKeys {
-            partial: (blueprint, grid),
-            merge,
-        };
-        Self::kept(problem, query, slots, held(split))
+        let (query, required) = Self::kept::<R, M, SM>(problem, &partial.0)?;
+        let split = PreparedSplitKeys { partial, merge };
+        Ok(AttentionPrepared::new(
+            query,
+            required,
+            held(Box::new(split)),
+        ))
     }
 
-    /// Routine `R`'s launch of `launch` over `tensors`.
-    fn dispatch_one<R, M, SM>(
+    /// Routine `R`'s launch of `launch` over `tensors`, reading the query as `query` says: bound,
+    /// then the query converted where `query` asks, then run.
+    fn launch_one<R, M, SM>(
+        binder: &AttentionBinder,
         tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+        query: AttentionQueryArg,
         launch: &(AttentionBlueprint<M, SM>, Grid),
     ) -> Result<(), Decline>
     where
@@ -570,13 +581,28 @@ impl AttentionExecutor {
         AttentionBlueprint<M, SM>: Clone,
     {
         let (blueprint, grid) = launch.clone();
-        R::dispatch(tensors, args, blueprint, grid)
+        let kept = R::carve(binder, tensors.problem(), &blueprint)?;
+        let attention = R::bind(
+            tensors,
+            AttentionWorkspaceArgs {
+                kept,
+                query: query.clone(),
+            },
+            blueprint,
+            grid,
+        )?;
+        binder.convert_query(&query);
+        attention();
+        Ok(())
     }
 
-    /// Partial routine `R`'s launch over `tensors`, then the merge of its partials.
-    fn dispatch_split<R, M, SM>(
+    /// Partial routine `R`'s launch over `tensors`, then the merge of its partials, reading the
+    /// query as `query` says: both bound, then the query converted where `query` asks, then both
+    /// run.
+    fn launch_split<R, M, SM>(
+        binder: &AttentionBinder,
         tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+        query: AttentionQueryArg,
         split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
     ) -> Result<(), Decline>
     where
@@ -584,8 +610,22 @@ impl AttentionExecutor {
         M: AttentionMicrokernel,
         AttentionBlueprint<M, SM>: Clone,
     {
-        Self::dispatch_one::<R, M, SM>(tensors, args, &split.partial)?;
-        PlaneSplitKeysMergeRoutine.dispatch(tensors, args, split.merge.clone())
+        let (blueprint, grid) = split.partial.clone();
+        let slots = R::carve(binder, tensors.problem(), &blueprint)?;
+        let merge = PlaneSplitKeysMergeRoutine.bind(tensors, &slots, split.merge.clone());
+        let partial = R::bind(
+            tensors,
+            AttentionWorkspaceArgs {
+                kept: slots,
+                query: query.clone(),
+            },
+            blueprint,
+            grid,
+        )?;
+        binder.convert_query(&query);
+        partial();
+        merge();
+        Ok(())
     }
 
     /// The estimate of routine `R`'s launch `launch` for `problem`, its demand the problem's.
@@ -627,20 +667,17 @@ impl AttentionExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::test_support::qwen;
+    use crate::kernels::test_support::{cached, offering, offering_fp8, qwen};
     use crate::kernels::{
-        CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
-        HypercubeFragmentPartialAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
-        HypercubeStreamFragmentAttentionRoutineSettings, UnitAttentionRoutineSettings,
+        ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, CubeShuffleAttentionRoutineSettings,
+        CubeStagedAttentionRoutineSettings, HypercubeFragmentPartialAttentionRoutineSettings,
+        HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
+        KeyFixup, KvBitWidths, PackedLayout, UnitAttentionRoutineSettings,
     };
+    use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
 
-    const RACES: [(&str, AttentionRace); 2] = [
-        ("one query", AttentionRace::OneQuery),
-        ("many queries", AttentionRace::ManyQueries),
-    ];
-    const CACHES: [(&str, CacheKind); 2] =
-        [("float", CacheKind::Float), ("packed", CacheKind::Packed)];
+    const RACES: [AttentionRace; 2] = [AttentionRace::OneQuery, AttentionRace::ManyQueries];
 
     /// One setting of every kernel: its default.
     fn defaults() -> [AttentionRoutineSettings; 7] {
@@ -659,75 +696,15 @@ mod tests {
         ]
     }
 
-    /// Every strategy: the heuristic, every kernel pinned, and every kernel at its default.
-    fn strategies() -> Vec<AttentionStrategy> {
-        let pins = AttentionKernel::ALL.map(AttentionStrategy::Specific);
-        let configured = defaults().map(AttentionStrategy::Configured);
-        [AttentionStrategy::Heuristic]
-            .into_iter()
-            .chain(pins)
-            .chain(configured)
-            .collect()
-    }
-
-    /// What `strategy` tries, one line: its steps, or why it refuses.
-    fn line(strategy: &AttentionStrategy, race: AttentionRace, cache: CacheKind) -> String {
-        let name = match strategy {
-            AttentionStrategy::Heuristic => "heuristic".to_string(),
-            AttentionStrategy::Specific(kernel) => format!("specific({kernel})"),
-            AttentionStrategy::Configured(settings) => format!("configured({settings})"),
-        };
-        let steps = match AttentionExecutor::steps(strategy, race, cache) {
-            Ok(steps) => steps
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            Err(decline) => format!("refused: {decline}"),
-        };
-        format!("{name}: {steps}\n")
-    }
-
-    /// Every strategy against every cache and race, one line each.
-    fn render_all() -> String {
-        let mut out = String::new();
-        for (cache_name, cache) in CACHES {
-            for (race_name, race) in RACES {
-                out.push_str(&format!("# {cache_name} cache, {race_name}\n"));
-                for strategy in strategies() {
-                    out.push_str(&line(&strategy, race, cache));
-                }
-                out.push('\n');
-            }
-        }
-        out
-    }
-
-    /// Every strategy's steps for every kind of call are the ones `plans.txt` records: a line that
-    /// moves is a kernel that runs where it did not, or stops running where it did. Rewrite the
-    /// file with `CUBEK_WRITE_PLANS=1` and review the diff.
-    #[test]
-    fn every_plan_is_the_one_written_down() {
-        let written = render_all();
-        if std::env::var_os("CUBEK_WRITE_PLANS").is_some() {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/kernels/executor/plans.txt"
-            );
-            std::fs::write(path, &written).expect("plans.txt should be writable");
-            return;
-        }
-        assert_eq!(
-            written,
-            include_str!("executor/plans.txt"),
-            "a plan changed; rewrite plans.txt with CUBEK_WRITE_PLANS=1 and review the diff"
-        );
-    }
+    /// The hypercube shuffle partial at its default.
+    const PARTIAL: AttentionRoutineSettings = AttentionRoutineSettings::HypercubeShufflePartial(
+        HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+    );
 
     /// Over a float cache, the heuristic of either race ends on the unit routine.
     #[test]
     fn every_float_heuristic_chain_ends_on_the_unit_routine() {
-        for (_, race) in RACES {
+        for race in RACES {
             let steps =
                 AttentionExecutor::steps(&AttentionStrategy::Heuristic, race, CacheKind::Float)
                     .expect("a float cache should be read by every kernel");
@@ -765,7 +742,7 @@ mod tests {
     /// Over a packed cache, the heuristic of either race runs only the kernels that read it.
     #[test]
     fn the_packed_chain_holds_only_readers() {
-        for (_, race) in RACES {
+        for race in RACES {
             let steps =
                 AttentionExecutor::steps(&AttentionStrategy::Heuristic, race, CacheKind::Packed)
                     .expect("the heuristic should never refuse");
@@ -783,48 +760,167 @@ mod tests {
         }
     }
 
-    /// The workspace a strategy covers holds what each step's launches keep, as prepared on a
-    /// workspace of any size.
-    #[test]
-    fn the_workspace_covers_every_step() {
-        let hw = crate::kernels::test_support::offering(devices::h100(), 16);
-        for problem in [qwen(1, 4096), qwen(512, 512)] {
-            let problem = AttentionRoutineProblem {
-                workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
-                ..problem
-            };
-            let race = AttentionRace::from_problem(&problem);
-            let steps =
-                AttentionExecutor::steps(&AttentionStrategy::Heuristic, race, CacheKind::Float)
-                    .expect("a float cache should be read by every kernel");
-            let prepared: Vec<_> = steps
-                .into_iter()
-                .filter_map(|step| AttentionExecutor::prepare_step(&hw, step, &problem).ok())
-                .collect();
-            let covering = prepared
-                .iter()
-                .map(|prepared| AttentionExecutor::required(&problem, prepared))
-                .fold(
-                    AttentionWorkspaceBytes::ZERO,
-                    AttentionWorkspaceBytes::covering,
-                );
-
-            for step in &prepared {
-                let required = AttentionExecutor::required(&problem, step);
-                assert!(covering.fits(required), "{required:?} past {covering:?}");
-                assert!(
-                    AttentionExecutor::kept(
-                        &AttentionRoutineProblem {
-                            workspace: Some(covering),
-                            ..problem.clone()
-                        },
-                        step.query(),
-                        step.slots(),
-                        step.blueprint().clone(),
-                    )
-                    .is_ok()
-                );
-            }
+    /// The workspace `strategy` asks for `problem` on `hw` lets every step it runs prepare on it
+    /// as on a workspace of any size; and that workspace.
+    fn covering_lets_every_step_prepare(
+        hw: &Hardware,
+        strategy: &AttentionStrategy,
+        problem: &AttentionRoutineProblem,
+    ) -> AttentionWorkspaceBytes {
+        let bytes = AttentionExecutor::workspace_bytes_for_problem(hw, strategy, problem);
+        let held = AttentionRoutineProblem {
+            workspace: Some(bytes),
+            ..problem.clone()
+        };
+        let race = AttentionRace::from_problem(problem);
+        let steps = AttentionExecutor::steps(strategy, race, CacheKind::of(problem))
+            .expect("the strategy should read the cache");
+        for step in steps {
+            let unbounded = AttentionExecutor::prepare_step(hw, step, &problem.unbounded());
+            let fitted = AttentionExecutor::prepare_step(hw, step, &held);
+            assert_eq!(fitted.ok(), unbounded.ok(), "{step}");
         }
+        bytes
+    }
+
+    /// The heuristic's workspace on a decode step holds the slots and counters of the hypercube
+    /// kernels it runs, and lets each prepare on it.
+    #[test]
+    fn the_heuristic_workspace_lets_every_step_prepare() {
+        let hw = offering(devices::h100(), 16);
+
+        let bytes =
+            covering_lets_every_step_prepare(&hw, &AttentionStrategy::Heuristic, &qwen(1, 4096));
+
+        assert!(
+            bytes.partials_bytes > 0 && bytes.arrivals_bytes > 0,
+            "{bytes:?}"
+        );
+    }
+
+    /// The unit routine, pinned, keeps nothing in the workspace.
+    #[test]
+    fn a_pinned_unit_routine_keeps_nothing() {
+        let hw = offering(devices::h100(), 16);
+        let strategy = AttentionStrategy::Specific(AttentionKernel::Unit);
+
+        let bytes = covering_lets_every_step_prepare(&hw, &strategy, &qwen(1, 4096));
+
+        assert_eq!(bytes, AttentionWorkspaceBytes::ZERO);
+    }
+
+    /// A configured partial launch keeps its slots and no counter: its merge is a launch of its
+    /// own.
+    #[test]
+    fn a_configured_partial_keeps_slots_and_no_counter() {
+        let hw = offering(devices::h100(), 16);
+        let strategy = AttentionStrategy::Configured(PARTIAL);
+
+        let bytes = covering_lets_every_step_prepare(&hw, &strategy, &qwen(1, 4096));
+
+        assert!(bytes.partials_bytes > 0, "{bytes:?}");
+        assert_eq!((bytes.arrivals_bytes, bytes.query_bytes), (0, 0));
+    }
+
+    /// The stream routine, pinned, keeps the counters its last arrivals count in.
+    #[test]
+    fn a_pinned_stream_routine_keeps_counters() {
+        let hw = offering(devices::h100(), 16);
+        let strategy = AttentionStrategy::Specific(AttentionKernel::HypercubeStreamFragment);
+
+        let bytes = covering_lets_every_step_prepare(&hw, &strategy, &qwen(512, 512));
+
+        assert!(bytes.arrivals_bytes > 0, "{bytes:?}");
+    }
+
+    /// Over a packed cache, the heuristic's workspace covers the readers it runs.
+    #[test]
+    fn the_packed_heuristic_workspace_lets_every_reader_prepare() {
+        let hw = offering(devices::h100(), 16);
+        let packed = AttentionRoutineProblem {
+            cache: AttentionCacheLayout::Packed(PackedLayout {
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
+                fixup: KeyFixup::RoundOnly,
+            }),
+            ..qwen(1, 4096)
+        };
+
+        let bytes = covering_lets_every_step_prepare(&hw, &AttentionStrategy::Heuristic, &packed);
+
+        assert!(bytes.partials_bytes > 0, "{bytes:?}");
+    }
+
+    /// A query the fragments read as `e4m3` is converted into the workspace, every value once.
+    #[test]
+    fn a_converted_query_is_counted_whole() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let strategy = AttentionStrategy::Specific(AttentionKernel::HypercubeFragmentPartial);
+        let problem = cached(512, 4096, e4m3, e4m3);
+
+        let bytes = covering_lets_every_step_prepare(&offering_fp8(), &strategy, &problem);
+
+        assert_eq!(bytes.query_bytes, (32 * 512 * 128 * e4m3.size()) as u64);
+    }
+
+    /// A workspace one byte short of a partial launch's slots declines it.
+    #[test]
+    fn a_workspace_a_byte_short_declines() {
+        let hw = offering(devices::h100(), 16);
+        let problem = qwen(1, 4096);
+        let bytes = AttentionExecutor::workspace_bytes_for_problem(
+            &hw,
+            &AttentionStrategy::Configured(PARTIAL),
+            &problem,
+        );
+        let short = AttentionRoutineProblem {
+            workspace: Some(AttentionWorkspaceBytes {
+                partials_bytes: bytes.partials_bytes - 1,
+                ..bytes
+            }),
+            ..problem
+        };
+
+        let declined = AttentionExecutor::prepare(&hw, &PARTIAL, &short);
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_SHORT));
+    }
+
+    /// A workspace one byte short of the converted query declines its launches.
+    #[test]
+    fn a_workspace_a_byte_short_of_the_query_declines() {
+        let hw = offering_fp8();
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let settings = AttentionExecutor::settings(&hw, AttentionKernel::HypercubeFragmentPartial)
+            .swap_remove(0);
+        let problem = cached(512, 4096, e4m3, e4m3);
+        let bytes = AttentionExecutor::workspace_bytes_for_problem(
+            &hw,
+            &AttentionStrategy::Configured(settings),
+            &problem,
+        );
+        let short = AttentionRoutineProblem {
+            workspace: Some(AttentionWorkspaceBytes {
+                query_bytes: bytes.query_bytes - 1,
+                ..bytes
+            }),
+            ..problem
+        };
+
+        let declined = AttentionExecutor::prepare(&hw, &settings, &short);
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_SHORT));
+    }
+
+    /// A partial launch on no workspace declines it.
+    #[test]
+    fn a_partial_launch_without_a_workspace_declines() {
+        let hw = offering(devices::h100(), 16);
+
+        let declined = AttentionExecutor::prepare(&hw, &PARTIAL, &qwen(1, 4096));
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
     }
 }

@@ -65,10 +65,7 @@ pub(crate) use prepared::{AttentionPreparedBlueprint, PreparedQueryRead, Prepare
 pub(crate) use preparer::*;
 pub(crate) use routine::*;
 pub(crate) use routines::*;
-pub(crate) use workspace::{
-    ATTENTION_WORKSPACE_FITS, AttentionPartialSlots, AttentionWorkspaceArgs,
-    AttentionWorkspaceSlots,
-};
+pub(crate) use workspace::AttentionWorkspaceSlots;
 
 pub use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 

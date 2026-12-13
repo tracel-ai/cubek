@@ -160,13 +160,25 @@ impl Routine for CubeShuffleAttentionRoutine {
 }
 
 impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAttentionRoutine {
-    fn dispatch(
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+    type Kept = ();
+
+    fn carve(
+        _binder: &AttentionBinder,
+        _problem: &AttentionRoutineProblem,
+        _blueprint: &CubeShuffleAttentionRoutineBlueprint,
+    ) -> Result<(), Decline> {
+        Ok(())
+    }
+
+    fn bind<'a>(
+        tensors: &'a AttentionTensors,
+        args: AttentionWorkspaceArgs<()>,
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let binder = AttentionBinder::new(tensors);
+        let scale = binder.scale();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }
@@ -183,7 +195,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths and of the query ends; the slots the planes merge in
         // are the cube's own.
-        unsafe {
+        Ok(move || unsafe {
             cube_shuffle_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -200,7 +212,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                AttentionBinder::new(tensors).scale(),
+                scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.value_dim_count,
@@ -208,8 +220,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 blueprint.compact_packed_queries,
                 problem.work_item().operand_elements(),
             );
-        }
-        Ok(())
+        })
     }
 }
 

@@ -3,8 +3,8 @@
 
 use crate::kernels::{
     AttentionEstimate, AttentionExecutor, AttentionKernel, AttentionKey, AttentionLaunchPreparer,
-    AttentionPrepared, AttentionRace, AttentionRoutineProblem, AttentionRoutineSettings,
-    AttentionTensors, AttentionWorkspaceBytes,
+    AttentionPrepared, AttentionRace, AttentionRoutineSettings, AttentionTensors,
+    AttentionWorkspaceBytes,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
@@ -56,14 +56,7 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn prepare(&self, key: &AttentionKey) -> Result<Option<AttentionPrepared>, Decline> {
-        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
-            return Ok(None);
-        };
-        match self.preparer.prepare(&self.hw, &self.settings, &problem) {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(broken) if broken.is_broken() => Err(broken),
-            Err(_) => Ok(None),
-        }
+        AttentionExecutor::prepare_candidate(&self.hw, &self.settings, &self.preparer, key)
     }
 
     /// What the launches this candidate prepares for the problem `key` describes are estimated to
@@ -120,8 +113,8 @@ mod tests {
     use super::*;
     use crate::kernels::test_support::{offering, qwen_key};
     use crate::kernels::{
-        AttentionKeyElements, AttentionVisibility, CubeStagedAttentionRoutine, QueryDimension,
-        QueryLayout, QueryPlacement, ScoreScale,
+        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
+        CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
     };
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};

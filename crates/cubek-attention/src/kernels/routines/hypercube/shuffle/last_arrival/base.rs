@@ -2,9 +2,9 @@ use super::kernel::{
     hypercube_attention_arrival_kernel, hypercube_attention_arrival_packed_kernel,
 };
 use crate::kernels::{
-    AttentionBinder, AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem,
-    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
-    HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
+    AttentionArrivingSlots, AttentionBinder, AttentionCacheBinding, AttentionRoutine,
+    AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
+    HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
 use cubecl::prelude::BufferArg;
@@ -30,14 +30,23 @@ impl HypercubeShuffleMerge for HypercubeLastArrivalShuffle {
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeLastArrivalShuffleAttentionRoutine
 {
+    type Kept = AttentionArrivingSlots;
+
     /// A slot for each cube sharing a box, for every query, and a counter for every box of the
     /// cube's queries.
     fn workspace_slots(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
     ) -> AttentionWorkspaceSlots {
-        AttentionWorkspaceSlots::arriving(
-            problem,
+        Self::slots(problem, blueprint)
+    }
+
+    fn carve(
+        binder: &AttentionBinder,
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+    ) -> Result<AttentionArrivingSlots, Decline> {
+        binder.arriving(
             Self::slots_shape(problem, blueprint).slots.splits,
             blueprint.microkernel.cube.seq_q(),
         )
@@ -46,27 +55,26 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     /// Every cube leaving its partial in its slot and counting itself in at its box, the last of a
     /// box's cubes merging the box. The keys and values are tiles, or a packed cache decoded as
     /// the planes read it.
-    fn dispatch(
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+    fn bind<'a>(
+        tensors: &'a AttentionTensors,
+        args: AttentionWorkspaceArgs<AttentionArrivingSlots>,
         blueprint: HypercubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let slots = args.partial_args()?;
-        let arrivals = args.arrival_arg()?;
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, &args.query)?;
         let shape = Self::slots_shape(tensors.problem(), &blueprint);
+        let slots = args.kept.partials.to_args();
+        let arrivals = args.kept.to_arrivals_arg();
         let (launch, cache) =
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
-        match cache {
+        Ok(move || match cache {
             AttentionCacheBinding::Tiles { key, value } => {
                 arrive_over_tiles(tensors, launch, key, value, arrivals)
             }
             AttentionCacheBinding::Packed(cache) => {
                 arrive_over_packed(tensors, launch, cache, arrivals)
             }
-        }
-        Ok(())
+        })
     }
 }
 

@@ -1,7 +1,8 @@
 use crate::kernels::{
     AttentionBinder, AttentionBinding, AttentionBlueprint, AttentionCacheBinding,
     AttentionCacheLayout, AttentionPartitioning, AttentionRoutineProblem, AttentionTensors,
-    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryLayout, QueryOrder,
+    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH,
+    QueryLayout, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -306,6 +307,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         if !packed && [widths.key, widths.value] != [widths.query; 2] {
             return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
         }
+        problem.admit_workspace(Self::slots(problem, &blueprint).bytes(problem))?;
         Ok((blueprint, grid))
     }
 }
@@ -320,6 +322,20 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
             M::MERGE.seq_q(&blueprint.microkernel),
+        )
+    }
+
+    /// What a launch of `blueprint` keeps in the workspace for `problem`: a slot for each cube
+    /// sharing a box, for every query, and for the last arrival a counter for every box of the
+    /// cube's queries.
+    pub(crate) fn slots(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
+    ) -> AttentionWorkspaceSlots {
+        M::MERGE.slots(
+            problem,
+            Self::slots_shape(problem, blueprint).slots.splits,
+            blueprint.microkernel.cube.seq_q(),
         )
     }
 }
@@ -342,8 +358,8 @@ mod tests {
     /// not fill the last step: each long enough for every cube of every setting to walk some.
     fn problems() -> [AttentionRoutineProblem; 2] {
         [
-            AttentionRoutineProblem::dense((1, 32, 8), (1, 4096), (128, 128), F16),
-            AttentionRoutineProblem::dense((1, 8, 2), (16, 4000), (64, 64), F32),
+            AttentionRoutineProblem::dense((1, 32, 8), (1, 4096), (128, 128), F16).unbounded(),
+            AttentionRoutineProblem::dense((1, 8, 2), (16, 4000), (64, 64), F32).unbounded(),
         ]
     }
 
@@ -391,8 +407,11 @@ mod tests {
     #[test]
     fn every_setting_serves_any_cache_length_and_fill() {
         let hw = devices::h100();
-        let decode = |keys| AttentionRoutineProblem::dense((1, 32, 8), (1, keys), (128, 128), F16);
-        let prompt = AttentionRoutineProblem::dense((1, 32, 32), (4096, 4096), (128, 128), F16);
+        let decode = |keys| {
+            AttentionRoutineProblem::dense((1, 32, 8), (1, keys), (128, 128), F16).unbounded()
+        };
+        let prompt =
+            AttentionRoutineProblem::dense((1, 32, 32), (4096, 4096), (128, 128), F16).unbounded();
         for settings in HypercubeShufflePartialAttentionRoutine::settings(&hw) {
             for problem in [
                 decode(1),

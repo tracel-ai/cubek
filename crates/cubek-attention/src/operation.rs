@@ -3,6 +3,7 @@
 use crate::kernels::{AttentionExecutor, AttentionTensors, AttentionWorkspaceBytes};
 use crate::strategy::AttentionStrategy;
 use cubecl::tile::launch::Decline;
+use cubek_std::Hardware;
 
 /// Attention, `out = softmax(query · keyᵀ · scale) · value`, over the tensors of one call, its
 /// kernel chosen as its [`AttentionStrategy`] says.
@@ -43,7 +44,8 @@ impl Attention {
     /// The workspace that covers every kernel the strategy can run on `tensors`: zero where none
     /// keeps anything there.
     pub fn workspace_bytes(&self, tensors: &AttentionTensors) -> AttentionWorkspaceBytes {
-        AttentionExecutor::workspace_bytes(&self.strategy, tensors)
+        let hw = Hardware::from_client(tensors.client());
+        AttentionExecutor::workspace_bytes_for_problem(&hw, &self.strategy, tensors.problem())
     }
 
     /// The attention `tensors` state, written into their output.

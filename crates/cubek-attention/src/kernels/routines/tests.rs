@@ -1,11 +1,11 @@
 //! The routines' candidate lists reach every value autotune needs on each lever: the step of
 //! keys, the box of queries, the cuts of the keys across cubes and planes.
 
-use crate::kernels::test_support::{offering, qwen};
+use crate::kernels::test_support::{cached, offering, offering_fp8, qwen};
 use crate::kernels::*;
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperands, Q, S};
+use cubek_microkernel::attention::{AttentionMicrokernel, Q, S};
 use cubek_std::microkernel::StageLayout;
 use cubek_std::routine::Routine;
 use cubek_std::{Hardware, devices};
@@ -35,7 +35,8 @@ fn a_prompt_reaches_wide_steps_and_narrow_boxes() {
     let prompt = qwen(512, 512);
     let (cube_steps, _) = reach::<_, _, CubeStagedAttentionRoutine>(&hw, &prompt);
     assert!(cube_steps.contains(&256), "cube steps {cube_steps:?}");
-    let (_, few) = reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &qwen(4, 512));
+    let few_queries = qwen(4, 512).unbounded();
+    let (_, few) = reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &few_queries);
     assert!(
         few.iter().any(|&queries| queries <= 4),
         "hypercube boxes {few:?}"
@@ -69,7 +70,7 @@ fn a_decode_step_reaches_every_split_and_step() {
         .collect();
     assert!(planes.contains(&8), "planes along keys {planes:?}");
     let (steps, _) =
-        reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &qwen(1, 4096));
+        reach::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>(&hw, &qwen(1, 4096).unbounded());
     assert!(
         steps.first() <= Some(&2) && steps.last() >= Some(&32),
         "hypercube steps {steps:?}"
@@ -115,7 +116,7 @@ fn every_hypercube_fragment_setting_prepares() {
     ] {
         let listed = HypercubeFragmentPartialAttentionRoutine::settings(&hw);
         for settings in &listed {
-            for problem in [qwen(1, 4096), qwen(16, 1000)] {
+            for problem in [qwen(1, 4096).unbounded(), qwen(16, 1000).unbounded()] {
                 let prepared =
                     HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings);
                 assert!(prepared.is_ok(), "{settings} on {hw:?}: {prepared:?}");
@@ -127,49 +128,9 @@ fn every_hypercube_fragment_setting_prepares() {
 const E4M3: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E4M3);
 const F16: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
 
-/// A problem of `f16` queries over a cache whose keys are stored as `key` and values as `value`.
-fn cached(
-    queries: usize,
-    keys: usize,
-    key: cubecl::ir::ElemType,
-    value: cubecl::ir::ElemType,
-) -> AttentionRoutineProblem {
-    let f16 = qwen(queries, keys);
-    AttentionRoutineProblem {
-        elements: AttentionOperands {
-            key,
-            value,
-            ..f16.elements
-        },
-        ..f16
-    }
-}
-
 /// The caches an FP8 setting stores: `e4m3` keys, `e4m3` values, and both.
 const FP8_CACHES: [(cubecl::ir::ElemType, cubecl::ir::ElemType); 3] =
     [(E4M3, F16), (F16, E4M3), (E4M3, E4M3)];
-
-/// An RTX PRO 6000 offering the manual `mma`'s 16-bit forms and its `e4m3` one, which serves the
-/// score and the value alike.
-fn offering_fp8() -> Hardware {
-    let (f16, f32, e4m3) = (
-        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16),
-        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
-        cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E4M3),
-    );
-    let form = |a, k| cubecl::features::MmaConfig {
-        a_type: a,
-        b_type: a,
-        cd_type: f32,
-        m: 16,
-        n: 8,
-        k,
-    };
-    devices::offering_mma(
-        devices::rtx_pro_6000(),
-        [form(f16, 8), form(f16, 16), form(e4m3, 32)],
-    )
-}
 
 /// Whether any setting `R` lists prepares for `problem` on `hw`.
 fn prepares<R: Routine<Problem = AttentionRoutineProblem>>(
@@ -207,7 +168,10 @@ fn every_fp8_cache_is_read_at_a_prompt_and_at_a_decode_step() {
     let without = offering(devices::rtx_pro_6000(), 16);
     let (e4m3, f16) = (format!("{E4M3:?}"), format!("{F16:?}"));
     for (key, value) in FP8_CACHES {
-        let (prompt, decode) = (cached(512, 4096, key, value), cached(1, 4096, key, value));
+        let (prompt, decode) = (
+            cached(512, 4096, key, value).unbounded(),
+            cached(1, 4096, key, value).unbounded(),
+        );
         let reads = fragment_reads(&hw, &prompt);
         assert!(
             reads.iter().any(|(score, _)| *score == e4m3) == (key == E4M3)

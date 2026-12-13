@@ -1,4 +1,4 @@
-//! The devices and problems the family's host-side tests run against.
+//! The devices and problems the host-side tests run against.
 
 use crate::kernels::{
     AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutineProblem,
@@ -11,6 +11,7 @@ use cubecl::features::MmaConfig;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
+use cubek_microkernel::attention::AttentionOperands;
 use cubek_std::Hardware;
 use cubek_std::devices;
 use cubek_std::tensor::PlainTensor;
@@ -41,6 +42,46 @@ pub(crate) fn offering(hw: Hardware, edge: u32) -> Hardware {
 /// past one position.
 pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
     AttentionRoutineProblem::try_from(&qwen_key(queries, keys)).expect("an even group")
+}
+
+/// A problem of `f16` queries over a cache whose keys are stored as `key` and values as `value`.
+pub(crate) fn cached(
+    queries: usize,
+    keys: usize,
+    key: ElemType,
+    value: ElemType,
+) -> AttentionRoutineProblem {
+    let f16 = qwen(queries, keys);
+    AttentionRoutineProblem {
+        elements: AttentionOperands {
+            key,
+            value,
+            ..f16.elements
+        },
+        ..f16
+    }
+}
+
+/// An RTX PRO 6000 offering the manual `mma`'s 16-bit forms and its `e4m3` one, which serves the
+/// score and the value alike.
+pub(crate) fn offering_fp8() -> Hardware {
+    let (f16, f32, e4m3) = (
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::E4M3),
+    );
+    let form = |a, k| MmaConfig {
+        a_type: a,
+        b_type: a,
+        cd_type: f32,
+        m: 16,
+        n: 8,
+        k,
+    };
+    devices::offering_mma(
+        devices::rtx_pro_6000(),
+        [form(f16, 8), form(f16, 16), form(e4m3, 32)],
+    )
 }
 
 /// The key of [`qwen`]'s attention: `queries` positions over `keys`, no mask and no workspace.

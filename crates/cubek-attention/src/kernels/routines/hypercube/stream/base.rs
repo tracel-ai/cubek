@@ -1,9 +1,9 @@
 use super::kernel::hypercube_stream_fragment_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD,
-    QueryLayout,
+    ATTENTION_PACKED_UNREAD, AttentionArrivingSlots, AttentionBinder, AttentionBlueprint,
+    AttentionCacheLayout, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
+    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
+    PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -225,6 +225,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             vectorization,
             storage,
         );
+        problem.admit_workspace(Self::workspace_slots(problem, &blueprint).bytes(problem))?;
         Ok((blueprint, grid))
     }
 }
@@ -232,14 +233,27 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
 impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeStreamFragmentAttentionRoutine
 {
+    type Kept = AttentionArrivingSlots;
+
     /// A slot for every run that can share a box, for every query, and a counter for every box
     /// of the cube's queries.
     fn workspace_slots(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeStreamFragmentAttentionRoutineBlueprint,
     ) -> AttentionWorkspaceSlots {
-        AttentionWorkspaceSlots::arriving(
+        HypercubeMerge::LastArrival.slots(
             problem,
+            Self::splits(problem, &blueprint.partitioning),
+            blueprint.microkernel.cube.seq_q(),
+        )
+    }
+
+    fn carve(
+        binder: &AttentionBinder,
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeStreamFragmentAttentionRoutineBlueprint,
+    ) -> Result<AttentionArrivingSlots, Decline> {
+        binder.arriving(
             Self::splits(problem, &blueprint.partitioning),
             blueprint.microkernel.cube.seq_q(),
         )
@@ -247,15 +261,17 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
 
     /// One launch: every cube walks its run, writing a box it holds whole into the output and
     /// leaving its part of a shared one in its slot, the box's last arrival merging the slots.
-    fn dispatch(
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+    fn bind<'a>(
+        tensors: &'a AttentionTensors,
+        args: AttentionWorkspaceArgs<AttentionArrivingSlots>,
         blueprint: HypercubeStreamFragmentAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let [slot_out, slot_max, slot_sum] = args.partial_args()?;
-        let arrivals = args.arrival_arg()?;
-        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let binder = AttentionBinder::new(tensors);
+        let scale = binder.scale();
+        let [slot_out, slot_max, slot_sum] = args.kept.partials.to_args();
+        let arrivals = args.kept.to_arrivals_arg();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let microkernel = blueprint.microkernel;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
@@ -275,7 +291,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         // output. A box's counter, one of the line's boxes, which the arrivals outnumber, starts at
         // zero, as every launch leaves it; a box whose counter does not is merged early or never,
         // which costs its answer: no access leaves its buffer.
-        unsafe {
+        Ok(move || unsafe {
             hypercube_stream_fragment_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -293,7 +309,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                AttentionBinder::new(tensors).scale(),
+                scale,
                 binding.launcher.partitioning_arg(),
                 microkernel,
                 splits,
@@ -301,7 +317,6 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 blueprint.shared_memory.clone(),
                 [sum, out, staged, probabilities],
             );
-        }
-        Ok(())
+        })
     }
 }

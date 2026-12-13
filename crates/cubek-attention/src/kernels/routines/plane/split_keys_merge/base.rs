@@ -1,6 +1,6 @@
 use super::kernel::plane_split_keys_merge_kernel;
 use crate::kernels::{
-    AttentionBinder, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+    AttentionBinder, AttentionPartialSlots, AttentionRoutineProblem, AttentionTensors,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
 use cubecl::tile::stage::Pipelining;
@@ -119,29 +119,27 @@ impl PlaneSplitKeysMergeRoutine {
         }
     }
 
-    /// Every query's partials in `args` merged into `tensors`' output, and into its logsumexp
-    /// where the tensors ask for it.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where `args` hold no partial.
-    pub fn dispatch(
+    /// The launch merging every query's partials in `slots` into `tensors`' output, and into its
+    /// logsumexp where the tensors ask for it.
+    pub fn bind<'a>(
         &self,
-        tensors: &AttentionTensors,
-        args: &AttentionWorkspaceArgs,
+        tensors: &'a AttentionTensors,
+        slots: &AttentionPartialSlots,
         blueprint: PlaneSplitKeysMergeBlueprint,
-    ) -> Result<(), Decline> {
-        let [slot_out, slot_max, slot_sum] = args.partial_args()?;
+    ) -> impl FnOnce() + 'a {
+        let binder = AttentionBinder::new(tensors);
+        let (out, logsumexp) = (binder.out_arg(), binder.logsumexp_arg());
+        let [slot_out, slot_max, slot_sum] = slots.to_args();
         // SAFETY: a plane for every query, `(q, kv · group + g, b)`, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
-        unsafe {
+        move || unsafe {
             plane_split_keys_merge_kernel::launch_unchecked(
                 tensors.client(),
                 blueprint.launch.cube_count,
                 blueprint.launch.cube_dim,
                 blueprint.slot_width,
-                AttentionBinder::new(tensors).out_arg(),
-                AttentionBinder::new(tensors).logsumexp_arg().into(),
+                out,
+                logsumexp.into(),
                 slot_out,
                 slot_max,
                 slot_sum,
@@ -149,6 +147,5 @@ impl PlaneSplitKeysMergeRoutine {
                 tensors.problem().work_item().written_elements(),
             );
         }
-        Ok(())
     }
 }

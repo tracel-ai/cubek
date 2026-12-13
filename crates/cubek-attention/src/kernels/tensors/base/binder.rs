@@ -4,12 +4,12 @@
 use super::AttentionTensors;
 use crate::kernels::conversion::{convert, converted_view};
 use crate::kernels::{
-    ATTENTION_WORKSPACE_FITS, AttentionBinding, AttentionBlueprint, AttentionCache,
-    AttentionCacheBinding, AttentionPartialSlots, AttentionRoutineProblem, AttentionWorkspaceArgs,
-    AttentionWorkspaceBytes, AttentionWorkspaceSlots, PreparedQueryRead, QueryLayout, page_table,
+    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
+    AttentionRoutineProblem, AttentionWorkspace, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
+    PreparedQueryRead, QueryLayout, page_table,
 };
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::prelude::{TensorArg, TensorBinding};
+use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
 use cubecl::server::Handle;
 use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::PhysicalAxisMap;
@@ -26,9 +26,65 @@ use cubek_std::routine::Grid;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 use cubek_std::tensor::PlainTensor;
 
-/// What a launch reading its query at another element than stored rests on.
-const QUERY_CONVERTED: &str =
-    "a query read at another element than it is stored in is converted before the launch";
+/// What a launch carving its views out of the workspace rests on: its preparation read the
+/// workspace's capacity off the same tensors.
+const ATTENTION_WORKSPACE_FITS: &str = "the workspace holds the bytes its capacity stated";
+
+/// The views of the workspace one launch reads and writes, carved by [`AttentionBinder`].
+#[derive(Clone, Debug)]
+pub struct AttentionWorkspaceArgs<K> {
+    /// What the launch keeps there: nothing (`()`), its partials ([`AttentionPartialSlots`]), or
+    /// its partials and counters ([`AttentionArrivingSlots`]).
+    pub kept: K,
+    /// The query as the launch reads it.
+    pub query: AttentionQueryArg,
+}
+
+/// The query a launch reads: where it lies, or converted into the workspace.
+#[derive(Clone, Debug)]
+pub enum AttentionQueryArg {
+    AsStored,
+    /// The query at the element its microkernel serves, `[b, kv, g, q, d]` as the query is viewed,
+    /// repeated over the dims the query repeats at stride zero.
+    Converted(PlainTensor),
+}
+
+/// Where the cubes sharing a box of queries leave their partials, in the sum's element.
+#[derive(Clone, Debug)]
+pub struct AttentionPartialSlots {
+    /// Each query's unnormalized output in every slot, `[b, kv, g, q, splits, dv]`.
+    pub out: PlainTensor,
+    /// Each query's running max in every slot, `[b, kv, g, q, splits]`.
+    pub max: PlainTensor,
+    /// Each query's running sum of probabilities in every slot, beside the max.
+    pub sum: PlainTensor,
+}
+
+impl AttentionPartialSlots {
+    /// The outputs, the maxes and the sums, as a kernel's launch arguments.
+    pub fn to_args(&self) -> [TensorArg; 3] {
+        [&self.out, &self.max, &self.sum].map(|slot| slot.binding().clone().into_tensor_arg())
+    }
+}
+
+/// The partials of the cubes sharing a box, and the `u32` counters they count themselves in at.
+#[derive(Clone, Debug)]
+pub struct AttentionArrivingSlots {
+    pub partials: AttentionPartialSlots,
+    /// The counters, `[boxes]`, zeroed when a launch starts and left at zero.
+    pub arrivals: PlainTensor,
+}
+
+impl AttentionArrivingSlots {
+    /// The counters, as a kernel's launch argument.
+    pub fn to_arrivals_arg(&self) -> BufferArg {
+        self.arrivals
+            .binding()
+            .clone()
+            .into_tensor_arg()
+            .into_buffer_arg()
+    }
+}
 
 /// Binds the tensors of one attention as a launch reads them, and carves the views a launch keeps
 /// in the caller's workspace.
@@ -70,8 +126,7 @@ impl<'a> AttentionBinder<'a> {
     /// ([`KvSource::scales`]). A packed cache binds no tile: its kernel decodes it as it reads it
     /// ([`AttentionCacheBinding::Packed`]).
     ///
-    /// A query read at another element than stored is read from `args`, where the launch
-    /// converted it.
+    /// The query is read as `query` says: where it lies, or converted into the workspace.
     ///
     /// # Assumptions
     ///
@@ -79,13 +134,12 @@ impl<'a> AttentionBinder<'a> {
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or where the
-    /// query is read at another element and `args` hold no converted one.
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
     pub fn bind<M: AttentionMicrokernel, SM>(
         &self,
         blueprint: &AttentionBlueprint<M, SM>,
         grid: &Grid,
-        args: &AttentionWorkspaceArgs,
+        query: &AttentionQueryArg,
     ) -> Result<AttentionBinding, Decline> {
         let partitioning = &blueprint.partitioning;
         let launcher = Launcher::new(
@@ -213,13 +267,9 @@ impl<'a> AttentionBinder<'a> {
             })
             .transpose()?;
         // The query last: one read at another element was converted into the workspace.
-        let query = match (
-            PreparedQueryRead::of(problem, read.get(AttentionOperand::Query)),
-            &args.query,
-        ) {
-            (PreparedQueryRead::AsStored, _) => &self.tensors.query,
-            (PreparedQueryRead::Converted { .. }, Some(converted)) => converted,
-            (PreparedQueryRead::Converted { .. }, None) => return Result::broken(QUERY_CONVERTED),
+        let query = match query {
+            AttentionQueryArg::AsStored => &self.tensors.query,
+            AttentionQueryArg::Converted(converted) => converted,
         };
         let query = runs(
             read_operand(
@@ -249,96 +299,115 @@ impl<'a> AttentionBinder<'a> {
         })
     }
 
-    /// The views of the workspace a launch keeping `slots` and reading its query as `query`
-    /// says reads and writes: the partials, each region where its offset starts, the counters,
-    /// and the converted query, repeated over the dims the query repeats at stride zero.
+    /// The query as a launch reading it as `query` says reads it: where it lies, or its view in the
+    /// workspace, to convert it into.
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the workspace does not hold what the launch keeps: its
-    /// preparation read the capacity off these tensors.
-    pub fn workspace_args(
-        &self,
-        slots: AttentionWorkspaceSlots,
-        query: PreparedQueryRead,
-    ) -> Result<AttentionWorkspaceArgs, Decline> {
-        let problem = &self.tensors.problem;
+    /// [`Decline::Broken`] where the workspace does not hold the converted query: its preparation
+    /// read the capacity off these tensors.
+    pub fn query_arg(&self, query: PreparedQueryRead) -> Result<AttentionQueryArg, Decline> {
+        let Some(served) = query.served() else {
+            return Ok(AttentionQueryArg::AsStored);
+        };
         let required = AttentionWorkspaceBytes {
-            query_bytes: query.bytes(problem),
-            ..slots.bytes(problem)
+            query_bytes: query.bytes(&self.tensors.problem),
+            ..AttentionWorkspaceBytes::ZERO
         };
-        if required == AttentionWorkspaceBytes::ZERO {
-            return Ok(AttentionWorkspaceArgs::NONE);
-        }
-        let Some(workspace) = &self.tensors.workspace else {
-            return Result::broken(ATTENTION_WORKSPACE_FITS);
-        };
-        let capacity = workspace.capacity();
-        if !capacity.fits(required) {
-            return Result::broken(ATTENTION_WORKSPACE_FITS);
-        }
-        let rows = [
-            problem.batch_count,
-            problem.kv_head_count,
-            problem.group_count,
-            problem.query_count,
-            slots.split_count,
-        ];
-        let [out, max, sum, _] = slots.partial_starts(problem);
-        let carve = |handle: &Handle, start: u64, shape: Vec<usize>, element: ElemType| {
-            let bytes = (shape.iter().product::<usize>() * element.size()) as u64;
-            let used = handle.size_in_used();
-            let region = handle
-                .clone()
-                .offset_start(start)
-                .offset_end(used - start - bytes);
-            let strides = row_major_contiguous_strides(&shape);
-            let binding = TensorBinding {
-                handle: region.binding(),
-                strides,
-                shape: Shape::from(shape),
-                tiling: Tiling::UNTILED,
-            };
-            PlainTensor::new(binding, element)
-        };
-        let sum_element = AttentionRoutineProblem::SUM;
-        let partials = (slots.split_count > 0).then(|| AttentionPartialSlots {
-            out: carve(
-                &workspace.partials,
-                out,
-                [rows.as_slice(), &[problem.value_dim_count]].concat(),
-                sum_element,
-            ),
-            max: carve(&workspace.partials, max, rows.to_vec(), sum_element),
-            sum: carve(&workspace.partials, sum, rows.to_vec(), sum_element),
-        });
-        let arrivals = (slots.arrival_count > 0).then(|| {
-            carve(
+        let workspace = self.workspace_holding(required)?;
+        Ok(AttentionQueryArg::Converted(converted_view(
+            &workspace.query,
+            &self.tensors.query,
+            served,
+        )))
+    }
+
+    /// The partials of `split_count` slots a query, each region where its offset starts.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
+    /// capacity off these tensors.
+    pub fn partials(&self, split_count: usize) -> Result<AttentionPartialSlots, Decline> {
+        let slots = AttentionWorkspaceSlots::Partials { split_count };
+        let workspace = self.workspace_holding(slots.bytes(&self.tensors.problem))?;
+        Ok(self.partial_slots(workspace, slots))
+    }
+
+    /// The partials of `split_count` slots a query, and a counter for every box of
+    /// `box_query_count` queries.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
+    /// capacity off these tensors.
+    pub fn arriving(
+        &self,
+        split_count: usize,
+        box_query_count: usize,
+    ) -> Result<AttentionArrivingSlots, Decline> {
+        let slots =
+            AttentionWorkspaceSlots::arriving(&self.tensors.problem, split_count, box_query_count);
+        let workspace = self.workspace_holding(slots.bytes(&self.tensors.problem))?;
+        Ok(AttentionArrivingSlots {
+            partials: self.partial_slots(workspace, slots),
+            arrivals: carve(
                 &workspace.arrivals,
                 0,
-                vec![slots.arrival_count],
+                vec![slots.arrival_count()],
                 AttentionTensors::COUNTER,
-            )
-        });
-        let query = query
-            .served()
-            .map(|served| converted_view(&workspace.query, &self.tensors.query, served));
-        Ok(AttentionWorkspaceArgs {
-            partials,
-            arrivals,
-            query,
+            ),
         })
     }
 
-    /// The query converted into `args`' converted query, where the launch reads one.
-    pub fn convert_query(&self, args: &AttentionWorkspaceArgs) {
-        if let Some(converted) = &args.query {
+    /// The query converted into `query`'s view of the workspace, where the launch reads one there.
+    pub fn convert_query(&self, query: &AttentionQueryArg) {
+        if let AttentionQueryArg::Converted(converted) = query {
             convert(&self.tensors.client, &self.tensors.query, converted);
         }
     }
 }
 
 impl AttentionBinder<'_> {
+    /// The attached workspace, where it holds `required`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where none is attached, or the attached one is too small.
+    fn workspace_holding(
+        &self,
+        required: AttentionWorkspaceBytes,
+    ) -> Result<&AttentionWorkspace, Decline> {
+        match &self.tensors.workspace {
+            Some(workspace) if workspace.capacity().fits(required) => Ok(workspace),
+            _ => Result::broken(ATTENTION_WORKSPACE_FITS),
+        }
+    }
+
+    /// The outputs, the maxes and the sums of `slots`' partials, carved out of `workspace`.
+    fn partial_slots(
+        &self,
+        workspace: &AttentionWorkspace,
+        slots: AttentionWorkspaceSlots,
+    ) -> AttentionPartialSlots {
+        let problem = &self.tensors.problem;
+        let rows = vec![
+            problem.batch_count,
+            problem.kv_head_count,
+            problem.group_count,
+            problem.query_count,
+            slots.split_count(),
+        ];
+        let [out, max, sum, _] = slots.partial_starts(problem);
+        let element = AttentionRoutineProblem::SUM;
+        let mut out_shape = rows.clone();
+        out_shape.push(problem.value_dim_count);
+        AttentionPartialSlots {
+            out: carve(&workspace.partials, out, out_shape, element),
+            max: carve(&workspace.partials, max, rows.clone(), element),
+            sum: carve(&workspace.partials, sum, rows, element),
+        }
+    }
     /// The queries a sequence has, or, where they lie end to end, all of them.
     fn query_count(&self) -> usize {
         match self.tensors.problem.queries {
@@ -426,4 +495,25 @@ impl AttentionBinder<'_> {
         )?;
         Ok(AttentionCacheBinding::Tiles { key, value })
     }
+}
+
+/// The contiguous `shape` of `element` starting `start` bytes into `handle`.
+///
+/// # Assumptions
+///
+/// `handle` holds the region: its bytes reach `start` plus the region's.
+fn carve(handle: &Handle, start: u64, shape: Vec<usize>, element: ElemType) -> PlainTensor {
+    let bytes = (shape.iter().product::<usize>() * element.size()) as u64;
+    let used = handle.size_in_used();
+    let region = handle
+        .clone()
+        .offset_start(start)
+        .offset_end(used - start - bytes);
+    let binding = TensorBinding {
+        handle: region.binding(),
+        strides: row_major_contiguous_strides(&shape),
+        shape: Shape::from(shape),
+        tiling: Tiling::UNTILED,
+    };
+    PlainTensor::new(binding, element)
 }
