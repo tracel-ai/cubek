@@ -326,7 +326,7 @@ impl AttentionTensors {
     ///
     /// [`ATTENTION_LENGTHS_UNREAD`].
     pub fn with_lengths(mut self, lengths: PlainTensor) -> Result<Self, Decline> {
-        self.lengths = Self::one_per_sequence(lengths, self.problem.batch)?;
+        self.lengths = Self::one_per_sequence(lengths, self.problem.batch_count)?;
         Ok(self)
     }
 
@@ -653,10 +653,10 @@ impl AttentionTensors {
             return Result::broken(ATTENTION_WORKSPACE_FITS);
         }
         let rows = [
-            problem.batch,
-            problem.num_kv_heads,
-            problem.group,
-            problem.seq_q,
+            problem.batch_count,
+            problem.kv_head_count,
+            problem.group_count,
+            problem.query_count,
             slots.split_count,
         ];
         let [out, max, sum, _] = slots.partial_starts(problem);
@@ -681,7 +681,7 @@ impl AttentionTensors {
             out: carve(
                 &workspace.partials,
                 out,
-                [rows.as_slice(), &[problem.val_dim]].concat(),
+                [rows.as_slice(), &[problem.value_dim_count]].concat(),
                 sum_element,
             ),
             max: carve(&workspace.partials, max, rows.to_vec(), sum_element),
@@ -720,8 +720,8 @@ impl AttentionTensors {
         let (group, queries) = problem
             .queries
             .dimension()
-            .caller_extents(problem.group, problem.seq_q);
-        (problem.batch, problem.num_kv_heads * group, queries)
+            .caller_extents(problem.group_count, problem.query_count);
+        (problem.batch_count, problem.kv_head_count * group, queries)
     }
 
     /// `out` where it is what the attention of `query` writes, values of `value` elements: the
@@ -921,13 +921,13 @@ impl AttentionTensors {
                 ),
             };
         AttentionRoutineProblem {
-            batch,
-            num_kv_heads: kv_heads,
-            group,
-            seq_q: queries,
-            seq_kv: kv.seq_kv(),
-            head_dim: head,
-            val_dim: value,
+            batch_count: batch,
+            kv_head_count: kv_heads,
+            group_count: group,
+            query_count: queries,
+            key_count: kv.seq_kv(),
+            head_dim_count: head,
+            value_dim_count: value,
             visibility,
             elements: AttentionOperands {
                 query: query_elem,
@@ -975,7 +975,7 @@ impl AttentionTensors {
     fn query_count(&self) -> usize {
         match self.problem.queries {
             QueryLayout::EndToEnd { total_count } => total_count,
-            QueryLayout::Dense { .. } => self.problem.seq_q,
+            QueryLayout::Dense { .. } => self.problem.query_count,
         }
     }
 
@@ -1166,7 +1166,10 @@ mod tests {
         let cache = PackedAttentionCache::new(
             operand(&[rows, 2, 4, 1], &[rows, 2, 4, 1]),
             operand(shapes.value_words, shapes.value_norms),
-            KvBitWidths { key: 4, value: 4 },
+            KvBitWidths {
+                key_bits: 4,
+                value_bits: 4,
+            },
             None,
         );
         let kv = KvSource::new(AttentionCache::Packed(cache));
@@ -1479,7 +1482,10 @@ mod tests {
         };
         let mut value = operand();
         break_value(&mut value);
-        let bits = KvBitWidths { key: 4, value: 4 };
+        let bits = KvBitWidths {
+            key_bits: 4,
+            value_bits: 4,
+        };
         PackedAttentionCache::new(operand(), value, bits, None)
     }
 
@@ -1543,7 +1549,10 @@ mod tests {
     #[test]
     fn a_packed_width_of_three_bits_declines() {
         let cache = PackedAttentionCache {
-            bits: KvBitWidths { key: 3, value: 4 },
+            bits: KvBitWidths {
+                key_bits: 3,
+                value_bits: 4,
+            },
             ..packed_cache(|_| {})
         };
 

@@ -129,10 +129,10 @@ impl CacheScales {
 #[derive(Debug, Clone)]
 pub struct KeyBlocks {
     /// The `u32` blocks `[b, n]`: sequence `b`'s `j`-th block is the positions
-    /// `table[b, j]·size .. (table[b, j] + 1)·size` of its cache.
+    /// `table[b, j]·p .. (table[b, j] + 1)·p` of its cache, `p` the `position_count`.
     pub table: PlainTensor,
     /// Positions a block holds.
-    pub size: NonZeroUsize,
+    pub position_count: NonZeroUsize,
 }
 
 /// The keys and values an attention stores.
@@ -174,7 +174,10 @@ impl KvSource {
     /// ([`blocks`](Self::blocks)).
     pub fn indexed(self, table: PlainTensor, size: NonZeroUsize) -> Self {
         Self {
-            blocks: Some(KeyBlocks { table, size }),
+            blocks: Some(KeyBlocks {
+                table,
+                position_count: size,
+            }),
             ..self
         }
     }
@@ -243,8 +246,8 @@ impl KvSource {
             .as_ref()
             .map_or(key.shape()[0], |pages| pages.shape()[0]);
         admit_table(&blocks.table, sequences)?;
-        let key_pool = BlockPool::of(key, blocks.size)?;
-        let value_pool = BlockPool::of(value, blocks.size)?;
+        let key_pool = BlockPool::of(key, blocks.position_count)?;
+        let value_pool = BlockPool::of(value, blocks.position_count)?;
         let placed = |pool: &BlockPool| (pool.page_step_block_count, pool.page_block_count);
         if placed(&key_pool) != placed(&value_pool) {
             return Err(KEY_BLOCK_SPLITS_A_PAGE);
@@ -574,7 +577,10 @@ mod tests {
             norms: tensor(&[2, 2, 4, 1], f32),
             codebook: tensor(&[16], f32),
         };
-        let bits = KvBitWidths { key: 4, value: 4 };
+        let bits = KvBitWidths {
+            key_bits: 4,
+            value_bits: 4,
+        };
         let packed = PackedAttentionCache::new(operand(), operand(), bits, None);
         let scales = || CacheScales {
             key: Some(tensor(&[1], f32)),

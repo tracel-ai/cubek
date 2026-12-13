@@ -173,7 +173,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         let max_q_blocks = PackedQueryGrid::max_q_blocks(
-            problem.seq_q,
+            problem.query_count,
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
@@ -199,11 +199,11 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.query_ends.into(),
                 binding.query_count,
                 max_q_blocks,
-                problem.seq_kv as u32,
+                problem.key_count as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
-                problem.val_dim,
+                problem.value_dim_count,
                 problem.visibility,
                 blueprint.compact_packed_queries,
                 problem.work_item().operand_elements(),

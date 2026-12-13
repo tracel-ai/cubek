@@ -472,7 +472,10 @@ mod fragment {
         let [_, _, problem, _] = problems();
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths { key: 4, value: 4 },
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
                 fixup: KeyFixup::RoundOnly,
             }),
             ..problem
@@ -537,7 +540,7 @@ mod fragment {
         );
         let microkernel = blueprint.microkernel;
         let heads = microkernel.heads;
-        assert_eq!(heads, problem.group.min(4));
+        assert_eq!(heads, problem.group_count.min(4));
         assert_eq!(cube.extent(G), heads);
         assert_eq!(stage.extent(G), heads);
         assert_eq!(stage.extent(S), microkernel.plane.seq_kv());
@@ -612,7 +615,10 @@ mod fragment {
         let [_, _, float, _] = problems();
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths { key: 4, value: 4 },
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
                 fixup: KeyFixup::RoundOnly,
             }),
             ..float.clone()

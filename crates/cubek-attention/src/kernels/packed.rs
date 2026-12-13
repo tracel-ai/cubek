@@ -70,9 +70,9 @@ pub struct PackedLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KvBitWidths {
     /// Per-coordinate width of the packed keys.
-    pub key: u32,
+    pub key_bits: u32,
     /// Per-coordinate width of the packed values.
-    pub value: u32,
+    pub value_bits: u32,
 }
 
 /// Whether a cached vector spends one bit per coordinate on the QJL sign fix-up of its rounding
@@ -122,7 +122,7 @@ impl PackedAttentionCache {
 
     /// Coordinates a vector holds: the head dim of the codes.
     pub fn coords(&self) -> usize {
-        self.key.words.shape()[3] * 32 / self.bits.key as usize
+        self.key.words.shape()[3] * 32 / self.bits.key_bits as usize
     }
 
     /// What a launch over this cache compiles about it.
@@ -146,7 +146,7 @@ impl PackedAttentionCache {
     ///
     /// [`PACKED_WIDTH_UNREAD`] and [`PACKED_CACHE_UNREAD`].
     pub(crate) fn admit(&self) -> Result<(), Decline> {
-        let widths = [self.bits.key, self.bits.value];
+        let widths = [self.bits.key_bits, self.bits.value_bits];
         if !widths.iter().all(|bits| matches!(bits, 2 | 4 | 8)) {
             return Err(PACKED_WIDTH_UNREAD);
         }
@@ -174,14 +174,14 @@ impl PackedAttentionCache {
             return Err(PACKED_CACHE_UNREAD);
         }
         let mut codebooks = [
-            (&self.key.codebook, self.bits.key),
-            (&self.value.codebook, self.bits.value),
+            (&self.key.codebook, self.bits.key_bits),
+            (&self.value.codebook, self.bits.value_bits),
         ]
         .into_iter()
         .chain(
             self.fixup
                 .as_ref()
-                .map(|fixup| (&fixup.sign_codebook, self.bits.key)),
+                .map(|fixup| (&fixup.sign_codebook, self.bits.key_bits)),
         );
         if !codebooks.all(|(table, bits)| {
             let shape = table.shape();
@@ -189,7 +189,7 @@ impl PackedAttentionCache {
         }) {
             return Err(PACKED_CACHE_UNREAD);
         }
-        if self.value.words.shape()[3] * 32 / (self.bits.value as usize) < self.coords() {
+        if self.value.words.shape()[3] * 32 / (self.bits.value_bits as usize) < self.coords() {
             return Err(PACKED_CACHE_UNREAD);
         }
         Ok(())
@@ -213,8 +213,8 @@ impl PackedAttentionCache {
         pages: Option<&PlainTensor>,
     ) -> Result<PackedCacheBinding, Decline> {
         Ok(PackedCacheBinding {
-            key: self.key.bind(launcher, self.bits.key, D, pages)?,
-            value: self.value.bind(launcher, self.bits.value, DV, pages)?,
+            key: self.key.bind(launcher, self.bits.key_bits, D, pages)?,
+            value: self.value.bind(launcher, self.bits.value_bits, DV, pages)?,
             fixup: self
                 .fixup
                 .as_ref()
@@ -224,7 +224,7 @@ impl PackedAttentionCache {
                         norms: fixup.errs.clone(),
                         codebook: fixup.sign_codebook.clone(),
                     };
-                    fixup.bind(launcher, self.bits.key, D, pages)
+                    fixup.bind(launcher, self.bits.key_bits, D, pages)
                 })
                 .transpose()?,
         })
@@ -582,8 +582,8 @@ mod tests {
                 operand(&self.key_words, &self.key_norms, &self.key_codebook),
                 operand(&self.value_words, &self.value_norms, &self.value_codebook),
                 KvBitWidths {
-                    key: FIELD_BITS,
-                    value: FIELD_BITS,
+                    key_bits: FIELD_BITS,
+                    value_bits: FIELD_BITS,
                 },
                 fixup,
             );

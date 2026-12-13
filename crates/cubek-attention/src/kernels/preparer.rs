@@ -103,6 +103,6 @@ mod tests {
 
         let kept = preparer.recent.lock().expect("the lock should be whole");
         assert_eq!(kept.len(), AttentionLaunchPreparer::CAPACITY);
-        assert_eq!(kept.front().map(|(problem, _)| problem.seq_kv), Some(2));
+        assert_eq!(kept.front().map(|(problem, _)| problem.key_count), Some(2));
     }
 }

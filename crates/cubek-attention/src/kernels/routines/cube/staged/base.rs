@@ -205,7 +205,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
             .served(&problem.work_item())
             .served_kernel_elements();
         let max_q_blocks = PackedQueryGrid::max_q_blocks(
-            problem.seq_q,
+            problem.query_count,
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
@@ -230,7 +230,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.query_ends.into(),
                 binding.query_count,
                 max_q_blocks,
-                problem.seq_kv as u32,
+                problem.key_count as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,

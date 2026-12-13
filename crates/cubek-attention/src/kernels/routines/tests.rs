@@ -246,7 +246,7 @@ fn every_fp8_cache_is_read_at_a_prompt_and_at_a_decode_step() {
                 assert!(
                     prepared,
                     "{name} declines {key:?} keys beside {value:?} values at {} queries",
-                    problem.seq_q
+                    problem.query_count
                 );
             }
         }

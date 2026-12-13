@@ -118,7 +118,7 @@ impl PreparedQueryRead {
         };
         let values = match problem.queries {
             QueryLayout::EndToEnd { total_count } => {
-                problem.heads() * total_count * problem.head_dim
+                problem.heads() * total_count * problem.head_dim_count
             }
             QueryLayout::Dense { .. } => problem.elements_of(AttentionOperand::Query),
         };

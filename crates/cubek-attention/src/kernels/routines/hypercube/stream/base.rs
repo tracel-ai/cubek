@@ -99,7 +99,7 @@ impl HypercubeStreamFragmentAttentionRoutine {
     /// `boxes / cubes` boxes' steps, so at most `cubes / boxes` runs fit inside one box, and one
     /// more ends in it.
     fn splits(problem: &AttentionRoutineProblem, partitioning: &AttentionPartitioning) -> usize {
-        let boxes = problem.batch * problem.num_kv_heads * partitioning.boxes();
+        let boxes = problem.batch_count * problem.kv_head_count * partitioning.boxes();
         partitioning.cubes().div_ceil(boxes.max(1)) + 1
     }
 }
@@ -158,8 +158,8 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         let partitioning = &blueprint.partitioning;
         let cube = partitioning.cube_space();
         let step = partitioning.stage().extent(S);
-        let boxes = problem.batch * problem.num_kv_heads * partitioning.boxes();
-        let line = boxes * problem.seq_kv.div_ceil(step);
+        let boxes = problem.batch_count * problem.kv_head_count * partitioning.boxes();
+        let line = boxes * problem.key_count.div_ceil(step);
         let run = line.div_ceil(partitioning.cubes()) * step;
         let run_space = Space::new(
             &cube
@@ -290,8 +290,8 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 arrivals,
                 binding.mask.into(),
                 binding.lengths,
-                problem.seq_q as u32,
-                problem.seq_kv as u32,
+                problem.query_count as u32,
+                problem.key_count as u32,
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 microkernel,

@@ -155,10 +155,10 @@ impl AttentionWorkspaceSlots {
     ) -> Self {
         Self {
             split_count,
-            arrival_count: problem.batch
-                * problem.num_kv_heads
-                * problem.group
-                * problem.seq_q.div_ceil(box_query_count),
+            arrival_count: problem.batch_count
+                * problem.kv_head_count
+                * problem.group_count
+                * problem.query_count.div_ceil(box_query_count),
         }
     }
 
@@ -175,10 +175,14 @@ impl AttentionWorkspaceSlots {
     /// outputs, the maxes and the sums, then where they end. Each region starts at a multiple of
     /// the binding alignment.
     pub fn partial_starts(&self, problem: &AttentionRoutineProblem) -> [u64; 4] {
-        let rows = (problem.batch * problem.num_kv_heads * problem.group * problem.seq_q) as u64;
+        let rows = (problem.batch_count
+            * problem.kv_head_count
+            * problem.group_count
+            * problem.query_count) as u64;
         let element = AttentionRoutineProblem::SUM.size() as u64;
         let slots = rows * self.split_count as u64 * element;
-        let max = (slots * problem.val_dim as u64).next_multiple_of(PARTIALS_ALIGNMENT_BYTES);
+        let max =
+            (slots * problem.value_dim_count as u64).next_multiple_of(PARTIALS_ALIGNMENT_BYTES);
         let sum = max + slots.next_multiple_of(PARTIALS_ALIGNMENT_BYTES);
         let end = match self.split_count {
             0 => 0,

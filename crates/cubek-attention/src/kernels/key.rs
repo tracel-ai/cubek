@@ -66,21 +66,21 @@ pub struct AttentionKey {
     /// cache does not serve another.
     pub elements: AttentionKeyElements,
     /// Query heads.
-    pub heads: usize,
-    /// Key/value heads (GQA when fewer than `heads`).
-    pub kv_heads: usize,
+    pub head_count: usize,
+    /// Key/value heads (GQA when fewer than `head_count`).
+    pub kv_head_count: usize,
     /// Elements a query and a key are scored over.
-    pub head_dim: usize,
+    pub head_dim_count: usize,
     /// Elements of a value and of an output row.
-    pub val_dim: usize,
+    pub value_dim_count: usize,
     /// Query positions of a sequence, or its longest run where the queries lie end to end, at
     /// their bucket ([`positions_bucket`](Self::positions_bucket)).
-    pub queries: usize,
+    pub query_count: usize,
     /// Key positions: the depth the call attends, as its caller states it, at its bucket
     /// ([`positions_bucket`](Self::positions_bucket)).
-    pub keys: usize,
+    pub key_count: usize,
     #[autotune(anchor(exp(min = 1, max = 64, base = 2)))]
-    pub batch: usize,
+    pub batch_count: usize,
     /// Which keys a query sees: a causal mask and a window are part of the computation, not a
     /// detail of it.
     pub visibility: AttentionVisibility,
@@ -115,7 +115,7 @@ impl AttentionKey {
         let (group, queries) = problem
             .queries
             .dimension()
-            .caller_extents(problem.group, problem.seq_q);
+            .caller_extents(problem.group_count, problem.query_count);
         let query_layout = match problem.queries {
             QueryLayout::EndToEnd { total_count } => QueryLayout::EndToEnd {
                 total_count: Self::positions_bucket(total_count),
@@ -133,13 +133,13 @@ impl AttentionKey {
                 key: elements.key,
                 value: elements.value,
             },
-            problem.num_kv_heads * group,
-            problem.num_kv_heads,
-            problem.head_dim,
-            problem.val_dim,
+            problem.kv_head_count * group,
+            problem.kv_head_count,
+            problem.head_dim_count,
+            problem.value_dim_count,
             Self::positions_bucket(queries),
             Self::positions_bucket(depth_count),
-            problem.batch,
+            problem.batch_count,
             scoring.visibility,
             scoring.scale,
             page_size,
@@ -157,8 +157,10 @@ impl AttentionKey {
 
     /// Query heads per key head, where some heads split evenly over them.
     pub fn group(&self) -> Option<usize> {
-        (self.kv_heads > 0 && self.heads > 0 && self.heads.is_multiple_of(self.kv_heads))
-            .then(|| self.heads / self.kv_heads)
+        (self.kv_head_count > 0
+            && self.head_count > 0
+            && self.head_count.is_multiple_of(self.kv_head_count))
+        .then(|| self.head_count / self.kv_head_count)
     }
 }
 
@@ -180,15 +182,15 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
         let (group, queries, visibility) =
             key.query_layout
                 .dimension()
-                .read(group, key.queries, key.visibility);
+                .read(group, key.query_count, key.visibility);
         Ok(Self {
-            batch: key.batch,
-            num_kv_heads: key.kv_heads,
-            group,
-            seq_q: queries,
-            seq_kv: key.keys,
-            head_dim: key.head_dim,
-            val_dim: key.val_dim,
+            batch_count: key.batch_count,
+            kv_head_count: key.kv_head_count,
+            group_count: group,
+            query_count: queries,
+            key_count: key.key_count,
+            head_dim_count: key.head_dim_count,
+            value_dim_count: key.value_dim_count,
             visibility,
             elements: AttentionOperands {
                 query: elements.query,
@@ -197,10 +199,10 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
                 out: elements.query,
             },
             elem_alignments: AttentionOperands {
-                query: rows(key.head_dim),
-                key: rows(key.head_dim),
-                value: rows(key.val_dim),
-                out: rows(key.val_dim),
+                query: rows(key.head_dim_count),
+                key: rows(key.head_dim_count),
+                value: rows(key.value_dim_count),
+                out: rows(key.value_dim_count),
             },
             // A key describes operands a launch views whole.
             start_bytes: AttentionOperands {
@@ -249,8 +251,8 @@ mod tests {
         let dimension = QueryDimension::new(queries, visibility);
         let (group, seq_q, visibility) = dimension.read(heads / kv_heads, queries, visibility);
         AttentionRoutineProblem {
-            group,
-            seq_q,
+            group_count: group,
+            query_count: seq_q,
             visibility,
             cache: page_size.map_or(AttentionCacheLayout::Sequences, |page_size| {
                 AttentionCacheLayout::Pages { page_size }
@@ -292,9 +294,9 @@ mod tests {
         for queries in [1, 512] {
             let shallow = key(queries, 512, 65536, None);
             let deep = key(queries, 32768, 65536, None);
-            assert_eq!((shallow.queries, shallow.keys), (queries, 512));
-            assert_eq!((deep.queries, deep.keys), (queries, 32768));
-            assert_eq!((shallow.heads, shallow.group()), (HEADS.0, Some(4)));
+            assert_eq!((shallow.query_count, shallow.key_count), (queries, 512));
+            assert_eq!((deep.query_count, deep.key_count), (queries, 32768));
+            assert_eq!((shallow.head_count, shallow.group()), (HEADS.0, Some(4)));
             assert_ne!(shallow, deep, "{queries} queries");
         }
     }
@@ -358,7 +360,7 @@ mod tests {
             ..problem(37, 4096, None)
         };
         let wide_values = AttentionRoutineProblem {
-            val_dim: 96,
+            value_dim_count: 96,
             ..problem(1, 4096, Some(16))
         };
         let with_workspace = AttentionRoutineProblem {
@@ -375,15 +377,15 @@ mod tests {
             let queries = problem
                 .queries
                 .dimension()
-                .caller_extents(problem.group, problem.seq_q)
+                .caller_extents(problem.group_count, problem.query_count)
                 .1;
             let key = AttentionKey::at_depth(&problem, scoring(queries), true, 1500);
             let stated = AttentionRoutineProblem::try_from(&key).expect("an even group");
             assert_eq!(
-                AttentionKey::at_depth(&stated, scoring(queries), true, key.keys),
+                AttentionKey::at_depth(&stated, scoring(queries), true, key.key_count),
                 key
             );
-            assert_eq!(stated.val_dim, problem.val_dim);
+            assert_eq!(stated.value_dim_count, problem.value_dim_count);
         }
     }
 
@@ -393,8 +395,8 @@ mod tests {
     fn an_uneven_or_empty_group_states_no_problem() {
         for (heads, kv_heads) in [(6, 4), (0, 2), (4, 0)] {
             let key = AttentionKey {
-                heads,
-                kv_heads,
+                head_count: heads,
+                kv_head_count: kv_heads,
                 ..key(1, 2048, 2048, None)
             };
             assert_eq!(

@@ -15,24 +15,24 @@ use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::PlainTensor;
 use serde::{Deserialize, Serialize};
 
-/// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / group]ᵀ · scale) · value[b, h / group]`, as
-/// the host describes it, its queries along the dimension [`QueryDimension`] says: a single
-/// position's `group` heads are `group` queries of one head.
+/// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / g]ᵀ · scale) · value[b, h / g]`, `g` the
+/// `group_count`, as the host describes it, its queries along the dimension [`QueryDimension`]
+/// says: a single position's `group_count` heads are `group_count` queries of one head.
 ///
-/// The queries are the last `queries` positions of the attended keys, whose count `len` only the
-/// device holds: `keys` is the capacity the key and value buffers are allocated to, of which the
-/// kernel reads the first `len`.
+/// The queries are the last `query_count` positions of the attended keys, whose count `len` only
+/// the device holds: `key_count` is the capacity the key and value buffers are allocated to, of
+/// which the kernel reads the first `len`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttentionRoutineProblem {
-    pub batch: usize,
-    pub num_kv_heads: usize,
+    pub batch_count: usize,
+    pub kv_head_count: usize,
     /// Query heads per key head.
-    pub group: usize,
-    pub seq_q: usize,
+    pub group_count: usize,
+    pub query_count: usize,
     /// The keys the buffers hold, attended or not.
-    pub seq_kv: usize,
-    pub head_dim: usize,
-    pub val_dim: usize,
+    pub key_count: usize,
+    pub head_dim_count: usize,
+    pub value_dim_count: usize,
     /// Which of the attended keys a query sees.
     pub visibility: AttentionVisibility,
     /// The element each operand is stored in.
@@ -43,8 +43,8 @@ pub struct AttentionRoutineProblem {
     pub start_bytes: AttentionOperands<u64>,
     /// How the keys and values lie.
     pub cache: AttentionCacheLayout,
-    /// How the queries lie: `seq_q` of every sequence along their dimension, or end to end, `seq_q`
-    /// then the longest run.
+    /// How the queries lie: `query_count` of every sequence along their dimension, or end to end,
+    /// `query_count` then the longest run.
     pub queries: QueryLayout,
     /// The bytes of the caller's workspace where one is attached: what a launch that keeps
     /// partials, counters or a converted query there needs.
@@ -142,27 +142,27 @@ impl AttentionRoutineProblem {
                 }
             },
             cache: self.cache.kind(),
-            group: self.group,
-            head_dim: self.head_dim,
-            val_dim: self.val_dim,
+            group: self.group_count,
+            head_dim: self.head_dim_count,
+            val_dim: self.value_dim_count,
         }
     }
 
     /// Query heads.
     pub fn heads(&self) -> usize {
-        self.num_kv_heads * self.group
+        self.kv_head_count * self.group_count
     }
 
     /// Every dimension of the problem at its extent: what a routine partitions.
     pub fn space(&self) -> Space {
         Space::new(&[
-            (B, self.batch),
-            (KV, self.num_kv_heads),
-            (G, self.group),
-            (Q, self.seq_q),
-            (S, self.seq_kv),
-            (D, self.head_dim),
-            (DV, self.val_dim),
+            (B, self.batch_count),
+            (KV, self.kv_head_count),
+            (G, self.group_count),
+            (Q, self.query_count),
+            (S, self.key_count),
+            (D, self.head_dim_count),
+            (DV, self.value_dim_count),
         ])
     }
 
@@ -178,13 +178,13 @@ impl AttentionRoutineProblem {
     ) -> Self {
         let aligned = |innermost: usize| ElemAlignment::new(&[1, innermost], &[innermost, 1]);
         Self {
-            batch,
-            num_kv_heads: kv_heads,
-            group: heads / kv_heads,
-            seq_q: queries,
-            seq_kv: keys,
-            head_dim: head,
-            val_dim: value,
+            batch_count: batch,
+            kv_head_count: kv_heads,
+            group_count: heads / kv_heads,
+            query_count: queries,
+            key_count: keys,
+            head_dim_count: head,
+            value_dim_count: value,
             visibility: AttentionVisibility::Attended,
             elements: AttentionOperands {
                 query: element,
@@ -216,14 +216,14 @@ impl AttentionRoutineProblem {
     /// Elements `operand` holds.
     pub fn elements_of(&self, operand: AttentionOperand) -> usize {
         let (queries, keys) = (
-            self.batch * self.heads() * self.seq_q,
-            self.batch * self.num_kv_heads * self.seq_kv,
+            self.batch_count * self.heads() * self.query_count,
+            self.batch_count * self.kv_head_count * self.key_count,
         );
         match operand {
-            AttentionOperand::Query => queries * self.head_dim,
-            AttentionOperand::Key => keys * self.head_dim,
-            AttentionOperand::Value => keys * self.val_dim,
-            AttentionOperand::Out => queries * self.val_dim,
+            AttentionOperand::Query => queries * self.head_dim_count,
+            AttentionOperand::Key => keys * self.head_dim_count,
+            AttentionOperand::Value => keys * self.value_dim_count,
+            AttentionOperand::Out => queries * self.value_dim_count,
         }
     }
 
@@ -234,22 +234,22 @@ impl AttentionRoutineProblem {
         let (group, _) = self
             .queries
             .dimension()
-            .caller_extents(self.group, self.seq_q);
-        let depth = depth_count.min(self.seq_kv);
+            .caller_extents(self.group_count, self.query_count);
+        let depth = depth_count.min(self.key_count);
         let (queries, keys) = (
-            self.batch * self.num_kv_heads * group,
-            self.batch * self.num_kv_heads * depth,
+            self.batch_count * self.kv_head_count * group,
+            self.batch_count * self.kv_head_count * depth,
         );
         let size = |operand: AttentionOperand| self.elements.get(operand).size();
         Work {
             // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
             // multiply-accumulate, two operations, per key and dim: one query sits at the end of
             // the attended keys, so every key it scores is one it attends.
-            compute_ops: 2 * queries * depth * (self.head_dim + self.val_dim),
-            bytes: queries * self.head_dim * size(AttentionOperand::Query)
-                + keys * self.head_dim * size(AttentionOperand::Key)
-                + keys * self.val_dim * size(AttentionOperand::Value)
-                + queries * self.val_dim * size(AttentionOperand::Out),
+            compute_ops: 2 * queries * depth * (self.head_dim_count + self.value_dim_count),
+            bytes: queries * self.head_dim_count * size(AttentionOperand::Query)
+                + keys * self.head_dim_count * size(AttentionOperand::Key)
+                + keys * self.value_dim_count * size(AttentionOperand::Value)
+                + queries * self.value_dim_count * size(AttentionOperand::Out),
         }
     }
 }
@@ -259,9 +259,9 @@ impl EstimatedProblem for AttentionRoutineProblem {
     /// buffers hold, and every operand's elements once. The attended keys are the device's: a
     /// problem is sized to its capacity, and one whose queries see fewer to all of it.
     fn demand(&self) -> Work {
-        let pairs = self.batch * self.heads() * self.seq_q * self.seq_kv;
+        let pairs = self.batch_count * self.heads() * self.query_count * self.key_count;
         Work {
-            compute_ops: 2 * pairs * (self.head_dim + self.val_dim),
+            compute_ops: 2 * pairs * (self.head_dim_count + self.value_dim_count),
             bytes: AttentionOperand::ALL
                 .iter()
                 .map(|&operand| self.elements_of(operand) * self.elements.get(operand).size())
@@ -509,7 +509,10 @@ mod tests {
         }
         let hw = offering(devices::h100(), 16);
         let layout = PackedLayout {
-            bits: crate::kernels::KvBitWidths { key: 4, value: 4 },
+            bits: crate::kernels::KvBitWidths {
+                key_bits: 4,
+                value_bits: 4,
+            },
             fixup: crate::kernels::KeyFixup::RoundOnly,
         };
         let packed = AttentionRoutineProblem {

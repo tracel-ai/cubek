@@ -63,9 +63,14 @@ impl PackedQueryGrid {
             return (default_count, false);
         };
         let by_longest = problem
-            .batch
-            .saturating_mul(problem.seq_q.div_ceil(q_block));
-        let max_tiles = Self::tile_bound(total_queries, problem.batch, problem.seq_q, q_block);
+            .batch_count
+            .saturating_mul(problem.query_count.div_ceil(q_block));
+        let max_tiles = Self::tile_bound(
+            total_queries,
+            problem.batch_count,
+            problem.query_count,
+            q_block,
+        );
         let max_cube = hw.properties.hardware.max_cube_count;
         if by_longest == 0
             || !Self::should_compact(max_tiles, by_longest, &default_count, max_cube.2)
@@ -73,8 +78,8 @@ impl PackedQueryGrid {
             return (default_count, false);
         }
         let x = max_tiles.max(1);
-        let g_blocks = problem.group.div_ceil(g_block);
-        let kv_heads = problem.num_kv_heads;
+        let g_blocks = problem.group_count.div_ceil(g_block);
+        let kv_heads = problem.kv_head_count;
         if !Self::fits_hardware(x, g_blocks, kv_heads, max_cube) {
             return (default_count, false);
         }
@@ -400,7 +405,7 @@ mod tests {
         let hw = devices::rtx_pro_6000();
         let single = AttentionRoutineProblem {
             queries: QueryLayout::EndToEnd { total_count: 1024 },
-            seq_q: 1024,
+            query_count: 1024,
             ..base_problem()
         };
         let (count, compact) =
@@ -412,8 +417,8 @@ mod tests {
     fn cube_count_skips_compaction_when_dense_decode_saves_no_cubes() {
         let hw = devices::rtx_pro_6000();
         let decode = AttentionRoutineProblem {
-            batch: 128,
-            seq_q: 1,
+            batch_count: 128,
+            query_count: 1,
             queries: QueryLayout::EndToEnd { total_count: 128 },
             ..base_problem()
         };
@@ -426,8 +431,8 @@ mod tests {
     fn cube_count_compacts_sparse_serving_batch() {
         let hw = devices::rtx_pro_6000();
         let serving = AttentionRoutineProblem {
-            batch: 129,
-            seq_q: 1024,
+            batch_count: 129,
+            query_count: 1024,
             queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };
@@ -440,8 +445,8 @@ mod tests {
     fn cube_count_compacts_zero_total_queries_to_one_idle_cube() {
         let hw = devices::rtx_pro_6000();
         let empty = AttentionRoutineProblem {
-            batch: 129,
-            seq_q: 32,
+            batch_count: 129,
+            query_count: 32,
             queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
@@ -454,8 +459,8 @@ mod tests {
     fn cube_count_skips_compaction_when_batch_or_seq_q_is_zero() {
         let hw = devices::rtx_pro_6000();
         let empty = AttentionRoutineProblem {
-            batch: 0,
-            seq_q: 32,
+            batch_count: 0,
+            query_count: 32,
             queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
@@ -469,8 +474,8 @@ mod tests {
         let hw = devices::rtx_pro_6000();
         let (_, _, max_z) = hw.properties.hardware.max_cube_count;
         let wide_decode = AttentionRoutineProblem {
-            batch: (max_z as usize) + 1,
-            seq_q: 1,
+            batch_count: (max_z as usize) + 1,
+            query_count: 1,
             queries: QueryLayout::EndToEnd {
                 total_count: (max_z as usize) + 1,
             },
@@ -494,8 +499,8 @@ mod tests {
             .max_cube_count
             .0 = 64;
         let serving = AttentionRoutineProblem {
-            batch: 129,
-            seq_q: 1024,
+            batch_count: 129,
+            query_count: 1024,
             queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };

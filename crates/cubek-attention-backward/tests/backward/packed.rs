@@ -196,8 +196,8 @@ fn check_packed(case: Case) {
             keys.operand(&client, &case),
             values.operand(&client, &case),
             KvBitWidths {
-                key: BITS,
-                value: BITS,
+                key_bits: BITS,
+                value_bits: BITS,
             },
             None,
         );

@@ -17,7 +17,7 @@ pub enum AttentionRace {
 impl AttentionRace {
     /// The race of the call `key` describes.
     pub fn from_key(key: &AttentionKey) -> Self {
-        match (key.query_layout, key.queries) {
+        match (key.query_layout, key.query_count) {
             (QueryLayout::Dense { .. }, 1) => Self::OneQuery,
             _ => Self::ManyQueries,
         }
@@ -25,7 +25,7 @@ impl AttentionRace {
 
     /// The race of `problem`'s call: a group's heads read along the queries are one query.
     pub fn from_problem(problem: &AttentionRoutineProblem) -> Self {
-        match (problem.queries, problem.seq_q) {
+        match (problem.queries, problem.query_count) {
             (
                 QueryLayout::Dense {
                     dimension: QueryDimension::GroupHeads,
@@ -103,8 +103,8 @@ mod tests {
     fn a_dense_single_query_races_one_query() {
         let positions = AttentionRoutineProblem::dense((1, 8, 2), (1, 256), (64, 64), F16);
         let group_heads = AttentionRoutineProblem {
-            group: 1,
-            seq_q: 4,
+            group_count: 1,
+            query_count: 4,
             queries: QueryLayout::Dense {
                 dimension: QueryDimension::GroupHeads,
             },

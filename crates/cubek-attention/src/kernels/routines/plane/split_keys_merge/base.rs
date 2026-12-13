@@ -47,9 +47,9 @@ impl PlaneSplitKeysMergeRoutine {
         let launch = LaunchSettings {
             cube_dim: CubeDim::new_1d(merge.slots.units as u32),
             cube_count: CubeCount::new_3d(
-                problem.seq_q as u32,
-                (problem.num_kv_heads * problem.group) as u32,
-                problem.batch as u32,
+                problem.query_count as u32,
+                (problem.kv_head_count * problem.group_count) as u32,
+                problem.batch_count as u32,
             ),
             vectors: (),
         }
@@ -62,7 +62,7 @@ impl PlaneSplitKeysMergeRoutine {
     }
 
     /// The estimate of the merge launch `blueprint` prepares for `problem`: one plane per query
-    /// reading every split's partial (`val_dim` elements plus max and sum) and writing the
+    /// reading every split's partial (`value_dim_count` elements plus max and sum) and writing the
     /// normalized output row.
     pub fn estimate(
         &self,
@@ -74,7 +74,10 @@ impl PlaneSplitKeysMergeRoutine {
         let val_dim = blueprint.merge.slots.val_dim as u64;
         let sum_size = item.sum.size() as u64;
         let out_size = item.elements.out.size() as u64;
-        let cubes = (problem.seq_q * problem.num_kv_heads * problem.group * problem.batch) as u64;
+        let cubes = (problem.query_count
+            * problem.kv_head_count
+            * problem.group_count
+            * problem.batch_count) as u64;
         let read_bytes = splits * (val_dim + 2) * sum_size;
         let write_bytes = val_dim * out_size;
         let ops = (splits * (2 * val_dim + 4)) as f64;
