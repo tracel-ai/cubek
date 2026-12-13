@@ -73,7 +73,9 @@ impl Format {
             Format::Codes(name, ..) => name.to_string(),
         }
     }
+}
 
+impl Format {
     /// Its scheme over an input packed along `K`, `lhs` `[m, k]` or rhs `[k, n]`.
     fn scheme(self, input: MatmulOperand) -> Option<QuantScheme> {
         let Format::Codes(_, value, block, scale, global) = self else {
