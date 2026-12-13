@@ -165,3 +165,42 @@ impl InterpolateRoutine for CubeStagedInterpolateRoutine {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::definition::{InterpolateForwardProblem, InterpolateMode, InterpolateOptions};
+    use crate::kernels::select;
+    use crate::{InterpolateKernel, InterpolateStrategy};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+
+    /// A steep Lanczos3 downsample gathers a window the test device's shared memory cannot hold,
+    /// so the staged routine declines it at the settings the staged strategy picks.
+    #[test]
+    fn a_window_past_the_shared_memory_declines() {
+        let hw = Hardware::from_client(&cubecl::test_device().client());
+        let options = InterpolateOptions::new(InterpolateMode::Lanczos3).with_align_corners(false);
+        let problem = InterpolateRoutineProblem {
+            forward: InterpolateForwardProblem::from_input_output_shapes(
+                &[1, 64, 64, 64].into(),
+                &[2, 2],
+                options,
+            ),
+            element: ElemType::Float(FloatKind::F32),
+            elem_alignments: [ElemAlignment::dense_rows(64); 2],
+        };
+        let strategy = InterpolateStrategy::CubeStaged;
+        let InterpolateKernel::CubeStaged(settings) =
+            select(strategy, &hw.properties.hardware, &problem.forward)[0]
+        else {
+            panic!("the staged strategy lists the staged routine first");
+        };
+        let declined = CubeStagedInterpolateRoutine::prepare(&hw, &problem, &settings);
+        assert!(
+            matches!(declined, Err(Decline::SharedMemoryPastDevice { .. })),
+            "the stage fits after all: {:?}",
+            declined.err()
+        );
+    }
+}
