@@ -3,13 +3,9 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
-use cubek_microkernel::attention_backward::delta::plane::plane_delta_microkernel;
-use cubek_microkernel::attention_backward::key_gradient::plane::{
-    PlaneKeyGradientMicrokernel, plane_fragment_key_gradient_microkernel,
-};
-use cubek_microkernel::attention_backward::query_gradient::plane::{
-    PlaneQueryGradientMicrokernel, plane_fragment_query_gradient_microkernel,
-};
+use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 
 /// Every plane of the launch running its queries through stages of its own: their dot product of
 /// the output with its gradient, and their gradient, over the keys they see.
@@ -48,7 +44,7 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     for plane in &partitioning {
         let steps = visible.steps(&plane, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
 
-        plane_fragment_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &plane,
             &d_q.at(&plane),
             &delta.at(&plane),
@@ -61,7 +57,6 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
             planes,
         );
@@ -107,7 +102,7 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
 
     for plane in &partitioning {
         let first_step = visible.first_query_step(&plane, microkernel.seq_q());
-        plane_fragment_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &plane,
             &d_k.at(&plane),
             &d_v.at(&plane),
@@ -120,7 +115,6 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             first_step,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
             planes,
         );
@@ -134,12 +128,18 @@ pub fn plane_delta_kernel<EA: Float>(
     out_gradient: &TileTensor<'_>,
     delta: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] microkernel: PlaneDeltaMicrokernel,
     #[define(EA)] _sum: ElemType,
 ) {
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
     let delta = delta.tile_mut(&partitioning);
 
     for plane in &partitioning {
-        plane_delta_microkernel::<EA>(&plane, &delta.at(&plane), &d_o.at(&plane), &o.at(&plane));
+        microkernel.runtime().delta::<EA>(
+            &plane,
+            &delta.at(&plane),
+            &d_o.at(&plane),
+            &o.at(&plane),
+        );
     }
 }

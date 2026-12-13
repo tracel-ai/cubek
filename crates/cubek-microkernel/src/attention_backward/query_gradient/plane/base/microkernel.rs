@@ -1,25 +1,18 @@
 use super::PlaneQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
-use crate::attention_backward::{ScoreWindows, drain_scaled};
+use crate::attention_backward::base::{
+    ScoreWindows, drain_scaled, held_probabilities, held_score_gradient, window_probabilities,
+    window_score_gradient,
+};
 use crate::matmul::MatmulOperands;
-use crate::matmul::plane::plane_fragment_microkernel;
 use cubecl::tile::stage::{FragmentLoads, Pipelining};
-use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
+use cubecl::tile::{Level, Region, Scratch, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// One plane's queries of one head: `delta = Σ_dv out_gradient · out`, then
-/// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over the
-/// first `steps` steps of the queries' walk through `S`, summed in `EA`, the probabilities read
-/// back from each query's `logsumexp`.
-///
-/// The plane stages its query and the output's gradient once, as its own copies, and its keys and
-/// values a stage at a time, as many stages in flight as `pipelining` says. Its scores, its gradient
-/// against the probabilities and that gradient cast to `ES` lie in windows of its own, met on
-/// `sync_plane`. Every tile is windowed to `queries`; `planes` is how many planes along the
-/// queries share the cube, which its own grids are placed under. The dot product is written
-/// before the walk, for the keys' walk to read.
+/// [`PlaneQueryGradientMicrokernel::query_gradient`].
 #[cube]
-pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
+#[allow(clippy::too_many_arguments)]
+pub fn plane_query_gradient<EA: Float, ES: Float>(
     queries: &Region,
     query_gradient: &Tile,
     delta: &Tile,
@@ -48,16 +41,18 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     let mut staged_out_gradient = out_gradient.stage_for(&walk, StageStorage::STRIDED, None);
     staged_out_gradient.copy_from(out_gradient);
 
-    let windows =
-        ScoreWindows::held_or_open::<EA, ES>(&walk, comptime!(vec![G, Q, S]), microkernel.holder());
+    let windows = ScoreWindows::held_or_open::<EA, ES>(
+        &walk,
+        comptime!(vec![G, Q, S]),
+        microkernel.holding.holder,
+    );
     let gradient = ScoreWindows::cast_box::<EA>(
         &windows,
         &walk,
         comptime!(vec![G, Q, S]),
         &staged_out_gradient,
     );
-    let sum =
-        PlaneQueryGradientMicrokernel::open_sum::<EA>(query_gradient, &gradient, key, microkernel);
+    let sum = open_sum::<EA>(query_gradient, &gradient, key, microkernel.holding.scratch);
 
     // The query, the output's gradient and the dot products land before any is read.
     sync_plane();
@@ -67,7 +62,7 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     stages.walk(walk, |slot, stage| {
         let bias = bias.at(stage);
         slot.consume(|key, value| {
-            PlaneQueryGradientMicrokernel::step::<EA, ES>(
+            step::<EA, ES>(
                 stage,
                 &sum,
                 &windows,
@@ -90,203 +85,194 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     drain_scaled::<EA>(&sum, query_gradient, scale, microkernel.seq_q());
 }
 
+/// [`PlaneQueryGradientMicrokernel::open_sum`], its scale bouncing through `scratch`.
 #[cube]
-impl PlaneQueryGradientMicrokernel {
-    /// The sum every stage's query gradient adds into, at `EA`, opened at zero on `query_gradient`
-    /// against what each stage contracts with the keys, `gradient`
-    /// ([`ScoreWindows::cast_box`]), with the scratch its scale bounces through.
-    pub(crate) fn open_sum<EA: Float>(
-        query_gradient: &Tile,
-        gradient: &Tile,
-        key: &Tile,
-        #[comptime] microkernel: Self,
-    ) -> Tile {
-        let mut sum = query_gradient
-            .accumulator::<EA>(gradient, key, Semiring::SumProd)
-            .with_scratch(microkernel.sum_scratch());
-        sum.zero();
-        sum
-    }
+pub fn open_sum<EA: Float>(
+    query_gradient: &Tile,
+    gradient: &Tile,
+    key: &Tile,
+    #[comptime] scratch: Scratch,
+) -> Tile {
+    let mut sum = query_gradient
+        .accumulator::<EA>(gradient, key, Semiring::SumProd)
+        .with_scratch(scratch);
+    sum.zero();
+    sum
+}
 
-    /// One stage of one plane's queries: their scores against the stage's keys, the probabilities
-    /// read back from `logsumexp`, the gradient against them from the stage's values, the gradient
-    /// against the scores from `delta`, and its product with the keys added into `sum`.
-    ///
-    /// `stage` is the plane's region of the stage; every tile is windowed to the plane. The levels
-    /// are each window's own grid under the walker's planes, which a window is placed in.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step<EA: Float, ES: Float>(
-        stage: &Region,
-        sum: &Tile,
-        windows: &ComptimeOption<ScoreWindows>,
-        query: &Tile,
-        out_gradient: &Tile,
-        key: &Tile,
-        value: &Tile,
-        bias: &Tile,
-        logsumexp: &Tile,
-        delta: &Tile,
-        scale: EA,
-        #[comptime] microkernel: Self,
-        #[comptime] score_levels: Vec<Level>,
-        #[comptime] score_gradient_levels: Vec<Level>,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        #[comptime]
-        match windows {
-            ComptimeOption::Some(windows) => Self::window_step::<EA>(
-                stage,
-                sum,
-                windows,
-                query,
-                out_gradient,
-                key,
-                value,
-                bias,
-                logsumexp,
-                delta,
-                scale,
-                score_levels,
-                score_gradient_levels,
-                fragments,
-            ),
-            ComptimeOption::None => Self::held_step::<EA, ES>(
-                stage,
-                sum,
-                query,
-                out_gradient,
-                key,
-                value,
-                bias,
-                logsumexp,
-                delta,
-                scale,
-                microkernel,
-                score_levels,
-                score_gradient_levels,
-                fragments,
-            ),
-        }
-    }
-
-    /// [`step`](Self::step) with the score and the gradient against its probabilities in the
-    /// plane's windows, met on `sync_plane` around each.
-    #[allow(clippy::too_many_arguments)]
-    fn window_step<EA: Float>(
-        stage: &Region,
-        sum: &Tile,
-        windows: &ScoreWindows,
-        query: &Tile,
-        out_gradient: &Tile,
-        key: &Tile,
-        value: &Tile,
-        bias: &Tile,
-        logsumexp: &Tile,
-        delta: &Tile,
-        scale: EA,
-        #[comptime] score_levels: Vec<Level>,
-        #[comptime] score_gradient_levels: Vec<Level>,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        let (scores, gradients) = (&windows.scores, &windows.gradients);
-
-        ScoreWindows::contract_into::<EA>(scores, query, key, score_levels, fragments);
-
-        // The scores' cells were stored in the fragments' layout; the softmax reads them by rows.
-        sync_plane();
-
-        scores.along(S).probabilities::<EA>(scale, bias, logsumexp);
-
-        ScoreWindows::contract_into::<EA>(
-            gradients,
-            out_gradient,
-            value,
-            score_gradient_levels,
-            fragments,
-        );
-
-        // The probabilities and the gradient against them land before both are read.
-        sync_plane();
-
-        gradients
-            .along(S)
-            .softmax_gradient::<EA>(&scores.along(S), delta);
-
-        sync_plane();
-
-        let mut cast = windows.cast.clone();
-        cast.copy_cast_from(gradients);
-
-        // The gradient lands before the fragments load it.
-        sync_plane();
-
-        // A tile's clone is a handle to the same cells: the shared microkernel reads the gradient
-        // and adds into the sum through it.
-        plane_fragment_microkernel(
-            stage,
-            &sum.clone(),
-            &cast,
-            key,
-            None,
-            MatmulOperands::AS_BOUND,
-            fragments,
-        );
-    }
-
-    /// [`step`](Self::step) with the score and the gradient against its probabilities held in their
-    /// own fragments, the registers of the units that hold them, queries first: the probabilities
-    /// and the gradient against the score taken in place, each row reading its query's logsumexp
-    /// and dot product, and the gradient cast in its registers as the `A` of the query's gradient,
-    /// read in runs of its cells along the stage's keys. Nothing passes through shared memory, so
-    /// the plane meets on nothing.
-    #[allow(clippy::too_many_arguments)]
-    fn held_step<EA: Float, ES: Float>(
-        stage: &Region,
-        sum: &Tile,
-        query: &Tile,
-        out_gradient: &Tile,
-        key: &Tile,
-        value: &Tile,
-        bias: &Tile,
-        logsumexp: &Tile,
-        delta: &Tile,
-        scale: EA,
-        #[comptime] microkernel: Self,
-        #[comptime] score_levels: Vec<Level>,
-        #[comptime] score_gradient_levels: Vec<Level>,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        let space = comptime!(Space::new(&[
-            (G, 1),
-            (Q, microkernel.seq_q()),
-            (S, microkernel.seq_kv())
-        ]));
-
-        let scores =
-            ScoreWindows::contract_held::<EA>(query, key, space.clone(), score_levels, fragments);
-
-        scores.along(S).probabilities::<EA>(scale, bias, logsumexp);
-
-        let gradients = ScoreWindows::contract_held::<EA>(
-            out_gradient,
-            value,
-            space,
-            score_gradient_levels,
-            fragments,
-        );
-
-        gradients
-            .along(S)
-            .softmax_gradient::<EA>(&scores.along(S), delta);
-
-        plane_fragment_microkernel(
+/// [`PlaneQueryGradientMicrokernel::step`], through the windows where there are any, held in the
+/// fragments where there are none.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn step<EA: Float, ES: Float>(
+    stage: &Region,
+    sum: &Tile,
+    windows: &ComptimeOption<ScoreWindows>,
+    query: &Tile,
+    out_gradient: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &Tile,
+    logsumexp: &Tile,
+    delta: &Tile,
+    scale: EA,
+    #[comptime] microkernel: PlaneQueryGradientMicrokernel,
+    #[comptime] score_levels: Vec<Level>,
+    #[comptime] score_gradient_levels: Vec<Level>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    #[comptime]
+    match windows {
+        ComptimeOption::Some(windows) => window_step::<EA>(
             stage,
             sum,
-            &gradients.cast::<ES>(),
+            windows,
+            query,
+            out_gradient,
             key,
-            None,
-            MatmulOperands::AS_BOUND,
+            value,
+            bias,
+            logsumexp,
+            delta,
+            scale,
+            microkernel,
+            score_levels,
+            score_gradient_levels,
             fragments,
-        );
+        ),
+        ComptimeOption::None => held_step::<EA, ES>(
+            stage,
+            sum,
+            query,
+            out_gradient,
+            key,
+            value,
+            bias,
+            logsumexp,
+            delta,
+            scale,
+            microkernel,
+            score_levels,
+            score_gradient_levels,
+            fragments,
+        ),
     }
+}
+
+/// [`step`] with the score and the gradient against its probabilities in the plane's windows,
+/// met on `sync_plane` around each.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn window_step<EA: Float>(
+    stage: &Region,
+    sum: &Tile,
+    windows: &ScoreWindows,
+    query: &Tile,
+    out_gradient: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &Tile,
+    logsumexp: &Tile,
+    delta: &Tile,
+    scale: EA,
+    #[comptime] microkernel: PlaneQueryGradientMicrokernel,
+    #[comptime] score_levels: Vec<Level>,
+    #[comptime] score_gradient_levels: Vec<Level>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    window_probabilities::<EA>(
+        &windows.scores,
+        query,
+        key,
+        bias,
+        logsumexp,
+        scale,
+        S,
+        score_levels,
+        fragments,
+    );
+    window_score_gradient::<EA>(
+        windows,
+        out_gradient,
+        value,
+        delta,
+        S,
+        score_gradient_levels,
+        fragments,
+    );
+
+    // A tile's clone is a handle to the same cells: the shared microkernel reads the gradient
+    // and adds into the sum through it.
+    microkernel.query_gradient.runtime().matmul(
+        stage,
+        &sum.clone(),
+        &windows.cast,
+        key,
+        None,
+        MatmulOperands::AS_BOUND,
+        fragments,
+    );
+}
+
+/// [`step`] with the score and the gradient against its probabilities held in their own
+/// fragments, the registers of the units that hold them, queries first: the probabilities and the
+/// gradient against the score taken in place, each row reading its query's logsumexp and dot
+/// product, and the gradient cast in its registers as the `A` of the query's gradient, read in
+/// runs of its cells along the stage's keys. Nothing passes through shared memory, so the plane
+/// meets on nothing.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn held_step<EA: Float, ES: Float>(
+    stage: &Region,
+    sum: &Tile,
+    query: &Tile,
+    out_gradient: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &Tile,
+    logsumexp: &Tile,
+    delta: &Tile,
+    scale: EA,
+    #[comptime] microkernel: PlaneQueryGradientMicrokernel,
+    #[comptime] score_levels: Vec<Level>,
+    #[comptime] score_gradient_levels: Vec<Level>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let space = comptime!(Space::new(&[
+        (G, 1),
+        (Q, microkernel.seq_q()),
+        (S, microkernel.seq_kv())
+    ]));
+
+    let scores = held_probabilities::<EA>(
+        query,
+        key,
+        bias,
+        logsumexp,
+        scale,
+        S,
+        space.clone(),
+        score_levels,
+        fragments,
+    );
+    let gradients = held_score_gradient::<EA>(
+        &scores,
+        out_gradient,
+        value,
+        delta,
+        S,
+        space,
+        score_gradient_levels,
+        fragments,
+    );
+
+    microkernel.query_gradient.runtime().matmul(
+        stage,
+        sum,
+        &gradients.cast::<ES>(),
+        key,
+        None,
+        MatmulOperands::AS_BOUND,
+        fragments,
+    );
 }

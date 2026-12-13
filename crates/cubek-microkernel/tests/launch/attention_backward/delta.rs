@@ -9,7 +9,7 @@ use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{B, DV, G, KV, Q};
 use cubek_microkernel::attention_backward::AttentionBackwardWorkItem;
 use cubek_microkernel::attention_backward::delta::plane::{
-    PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings, plane_delta_microkernel,
+    PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -43,7 +43,7 @@ impl PlaneDeltaLaunch {
 
     /// The queries one plane holds.
     pub fn queries(&self) -> usize {
-        self.microkernel.settings.seq_q.get()
+        self.microkernel.seq_q()
     }
 
     /// `delta` `[1, 1, 1, queries]` in the sum's element, from `out` and `out_gradient`
@@ -96,6 +96,7 @@ impl PlaneDeltaLaunch {
                 bound(out_gradient, element, &[B, KV, G, Q, DV]),
                 bound(delta, sum, &[B, KV, G, Q]),
                 launcher.partitioning_arg(),
+                self.microkernel,
                 sum,
             );
         }
@@ -110,11 +111,17 @@ fn plane_delta_kernel<EA: Float>(
     out_gradient: &TileTensor<'_>,
     delta: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] microkernel: PlaneDeltaMicrokernel,
     #[define(EA)] _sum: ElemType,
 ) {
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
     let delta = delta.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_delta_microkernel::<EA>(&plane, &delta.at(&plane), &d_o.at(&plane), &o.at(&plane));
+        microkernel.runtime().delta::<EA>(
+            &plane,
+            &delta.at(&plane),
+            &d_o.at(&plane),
+            &o.at(&plane),
+        );
     }
 }

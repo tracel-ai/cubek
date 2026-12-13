@@ -10,11 +10,9 @@ use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::cube::{
     CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
-    cube_staged_key_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::query_gradient::cube::{
     CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
-    cube_staged_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
@@ -256,7 +254,7 @@ fn cube_query_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.bias::<EA>(&partitioning);
     for cube in &partitioning {
         let steps = visible.steps(&cube, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
-        cube_staged_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &cube,
             &d_q.at(&cube),
             &delta.at(&cube),
@@ -269,7 +267,6 @@ fn cube_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
         );
     }
@@ -308,14 +305,12 @@ fn cube_key_gradient_kernel<EA: Float, ES: Float>(
     );
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
-    let no_share = ComptimeOption::new_None();
     for cube in &partitioning {
         let first_step = visible.first_query_step(&cube, microkernel.seq_q());
-        cube_staged_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),
-            &no_share,
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
@@ -325,7 +320,6 @@ fn cube_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             first_step,
             EA::cast_from(scale),
-            microkernel,
             ring,
         );
     }

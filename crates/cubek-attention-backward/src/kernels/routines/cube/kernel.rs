@@ -4,12 +4,8 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
-use cubek_microkernel::attention_backward::key_gradient::cube::{
-    CubeKeyGradientMicrokernel, cube_staged_key_gradient_microkernel,
-};
-use cubek_microkernel::attention_backward::query_gradient::cube::{
-    CubeQueryGradientMicrokernel, cube_staged_query_gradient_microkernel,
-};
+use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
 
 /// Every cube of the launch running its queries through stages it fills for all its planes: their
 /// dot product of the output with its gradient, and their gradient, over the keys they see.
@@ -47,7 +43,7 @@ pub fn cube_staged_query_gradient_kernel<EA: Float, ES: Float>(
     for cube in &partitioning {
         let steps = visible.steps(&cube, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
 
-        cube_staged_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &cube,
             &d_q.at(&cube),
             &delta.at(&cube),
@@ -60,7 +56,6 @@ pub fn cube_staged_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             steps,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
         );
     }
@@ -169,15 +164,13 @@ fn cube_staged_key_gradient_walks<EA: Float, ES: Float>(
 ) {
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(partitioning);
-    let no_share = ComptimeOption::new_None();
 
     for cube in partitioning {
         let first_step = visible.first_query_step(&cube, microkernel.seq_q());
-        cube_staged_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &key_gradient.at(&cube),
             &value_gradient.at(&cube),
-            &no_share,
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
@@ -187,7 +180,6 @@ fn cube_staged_key_gradient_walks<EA: Float, ES: Float>(
             &bias.at(&cube),
             first_step,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
         );
     }

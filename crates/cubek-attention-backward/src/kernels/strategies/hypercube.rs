@@ -10,6 +10,7 @@ use crate::kernels::{
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
+use cubek_microkernel::attention::plane::ScoreHolder;
 use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernelSettings;
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
@@ -87,7 +88,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
         // fills, so its next stage lands under them: each such setting with two stages in flight.
         let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)
             .into_iter()
-            .filter(|key_gradient| key_gradient.holds_its_score())
+            .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
             .flat_map(|key_gradient| {
                 [Pipelining::DOUBLE].map(|pipelining| Self::Settings {
                     key_gradient,

@@ -110,6 +110,7 @@ impl PlaneDeltaRoutine {
                 operands.out_gradient.arg(),
                 operands.delta.arg(),
                 binding.launcher.partitioning_arg(),
+                walk.microkernel,
                 AttentionBackwardProblem::SUM,
             );
         }

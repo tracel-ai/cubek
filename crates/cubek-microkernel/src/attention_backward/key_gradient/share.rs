@@ -1,7 +1,7 @@
 use crate::attention::{D, DV, Q, S};
-use crate::attention_backward::{ScoreWindows, scale_rows};
+use crate::attention_backward::base::{contract_held, scale_rows};
 use crate::matmul::MatmulOperands;
-use crate::matmul::plane::{PlaneFragmentMatmulMicrokernel, plane_fragment_microkernel};
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::kind::PlanesOutput;
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Level, Region, Scratch, Semiring, Tile};
@@ -80,7 +80,7 @@ impl QueryGradientShare {
 
         // The part is the plane's own, on the product's grid with no planes above it.
         let levels = comptime!(product.tile_levels(&[]));
-        let part = ScoreWindows::contract_held::<EA>(
+        let part = contract_held::<EA>(
             &score_gradient,
             &key.at(&key.over(&run).region(column)),
             comptime!(sum.space()),
@@ -133,7 +133,7 @@ impl<EA: Float> StageQueryGradientShare<EA> {
             .with_scratch(scratch);
         part.zero();
 
-        plane_fragment_microkernel(
+        comptime!(self.product).runtime().matmul(
             plane,
             &part.clone(),
             &score_gradient.clone(),

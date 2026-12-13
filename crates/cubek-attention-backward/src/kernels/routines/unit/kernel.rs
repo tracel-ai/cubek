@@ -2,12 +2,8 @@ use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
-use cubek_microkernel::attention_backward::key_gradient::unit::{
-    UnitKeyGradientMicrokernel, unit_key_gradient_microkernel,
-};
-use cubek_microkernel::attention_backward::query_gradient::unit::{
-    UnitQueryGradientMicrokernel, unit_query_gradient_microkernel,
-};
+use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
 
 /// Every unit of the launch running its queries: their dot product of the output with its
 /// gradient, and their gradient, over the keys they see.
@@ -44,7 +40,7 @@ pub fn unit_query_gradient_kernel<EA: Float>(
     for unit in &partitioning {
         let steps = visible.steps(&unit, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
 
-        unit_query_gradient_microkernel::<EA>(
+        microkernel.runtime().query_gradient::<EA>(
             &unit,
             &d_q.at(&unit),
             &delta.at(&unit),
@@ -57,7 +53,6 @@ pub fn unit_query_gradient_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }
@@ -99,7 +94,7 @@ pub fn unit_key_gradient_kernel<EA: Float>(
 
     for unit in &partitioning {
         let first_step = visible.first_query_step(&unit, microkernel.seq_q());
-        unit_key_gradient_microkernel::<EA>(
+        microkernel.runtime().key_gradient::<EA>(
             &unit,
             &d_k.at(&unit),
             &d_v.at(&unit),
@@ -112,7 +107,6 @@ pub fn unit_key_gradient_kernel<EA: Float>(
             &bias.at(&unit),
             first_step,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

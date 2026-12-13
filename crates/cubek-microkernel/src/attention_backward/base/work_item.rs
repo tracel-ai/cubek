@@ -3,9 +3,17 @@ use crate::matmul::{
     MatmulDestination, MatmulDimensions, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows,
     MatmulWorkItem,
 };
+use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::Decline;
 use cubek_std::microkernel::OperandSource;
+
+/// What every backward microkernel declines on an item whose head or value dim is empty: each
+/// contracts both.
+pub const ATTENTION_BACKWARD_NO_DIMS: Decline = Decline::Unserved {
+    why: "attention's backward microkernels contract a head dim and a value dim of at least one",
+};
 
 /// A work item of attention's backward pass as its microkernels see it: the element the inputs
 /// and the gradients are stored in, the one everything is summed in, which the logsumexp and the
@@ -22,9 +30,31 @@ pub struct AttentionBackwardWorkItem {
 }
 
 impl AttentionBackwardWorkItem {
+    /// The head dim and the value dim.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_BACKWARD_NO_DIMS`], where either is zero.
+    pub fn dims(&self) -> Result<[NonZeroUsize; 2], Decline> {
+        NonZeroUsize::new(self.head_dim)
+            .zip(NonZeroUsize::new(self.val_dim))
+            .map(|(head, value)| [head, value])
+            .ok_or(ATTENTION_BACKWARD_NO_DIMS)
+    }
+
+    /// Bytes of one row of a query and of its output gradient, or of a key and of its value, at
+    /// the stored element: what a block of them stages a row at a time.
+    pub fn staged_row_bytes(&self) -> usize {
+        (self.head_dim + self.val_dim) * self.element.size()
+    }
+
     /// The score, `query · keyᵀ`, as a shared multiplication microkernel is handed it, its rows
     /// along `rows`: the queries, `Q` by `S`, for a walk owned by queries, or the keys, `S` by `Q`,
     /// for one owned by keys. Both factors lie contiguous along `D`, the contraction.
+    ///
+    /// # Assumptions
+    ///
+    /// - `rows` is `Q` or `S`.
     pub fn score(&self, rows: Dimension) -> MatmulWorkItem {
         self.stored_product(rows, Self::columns_beside(rows), D)
     }

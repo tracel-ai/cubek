@@ -9,11 +9,10 @@ use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::unit::{
-    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings, unit_key_gradient_microkernel,
+    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings,
 };
 use cubek_microkernel::attention_backward::query_gradient::unit::{
     UnitQueryGradientMicrokernel, UnitQueryGradientMicrokernelSettings,
-    unit_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
@@ -230,7 +229,7 @@ fn unit_query_gradient_kernel<EA: Float>(
     let bias = visible.bias::<EA>(&partitioning);
     for unit in &partitioning {
         let steps = visible.steps(&unit, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
-        unit_query_gradient_microkernel::<EA>(
+        microkernel.runtime().query_gradient::<EA>(
             &unit,
             &d_q.at(&unit),
             &delta.at(&unit),
@@ -243,7 +242,6 @@ fn unit_query_gradient_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }
@@ -282,7 +280,7 @@ fn unit_key_gradient_kernel<EA: Float>(
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for unit in &partitioning {
         let first_step = visible.first_query_step(&unit, microkernel.seq_q());
-        unit_key_gradient_microkernel::<EA>(
+        microkernel.runtime().key_gradient::<EA>(
             &unit,
             &d_k.at(&unit),
             &d_v.at(&unit),
@@ -295,7 +293,6 @@ fn unit_key_gradient_kernel<EA: Float>(
             &bias.at(&unit),
             first_step,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

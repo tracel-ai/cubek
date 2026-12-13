@@ -11,11 +11,9 @@ use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::plane::{
     PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
-    plane_fragment_key_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::query_gradient::plane::{
     PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
-    plane_fragment_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
@@ -258,7 +256,7 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.bias::<EA>(&partitioning);
     for plane in &partitioning {
         let steps = visible.steps(&plane, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
-        plane_fragment_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &plane,
             &d_q.at(&plane),
             &delta.at(&plane),
@@ -271,7 +269,6 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
             1usize,
         );
@@ -313,7 +310,7 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for plane in &partitioning {
         let first_step = visible.first_query_step(&plane, microkernel.seq_q());
-        plane_fragment_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &plane,
             &d_k.at(&plane),
             &d_v.at(&plane),
@@ -326,7 +323,6 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             first_step,
             EA::cast_from(scale),
-            microkernel,
             ring,
             1usize,
         );

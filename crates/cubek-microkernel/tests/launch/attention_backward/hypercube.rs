@@ -10,9 +10,6 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileSpec, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, KV, Q, S, VisibleKeys};
-use cubek_microkernel::attention_backward::key_gradient::cube::{
-    QueryGradientShare, cube_staged_key_gradient_microkernel,
-};
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
 };
@@ -178,15 +175,11 @@ fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for cube in &partitioning {
         let first_step = visible.first_query_step(&cube, microkernel.seq_q());
-        let share = ComptimeOption::new_Some(QueryGradientShare {
-            sum: d_q.at(&cube),
-            product: microkernel.query_gradient,
-        });
-        cube_staged_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),
-            &share,
+            &d_q.at(&cube),
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
@@ -196,7 +189,6 @@ fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             first_step,
             EA::cast_from(scale),
-            microkernel.cube,
             ring,
         );
     }

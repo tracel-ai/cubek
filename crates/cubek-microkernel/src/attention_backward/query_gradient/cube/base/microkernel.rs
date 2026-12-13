@@ -1,20 +1,14 @@
 use super::CubeQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
-use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
-use crate::attention_backward::{ScoreWindows, drain_scaled, stage_storage};
+use crate::attention_backward::base::{ScoreWindows, drain_scaled};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// One cube's queries of some heads: each plane's dot products of the output with its gradient,
-/// then its queries' gradient over the first `steps` steps of the cube's walk through `S`, each
-/// plane taking every stage with the plane microkernel's step.
-///
-/// The cube stages its box of the query and of the output's gradient once, and the keys and values
-/// a stage at a time for all its planes, as many stages in flight as `pipelining` says, met on
-/// `sync_cube`. Every tile is windowed to `cube`.
+/// [`CubeQueryGradientMicrokernel::query_gradient`].
 #[cube]
-pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
+#[allow(clippy::too_many_arguments)]
+pub fn cube_query_gradient<EA: Float, ES: Float>(
     cube: &Region,
     query_gradient: &Tile,
     delta: &Tile,
@@ -39,10 +33,7 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
 
     // The query and the output's gradient span no key: staged once for every plane, before the
     // walk.
-    let storage = comptime!(stage_storage(
-        microkernel.plane.holder(),
-        microkernel.plane.score
-    ));
+    let storage = comptime!(microkernel.plane.stage_storage());
     let mut staged_query = query.stage_for(&walk, storage.clone(), None);
     staged_query.copy_from(query);
     let mut staged_out_gradient = out_gradient.stage_for(&walk, storage.clone(), None);
@@ -59,12 +50,10 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
         comptime!(vec![G, Q, S]),
         &staged_out_gradient,
     );
-    let sum = PlaneQueryGradientMicrokernel::open_sum::<EA>(
-        query_gradient,
-        &gradient,
-        key,
-        microkernel.plane,
-    );
+    let sum = microkernel
+        .plane
+        .runtime()
+        .open_sum::<EA>(query_gradient, &gradient, key);
 
     // The staged operands and the dot products land before any plane reads them.
     sync_cube();
@@ -74,7 +63,7 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
     stages.walk(walk, |slot, stage| {
         slot.consume(|key, value| {
             for plane in stage {
-                PlaneQueryGradientMicrokernel::step::<EA, ES>(
+                microkernel.plane.runtime().step::<EA, ES>(
                     &plane,
                     &sum.at(&plane),
                     &ScoreWindows::held_at(&windows, &plane),
@@ -86,7 +75,6 @@ pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
                     &logsumexp.at(&plane),
                     &delta.at(&plane),
                     scale,
-                    microkernel.plane,
                     microkernel.score_levels(),
                     microkernel.score_gradient_levels(),
                     pipelining.fragments,

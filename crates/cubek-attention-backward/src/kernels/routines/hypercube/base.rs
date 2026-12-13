@@ -11,7 +11,7 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
-    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
+    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings, QueryGradientMeeting,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -97,14 +97,14 @@ pub(super) fn key_walk_estimate(
     let mut count = key_walk_count(
         problem,
         &walk.partitioning,
-        &microkernel.cube,
+        &microkernel.cube(),
         &walk.shared_memory,
         written,
     )
     .adding_query_gradient();
     if let Some(sharing) = count.sharing.as_mut() {
         sharing.window_bytes += microkernel.share_bytes(&item) as u64;
-        if microkernel.meets_in_shared() {
+        if microkernel.meeting() == QueryGradientMeeting::SharedMemory {
             sharing.drain_atomics =
                 (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64;
         }

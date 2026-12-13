@@ -1,5 +1,3 @@
 mod base;
-mod share;
 
-pub use base::*;
-pub use share::*;
+pub use base::{CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings};

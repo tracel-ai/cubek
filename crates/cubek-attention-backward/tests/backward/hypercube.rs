@@ -4,6 +4,7 @@
 use super::reference::{Case, Reference};
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, HypercubeAttentionBackward};
+use cubek_microkernel::attention::plane::ScoreHolder;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 
@@ -165,7 +166,7 @@ fn every_held_hypercube_setting_masks_causally_over_several_stages_in_f16() {
     let held = HypercubeAttentionBackward
         .settings(&hw)
         .into_iter()
-        .filter(|settings| settings.key_gradient.holds_its_score());
+        .filter(|settings| settings.key_gradient.holder() == ScoreHolder::Fragments);
     for settings in held {
         Reference::run(
             HypercubeAttentionBackward,
@@ -199,7 +200,7 @@ fn every_held_hypercube_setting_splits_a_wide_head_in_f16() {
         .settings(&hw)
         .into_iter()
         .filter(|settings| {
-            settings.key_gradient.holds_its_score()
+            settings.key_gradient.holder() == ScoreHolder::Fragments
                 && settings.key_gradient.cube.planes_along_keys.get() == 8
         });
     for settings in held {
