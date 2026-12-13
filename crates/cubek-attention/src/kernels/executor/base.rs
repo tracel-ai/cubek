@@ -301,10 +301,8 @@ impl AttentionExecutor {
         preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
     ) -> Result<Option<AttentionPrepared>, Decline> {
-        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
-            return Ok(None);
-        };
-        Self::served(preparer.prepare(hw, settings, &problem))
+        let prepared = Self::keyed(hw, settings, preparer, key)?;
+        Ok(prepared.map(|(_, prepared)| prepared))
     }
 
     /// What the launches `settings` prepare for the problem `key` describes are estimated to
@@ -319,12 +317,8 @@ impl AttentionExecutor {
         preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
     ) -> Result<Option<AttentionEstimate>, Decline> {
-        let prepared = Self::prepare_candidate(hw, settings, preparer, key)?;
-        Ok(prepared.map(|prepared| {
-            let problem = AttentionRoutineProblem::try_from(key)
-                .expect("a key whose launches prepared should describe a problem");
-            Self::estimated(&problem, &prepared)
-        }))
+        let prepared = Self::keyed(hw, settings, preparer, key)?;
+        Ok(prepared.map(|(problem, prepared)| Self::estimated(&problem, &prepared)))
     }
 
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a
@@ -440,6 +434,18 @@ impl AttentionExecutor {
             }
         }
     }
+
+    /// The estimate of routine `R`'s `launch` for `problem`: the grid's, then the routine's own
+    /// parts, its demand the problem's.
+    pub fn launch_estimate<R: Routine>(
+        problem: &R::Problem,
+        (blueprint, grid): &(R::Blueprint, Grid),
+    ) -> KernelEstimate {
+        let mut estimate = KernelEstimate::from(grid);
+        R::estimate(problem, blueprint, grid, &mut estimate);
+        estimate.demand = Some(problem.demand());
+        estimate
+    }
 }
 
 impl AttentionExecutor {
@@ -476,6 +482,26 @@ impl AttentionExecutor {
             Err(broken) if broken.is_broken() => Err(broken),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The problem `key` describes and the launches `settings` prepare for it, each problem
+    /// prepared once by `preparer`: `None` where the key describes no problem or the launches do
+    /// not serve it.
+    ///
+    /// # Errors
+    ///
+    /// The [`Decline::Broken`] of a preparation.
+    fn keyed(
+        hw: &Hardware,
+        settings: &AttentionRoutineSettings,
+        preparer: &AttentionLaunchPreparer,
+        key: &AttentionKey,
+    ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
+        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
+            return Ok(None);
+        };
+        let prepared = Self::served(preparer.prepare(hw, settings, &problem))?;
+        Ok(prepared.map(|prepared| (problem, prepared)))
     }
 
     /// The settings routine `R` lists on `hw`, each as `into` names it.
@@ -524,11 +550,13 @@ impl AttentionExecutor {
         hw: &Hardware,
         conversion: UnitConvertQueryAttentionProblem,
     ) -> Result<PreparedQueryRead, Decline> {
-        let (blueprint, grid) =
-            UnitConvertQueryAttentionRoutine::prepare_first_served(hw, &conversion)?;
-        Ok(PreparedQueryRead::Converted(Box::new((
-            conversion, blueprint, grid,
-        ))))
+        let launch = UnitConvertQueryAttentionRoutine::prepare_first_served(hw, &conversion)?;
+        // Held whatever workspace it was checked against: two reads compare as launches.
+        let conversion = UnitConvertQueryAttentionProblem {
+            workspace: None,
+            ..conversion
+        };
+        Ok(PreparedQueryRead::Converted(Box::new((conversion, launch))))
     }
 
     /// How a launch of routine `R`'s `blueprint` for `problem` on `hw` reads its query, and the
@@ -589,12 +617,13 @@ impl AttentionExecutor {
         M: AttentionMicrokernel,
     {
         let partial = R::prepare(hw, problem, settings)?;
-        let merge = PlaneSplitKeysMergeAttentionRoutine::prepare_first_served(
-            hw,
-            &R::merge_problem(problem, &partial.0),
-        )?;
+        let merge_problem = R::merge_problem(problem, &partial.0);
+        let merge = PlaneSplitKeysMergeAttentionRoutine::prepare_first_served(hw, &merge_problem)?;
         let (query, required) = Self::kept::<R, M, SM>(hw, problem, &partial.0)?;
-        let split = PreparedSplitKeys { partial, merge };
+        let split = PreparedSplitKeys {
+            partial,
+            merge: (merge_problem, merge),
+        };
         Ok(AttentionPrepared::new(
             query,
             required,
@@ -650,12 +679,9 @@ impl AttentionExecutor {
         let (blueprint, grid) = split.partial.clone();
         let problem = binder.tensors().problem();
         let slots = R::Kept::carve(binder, R::kept_shape(problem, &blueprint))?;
-        let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
-            binder,
-            &slots,
-            &R::merge_problem(problem, &blueprint),
-            split.merge.clone(),
-        );
+        let (merge_problem, merge) = &split.merge;
+        let merge =
+            PlaneSplitKeysMergeAttentionRoutine::bind(binder, &slots, merge_problem, merge.clone());
         let (converted, convert) = binder.query_arg(query)?;
         let partial = R::bind(
             binder,
@@ -672,17 +698,6 @@ impl AttentionExecutor {
         Ok(())
     }
 
-    /// The estimate of routine `R`'s launch `launch` for `problem`, its demand the problem's.
-    fn kernel_estimate<R: Routine<Problem = AttentionRoutineProblem>>(
-        problem: &AttentionRoutineProblem,
-        (blueprint, grid): &(R::Blueprint, Grid),
-    ) -> KernelEstimate {
-        let mut estimate = KernelEstimate::from(grid);
-        R::estimate(problem, blueprint, grid, &mut estimate);
-        estimate.demand = Some(problem.demand());
-        estimate
-    }
-
     /// The estimate of routine `R`'s one launch for `problem`, after `query`, the conversion's.
     fn estimate_one<R: Routine<Problem = AttentionRoutineProblem>>(
         problem: &AttentionRoutineProblem,
@@ -691,7 +706,7 @@ impl AttentionExecutor {
     ) -> AttentionEstimate {
         AttentionEstimate {
             query,
-            attention: Self::kernel_estimate::<R>(problem, launch),
+            attention: Self::launch_estimate::<R>(problem, launch),
             merge: None,
         }
     }
@@ -707,14 +722,13 @@ impl AttentionExecutor {
         R: PartialAttentionRoutine<M, SM>,
         M: AttentionMicrokernel,
     {
-        let merge = R::merge_problem(problem, &split.partial.0);
+        let (merge_problem, merge) = &split.merge;
         AttentionEstimate {
             query,
-            attention: Self::kernel_estimate::<R>(problem, &split.partial),
-            merge: Some(PlaneSplitKeysMergeAttentionRoutine::estimate_launch(
-                &merge,
-                &split.merge,
-            )),
+            attention: Self::launch_estimate::<R>(problem, &split.partial),
+            merge: Some(
+                Self::launch_estimate::<PlaneSplitKeysMergeAttentionRoutine>(merge_problem, merge),
+            ),
         }
     }
 }

@@ -67,14 +67,22 @@ impl PlaneSplitKeysMergeAttentionProblem {
         self.batch_count * self.query_head_count * self.query_count
     }
 
-    /// What one query's merge reads and computes: every slot's output, max and sum, and the
+    /// Bytes one query's merge reads: every slot's output, max and sum, in the sum's element.
+    pub fn one_query_read_bytes(&self) -> usize {
+        self.split_count * (self.value_dim_count + 2) * self.elements[0].size()
+    }
+
+    /// Bytes one query's merge writes: its output row, in the output's element.
+    pub fn one_query_write_bytes(&self) -> usize {
+        self.value_dim_count * self.elements[1].size()
+    }
+
+    /// What one query's merge reads, writes and computes: its slots and its output row, and the
     /// operations folding them.
     pub fn one_query_work(&self) -> Work {
-        let [sum, out] = self.elements;
-        let (splits, value) = (self.split_count, self.value_dim_count);
         Work {
-            bytes: splits * (value + 2) * sum.size() + value * out.size(),
-            compute_ops: splits * (2 * value + 4),
+            bytes: self.one_query_read_bytes() + self.one_query_write_bytes(),
+            compute_ops: self.split_count * (2 * self.value_dim_count + 4),
         }
     }
 }
@@ -269,10 +277,10 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
         _grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let [sum, out] = problem.elements;
+        let sum = problem.elements[0];
         let (splits, value) = (problem.split_count as u64, problem.value_dim_count as u64);
-        let read_bytes = splits * (value + 2) * sum.size() as u64;
-        let write_bytes = value * out.size() as u64;
+        let read_bytes = problem.one_query_read_bytes() as u64;
+        let write_bytes = problem.one_query_write_bytes() as u64;
         let units = blueprint.merge.slots.units.max(1) as u64;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
@@ -301,17 +309,6 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
 }
 
 impl PlaneSplitKeysMergeAttentionRoutine {
-    /// The estimate of the launch `prepare` gave for `problem`, its demand the problem's.
-    pub fn estimate_launch(
-        problem: &PlaneSplitKeysMergeAttentionProblem,
-        (blueprint, grid): &(PlaneSplitKeysMergeAttentionBlueprint, Grid),
-    ) -> KernelEstimate {
-        let mut estimate = KernelEstimate::from(grid);
-        Self::estimate(problem, blueprint, grid, &mut estimate);
-        estimate.demand = Some(problem.demand());
-        estimate
-    }
-
     /// The launch merging every query's partials in `slots` into the output of the tensors
     /// `binder` binds, and into its logsumexp where the tensors ask for it.
     ///

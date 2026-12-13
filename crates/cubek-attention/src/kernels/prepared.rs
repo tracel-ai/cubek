@@ -7,8 +7,9 @@ use crate::kernels::{
     HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     HypercubeShufflePartialAttentionRoutineBlueprint,
     HypercubeStreamFragmentAttentionRoutineBlueprint, PlaneSplitKeysMergeAttentionBlueprint,
-    UnitAttentionRoutineBlueprint, UnitConvertQueryAttentionBlueprint,
-    UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
+    PlaneSplitKeysMergeAttentionProblem, UnitAttentionRoutineBlueprint,
+    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
+    UnitConvertQueryAttentionRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::microkernel::KernelEstimate;
@@ -89,15 +90,15 @@ impl AttentionPrepared {
 }
 
 /// How a launch reads its query: where it lies, or converted ahead into the workspace, at the
-/// element its microkernel serves it in, by the conversion routine's launch on its grid.
+/// element its microkernel serves it in, by the conversion routine's launch on its grid. The
+/// conversion's problem is held with no workspace: its preparation checked the capacity.
 #[derive(Clone, Debug)]
 pub enum PreparedQueryRead {
     AsStored,
     Converted(
         Box<(
             UnitConvertQueryAttentionProblem,
-            UnitConvertQueryAttentionBlueprint,
-            Grid,
+            (UnitConvertQueryAttentionBlueprint, Grid),
         )>,
     ),
 }
@@ -115,22 +116,23 @@ impl PreparedQueryRead {
     pub fn estimate(&self) -> Option<KernelEstimate> {
         match self {
             Self::AsStored => None,
-            Self::Converted(conversion) => Some(UnitConvertQueryAttentionRoutine::estimate_launch(
-                conversion,
-            )),
+            Self::Converted(conversion) => {
+                let (problem, launch) = conversion.as_ref();
+                Some(AttentionExecutor::launch_estimate::<
+                    UnitConvertQueryAttentionRoutine,
+                >(problem, launch))
+            }
         }
     }
 }
 
-/// Two reads compared with the conversion's cube, whatever workspace each was prepared against.
+/// Two conversions compared by their problems and as launches, with their cubes.
 impl PartialEq for PreparedQueryRead {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::AsStored, Self::AsStored) => true,
             (Self::Converted(this), Self::Converted(that)) => {
-                (this.0.element_count, this.0.stored, this.0.served)
-                    == (that.0.element_count, that.0.stored, that.0.served)
-                    && (&this.1, this.2.launch.cube_dim) == (&that.1, that.2.launch.cube_dim)
+                this.0 == that.0 && alike(&this.1, &that.1)
             }
             _ => false,
         }
@@ -154,11 +156,14 @@ pub enum AttentionPreparedBlueprint {
     HypercubeStreamFragment(Box<(HypercubeStreamFragmentAttentionRoutineBlueprint, Grid)>),
 }
 
-/// A partial launch, and the split-keys merge of the partials it leaves.
+/// A partial launch, and the split-keys merge of the partials it leaves, with the merge's problem.
 #[derive(Clone, Debug)]
 pub struct PreparedSplitKeys<B> {
     pub partial: (B, Grid),
-    pub merge: (PlaneSplitKeysMergeAttentionBlueprint, Grid),
+    pub merge: (
+        PlaneSplitKeysMergeAttentionProblem,
+        (PlaneSplitKeysMergeAttentionBlueprint, Grid),
+    ),
 }
 
 /// Each blueprint compared with its cube ([`AttentionPrepared`]'s equality).
@@ -188,7 +193,9 @@ impl PartialEq for AttentionPreparedBlueprint {
 /// Both launches compared with their cubes.
 impl<B: PartialEq> PartialEq for PreparedSplitKeys<B> {
     fn eq(&self, other: &Self) -> bool {
-        alike(&self.partial, &other.partial) && alike(&self.merge, &other.merge)
+        alike(&self.partial, &other.partial)
+            && self.merge.0 == other.merge.0
+            && alike(&self.merge.1, &other.merge.1)
     }
 }
 

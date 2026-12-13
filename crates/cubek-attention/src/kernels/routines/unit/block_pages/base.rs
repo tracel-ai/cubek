@@ -235,12 +235,11 @@ impl Routine for UnitBlockPagesAttentionRoutine {
     }
 
     fn estimate(
-        problem: &Self::Problem,
+        _problem: &Self::Problem,
         _blueprint: &Self::Blueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.demand = Some(problem.demand());
         UnitBlockPagesMicrokernel.estimate(&(), &(), grid.planes(), estimate);
     }
 }

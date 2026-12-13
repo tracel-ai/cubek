@@ -433,10 +433,9 @@ impl AttentionBinder<'_> {
     /// [`Decline::Broken`] where the workspace does not hold the converted query.
     fn converted_query<'c>(
         &self,
-        (problem, _, grid): &'c (
+        (problem, (_, grid)): &'c (
             UnitConvertQueryAttentionProblem,
-            UnitConvertQueryAttentionBlueprint,
-            Grid,
+            (UnitConvertQueryAttentionBlueprint, Grid),
         ),
     ) -> Result<(PlainTensor, &'c Grid), Decline> {
         let workspace = self.workspace_holding(problem.workspace_bytes())?;

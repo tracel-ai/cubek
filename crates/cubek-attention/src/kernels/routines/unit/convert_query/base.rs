@@ -256,12 +256,11 @@ impl Routine for UnitConvertQueryAttentionRoutine {
     }
 
     fn estimate(
-        problem: &Self::Problem,
+        _problem: &Self::Problem,
         _blueprint: &Self::Blueprint,
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.demand = Some(problem.demand());
         UnitConvertQueryMicrokernel.estimate(&(), &(), grid.planes(), estimate);
     }
 }
@@ -297,19 +296,6 @@ impl UnitConvertQueryAttentionRoutine {
             tiling: Tiling::UNTILED,
         };
         PlainTensor::new(binding, served)
-    }
-
-    /// The estimate of the launch `prepare` gave for a problem, its demand the problem's.
-    pub fn estimate_launch(
-        (problem, blueprint, grid): &(
-            UnitConvertQueryAttentionProblem,
-            UnitConvertQueryAttentionBlueprint,
-            Grid,
-        ),
-    ) -> KernelEstimate {
-        let mut estimate = KernelEstimate::from(grid);
-        Self::estimate(problem, blueprint, grid, &mut estimate);
-        estimate
     }
 
     /// How many elements `tensor` has in memory, each counted once however often its view repeats
