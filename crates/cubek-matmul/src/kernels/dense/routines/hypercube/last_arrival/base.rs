@@ -312,7 +312,7 @@ impl HypercubeLastArrivalMatmulRoutine {
             .filter(|candidate| {
                 !landed || item.blocks.is_some() || candidate.cube().decoded().is_none()
             })
-            .find_map(|candidate| candidate.with_fill(fill).summed(hw, item))
+            .find_map(|candidate| candidate.with_fill(fill.engine).summed(hw, item))
             .ok_or(Decline::Unserved {
                 why: HypercubeStagedMatmulMicrokernel::DECLINE,
             })
