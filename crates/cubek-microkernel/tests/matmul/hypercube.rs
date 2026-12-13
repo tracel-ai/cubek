@@ -30,7 +30,8 @@ impl MatmulSettings for HypercubeStagedMatmulMicrokernelSettings {
 /// Every hypercube staged microkernel the test device runs, at each of its settings, over two
 /// boxes whose stages four cubes share: one stage deep, where two cubes hold a box whole and two
 /// walk nothing; three, where runs cross from one box into the next; and five, where runs of three
-/// cut both boxes unevenly; for `f16` and `f32` inputs summed in `f32`.
+/// cut both boxes unevenly; for `f16` and `f32` inputs summed in `f32`. A device whose cubes'
+/// stores do not reach each other lists no setting, which reports one skip rather than passing.
 #[test]
 fn hypercube_staged_matmul_matches_the_cpu() {
     let matmul = Matmul::<HypercubeStagedMatmulMicrokernelSettings>::new(Hardware::from_client(
@@ -42,5 +43,5 @@ fn hypercube_staged_matmul_matches_the_cpu() {
         .filter(|case| case.steps == 1)
         .flat_map(|case| [1, 3, 5].map(|steps| MatmulCase { steps, ..case }))
         .collect();
-    matmul.check(cases);
+    matmul.check_some(cases);
 }

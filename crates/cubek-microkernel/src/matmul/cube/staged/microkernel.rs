@@ -591,7 +591,7 @@ impl CubeStagedMatmulResolved {
 
     /// The dimension the contraction sums its inputs along, which their stages are laid out by:
     /// its planes' `K`.
-    fn contracted(&self) -> Dimension {
+    pub fn contracted(&self) -> Dimension {
         self.plane.dimensions().k
     }
 

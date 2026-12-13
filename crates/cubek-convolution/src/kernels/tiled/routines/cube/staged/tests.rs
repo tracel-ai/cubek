@@ -10,7 +10,7 @@ use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
     cell_stating_cmma, cmma_8x32_only, cmma_only, cpu, dense, mma_only, nvidia, problems,
 };
-use crate::kernels::tiled::{ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings};
+use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
@@ -292,6 +292,27 @@ fn some_setting_serves_each_problem() {
             );
         }
     }
+}
+
+/// A forward contracts the input channels, and a flattened weight backward its flattened batch and
+/// positions: the walk contracts its planes' `K`, laid over the roles.
+#[test]
+fn a_blueprint_names_the_contracted_dimension_of_its_roles() {
+    let settings = settings::F2X2_P2X2_T16;
+    let contracted = |problem: ConvProblem, settings: CubeStagedConvSettings| {
+        let problem = flattened(&problem, &settings);
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
+            .expect("the setting prepares")
+            .0
+            .walk
+            .contracted()
+    };
+    let weight = ConvProblem::from(&Conv2dProblem {
+        operation: ConvolutionOperation::BackwardWeight,
+        ..dense()
+    });
+    assert_eq!(contracted(ConvProblem::from(&dense()), settings), CI);
+    assert_eq!(contracted(weight, settings.flattened()), P);
 }
 
 /// A device with no plane instruction lists no cube staged setting.

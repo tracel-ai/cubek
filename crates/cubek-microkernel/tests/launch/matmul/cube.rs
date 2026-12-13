@@ -161,9 +161,11 @@ pub struct CubeStagedLaunch {
 }
 
 impl CubeStagedLaunch {
+    /// The first cube staged microkernel `hw` lists at `settings` ([`nth`](Self::nth)).
+    ///
     /// # Errors
     ///
-    /// Why the device runs none, or cannot hold its stages in its shared memory.
+    /// As [`nth`](Self::nth).
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
@@ -171,14 +173,31 @@ impl CubeStagedLaunch {
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
+        Self::nth(hw, elements, settings, lines, steps, 0)
+    }
+
+    /// The cube staged microkernel `hw` lists at `settings` in place `nth` of those staging their
+    /// inputs as they lie: a stage the fill decodes binds its input as words, which this launch's
+    /// plain bindings do not.
+    ///
+    /// # Errors
+    ///
+    /// Why the device runs no such candidate, or cannot hold its stages in its shared memory.
+    pub fn nth(
+        hw: &Hardware,
+        elements: MatmulElements,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        lines: Lines,
+        steps: usize,
+        nth: usize,
+    ) -> Result<Self, Decline> {
         let item = elements.work_item();
         CubeStagedMatmulMicrokernel::admits(&item)?;
-        // A stage the fill decodes binds its input as words, which this launch's plain bindings
-        // do not: the first candidate staging its inputs as they lie.
         let microkernel = CubeStagedMatmulMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.decoded().is_none())
+            .filter(|candidate| candidate.decoded().is_none())
+            .nth(nth)
             .ok_or(Decline::Unserved {
-                why: "every cube staged candidate decodes its stages, which bind words",
+                why: "no cube staged candidate in that place stages its inputs as they lie: the device lists fewer, or they decode their stages, which bind words",
             })?;
         let contracted = microkernel.contracted(&item);
         let placed = OneCube::new(
