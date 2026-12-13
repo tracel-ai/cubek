@@ -103,7 +103,7 @@ impl CubeMeet {
 
     /// Bytes of shared memory `planes` planes meeting this way hold over a box of `cells` of the
     /// output: one `sum` element a cell of each copy of the box ([`copies`](Self::copies)).
-    pub fn shared_memory(self, planes: usize, cells: usize, sum: ElemType) -> usize {
+    pub(crate) fn shared_memory(self, planes: usize, cells: usize, sum: ElemType) -> usize {
         cells * self.copies(planes) * sum.size()
     }
 }
