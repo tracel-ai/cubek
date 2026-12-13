@@ -27,6 +27,16 @@ impl<M> RmsNormBlueprint<M> {
     /// binding adds its own: each operand's buffer alignment, where its view starts, and the
     /// masking of every operand where the tiles overhang the row. The operands then bind at the
     /// widest width this device reads their element in that they all admit.
+    ///
+    /// # Assumptions
+    ///
+    /// - `microkernel` was chosen at the problem's widest width
+    ///   ([`widest_width`](crate::kernels::RmsNormRoutineProblem::widest_width)).
+    ///
+    /// # Guarantees
+    ///
+    /// - A width at most that one and dividing it, which every operand admits, and the stage the
+    ///   store asks of the cube's box.
     pub fn new(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,

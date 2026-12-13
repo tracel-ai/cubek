@@ -17,8 +17,8 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// row at this scope; a cube's planes each own a run of one
 /// ([`CubeRmsNormMicrokernel`](crate::rms_norm::cube::CubeRmsNormMicrokernel)).
 ///
-/// Its lanes, its run and the row's dim are extents the kernel compiles: each lane sizes its
-/// registers by its share of the run, and the autotune key holds the dim exactly.
+/// Its lanes and its run are extents the kernel compiles, since each lane sizes its registers by
+/// its share of the run. The row's dim, which the mean divides by, it takes at runtime.
 ///
 /// # Assumptions
 ///
@@ -33,8 +33,6 @@ pub struct PlaneRmsNormMicrokernel {
     lanes: usize,
     #[cube(comptime)]
     run: usize,
-    #[cube(comptime)]
-    dim: usize,
 }
 
 impl PlaneRmsNormMicrokernel {
@@ -51,7 +49,8 @@ impl PlaneRmsNormMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Whole lines of the row at its work item's width, at most the row's dim.
+    /// - Whole lines at its work item's width: the row's dim, or a cube's equal share of it. A
+    ///   cube plans a row of no elements as one line, so there the run is one line past the row.
     pub fn run(&self) -> usize {
         self.run
     }
@@ -60,7 +59,8 @@ impl PlaneRmsNormMicrokernel {
 #[cube]
 impl PlaneRmsNormMicrokernel {
     /// `out = input / sqrt(mean(input²) + epsilon) · weight` over the plane's run, `input` and
-    /// `weight` windowed to it and `out` where the plane writes it, its elements `E`.
+    /// `weight` windowed to it and `out` where the plane writes it, its elements `E`; the mean
+    /// divides by `dim`.
     ///
     /// The Scope Instance is one plane: each lane reads its lines of `input` and `weight` and
     /// writes them into `out`, and the lanes meet only through one plane reduction, no barrier.
@@ -68,6 +68,7 @@ impl PlaneRmsNormMicrokernel {
     /// # Assumptions
     ///
     /// - `weight` and `out` bind at `input`'s width, and it divides the run.
+    /// - `dim` is the elements of the row `input` holds, its whole run.
     /// - Every lane of the plane calls it once, in uniform control flow.
     pub fn rms_norm<E: Float>(
         &self,
@@ -75,6 +76,7 @@ impl PlaneRmsNormMicrokernel {
         weight: &Tile,
         out: &mut OwnerLines,
         epsilon: f32,
+        dim: usize,
     ) {
         let size!(N) = input.vector_size();
         plane_rms_norm_microkernel::<E, N>(
@@ -82,11 +84,11 @@ impl PlaneRmsNormMicrokernel {
             weight,
             out,
             epsilon,
+            dim,
             comptime!(RunShare {
                 elements: self.run,
                 units: self.lanes
             }),
-            self.dim,
         )
     }
 }
@@ -110,8 +112,8 @@ impl PlaneRmsNormMicrokernel {
         plane_rms_norm_sum::<E, N>(row, input)
     }
 
-    /// Each lane's lines of `row` written into `out`, scaled for the row whose squares sum to
-    /// `sum` and multiplied by `weight`.
+    /// Each lane's lines of `row` written into `out`, scaled for the row of `dim` elements whose
+    /// squares sum to `sum` and multiplied by `weight`.
     pub(crate) fn write<E: Float, N: Size>(
         &self,
         row: &HeldRow<E, N>,
@@ -119,15 +121,16 @@ impl PlaneRmsNormMicrokernel {
         out: &mut OwnerLines,
         sum: f32,
         epsilon: f32,
+        dim: usize,
     ) {
-        plane_rms_norm_write::<E, N>(row, weight, out, sum, epsilon, self.dim)
+        plane_rms_norm_write::<E, N>(row, weight, out, sum, epsilon, dim)
     }
 }
 
 impl PlaneRmsNormMicrokernel {
-    /// The plane microkernel of `lanes` lanes over `run` elements of a row of `dim`.
-    pub(crate) fn over_run(lanes: usize, run: usize, dim: usize) -> Self {
-        Self { lanes, run, dim }
+    /// The plane microkernel of `lanes` lanes over `run` elements of a row.
+    pub(crate) fn over_run(lanes: usize, run: usize) -> Self {
+        Self { lanes, run }
     }
 
     /// How a lane's share of the run lies.
@@ -168,7 +171,7 @@ impl Microkernel for PlaneRmsNormMicrokernel {
     ) -> impl Iterator<Item = Self> {
         hw.plane_dim()
             .ok()
-            .map(|lanes| Self::over_run(lanes as usize, item.dim, item.dim))
+            .map(|lanes| Self::over_run(lanes as usize, item.dim))
             .into_iter()
     }
 
@@ -188,10 +191,7 @@ impl Microkernel for PlaneRmsNormMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = Some(
-            self.share()
-                .held_work_at_width(item.lane_count, item.element),
-        );
+        estimate.work = Some(item.held_work(self.share()));
     }
 }
 

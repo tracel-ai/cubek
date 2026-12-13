@@ -95,9 +95,20 @@ impl RowStore {
     /// cannot take the largest magnitude of rows it has not computed yet, so that scale is the
     /// caller's, a calibrated one.
     ///
+    /// # Assumptions
+    ///
+    /// - None.
+    ///
+    /// # Guarantees
+    ///
+    /// - A [`Packed`](Self::Packed) store of the scheme's one block along the row and of as many
+    ///   scales a word as their width fits, its rows of `width` whole words of scales.
+    ///
     /// # Errors
     ///
-    /// [`PACKED_STORE_UNSERVED`].
+    /// [`PACKED_STORE_UNSERVED`]: a scheme of no level or more than two, a second level over less
+    /// than the tensor, a scale a value, a block not along the row alone, a scale wider than a
+    /// word, or a row of part of a word of scales.
     pub fn packed(scheme: &QuantScheme, width: usize) -> Result<Self, Decline> {
         let mut levels = scheme.levels();
         let (Some(blocks), outer, None) = (levels.next(), levels.next(), levels.next()) else {
@@ -213,6 +224,15 @@ impl RowStore {
     /// Whether `hw` runs this store: every device a plain one, and one that encodes its rows
     /// where the device has plane instructions, which its encoding calibrates scales with, the
     /// lanes holding their values meeting through the plane.
+    ///
+    /// # Assumptions
+    ///
+    /// - None.
+    ///
+    /// # Guarantees
+    ///
+    /// - `Ok` for a plain store on every device, and for an encoding one wherever the device has
+    ///   plane instructions.
     ///
     /// # Errors
     ///

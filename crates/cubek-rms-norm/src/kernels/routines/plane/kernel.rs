@@ -2,6 +2,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::rms_norm::D;
 use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
@@ -26,11 +27,16 @@ pub fn plane_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     let w = weight.tile(&partitioning);
     let dest = O::serve::<E, N>(out, &partitioning);
     let o = dest.tile();
+    let dim = comptime!(x.space().extent(D));
     for plane in &partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
-        microkernel
-            .runtime()
-            .rms_norm::<E>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
+        microkernel.runtime().rms_norm::<E>(
+            &x.at(&plane),
+            &w.at(&plane),
+            &mut row_out,
+            epsilon,
+            dim,
+        );
     }
     dest.finish();
 }

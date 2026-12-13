@@ -39,8 +39,7 @@ pub fn cube_swiglu_microkernel<E: Float, N: Size>(
         for i in 0..per_unit {
             let line = unit + i * share.units;
             if run_holds_line::<N>(line, share) {
-                let value = gated::<E, N>(gates.read(line), ups.read(line));
-                run_out.write::<E, N>(line, value);
+                run_out.write::<E, N>(line, gated::<E, N>(gates.read(line), ups.read(line)));
             }
         }
     }

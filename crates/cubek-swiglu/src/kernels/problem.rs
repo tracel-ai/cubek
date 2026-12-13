@@ -35,6 +35,14 @@ impl SwigluRoutineProblem {
     }
 
     /// What every microkernel of this problem is handed, its operands bound at most `width` wide.
+    ///
+    /// # Assumptions
+    ///
+    /// - `width` is at least one and divides the dim.
+    ///
+    /// # Guarantees
+    ///
+    /// - The problem's element, dim and store, at `width`.
     pub fn work_item_at_width(&self, width: usize) -> SwigluWorkItem {
         SwigluWorkItem {
             element: self.element,
@@ -47,6 +55,10 @@ impl SwigluRoutineProblem {
     /// The widest width the operands bind at on `hw`: what their binding requires
     /// ([`binding_requirements`](Self::binding_requirements)), each read along the whole half, beside the
     /// other, settled at the device's widest read.
+    ///
+    /// # Guarantees
+    ///
+    /// - At least one, at most the device's widest read of the element, and dividing the dim.
     pub fn widest_width(&self, hw: &Hardware) -> usize {
         let mut vectorization = Vectorization::new();
         for requirement in SwigluOperand::along_run(self.dim).chain(self.binding_requirements()) {
@@ -73,6 +85,10 @@ impl SwigluRoutineProblem {
 
     /// Every dimension of the problem at its extent, its rows and its width as the store states
     /// them: what a routine partitions.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its rows' dimensions multiply to the problem's rows, and its width's to its dim.
     pub fn space(&self) -> Space {
         let dimensions = [
             self.store.rows_dimensions(self.rows),
@@ -85,6 +101,10 @@ impl SwigluRoutineProblem {
 
     /// How one cube walks its box, `cube_box`, rows by a run of their width: each line of either
     /// half read once and of the output written once, in one stage held while it computes.
+    ///
+    /// # Guarantees
+    ///
+    /// - One stage, its reads and writes the global streams the cube moves, nothing shared.
     pub fn cube_staging(&self, cube_box: &Space) -> CubeStaging {
         let rows = cube_box.extent(R);
         let run = cube_box.cells() / rows / 2;

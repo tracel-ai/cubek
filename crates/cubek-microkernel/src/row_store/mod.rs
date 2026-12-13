@@ -15,12 +15,10 @@ mod base;
 mod cube_store;
 mod encoded_destination;
 mod owner_lines;
-#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 mod run_share;
 
 pub use base::{CubeStage, OwnerMemory, PACKED_STORE_UNSERVED, ROWS, RowStore, WIDTH};
 pub use cube_store::CubeStore;
 pub use encoded_destination::EncodedDestination;
 pub use owner_lines::OwnerLines;
-#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
-pub(crate) use run_share::{RunShare, run_holds_line};
+pub use run_share::{RunShare, run_holds_line};

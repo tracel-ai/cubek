@@ -47,8 +47,9 @@ impl CubeSwigluMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Whole lines of the row at its work item's width, dividing the row, and a run the store
-    ///   lets a cube encode.
+    /// - Whole lines at its work item's width, dividing the row, and a run the store lets a cube
+    ///   encode. A row of no elements is planned as one line, so there the run is one line past
+    ///   the row.
     pub fn run(&self) -> usize {
         self.run
     }

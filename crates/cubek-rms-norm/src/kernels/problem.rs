@@ -30,6 +30,14 @@ pub struct RmsNormRoutineProblem {
 
 impl RmsNormRoutineProblem {
     /// What every microkernel of this problem is handed, its operands bound at most `width` wide.
+    ///
+    /// # Assumptions
+    ///
+    /// - `width` is at least one and divides the dim.
+    ///
+    /// # Guarantees
+    ///
+    /// - The problem's element, dim and store, at `width`.
     pub fn work_item_at_width(&self, width: usize) -> RmsNormWorkItem {
         RmsNormWorkItem {
             element: self.element,
@@ -42,6 +50,10 @@ impl RmsNormRoutineProblem {
     /// The widest width the operands bind at on `hw`: what their binding requires
     /// ([`binding_requirements`](Self::binding_requirements)), each read along the whole row, beside the
     /// others, settled at the device's widest read.
+    ///
+    /// # Guarantees
+    ///
+    /// - At least one, at most the device's widest read of the element, and dividing the dim.
     pub fn widest_width(&self, hw: &Hardware) -> usize {
         let mut vectorization = Vectorization::new();
         for requirement in RmsNormOperand::along_run(self.dim).chain(self.binding_requirements()) {
@@ -68,6 +80,10 @@ impl RmsNormRoutineProblem {
 
     /// Every dimension of the problem at its extent, its rows and its dim as the store states them:
     /// what a routine partitions.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its rows' dimensions multiply to the problem's rows, and its width's to its dim.
     pub fn space(&self) -> Space {
         let dimensions = [
             vec![(B, self.batch)],
@@ -80,6 +96,10 @@ impl RmsNormRoutineProblem {
 
     /// How one cube walks `rows` ([`RmsNormCubeRows`]): every row read once and written once, the
     /// weight read once, in one stage held while it computes.
+    ///
+    /// # Guarantees
+    ///
+    /// - One stage, its reads and writes the global streams the cube moves, nothing shared.
     pub fn cube_staging(&self, rows: RmsNormCubeRows) -> CubeStaging {
         let size = self.element.size();
         let stream = |elements: usize| GlobalStream {

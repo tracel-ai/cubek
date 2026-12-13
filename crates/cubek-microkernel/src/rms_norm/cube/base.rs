@@ -23,7 +23,7 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// - Its planes split the row into equal runs of whole lines at its work item's width, under a
 ///   packed store whole blocks, and it runs at every narrower width that divides a run, as its
-///   plane microkernel does.
+///   plane microkernel does. A row of no elements is planned as one line on one plane.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRmsNormMicrokernel {
     #[cube(comptime)]
@@ -73,7 +73,7 @@ impl CubeRmsNormMicrokernel {
     ///
     /// The Scope Instance is one cube: every unit reads its lines of `input` and `weight`, the
     /// first lane of each plane writes the plane's slot of shared memory, and every unit reads
-    /// every slot. Its barriers span the cube: two a row, and one more under an encoded stage.
+    /// every slot. Its barriers span the cube: two a row, and two more under an encoded stage.
     ///
     /// # Assumptions
     ///
@@ -148,8 +148,7 @@ impl Microkernel for CubeRmsNormMicrokernel {
                     lines.is_multiple_of(planes)
                         && (lines / planes * width).is_multiple_of(item.store.owner_run_step())
                 })?;
-                let plane =
-                    PlaneRmsNormMicrokernel::over_run(lanes, lines / planes * width, item.dim);
+                let plane = PlaneRmsNormMicrokernel::over_run(lanes, lines / planes * width);
                 Some(Self { plane, planes })
             })
             .into_iter()

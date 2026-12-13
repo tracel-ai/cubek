@@ -99,9 +99,11 @@ fn write_lines<E: Float, N: Size>(
     for i in 0..per_unit {
         let line = unit + i * shape.units;
         if run_holds_line::<N>(line, shape) {
-            let normalized =
-                Vector::<E, N>::cast_from(Vector::<f32, N>::cast_from(lines[i]) * factor);
-            out.write::<E, N>(line, normalized * weights.read(line));
+            out.write::<E, N>(
+                line,
+                Vector::<E, N>::cast_from(Vector::<f32, N>::cast_from(lines[i]) * factor)
+                    * weights.read(line),
+            );
         }
     }
 }

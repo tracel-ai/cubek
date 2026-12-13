@@ -1,5 +1,6 @@
 use crate::row_store::{RowStore, RunShare};
 use cubecl::ir::ElemType;
+use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// A row of this kind as its microkernels see it: the element every operand is stored in, the
 /// dim the row spans, which every owner holds whole, how the row is stored, which decides the
@@ -28,5 +29,21 @@ impl RmsNormWorkItem {
     /// - Whole lines of the row, and at least one: a row of no elements is planned as one line.
     pub fn lines(&self) -> usize {
         RunShare::lines_of(self.dim, self.lane_count).max(1)
+    }
+
+    /// What one unit of `share` holds when it keeps its whole share of a run in registers beside
+    /// its partial, its lines [`lane_count`](Self::lane_count) elements of the item's element wide.
+    ///
+    /// # Guarantees
+    ///
+    /// - A lower bound: what the unit keeps live, not what the compiler adds; the squares run on
+    ///   the device's vector arithmetic.
+    pub fn held_work(&self, share: RunShare) -> UnitWork {
+        let bytes =
+            share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
+        UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
+        }
     }
 }

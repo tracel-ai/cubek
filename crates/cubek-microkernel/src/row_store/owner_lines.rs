@@ -7,6 +7,11 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// # Assumptions
 ///
 /// - Every line written is inside the owner's box, at the width `N` its tile binds at.
+///
+/// # Guarantees
+///
+/// - A line lands at its position in the owner's box: where it lies in the window, or its index
+///   past the run's first line of the stage.
 #[derive(CubeType)]
 pub struct OwnerLines {
     tile: Tile,

@@ -1,8 +1,4 @@
-#[cfg(feature = "rms-norm")]
-use cubecl::ir::ElemType;
 use cubecl::{self as cubecl, cube, prelude::*};
-#[cfg(feature = "rms-norm")]
-use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// How an owner's units share the run of a row they hold: `elements` of the tile, in lines of the
 /// width the tile binds at, each of `units` units taking every `units`-th line, so consecutive
@@ -11,6 +7,11 @@ use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 /// # Assumptions
 ///
 /// - `units` is at least one, and every width it is asked at is at least one.
+///
+/// # Guarantees
+///
+/// - At every width, the units' shares cover the run's lines once each, and no two units' shares
+///   differ by more than one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RunShare {
     /// Elements of the run the owner holds, whole lines at every width the tile binds at.
@@ -30,10 +31,18 @@ impl RunShare {
         elements.div_ceil(lane_count)
     }
 
-    /// The largest power of two at most `count`, one where `count` is zero: a group of units a
-    /// target or a bound of `count` allows.
+    /// The largest power of two at most `count`: a group of units a target or a bound of `count`
+    /// allows.
+    ///
+    /// # Assumptions
+    ///
+    /// - `count` is at least one.
+    ///
+    /// # Panics
+    ///
+    /// Where `count` is zero, against its Assumption.
     pub fn units_within(count: usize) -> usize {
-        1usize << count.max(1).ilog2()
+        1usize << count.ilog2()
     }
 
     /// Lines of the run at `lane_count` elements a line.
@@ -52,22 +61,19 @@ impl RunShare {
     pub fn unrolled_at_width(&self, lane_count: usize) -> bool {
         self.per_unit_at_width(lane_count) <= Self::MAX_UNROLLED_LINES
     }
-
-    /// What one unit holds when it keeps its whole share in registers beside a partial, its lines
-    /// `lane_count` elements of `element` wide: a lower bound counting what it keeps live and not
-    /// what the compiler adds, squared with the device's vector arithmetic.
-    #[cfg(feature = "rms-norm")]
-    pub fn held_work_at_width(&self, lane_count: usize, element: ElemType) -> UnitWork {
-        let bytes = self.per_unit_at_width(lane_count) * lane_count * element.size();
-        UnitWork {
-            instruction: ArithmeticInstruction::Vector,
-            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
-        }
-    }
 }
 
 /// Whether line `line` of a unit's walk of `share`, its lines `N` elements wide, lies in the run:
 /// every line does where the units divide the run's lines, and otherwise those before its end.
+///
+/// # Assumptions
+///
+/// - `line` is one of a unit's lines, `unit + i · share.units` for an `i` below its share.
+///
+/// # Guarantees
+///
+/// - True exactly for the lines of the run, so a walk that skips the others reads and writes
+///   each line of the run once.
 #[cube]
 pub fn run_holds_line<N: Size>(line: usize, #[comptime] share: RunShare) -> bool {
     let width = N::value();

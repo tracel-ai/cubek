@@ -14,8 +14,8 @@ pub fn plane_rms_norm_microkernel<E: Float, N: Size>(
     weight: &Tile,
     out: &mut OwnerLines,
     epsilon: f32,
+    dim: usize,
     #[comptime] share: RunShare,
-    #[comptime] dim: usize,
 ) {
     let mut row = HeldRow::<E, N>::new(share);
     let sum = plane_rms_norm_sum::<E, N>(&mut row, input);
@@ -37,7 +37,7 @@ pub fn plane_rms_norm_write<E: Float, N: Size>(
     out: &mut OwnerLines,
     sum: f32,
     epsilon: f32,
-    #[comptime] dim: usize,
+    dim: usize,
 ) {
     let scale = RmsNormScale::new(epsilon, dim);
     row.write(

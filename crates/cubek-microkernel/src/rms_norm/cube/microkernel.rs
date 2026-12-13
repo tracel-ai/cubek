@@ -22,6 +22,8 @@ pub fn cube_rms_norm_microkernel<E: Float, N: Size>(
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
     let width = N::value();
     let run_lines = comptime!(RunShare::lines_of(plane.run(), width));
+    // Its planes' equal runs make up the row.
+    let dim = comptime!(plane.run() * planes);
     let owner = plane.runtime();
 
     for run in cube {
@@ -46,7 +48,7 @@ pub fn cube_rms_norm_microkernel<E: Float, N: Size>(
         sync_cube();
 
         let mut run_out = store.owner(&run, slot * run_lines);
-        owner.write::<E, N>(&row, &weight.at(&run), &mut run_out, sum, epsilon);
+        owner.write::<E, N>(&row, &weight.at(&run), &mut run_out, sum, epsilon, dim);
     }
 
     store.finish();

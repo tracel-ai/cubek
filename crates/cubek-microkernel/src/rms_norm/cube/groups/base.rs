@@ -120,7 +120,7 @@ impl CubeGroupsRmsNormMicrokernel {
     /// The Scope Instance is one cube: every unit reads its lines of `input` and `weight`, and a
     /// group sums through shuffles or its own run of shared memory. Its barriers span the cube:
     /// none a row under a group of one or within a plane, two a row across planes, one a step and
-    /// two more when halving, and one more under an encoded stage.
+    /// two more when halving, and two more under an encoded stage.
     ///
     /// # Assumptions
     ///
@@ -229,10 +229,7 @@ impl Microkernel for CubeGroupsRmsNormMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = Some(
-            self.share()
-                .held_work_at_width(item.lane_count, item.element),
-        );
+        estimate.work = Some(item.held_work(self.share()));
     }
 }
 

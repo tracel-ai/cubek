@@ -239,11 +239,16 @@ fn plane_rms_norm_kernel<E: Float>(
         weight.tile(&partitioning),
         out.tile_mut(&partitioning),
     );
+    let dim = comptime!(x.space().extent(D));
     for plane in &partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
-        microkernel
-            .runtime()
-            .rms_norm::<E>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
+        microkernel.runtime().rms_norm::<E>(
+            &x.at(&plane),
+            &w.at(&plane),
+            &mut row_out,
+            epsilon,
+            dim,
+        );
     }
 }
 
