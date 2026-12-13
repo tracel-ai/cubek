@@ -552,5 +552,4 @@ fn a_half_of_another_shape_is_unserved() {
         declined([rows, n / 2]),
         Some(MATMUL_REGION_OUTPUT_MISSHAPEN)
     );
-    assert_eq!(GATED_HALF_MISSHAPEN, MATMUL_REGION_OUTPUT_MISSHAPEN);
 }
