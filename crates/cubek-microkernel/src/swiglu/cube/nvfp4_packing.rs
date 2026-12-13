@@ -35,9 +35,7 @@ const NVFP4: QuantScheme = QuantScheme {
 
 /// What the NVFP4 scheme fixes for a cube that gates a Region into it
 /// ([`CubeRegionSwigluNvfp4Microkernel`](super::CubeRegionSwigluNvfp4Microkernel)), each lane
-/// quantizing one `u32` word of a row's values: the largest value and block scale, the bits a
-/// block scale takes, the bytes a row's values store, the values one word of block scales covers
-/// (a group), and the lanes that quantize a block and a group.
+/// quantizing one `u32` word of a row's values.
 ///
 /// # Guarantees
 ///
@@ -102,9 +100,12 @@ impl Nvfp4Packing {
         self.block_partner_lane_mask
     }
 
-    /// Bytes `value_count` values of a row take packed, with the block scales of their blocks.
-    /// Both counts floor: values short of a whole byte add no byte, and values short of a whole
-    /// block add no block scale.
+    /// Bytes `value_count` values take packed, with the block scales of their blocks.
+    ///
+    /// # Guarantees
+    ///
+    /// - Both counts floor: values short of a whole byte add no byte, and values short of a whole
+    ///   block add no block scale.
     pub fn stored_bytes_of_value_count(&self, value_count: usize) -> usize {
         packed_bytes(
             value_count,
@@ -145,7 +146,7 @@ impl Nvfp4Packing {
 
 /// Bytes `value_count` values of `value_bits` bits take packed whole bytes at a time, with a block
 /// scale of `scale_bits` bits for each whole block of `block_value_count` values; `value_bits`
-/// divides a byte and `scale_bits` is a whole number of bytes.
+/// divides a byte, `scale_bits` is a whole number of bytes, and a block holds at least one value.
 fn packed_bytes(
     value_count: usize,
     value_bits: usize,
@@ -167,18 +168,14 @@ mod tests {
         assert_eq!(NVFP4, QuantScheme::nvfp4());
     }
 
-    /// The values the microkernel and the gated product's admission were written with, which hold
-    /// the packing's Guarantees: a block of two lanes met under the mask `1`, and a group of four
+    /// The values the microkernel and the gated product's admission rely on, which hold the
+    /// packing's Guarantees: a block of two lanes met under the mask `1`, and a group of four
     /// blocks.
     #[test]
     fn nvfp4_packing_keeps_the_values_it_was_written_with() {
         let packing = Nvfp4Packing::nvfp4();
         assert_eq!(packing.largest_value(), 6.0f32);
         assert_eq!(packing.largest_block_scale(), 448.0f32);
-        assert_eq!(
-            packing.largest_value() * packing.largest_block_scale(),
-            2688.0f32
-        );
         assert_eq!(packing.value_bits, 4usize);
         assert_eq!(packing.scale_bits(), 8usize);
         assert_eq!(packing.block_value_count, 16usize);
@@ -188,7 +185,7 @@ mod tests {
         assert_eq!(packing.block_partner_lane_mask(), 1usize);
     }
 
-    /// Half a byte a value and a byte a whole block, as the gated product counted them.
+    /// Half a byte a value and a byte a whole block, as the gated product counts them.
     #[test]
     fn stored_bytes_are_half_a_byte_a_value_and_a_byte_a_block() {
         let packing = Nvfp4Packing::nvfp4();
