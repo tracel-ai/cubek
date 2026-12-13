@@ -3,30 +3,29 @@
 //! straight into a plain output.
 
 use cubecl::prelude::*;
-use cubecl::tile::launch::{Decline, Grid};
+use cubecl::tile::launch::{Decline, Grid, Vectorization};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::row_store::{CubeStage, RowStore};
-use cubek_microkernel::swiglu::cube::{
-    CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings, cube_swiglu_microkernel,
-};
-use cubek_microkernel::swiglu::{D, H, R, SwigluWorkItem};
+use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
+use cubek_microkernel::swiglu::{D, H, R, SwigluOperand, SwigluWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-use crate::launch::RowBatch;
+use crate::launch::{Lines, RowBatch};
 
-/// A SwiGLU microkernel ready to launch over `rows` fused rows.
+/// A SwiGLU microkernel ready to launch over `rows` fused rows, its operands bound at `width`.
 #[derive(Debug, Clone, Copy)]
 pub struct SwigluLaunch {
     pub microkernel: CubeSwigluMicrokernel,
     pub item: SwigluWorkItem,
     pub rows: usize,
+    pub width: usize,
 }
 
 impl SwigluLaunch {
     /// The cube SwiGLU microkernel `hw` runs at `settings` over `batch`'s rows of `element`, each
-    /// half its `dim` wide.
+    /// half its `dim` wide, its operands bound as `lines` says.
     ///
     /// # Errors
     ///
@@ -36,18 +35,26 @@ impl SwigluLaunch {
         element: ElemType,
         batch: RowBatch,
         settings: &CubeSwigluMicrokernelSettings,
+        lines: Lines,
     ) -> Result<Self, Decline> {
         let RowBatch { rows, dim } = batch;
+        let ceiling = |_| hw.vector_ceiling(element);
+        let mut vectorization = Vectorization::new();
+        SwigluOperand::require_along_run(dim, &mut vectorization);
         let item = SwigluWorkItem {
             element,
             dim,
             store: RowStore::Plain,
+            width: lines.width(SwigluOperand::Input, &vectorization, ceiling),
         };
         let microkernel = CubeSwigluMicrokernel::best(hw, &item, settings)?;
+        microkernel.vectorize(&(), &mut vectorization);
+        let width = lines.width(SwigluOperand::Input, &vectorization, ceiling);
         Ok(Self {
             microkernel,
             item,
             rows,
+            width,
         })
     }
 
@@ -82,10 +89,10 @@ impl SwigluLaunch {
         );
         let grid = Grid::Stated {
             cube_count: partitioning.cube_count(),
-            cube_dim: partitioning.cube_dim(self.microkernel.units as u32),
+            cube_dim: partitioning.cube_dim(self.microkernel.units() as u32),
         };
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
-        let (element, width) = (self.item.element, self.microkernel.width);
+        let (element, width) = (self.item.element, self.width);
         // SAFETY: both operands are bound through the launcher at the problem's own extents, and
         // the kernel indexes no buffer but through its tiles; a plain store stages nothing.
         unsafe {
@@ -106,6 +113,11 @@ impl SwigluLaunch {
 }
 
 /// Every cube running its group's run, written straight into the output.
+///
+/// - `input`: the fused rows, `[rows, 2, dim]`, the gate at `h = 0` and the up at `h = 1`, read
+///   once.
+/// - `out`: the gated rows, `[rows, dim]`, written once.
+/// - `partitioning`: the launch's cubes and the run each one's group owns.
 #[cube(launch_unchecked)]
 fn cube_swiglu_kernel<E: Float, N: Size>(
     input: &TileTensor<'_>,
@@ -117,12 +129,8 @@ fn cube_swiglu_kernel<E: Float, N: Size>(
     let x = input.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
     for cube in &partitioning {
-        cube_swiglu_microkernel::<E, N>(
-            &cube,
-            &x.at(&cube),
-            &o.at(&cube),
-            microkernel,
-            CubeStage::Direct,
-        );
+        microkernel
+            .runtime()
+            .swiglu::<E, N>(&cube, &x.at(&cube), &o.at(&cube), CubeStage::Direct);
     }
 }

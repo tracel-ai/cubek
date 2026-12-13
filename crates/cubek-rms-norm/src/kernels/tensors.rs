@@ -38,7 +38,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`RmsNormOutputBuffer`] the launch allocates, a [`Geometry`] the
-/// caller binds — a fused tail's block, laid out as the dense rows the buffer would hold — or a
+/// caller binds (a fused tail's block, laid out as the dense rows the buffer would hold), or a
 /// [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the launch encodes its rows into
 /// or writes them into the tiles of.
 ///

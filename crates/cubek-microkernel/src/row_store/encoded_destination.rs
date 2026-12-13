@@ -5,6 +5,10 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// A packed output a producer's cubes encode their rows into
 /// ([`CubeStore`](crate::row_store::CubeStore)): bound as one tile of its words under their block
 /// scales, as a product reads its packed lhs.
+///
+/// # Guarantees
+///
+/// - A launch serves each cube the tile of the output its partitioning places, nothing allocated.
 pub struct EncodedDestination;
 
 #[cube]

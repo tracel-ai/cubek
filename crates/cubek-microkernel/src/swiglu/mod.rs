@@ -15,5 +15,5 @@ mod operand;
 mod work_item;
 
 pub use dimensions::{D, H, R};
-pub use operand::*;
-pub use work_item::*;
+pub use operand::{SwigluOperand, SwigluOperands};
+pub use work_item::SwigluWorkItem;

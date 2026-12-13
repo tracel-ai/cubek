@@ -1,5 +1,11 @@
-use crate::rms_norm::{HeldRowShape, RmsNormOperand, RmsNormWorkItem};
+use super::PlaneRmsNormMicrokernelSettings;
+use super::microkernel::plane_rms_norm_microkernel;
+use crate::rms_norm::held_row::HeldRowShape;
+use crate::rms_norm::{RmsNormOperand, RmsNormWorkItem};
+use crate::row_store::OwnerLines;
+use cubecl::tile::Tile;
 use cubecl::tile::launch::Vectorization;
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 
@@ -8,59 +14,97 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// It runs where the device commits to a plane width: its lanes sum across the plane, so a
 /// plane launched wider than the device runs it would sum part of the run. A plane owns a whole
-/// row at this scope; a cube's planes each own a run of one ([`CubeRmsNormMicrokernel`]).
+/// row at this scope; a cube's planes each own a run of one
+/// ([`CubeRmsNormMicrokernel`](crate::rms_norm::cube::CubeRmsNormMicrokernel)).
 ///
-/// [`CubeRmsNormMicrokernel`]: crate::rms_norm::cube::CubeRmsNormMicrokernel
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Its lanes, its run and the row's dim are extents the kernel compiles: each lane sizes its
+/// registers by its share of the run, and the autotune key holds the dim exactly.
+///
+/// # Assumptions
+///
+/// - The plane it runs on is `lanes` wide ([`lanes`](Self::lanes)).
+///
+/// # Guarantees
+///
+/// - It holds a lane's share within 16 lines at its work item's width, and runs at every narrower
+///   width that divides its run, a longer share walked in a loop.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRmsNormMicrokernel {
-    /// Units of the plane, as wide as the device commits to.
-    ///
-    /// An extent the kernel compiles, an exception to the crate's rule taken for the same reason
-    /// the plane shuffle takes it: each lane's registers are sized by its share of the run, which is
-    /// the run over the lanes.
-    pub lanes: usize,
-    /// Elements of the row the plane holds: the whole row, or a cube's plane's run of it. Like
-    /// `dim`, an extent the kernel compiles, the exception
-    /// its routine's partitioning argues: the lanes size their registers by it, and the autotune key holds the dim exactly.
-    pub run: usize,
-    /// The dim the whole row spans, which its scale divides by.
-    pub dim: usize,
-    /// The width the operands bind at ([`RmsNormWorkItem::width`]), which the run is checked
-    /// against the lanes' registers at.
-    pub width: usize,
+    #[cube(comptime)]
+    lanes: usize,
+    #[cube(comptime)]
+    run: usize,
+    #[cube(comptime)]
+    dim: usize,
 }
 
-/// A plane's microkernel has nothing a measurement settles: its lanes are the device's and its
-/// run is the row's, or its cube's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneRmsNormMicrokernelSettings;
+impl PlaneRmsNormMicrokernel {
+    /// Units of the plane, as wide as the device commits to.
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
 
-impl core::fmt::Display for PlaneRmsNormMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("whole-plane")
+    /// Elements of the row the plane holds: the whole row, or a cube's plane's run of it.
+    pub fn run(&self) -> usize {
+        self.run
+    }
+
+    /// The dim of the row the run is part of, which its scale divides by.
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// The plane microkernel of `lanes` lanes over `run` elements of `item`'s row, where its lanes
+    /// hold the run within their registers at the item's width.
+    pub(crate) fn over_run(lanes: usize, run: usize, item: &RmsNormWorkItem) -> Option<Self> {
+        let held = HeldRowShape {
+            elements: run,
+            units: lanes,
+        };
+        (held.per_unit_at_width(item.width) <= HeldRowShape::MAX_LINES_PER_UNIT).then_some(Self {
+            lanes,
+            run,
+            dim: item.dim,
+        })
     }
 }
 
 impl PlaneRmsNormMicrokernel {
-    /// The plane microkernel over `run` elements of `item`'s row on `hw`, where the device commits
-    /// to a plane width and its lanes hold the run within their registers.
-    pub fn new(hw: &Hardware, item: &RmsNormWorkItem, run: usize) -> Option<Self> {
-        let microkernel = Self {
-            lanes: hw.plane_dim().ok()? as usize,
-            run,
-            dim: item.dim,
-            width: item.width(hw),
-        };
-        (microkernel.held_row().per_unit() <= HeldRowShape::MAX_LINES_PER_UNIT)
-            .then_some(microkernel)
-    }
-
-    /// How a lane's share of the run lies at the width the operands bind at.
-    pub fn held_row(&self) -> HeldRowShape {
+    /// How a lane's share of the run lies.
+    fn held_row(&self) -> HeldRowShape {
         HeldRowShape {
-            lines: self.run.div_ceil(self.width),
+            elements: self.run,
             units: self.lanes,
         }
+    }
+}
+
+#[cube]
+impl PlaneRmsNormMicrokernel {
+    /// `out = input / sqrt(mean(input²) + epsilon) · weight` over the plane's run, `input` and
+    /// `weight` windowed to it and `out` where the plane writes it, its lines `N` elements of `E`
+    /// wide.
+    ///
+    /// The Scope Instance is one plane: each lane reads its lines of `input` and `weight` and
+    /// writes them into `out`, and the lanes meet only through one plane reduction, no barrier.
+    pub fn rms_norm<E: Float, N: Size>(
+        &self,
+        input: &Tile,
+        weight: &Tile,
+        out: &mut OwnerLines,
+        epsilon: f32,
+    ) {
+        plane_rms_norm_microkernel::<E, N>(
+            input,
+            weight,
+            out,
+            epsilon,
+            comptime!(HeldRowShape {
+                elements: self.run,
+                units: self.lanes
+            }),
+            self.dim,
+        )
     }
 }
 
@@ -77,7 +121,8 @@ impl Microkernel for PlaneRmsNormMicrokernel {
     type Operand = RmsNormOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the plane microkernel needs a plane width the device commits to, and a row its lanes hold within `HeldRowShape::MAX_LINES_PER_UNIT` lines each";
+    const DECLINE: &'static str = "the plane microkernel needs a plane width the device commits \
+         to, and a row its lanes hold within 16 lines each, the bound their unrolled walk is held to";
 
     /// Its one setting: it has no knob.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
@@ -91,7 +136,10 @@ impl Microkernel for PlaneRmsNormMicrokernel {
         item: &RmsNormWorkItem,
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        Self::new(hw, item, item.dim).into_iter()
+        hw.plane_dim()
+            .ok()
+            .and_then(|lanes| Self::over_run(lanes as usize, item.dim, item))
+            .into_iter()
     }
 
     /// Every operand along the plane's run ([`RmsNormOperand::require_along_run`]).
@@ -99,8 +147,8 @@ impl Microkernel for PlaneRmsNormMicrokernel {
         RmsNormOperand::require_along_run(self.run, vectorization);
     }
 
-    /// Its lanes hold their share of the run in registers ([`HeldRowShape::work`]). The reads are
-    /// its routine's to count.
+    /// Its lanes hold their share of the run in registers at the item's width. The reads are its
+    /// routine's to count.
     fn estimate(
         &self,
         item: &RmsNormWorkItem,
@@ -108,6 +156,6 @@ impl Microkernel for PlaneRmsNormMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = Some(self.held_row().work(self.width, item.element));
+        estimate.work = Some(self.held_row().work_at_width(item.width, item.element));
     }
 }

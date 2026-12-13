@@ -2,10 +2,12 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::Space;
+use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
-use cubek_microkernel::rms_norm::{B, RmsNormOperands, RmsNormWorkItem};
+use cubek_microkernel::rms_norm::{B, RmsNormOperand, RmsNormOperands, RmsNormWorkItem};
 use cubek_microkernel::row_store::RowStore;
+use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
 use cubek_std::routine::EstimatedProblem;
 
@@ -27,12 +29,41 @@ pub struct RmsNormRoutineProblem {
 }
 
 impl RmsNormRoutineProblem {
-    /// What every microkernel of this problem is handed.
-    pub fn work_item(&self) -> RmsNormWorkItem {
+    /// What every microkernel of this problem is handed, its operands bound at most `width` wide.
+    pub fn work_item_at_width(&self, width: usize) -> RmsNormWorkItem {
         RmsNormWorkItem {
             element: self.element,
             dim: self.dim,
             store: self.store,
+            width,
+        }
+    }
+
+    /// The widest width the operands bind at on `hw`: what their binding requires
+    /// ([`require_binding`](Self::require_binding)), each read along the whole row, beside the
+    /// others, settled at the device's widest read.
+    pub fn widest_width(&self, hw: &Hardware) -> usize {
+        let mut vectorization = Vectorization::new();
+        RmsNormOperand::require_along_run(self.dim, &mut vectorization);
+        self.require_binding(&mut vectorization);
+        vectorization.width(RmsNormOperand::Input, |_| hw.vector_ceiling(self.element))
+    }
+
+    /// What binding the operands requires of their width: each buffer's alignment and where its
+    /// view starts.
+    pub fn require_binding(&self, vectorization: &mut Vectorization<RmsNormOperand>) {
+        for operand in RmsNormOperand::ALL {
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: self.elem_alignments.get(operand),
+            });
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: ElemAlignment::at_start(
+                    self.start_bytes.get(operand),
+                    self.element.size(),
+                ),
+            });
         }
     }
 

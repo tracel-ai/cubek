@@ -1,3 +1,4 @@
+use core::num::NonZeroUsize;
 use cubecl::features::Plane;
 use cubecl::ir::ElemType;
 use cubecl::quant::scheme::{BlockExtent, BlockSize, QuantScheme};
@@ -48,8 +49,8 @@ pub enum RowStore {
     /// stored `scales_per_word` to a word: a run an owner writes is whole words of them, since a
     /// word of scales is read and written whole.
     Packed {
-        block: usize,
-        scales_per_word: usize,
+        block: NonZeroUsize,
+        scales_per_word: NonZeroUsize,
     },
     /// Each row encoded as 8-bit floats under one scale the store calibrates over the whole row,
     /// which the product applies outside its sum: a cube encodes whole rows, since no two cubes
@@ -99,13 +100,15 @@ impl RowStore {
             (BlockExtent::Values(block), Some(0))
                 if blocks.size == BlockSize::new([block.get()]) =>
             {
-                block.get() as usize
+                NonZeroUsize::from(block)
             }
             _ => return Err(PACKED_STORE_UNSERVED),
         };
+        let scales_per_word = NonZeroUsize::new(Field::of_scale(blocks.dtype).per_word())
+            .ok_or(PACKED_STORE_UNSERVED)?;
         let store = Self::Packed {
             block,
-            scales_per_word: Field::of_scale(blocks.dtype).per_word(),
+            scales_per_word,
         };
         match store.holds_cube_run(width, width) {
             true => Ok(store),
@@ -133,10 +136,10 @@ impl RowStore {
             Self::Plain | Self::Scaled => vec![(WIDTH, extent)],
             Self::Packed { block, .. } => {
                 assert!(
-                    extent.is_multiple_of(*block),
+                    extent.is_multiple_of(block.get()),
                     "a packed store states whole blocks of a row, not {extent} elements"
                 );
-                vec![(KB, extent / block), (KI, *block)]
+                vec![(KB, extent / block.get()), (KI, block.get())]
             }
         }
     }
@@ -154,7 +157,7 @@ impl RowStore {
     pub fn holds_owner_run(&self, elements: usize) -> bool {
         match self {
             Self::Plain | Self::Scaled => true,
-            Self::Packed { block, .. } => elements.is_multiple_of(*block),
+            Self::Packed { block, .. } => elements.is_multiple_of(block.get()),
         }
     }
 
@@ -168,7 +171,7 @@ impl RowStore {
             Self::Packed {
                 block,
                 scales_per_word,
-            } => elements.is_multiple_of(block * scales_per_word),
+            } => elements.is_multiple_of(block.get() * scales_per_word.get()),
         }
     }
 
@@ -232,9 +235,9 @@ impl RowStore {
     }
 
     /// The stage a cube writes its rows into first: none for a plain store, which writes them
-    /// straight out, or the cube's box over the dimensions the encoded output binds over — for a
+    /// straight out, or the cube's box over the dimensions the encoded output binds over (for a
     /// packed matrix the rows, the blocks of the row and the position inside one; for scaled rows
-    /// the rows and the row span — each at the cube's extent along it. A dimension of the cube's
+    /// the rows and the row span), each at the cube's extent along it. A dimension of the cube's
     /// box the output does not run along, a batch entry the partitioning walks apart or the halves
     /// of a gated row, is left out, as the encoding's window, which the stage must be, leaves it
     /// out. So is the one block of the product's rows: a window in rows runs along it one wide,
@@ -256,21 +259,38 @@ impl RowStore {
         }
     }
 
-    /// `meta`, dense rows of `width` elements whose leading dims `leading` names, as the store
-    /// binds them: as they lie over `leading` then [`WIDTH`], or, packed, with the last dim split
-    /// into the blocks and the position inside one.
+    /// `meta`, rows whose leading dims `leading` names, as the store binds them: as they lie over
+    /// `leading` then [`WIDTH`], or, packed, with the last dim split into the blocks and the
+    /// position inside one.
+    ///
+    /// # Assumptions
+    ///
+    /// - `meta` has a last dim, the rows' width, and under a packed store it is whole blocks.
+    ///
+    /// # Guarantees
+    ///
+    /// - The restated metadata addresses exactly the cells `meta` does.
+    ///
+    /// # Panics
+    ///
+    /// Under a packed store, where `meta` has no dim or its last is not whole blocks.
     pub fn restated(&self, meta: &Metadata, leading: &[Dimension]) -> (Metadata, Vec<Dimension>) {
         match self {
             Self::Plain | Self::Scaled => (meta.clone(), [leading, &[WIDTH]].concat()),
             Self::Packed { block, .. } => {
-                let shape = meta.shape();
-                let strides = meta.strides();
-                let rank = shape.len();
-                let width = shape[rank - 1];
-                let mut dims: Vec<usize> = shape[..rank - 1].to_vec();
-                let mut steps: Vec<usize> = strides[..rank - 1].to_vec();
-                dims.extend([width / block, *block]);
-                steps.extend([block * strides[rank - 1], strides[rank - 1]]);
+                let (shape, strides) = (meta.shape(), meta.strides());
+                let (Some((&width, outer_shape)), Some((&step, outer_steps))) =
+                    (shape.split_last(), strides.split_last())
+                else {
+                    panic!("a packed store restates rows that have a last dim, their width");
+                };
+                let block = block.get();
+                assert!(
+                    width.is_multiple_of(block),
+                    "a packed store restates rows of whole blocks of {block}, not {width} elements"
+                );
+                let dims = [outer_shape, &[width / block, block]].concat();
+                let steps = [outer_steps, &[block * step, step]].concat();
                 (Metadata::new(dims, steps), [leading, &[KB, KI]].concat())
             }
         }
@@ -333,8 +353,8 @@ mod tests {
         );
         assert_eq!(plain(128), None);
         let packed = RowStore::Packed {
-            block: 32,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let space = Space::new(&[(MB, 1), (MI, 4), (KB, 3), (KI, 32)]);
         let levels = Levels::leaf(&[(MI, 1), (KB, 2), (KI, 32)])
@@ -359,16 +379,16 @@ mod tests {
         assert_eq!(
             RowStore::packed(&mxfp8, 2560),
             Ok(RowStore::Packed {
-                block: 32,
-                scales_per_word: 4
+                block: NonZeroUsize::new(32).unwrap(),
+                scales_per_word: NonZeroUsize::new(4).unwrap()
             })
         );
         let q8 = scheme(QuantValue::Q8S, 32, ScaleDtype::F32);
         assert_eq!(
             RowStore::packed(&q8, 96),
             Ok(RowStore::Packed {
-                block: 32,
-                scales_per_word: 1
+                block: NonZeroUsize::new(32).unwrap(),
+                scales_per_word: NonZeroUsize::MIN
             })
         );
         // Three blocks of 8-bit scales are part of a word.
@@ -380,8 +400,8 @@ mod tests {
         assert_eq!(
             RowStore::packed(&nvfp4, 2560),
             Ok(RowStore::Packed {
-                block: 16,
-                scales_per_word: 4
+                block: NonZeroUsize::new(16).unwrap(),
+                scales_per_word: NonZeroUsize::new(4).unwrap()
             })
         );
         assert_eq!(
@@ -401,8 +421,8 @@ mod tests {
     #[test]
     fn a_store_states_the_rows_it_writes() {
         let packed = RowStore::Packed {
-            block: 32,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         assert_eq!(packed.rows_dimensions(3), vec![(MB, 1), (MI, 3)]);
         assert_eq!(packed.width_dimensions(256), vec![(KB, 8), (KI, 32)]);
@@ -421,8 +441,8 @@ mod tests {
     #[test]
     fn a_packed_stage_leaves_out_the_block_of_the_rows() {
         let packed = RowStore::Packed {
-            block: 16,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(16).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let cube_box = Space::new(&[(MB, 1), (MI, 3), (KB, 12), (KI, 16)]);
         assert_eq!(

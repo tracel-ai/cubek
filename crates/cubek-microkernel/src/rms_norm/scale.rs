@@ -16,7 +16,7 @@ impl RmsNormScale {
     }
 
     /// The factor of a row whose squares sum to `sum`.
-    pub fn of(&self, sum: f32) -> f32 {
+    pub fn of_square_sum(&self, sum: f32) -> f32 {
         let dim = f32::cast_from(comptime!(self.dim as u32));
         1.0f32 / (sum / dim + self.epsilon).sqrt()
     }

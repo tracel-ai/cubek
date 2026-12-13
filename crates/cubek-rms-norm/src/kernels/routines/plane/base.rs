@@ -101,13 +101,14 @@ impl Routine for PlaneRmsNormRoutine {
             rows,
             run: problem.dim,
         }));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// The plane is launched as wide as the device commits to, its lanes summing across exactly
-    /// that many; a row the bound width leaves too many lines a lane for its registers declines.
+    /// that many; a row the widest width leaves too many lines a lane for its registers declines.
     fn prepare(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,
@@ -116,23 +117,22 @@ impl Routine for PlaneRmsNormRoutine {
         if problem.store != RowStore::Plain {
             return Err(ENCODED_STORE_NEEDS_A_CUBE);
         }
-        let microkernel =
-            PlaneRmsNormMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel = PlaneRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = RmsNormPartitioning::over_planes(
             problem.space(),
             Levels::leaf(&[(R, 1), (D, problem.dim)]),
             PlaneOrder::new(&[(R, settings.planes.get())], CubeOrder::RowMajor),
         );
         let cube = CubeResources {
-            plane_width: microkernel.lanes as u32,
+            plane_width: microkernel.lanes() as u32,
             shared_memory: 0,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-                .planned_at(microkernel.width)?;
+            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }

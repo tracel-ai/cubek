@@ -2,7 +2,11 @@ use cubecl::tile::Tile;
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Where one owner writes the lines of its box, in the order its box lays them out: a window it
-/// writes at its own positions, or a run of a cube's stage starting `first` lines in.
+/// writes at its own positions, or a run of a cube's stage starting some lines in.
+///
+/// # Assumptions
+///
+/// - Every line written is inside the owner's box, at the width `N` its tile binds at.
 #[derive(CubeType)]
 pub struct OwnerLines {
     tile: Tile,
@@ -26,7 +30,13 @@ impl OwnerLines {
 
     /// Line `line` of the owner's box written as `value`.
     pub fn write<E: Float, N: Size>(&mut self, line: usize, value: Vector<E, N>) {
-        let mut lines = self.tile.flat_mut::<E, N>();
-        lines.write(self.first + line, value);
+        write_line::<E, N>(&mut self.tile, self.first + line, value);
     }
+}
+
+/// Line `at` of `tile`, laid out flat, written as `value`.
+#[cube]
+fn write_line<E: Float, N: Size>(tile: &mut Tile, at: usize, value: Vector<E, N>) {
+    let mut lines = tile.flat_mut::<E, N>();
+    lines.write(at, value);
 }

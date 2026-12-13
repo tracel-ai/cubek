@@ -76,7 +76,7 @@ impl CubeSwigluRoutineSettings {
         self.groups
             .get()
             .max(Self::groups_to_fit(hw, problem))
-            .min((hardware.max_units_per_cube as usize / microkernel.units).max(1))
+            .min((hardware.max_units_per_cube as usize / microkernel.units()).max(1))
             .min(staged)
     }
 
@@ -138,9 +138,10 @@ impl Routine for CubeSwigluRoutine {
         estimate: &mut KernelEstimate,
     ) {
         estimate.staging = Some(problem.cube_staging(&blueprint.partitioning.cube_box()));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// A group is launched as the cube's `x`, its units the group's, and the groups along `y`: the
@@ -150,11 +151,9 @@ impl Routine for CubeSwigluRoutine {
         problem: &SwigluRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let microkernel = CubeSwigluMicrokernel::best(
-            hw,
-            &problem.work_item(),
-            &settings.microkernel_for(hw, problem),
-        )?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel =
+            CubeSwigluMicrokernel::best(hw, &item, &settings.microkernel_for(hw, problem))?;
         let store = problem.store;
         store.runs_on(hw)?;
         let staged = store.owners_staged(
@@ -177,14 +176,13 @@ impl Routine for CubeSwigluRoutine {
             store,
         );
         let cube = CubeResources {
-            plane_width: microkernel.units as u32,
+            plane_width: microkernel.units() as u32,
             shared_memory: store.stage_bytes(groups * microkernel.run(), problem.element),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-            .planned_at(microkernel.width)?;
+        let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }
@@ -262,7 +260,8 @@ mod tests {
                 CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
                     .expect("the floor prepares");
             let microkernel = blueprint.microkernel;
-            (microkernel.run_lines, microkernel.units, blueprint.width)
+            let run_lines = microkernel.run() / blueprint.width;
+            (run_lines, microkernel.units(), blueprint.width)
         };
         assert_eq!(microkernel(8192, F16), (1024, 256, 8));
         assert_eq!(microkernel(128, F16), (16, 16, 8));
@@ -281,10 +280,11 @@ mod tests {
         let (blueprint, _) =
             CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
                 .expect("the floor prepares");
+        let microkernel = blueprint.microkernel;
+        let per_unit = (microkernel.run() / blueprint.width).div_ceil(microkernel.units());
         assert!(
-            !blueprint.microkernel.unrolled(),
-            "{:?}",
-            blueprint.microkernel
+            per_unit > CubeSwigluMicrokernelSettings::MAX_UNROLLED_LINES,
+            "{microkernel:?}"
         );
     }
 
@@ -361,8 +361,8 @@ mod tests {
     fn a_packed_store_runs_whole_words_of_scales_within_its_stage() {
         use cubek_microkernel::row_store::RowStore;
         let store = RowStore::Packed {
-            block: 32,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let hw = devices::rdna_range();
         for settings in CubeSwigluRoutine::settings(&hw) {

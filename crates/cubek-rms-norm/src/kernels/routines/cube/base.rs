@@ -77,41 +77,41 @@ impl Routine for CubeRmsNormRoutine {
     ) {
         estimate.staging = Some(problem.cube_staging(RmsNormCubeRows {
             rows: 1,
-            run: blueprint.microkernel.plane.run,
+            run: blueprint.microkernel.run(),
         }));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// The planes are launched as wide as the device commits to, along `y`, one run of the row
-    /// each; a run the bound width leaves too many lines a lane for its registers declines.
+    /// each; a run the widest width leaves too many lines a lane for its registers declines.
     fn prepare(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let microkernel =
-            CubeRmsNormMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel = CubeRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
         let store = problem.store;
         store.runs_on(hw)?;
-        let plane_box = [vec![(R, 1)], store.width_dimensions(microkernel.plane.run)].concat();
+        let plane_box = [vec![(R, 1)], store.width_dimensions(microkernel.run())].concat();
         let partitioning = RmsNormPartitioning::new(
             problem.space(),
-            Levels::leaf(&plane_box).planes(&[(store.cut(), microkernel.planes)]),
+            Levels::leaf(&plane_box).planes(&[(store.cut(), microkernel.planes())]),
             store,
         );
         let stage = store.stage_bytes(problem.dim, problem.element);
         let cube = CubeResources {
-            plane_width: microkernel.plane.lanes as u32,
+            plane_width: microkernel.lanes() as u32,
             shared_memory: microkernel.shared_memory() + stage,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-                .planned_at(microkernel.plane.width)?;
+            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }
@@ -168,6 +168,7 @@ mod tests {
             let settings = CubeRmsNormRoutineSettings {
                 microkernel: CubeRmsNormMicrokernelSettings {
                     planes: NonZeroUsize::new(target).unwrap(),
+                    ..CubeRmsNormMicrokernelSettings::DEFAULT
                 },
             };
             let (blueprint, _) = CubeRmsNormRoutine::prepare(
@@ -177,7 +178,7 @@ mod tests {
             )
             .expect("a committed wave32 runs the cube");
             let microkernel = blueprint.microkernel;
-            (microkernel.planes, microkernel.plane.run)
+            (microkernel.planes(), microkernel.run())
         };
         assert_eq!(planes(2560, 4), (4, 640));
         assert_eq!(planes(2560, 16), (10, 256));

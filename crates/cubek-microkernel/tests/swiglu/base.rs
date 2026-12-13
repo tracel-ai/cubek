@@ -1,8 +1,8 @@
 //! What every SwiGLU microkernel computes alone: each fused row `[gate | up]` gated into
 //! `silu(gate) ⊙ up`.
 
-use crate::launch::RowBatch;
 use crate::launch::swiglu::SwigluLaunch;
+use crate::launch::{Lines, RowBatch};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -50,12 +50,14 @@ pub(crate) struct Swiglu {
     pub hw: Hardware,
 }
 
-/// Rows of `element`, each half `dim` wide, gated at the microkernel's `settings`.
+/// Rows of `element`, each half `dim` wide, gated at the microkernel's `settings`, its operands
+/// bound as `lines` says.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SwigluCase {
     pub element: ElemType,
     pub batch: RowBatch,
     pub settings: CubeSwigluMicrokernelSettings,
+    pub lines: Lines,
 }
 
 impl Swiglu {
@@ -63,7 +65,13 @@ impl Swiglu {
     ///
     /// Why the device runs no SwiGLU microkernel at `case`.
     fn launch_at(&self, case: &SwigluCase) -> Result<SwigluLaunch, Decline> {
-        SwigluLaunch::new(&self.hw, case.element, case.batch, &case.settings)
+        SwigluLaunch::new(
+            &self.hw,
+            case.element,
+            case.batch,
+            &case.settings,
+            case.lines,
+        )
     }
 }
 

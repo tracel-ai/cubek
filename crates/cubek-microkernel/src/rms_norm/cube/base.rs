@@ -1,48 +1,96 @@
+use super::CubeRmsNormMicrokernelSettings;
+use super::microkernel::cube_rms_norm_microkernel;
+use crate::rms_norm::held_row::HeldRowShape;
 use crate::rms_norm::plane::PlaneRmsNormMicrokernel;
 use crate::rms_norm::{RmsNormOperand, RmsNormWorkItem};
+use crate::row_store::CubeStage;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
+use cubecl::tile::{Region, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 
-/// A row owned by one cube: its planes each run the plane microkernel over a run of the row, and
-/// the planes' sums meet in shared memory, one slot a plane, which every unit then reads.
+/// A row owned by one cube: its planes each hold a run of the row as the plane microkernel does,
+/// and the planes' sums meet in shared memory, one slot a plane, which every unit then reads.
 ///
 /// What a row too long for one plane's registers, or too few rows to fill the device a plane at a
 /// time, wants: a decode step's single row of the model's width. It runs where its plane
 /// microkernel does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// # Assumptions
+///
+/// - Its cube holds [`planes`](Self::planes) planes along `y`, each [`lanes`](Self::lanes) wide.
+///
+/// # Guarantees
+///
+/// - Its planes split the row into equal runs of whole lines at its work item's width, under a
+///   packed store whole blocks, and it runs at every narrower width that divides a run, as its
+///   plane microkernel does.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRmsNormMicrokernel {
-    /// What each plane runs, over its run of the row.
-    pub plane: PlaneRmsNormMicrokernel,
-    /// Planes splitting the row: the settings' target snapped to a count that divides the row's
-    /// lines at the width the operands bind at and leaves every lane a line.
-    pub planes: usize,
-}
-
-/// How many planes a row is split between.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeRmsNormMicrokernelSettings {
-    /// A target, not a demand ([`CubeRmsNormMicrokernel::planes`]).
-    pub planes: NonZeroUsize,
-}
-
-impl CubeRmsNormMicrokernelSettings {
-    pub const DEFAULT: Self = Self {
-        planes: NonZeroUsize::new(4).unwrap(),
-    };
-}
-
-impl core::fmt::Display for CubeRmsNormMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "planes={}", self.planes)
-    }
+    #[cube(comptime)]
+    plane: PlaneRmsNormMicrokernel,
+    #[cube(comptime)]
+    planes: usize,
 }
 
 impl CubeRmsNormMicrokernel {
+    /// Planes splitting the row.
+    pub fn planes(&self) -> usize {
+        self.planes
+    }
+
+    /// Units of each plane.
+    pub fn lanes(&self) -> usize {
+        self.plane.lanes()
+    }
+
+    /// Elements of the row each plane holds.
+    pub fn run(&self) -> usize {
+        self.plane.run()
+    }
+
     /// Bytes of shared memory the planes' sums meet in: one `f32` a plane.
     pub fn shared_memory(&self) -> usize {
         self.planes * size_of::<f32>()
+    }
+}
+
+#[cube]
+impl CubeRmsNormMicrokernel {
+    /// `out = input / sqrt(mean(input²) + epsilon) · weight` over the cube's row: `input` and
+    /// `weight` windowed to it, `out` the cube's window of the output, which its planes write
+    /// their runs through, straight or staged and encoded as `stage` says, its lines `N` elements
+    /// of `E` wide. `cube` is the cube's Region, which it walks plane by plane.
+    ///
+    /// The Scope Instance is one cube: every unit reads its lines of `input` and `weight`, the
+    /// first lane of each plane writes the plane's slot of shared memory, and every unit reads
+    /// every slot. Its barriers span the cube: two a row, and one more under an encoded stage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm<E: Float, N: Size>(
+        &self,
+        cube: &Region,
+        input: &Tile,
+        weight: &Tile,
+        out: &Tile,
+        epsilon: f32,
+        #[comptime] stage: CubeStage,
+    ) {
+        cube_rms_norm_microkernel::<E, N>(
+            cube,
+            input,
+            weight,
+            out,
+            epsilon,
+            comptime!(HeldRowShape {
+                elements: self.plane.run(),
+                units: self.plane.lanes()
+            }),
+            self.planes,
+            comptime!(self.plane.dim()),
+            stage,
+        )
     }
 }
 
@@ -59,7 +107,8 @@ impl Microkernel for CubeRmsNormMicrokernel {
     type Operand = RmsNormOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the cube runs where its plane microkernel does: a plane width the device commits to, and a run its lanes hold";
+    const DECLINE: &'static str = "the cube runs where its plane microkernel does: a plane width \
+         the device commits to, and a run its lanes hold";
 
     /// Planes a row, its one knob: four, two, eight and sixteen, each snapped to what divides the
     /// row and leaves every lane a line.
@@ -67,11 +116,12 @@ impl Microkernel for CubeRmsNormMicrokernel {
         [4, 2, 8, 16]
             .map(|planes| Self::Settings {
                 planes: NonZeroUsize::new(planes).unwrap(),
+                ..Self::Settings::DEFAULT
             })
             .into()
     }
 
-    /// The most planes up to the target that divide the row's lines at the bound width, leave
+    /// The most planes up to the target that divide the row's lines at the item's width, leave
     /// every lane at least one, and fit a cube, each running the plane microkernel over its run,
     /// where the device runs that. Under a packed store each run is whole blocks; the cube encodes
     /// its whole row at once, so a run need not be whole words of scales.
@@ -80,7 +130,8 @@ impl Microkernel for CubeRmsNormMicrokernel {
         item: &RmsNormWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let (width, lines) = (item.width(hw), item.lines(hw));
+        let (width, lines) = (item.width, item.lines());
+        let max_units = hw.properties.hardware.max_units_per_cube as usize;
         let lanes = hw.plane_dim().ok().map(|lanes| lanes as usize);
         lanes
             .and_then(|lanes| {
@@ -88,15 +139,15 @@ impl Microkernel for CubeRmsNormMicrokernel {
                     .planes
                     .get()
                     .min((lines / lanes).max(1))
-                    .min((hw.properties.hardware.max_units_per_cube as usize / lanes).max(1));
+                    .min((max_units / lanes).max(1));
                 // A plane's run of a packed store's stage is whole blocks, which the stage states
                 // the row in.
                 let planes = (1..=ceiling).rev().find(|&planes| {
                     lines.is_multiple_of(planes)
                         && item.store.holds_owner_run(lines / planes * width)
                 })?;
-                let run = lines / planes * width;
-                PlaneRmsNormMicrokernel::new(hw, item, run).map(|plane| Self { plane, planes })
+                PlaneRmsNormMicrokernel::over_run(lanes, lines / planes * width, item)
+                    .map(|plane| Self { plane, planes })
             })
             .into_iter()
     }

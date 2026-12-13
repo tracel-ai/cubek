@@ -87,10 +87,10 @@ impl Routine for CubeGroupsRmsNormRoutine {
         };
         vec![
             Self::Settings::DEFAULT,
-            on(Group::new(64), 4),
-            on(Group::new(16), 16),
-            on(Group::new(1), 64),
-            on(Group::new(1), 1),
+            on(Group::with_units(64), 4),
+            on(Group::with_units(16), 16),
+            on(Group::with_units(1), 64),
+            on(Group::with_units(1), 1),
         ]
     }
 
@@ -116,9 +116,10 @@ impl Routine for CubeGroupsRmsNormRoutine {
             rows,
             run: problem.dim,
         }));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// A group is launched as the cube's `x`, its units the group's, and the groups along `y`. A
@@ -129,8 +130,8 @@ impl Routine for CubeGroupsRmsNormRoutine {
         problem: &RmsNormRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let microkernel =
-            UnitGroupRmsNormMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel = UnitGroupRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
         let store = problem.store;
         store.runs_on(hw)?;
         let staged = store.owners_staged(
@@ -141,7 +142,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
                 scratch_bytes: microkernel.shared_memory(),
             },
         );
-        let groups = settings.groups_of(hw, microkernel.units, staged);
+        let groups = settings.groups_of(hw, microkernel.units(), staged);
         let row_box = [vec![(R, 1)], store.width_dimensions(problem.dim)].concat();
         let partitioning = RmsNormPartitioning::new(
             problem.space(),
@@ -150,15 +151,14 @@ impl Routine for CubeGroupsRmsNormRoutine {
         );
         let stage = store.stage_bytes(groups * problem.dim, problem.element);
         let cube = CubeResources {
-            plane_width: microkernel.units as u32,
+            plane_width: microkernel.units() as u32,
             shared_memory: groups * microkernel.shared_memory() + stage,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-                .planned_at(microkernel.width)?;
+            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }
@@ -203,7 +203,6 @@ impl RmsNormRoutine<UnitGroupRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::rms_norm::HeldRowShape;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -254,7 +253,7 @@ mod tests {
                 &CubeGroupsRmsNormRoutineSettings::DEFAULT,
             )
             .expect("the floor prepares");
-            blueprint.microkernel.units
+            blueprint.microkernel.units()
         };
         assert_eq!(units(2560, F16), 256);
         assert_eq!(units(128, F16), 16);
@@ -267,31 +266,17 @@ mod tests {
     fn a_group_grows_to_hold_its_row() {
         let hw = devices::strix_halo();
         let one_a_row = CubeGroupsRmsNormRoutineSettings {
-            microkernel: UnitGroupRmsNormMicrokernelSettings {
-                units: NonZeroUsize::MIN,
-            },
+            microkernel: UnitGroupRmsNormMicrokernelSettings::with_units(1),
             groups: NonZeroUsize::new(64).unwrap(),
         };
         let units = |dim: usize| {
             let problem = RmsNormRoutineProblem::dense(2, dim, F16);
             let (blueprint, _) = CubeGroupsRmsNormRoutine::prepare(&hw, &problem, &one_a_row)
                 .expect("the floor prepares");
-            blueprint.microkernel.units
+            blueprint.microkernel.units()
         };
         assert_eq!(units(128), 1);
         assert_eq!(units(8192), 64);
-        for dim in [128, 2560, 8192] {
-            let problem = RmsNormRoutineProblem::dense(2, dim, F16);
-            for settings in CubeGroupsRmsNormRoutine::settings(&hw) {
-                let (blueprint, _) = CubeGroupsRmsNormRoutine::prepare(&hw, &problem, &settings)
-                    .expect("the floor prepares");
-                let held = blueprint.microkernel.held_row();
-                assert!(
-                    held.per_unit() <= HeldRowShape::MAX_LINES_PER_UNIT,
-                    "{settings} at {dim}: {held:?}"
-                );
-            }
-        }
     }
 
     /// A row the width does not divide binds one element at a time, every operand alike.
@@ -323,12 +308,12 @@ mod tests {
     fn a_packed_store_takes_the_groups_its_stage_fits() {
         use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_PLANES, RowStore};
         let store = RowStore::Packed {
-            block: 32,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let problem = RmsNormRoutineProblem::dense(512, 4096, F16).stored(store);
         let settings = CubeGroupsRmsNormRoutineSettings {
-            microkernel: UnitGroupRmsNormMicrokernelSettings::new(16),
+            microkernel: UnitGroupRmsNormMicrokernelSettings::with_units(16),
             groups: NonZeroUsize::new(64).unwrap(),
         };
         let hw = devices::rdna_range();

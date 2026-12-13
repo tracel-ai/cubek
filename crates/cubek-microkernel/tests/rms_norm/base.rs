@@ -1,8 +1,8 @@
 //! What every RMS norm microkernel computes alone: each row divided by its root mean square and
 //! scaled by the weight, `out = x / sqrt(mean(x²) + ε) · γ`.
 
-use crate::launch::RowBatch;
 use crate::launch::rms_norm::{RmsNormLaunch, RmsNormSettings};
+use crate::launch::{Lines, RowBatch};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -46,8 +46,9 @@ impl HostRmsNorm {
             .input
             .chunks(dim)
             .flat_map(|row| {
-                let mean = row.iter().map(|x| x * x).sum::<f32>() / dim as f32;
-                let factor = 1.0 / (mean + EPSILON).sqrt();
+                // In `f64`: an `f32` sum of a long row's squares drifts past the tolerance.
+                let mean = row.iter().map(|&x| f64::from(x * x)).sum::<f64>() / dim as f64;
+                let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
                 row.iter()
                     .zip(&self.weight)
                     .map(move |(x, w)| x * factor * w)
@@ -62,25 +63,31 @@ pub(crate) struct RmsNorm {
     pub hw: Hardware,
 }
 
-/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick.
+/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick, its operands
+/// bound as `lines` says.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RmsNormCase {
     pub element: ElemType,
     pub batch: RowBatch,
     pub settings: RmsNormSettings,
+    pub lines: Lines,
 }
 
 impl RmsNormCase {
-    /// Every shape in `f16` and `f32` at each of `settings`.
+    /// Every shape in `f16` and `f32` at each of `settings`, bound a value a line and as wide as
+    /// the microkernel admits.
     pub(crate) fn every_shape(settings: impl IntoIterator<Item = RmsNormSettings>) -> Vec<Self> {
         settings
             .into_iter()
             .flat_map(|settings| {
                 [F16, F32].into_iter().flat_map(move |element| {
-                    SHAPES.map(|(rows, dim)| Self {
-                        element,
-                        batch: RowBatch { rows, dim },
-                        settings,
+                    Lines::EVERY.into_iter().flat_map(move |lines| {
+                        SHAPES.map(|(rows, dim)| Self {
+                            element,
+                            batch: RowBatch { rows, dim },
+                            settings,
+                            lines,
+                        })
                     })
                 })
             })
@@ -93,7 +100,13 @@ impl RmsNorm {
     ///
     /// Why the device runs no RMS norm microkernel at `case`.
     fn launch_at(&self, case: &RmsNormCase) -> Result<RmsNormLaunch, Decline> {
-        RmsNormLaunch::new(&self.hw, case.element, case.batch, &case.settings)
+        RmsNormLaunch::new(
+            &self.hw,
+            case.element,
+            case.batch,
+            &case.settings,
+            case.lines,
+        )
     }
 }
 
