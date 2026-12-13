@@ -27,3 +27,6 @@ pub use routines::*;
 pub use tensors::*;
 pub use view::*;
 pub use workspace::*;
+
+#[cfg(test)]
+pub(crate) use routines::{Format, Preparer, ROWS, every_routine, machines, pairings, product};

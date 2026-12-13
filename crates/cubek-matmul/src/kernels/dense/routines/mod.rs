@@ -11,11 +11,12 @@ mod composition;
 #[cfg(test)]
 mod estimates;
 #[cfg(test)]
-mod packed_alignment;
-#[cfg(test)]
 mod tests;
 
 pub use cube::*;
 pub use hypercube::*;
 pub use plane::*;
 pub use unit::*;
+
+#[cfg(test)]
+pub(crate) use composition::{Format, Preparer, ROWS, every_routine, machines, pairings, product};
