@@ -14,7 +14,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// - Each unit's block of `out` holds `a · b`, whatever it held.
 #[cube]
 pub fn plane_window_microkernel(
-    plane: Region,
+    plane: &Region,
     a: &Tile,
     b: &Tile,
     out: &Tile,

@@ -78,7 +78,7 @@ pub fn plane_bounded_window_microkernel<EO: Float>(
         inside = inside && plane.origin(dimension) < *extents.index(i);
     }
     if inside {
-        microkernel.runtime().matmul(plane.clone(), input, rhs, out);
+        microkernel.runtime().matmul(plane, input, rhs, out);
     }
     wait_for_plane(comptime!(bias.is_some()));
     plane_bias_add_inside::<EO>(bias, out, plane, inside);

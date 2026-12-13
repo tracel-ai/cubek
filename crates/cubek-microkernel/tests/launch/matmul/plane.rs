@@ -444,6 +444,6 @@ fn plane_window_kernel<EA: Numeric, E: Numeric>(
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        microkernel.runtime().matmul(plane, &a, &b, &c);
+        microkernel.runtime().matmul(&plane, &a, &b, &c);
     }
 }
