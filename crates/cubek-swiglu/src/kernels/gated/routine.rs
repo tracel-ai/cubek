@@ -796,20 +796,31 @@ mod tests {
     fn a_product_past_32_bits_is_declined_whatever_the_sink() {
         let f16 = ElemType::Float(FloatKind::F16);
         let (rows, n_half) = (1 << 16, 1 << 15);
-        let problem = GatedProductProblem {
-            product: MatmulRoutineProblem::dense(rows, 2 * n_half, 256, f16)
-                .in_roles(ColumnRoles::Pairs),
-            half_alignment: ElemAlignment::dense_rows(n_half),
-            half_start_bytes: 0,
-            sink: GatedSink::Swiglu,
-        };
+        let sinks = [
+            GatedSink::Swiglu,
+            GatedSink::SwigluAmax,
+            GatedSink::SwigluNvfp4Rows,
+            GatedSink::SwigluNvfp4TileOrder {
+                tile_k: 128,
+                tile_rows: 16,
+            },
+        ];
         let hw = devices::rtx_pro_6000();
         let settings = CubeStagedGatedProductRoutine::settings(&hw);
         assert!(!settings.is_empty());
-        for setting in settings {
-            let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &setting)
-                .expect_err("2^16 rows by 2 roles of 2^15 columns count past u32");
-            assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{setting}");
+        for sink in sinks {
+            let problem = GatedProductProblem {
+                product: MatmulRoutineProblem::dense(rows, 2 * n_half, 256, f16)
+                    .in_roles(ColumnRoles::Pairs),
+                half_alignment: ElemAlignment::dense_rows(n_half),
+                half_start_bytes: 0,
+                sink,
+            };
+            for setting in &settings {
+                let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting)
+                    .expect_err("2^16 rows by 2 roles of 2^15 columns count past u32");
+                assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{sink:?} {setting}");
+            }
         }
     }
 
