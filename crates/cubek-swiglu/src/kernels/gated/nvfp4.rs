@@ -319,7 +319,8 @@ pub struct GatedQuantizedOutput {
     pub out_scales_len: usize,
     pub out_global_scale: Handle,
     pub bound: Handle,
-    pub bound_elem: ElemType,
+    /// The float `bound` holds one element of, which the launch binds it at.
+    pub bound_elem: BoundElement,
     pub layout: Nvfp4LayoutSpec,
 }
 
@@ -329,12 +330,10 @@ impl GatedQuantizedOutput {
     ///
     /// # Errors
     ///
-    /// [`GATED_NVFP4_BUFFER_MISSTATED`] if any buffer is misaligned, undersized, or uses an
-    /// unsupported `bound_elem`.
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] if any buffer is misaligned or undersized.
     pub fn validate_handles(&self) -> Result<(), Decline> {
         let word_bytes = core::mem::size_of::<u32>() as u64;
-        let bound = BoundElement::try_from(self.bound_elem)?;
-        let bound_bytes = ElemType::from(bound).size() as u64;
+        let bound_bytes = ElemType::from(self.bound_elem).size() as u64;
         let min_words = self
             .layout
             .min_words()
@@ -555,7 +554,7 @@ mod tests {
             out_scales_len: layout.min_scale_words().unwrap(),
             out_global_scale: client.empty(4),
             bound: client.empty(4),
-            bound_elem: ElemType::Float(FloatKind::F32),
+            bound_elem: BoundElement::F32,
             layout,
         }
     }
@@ -591,13 +590,19 @@ mod tests {
         );
     }
 
+    /// The bound's buffer holds one element of the float it is stated in: two bytes hold an
+    /// `f16` or a `bf16`, and not an `f32`.
     #[test]
-    fn validate_handles_rejects_non_float_bound_elem() {
-        let mut bad_bound = dummy_output();
-        bad_bound.bound_elem = ElemType::UInt(cubecl::ir::UIntKind::U32);
-        assert_eq!(
-            bad_bound.validate_handles(),
-            Err(GATED_NVFP4_BUFFER_MISSTATED)
-        );
+    fn validate_handles_sizes_the_bound_by_its_element() {
+        let client = cubecl::test_device().client();
+        let accepted = [BoundElement::F32, BoundElement::F16, BoundElement::Bf16].map(|bound| {
+            let output = GatedQuantizedOutput {
+                bound: client.empty(2),
+                bound_elem: bound,
+                ..dummy_output()
+            };
+            output.validate_handles().is_ok()
+        });
+        assert_eq!(accepted, [false, true, true]);
     }
 }

@@ -285,7 +285,9 @@ impl GatedProductCall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{GATED_NVFP4_LAYOUT_UNSERVED, GATED_SCHEME_UNSERVED, Nvfp4LayoutSpec};
+    use crate::kernels::{
+        BoundElement, GATED_NVFP4_LAYOUT_UNSERVED, GATED_SCHEME_UNSERVED, Nvfp4LayoutSpec,
+    };
     use cubecl::ir::IntKind;
     use cubecl::quant::scheme::QuantScheme;
     use cubecl::zspace::{Shape, Strides};
@@ -440,7 +442,7 @@ mod tests {
             out_scales_len: scales,
             out_global_scale: client.empty(4),
             bound: client.empty(4),
-            bound_elem: ElemType::Float(FloatKind::F32),
+            bound_elem: BoundElement::F32,
             layout,
         })
     }

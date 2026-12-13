@@ -3,9 +3,9 @@
 use crate::kernels::{
     GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
     GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
-    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_SCHEME_UNSERVED, GatedNvfp4SinkOutput, GatedOutput,
-    GatedOutputFormat, GatedProductCall, GatedProductProblem, GatedQuantizedLayout, GatedSink,
-    GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand,
+    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_SCHEME_UNSERVED, GatedOutput, GatedOutputFormat,
+    GatedProductCall, GatedProductProblem, GatedQuantizedLayout, GatedSink, GatedSwigluDestination,
+    GatedSwigluOperand, GatedSwigluSinkOperand,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
@@ -140,12 +140,6 @@ impl CubeStagedGatedProductRoutine {
             return Result::broken(GATED_CALL_PREPARED);
         }
         let tensors = call.served_tensors().or_broken(GATED_CALL_PREPARED)?;
-        let nvfp4_output = match &call.output {
-            GatedOutput::Quantized(quantized) => {
-                Some(GatedNvfp4SinkOutput::try_from(quantized.clone())?)
-            }
-            GatedOutput::Half { .. } => None,
-        };
         let sink_microkernel = blueprint.sink;
         let box_rows = blueprint.product.cube_box_row_count();
         let box_cols = blueprint.product.cube_box_col_count();
@@ -160,29 +154,24 @@ impl CubeStagedGatedProductRoutine {
         blueprint
             .product
             .dispatch::<GatedSwigluDestination>(&tensors, |region| {
-                let sink = match (&call.output, sink_microkernel, nvfp4_output) {
+                let sink = match (&call.output, sink_microkernel) {
+                    (GatedOutput::Half { amax, .. }, GatedSinkMicrokernel::Half(microkernel)) => {
+                        half_sink_operand(
+                            region
+                                .half
+                                .expect("GatedOutput::Half binds the half tensor"),
+                            amax.as_ref(),
+                            microkernel,
+                        )
+                    }
                     (
-                        GatedOutput::Half { amax, .. },
-                        GatedSinkMicrokernel::Half(microkernel),
-                        _,
-                    ) => half_sink_operand(
-                        region
-                            .half
-                            .expect("GatedOutput::Half binds the half tensor"),
-                        amax.as_ref(),
-                        microkernel,
-                    ),
-                    (
-                        GatedOutput::Quantized(_),
+                        GatedOutput::Quantized(quantized),
                         GatedSinkMicrokernel::Nvfp4(microkernel),
-                        Some(output),
                     ) => GatedSwigluSinkOperand::Nvfp4 {
-                        output,
+                        output: quantized.clone(),
                         microkernel,
                     },
-                    _ => unreachable!(
-                        "sink_matches was checked and the NVFP4 sink output built above"
-                    ),
+                    _ => unreachable!("sink_matches was checked above"),
                 };
                 GatedSwigluOperand {
                     sink,
@@ -493,7 +482,9 @@ fn output_run_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{GATED_QUANTIZED_AMAX_UNSERVED, GateActivation, GatedEpilogue};
+    use crate::kernels::{
+        BoundElement, GATED_QUANTIZED_AMAX_UNSERVED, GateActivation, GatedEpilogue,
+    };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_matmul::kernels::MatmulRoutineProblem;
     use cubek_std::devices;
@@ -1088,7 +1079,7 @@ mod tests {
                 out_scales_len: scales,
                 out_global_scale: client.empty(4),
                 bound: client.empty(4),
-                bound_elem: ElemType::Float(FloatKind::F32),
+                bound_elem: BoundElement::F32,
                 layout,
             }),
         };
