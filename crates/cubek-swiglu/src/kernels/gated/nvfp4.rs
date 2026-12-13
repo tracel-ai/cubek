@@ -44,9 +44,9 @@ pub const GATED_NVFP4_PLANE_WIDTH_UNALIGNED: Decline = Decline::Unserved {
 };
 
 /// Declined when an NVFP4 output or calibration-bound buffer is misaligned or too small for the
-/// declared layout.
+/// declared layout, or when the bound is stated in an element other than `f32`, `f16` or `bf16`.
 pub const GATED_NVFP4_BUFFER_MISSTATED: Decline = Decline::Broken {
-    condition: "NVFP4 output and bound buffers must be aligned and hold enough usable bytes for the declared layout",
+    condition: "NVFP4 output and bound buffers must be aligned and hold enough usable bytes for the declared layout, and the bound must be stated in f32, f16 or bf16",
     cause: None,
 };
 
