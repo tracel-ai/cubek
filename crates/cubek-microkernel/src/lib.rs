@@ -36,7 +36,9 @@
 //! [`TopValuesReduceCarrierFamily`](reduce::TopValuesReduceCarrierFamily)). A zeroing's is
 //! [`UnitDirectZeroMicrokernel`](zero::unit::UnitDirectZeroMicrokernel). Gated SwiGLU's cube
 //! microkernels are [`CubeRegionSwigluMicrokernel`](swiglu::cube::CubeRegionSwigluMicrokernel)
-//! and [`CubeRegionSwigluNvfp4Microkernel`](swiglu::cube::CubeRegionSwigluNvfp4Microkernel).
+//! and [`CubeRegionSwigluNvfp4Microkernel`](swiglu::cube::CubeRegionSwigluNvfp4Microkernel), the
+//! second quantizing to what [`Nvfp4Packing`](swiglu::cube::Nvfp4Packing) reads from the NVFP4
+//! scheme.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
