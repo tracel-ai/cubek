@@ -1,7 +1,7 @@
 //! What tells two gated products apart for a caller that measures the routines
 //! ([`GatedProductKey`]).
 
-use crate::kernels::GatedQuantizedLayout;
+use crate::kernels::{GateActivation, GatedEpilogue, GatedQuantizedLayout};
 use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, AutotuneKey};
@@ -44,13 +44,23 @@ pub enum GatedSink {
     SwigluNvfp4TileOrder { tile_k: usize, tile_rows: usize },
 }
 
-impl GatedSink {
-    /// Whether this sink writes packed NVFP4 directly without an intermediate float `half`.
-    pub fn is_nvfp4(self) -> bool {
-        matches!(
-            self,
-            Self::SwigluNvfp4Rows | Self::SwigluNvfp4TileOrder { .. }
-        )
+/// The sink an epilogue drains into: the one its problem's key names and its blueprint's mode.
+///
+/// The conversion is fallible, never total: an output quantized under a scheme no sink packs, or
+/// a quantized output that also records `amax`, has no sink. Mapping either onto an existing sink
+/// would give two different calls one key, and a race's cache entry for one would answer the
+/// other.
+impl TryFrom<&GatedEpilogue> for GatedSink {
+    type Error = Decline;
+
+    /// # Errors
+    ///
+    /// [`GATED_SCHEME_UNSERVED`] where the output is quantized under a scheme other than NVFP4;
+    /// then [`GATED_QUANTIZED_AMAX_UNSERVED`] where a quantized output also records `amax`.
+    fn try_from(epilogue: &GatedEpilogue) -> Result<Self, Decline> {
+        match epilogue.activation {
+            GateActivation::Silu => Self::of_silu_gate(epilogue.amax, epilogue.output.quantized()),
+        }
     }
 }
 
@@ -100,6 +110,8 @@ impl GatedSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::GatedOutputFormat;
+    use cubecl::tile::layout::ElemAlignment;
     use cubek_std::layout::tile_order;
 
     const TILE_ORDER: GatedQuantizedLayout = GatedQuantizedLayout::TileOrder {
@@ -107,29 +119,50 @@ mod tests {
         tile_rows: 16,
     };
 
-    /// A float output drains into the sink that records `amax` or not, and an NVFP4 output into
-    /// the sink of its layout.
+    fn epilogue(amax: bool, output: GatedOutputFormat) -> GatedEpilogue {
+        GatedEpilogue {
+            activation: GateActivation::Silu,
+            amax,
+            output,
+        }
+    }
+
+    fn float(alignment: ElemAlignment, start_bytes: u64) -> GatedOutputFormat {
+        GatedOutputFormat::Float {
+            alignment,
+            start_bytes,
+        }
+    }
+
+    fn quantized(scheme: QuantScheme, layout: GatedQuantizedLayout) -> GatedOutputFormat {
+        GatedOutputFormat::Quantized { scheme, layout }
+    }
+
+    /// A float output drains into the sink that records `amax` or not, wherever its half lies,
+    /// and an NVFP4 output into the sink of its layout.
     #[test]
-    fn a_silu_gate_drains_into_the_sink_of_its_amax_and_its_layout() {
+    fn an_epilogue_drains_into_the_sink_of_its_amax_and_its_layout() {
         let nvfp4 = QuantScheme::nvfp4();
-        for (amax, quantized, sink) in [
-            (false, None, GatedSink::Swiglu),
-            (true, None, GatedSink::SwigluAmax),
+        let dense = float(ElemAlignment::dense_rows(96), 0);
+        let offset = float(ElemAlignment::ONE, 2);
+        for (epilogue, sink) in [
+            (epilogue(false, dense), GatedSink::Swiglu),
+            (epilogue(false, offset), GatedSink::Swiglu),
+            (epilogue(true, dense), GatedSink::SwigluAmax),
+            (epilogue(true, offset), GatedSink::SwigluAmax),
             (
-                false,
-                Some((&nvfp4, GatedQuantizedLayout::Rows)),
+                epilogue(false, quantized(nvfp4, GatedQuantizedLayout::Rows)),
                 GatedSink::SwigluNvfp4Rows,
             ),
             (
-                false,
-                Some((&nvfp4, TILE_ORDER)),
+                epilogue(false, quantized(nvfp4, TILE_ORDER)),
                 GatedSink::SwigluNvfp4TileOrder {
                     tile_k: 128,
                     tile_rows: 16,
                 },
             ),
         ] {
-            assert_eq!(GatedSink::of_silu_gate(amax, quantized), Ok(sink));
+            assert_eq!(GatedSink::try_from(&epilogue), Ok(sink), "{epilogue:?}");
         }
     }
 
@@ -147,10 +180,11 @@ mod tests {
                 (true, GatedQuantizedLayout::Rows),
                 (false, TILE_ORDER),
             ] {
+                let epilogue = epilogue(amax, quantized(scheme, layout));
                 assert_eq!(
-                    GatedSink::of_silu_gate(amax, Some((&scheme, layout))),
+                    GatedSink::try_from(&epilogue),
                     Err(GATED_SCHEME_UNSERVED),
-                    "{scheme:?} {amax} {layout:?}"
+                    "{epilogue:?}"
                 );
             }
         }
@@ -159,12 +193,12 @@ mod tests {
     /// An NVFP4 output that also records `amax` drains into no sink.
     #[test]
     fn a_quantized_output_that_records_amax_drains_into_no_sink() {
-        let nvfp4 = QuantScheme::nvfp4();
         for layout in [GatedQuantizedLayout::Rows, TILE_ORDER] {
+            let epilogue = epilogue(true, quantized(QuantScheme::nvfp4(), layout));
             assert_eq!(
-                GatedSink::of_silu_gate(true, Some((&nvfp4, layout))),
+                GatedSink::try_from(&epilogue),
                 Err(GATED_QUANTIZED_AMAX_UNSERVED),
-                "{layout:?}"
+                "{epilogue:?}"
             );
         }
     }

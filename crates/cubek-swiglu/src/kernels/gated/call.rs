@@ -1,6 +1,9 @@
 //! One gated product as its launches read it ([`GatedProductCall`]).
 
-use crate::kernels::{GatedProductKey, GatedProductProblem, GatedQuantizedOutput, GatedSink};
+use crate::kernels::{
+    GateActivation, GatedEpilogue, GatedOutputFormat, GatedProductKey, GatedProductProblem,
+    GatedQuantizedOutput, GatedSink,
+};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::std::tensor::TensorHandle;
@@ -175,15 +178,23 @@ impl GatedProductCall {
     /// As [`tensors`](Self::tensors).
     pub fn problem(&self) -> Result<GatedProductProblem, Decline> {
         let product = self.tensors()?.problem();
-        let (half_alignment, half_start_bytes) = match &self.output {
-            GatedOutput::Half { half, .. } => Self::half_alignment(half),
-            GatedOutput::Quantized(_) => (ElemAlignment::dense_rows(1), 0),
+        let (amax, output) = match &self.output {
+            GatedOutput::Half { half, amax } => (amax.is_some(), Self::float_format(half)),
+            GatedOutput::Quantized(quantized) => (
+                false,
+                GatedOutputFormat::Quantized {
+                    scheme: quantized.scheme,
+                    layout: quantized.layout.to_quantized_layout(),
+                },
+            ),
         };
         Ok(GatedProductProblem {
             product,
-            half_alignment,
-            half_start_bytes,
-            sink: self.sink()?,
+            epilogue: GatedEpilogue {
+                activation: GateActivation::Silu,
+                amax,
+                output,
+            },
         })
     }
 }
@@ -246,9 +257,12 @@ impl GatedProductCall {
         Ok(tensors)
     }
 
-    fn half_alignment(half: &TensorHandle) -> (ElemAlignment, u64) {
+    fn float_format(half: &TensorHandle) -> GatedOutputFormat {
         let half = PlainTensor::from_handle(half.clone());
-        (half.elem_alignment(), half.start_bytes())
+        GatedOutputFormat::Float {
+            alignment: half.elem_alignment(),
+            start_bytes: half.start_bytes(),
+        }
     }
 
     fn validate_amax_handle(amax: &TensorHandle) -> Result<(), Decline> {

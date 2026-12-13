@@ -3,14 +3,16 @@
 use crate::kernels::{
     GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
     GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
-    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GatedNvfp4SinkOutput, GatedOutput, GatedProductCall,
-    GatedProductProblem, GatedSink, GatedSwigluDestination, GatedSwigluOperand,
-    GatedSwigluSinkOperand,
+    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_SCHEME_UNSERVED, GatedNvfp4SinkOutput, GatedOutput,
+    GatedOutputFormat, GatedProductCall, GatedProductProblem, GatedQuantizedLayout, GatedSink,
+    GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
 use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
+use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubek_matmul::kernels::{
     CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
@@ -35,15 +37,16 @@ pub const GATED_PRODUCT_PAST_32_BITS: Decline = Decline::Unserved {
     why: "the gated product indexes its rows by every role's columns in u32, and this product holds more",
 };
 
-/// Declined when `GatedSink::SwigluAmax` is requested on a device without shared/global `Atomic<u32>` max.
+/// Declined when a float output records `amax` on a device without shared/global `Atomic<u32>`
+/// max.
 const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
     why: "fused SwiGLU amax requires shared and global u32 atomic max",
 };
 
 /// `silu(lhs · gate) ⊙ (lhs · up)` in one launch: the TMA-stored staged matmul over a weight in
 /// pairs, each cube's box, every role of its columns, drained whole into shared memory and gated
-/// there into either a float half (optionally recording `amax` under `GatedSink::SwigluAmax`) or
-/// packed NVFP4 buffers directly in registers (`GatedSink::SwigluNvfp4*`).
+/// there into either a float half (optionally recording `amax`) or, quantized under NVFP4
+/// directly in registers, packed words and block scales.
 ///
 /// # Assumptions
 ///
@@ -196,34 +199,54 @@ impl CubeStagedGatedProductRoutine {
 impl CubeStagedGatedProductRoutine {
     /// Region specification passed into [`MatmulRegion::prepare`] so output alignment and any
     /// extra shared memory for `amax` are validated during preparation with zero post-prepare
-    /// mutation.
+    /// mutation. A quantized output binds no half, and states the narrowest width.
     fn region_spec(problem: &GatedProductProblem) -> MatmulRegionSpec {
-        MatmulRegionSpec {
-            output_alignment: problem.half_alignment,
-            output_start_bytes: problem.half_start_bytes,
-            extra_shared_memory_bytes: match problem.sink {
-                GatedSink::Swiglu
-                | GatedSink::SwigluNvfp4Rows
-                | GatedSink::SwigluNvfp4TileOrder { .. } => 0,
-                GatedSink::SwigluAmax => CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES,
+        match problem.epilogue.output {
+            GatedOutputFormat::Float {
+                alignment,
+                start_bytes,
+            } => MatmulRegionSpec {
+                output_alignment: alignment,
+                output_start_bytes: start_bytes,
+                extra_shared_memory_bytes: match problem.epilogue.amax {
+                    false => 0,
+                    true => CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES,
+                },
+            },
+            GatedOutputFormat::Quantized { .. } => MatmulRegionSpec {
+                output_alignment: ElemAlignment::ONE,
+                output_start_bytes: 0,
+                extra_shared_memory_bytes: 0,
             },
         }
     }
 
-    /// Checks hardware and layout prerequisites for `problem.sink` before preparing the matmul.
-    fn check_sink_support(hw: &Hardware, problem: &GatedProductProblem) -> Result<(), Decline> {
+    /// The sink `problem` drains into, where the device and the problem serve it before the
+    /// matmul is prepared: the product's size first, whatever the epilogue, then the epilogue's
+    /// own causes, then what its output asks of the device and of the product's layout.
+    fn check_sink_support(
+        hw: &Hardware,
+        problem: &GatedProductProblem,
+    ) -> Result<GatedSink, Decline> {
         let rows = problem.product.stated_rows;
         let cols = problem.product.n;
         let roles = problem.product.roles.count();
         if !virtual_product_fits_u32(rows, roles, cols) {
             return Err(GATED_PRODUCT_PAST_32_BITS);
         }
-        match problem.sink {
-            GatedSink::Swiglu => Ok(()),
-            GatedSink::SwigluAmax => Self::check_amax_support(hw),
-            GatedSink::SwigluNvfp4Rows => Self::check_nvfp4_support(hw, problem, None),
-            GatedSink::SwigluNvfp4TileOrder { tile_k, tile_rows } => {
-                Self::check_nvfp4_support(hw, problem, Some((tile_k, tile_rows)))
+        let sink = GatedSink::try_from(&problem.epilogue)?;
+        Self::check_output_support(hw, problem)?;
+        Ok(sink)
+    }
+
+    fn check_output_support(hw: &Hardware, problem: &GatedProductProblem) -> Result<(), Decline> {
+        match problem.epilogue.output {
+            GatedOutputFormat::Float { .. } => match problem.epilogue.amax {
+                false => Ok(()),
+                true => Self::check_amax_support(hw),
+            },
+            GatedOutputFormat::Quantized { scheme, layout } => {
+                Self::check_nvfp4_support(hw, problem, &scheme, layout)
             }
         }
     }
@@ -236,7 +259,8 @@ impl CubeStagedGatedProductRoutine {
     fn check_nvfp4_support(
         hw: &Hardware,
         problem: &GatedProductProblem,
-        tile: Option<(usize, usize)>,
+        scheme: &QuantScheme,
+        layout: GatedQuantizedLayout,
     ) -> Result<(), Decline> {
         let valid_out = matches!(
             problem.product.elements.out,
@@ -263,30 +287,32 @@ impl CubeStagedGatedProductRoutine {
             return Err(GATED_NVFP4_NEEDS_E4M3_CONVERSION);
         }
         let n_half = problem.product.n;
-        let packing = Nvfp4Packing::nvfp4();
+        let packing = Nvfp4Packing::try_from_scheme(scheme).ok_or(GATED_SCHEME_UNSERVED)?;
         if n_half == 0 || !n_half.is_multiple_of(packing.group_value_count()) {
             return Err(GATED_NVFP4_LAYOUT_UNSERVED);
         }
-        let Some((tile_k, tile_rows)) = tile else {
-            return Ok(());
-        };
-        super::nvfp4::validate_tile_order_dims(
-            problem.product.stated_rows,
-            n_half,
-            tile_k,
-            tile_rows,
-        )
+        match layout {
+            GatedQuantizedLayout::Rows => Ok(()),
+            GatedQuantizedLayout::TileOrder { tile_k, tile_rows } => {
+                super::nvfp4::validate_tile_order_dims(
+                    problem.product.stated_rows,
+                    n_half,
+                    tile_k,
+                    tile_rows,
+                )
+            }
+        }
     }
 
     fn check_nvfp4_prepared(
-        sink: GatedSink,
+        output: &GatedOutputFormat,
         box_n_role: usize,
         grid: &Grid,
     ) -> Result<(), Decline> {
-        if !sink.is_nvfp4() {
+        let GatedOutputFormat::Quantized { scheme, .. } = output else {
             return Ok(());
-        }
-        let packing = Nvfp4Packing::nvfp4();
+        };
+        let packing = Nvfp4Packing::try_from_scheme(scheme).ok_or(GATED_SCHEME_UNSERVED)?;
         if !box_n_role.is_multiple_of(packing.group_value_count()) {
             return Err(GATED_NVFP4_BOX_N_UNALIGNED);
         }
@@ -352,27 +378,35 @@ impl Routine for CubeStagedGatedProductRoutine {
 
     /// Prepares the region-handoff matmul with the output alignment and any `amax` shared-memory
     /// reservation validated upfront inside [`MatmulRegion::prepare`], and prepares the sink
-    /// microkernel for `problem.sink`.
+    /// microkernel for the problem's output.
     fn prepare(
         hw: &Hardware,
         problem: &GatedProductProblem,
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
-        Self::check_sink_support(hw, problem)?;
+        let mode = Self::check_sink_support(hw, problem)?;
         let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings.product));
         let prepared = region.prepare(hw, &problem.product, Self::region_spec(problem))?;
         let grid = prepared.grid().clone();
-        Self::check_nvfp4_prepared(problem.sink, prepared.cube_box_col_count(), &grid)?;
+        Self::check_nvfp4_prepared(
+            &problem.epilogue.output,
+            prepared.cube_box_col_count(),
+            &grid,
+        )?;
         let element = problem.product.elements.out;
-        let sink = match problem.sink.is_nvfp4() {
-            true => GatedSinkMicrokernel::Nvfp4(CubeRegionSwigluNvfp4Microkernel::new(element)),
-            false => GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element)),
+        let sink = match problem.epilogue.output {
+            GatedOutputFormat::Float { .. } => {
+                GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element))
+            }
+            GatedOutputFormat::Quantized { .. } => {
+                GatedSinkMicrokernel::Nvfp4(CubeRegionSwigluNvfp4Microkernel::new(element))
+            }
         };
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
                 product: prepared,
                 sink,
-                mode: problem.sink,
+                mode,
             },
             grid,
         ))
@@ -380,7 +414,8 @@ impl Routine for CubeStagedGatedProductRoutine {
 
     /// The matmul's estimate, which counts a cube's box over one role's columns, restated over
     /// every role a cube computes and reads the weight's columns of; its write the half's (or
-    /// packed NVFP4 bytes under NVFP4 sinks).
+    /// the packed NVFP4 bytes of a quantized output). A quantized output under a scheme no
+    /// setting serves, which `prepare` declines, leaves the matmul's estimate as it is.
     fn estimate(
         problem: &GatedProductProblem,
         blueprint: &CubeStagedGatedProductRoutineBlueprint,
@@ -403,12 +438,15 @@ impl Routine for CubeStagedGatedProductRoutine {
         let roles = problem.product.roles.count();
         let rows = blueprint.product.cube_box_row_count() as u64;
         let columns = blueprint.product.cube_box_col_count();
+        let element = problem.product.elements.out;
+        let Some(run_bytes) = output_run_bytes(&problem.epilogue.output, columns, element) else {
+            return;
+        };
         staging.operations *= roles as f64;
         // The matmul's reads are the lhs's, then the rhs's.
         if let [_, rhs] = staging.reads.as_mut_slice() {
             rhs.bytes *= roles as u64;
         }
-        let run_bytes = output_run_bytes(problem.sink, columns, problem.product.elements.out);
         staging.writes = vec![GlobalStream {
             bytes: rows * run_bytes as u64,
             run_bytes,
@@ -438,21 +476,55 @@ fn half_sink_operand(
     }
 }
 
-fn output_run_bytes(sink: GatedSink, columns: usize, out_elem: ElemType) -> usize {
-    match sink.is_nvfp4() {
-        true => Nvfp4Packing::nvfp4().stored_bytes_of_value_count(columns),
-        false => columns * out_elem.size(),
+/// Bytes a run of `columns` output columns takes: the half's elements, or a quantized output's
+/// packed values with their block scales; `None` under a scheme no setting serves.
+fn output_run_bytes(
+    output: &GatedOutputFormat,
+    columns: usize,
+    out_elem: ElemType,
+) -> Option<usize> {
+    match output {
+        GatedOutputFormat::Float { .. } => Some(columns * out_elem.size()),
+        GatedOutputFormat::Quantized { scheme, .. } => Nvfp4Packing::try_from_scheme(scheme)
+            .map(|packing| packing.stored_bytes_of_value_count(columns)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{GATED_QUANTIZED_AMAX_UNSERVED, GateActivation, GatedEpilogue};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::layout::ElemAlignment;
     use cubek_matmul::kernels::MatmulRoutineProblem;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::tile_order;
+
+    /// The epilogue that drains a product of `n_half` columns a role into `sink`, its half dense.
+    fn epilogue_of(sink: GatedSink, n_half: usize) -> GatedEpilogue {
+        let float = GatedOutputFormat::Float {
+            alignment: ElemAlignment::dense_rows(n_half),
+            start_bytes: 0,
+        };
+        let nvfp4 = |layout| GatedOutputFormat::Quantized {
+            scheme: QuantScheme::nvfp4(),
+            layout,
+        };
+        let (amax, output) = match sink {
+            GatedSink::Swiglu => (false, float),
+            GatedSink::SwigluAmax => (true, float),
+            GatedSink::SwigluNvfp4Rows => (false, nvfp4(GatedQuantizedLayout::Rows)),
+            GatedSink::SwigluNvfp4TileOrder { tile_k, tile_rows } => (
+                false,
+                nvfp4(GatedQuantizedLayout::TileOrder { tile_k, tile_rows }),
+            ),
+        };
+        GatedEpilogue {
+            activation: GateActivation::Silu,
+            amax,
+            output,
+        }
+    }
 
     /// A device with no TMA engine declines every setting a device with one lists, as an
     /// Unsupported, before it plans anything.
@@ -462,9 +534,7 @@ mod tests {
         let roles = ColumnRoles::Pairs;
         let problem = GatedProductProblem {
             product: MatmulRoutineProblem::dense(37, 2 * 96, 256, f16).in_roles(roles),
-            half_alignment: ElemAlignment::dense_rows(96),
-            half_start_bytes: 0,
-            sink: GatedSink::Swiglu,
+            epilogue: epilogue_of(GatedSink::Swiglu, 96),
         };
         let hw = devices::strix_halo();
         let settings = CubeStagedGatedProductRoutine::settings(&devices::rtx_pro_6000());
@@ -541,9 +611,7 @@ mod tests {
         .in_roles(ColumnRoles::Pairs);
         GatedProductProblem {
             product,
-            half_alignment: ElemAlignment::dense_rows(n_half),
-            half_start_bytes: 0,
-            sink,
+            epilogue: epilogue_of(sink, n_half),
         }
     }
 
@@ -792,10 +860,10 @@ mod tests {
         );
     }
 
-    /// Every sink declines a product whose rows, by its roles, by one role's columns, count past
-    /// `u32`.
+    /// Every epilogue declines a product whose rows, by its roles, by one role's columns, count
+    /// past `u32`, those no sink serves too: the product's size is read first.
     #[test]
-    fn a_product_past_32_bits_is_declined_whatever_the_sink() {
+    fn a_product_past_32_bits_is_declined_whatever_the_epilogue() {
         let f16 = ElemType::Float(FloatKind::F16);
         let (rows, n_half) = (1 << 16, 1 << 15);
         let sinks = [
@@ -807,23 +875,116 @@ mod tests {
                 tile_rows: 16,
             },
         ];
+        let unserved = [another_scheme(), quantized_amax()];
+        let epilogues = sinks
+            .map(|sink| epilogue_of(sink, n_half))
+            .into_iter()
+            .chain(unserved);
         let hw = devices::rtx_pro_6000();
         let settings = CubeStagedGatedProductRoutine::settings(&hw);
         assert!(!settings.is_empty());
-        for sink in sinks {
+        for epilogue in epilogues {
             let problem = GatedProductProblem {
                 product: MatmulRoutineProblem::dense(rows, 2 * n_half, 256, f16)
                     .in_roles(ColumnRoles::Pairs),
-                half_alignment: ElemAlignment::dense_rows(n_half),
-                half_start_bytes: 0,
-                sink,
+                epilogue,
             };
             for setting in &settings {
                 let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting)
                     .expect_err("2^16 rows by 2 roles of 2^15 columns count past u32");
-                assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{sink:?} {setting}");
+                assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{epilogue:?} {setting}");
             }
         }
+    }
+
+    /// The Rows output under the tile order's row scheme: the same bytes in `u32` words, under
+    /// another scheme than NVFP4.
+    fn another_scheme() -> GatedEpilogue {
+        GatedEpilogue {
+            output: GatedOutputFormat::Quantized {
+                scheme: tile_order::nvfp4_row_scheme(),
+                layout: GatedQuantizedLayout::Rows,
+            },
+            ..epilogue_of(GatedSink::SwigluNvfp4Rows, 256)
+        }
+    }
+
+    /// The NVFP4 Rows output, also recording `amax`.
+    fn quantized_amax() -> GatedEpilogue {
+        GatedEpilogue {
+            amax: true,
+            ..epilogue_of(GatedSink::SwigluNvfp4Rows, 256)
+        }
+    }
+
+    /// An epilogue no sink serves is declined, as Unserved and naming its cause, before the
+    /// device is read: a device without plane operations declines every NVFP4 setting with
+    /// `PlanesUnavailable`, and these with their own causes.
+    #[test]
+    fn an_epilogue_no_sink_serves_is_declined_before_the_device_is_read() {
+        let mut hw = rtx_pro_6000_for_amax();
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+        std::sync::Arc::make_mut(&mut hw.properties)
+            .features
+            .plane
+            .remove(Plane::Ops);
+        for (epilogue, cause) in [
+            (another_scheme(), GATED_SCHEME_UNSERVED),
+            (quantized_amax(), GATED_QUANTIZED_AMAX_UNSERVED),
+        ] {
+            let problem = GatedProductProblem {
+                epilogue,
+                ..gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows)
+            };
+            for setting in &settings {
+                let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting)
+                    .expect_err("no sink serves the epilogue");
+                assert_eq!(decline, cause, "{epilogue:?} {setting}");
+            }
+        }
+    }
+
+    /// The blueprint's mode is the sink the problem's epilogue drains into, and its gating
+    /// microkernel the one its output's kind calls for.
+    #[test]
+    fn the_blueprint_names_the_sink_its_epilogue_drains_into() {
+        let hw = rtx_pro_6000_for_amax();
+        let tile_order = GatedSink::SwigluNvfp4TileOrder {
+            tile_k: 128,
+            tile_rows: 16,
+        };
+        for (sink, quantized) in [
+            (GatedSink::Swiglu, false),
+            (GatedSink::SwigluAmax, false),
+            (GatedSink::SwigluNvfp4Rows, true),
+            (tile_order, true),
+        ] {
+            let problem = gated_problem_with_cols(&hw, 64, 256, sink);
+            let (blueprint, _) = CubeStagedGatedProductRoutine::settings(&hw)
+                .into_iter()
+                .find_map(|s| CubeStagedGatedProductRoutine::prepare(&hw, &problem, &s).ok())
+                .expect("RTX PRO 6000 admits every sink");
+            let gates_into_nvfp4 = matches!(blueprint.sink, GatedSinkMicrokernel::Nvfp4(_));
+            assert_eq!((blueprint.mode, gates_into_nvfp4), (sink, quantized));
+        }
+    }
+
+    /// A quantized output binds no half and states the narrowest width, which is the width the
+    /// call stated as a dense row of one element.
+    #[test]
+    fn a_quantized_output_states_the_narrowest_width() {
+        let hw = rtx_pro_6000_for_amax();
+        let problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
+        assert_eq!(ElemAlignment::dense_rows(1), ElemAlignment::ONE);
+        assert_eq!(
+            CubeStagedGatedProductRoutine::region_spec(&problem),
+            MatmulRegionSpec {
+                output_alignment: ElemAlignment::dense_rows(1),
+                output_start_bytes: 0,
+                extra_shared_memory_bytes: 0,
+            }
+        );
     }
 
     /// NVFP4 sinks decline a product written in an element they do not gate.
