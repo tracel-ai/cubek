@@ -70,16 +70,30 @@ pub(crate) fn prepare_on_engine(
     settings: &CubeStagedMicrokernelSettings,
     cube_order: CubeOrder,
 ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
+    prepare_landed_first(hw, settings, |fill| {
+        prepare_filled(hw, problem, settings, cube_order, fill)
+    })
+}
+
+/// A launch of a routine whose cubes stage `settings`, prepared by `prepare` at the fill
+/// [`prepare_on_engine`] picks: the TMA engine's first, where the device has a bulk tensor copy
+/// and the engine lands every stage as `settings` asks; then, unless that attempt is
+/// [`Broken`](Decline::Broken), the one [`CubeStagedFill::on`] picks.
+pub(crate) fn prepare_landed_first<P>(
+    hw: &Hardware,
+    settings: &CubeStagedMicrokernelSettings,
+    prepare: impl Fn(CubeStagedFill) -> Result<P, Decline>,
+) -> Result<P, Decline> {
     let lands_as_asked = settings.stage_layout == CubeStagedMicrokernelSettings::SWIZZLED
         && settings.scratch == CubeStagedMicrokernelSettings::DEFAULT.scratch;
     if hw.bulk_tensor_copy() && lands_as_asked {
-        match prepare_filled(hw, problem, settings, cube_order, CubeStagedFill::BY_TMA) {
+        match prepare(CubeStagedFill::BY_TMA) {
             Ok(prepared) => return Ok(prepared),
             Err(decline) if decline.is_broken() => return Err(decline),
             Err(_) => {}
         }
     }
-    prepare_filled(hw, problem, settings, cube_order, CubeStagedFill::on(hw))
+    prepare(CubeStagedFill::on(hw))
 }
 
 /// A cube staged launch of `settings` in `cube_order`, its stages filled as `fill` says and its

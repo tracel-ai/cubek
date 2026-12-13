@@ -2,7 +2,7 @@ use super::super::blueprint::hypercube_blueprint;
 use super::kernel::hypercube_last_arrival_matmul_kernel;
 use crate::kernels::dense::routines::cube::{
     StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
-    check_tma_fill, estimate_in_blocks,
+    check_tma_fill, estimate_in_blocks, prepare_landed_first,
 };
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K,
@@ -18,8 +18,7 @@ use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWindowPlacement,
-    MatmulCubeWrite,
+    CubeStagedFill, CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
@@ -325,17 +324,9 @@ impl HypercubeLastArrivalMatmulRoutine {
         ),
         Decline,
     > {
-        let lands_as_asked = settings.microkernel.cube.stage_layout
-            == CubeStagedMicrokernelSettings::SWIZZLED
-            && settings.microkernel.cube.scratch == CubeStagedMicrokernelSettings::DEFAULT.scratch;
-        if !hw.bulk_tensor_copy() || !lands_as_asked {
-            return Self::prepare_filled_core(hw, problem, settings, CubeStagedFill::on(hw));
-        }
-        match Self::prepare_filled_core(hw, problem, settings, CubeStagedFill::BY_TMA) {
-            Ok(prepared) => Ok(prepared),
-            Err(decline) if decline.is_broken() => Err(decline),
-            Err(_) => Self::prepare_filled_core(hw, problem, settings, CubeStagedFill::on(hw)),
-        }
+        prepare_landed_first(hw, &settings.microkernel.cube, |fill| {
+            Self::prepare_filled_core(hw, problem, settings, fill)
+        })
     }
 
     fn prepare_filled_core(
