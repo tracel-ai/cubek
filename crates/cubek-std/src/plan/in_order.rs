@@ -21,16 +21,18 @@ impl<I, O> InOrder<I, O> {
 impl<I, O> Plan<I> for InOrder<I, O> {
     type Output = O;
 
-    /// The first plan that does not decline, run on `inputs`.
+    /// The first plan that does not decline, run on `inputs`. Stops immediately on any broken
+    /// decline rather than falling back to later plans.
     ///
     /// # Errors
     ///
-    /// The last plan's decline, where every plan declines.
+    /// The first broken decline, or the last plan's decline where every plan declines.
     fn launch(&self, inputs: &I) -> Result<O, Declined> {
         let mut declined = None;
         for plan in &self.plans {
             match plan.launch(inputs) {
                 Ok(out) => return Ok(out),
+                Err(why) if why.broken => return Err(why),
                 Err(why) => declined = Some(why),
             }
         }

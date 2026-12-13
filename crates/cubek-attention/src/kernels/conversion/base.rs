@@ -9,7 +9,7 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::PlainTensor;
+use cubek_std::tensor::PlainTensor;
 
 /// `tensor` converted to `element`, every value cast, into a buffer of its own that holds once
 /// each value of `tensor` it reaches: contiguous, except that a dim `tensor` repeats at stride
@@ -21,7 +21,7 @@ use cubek_matmul::kernels::tensor::PlainTensor;
 ///
 /// A `u32` counts the [`distinct_elements`] of `tensor`.
 pub(crate) fn converted(client: &Client, tensor: &PlainTensor, element: ElemType) -> PlainTensor {
-    let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+    let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
     let distinct = distinct_shape(shape, strides);
     let elements: usize = distinct.iter().product();
     let (_, converted) = PlainTensor::empty_contiguous(client, distinct.clone().into(), element);
@@ -36,16 +36,16 @@ pub(crate) fn converted(client: &Client, tensor: &PlainTensor, element: ElemType
                 client,
                 cube_count,
                 cube_dim,
-                source.binding.clone().into_tensor_arg(),
-                converted.binding.clone().into_tensor_arg(),
+                source.binding().clone().into_tensor_arg(),
+                converted.binding().clone().into_tensor_arg(),
                 elements as u32,
-                [tensor.elem, element],
+                [tensor.elem(), element],
             );
         }
     }
     let repeated = strides
         .iter()
-        .zip(converted.binding.strides.iter())
+        .zip(converted.binding().strides.iter())
         .map(|(&stride, &distinct)| match stride {
             0 => 0,
             _ => distinct,
@@ -56,7 +56,7 @@ pub(crate) fn converted(client: &Client, tensor: &PlainTensor, element: ElemType
 
 /// How many elements `tensor` has in memory, each counted once however often its view repeats it.
 pub(crate) fn distinct_elements(tensor: &PlainTensor) -> usize {
-    distinct_shape(&tensor.binding.shape, &tensor.binding.strides)
+    distinct_shape(&tensor.binding().shape, &tensor.binding().strides)
         .iter()
         .product()
 }
@@ -81,7 +81,7 @@ mod tests {
     use cubecl::prelude::*;
     use cubecl::zspace::Shape;
     use cubecl::zspace::metadata::Metadata;
-    use cubek_matmul::kernels::tensor::PlainTensor;
+    use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{HostData, HostDataType, TestInput};
 
     /// Packed queries `[Σq, h, d]` viewed once per sequence, `[b, h, Σq, d]` with the batch at
@@ -95,7 +95,7 @@ mod tests {
         let data: Vec<f32> = (0..queries * heads * head)
             .map(|i| (i % 61) as f32 - 30.)
             .collect();
-        let packed = PlainTensor::of_handle(
+        let packed = PlainTensor::from_handle(
             TestInput::builder(client.clone(), Shape::from(vec![queries, heads, head]))
                 .dtype(f16)
                 .custom(data.clone())
@@ -109,11 +109,11 @@ mod tests {
         // The packed queries' bytes: never one copy a sequence.
         assert_eq!(out.bytes(), queries * heads * head * f32.size());
         assert_eq!(
-            out.binding.shape.as_slice(),
+            out.binding().shape.as_slice(),
             [sequences, heads, queries, head]
         );
-        assert_eq!(out.binding.strides[0], 0);
-        let read = cubecl::std::tensor::into_contiguous(&client, out.binding.clone(), out.elem);
+        assert_eq!(out.binding().strides[0], 0);
+        let read = cubecl::std::tensor::into_contiguous(&client, out.binding().clone(), out.elem());
         let read = HostData::from_tensor_handle(&client, read, HostDataType::F32);
         for sequence in 0..sequences {
             for h in 0..heads {

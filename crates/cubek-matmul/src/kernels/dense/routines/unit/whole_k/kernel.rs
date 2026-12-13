@@ -5,6 +5,13 @@ use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, unit_registers_m
 
 /// Every plane of the launch, each of its units running its run of the output. `O` is how the
 /// output is reached: a buffer, or a sink.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float `[M, K]` tile tensor bound through `partitioning` with whole-row masking.
+/// - `rhs`: float `[K, N]` tile tensor bound through `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` served at vector width `VO` over `[M, N]`; must not
+///   alias `lhs` or `rhs`.
 #[cube(launch_unchecked)]
 pub fn unit_whole_k_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destination>(
     lhs: &TileTensor<'_>,

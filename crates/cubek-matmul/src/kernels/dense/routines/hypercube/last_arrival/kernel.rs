@@ -8,6 +8,19 @@ use cubek_microkernel::matmul::hypercube::{
 /// Every cube running its run of the line: for each tile the run touches, its part of the tile's
 /// `K`, a stage at a time into one sum, handed on to the output by the tile's last arrival
 /// ([`LastArrival`](cubecl::tile::launch::LastArrival)). A cube whose run is empty touches no tile.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float or scaled 8-bit tile tensor (buffer or TMA descriptor) bound through
+///   `partitioning`.
+/// - `rhs`: float or packed block-scaled tile tensor (buffer or TMA descriptor) bound through
+///   `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias `lhs`,
+///   `rhs`, `slots`, or `arrivals`.
+/// - `slots`: caller-owned scratch partial-sum tile tensor sized to at least
+///   `partitioning.arrival_slots` elements of `EA`.
+/// - `arrivals`: caller-owned zero-initialized `Atomic<u32>` slice sized to at least
+///   `partitioning.arrival_counters()` words.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"

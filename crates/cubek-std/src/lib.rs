@@ -13,6 +13,8 @@ pub mod microkernel;
 pub mod plan;
 pub mod routine;
 pub mod selector;
+pub mod storage;
+pub mod tensor;
 pub mod tune_key;
 
 mod error;

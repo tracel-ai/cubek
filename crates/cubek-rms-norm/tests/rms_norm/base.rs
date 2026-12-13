@@ -198,7 +198,7 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
             .dtype(element)
             .custom(values)
             .generate_without_host_data();
-        PlainTensor::of_handle(handle)
+        PlainTensor::from_handle(handle)
     }
 }
 

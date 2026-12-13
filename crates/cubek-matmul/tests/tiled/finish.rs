@@ -9,13 +9,16 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::{Partitioning, Region, Tile};
 use cubecl::zspace::shape;
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulWorkspace, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::{Hardware, routine::Routine};
 use cubek_test_utils::{StridedLayout, TestInput, TestOutcome, ValidationResult};
 
@@ -110,13 +113,21 @@ where
     let out = zeros(shape![rows, 32], StridedLayout::RowMajor);
     let tensors = MatmulTensors::writing_into(
         &client,
-        StoredTensor::plain(PlainTensor::of_handle(lhs)),
-        StoredTensor::plain(PlainTensor::of_handle(rhs)),
-        PlainTensor::of_handle(out),
+        StoredTensor::plain(PlainTensor::from_handle(lhs)),
+        StoredTensor::plain(PlainTensor::from_handle(rhs)),
+        PlainTensor::from_handle(out),
         R::ROWS_KIND,
     )
     .expect("dense float operands bind");
     let hw = Hardware::from_client(&client);
+    let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+        match Matmul::workspace_bytes_for_problem(&hw, &tensors.problem()) {
+            Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(&client, bytes)),
+            None => tensors,
+        }
+    } else {
+        tensors
+    };
     let (blueprint, grid) =
         R::prepare_first_served(&hw, &tensors.problem()).map_err(|why| format!("{name}: {why}"))?;
     let CubeCount::Static(x, y, z) = grid.launch.cube_count.clone() else {
@@ -133,10 +144,10 @@ where
             // SAFETY: one `u32` the kernel only adds into.
             units: unsafe { BufferArg::from_raw_parts(counter.clone(), 1) },
         });
-    let extras = routine
-        .bind_extras(&tensors, &binding.launcher, &blueprint)
+    let _ = routine;
+    let extras = R::bind_extras(&tensors, &binding.launcher, &blueprint)
         .expect("the counted product binds as it prepared");
-    routine.dispatch::<Counted, _>(&tensors, binding, extras, blueprint, grid);
+    R::dispatch::<Counted, _>(&tensors, binding, extras, blueprint, grid);
 
     let finished = u32::from_bytes(&client.read_one_unchecked(counter))[0];
     assert_eq!(finished, units, "{name}: units that reached finish");

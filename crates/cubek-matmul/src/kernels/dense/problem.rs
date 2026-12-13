@@ -1,4 +1,5 @@
-use crate::kernels::tensor::PlainTensor;
+use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspaceCapacity};
+use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt};
 use core::num::NonZeroUsize;
 use std::borrow::Cow;
 
@@ -64,6 +65,10 @@ pub struct MatmulRoutineProblem {
     /// The matrices the weight's columns hold: one, or two read in pairs, whose roles the space
     /// states along [`S`](cubek_std::matmul_dimensions::S), `n` then being one role's columns.
     pub roles: ColumnRoles,
+    /// Caller-explicit lossy input rounding mode applied during contraction.
+    pub reading: MatmulReading,
+    /// Capacity of the caller-owned scratch workspace, when provided.
+    pub workspace: Option<MatmulWorkspaceCapacity>,
 }
 
 /// What each batch's entry of a product's table says, the table's dims being the batches: one
@@ -315,6 +320,18 @@ impl MatmulRoutineProblem {
         }
     }
 
+    /// Checks that the weight holds a single column role (not paired roles along `S`).
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_ROLES_UNSUPPORTED`] for multi-role weights.
+    pub fn check_single_role(&self) -> Result<(), Decline> {
+        match self.roles {
+            ColumnRoles::Single => Ok(()),
+            ColumnRoles::Pairs => Err(MATMUL_ROLES_UNSUPPORTED),
+        }
+    }
+
     /// Checks no input reads a table: what a routine whose kernel walks no indexed input
     /// declines first.
     ///
@@ -361,9 +378,9 @@ impl MatmulRoutineProblem {
             lhs,
             rhs,
             OutputLayout {
-                shape: &out.binding.shape,
-                strides: &out.binding.strides,
-                element: out.elem,
+                shape: &out.binding().shape,
+                strides: &out.binding().strides,
+                element: out.elem(),
                 start_bytes: out.start_bytes(),
                 destination: MatmulDestination::Buffer,
             },
@@ -395,7 +412,7 @@ impl MatmulRoutineProblem {
             OutputLayout {
                 shape: layout.shape(),
                 strides: layout.strides(),
-                element: lhs.elem,
+                element: lhs.elem(),
                 start_bytes: 0,
                 destination: MatmulDestination::Sink,
             },
@@ -472,8 +489,8 @@ impl MatmulRoutineProblem {
             n: rhs_shape[rank - 1],
             k: lhs_shape[rank - 1],
             elements: MatmulOperands {
-                lhs: lhs.elem,
-                rhs: rhs.elem,
+                lhs: lhs.elem(),
+                rhs: rhs.elem(),
                 out: out.element,
             },
             batches_held: MatmulOperands {
@@ -500,12 +517,14 @@ impl MatmulRoutineProblem {
             stored_tiles: MatmulOperands::all(None),
             destination: out.destination,
             inputs: MatmulOperands {
-                lhs: StoredInput::plain(lhs.elem),
-                rhs: StoredInput::plain(rhs.elem),
+                lhs: StoredInput::plain(lhs.elem()),
+                rhs: StoredInput::plain(rhs.elem()),
                 out: StoredInput::plain(out.element),
             },
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -535,6 +554,8 @@ impl MatmulRoutineProblem {
             inputs: MatmulOperands::all(StoredInput::plain(element)),
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -569,13 +590,17 @@ impl MatmulRoutineProblem {
     /// On a view of another rank than three.
     pub fn slab(rows: usize, element: ElemType, slabs: &PlainTensor) -> Self {
         let rhs_layout = MatmulLayout::new(&slabs.meta(), MatmulOperand::Rhs);
-        let [_, k, n] = <[usize; 3]>::try_from(slabs.logical_shape())
+        let [_, k, n] = <[usize; 3]>::try_from(slabs.shape().to_vec())
             .expect("a stack viewed as its slabs is [slabs, k, n]");
         let dense = Self::dense(rows, n, k, element).laid(MatmulOperand::Rhs, rhs_layout);
         Self {
             elements: MatmulOperands {
-                rhs: slabs.elem,
+                rhs: slabs.elem(),
                 ..dense.elements
+            },
+            inputs: MatmulOperands {
+                rhs: StoredInput::plain(slabs.elem()),
+                ..dense.inputs
             },
             elem_alignments: MatmulOperands {
                 rhs: slabs.elem_alignment(),
@@ -648,6 +673,8 @@ impl MatmulRoutineProblem {
             }),
             index: None,
             roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
         }
     }
 
@@ -663,6 +690,18 @@ impl MatmulRoutineProblem {
             },
             ..Self::dense(m, n, k, out).laid(MatmulOperand::Rhs, MatmulLayout::Col)
         }
+    }
+
+    /// `self` with caller-owned scratch `workspace` capacity attached.
+    pub fn with_workspace(mut self, workspace: MatmulWorkspaceCapacity) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    /// `self` with caller-explicit lossy input rounding `reading`.
+    pub fn with_reading(mut self, reading: MatmulReading) -> Self {
+        self.reading = reading;
+        self
     }
 
     /// `operand`'s alignment bound in `order`: over its buffer's order, or as the product names
@@ -827,8 +866,14 @@ impl MatmulRoutineProblem {
     /// One `f16` token routed to 3 of 4 slabs of an NVFP4 stack `2048 × 2048` under one outer
     /// scale a row, spread as `spread` says.
     pub(crate) fn routed_over_row_scaled_stack(spread: OuterScaleSpread) -> Self {
+        use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
         use cubek_std::layout::stored::Operand;
-        let scheme = crate::kernels::select::packed::nvfp4_row_scaled_scheme();
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        let base = nvfp4_row_scheme();
+        let scheme = base.with_levels([
+            base.levels[0].expect("block scales"),
+            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+        ]);
         let packing = Packing {
             operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
             scheme,
@@ -905,19 +950,31 @@ impl EstimatedProblem for MatmulRoutineProblem {
     /// so it counts one role's product and one role's output: a caller reading every role counts
     /// the others.
     fn demand(&self) -> Work {
-        let batches = self.batches.iter().product::<usize>();
+        let batches = self
+            .batches
+            .iter()
+            .copied()
+            .fold(1usize, usize::saturating_mul);
         let values = MatmulOperands {
-            lhs: self.stated_rows * self.k,
-            rhs: self.k * self.n,
-            out: self.stated_rows * self.n,
+            lhs: self.stated_rows.saturating_mul(self.k),
+            rhs: self.k.saturating_mul(self.n),
+            out: self.stated_rows.saturating_mul(self.n),
         };
         let bytes = values.map(|operand, values| {
             let held = self.inputs.get(operand).bytes(values);
-            self.batches_held.get(operand) * held
+            self.batches_held.get(operand).saturating_mul(held)
         });
+        let compute_ops = 2usize
+            .saturating_mul(batches)
+            .saturating_mul(self.stated_rows)
+            .saturating_mul(self.n)
+            .saturating_mul(self.k);
         Work {
-            compute_ops: 2 * batches * self.stated_rows * self.n * self.k,
-            bytes: bytes.lhs + bytes.rhs + bytes.out,
+            compute_ops,
+            bytes: bytes
+                .lhs
+                .saturating_add(bytes.rhs)
+                .saturating_add(bytes.out),
         }
     }
 }
@@ -988,6 +1045,33 @@ pub const MATMUL_INDEX_UNREAD_BY_TMA: Decline = Decline::Unserved {
     why: "a tensor map reads no table; an indexed input is staged by the cube's units",
 };
 
+/// What a routine reading a single matrix along `N` declines for a weight holding paired column
+/// roles (`ColumnRoles::Pairs`).
+pub const MATMUL_ROLES_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "this routine reads a single column role; paired column roles run on the region-handoff routine",
+};
+
+/// What a last-arrival routine declines when no caller-owned scratch workspace is supplied.
+pub const MATMUL_WORKSPACE_REQUIRED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires a caller-owned MatmulWorkspace sized via MatmulWorkspace::bytes_for",
+};
+
+/// What a last-arrival routine declines when the supplied scratch workspace is too small for the
+/// launch's arrival slots or counters.
+pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
+    why: "the supplied MatmulWorkspace is smaller than the launch requires",
+};
+
+/// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
+pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
+};
+
+/// What a fixed-grid routine declines on empty (`0`-extent) products.
+pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
+    why: "a fixed-grid last-arrival launch declines zero-extent products",
+};
+
 /// What a launch taking its block scales as words copied by the units declines: scales kept in
 /// tiles of their own ([`TileOrder::scales_in_tiles`]). The units bind the words from the rows a
 /// matrix in rows keeps them in; only the TMA engine lands the tiles whole.
@@ -1022,7 +1106,7 @@ pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+    use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
     use cubecl::ir::FloatKind;
     use cubecl::zspace::metadata::Metadata;
     use cubek_std::layout::stored::Operand;
@@ -1030,7 +1114,7 @@ mod tests {
 
     /// Four rows of `lhs` against an NVFP4 rhs whose outer scales vary as `outer` says.
     fn against_packed(lhs: ElemType, outer: OuterScaleSpread) -> MatmulRoutineProblem {
-        let scheme = crate::kernels::select::packed::nvfp4_scheme();
+        let scheme = cubek_std::layout::tile_order::nvfp4_row_scheme();
         let packing = Packing {
             operand: Operand::of_scheme(&scheme, K, [N, K]).expect("words along k"),
             scheme,
@@ -1102,20 +1186,21 @@ mod tests {
     #[test]
     fn a_key_states_the_layout_of_its_tensors() {
         let (m, k, n) = (128, 64, 48);
-        let shape = |rhs| MatmulShape {
-            m,
-            n,
-            k,
-            batch: 1,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(rhs, MatmulBatching::Shared),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
+        let key = |rhs| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                m,
+                n,
+                k,
+                1,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(rhs, MatmulBatching::Shared),
+            )
         };
         let cases: [(Option<Dimension>, [usize; 2]); 3] =
             [(Some(K), [1, k]), (Some(N), [n, 1]), (None, [2, 2 * k])];
         for (dimension, strides) in cases {
-            let problem = MatmulRoutineProblem::from(&shape(dimension));
+            let problem = key(dimension).to_float_problem();
             assert_eq!(
                 problem.layouts.rhs,
                 MatmulLayout::new(&Metadata::new([k, n], strides), MatmulOperand::Rhs),
@@ -1133,18 +1218,19 @@ mod tests {
     /// Only the rhs's count moves.
     #[test]
     fn a_shared_rhs_is_held_once() {
-        let shape = |batching| MatmulShape {
-            m: 16,
-            n: 48,
-            k: 64,
-            batch: 4,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(N), batching),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
+        let key = |batching| {
+            MatmulKey::dense(
+                ElemType::Float(FloatKind::F16),
+                16,
+                48,
+                64,
+                4,
+                OperandKey::float(Some(K), MatmulBatching::Batched),
+                OperandKey::float(Some(N), batching),
+            )
         };
-        let shared = MatmulRoutineProblem::from(&shape(MatmulBatching::Shared));
-        let batched = MatmulRoutineProblem::from(&shape(MatmulBatching::Batched));
+        let shared = key(MatmulBatching::Shared).to_float_problem();
+        let batched = key(MatmulBatching::Batched).to_float_problem();
         assert_eq!(shared.batches_held.rhs, 1);
         assert_eq!(batched.batches_held.rhs, 4);
         assert_eq!(

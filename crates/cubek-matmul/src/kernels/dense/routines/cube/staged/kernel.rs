@@ -16,6 +16,15 @@ use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
 /// The walk is within the rhs: where it reads a table, a batch whose entry names no slab, or
 /// an empty run of `K`, holds nothing, so its cube takes no step and writes zeros; under a run, the
 /// cube steps that run's stages alone. A plain rhs is walked whole.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float, scaled 8-bit, or packed block-scaled tile tensor (buffer or TMA descriptor)
+///   bound through `partitioning`.
+/// - `rhs`: float or packed block-scaled tile tensor (buffer, slab stack, or TMA descriptor) bound
+///   through `partitioning`.
+/// - `out`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, sink, or region handoff)
+///   served at vector width `VO`; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"

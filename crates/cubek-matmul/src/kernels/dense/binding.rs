@@ -63,7 +63,7 @@ impl MatmulDequantizeBinding {
             (lined, packed.matrix_extent(lined)),
         );
         let out = launcher
-            .arg(out.binding, out.elem)
+            .arg(out.binding().clone(), out.elem())
             .dimensions(&out_dimensions)
             .vectorize(operand.read(lined))
             .build()

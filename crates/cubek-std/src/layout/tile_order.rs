@@ -706,6 +706,19 @@ pub fn nvfp4_scheme() -> QuantScheme {
     ])
 }
 
+/// Values of `k` covered by one `u32` word of NVFP4 byte scales (4 scales of [`NVFP4_BLOCK`] values).
+pub const NVFP4_SCALE_WORD_SPAN: usize = NVFP4_BLOCK * 4;
+
+/// NVFP4 stored with its contraction along the last axis (`PackedU32(0)`), as row-major quantized
+/// activations (`[m, k]`) store it: `e2m1` values eight to a word, under a `ue4m3` scale every
+/// [`NVFP4_BLOCK`] and one `f32` per-tensor scale.
+pub fn nvfp4_row_scheme() -> QuantScheme {
+    QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(0)).with_levels([
+        BlockScale::per_block([NVFP4_BLOCK as u8], ScaleDtype::UE4M3),
+        BlockScale::per_tensor(ScaleDtype::F32),
+    ])
+}
+
 /// A tile's pieces above the word, finest first, each `(dimension, count)` of the piece below it.
 type Pieces = Vec<(Dimension, usize)>;
 

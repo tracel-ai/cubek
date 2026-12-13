@@ -9,11 +9,10 @@ use cubecl::tile::{
     space::{ComputeScope, CubeOrder, PlaneOrder},
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulRowsKind, MatmulWorkItem,
+    MatmulBlocks, MatmulDestination, MatmulLayout, MatmulOperands, MatmulRows, MatmulRowsKind,
+    MatmulWorkItem,
 };
 use cubek_std::Hardware;
-use cubek_std::config::MatmulConfig;
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::{K, M, N, S, blocked};
 use cubek_std::microkernel::OperandSource;
@@ -361,16 +360,14 @@ impl<'a> MatmulView<'a> {
     /// What every microkernel is handed, summing in the problem's
     /// [`sum`](MatmulRoutineProblem::sum): its rows held whole, every one, or tiled. Against a
     /// packed operand, the operands' blocks ([`MatmulBlocks`]), over the dimensions inside a block.
-    /// Its float inputs may be read rounded where the process allows tf32
-    /// ([`MatmulConfig::allow_tf32`]), as the multi-level routines read them, but under a table: a
-    /// rounded input is bound as its words, which a table's entry cannot index along a line of.
+    /// Input rounding follows `self.problem.reading` (disabled under a table).
     pub fn work_item(&self) -> MatmulWorkItem {
         let blocks = self.blocks();
         MatmulWorkItem {
-            reading: match MatmulConfig::get().allow_tf32 && self.problem.index.is_none() {
-                true => MatmulReading::Rounded,
-                false => MatmulReading::AsStored,
-            },
+            reading: self
+                .problem
+                .reading
+                .for_microkernel(self.problem.index.is_some()),
             elements: self.problem.elements,
             sum: self.problem.sum(),
             layouts: self.problem.layouts,
@@ -478,23 +475,22 @@ impl RowsReading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulBatching, MatmulShape, OperandKey};
+    use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
     use crate::kernels::{MatmulIndex, SlabRows};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::matmul::{MatmulOperands, MatmulRows};
     use cubek_std::matmul_dimensions::{EXPERT, batch_dimension};
 
-    fn shape(batch: usize, batching: MatmulBatching) -> MatmulShape {
-        MatmulShape {
-            m: 2,
-            n: 48,
-            k: 64,
+    fn key(batch: usize, batching: MatmulBatching) -> MatmulKey {
+        MatmulKey::dense(
+            ElemType::Float(FloatKind::F16),
+            2,
+            48,
+            64,
             batch,
-            elem: ElemType::Float(FloatKind::F16),
-            lhs: OperandKey::float(Some(K), MatmulBatching::Batched),
-            rhs: OperandKey::float(Some(N), batching),
-            out_alignment: cubek_std::tune_key::LineAlignment::MAX,
-        }
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(N), batching),
+        )
     }
 
     /// Batches that share the rhs merge into its rows where every row is held whole; batches
@@ -503,7 +499,7 @@ mod tests {
     #[test]
     fn only_a_shared_rhs_merges_its_batches_into_rows() {
         let rows = |batch, batching, rows_kind| {
-            let problem = MatmulRoutineProblem::from(&shape(batch, batching));
+            let problem = key(batch, batching).to_float_problem();
             MatmulView::new(&problem, rows_kind).map(|view| view.rows())
         };
         assert_eq!(
@@ -528,7 +524,7 @@ mod tests {
     /// rest at launch; a tiled one reads every extent at launch, its batch included.
     #[test]
     fn a_kernel_frees_the_extents_its_rows_kind_leaves_to_the_launch() {
-        let problem = MatmulRoutineProblem::from(&shape(4, MatmulBatching::Shared));
+        let problem = key(4, MatmulBatching::Shared).to_float_problem();
         let kernel = |rows_kind| {
             MatmulView::new(&problem, rows_kind)
                 .expect("a shared rhs merges")
@@ -557,10 +553,11 @@ mod tests {
     #[test]
     fn whole_rows_of_one_power_of_two_compile_one_kernel() {
         let kernel = |m| {
-            let problem = MatmulRoutineProblem::from(&MatmulShape {
-                m,
-                ..shape(1, MatmulBatching::Shared)
-            });
+            let problem = MatmulKey {
+                m_count: m,
+                ..key(1, MatmulBatching::Shared)
+            }
+            .to_float_problem();
             let view = MatmulView::new(&problem, MatmulRowsKind::Whole).expect("one batch merges");
             let MatmulRows::Whole(held) = view.work_item().rows else {
                 unreachable!("a launch holding every row whole holds a count of them")
@@ -581,7 +578,7 @@ mod tests {
     /// makes them one matrix of rows; tiled, the batch is a grid dimension and nothing merges.
     #[test]
     fn a_broadcast_lhs_does_not_merge() {
-        let problem = MatmulRoutineProblem::from(&shape(4, MatmulBatching::Shared));
+        let problem = key(4, MatmulBatching::Shared).to_float_problem();
         let broadcast = MatmulRoutineProblem {
             batches_held: MatmulOperands {
                 lhs: 1,

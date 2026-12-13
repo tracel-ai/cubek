@@ -2,14 +2,14 @@
 //! ([`GatedProductKey`]).
 
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_matmul::kernels::MatmulTuneKey;
+use cubek_matmul::kernels::MatmulKey;
 use serde::{Deserialize, Serialize};
 
 /// What makes two gated products want the same kernel: the plain product's key, its `n` every
 /// role's columns, and the sink the product drains into.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct GatedProductKey {
-    pub product: MatmulTuneKey,
+    pub product: MatmulKey,
     pub sink: GatedSink,
 }
 

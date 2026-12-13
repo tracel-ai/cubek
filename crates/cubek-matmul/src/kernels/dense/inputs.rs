@@ -38,7 +38,7 @@ impl MatmulInputs {
     /// [`MATMUL_ELEMENT_UNVERIFIED`]: what the routines decline whatever the device, and
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
     pub fn new(client: &Client, lhs: PlainTensor, rhs: PlainTensor) -> Result<Self, Decline> {
-        if lhs.elem != rhs.elem || !Self::VERIFIED.contains(&lhs.elem) {
+        if lhs.elem() != rhs.elem() || !Self::VERIFIED.contains(&lhs.elem()) {
             return Err(MATMUL_ELEMENT_UNVERIFIED);
         }
         if !lhs.runs_on(client) {
@@ -51,8 +51,8 @@ impl MatmulInputs {
     /// reads, by strides.
     pub fn addressable(self, client: &Client) -> Self {
         Self {
-            lhs: self.lhs.addressable(client),
-            rhs: self.rhs.addressable(client),
+            lhs: self.lhs.make_addressable(client),
+            rhs: self.rhs.make_addressable(client),
         }
     }
 

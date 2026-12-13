@@ -233,7 +233,7 @@ mod cube_staged {
         );
         let mut tile_order_prepared = 0;
         for (name, problem) in problems(512) {
-            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let prepared = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings);
                 let blueprint = match prepared {
                     Ok((blueprint, _)) => blueprint,
@@ -291,7 +291,7 @@ mod cube_staged {
             .expect("the problems hold tile order");
         let mut laid = Vec::new();
         for hw in [both, mma_alone] {
-            for settings in CubeStagedMatmulRoutine.packed_settings(&hw) {
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
                 else {
                     continue;
@@ -324,13 +324,13 @@ mod cube_staged {
 
 mod packed_lhs {
     use super::*;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::{
         CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, PlaneDequantizeMatmulRoutine,
         PlaneShuffleMatmulRoutine,
     };
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::routine::Routine;
 
     /// `m` rows of an `[m, k]` input packed in NVFP4 along `k`, against a float `[k, n]` one.
@@ -354,7 +354,7 @@ mod packed_lhs {
 
     /// A packed `[m, k]` input against a float `[k, n]` one is declined by the routines that
     /// stream the `[k, n]` input, and served by the decode of the packed input then a float
-    /// routine ([`Decoded`](crate::kernels::plan::Decoded)): the default a product with nothing
+    /// routine ([`PlaneDequantizeMatmulRoutine`](crate::kernels::PlaneDequantizeMatmulRoutine)): the default a product with nothing
     /// chosen falls back to.
     #[test]
     fn a_packed_lhs_is_decoded_where_the_streaming_routines_decline_it() {
@@ -421,10 +421,10 @@ mod packed_lhs {
 
 mod hypercube_last_arrival {
     use super::*;
-    use crate::kernels::select::packed::nvfp4_scheme;
     use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulView};
     use cubecl::features::MmaConfig;
     use cubek_std::devices;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::microkernel::{GlobalStream, KernelEstimate};
     use cubek_std::routine::{Grid, Routine};
 
@@ -449,6 +449,7 @@ mod hypercube_last_arrival {
                 out: None,
             },
         )
+        .with_workspace(crate::kernels::MatmulWorkspaceCapacity::UNBOUNDED)
     }
 
     /// Two NVFP4 inputs decline cleanly on a device without the block-scaled instruction.
@@ -478,13 +479,13 @@ mod hypercube_last_arrival {
         }
     }
 
-    /// Two NVFP4 inputs prepare via `HypercubeLastArrivalMatmulRoutine.block_scaled_settings` on a
+    /// Two NVFP4 inputs prepare via `HypercubeLastArrivalMatmulRoutine::block_scaled_settings` on a
     /// device offering the block-scaled instruction.
     #[test]
     fn two_packed_inputs_prepare_with_block_scaled_instruction() {
         let blackwell = devices::offering_nvfp4(devices::rtx_pro_6000());
         let problem = two_nvfp4_problem();
-        let block_scaled = HypercubeLastArrivalMatmulRoutine.block_scaled_settings(&blackwell);
+        let block_scaled = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&blackwell);
         assert!(
             !block_scaled.is_empty(),
             "Blackwell lists block-scaled hypercube settings"
@@ -522,12 +523,14 @@ mod hypercube_last_arrival {
         <HypercubeLastArrivalMatmulRoutine as Routine>::Blueprint,
         Grid,
     )> {
-        HypercubeLastArrivalMatmulRoutine
-            .packed_settings(hw)
+        let problem = problem
+            .clone()
+            .with_workspace(crate::kernels::MatmulWorkspaceCapacity::UNBOUNDED);
+        HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
             .into_iter()
             .filter_map(|settings| {
                 let (blueprint, grid) =
-                    HypercubeLastArrivalMatmulRoutine::prepare(hw, problem, &settings).ok()?;
+                    HypercubeLastArrivalMatmulRoutine::prepare(hw, &problem, &settings).ok()?;
                 Some((settings, blueprint, grid))
             })
             .collect()
@@ -542,9 +545,7 @@ mod hypercube_last_arrival {
     fn cubes_sharing_a_box_walk_whole_blocks() {
         let hw = meeting_device();
         assert!(
-            !HypercubeLastArrivalMatmulRoutine
-                .packed_settings(&hw)
-                .is_empty(),
+            !HypercubeLastArrivalMatmulRoutine::packed_settings(&hw).is_empty(),
             "a device whose cubes meet lists packed settings"
         );
         let (kb, ki) = blocked(K);

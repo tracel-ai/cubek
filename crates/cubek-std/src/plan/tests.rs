@@ -38,6 +38,7 @@ fn a_pin_declines_with_its_plans_reason() {
         Err(Declined {
             plan: "pinned".to_string(),
             why: "declines 1".to_string(),
+            broken: false,
         })
     );
 }
@@ -54,6 +55,7 @@ fn a_step_hands_its_plan_what_it_made_and_its_decline_stops_it() {
         Err(Declined {
             plan: "doubled".to_string(),
             why: "nothing to double".to_string(),
+            broken: false,
         })
     );
     assert_eq!(after.launches(), 1);
@@ -125,6 +127,31 @@ impl Plan<u32> for Routine {
     }
 }
 
+/// A broken decline stops `InOrder` immediately instead of falling back to later plans.
+#[test]
+fn in_order_propagates_broken_without_falling_back() {
+    struct BrokenPlan;
+    impl Plan<u32> for BrokenPlan {
+        type Output = String;
+        fn launch(&self, _inputs: &u32) -> Result<String, Declined> {
+            Err(Declined {
+                plan: "broken".to_string(),
+                why: "invariant broken".to_string(),
+                broken: true,
+            })
+        }
+        fn tree(&self) -> PlanTree {
+            PlanTree::Routine("broken".to_string())
+        }
+    }
+
+    let after = Routine::serving("after", |_| true);
+    let list = InOrder::new(vec![Box::new(BrokenPlan), after.clone().boxed()]);
+    let err = list.launch(&1).expect_err("broken plan must fail");
+    assert!(err.broken);
+    assert_eq!(after.launches(), 0);
+}
+
 /// The inputs doubled, declining zero.
 struct Doubled;
 
@@ -134,6 +161,7 @@ impl Step<u32> for Doubled {
             0 => Err(Declined {
                 plan: "doubled".to_string(),
                 why: "nothing to double".to_string(),
+                broken: false,
             }),
             n => Ok(n * 2),
         }

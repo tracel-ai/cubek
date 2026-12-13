@@ -59,7 +59,7 @@ impl FusedRows {
             .generate_without_host_data();
         SwigluCall {
             client: client.clone(),
-            both: PlainTensor::of_handle(handle),
+            both: PlainTensor::from_handle(handle),
         }
     }
 

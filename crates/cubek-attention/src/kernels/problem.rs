@@ -7,12 +7,12 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
-use cubek_matmul::kernels::tensor::PlainTensor;
 use cubek_microkernel::attention::{
     AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
     B, D, DV, G, KV, Q, S,
 };
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::PlainTensor;
 
 /// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / group]ᵀ · scale) · value[b, h / group]`, as
 /// the host describes it, its queries along the dimension [`QueryDimension`] says: a single
@@ -273,7 +273,7 @@ impl QueryDimension {
     /// the single position and the heads trading places. `dims` names which of the tensor's four
     /// dims are the batch, the heads, the queries and the last.
     pub(crate) fn view(self, tensor: &PlainTensor, group: usize, dims: [usize; 4]) -> PlainTensor {
-        let (shape, strides) = (&tensor.binding.shape, &tensor.binding.strides);
+        let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
         let [batch, heads, queries, last] = dims;
         let (heads_beside, along_queries) = match self {
             Self::Positions => ((group, strides[heads]), (shape[queries], strides[queries])),

@@ -12,7 +12,7 @@ use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
-use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
+use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::Declines;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
@@ -62,7 +62,7 @@ impl Fp8Rows {
         StoredTensor::of_quantized(
             client,
             &Hardware::from_client(client),
-            values.binding,
+            values.into_binding(),
             QuantScheme::fp8_per_row().with_store(store),
             upload(client, &[self.rows, 1], &scales),
             None,
@@ -98,9 +98,16 @@ impl Fp8Rows {
         let element = ElemType::Float(FloatKind::E4M3);
         let plain = upload(client, &[self.rows, self.k], &self.values());
         let storage = matrix_storage(client, element, [(M, rows), (K, columns)]);
-        let stored = tile(client, plain.binding, &[M, K], element, None, storage)
-            .expect("the tile divides the matrix");
-        PlainTensor::of_handle(stored)
+        let stored = tile(
+            client,
+            plain.into_binding(),
+            &[M, K],
+            element,
+            None,
+            storage,
+        )
+        .expect("the tile divides the matrix");
+        PlainTensor::from_handle(stored)
     }
 
     fn tiles(&self, client: &Client) -> PlainTensor {
@@ -176,17 +183,13 @@ fn rows_of_fp8_answer_a_decode_step() {
     ));
 }
 
-/// `products` at every packed setting of the staged cube, one of which at least answers on a device
-/// that answers any.
+/// `products` at every packed setting of the staged cube: every setting that admits a product must
+/// match the host reference, and a device that declines every setting skips cleanly.
 fn check_staged(products: &[PackedProduct]) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let client = cubecl::test_device().client();
     let cases = staged.at(
-        CubeStagedMatmulRoutine.packed_settings(staged.hw()),
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         products,
     );
-    match cases.first().map(|first| staged.outcome(&client, first)) {
-        Some(TestOutcome::Validated(ValidationResult::Skipped(_))) | None => staged.check(cases),
-        Some(_) => staged.check_some(cases),
-    }
+    staged.check(cases);
 }

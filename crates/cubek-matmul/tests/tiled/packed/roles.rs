@@ -64,6 +64,9 @@ where
         match catch_unwind(AssertUnwindSafe(|| checker.attempt(&client, case))) {
             Ok(Ok(TestOutcome::Validated(ValidationResult::Pass))) => answers.matched += 1,
             Ok(Ok(outcome)) => answers.wrong.push(format!("{case:?}: {outcome:?}")),
+            Ok(Err(why)) if why.is_broken() => {
+                answers.wrong.push(format!("{case:?} broken: {why:?}"));
+            }
             Ok(Err(why)) => {
                 answers.refused += 1;
                 answers.reasons.insert(why.to_string());
@@ -123,7 +126,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                     CubeStagedMatmulRoutine,
                     |hw| {
                         [
-                            CubeStagedMatmulRoutine.block_scaled_settings(hw),
+                            CubeStagedMatmulRoutine::block_scaled_settings(hw),
                             vec![CubeStagedMatmulRoutineSettings::DEFAULT],
                         ]
                         .concat()
@@ -135,7 +138,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                 "cube-staged-tma-stored block-scaled",
                 answered(
                     CubeStagedTmaStoredMatmulRoutine,
-                    |hw| CubeStagedTmaStoredMatmulRoutine.block_scaled_settings(hw),
+                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings,
                     &block_scaled,
                 ),
             ),
@@ -159,7 +162,7 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
                 "cube-staged one step",
                 answered(
                     CubeStagedMatmulRoutine,
-                    |_| CubeStagedMatmulRoutine.packed_one_step_settings(),
+                    |_| CubeStagedMatmulRoutine::packed_one_step_settings(),
                     &few_rows,
                 ),
             ),

@@ -9,17 +9,23 @@ mod base;
 mod block_scaled;
 mod filler;
 mod kernel;
+mod region;
 #[cfg(test)]
 mod tests;
 mod tma_stored;
 mod units;
 mod wgmma;
 
-pub use base::{CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
-pub(crate) use base::{bind_tma_inputs_for, check_tma_fill, estimate_in_blocks, widths_in_blocks};
+pub use base::{
+    CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding, MATMUL_DECODED_LINE_NARROWER_THAN_WORD,
+};
+pub(crate) use base::{
+    bind_tma_inputs_for, check_decoded_widths, check_tma_fill, estimate_in_blocks, widths_in_blocks,
+};
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
 pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};
 pub use filler::*;
+pub use region::*;
 pub use tma_stored::*;
 pub use units::*;
 pub use wgmma::*;

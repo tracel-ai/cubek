@@ -7,7 +7,7 @@
 //! by four steps on two by four planes and two by eight on four by two, three stages in flight,
 //! the `128 × 128` boxes that win every Devstral Small 2 projection but its qkv at 512 and 2048
 //! rows once the scales reach the instruction a word at a time; its planes store their fragments
-//! ([`CubeStagedTmaMatmulRoutine`](crate::kernels::CubeStagedTmaMatmulRoutine)).
+//! ([`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)).
 //! Then four by four on two by four planes, and two by four on four by two or two by four planes,
 //! three stages in flight and the box stored by the TMA engine in one bulk copy, which a
 //! contraction of a few thousand finishes sooner with
@@ -15,7 +15,7 @@
 //! stage one step deep is one tile of an input in [tile order](cubek_std::layout::tile_order),
 //! which a box lands as it lands rows. Filled by the cube's units asynchronously: four by four on
 //! two by four planes, three stages in flight, and two by four on four by two planes, two
-//! ([`CubeStagedAsyncCopyMatmulRoutine`](crate::kernels::CubeStagedAsyncCopyMatmulRoutine)).
+//! ([`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)).
 //!
 //! For a decode's rows, one step of rows (the instruction's sixteen, every row a decode holds) by
 //! one or two steps of columns, so an rhs of a few thousand columns is hundreds of boxes and every
@@ -33,10 +33,11 @@
 //! the same bytes, so the boxes that keep it fed are not the float product's, and the float tables
 //! race none of them.
 
-use super::base::{self, CubeStagedMatmulRoutineBlueprint};
+use super::base::{CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use crate::kernels::{
     CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
     HypercubeLastArrivalMatmulRoutineSettings, MatmulRoutine, MatmulRoutineProblem, MatmulView,
+    MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
@@ -46,7 +47,7 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernelSettings, MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedMicrokernelSettings, CubeStagedStore, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
@@ -54,7 +55,7 @@ use cubek_microkernel::matmul::plane::{
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::Grid;
 use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
 
 /// What a cube staged launch reading two packed inputs as stored declines where its planes' step
@@ -85,7 +86,7 @@ pub(crate) struct StagedShape {
 /// compiler decides it: the four by eight box's bound of 160 compiled to 182 to 246 on `sm_120`.
 const ADDRESSING_REGISTERS: u32 = 64;
 
-/// The settings of `shapes` `routine` races against a block-scaled product read as stored on `hw`,
+/// The settings of `shapes` a routine races against a block-scaled product read as stored on `hw`,
 /// each the microkernel's `in_steps` handed to `settings`: the lists of every block-scaled
 /// instruction the device offers, each over inputs in its form
 /// ([`block_scaled_inputs`](CubeStagedMatmulRoutine::block_scaled_inputs)), one after another, a
@@ -94,34 +95,58 @@ const ADDRESSING_REGISTERS: u32 = 64;
 /// product of its own box, its stages within the device's shared memory and a unit's share of its
 /// planes within [`UNIT_REGISTERS`], the compiler's addressing beside it. A device with no
 /// block-scaled instruction has no step, and lists none.
-pub(crate) fn block_scaled_settings<R>(
+///
+/// Resource-limit declines (`SharedMemoryPastDevice`, `CubeUnitsPastDevice`, `PlanesUnavailable`)
+/// and [`Decline::Broken`] are never bypassed by the unit-fill fallback: only engine-specific
+/// `Decline::Unserved` refusals (from the synthetic probe problem lacking tile-order buffers)
+/// fall back to sizing the same box and `store` under unit fills.
+pub(crate) fn block_scaled_settings<S: PartialEq>(
     hw: &Hardware,
     shapes: &[StagedShape],
-    settings: impl Fn(CubeStagedMicrokernelSettings) -> R::Settings,
-) -> Vec<R::Settings>
-where
-    R: Routine<Problem = MatmulRoutineProblem, Blueprint = CubeStagedMatmulRoutineBlueprint>,
-    R::Settings: PartialEq,
-{
+    fill: CubeStagedFill,
+    store: CubeStagedStore,
+    settings: impl Fn(CubeStagedMicrokernelSettings) -> S,
+    prepare: impl Fn(
+        &MatmulRoutineProblem,
+        &S,
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+) -> Vec<S> {
     list_block_scaled_settings(
         hw,
         shapes,
         |microkernel| [settings(microkernel)],
-        |microkernel, setting, problem| {
-            // The product a setting is fitted on states none of the buffers the engines read, so
-            // where its own engine refuses it, its box is fitted as the units fill it.
-            R::prepare(hw, problem, setting)
-                .or_else(|_| {
-                    base::prepare_filled(
-                        hw,
-                        problem,
-                        microkernel,
-                        CubeOrder::RowMajor,
-                        CubeStagedFill::BY_UNITS,
-                    )
-                })
-                .ok()
-                .map(|(blueprint, grid)| (blueprint.microkernel.plane, grid))
+        |microkernel, setting, problem| match prepare(problem, setting) {
+            Ok((blueprint, grid)) => Some((blueprint.microkernel.plane, grid)),
+            Err(decline) if decline.is_broken() => {
+                debug_assert!(
+                    !decline.is_broken(),
+                    "block_scaled_settings probe hit Broken decline: {decline:?}"
+                );
+                None
+            }
+            Err(
+                Decline::SharedMemoryPastDevice { .. }
+                | Decline::CubePastDevice { .. }
+                | Decline::PlanesUnavailable,
+            ) => None,
+            Err(Decline::Unserved { .. }) => {
+                let (read, picked) =
+                    CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
+                let placement = CubeStagedPlacement::taken_by(
+                    hw,
+                    &read,
+                    microkernel,
+                    CubeOrder::RowMajor,
+                    fill,
+                    store,
+                    picked,
+                    CubeStagedBoxTaker::Destination,
+                )
+                .ok()?;
+                let (blueprint, grid) = placement.prepare(hw).ok()?;
+                Some((blueprint.microkernel.plane, grid))
+            }
+            Err(_) => None,
         },
     )
 }
@@ -135,6 +160,7 @@ pub(crate) fn block_scaled_hypercube_settings(
     shapes: &[StagedShape],
     cubes_per_worker: &[usize],
 ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+    use cubek_std::routine::Routine;
     list_block_scaled_settings(
         hw,
         shapes,
@@ -143,19 +169,20 @@ pub(crate) fn block_scaled_hypercube_settings(
                 .iter()
                 .filter_map(move |&count| NonZeroUsize::new(count))
                 .map(
-                    move |cubes_per_worker| {
-                        HypercubeLastArrivalMatmulRoutineSettings {
-                    microkernel:
-                        cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings {
-                            cube,
-                        },
-                    cubes_per_worker,
-                }
+                    move |cubes_per_worker| HypercubeLastArrivalMatmulRoutineSettings {
+                        microkernel:
+                            cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings {
+                                cube,
+                            },
+                        cubes_per_worker,
                     },
                 )
         },
         |_, setting, problem| {
-            HypercubeLastArrivalMatmulRoutine::prepare(hw, problem, setting)
+            let probed = problem
+                .clone()
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
                 .ok()
                 .map(|(blueprint, grid)| (blueprint.microkernel.cube.plane, grid))
         },
