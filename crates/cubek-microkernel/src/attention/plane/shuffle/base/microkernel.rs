@@ -47,11 +47,5 @@ pub fn plane_shuffle_attention_microkernel<
         seen_by_all,
         microkernel.seq_kv(),
     );
-    plane.store_normalized::<EO>(rows, out);
-
-    #[comptime]
-    match logsumexp {
-        ComptimeOption::Some(logsumexp) => plane.store_logsumexp(rows, logsumexp),
-        ComptimeOption::None => {}
-    }
+    plane.store::<EO>(rows, out, logsumexp);
 }

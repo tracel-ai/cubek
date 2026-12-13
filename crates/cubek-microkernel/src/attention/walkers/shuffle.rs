@@ -252,6 +252,24 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         }
     }
 
+    /// The teams merged, then each plane's rows of `region` written normalized into `out` in `E`
+    /// ([`store_normalized`](Self::store_normalized)), and each row's logsumexp into `logsumexp`
+    /// where the caller asks for it ([`store_logsumexp`](Self::store_logsumexp)).
+    pub fn store<E: Float>(
+        &mut self,
+        region: &Region,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+    ) {
+        self.store_normalized::<E>(region, out);
+
+        #[comptime]
+        match logsumexp {
+            ComptimeOption::Some(logsumexp) => self.store_logsumexp(region, logsumexp),
+            ComptimeOption::None => {}
+        }
+    }
+
     /// The plane's own rows left undivided in slots, the first `rows` of them: row `r`'s output,
     /// running max and running sum at slot `first_slot + r · row_stride` of `slot_out`,
     /// `slot_max` and `slot_sum`, once the teams are merged (`close`).

@@ -31,22 +31,34 @@ pub fn cube_unstaged_attention_microkernel<
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
 ) {
-    let mut planes = unstaged_walk::<EA, E, N, K, L>(
-        &cube.walk(),
-        steps,
-        query,
-        key,
-        value,
-        visible,
-        scale,
-        value_dim,
-        microkernel,
-    );
-
     if microkernel.layout.planes_along_keys == 1 {
-        store_plane_rows::<EA, EO, N>(&mut planes, cube, out, logsumexp);
+        planes_on_their_rows::<EA, E, EO, N, K, L>(
+            cube,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            visible,
+            steps,
+            scale,
+            value_dim,
+            microkernel,
+        );
     } else {
-        merge_plane_rows::<EA, EO, N>(&mut planes, cube, out, logsumexp, value_dim, microkernel);
+        merge_plane_rows::<EA, E, EO, N, K, L>(
+            cube,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            visible,
+            steps,
+            scale,
+            value_dim,
+            microkernel,
+        );
     }
 }
 
@@ -165,42 +177,90 @@ fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>
     planes
 }
 
-/// Each plane's rows of `cube` written normalized into `out`, and each row's logsumexp where the
-/// caller asks for it: one plane along the keys.
+/// Each plane holding its rows alone, one plane along the keys. Over steps, the plane shuffle's
+/// own task
+/// ([`attention`](crate::attention::plane::PlaneShuffleAttentionMicrokernel::attention)) on the
+/// cube's region, each plane its window of it; over pages, the cube's walk of them, then each
+/// plane's rows stored.
 #[cube]
-fn store_plane_rows<EA: Float, EO: Float, N: Size>(
-    planes: &mut PlaneShuffleAttention<EA, N>,
+#[allow(clippy::too_many_arguments)]
+fn planes_on_their_rows<
+    EA: Float,
+    E: Float,
+    EO: Float,
+    N: Size,
+    K: StepReads<N>,
+    L: StepReads<N>,
+>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
-) {
-    planes.store_normalized::<EO>(cube, out);
-
-    #[comptime]
-    match logsumexp {
-        ComptimeOption::Some(logsumexp) => planes.store_logsumexp(cube, logsumexp),
-        ComptimeOption::None => {}
-    }
-}
-
-/// The planes that split the same rows' keys meeting in slots of shared memory, each merging its
-/// share of them into `out`, and into `logsumexp` where the caller asks for it.
-#[cube]
-fn merge_plane_rows<EA: Float, EO: Float, N: Size>(
-    planes: &mut PlaneShuffleAttention<EA, N>,
-    cube: &Region,
-    out: &Tile,
-    logsumexp: &ComptimeOption<Tile>,
+    query: &Tile,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    steps: usize,
+    scale: EA,
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
 ) {
+    if microkernel.page_steps.is_some() {
+        let mut planes = unstaged_walk::<EA, E, N, K, L>(
+            &cube.walk(),
+            steps,
+            query,
+            key,
+            value,
+            visible,
+            scale,
+            value_dim,
+            microkernel,
+        );
+        planes.store::<EO>(cube, out, logsumexp);
+    } else {
+        let plane = comptime!(microkernel.plane);
+        plane.runtime().attention::<EA, E, EO, N, K, L>(
+            cube, out, logsumexp, query, key, value, visible, steps, scale, value_dim,
+        );
+    }
+}
+
+/// The planes that split the same rows' keys: the cube's walk ([`unstaged_walk`]), then the
+/// planes meeting in slots of shared memory, each merging its share of them into `out`, and into
+/// `logsumexp` where the caller asks for it.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    query: &Tile,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    steps: usize,
+    scale: EA,
+    #[comptime] value_dim: usize,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
+) {
+    let mut planes = unstaged_walk::<EA, E, N, K, L>(
+        &cube.walk(),
+        steps,
+        query,
+        key,
+        value,
+        visible,
+        scale,
+        value_dim,
+        microkernel,
+    );
     let merge = comptime!(microkernel.planes_merge_over(value_dim));
     let layout = microkernel.layout;
     let (mut slot_out, mut slot_max, mut slot_sum) = split_planes_in_slots::<
         EA,
         N,
         PlaneShuffleAttention<EA, N>,
-    >(planes, &cube.walk(), layout, merge);
+    >(&mut planes, &cube.walk(), layout, merge);
 
     let queries = merge.queries();
 
