@@ -321,6 +321,7 @@ mod tests {
         assert!(UnitBlockPagesAttentionRoutine::prepare(&hw, &problem, &settings).is_ok());
     }
 
+    /// A table listing no block declines.
     #[test]
     fn a_table_of_no_entry_declines() {
         let empty = UnitBlockPagesAttentionProblem {

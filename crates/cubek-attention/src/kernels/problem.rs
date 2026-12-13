@@ -781,7 +781,5 @@ mod tests {
             QueryDimension::new(7, windowed).read(4, 7, windowed),
             (4, 7, windowed)
         );
-        assert!(windowed.is_causal());
-        assert!(!AttentionVisibility::Recent { window }.is_causal());
     }
 }

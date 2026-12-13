@@ -1024,6 +1024,55 @@ mod tests {
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
     }
 
+    /// A last-arrival launch on no workspace, which would hold its slots and counters, declines.
+    #[test]
+    fn a_last_arrival_launch_without_a_workspace_declines() {
+        let hw = offering(devices::h100(), 16);
+        let last_arrival = AttentionRoutineSettings::HypercubeLastArrivalShuffle(
+            HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+        );
+
+        let declined = AttentionExecutor::prepare(&hw, &last_arrival, &qwen(1, 4096));
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// A stream launch on no workspace, which would hold its runs' slots and its boxes' counters,
+    /// declines.
+    #[test]
+    fn a_stream_launch_without_a_workspace_declines() {
+        let hw = offering(devices::h100(), 16);
+        let stream = HypercubeStreamFragmentAttentionRoutineSettings::DEFAULT.into();
+
+        let declined = AttentionExecutor::prepare(&hw, &stream, &qwen(512, 512));
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// A launch that converts its query into the workspace, and keeps nothing else there,
+    /// declines on no workspace: the staged cube multiplying an `e4m3` cache on the FP8
+    /// instruction beside an `f16` query, at the first setting that serves it.
+    #[test]
+    fn a_converting_launch_without_a_workspace_declines() {
+        let hw = offering_fp8();
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let problem = cached(512, 4096, e4m3, e4m3);
+        let (settings, prepared) = AttentionExecutor::settings(&hw, AttentionKernel::CubeStaged)
+            .into_iter()
+            .find_map(|settings| {
+                let prepared = AttentionExecutor::prepare(&hw, &settings, &problem.unbounded());
+                prepared.ok().map(|prepared| (settings, prepared))
+            })
+            .expect("a staged setting serves the FP8 cache");
+        let kept = prepared.workspace_bytes();
+        assert_eq!((kept.partials_bytes, kept.arrivals_bytes), (0, 0));
+        assert!(kept.query_bytes > 0, "{settings} converts the query");
+
+        let declined = AttentionExecutor::prepare(&hw, &settings, &problem);
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
     /// Every kernel, pinned, declines a problem of no sequence as unsupported, the stream routine,
     /// whose grid is the device's and not the problem's, among them.
     #[test]
