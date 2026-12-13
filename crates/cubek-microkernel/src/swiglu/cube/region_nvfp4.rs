@@ -335,6 +335,8 @@ fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
 /// - A block spans two lanes, which one exchange under [`Nvfp4Packing`]'s partner-lane mask meets.
 /// - A word of block scales holds four, so three shuffles gather the scales of a group's other
 ///   blocks.
+/// - `group_base` is the plane lane of its group's first lane.
+/// - Every lane of the group calls it in uniform control flow.
 #[cube]
 fn quantize_eight(
     g: Vector<f32, Const<8>>,
