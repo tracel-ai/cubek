@@ -23,6 +23,8 @@ use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 /// - A microkernel of the item is handed a tile of `indices` exactly where the item writes the
 ///   indices beside the values ([`ReduceWrites::Both`](crate::reduce::ReduceWrites::Both)), and a
 ///   tile of `partial_indices` exactly where its carrier keeps indices.
+/// - A microkernel's carrier type is the family of its operation's carrier
+///   ([`ReduceOperation::carrier`]): a read hands indices only to a carrier that keeps them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReduceWorkItem {
     pub operation: ReduceOperation,
@@ -121,9 +123,11 @@ impl ReduceWorkItem {
         partials * carrier.bytes(width, self.accumulator.size()) + absent_indices
     }
 
-    /// Whether its carrier keeps the indices it writes, or it writes none.
-    pub(crate) fn has_indices_to_write(&self) -> bool {
-        self.writes == ReduceWrites::Values || self.operation.carrier().carries_indices()
+    /// Whether it writes what its operation writes, or both halves where its carrier keeps
+    /// indices: the type's Assumption, which its writes check at expansion.
+    pub(crate) fn writes_what_its_operation_allows(&self) -> bool {
+        self.writes == self.operation.writes()
+            || (self.writes == ReduceWrites::Both && self.operation.carrier().carries_indices())
     }
 
     /// Whether it is rightly handed an output of indices (`handed`): exactly where it writes them
@@ -233,13 +237,27 @@ mod tests {
     }
 
     #[test]
-    fn a_sum_has_no_indices_to_write_beside_its_values() {
-        assert!(!both_halves(ReduceOperation::Sum).has_indices_to_write());
+    fn a_sum_never_writes_indices_beside_its_values() {
+        assert!(!both_halves(ReduceOperation::Sum).writes_what_its_operation_allows());
     }
 
     #[test]
-    fn an_arg_max_has_the_indices_it_writes() {
-        assert!(item(ReduceOperation::ArgMax, REDUCED).has_indices_to_write());
+    fn an_arg_max_writes_its_indices() {
+        assert!(item(ReduceOperation::ArgMax, REDUCED).writes_what_its_operation_allows());
+    }
+
+    #[test]
+    fn an_arg_max_writes_both_halves() {
+        assert!(both_halves(ReduceOperation::ArgMax).writes_what_its_operation_allows());
+    }
+
+    #[test]
+    fn an_arg_max_never_writes_its_values_alone() {
+        let values_alone = ReduceWorkItem {
+            writes: ReduceWrites::Values,
+            ..item(ReduceOperation::ArgMax, REDUCED)
+        };
+        assert!(!values_alone.writes_what_its_operation_allows());
     }
 
     #[test]

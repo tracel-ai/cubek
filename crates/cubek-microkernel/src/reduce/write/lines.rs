@@ -34,8 +34,8 @@ impl UnitLinesWriteMicrokernel {
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn write<
         Out: Numeric,
         Idx: Numeric,
@@ -75,8 +75,8 @@ fn unit_lines_write_microkernel<
     let writes = item.writes;
     let handed = indices.is_some();
     comptime!(assert!(
-        item.has_indices_to_write(),
-        "UnitLinesWriteMicrokernel: {operation:?} keeps no index to write"
+        item.writes_what_its_operation_allows(),
+        "UnitLinesWriteMicrokernel: {operation:?} does not write {writes:?}"
     ));
     comptime!(assert!(
         item.takes_handed_indices(handed),
