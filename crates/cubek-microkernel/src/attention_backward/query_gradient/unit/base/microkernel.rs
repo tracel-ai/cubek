@@ -1,7 +1,6 @@
-use super::base::UnitQueryGradientMicrokernel;
+use super::UnitQueryGradientMicrokernel;
 use crate::attention::S;
-use crate::attention_backward::drain_scaled;
-use crate::matmul::unit::unit_registers_microkernel;
+use crate::attention_backward::base::drain_scaled;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -14,7 +13,8 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// windowed to it. The bias is where the masking lies, read at each score's own coordinates. The
 /// dot product is written before the walk, for the keys' walk to read.
 #[cube]
-pub fn unit_query_gradient_microkernel<EA: Float>(
+#[allow(clippy::too_many_arguments)]
+pub fn unit_query_gradient<EA: Float>(
     queries: &Region,
     query_gradient: &Tile,
     delta: &Tile,
@@ -54,7 +54,10 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         score.zero();
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &score, &query, &key);
+            microkernel
+                .score
+                .runtime()
+                .matmul(&depth, &score, &query, &key);
         }
 
         score.along(S).probabilities::<EA>(scale, &bias, logsumexp);
@@ -68,7 +71,10 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         gradient.zero();
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &gradient, &out_gradient, &value);
+            microkernel
+                .score_gradient
+                .runtime()
+                .matmul(&depth, &gradient, &out_gradient, &value);
         }
 
         gradient
@@ -77,7 +83,10 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
 
         let step_sum = sum.at(&step);
         for depth in step.walk() {
-            unit_registers_microkernel(&depth, &step_sum, &gradient, &key);
+            microkernel
+                .query_gradient
+                .runtime()
+                .matmul(&depth, &step_sum, &gradient, &key);
         }
     }
 

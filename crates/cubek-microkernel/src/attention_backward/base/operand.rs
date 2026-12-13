@@ -1,5 +1,6 @@
 use crate::attention::{B, D, DV, G, KV, Q, S};
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::{VectorRequirement, Vectorization};
 
 /// One of the tensors of attention's backward pass: the forward's operands and its output, the
 /// output's gradient, what each query's softmax leaves, and the three gradients it computes.
@@ -58,6 +59,30 @@ impl AttentionBackwardOperand {
     pub fn innermost(self) -> Dimension {
         let dimensions = self.dimensions();
         dimensions[dimensions.len() - 1]
+    }
+}
+
+impl AttentionBackwardOperand {
+    /// What a walk owned by queries asks of the operands it reads a row at a time: the output and
+    /// its gradient read a line of each at a time for the dot product, so they share a width, and
+    /// the logsumexp and the dot products read and written a value a query.
+    pub(crate) fn query_rows() -> Vectorization<Self> {
+        let mut rows = Self::key_rows();
+        rows.require(VectorRequirement::Together {
+            operand: Self::Out,
+            with: Self::OutGradient,
+        });
+        rows
+    }
+
+    /// What a walk owned by keys asks of the queries' logsumexp and dot products: a value a
+    /// query.
+    pub(crate) fn key_rows() -> Vectorization<Self> {
+        let mut rows = Vectorization::new();
+        for operand in [Self::Logsumexp, Self::Delta] {
+            rows.require(VectorRequirement::Elementwise { operand });
+        }
+        rows
     }
 }
 

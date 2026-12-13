@@ -41,12 +41,12 @@ impl PlaneDeltaRoutine {
         problem: &AttentionBackwardProblem,
         settings: &PlaneDeltaRoutineSettings,
     ) -> Result<PlaneDeltaBlueprint, Decline> {
-        let microkernel =
-            PlaneDeltaMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+        let item = problem.work_item();
+        let microkernel = PlaneDeltaMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = Partitioning::new(
             problem.space(),
             microkernel
-                .tiling()
+                .tiling(&item)
                 .launch_planes(
                     &[Q, G, B, KV],
                     PlaneOrder::new(&[(Q, 1)], CubeOrder::RowMajor),
