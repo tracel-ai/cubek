@@ -8,7 +8,6 @@ use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
-    unit_registers_microkernel,
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{M, N};
@@ -130,7 +129,7 @@ fn unit_registers_kernel<EA: Numeric, E: Numeric>(
         );
         sum.zero();
         for step in unit.walk_within(&b) {
-            unit_registers_microkernel(&step, &sum, &a, &b);
+            microkernel.runtime().matmul(&step, &sum, &a, &b);
         }
         sum.drained_into(&c);
     }

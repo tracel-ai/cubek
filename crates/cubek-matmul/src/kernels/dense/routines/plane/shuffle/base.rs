@@ -665,7 +665,7 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
                 binding.rhs,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel.software_matmul(),
+                blueprint.microkernel,
                 [sum, out],
             );
         }
