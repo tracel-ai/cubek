@@ -10,12 +10,12 @@ use cubek_std::Hardware;
 
 /// A cube reduces its rows into their one partial.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CubePartialMicrokernelLauncher {
+pub struct CubePartialMicrokernelLauncher {
     planes: usize,
 }
 
 impl CubePartialMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize) -> Self {
+    pub const fn new(planes: usize) -> Self {
         Self { planes }
     }
 }

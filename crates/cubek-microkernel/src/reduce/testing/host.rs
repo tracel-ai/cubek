@@ -5,7 +5,7 @@ use cubecl::tile::Monoid;
 use cubecl::zspace::{Shape, shape};
 use cubek_test_utils::{HostData, HostDataVec};
 
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 const I32: ElemType = ElemType::Int(IntKind::I32);
 
 /// Rows a case lays along the reduced dimension.
@@ -14,7 +14,7 @@ const ROW_ALONG_COUNT: usize = 3;
 /// One operation over rows `len` values long holding `rows`, read `width` values a line, laid
 /// along or across the reduced dimension, reduced by `microkernel`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReduceCase {
+pub struct ReduceCase {
     pub operation: ReduceOperation,
     /// Values a row holds.
     pub value_count: usize,
@@ -26,7 +26,7 @@ pub(crate) struct ReduceCase {
 
 impl ReduceCase {
     /// The output's element.
-    pub(crate) fn out(&self) -> ElemType {
+    pub fn out(&self) -> ElemType {
         match self.operation.writes() {
             ReduceWrites::Values | ReduceWrites::Both => F32,
             ReduceWrites::Indices => I32,
@@ -45,7 +45,7 @@ impl ReduceCase {
 
 /// What a microkernel reads of a row, as its launch lays it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RowShare {
+pub struct RowShare {
     /// The parts a row is laid in.
     pub part_count: usize,
     /// How many values apart those it reads lie.
@@ -55,7 +55,7 @@ pub(crate) struct RowShare {
 }
 
 /// A reduction on the host: its rows and what each writes.
-pub(crate) struct HostReduce {
+pub struct HostReduce {
     pub case: ReduceCase,
     pub share: RowShare,
     /// Each row's values, read in order and by row (Arrival and Position Usage).
@@ -65,7 +65,7 @@ pub(crate) struct HostReduce {
 impl HostReduce {
     /// The rows `case` names: [`ROW_ALONG_COUNT`] along the reduced dimension; across it, each row a
     /// column, as many as two whole lines.
-    pub(crate) fn new(case: ReduceCase, share: RowShare) -> Self {
+    pub fn new(case: ReduceCase, share: RowShare) -> Self {
         let count = match case.lines {
             LineDirection::Along => ROW_ALONG_COUNT,
             LineDirection::Across => 2 * case.lane_count,
@@ -79,7 +79,7 @@ impl HostReduce {
     /// The input's shape and its values in that order: each row split into equal parts where a
     /// row is shared by several, the last part filled past the row's end with the identity, as a
     /// read past the problem's edge returns it.
-    pub(crate) fn input(&self) -> (Shape, Vec<f32>) {
+    pub fn input(&self) -> (Shape, Vec<f32>) {
         let rows = self.padded_rows();
         match self.case.lines {
             LineDirection::Along => (self.input_along(), rows.concat()),
@@ -130,7 +130,7 @@ impl HostReduce {
     }
 
     /// The output's shape: a row's cells along its row, or down its column.
-    pub(crate) fn out_shape(&self) -> Shape {
+    pub fn out_shape(&self) -> Shape {
         let (rows, cells) = (self.rows.len(), self.case.operation.written_per_row());
         match self.case.lines {
             LineDirection::Along => shape![rows, cells],
@@ -148,7 +148,7 @@ impl HostReduce {
     }
 
     /// What every row writes, laid as the output is.
-    pub(crate) fn out(&self) -> HostData {
+    pub fn out(&self) -> HostData {
         let per_row: Vec<Vec<f32>> = self
             .rows
             .iter()

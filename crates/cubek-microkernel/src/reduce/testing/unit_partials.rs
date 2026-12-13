@@ -8,7 +8,7 @@ use cubek_std::Hardware;
 
 /// Each unit takes every line of its row as a partial of values alone.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitPartialsMicrokernelLauncher;
+pub struct UnitPartialsMicrokernelLauncher;
 
 impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {

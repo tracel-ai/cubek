@@ -8,7 +8,7 @@ use cubek_std::Hardware;
 
 /// Each unit takes its one line of the input as its carrier of values and writes it to its own region.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitRegionMicrokernelLauncher;
+pub struct UnitRegionMicrokernelLauncher;
 
 impl MicrokernelLauncher for UnitRegionMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {

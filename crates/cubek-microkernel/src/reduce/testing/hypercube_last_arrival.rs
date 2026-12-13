@@ -21,13 +21,13 @@ const PARTIAL_LINES: Dimension = Dimension(4);
 /// `parts` cubes of `planes` planes, each reducing its part of the row, the last to finish merging
 /// the parts.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HypercubeLastArrivalMicrokernelLauncher {
+pub struct HypercubeLastArrivalMicrokernelLauncher {
     planes: usize,
     parts: usize,
 }
 
 impl HypercubeLastArrivalMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize, parts: usize) -> Self {
+    pub const fn new(planes: usize, parts: usize) -> Self {
         Self { planes, parts }
     }
 }

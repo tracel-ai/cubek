@@ -12,13 +12,13 @@ use cubek_std::Hardware;
 
 /// `parts` cubes of `planes` planes, each adding its part of the row into an output that holds zero.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HypercubeAtomicMicrokernelLauncher {
+pub struct HypercubeAtomicMicrokernelLauncher {
     planes: usize,
     parts: usize,
 }
 
 impl HypercubeAtomicMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize, parts: usize) -> Self {
+    pub const fn new(planes: usize, parts: usize) -> Self {
         Self { planes, parts }
     }
 }

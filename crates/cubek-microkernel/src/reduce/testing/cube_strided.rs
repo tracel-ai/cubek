@@ -11,12 +11,12 @@ use cubek_std::Hardware;
 
 /// A cube reads its rows into a carrier, whose line its first unit writes.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CubeStridedMicrokernelLauncher {
+pub struct CubeStridedMicrokernelLauncher {
     planes: usize,
 }
 
 impl CubeStridedMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize) -> Self {
+    pub const fn new(planes: usize) -> Self {
         Self { planes }
     }
 }

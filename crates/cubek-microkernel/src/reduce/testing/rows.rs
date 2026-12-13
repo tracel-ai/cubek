@@ -4,7 +4,7 @@ use cubecl::tile::Dimension;
 /// Which way a case's lines run against its rows: the buffers a case lays out, and the
 /// dimension its work item's lines run along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LineDirection {
+pub enum LineDirection {
     /// Along the reduced dimension, a line `width` values of one row.
     Along,
     /// Across it, a line one value of `width` rows side by side.
@@ -31,7 +31,7 @@ impl LineDirection {
 
 /// What a case's rows hold, each kind a behavior of its own.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Rows {
+pub enum Rows {
     /// Small whole numbers, so every sum is exact, on a cycle of eleven that row `r` starts `r`
     /// values in and raises by `r`, so no two rows agree; for a product, `±1`, and `2` and `0.5`
     /// in turn on a cycle of nine, so no partial product of a long row overflows whatever order it
@@ -54,7 +54,7 @@ const TIE: f32 = 1000.0;
 
 impl Rows {
     /// Row `r` of `len` values, as `operation` reads it.
-    pub(crate) fn row(self, operation: ReduceOperation, len: usize, r: usize) -> Vec<f32> {
+    pub fn row(self, operation: ReduceOperation, len: usize, r: usize) -> Vec<f32> {
         match self {
             Rows::Plain => plain_row(operation, len, r),
             Rows::Ties => with_values(plain_row(operation, len, r), &ties_of_value_count(len)),

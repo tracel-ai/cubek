@@ -8,17 +8,17 @@ use cubek_std::Hardware;
 
 /// A cube reduces its rows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CubeStagedMatmulMicrokernelLauncher {
+pub struct CubeStagedMicrokernelLauncher {
     planes: usize,
 }
 
-impl CubeStagedMatmulMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize) -> Self {
+impl CubeStagedMicrokernelLauncher {
+    pub const fn new(planes: usize) -> Self {
         Self { planes }
     }
 }
 
-impl MicrokernelLauncher for CubeStagedMatmulMicrokernelLauncher {
+impl MicrokernelLauncher for CubeStagedMicrokernelLauncher {
     fn levels(&self, hw: &Hardware, rows: &LaunchedRows) -> Levels {
         of_rows(hw, rows, self.planes)
             .levels(&rows.owner())

@@ -10,9 +10,9 @@ use cubek_std::Hardware;
 
 /// A plane reduces its rows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PlaneShuffleMatmulMicrokernelLauncher;
+pub struct PlaneShuffleMicrokernelLauncher;
 
-impl MicrokernelLauncher for PlaneShuffleMatmulMicrokernelLauncher {
+impl MicrokernelLauncher for PlaneShuffleMicrokernelLauncher {
     fn levels(&self, hw: &Hardware, rows: &LaunchedRows) -> Levels {
         a_plane_a_cube(of_rows(hw, rows).levels(&rows.owner()))
     }

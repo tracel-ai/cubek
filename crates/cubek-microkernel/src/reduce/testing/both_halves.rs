@@ -17,13 +17,13 @@ const LINE_LANE_COUNT: usize = 4;
 
 /// Checks the lines' write of a carrier of values and indices, the values to one output and the indices
 /// to another beside it.
-pub(crate) struct BothHalvesScopeChecker {
+pub struct BothHalvesScopeChecker {
     hw: Hardware,
 }
 
 impl BothHalvesScopeChecker {
     /// The checker on the test device.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             hw: Hardware::from_client(&cubecl::test_device().client()),
         }

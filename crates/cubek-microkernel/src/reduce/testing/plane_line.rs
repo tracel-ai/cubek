@@ -10,7 +10,7 @@ use cubek_std::Hardware;
 
 /// A plane reads one line of rows wide.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PlaneLineMicrokernelLauncher;
+pub struct PlaneLineMicrokernelLauncher;
 
 impl MicrokernelLauncher for PlaneLineMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {

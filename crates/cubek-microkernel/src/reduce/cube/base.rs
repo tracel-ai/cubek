@@ -324,7 +324,7 @@ impl CubeStagedReduceMicrokernel {
 mod tests {
     use super::*;
     use crate::reduce::cube::{CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings};
-    use crate::reduce::testing::CubeStagedMatmulMicrokernelLauncher;
+    use crate::reduce::testing::CubeStagedMicrokernelLauncher;
     use crate::reduce::{BATCH, ReduceOperation};
     use cubek_std::devices;
 
@@ -473,37 +473,37 @@ mod tests {
     /// The cube's rows 37 values long along the reduced dimension, a value a line: fewer values than units.
     mod along_37_long_one_wide {
         use super::*;
-        every_operation!(CubeStagedMatmulMicrokernelLauncher::new(4), Along, 37, 1);
+        every_operation!(CubeStagedMicrokernelLauncher::new(4), Along, 37, 1);
     }
 
     /// Rows 4096 values long along the reduced dimension, four values a line.
     mod along_4096_long_four_wide {
         use super::*;
-        every_operation!(CubeStagedMatmulMicrokernelLauncher::new(4), Along, 4096, 4);
+        every_operation!(CubeStagedMicrokernelLauncher::new(4), Along, 4096, 4);
     }
 
     /// The cube's rows 37 values long across the reduced dimension, a row a line.
     mod across_37_long_one_wide {
         use super::*;
-        every_operation!(CubeStagedMatmulMicrokernelLauncher::new(4), Across, 37, 1);
+        every_operation!(CubeStagedMicrokernelLauncher::new(4), Across, 37, 1);
     }
 
     /// The cube's rows 300 values long across the reduced dimension, each lane its own row.
     mod across_300_long_four_wide {
         use super::*;
-        every_operation!(CubeStagedMatmulMicrokernelLauncher::new(4), Across, 300, 4);
+        every_operation!(CubeStagedMicrokernelLauncher::new(4), Across, 300, 4);
     }
 
     /// The cube's edge rows, 4096 values long along the reduced dimension, four values a line.
     mod edges_along {
         use super::*;
-        edge_rows!(CubeStagedMatmulMicrokernelLauncher::new(4), Along, 4096, 4);
+        edge_rows!(CubeStagedMicrokernelLauncher::new(4), Along, 4096, 4);
     }
 
     /// The cube's edge rows, 300 values long across the reduced dimension, each lane its own row.
     mod edges_across {
         use super::*;
-        edge_rows!(CubeStagedMatmulMicrokernelLauncher::new(4), Across, 300, 4);
+        edge_rows!(CubeStagedMicrokernelLauncher::new(4), Across, 300, 4);
     }
 
     #[test]

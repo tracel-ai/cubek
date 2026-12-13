@@ -8,7 +8,7 @@ use cubek_std::Hardware;
 
 /// Every unit reduces its own rows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitDirectMicrokernelLauncher;
+pub struct UnitDirectMicrokernelLauncher;
 
 impl MicrokernelLauncher for UnitDirectMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {

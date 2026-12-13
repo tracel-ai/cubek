@@ -9,14 +9,14 @@ use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestInput, Written}
 
 /// Checks the reduce microkernel `M` launches against the reduce reference; a microkernel the device
 /// does not run is a skip.
-pub(crate) struct ReduceMicrokernelScopeChecker<M> {
+pub struct ReduceMicrokernelScopeChecker<M> {
     hw: Hardware,
     microkernel: M,
 }
 
 impl<M: MicrokernelLauncher> ReduceMicrokernelScopeChecker<M> {
     /// The checker of `microkernel` on the test device.
-    pub(crate) fn new(microkernel: M) -> Self {
+    pub fn new(microkernel: M) -> Self {
         Self {
             hw: Hardware::from_client(&cubecl::test_device().client()),
             microkernel,

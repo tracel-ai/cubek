@@ -232,7 +232,7 @@ impl PlaneShuffleReduceMicrokernel {
 mod tests {
     use super::*;
     use crate::reduce::plane::PlaneShuffleReduceMicrokernel;
-    use crate::reduce::testing::PlaneShuffleMatmulMicrokernelLauncher;
+    use crate::reduce::testing::PlaneShuffleMicrokernelLauncher;
     use crate::reduce::{BATCH, ReduceOperation};
     use cubek_std::devices;
 
@@ -337,43 +337,43 @@ mod tests {
     /// The plane's rows 37 values long along the reduced dimension, a value a line.
     mod along_37_long_one_wide {
         use super::*;
-        every_operation!(PlaneShuffleMatmulMicrokernelLauncher, Along, 37, 1);
+        every_operation!(PlaneShuffleMicrokernelLauncher, Along, 37, 1);
     }
 
     /// Rows 20 values long along the reduced dimension, four values a line: fewer lines than lanes.
     mod along_20_long_four_wide {
         use super::*;
-        every_operation!(PlaneShuffleMatmulMicrokernelLauncher, Along, 20, 4);
+        every_operation!(PlaneShuffleMicrokernelLauncher, Along, 20, 4);
     }
 
     /// Rows 1024 values long along the reduced dimension, four values a line: many lines a lane.
     mod along_1024_long_four_wide {
         use super::*;
-        every_operation!(PlaneShuffleMatmulMicrokernelLauncher, Along, 1024, 4);
+        every_operation!(PlaneShuffleMicrokernelLauncher, Along, 1024, 4);
     }
 
     /// The plane's rows 37 values long across the reduced dimension, a row a line.
     mod across_37_long_one_wide {
         use super::*;
-        every_operation!(PlaneShuffleMatmulMicrokernelLauncher, Across, 37, 1);
+        every_operation!(PlaneShuffleMicrokernelLauncher, Across, 37, 1);
     }
 
     /// The plane's rows 300 values long across the reduced dimension, each lane its own row.
     mod across_300_long_four_wide {
         use super::*;
-        every_operation!(PlaneShuffleMatmulMicrokernelLauncher, Across, 300, 4);
+        every_operation!(PlaneShuffleMicrokernelLauncher, Across, 300, 4);
     }
 
     /// The plane's edge rows, 1024 values long along the reduced dimension, four values a line.
     mod edges_along {
         use super::*;
-        edge_rows!(PlaneShuffleMatmulMicrokernelLauncher, Along, 1024, 4);
+        edge_rows!(PlaneShuffleMicrokernelLauncher, Along, 1024, 4);
     }
 
     /// The plane's edge rows, 300 values long across the reduced dimension, each lane its own row.
     mod edges_across {
         use super::*;
-        edge_rows!(PlaneShuffleMatmulMicrokernelLauncher, Across, 300, 4);
+        edge_rows!(PlaneShuffleMicrokernelLauncher, Across, 300, 4);
     }
 
     #[test]
