@@ -62,6 +62,36 @@ pub enum ScoreHolder {
 }
 
 impl ScoreHolder {
+    /// The plane of a product that reads the sum `kept` holds here as its `A`, `item` over the
+    /// plane's `tile`, against `rhs`, its `B` as the kernel opens the product's sum on it, its
+    /// settings `grid`: out of the window, cast to the operands' element; held in registers, runs of
+    /// `kept`'s cells as they lie ([`PlaneFragmentMatmulMicrokernel::kept_sum`]). Held cells name no
+    /// element, so the tile picks nothing for them against values a stage's fill decodes
+    /// ([`FragmentSource::Decoded`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `kept` is the plane holding, the way this holder says, the sum the product reads.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks neither the fragment API nor the crate's own transport over
+    ///   plain values for the product's step.
+    pub fn reader_plane(
+        self,
+        hw: &Hardware,
+        kept: &PlaneFragmentMatmulMicrokernel,
+        item: &MatmulWorkItem,
+        rhs: FragmentSource,
+        grid: PlaneFragmentMatmulMicrokernelSettings,
+        tile: [usize; 3],
+    ) -> Option<PlaneFragmentMatmulMicrokernel> {
+        let step = self.reader_step(kept, item, rhs, tile);
+        PlaneFragmentMatmulMicrokernel::draining(hw, item, grid, step)
+    }
+}
+
+impl ScoreHolder {
     /// The plane holding the sum kept here, `item` over the plane's `tile`, its settings `grid`:
     /// drained into a window, the sum of its operands' values; held in registers, a sum kept for
     /// the next product ([`PlaneFragmentMatmulMicrokernel::keeping`]), which the kernel opens against
@@ -113,26 +143,6 @@ impl ScoreHolder {
             rhs: FragmentSource::Values(item.elements.rhs),
             sum: item.sum,
         }
-    }
-
-    /// The plane of a product that reads the sum `kept` holds here as its `A`, `item` over the
-    /// plane's `tile`, against `rhs`, its `B` as the kernel opens the product's sum on it, its
-    /// settings `grid`: out of the window, cast to the operands' element; held in registers, runs of
-    /// `kept`'s cells as they lie ([`PlaneFragmentMatmulMicrokernel::kept_sum`]). Held cells name no
-    /// element, so the tile picks nothing for them against values a stage's fill decodes
-    /// ([`FragmentSource::Decoded`]).
-    #[cfg(feature = "attention-backward")]
-    pub(crate) fn reader_plane(
-        self,
-        hw: &Hardware,
-        kept: &PlaneFragmentMatmulMicrokernel,
-        item: &MatmulWorkItem,
-        rhs: FragmentSource,
-        grid: PlaneFragmentMatmulMicrokernelSettings,
-        tile: [usize; 3],
-    ) -> Option<PlaneFragmentMatmulMicrokernel> {
-        let step = self.reader_step(kept, item, rhs, tile);
-        PlaneFragmentMatmulMicrokernel::draining(hw, item, grid, step)
     }
 
     /// [`reader_plane`](Self::reader_plane) for a product whose sum's rows are scaled between its
