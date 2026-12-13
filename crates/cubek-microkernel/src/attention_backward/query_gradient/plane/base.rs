@@ -91,7 +91,7 @@ impl PlaneQueryGradientMicrokernelSettings {
     ];
 
     /// `queries` units of queries against `keys` units of keys, the score read through windows,
-    /// one fragment bounced at a time.
+    /// one fragment bounced at a time where its instruction bounces any.
     ///
     /// # Panics
     ///
@@ -105,12 +105,10 @@ impl PlaneQueryGradientMicrokernelSettings {
         }
     }
 
-    /// These settings on the manual `mma`, the score kept in its fragments, whose units scale
-    /// their own cells of the sum and bounce none.
+    /// These settings on the manual `mma`, the score kept in its fragments.
     pub const fn score_in_fragments(self) -> Self {
         Self {
             score: ScoreHolder::Fragments,
-            scratch: Scratch::None,
             ..self
         }
     }
@@ -561,13 +559,20 @@ mod tests {
         }
     }
 
-    /// On NVIDIA every setting the plane lists finds the tile's picks, the held ones keeping
+    /// On NVIDIA every setting the plane lists but a whole grid, which bounces nothing there,
+    /// finds the tile's picks, the held ones keeping
     /// the gradient against the probabilities in its registers; on an M2, whose one `8 × 8 × 8`
     /// both transports offer, the plane reads its sums through windows only.
     #[test]
     fn the_held_planes_run_where_a_sum_stays_in_its_registers() {
         let (nvidia, m2) = (nvidia(), m2());
-        for settings in PlaneQueryGradientMicrokernel::settings(&nvidia) {
+        let bouncing = |settings: &<PlaneQueryGradientMicrokernel as Microkernel>::Settings| {
+            settings.scratch != Scratch::WholeGrid
+        };
+        for settings in PlaneQueryGradientMicrokernel::settings(&nvidia)
+            .into_iter()
+            .filter(bouncing)
+        {
             let planes: Vec<_> =
                 PlaneQueryGradientMicrokernel::candidates(&nvidia, &item(), &settings).collect();
             assert!(!planes.is_empty(), "{settings} on NVIDIA finds no plane");
@@ -577,10 +582,10 @@ mod tests {
         }
     }
 
-    /// A scratch the query gradient's instruction would not use declines: a held plane's units
-    /// scale their own cells, so bouncing its whole grid changes nothing.
+    /// A whole grid on an instruction that bounces nothing declines: a held plane's units scale
+    /// their own cells, so the setting would race the one-tile one for the same kernel.
     #[test]
-    fn a_scratch_the_instruction_ignores_declines() {
+    fn a_whole_grid_bouncing_nothing_declines() {
         let settings = PlaneQueryGradientMicrokernelSettings::DEFAULT
             .score_in_fragments()
             .whole_grid();

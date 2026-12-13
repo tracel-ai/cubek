@@ -12,22 +12,23 @@ pub struct ScoreHolding {
 }
 
 impl ScoreHolding {
-    /// `holder`, and `scratch` for sums drained through `sum`'s instruction: none where the
-    /// scratch would change nothing, a window for an instruction whose units hold their own cells
-    /// and scale them in place, or no window for one that drains by bouncing its cells through
-    /// shared memory, which opens one tile itself.
+    /// `holder`, and `scratch` for sums drained through `sum`'s instruction: as asked where the
+    /// instruction drains by bouncing its cells through shared memory, a cmma one; none for one
+    /// whose units hold their own cells and scale them in place, where one tile at a time is the
+    /// least it bounces. `None` for a whole grid on such an instruction, which would bounce
+    /// nothing either.
     pub fn new(
         holder: ScoreHolder,
         scratch: Scratch,
         sum: &PlaneFragmentMatmulMicrokernel,
     ) -> Option<Self> {
         let bounces = sum.cost().bounced_cell.is_some();
-        match (bounces, scratch) {
-            (true, Scratch::OneTile | Scratch::WholeGrid) | (false, Scratch::None) => {
-                Some(Self { holder, scratch })
-            }
-            (true, Scratch::None) | (false, Scratch::OneTile | Scratch::WholeGrid) => None,
-        }
+        let scratch = match (bounces, scratch) {
+            (true, scratch) => Some(scratch),
+            (false, Scratch::None | Scratch::OneTile) => Some(Scratch::None),
+            (false, Scratch::WholeGrid) => None,
+        };
+        scratch.map(|scratch| Self { holder, scratch })
     }
 
     /// Bytes of a plane's windows over a step's score of `cells` cells: the scores and the
