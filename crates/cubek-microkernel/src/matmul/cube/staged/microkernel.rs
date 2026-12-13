@@ -20,7 +20,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// The comptime decisions a cube's walk reads, kept apart from the microkernel's layout and output
 /// so the walk runs from these alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeStagedWalk {
+pub struct CubeStagedMatmulResolved {
     pub drain: CubeStagedDrain,
     pub filling_planes: usize,
     /// Stages in flight while its planes contract one, that one included.
@@ -41,7 +41,7 @@ pub struct CubeStagedWalk {
     pub room: RingRoom,
 }
 
-impl CubeStagedWalk {
+impl CubeStagedMatmulResolved {
     /// The side of the product its stages do not hold, read where it lies.
     ///
     /// # Panics
@@ -52,7 +52,9 @@ impl CubeStagedWalk {
             StagedOperands::Lhs => Side::Rhs,
             StagedOperands::Rhs => Side::Lhs,
             StagedOperands::Both => {
-                panic!("CubeStagedWalk: a walk staging both inputs reads none where it lies")
+                panic!(
+                    "CubeStagedMatmulResolved: a walk staging both inputs reads none where it lies"
+                )
             }
         }
     }
@@ -65,7 +67,7 @@ impl CubeStagedWalk {
 }
 
 #[cube]
-impl CubeStagedWalk {
+impl CubeStagedMatmulResolved {
     /// A zeroed sum over `over`'s box, its planes reading `a` and `b` as `walk` says: opened on
     /// the factor the instruction's rows lie along first, which fills its `A`, in the instruction
     /// the tile layer picks for them.
@@ -73,7 +75,7 @@ impl CubeStagedWalk {
         over: &Tile,
         a: &Tile,
         b: &Tile,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
     ) -> Tile {
         let mut sum = match walk.rows_along {
             PlaneFragmentRowsAlong::M => over.accumulator::<EA>(a, b, Semiring::SumProd),
@@ -87,7 +89,7 @@ impl CubeStagedWalk {
     /// `input` as the walk's stages hold it: as it lies, its scales kept beside its values, where
     /// the fill copies the inputs as stored and the planes decode them as they load; as it is
     /// where the fill decodes it. A float input carries no scales and stages as before.
-    pub(crate) fn as_staged(input: &Tile, #[comptime] walk: CubeStagedWalk) -> Tile {
+    pub(crate) fn as_staged(input: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
         if walk.decoded().is_none() {
             input.scales_kept_beside()
         } else {
@@ -98,7 +100,7 @@ impl CubeStagedWalk {
     /// `sum`, walked, bouncing its fragments through the scratch `walk` holds as it drains. The
     /// scratch is opened once the walk has freed its stages, past a cube barrier, so it takes
     /// their bytes rather than its own.
-    pub fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedWalk) -> Tile {
+    pub fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
         if walk.scratch != Scratch::None {
             sync_cube();
         }
@@ -114,7 +116,7 @@ impl CubeStagedWalk {
         a: &Tile,
         b: &Tile,
         over: &Tile,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSum {
         if walk.filling_planes == 0 {
@@ -131,7 +133,7 @@ impl CubeStagedWalk {
         a: &Tile,
         b: &Tile,
         over: &Tile,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSum {
         let (a, a_scale) = a.factor();
@@ -164,7 +166,7 @@ impl CubeStagedWalk {
         a: &Tile,
         b: &Tile,
         over: &Tile,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSum {
         let (a, a_scale) = a.factor();
@@ -243,7 +245,7 @@ impl CubeStagedWalk {
 
     /// Under the TMA store, the ring freed and the cube met on a barrier, so the box declared next
     /// takes the stages' bytes with no plane still reading them.
-    fn free_ring_for_box(stages: &Stages<OperandPair>, #[comptime] walk: CubeStagedWalk) {
+    fn free_ring_for_box(stages: &Stages<OperandPair>, #[comptime] walk: CubeStagedMatmulResolved) {
         // One branch holding two statements: split out, the pair would name nothing of its own.
         if comptime!(walk.store == CubeStagedStore::Tma) {
             stages.free();
@@ -264,7 +266,7 @@ impl CubeStagedWalk {
         cube: &Region,
         #[comptime] along: Dimension,
         #[comptime] planes: NonZeroUsize,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) {
         let c = dest.tile().at(cube);
@@ -289,7 +291,7 @@ impl CubeStagedWalk {
         b: &Tile,
         dest: &D,
         cube: &Region,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) {
         if walk.filling_planes > 0 {
@@ -305,7 +307,7 @@ impl CubeStagedWalk {
         b: &Tile,
         dest: &D,
         cube: &Region,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) {
         let c = dest.tile().at(cube);
@@ -321,7 +323,7 @@ impl CubeStagedWalk {
         b: &Tile,
         dest: &D,
         cube: &Region,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) {
         let staged = dest.tile().at(cube).smem_box();
@@ -337,7 +339,7 @@ impl CubeStagedWalk {
         sum_stage: &Tile,
         a_stage: &Tile,
         b_stage: &Tile,
-        #[comptime] walk: CubeStagedWalk,
+        #[comptime] walk: CubeStagedMatmulResolved,
     ) {
         for plane in stage {
             plane_fragment_microkernel(
@@ -387,21 +389,21 @@ pub fn cube_staged_microkernel<EA: Numeric, D: ServedDestination>(
     b: &Tile,
     dest: &D,
     cube: &Region,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
 ) {
     let c = dest.tile().at(cube);
 
     match (walk.drain, walk.store) {
         (CubeStagedDrain::EachPlane, CubeStagedStore::Fragments) => {
-            CubeStagedWalk::sum_planes::<EA>(run, a, b, &c, walk, storage)
+            CubeStagedMatmulResolved::sum_planes::<EA>(run, a, b, &c, walk, storage)
                 .consumed_by::<D>(dest, cube);
         }
         (CubeStagedDrain::EachPlane, CubeStagedStore::Tma) => {
-            CubeStagedWalk::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage);
+            CubeStagedMatmulResolved::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage);
         }
         (CubeStagedDrain::Merged { along, planes }, CubeStagedStore::Fragments) => {
-            CubeStagedWalk::merge_planes::<EA, D>(
+            CubeStagedMatmulResolved::merge_planes::<EA, D>(
                 run, a, b, dest, cube, along, planes, walk, storage,
             );
         }
@@ -427,7 +429,7 @@ pub fn cube_staged_sum_microkernel(
     sum: &Tile,
     a: &Tile,
     b: &Tile,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
 ) {
     let mut stages = Stages::smem_factors(
@@ -456,12 +458,12 @@ pub fn cube_staged_sum_microkernel(
 struct CubeStagedStepContractor {
     sum: Tile,
     #[cube(comptime)]
-    walk: CubeStagedWalk,
+    walk: CubeStagedMatmulResolved,
 }
 
 #[cube]
 impl CubeStagedStepContractor {
-    fn new(sum: &Tile, #[comptime] walk: CubeStagedWalk) -> CubeStagedStepContractor {
+    fn new(sum: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> CubeStagedStepContractor {
         CubeStagedStepContractor {
             sum: sum.clone(),
             walk,
@@ -490,7 +492,7 @@ impl StepContractor for CubeStagedStepContractor {
     /// The stage at `stage`, `a_stage · b_stage`, contracted whole.
     fn contract_stage(&self, stage: &Region, a_stage: &Tile, b_stage: &Tile) {
         let sum_stage = self.sum.at(stage);
-        CubeStagedWalk::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
+        CubeStagedMatmulResolved::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
     }
 
     /// The steps of `K` this unit's planes take of the stage at `stage`, in order.
@@ -538,14 +540,14 @@ impl StepContractor for CubeStagedStepContractor {
 struct PlaneGroupStages {
     sum: Tile,
     #[cube(comptime)]
-    walk: CubeStagedWalk,
+    walk: CubeStagedMatmulResolved,
 }
 
 #[cube]
 impl AsyncStage for PlaneGroupStages {
     fn issue(&self, region: &Region, lhs: &Tile, rhs: &Tile) -> Pending<()> {
         let sum_stage = self.sum.at(region);
-        CubeStagedWalk::contract_stage(region, &sum_stage, lhs, rhs, self.walk);
+        CubeStagedMatmulResolved::contract_stage(region, &sum_stage, lhs, rhs, self.walk);
         self.sum.commit()
     }
 

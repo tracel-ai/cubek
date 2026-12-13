@@ -1,7 +1,7 @@
 use crate::kernels::tiled::{bias_tile, cube_bias_add};
 use cubecl::tile::{Dimension, Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
+use cubek_microkernel::matmul::cube::{CubeStagedMatmulResolved, cube_staged_microkernel};
 
 /// Every cube running the cube microkernel on its box of the output, staging a gathered input and
 /// an rhs held as `storage`, then adding the channel bias to the tiles its planes wrote.
@@ -24,7 +24,7 @@ pub fn cube_staged_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
     out: &mut TileTensor<'_>,
     bias: ComptimeOption<&TileTensor<'static>>,
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[comptime] bias_dimensions: Vec<Dimension>,
     #[define(EA, EL, EO)] _elements: [ElemType; 3],

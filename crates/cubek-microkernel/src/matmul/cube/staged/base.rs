@@ -1,7 +1,7 @@
 use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::{
-    CubeStagedFill, CubeStagedFillingDecline, CubeStagedMatmulMicrokernelSettings, CubeStagedStore,
-    CubeStagedWalk, CubeStagedWgmmaDecline, MatmulCubeSpace, MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedFillingDecline, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedMatmulResolved, CubeStagedStore, MatmulCubeSpace, MatmulPlaneLayout,
 };
 use crate::matmul::plane::{
     PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel,
@@ -353,11 +353,11 @@ impl CubeStagedMatmulMicrokernel {
     /// # Panics
     ///
     /// Where the microkernel is not resolved.
-    pub fn walk(&self) -> CubeStagedWalk {
+    pub fn walk(&self) -> CubeStagedMatmulResolved {
         let room = self
             .room
             .expect("a kernel should walk only a resolved microkernel");
-        CubeStagedWalk {
+        CubeStagedMatmulResolved {
             drain: self.drain(),
             filling_planes: self.fill.filling_planes,
             pipelining: self.pipelining,
@@ -372,7 +372,7 @@ impl CubeStagedMatmulMicrokernel {
     }
 
     /// What its kernel's planes load `input` of `item` from, as the tile layer states it where
-    /// the kernel opens the sum on it ([`CubeStagedWalk::open_sum`]): values its fill decodes,
+    /// the kernel opens the sum on it ([`CubeStagedMatmulResolved::open_sum`]): values its fill decodes,
     /// packed fields or the words of a float its stages hold as another
     /// ([`FragmentSource::Decoded`]); a float input's values as bound, as the TMA engine lands
     /// them where it fills the stages. `None` for packed codes staged as they are stored, whose
@@ -577,7 +577,7 @@ impl CubeStagedMatmulMicrokernel {
         packings: MatmulOperands<Option<Packing>>,
         cube_space: &MatmulCubeSpace,
         neighbours: CubeStagedNeighbours,
-    ) -> Result<CubeStagedResolved, Decline> {
+    ) -> Result<CubeStagedMatmulResolution, Decline> {
         let placed = CubeStagedBox {
             stage: self.stage(cube_space),
             contracting_planes: self.contracting_planes(),
@@ -621,7 +621,7 @@ impl CubeStagedMatmulMicrokernel {
         item: &MatmulWorkItem,
         packings: MatmulOperands<Option<Packing>>,
         placed: &CubeStagedBox,
-    ) -> Result<CubeStagedResolved, Decline> {
+    ) -> Result<CubeStagedMatmulResolution, Decline> {
         let stage = &placed.stage;
         let plane_width = self.plane.instruction().units(hw)?;
         let operands = self.staged_operands(item, stage, packings);
@@ -686,7 +686,7 @@ impl CubeStagedMatmulMicrokernel {
             ..self
         };
         let memory = settled.shared_memory_of(hw, item, packings, placed, &storage, window);
-        Ok(CubeStagedResolved {
+        Ok(CubeStagedMatmulResolution {
             microkernel: Self {
                 room: Some(memory.room),
                 ..settled
@@ -788,7 +788,7 @@ pub enum CubeStagedWindowPlacement {
 /// resolving decided: how its stages hold their cells, the width of its planes, and the bytes of
 /// shared memory one cube holds, what its routine holds beside its stages included.
 #[derive(Debug, Clone)]
-pub struct CubeStagedResolved {
+pub struct CubeStagedMatmulResolution {
     pub microkernel: CubeStagedMatmulMicrokernel,
     pub storage: StageStorage,
     pub plane_width: u32,
@@ -1312,7 +1312,7 @@ impl CubeStagedMatmulMicrokernel {
             false => stored,
         };
         // The windows and the accumulator open once the walk has freed its stages, and take
-        // their bytes (`CubeStagedWalk::drain_sum`, `cube_staged_microkernel`), or open beside
+        // their bytes (`CubeStagedMatmulResolved::drain_sum`, `cube_staged_microkernel`), or open beside
         // them where the routine keeps the stages live.
         let neighbours = placed.neighbours;
         let drained_beside = match neighbours.windows {
@@ -1394,6 +1394,54 @@ impl CubeStagedMatmulMicrokernel {
             0 => StagedOperand::ring_fill(&operands),
             _ => RingFill::Unheld,
         }
+    }
+}
+
+/// Why a cube does not run a plane group MMA its plane microkernel elected: what only the cube's
+/// fill and drain decide, beside the device and product rules the plane microkernel checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CubeStagedWgmmaDecline {
+    /// Its stages arrive by anything but the TMA engine, which alone lays the swizzled rows its
+    /// descriptors read.
+    Unlanded,
+    /// No plane is set aside to fill its stages: the walk's slots would be released as each
+    /// consume returns rather than once the MMAs reading them are done.
+    NoFillingPlanes,
+    /// Its sum is merged, along `K` or through a bounce, where it drains straight into its output.
+    Merged,
+}
+
+impl CubeStagedWgmmaDecline {
+    /// Why a cube filled as `fill`, its planes split `planes_along_k` ways along `K` and its sum
+    /// merged where `merges`, cannot run a plane group MMA; `None` where it can.
+    fn new(fill: &CubeStagedFill, planes_along_k: NonZeroUsize, merges: bool) -> Option<Self> {
+        if fill.engine != CopyEngine::Tma {
+            Some(Self::Unlanded)
+        } else if fill.filling_planes == 0 {
+            Some(Self::NoFillingPlanes)
+        } else if planes_along_k.get() > 1 || merges {
+            Some(Self::Merged)
+        } else {
+            None
+        }
+    }
+}
+
+impl From<CubeStagedWgmmaDecline> for Decline {
+    fn from(decline: CubeStagedWgmmaDecline) -> Self {
+        let details = match decline {
+            CubeStagedWgmmaDecline::Unlanded => {
+                "a plane group MMA reads its stages as the TMA engine lands them"
+            }
+            CubeStagedWgmmaDecline::NoFillingPlanes => {
+                "a plane group MMA releases its stages once its MMAs are done, which needs planes \
+                 of their own to fill them"
+            }
+            CubeStagedWgmmaDecline::Merged => {
+                "a plane group MMA's sum drains straight into its output, which no merge of the planes' sums reaches"
+            }
+        };
+        Decline::Unserved { why: details }
     }
 }
 

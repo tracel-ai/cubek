@@ -8,8 +8,8 @@ use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, StageStorage, Tile, 
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
     CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
-    CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedNeighbours,
-    CubeStagedWalk, cube_shuffle_microkernel, cube_staged_microkernel,
+    CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolved,
+    CubeStagedNeighbours, cube_shuffle_microkernel, cube_staged_microkernel,
 };
 use cubek_microkernel::matmul::{
     MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
@@ -276,7 +276,7 @@ fn cube_staged_kernel<EA: Numeric, EL: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL)] _elements: [ElemType; 2],
 ) {

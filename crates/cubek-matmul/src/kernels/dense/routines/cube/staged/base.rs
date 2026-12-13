@@ -23,8 +23,9 @@ use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
-    CubeStagedMatmulMicrokernelSettings, CubeStagedNeighbours, CubeStagedResolved, CubeStagedStore,
-    CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace, MatmulCubeWrite,
+    CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedNeighbours,
+    CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace,
+    MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
@@ -113,7 +114,7 @@ pub(crate) struct CubeStagedPlacement<'a> {
     /// The item its planes contract ([`CubeStagedMatmulMicrokernel::contracted`]).
     pub(crate) contracted: MatmulWorkItem,
     /// Its microkernel, resolved against the box it was placed in.
-    pub(crate) resolved: CubeStagedResolved,
+    pub(crate) resolved: CubeStagedMatmulResolution,
     /// The box one cube covers.
     pub(crate) cube_space: MatmulCubeSpace,
 }

@@ -10,7 +10,7 @@ use cubecl::tile::{
 };
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedNeighbours, CubeStagedWalk, CubeStagedWindowPlacement,
+    CubeStagedMatmulResolved, CubeStagedNeighbours, CubeStagedWindowPlacement,
 };
 use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
@@ -236,7 +236,7 @@ fn hypercube_staged_kernel<EA: Numeric, EL: Numeric, VO: Size>(
     slots: &mut TileTensor<'_>,
     arrivals: &[Atomic<u32>],
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL)] _elements: [ElemType; 2],
 ) {

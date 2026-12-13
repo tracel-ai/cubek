@@ -1,4 +1,4 @@
-use crate::matmul::cube::{CubeStagedWalk, cube_staged_sum_microkernel};
+use crate::matmul::cube::{CubeStagedMatmulResolved, cube_staged_sum_microkernel};
 use cubecl::tile::launch::{LastArrival, ServedDestination};
 use cubecl::tile::{StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -22,21 +22,21 @@ pub fn hypercube_staged_last_arrival_microkernel<'a, EA: Numeric, D: ServedDesti
     b: &Tile,
     merge: LastArrival<'a>,
     dest: &D,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
 ) {
     let slot = merge.tile();
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
     let (a, b) = (
-        CubeStagedWalk::as_staged(&a, walk),
-        CubeStagedWalk::as_staged(&b, walk),
+        CubeStagedMatmulResolved::as_staged(&a, walk),
+        CubeStagedMatmulResolved::as_staged(&b, walk),
     );
 
-    let sum = CubeStagedWalk::open_sum::<EA>(&slot, &a, &b, walk);
+    let sum = CubeStagedMatmulResolved::open_sum::<EA>(&slot, &a, &b, walk);
     cube_staged_sum_microkernel(run, &sum, &a, &b, walk, storage);
 
-    let sum = CubeStagedWalk::drain_sum(sum, walk)
+    let sum = CubeStagedMatmulResolved::drain_sum(sum, walk)
         .mul(&a_scale)
         .mul(&b_scale);
     merge.hand_on::<D>(&sum, dest);

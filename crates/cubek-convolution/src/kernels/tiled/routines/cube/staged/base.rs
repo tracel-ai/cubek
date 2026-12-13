@@ -8,7 +8,7 @@ use crate::kernels::tiled::{
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
-    CubeStagedNeighbours, CubeStagedWalk,
+    CubeStagedMatmulResolved, CubeStagedNeighbours,
 };
 use cubek_microkernel::matmul::{
     MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
@@ -163,7 +163,7 @@ impl ConvRoutine for CubeStagedConvRoutine {
     /// Every cube staging for its planes, which read the stage.
     fn dispatch(launch: ConvLaunch<CubeStagedConvBlueprint>) {
         let (binding, blueprint) = launch.into_parts();
-        let walk = CubeStagedWalk {
+        let walk = CubeStagedMatmulResolved {
             contracted: blueprint.contracted,
             ..blueprint.microkernel.walk()
         };
