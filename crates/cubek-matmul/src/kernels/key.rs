@@ -480,19 +480,9 @@ mod destination_serde {
     }
 }
 
-/// Unified, idempotent autotune key for tiled matrix multiplication, its extents bucketed
-/// logarithmically (`O(log N)` distinct keys).
-///
-/// # Guarantees
-///
-/// Bucketing preserves:
-/// - Zero extents (`0` is never clamped to `1`).
-/// - Exact power-of-two divisibility along `k`, `n`, and col-major `m` (so re-keying any
-///   representative produces the identical key across row, col, pitched, and tiled layouts).
-/// - Few-rows streamed admission (`m_count * batch_count` stays on the same side of
-///   [`FLOAT_FEW_ROWS`] and [`QUANTIZED_FEW_ROWS`]).
-/// - Distinct input/output element types, output layout, output/operand start alignments,
-///   destination kind, caller-requested `MatmulReading`, workspace availability, and index tables.
+/// Unified autotune key for tiled matrix multiplication. [`from_metadata`](Self::from_metadata)
+/// buckets a launch's extents into one; [`dense`](Self::dense) and a struct literal take them as
+/// given.
 #[derive(Hash, Eq, PartialEq, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct MatmulKey {
     pub elements: MatmulElements,
@@ -669,12 +659,30 @@ impl MatmulKey {
         )
     }
 
-    /// Constructs the logarithmic, idempotent, admission-preserving [`MatmulKey`] from operand
-    /// metadata and launch options.
+    /// Constructs a launch's [`MatmulKey`] from its operand metadata and options, bucketing its
+    /// extents.
     ///
     /// # Assumptions
     ///
     /// - Both `lhs_in.meta` and `rhs_in.meta` have logical rank `>= 2` and valid storage tiling.
+    ///
+    /// # Guarantees
+    ///
+    /// - Idempotent: re-keying any representative produces the identical key, across row, col,
+    ///   pitched and tiled layouts.
+    /// - Each extent keys to its power-of-two bucket, so extents up to `N` give `O(log N)`
+    ///   distinct keys.
+    /// - A zero extent keys as zero, never clamped to `1`.
+    /// - Power-of-two divisibility along `k`, `n` and col-major `m` is kept up to each extent's
+    ///   alignment ceiling: [`LineAlignment::MAX_LANE_COUNT`] along a float product's `k` and `n`
+    ///   and along col-major `m`, and `MAX_PACKED_K_ALIGN_COUNT` and `MAX_PACKED_N_ALIGN_COUNT`
+    ///   along a packed product's `k` and `n`.
+    /// - Where the rhs is shared, [`streamed_rows`](Self::streamed_rows) is at most
+    ///   [`FLOAT_FEW_ROWS`], and at most [`QUANTIZED_FEW_ROWS`], exactly where the launch's
+    ///   `m * batches` is.
+    /// - Launches that differ in their elements, output layout, destination, requested
+    ///   `MatmulReading`, workspace or index table, or in an output or operand start alignment
+    ///   classed up to [`StartAlignment::MAX_BYTES`], key differently.
     ///
     /// # Panics
     ///
