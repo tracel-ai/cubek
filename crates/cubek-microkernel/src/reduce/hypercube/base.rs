@@ -340,6 +340,19 @@ mod tests {
         );
     }
 
+    /// The cube's own Decline comes through: a range of plane widths.
+    #[test]
+    fn it_declines_where_its_cube_declines() {
+        let hw = devices::rdna_range();
+        let settings = HypercubeLastArrivalReduceMicrokernel::settings(&hw)[0];
+        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
+        let declined = HypercubeLastArrivalReduceMicrokernel::best(&hw, &item, &settings);
+        assert!(
+            matches!(declined, Err(Decline::ImprecisePlaneDim { .. })),
+            "{declined:?}"
+        );
+    }
+
     /// The merged carrier and one partial, a line each, beside two registers.
     #[test]
     fn its_estimate_counts_the_merged_carrier_and_a_partial() {

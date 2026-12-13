@@ -177,24 +177,11 @@ mod tests {
     use cubecl::ir::FloatKind;
     use cubek_std::devices;
 
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-
-    /// `operation` on f32 values, its lines along `lines_along`, writing what the operation writes.
-    fn item(operation: ReduceOperation, lines_along: Dimension) -> ReduceWorkItem {
-        ReduceWorkItem {
-            operation,
-            input: F32,
-            accumulator: F32,
-            lines_along,
-            writes: operation.writes(),
-        }
-    }
-
     /// `operation`'s item along the row, writing both halves.
     fn both_halves(operation: ReduceOperation) -> ReduceWorkItem {
         ReduceWorkItem {
             writes: ReduceWrites::Both,
-            ..item(operation, REDUCED)
+            ..ReduceWorkItem::along_f32(operation)
         }
     }
 
@@ -202,7 +189,7 @@ mod tests {
     #[test]
     fn along_the_axis_the_output_takes_a_cell_a_row() {
         assert_eq!(
-            item(ReduceOperation::Sum, REDUCED).requirement(),
+            ReduceWorkItem::along_f32(ReduceOperation::Sum).requirement(),
             VectorRequirement::Elementwise {
                 operand: ReduceOperand::Out
             }
@@ -212,7 +199,11 @@ mod tests {
     #[test]
     fn across_the_axis_an_input_line_is_an_output_line() {
         assert_eq!(
-            item(ReduceOperation::Sum, BATCH).requirement(),
+            ReduceWorkItem {
+                lines_along: BATCH,
+                ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+            }
+            .requirement(),
             VectorRequirement::Together {
                 operand: ReduceOperand::Input,
                 with: ReduceOperand::Out,
@@ -224,12 +215,9 @@ mod tests {
     #[test]
     fn a_unit_holds_its_carriers_lines_and_two() {
         const KEPT_COUNT: u32 = 3;
-        let work = item(
-            ReduceOperation::ArgTopK {
-                k: KEPT_COUNT as usize,
-            },
-            REDUCED,
-        )
+        let work = ReduceWorkItem::along_f32(ReduceOperation::ArgTopK {
+            k: KEPT_COUNT as usize,
+        })
         .unit_work();
         assert_eq!(work.registers, 2 * KEPT_COUNT + 2);
     }
@@ -237,19 +225,16 @@ mod tests {
     #[test]
     fn a_merge_holds_two_carriers_lines_and_two() {
         const KEPT_COUNT: u32 = 3;
-        let work = item(
-            ReduceOperation::TopK {
-                k: KEPT_COUNT as usize,
-            },
-            REDUCED,
-        )
+        let work = ReduceWorkItem::along_f32(ReduceOperation::TopK {
+            k: KEPT_COUNT as usize,
+        })
         .merge_work();
         assert_eq!(work.registers, 2 * KEPT_COUNT + 2);
     }
 
     #[test]
     fn a_unit_computes_on_vectors() {
-        let work = item(ReduceOperation::Sum, REDUCED).unit_work();
+        let work = ReduceWorkItem::along_f32(ReduceOperation::Sum).unit_work();
         assert_eq!(work.instruction, ArithmeticInstruction::Vector);
     }
 
@@ -260,7 +245,9 @@ mod tests {
 
     #[test]
     fn an_arg_max_writes_its_indices() {
-        assert!(item(ReduceOperation::ArgMax, REDUCED).writes_what_its_operation_allows());
+        assert!(
+            ReduceWorkItem::along_f32(ReduceOperation::ArgMax).writes_what_its_operation_allows()
+        );
     }
 
     #[test]
@@ -273,7 +260,7 @@ mod tests {
     fn an_arg_max_writing_its_values_alone_panics_on_the_host() {
         ReduceWorkItem {
             writes: ReduceWrites::Values,
-            ..item(ReduceOperation::ArgMax, REDUCED)
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgMax)
         }
         .requirement();
     }
@@ -282,24 +269,24 @@ mod tests {
     fn an_arg_max_never_writes_its_values_alone() {
         let values_alone = ReduceWorkItem {
             writes: ReduceWrites::Values,
-            ..item(ReduceOperation::ArgMax, REDUCED)
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgMax)
         };
         assert!(!values_alone.writes_what_its_operation_allows());
     }
 
     #[test]
     fn partials_of_indices_take_them() {
-        assert!(item(ReduceOperation::ArgMax, REDUCED).takes_partial_indices(true));
+        assert!(ReduceWorkItem::along_f32(ReduceOperation::ArgMax).takes_partial_indices(true));
     }
 
     #[test]
     fn partials_of_indices_refuse_to_do_without() {
-        assert!(!item(ReduceOperation::ArgMax, REDUCED).takes_partial_indices(false));
+        assert!(!ReduceWorkItem::along_f32(ReduceOperation::ArgMax).takes_partial_indices(false));
     }
 
     #[test]
     fn partials_of_values_refuse_indices() {
-        assert!(!item(ReduceOperation::Sum, REDUCED).takes_partial_indices(true));
+        assert!(!ReduceWorkItem::along_f32(ReduceOperation::Sum).takes_partial_indices(true));
     }
 
     #[test]
@@ -309,21 +296,22 @@ mod tests {
 
     #[test]
     fn an_item_that_writes_one_half_refuses_indices() {
-        assert!(!item(ReduceOperation::ArgMax, REDUCED).takes_handed_indices(true));
+        assert!(!ReduceWorkItem::along_f32(ReduceOperation::ArgMax).takes_handed_indices(true));
     }
 
     /// m2_pro reports no register count: sixteen of four f32 values. A top-k's values alone keep
     /// lines four wide at sixteen slots.
     #[test]
     fn a_top_k_of_f32_keeps_lines_four_wide_at_sixteen_slots_on_m2_pro() {
-        let widest = item(ReduceOperation::TopK { k: 16 }, REDUCED).widest_line(&devices::m2_pro());
+        let widest = ReduceWorkItem::along_f32(ReduceOperation::TopK { k: 16 })
+            .widest_line(&devices::m2_pro());
         assert_eq!(widest, Some(4));
     }
 
     #[test]
     fn an_arg_top_k_of_f32_keeps_lines_two_wide_at_sixteen_slots_on_m2_pro() {
-        let widest =
-            item(ReduceOperation::ArgTopK { k: 16 }, REDUCED).widest_line(&devices::m2_pro());
+        let widest = ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 16 })
+            .widest_line(&devices::m2_pro());
         assert_eq!(widest, Some(2));
     }
 
@@ -335,7 +323,7 @@ mod tests {
         let item = ReduceWorkItem {
             input: f16,
             accumulator: f16,
-            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED)
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 8 })
         };
         assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
     }
@@ -347,7 +335,7 @@ mod tests {
         let item = ReduceWorkItem {
             input: i8,
             accumulator: i8,
-            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED)
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 8 })
         };
         assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
     }
@@ -360,7 +348,7 @@ mod tests {
         let item = ReduceWorkItem {
             input: f16,
             accumulator: f16,
-            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED)
+            ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 8 })
         };
         assert_eq!(item.widest_line(&devices::strix_halo()), Some(4));
     }
@@ -368,7 +356,8 @@ mod tests {
     #[test]
     fn along_the_row_every_lane_is_the_rows() {
         assert_eq!(
-            item(ReduceOperation::Sum, REDUCED).row_lanes_at_lane_count(LINE_LANE_COUNT),
+            ReduceWorkItem::along_f32(ReduceOperation::Sum)
+                .row_lanes_at_lane_count(LINE_LANE_COUNT),
             LINE_LANE_COUNT
         );
     }
@@ -376,7 +365,11 @@ mod tests {
     #[test]
     fn across_rows_a_lane_is_its_own_rows() {
         assert_eq!(
-            item(ReduceOperation::Sum, BATCH).row_lanes_at_lane_count(LINE_LANE_COUNT),
+            ReduceWorkItem {
+                lines_along: BATCH,
+                ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+            }
+            .row_lanes_at_lane_count(LINE_LANE_COUNT),
             1
         );
     }
@@ -389,7 +382,8 @@ mod tests {
     fn values_alone_stage_a_line_each_and_one_more() {
         let line = LINE_LANE_COUNT * size_of::<f32>();
         assert_eq!(
-            item(ReduceOperation::Sum, REDUCED).staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
+            ReduceWorkItem::along_f32(ReduceOperation::Sum)
+                .staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
             PARTIAL_COUNT * line + line
         );
     }
@@ -398,7 +392,8 @@ mod tests {
     fn indexed_values_stage_two_lines_each() {
         let line = LINE_LANE_COUNT * size_of::<f32>();
         assert_eq!(
-            item(ReduceOperation::ArgMax, REDUCED).staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
+            ReduceWorkItem::along_f32(ReduceOperation::ArgMax)
+                .staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
             2 * PARTIAL_COUNT * line
         );
     }
