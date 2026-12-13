@@ -26,7 +26,7 @@ cached length `c_b` passes `c_b + q_b`.
 |---|---|---|
 | What is stored | `cache` | float keys and values (`AttentionCache::Float`), or a packed cache (codes, norms, codebooks) |
 | What a float side is multiplied by | `AttentionCache::Float::scales` | nothing, or one `f32` over all its keys or all its values |
-| Which positions a sequence reads | `AttentionCache::Float::blocks` | every attended one, or blocks of `size` consecutive positions, a `u32` list `[b, n]` of block numbers: sequence `b`'s keys are its listed blocks laid end to end, and its length counts them |
+| Which positions a sequence reads | `AttentionCache::Float::blocks` | every attended one, or blocks of `position_count` consecutive positions, a `u32` list `[b, n]` of block numbers: sequence `b`'s keys are its listed blocks laid end to end, and its length counts them |
 | Where a position lies | `pages` | each sequence's own positions `[b, kv, s, ·]`, or pools of pages `[pages, kv, page_size, ·]` named by a `u32` table `[b, pages_per_sequence]` |
 
 A source only says how a tile of positions `[p, p + T)` of sequence `b` and key head `h` is

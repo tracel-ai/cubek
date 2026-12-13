@@ -331,7 +331,6 @@ impl AttentionRoutineProblem {
 impl AttentionRoutineProblem {
     /// A problem of dense operands of `element` throughout, their views starting where their
     /// buffers do: what a routine's pure tests prepare against.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dense(
         (batch, heads, kv_heads): (usize, usize, usize),
         (queries, keys): (usize, usize),

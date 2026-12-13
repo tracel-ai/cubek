@@ -358,7 +358,7 @@ impl UnitConvertQueryAttentionRoutine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT};
+    use crate::ATTENTION_WORKSPACE_SHORT;
     use cubecl::ir::FloatKind;
     use cubek_std::devices;
 
@@ -407,33 +407,26 @@ mod tests {
         assert!(UnitConvertQueryAttentionRoutine::prepare(&hw, &problem, &settings).is_ok());
     }
 
-    /// A query converts only into a workspace that holds it: none attached, or one too short,
-    /// declines.
+    /// A query converts only into a workspace that holds it: one a byte short declines.
     #[test]
     fn a_workspace_short_of_the_query_declines() {
-        let hw = devices::m2_pro();
         let problem = UnitConvertQueryAttentionProblem {
             element_count: 3 * 5 * 7,
             stored: ElemType::Float(FloatKind::F32),
             served: ElemType::Float(FloatKind::F16),
             workspace: None,
         };
-        let settings = UnitConvertQueryAttentionRoutineSettings::DEFAULT;
-        let short = AttentionWorkspaceBytes {
-            query_bytes: problem.workspace_bytes().query_bytes - 1,
-            ..AttentionWorkspaceBytes::UNBOUNDED
-        };
-
-        assert_eq!(
-            UnitConvertQueryAttentionRoutine::prepare(&hw, &problem, &settings).err(),
-            Some(ATTENTION_WORKSPACE_ABSENT)
-        );
         let short = UnitConvertQueryAttentionProblem {
-            workspace: Some(short),
+            workspace: Some(AttentionWorkspaceBytes {
+                query_bytes: problem.workspace_bytes().query_bytes - 1,
+                ..AttentionWorkspaceBytes::UNBOUNDED
+            }),
             ..problem
         };
+        let settings = UnitConvertQueryAttentionRoutineSettings::DEFAULT;
+
         assert_eq!(
-            UnitConvertQueryAttentionRoutine::prepare(&hw, &short, &settings).err(),
+            UnitConvertQueryAttentionRoutine::prepare(&devices::m2_pro(), &short, &settings).err(),
             Some(ATTENTION_WORKSPACE_SHORT)
         );
     }

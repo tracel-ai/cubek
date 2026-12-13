@@ -396,9 +396,10 @@ mod tests {
         assert_eq!(attention(dense(), paged_packed), None);
     }
 
-    /// Blocks listed none a sequence read as that empty table, nothing launched to compose it.
+    /// A table of no entry, over no sequence of a cache in pages, reads as itself, nothing
+    /// launched to compose it with the pages.
     #[test]
-    fn lists_of_no_block_read_as_their_own_table() {
+    fn a_table_of_no_entry_reads_as_itself() {
         let client: Client = cubecl::test_device().client();
         let tensor = |shape: &[usize], element: ElemType| {
             PlainTensor::from_handle(
@@ -408,26 +409,27 @@ mod tests {
                     .generate_without_host_data(),
             )
         };
-        let f32 = f32::elem_type_native();
-        let table = tensor(&[1, 2], u32::elem_type_native()).viewed(Metadata::new([1, 0], [2, 1]));
+        let (f32, u32) = (f32::elem_type_native(), u32::elem_type_native());
+        let no_sequence = || tensor(&[1, 2], u32).viewed(Metadata::new([0, 2], [2, 1]));
         let kv = KvSource::new(AttentionCache::Float {
-            key: tensor(&[1, 2, 16, 8], f32),
-            value: tensor(&[1, 2, 16, 8], f32),
+            key: tensor(&[2, 2, 16, 8], f32),
+            value: tensor(&[2, 2, 16, 8], f32),
             scales: CacheScales::default(),
             blocks: Some(KeyBlocks {
-                table,
+                table: no_sequence(),
                 position_count: NonZeroUsize::new(4).unwrap(),
             }),
-        });
+        })
+        .paged(no_sequence());
 
         let read = BlockPageReader::new(&client)
             .read(kv, AttentionVisibility::Attended)
-            .expect("lists of no block should read");
+            .expect("a table of no entry should read");
 
         let pages = read
             .pages
             .expect("listed blocks should read through a table");
-        assert_eq!(pages.shape(), Shape::from(vec![1, 0]));
+        assert_eq!(pages.shape(), Shape::from(vec![0, 2]));
     }
 
     /// Attention over listed blocks of keys reads what attention over the same keys gathered into a

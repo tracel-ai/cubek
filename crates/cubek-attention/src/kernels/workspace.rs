@@ -217,6 +217,28 @@ mod tests {
         );
     }
 
+    /// A requirement of nothing is held with no workspace; any other needs one attached that fits
+    /// it in every buffer.
+    #[test]
+    fn a_requirement_is_held_by_a_capacity_that_fits_it() {
+        let required = AttentionWorkspaceBytes {
+            partials_bytes: 1024,
+            ..AttentionWorkspaceBytes::ZERO
+        };
+        let short = AttentionWorkspaceBytes {
+            partials_bytes: 1023,
+            ..AttentionWorkspaceBytes::UNBOUNDED
+        };
+
+        assert_eq!(AttentionWorkspaceBytes::ZERO.held_by(None), Ok(()));
+        assert_eq!(required.held_by(None), Err(ATTENTION_WORKSPACE_ABSENT));
+        assert_eq!(
+            required.held_by(Some(short)),
+            Err(ATTENTION_WORKSPACE_SHORT)
+        );
+        assert_eq!(required.held_by(Some(required)), Ok(()));
+    }
+
     /// Each region of the partials starts aligned, past the one before it; no slot takes no byte.
     #[test]
     fn the_partials_lie_aligned_one_after_another() {

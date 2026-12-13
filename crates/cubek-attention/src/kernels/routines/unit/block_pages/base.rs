@@ -134,7 +134,10 @@ impl UnitBlockPagesMicrokernel {
     /// A block past the sequence's pages lies in its last page, and a page past the pool,
     /// `last_page` its last, is that last page: a sequence reads no other sequence's pages, and no
     /// block past the view.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the three tables, the entry's place and the three counts it is composed from"
+    )]
     pub fn block_page(
         blocks: &Tensor<u32>,
         pages: &Tensor<u32>,
@@ -261,12 +264,12 @@ pub struct UnitBlockPagesAttentionArgs<'a> {
 }
 
 impl UnitBlockPagesAttentionRoutine {
-    /// The launch of `blueprint` on `grid`, writing `args`' table for `problem`.
+    /// The launch on `grid` writing `args`' table for `problem`.
     ///
     /// # Assumptions
     ///
-    /// `blueprint` and `grid` are what [`prepare`](Routine::prepare) gave for `problem` on the
-    /// device of `client`, and `args` holds tables of `problem`'s sequences and listed blocks.
+    /// `grid` is what [`prepare`](Routine::prepare) gave for `problem` on the device of `client`,
+    /// and `args` holds tables of `problem`'s sequences and listed blocks.
     pub fn launch(
         client: &Client,
         problem: &UnitBlockPagesAttentionProblem,

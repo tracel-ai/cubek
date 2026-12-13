@@ -268,10 +268,10 @@ mod tests {
         assert_eq!(estimate.map(|estimate| estimate.is_none()), Ok(true));
     }
 
-    /// A partial launch, a merge and a last-arrival launch all need a workspace: without one they
-    /// decline, and the race goes on.
+    /// A preparation its launches decline as unsupported, a partial launch on no workspace, is no
+    /// candidate for the key, and the race goes on.
     #[test]
-    fn a_partial_launch_without_a_workspace_declines() {
+    fn an_unsupported_preparation_is_none() {
         let hw = offering(devices::h100(), 16);
         let partial =
             AttentionExecutor::candidates(&hw, &[AttentionKernel::HypercubeShufflePartial])

@@ -5,8 +5,9 @@ use crate::AttentionStrategy;
 use crate::kernels::{
     AttentionKernel, AttentionRace, AttentionRoutineSettings, CubeShuffleAttentionRoutineSettings,
     CubeStagedAttentionRoutineSettings, HypercubeFragmentPartialAttentionRoutineSettings,
-    HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
-    UnitAttentionRoutineSettings,
+    HypercubeLastArrivalShuffleAttentionRoutineSettings,
+    HypercubeShufflePartialAttentionRoutineSettings,
+    HypercubeStreamFragmentAttentionRoutineSettings, UnitAttentionRoutineSettings,
 };
 
 const RACES: [(&str, AttentionRace); 2] = [
@@ -23,10 +24,10 @@ fn strategies() -> Vec<AttentionStrategy> {
         CubeStagedAttentionRoutineSettings::DEFAULT.into(),
         CubeShuffleAttentionRoutineSettings::DEFAULT.into(),
         AttentionRoutineSettings::HypercubeLastArrivalShuffle(
-            HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+            HypercubeLastArrivalShuffleAttentionRoutineSettings::DEFAULT,
         ),
         AttentionRoutineSettings::HypercubeShufflePartial(
-            HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+            HypercubeShufflePartialAttentionRoutineSettings::DEFAULT,
         ),
         HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT.into(),
         HypercubeStreamFragmentAttentionRoutineSettings::DEFAULT.into(),

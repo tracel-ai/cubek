@@ -243,7 +243,10 @@ impl AttentionTensors {
     /// # Errors
     ///
     /// As [`attention`](Self::attention).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every operand of a paged attention, each its own tensor"
+    )]
     pub fn paged(
         client: &Client,
         query: PlainTensor,

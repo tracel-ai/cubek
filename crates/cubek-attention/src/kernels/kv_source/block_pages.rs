@@ -50,8 +50,8 @@ impl BlockPageReader {
     ///
     /// Whatever the tables hold, the composed table names no block past the view: a listed block
     /// past its sequence's pages lies in their last page, and a page past the pool is its last
-    /// page. Lists of no block are their own composed table, nothing launched. A decline comes
-    /// before anything is allocated or launched.
+    /// page. A table of no entry, over no sequence, is its own composed table, nothing launched.
+    /// A decline comes before anything is allocated or launched.
     ///
     /// # Errors
     ///

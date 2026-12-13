@@ -958,32 +958,6 @@ mod tests {
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_SHORT));
     }
 
-    /// A workspace one byte short of the converted query declines its launches.
-    #[test]
-    fn a_workspace_a_byte_short_of_the_query_declines() {
-        let hw = offering_fp8();
-        let e4m3 = ElemType::Float(FloatKind::E4M3);
-        let settings = AttentionExecutor::settings(&hw, AttentionKernel::HypercubeFragmentPartial)
-            .swap_remove(0);
-        let problem = cached(512, 4096, e4m3, e4m3);
-        let bytes = AttentionExecutor::workspace_bytes_for_problem(
-            &hw,
-            &AttentionStrategy::Configured(settings),
-            &problem,
-        );
-        let short = AttentionRoutineProblem {
-            workspace: Some(AttentionWorkspaceBytes {
-                query_bytes: bytes.query_bytes - 1,
-                ..bytes
-            }),
-            ..problem
-        };
-
-        let declined = AttentionExecutor::prepare(&hw, &settings, &short);
-
-        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_SHORT));
-    }
-
     /// A partial kernel's launches prepare, its merge with them, wherever the partial launch alone
     /// prepares: at every setting, on devices whose cubes meet within a launch or not, at decode
     /// depths and on a prompt.
