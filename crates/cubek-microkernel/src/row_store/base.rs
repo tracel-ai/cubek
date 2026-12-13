@@ -435,6 +435,36 @@ mod tests {
         assert!(RowStore::Plain.holds_cube_run(3, 9) && RowStore::Plain.holds_owner_run(3));
     }
 
+    /// A packed store restates its rows' width as whole blocks and the place inside one, each at
+    /// the stride the width's elements step by; a plain one leaves the rows as they lie.
+    #[test]
+    fn a_packed_store_restates_the_width_as_its_blocks() {
+        let packed = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let rows = Metadata::new([3usize, 256], [256usize, 1]);
+        let (restated, dimensions) = packed.restated(&rows, &[MI]);
+        assert_eq!(restated, Metadata::new([3usize, 8, 32], [256usize, 32, 1]));
+        assert_eq!(dimensions, vec![MI, KB, KI]);
+        assert_eq!(
+            RowStore::Plain.restated(&rows, &[MI]),
+            (rows.clone(), vec![MI, WIDTH])
+        );
+    }
+
+    /// A packed store refuses rows whose width is not whole blocks rather than dropping the
+    /// partial block.
+    #[test]
+    #[should_panic(expected = "whole blocks")]
+    fn a_packed_store_refuses_a_width_of_a_partial_block() {
+        let packed = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        packed.restated(&Metadata::new([3usize, 100], [100usize, 1]), &[MI]);
+    }
+
     /// A packed store stages a cube's rows over the dimensions a window in tile order runs along,
     /// leaving out the one block of the product's rows, which a window in rows runs along one
     /// wide.
