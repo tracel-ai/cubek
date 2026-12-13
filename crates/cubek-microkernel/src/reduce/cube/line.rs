@@ -37,7 +37,8 @@ impl CubeLineReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - Each plane of the cube that runs it is its `lanes` wide, its `planes` planes in all.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to.
     ///
     /// # Panics
     ///

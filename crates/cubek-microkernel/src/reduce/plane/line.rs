@@ -34,7 +34,8 @@ impl PlaneLineReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - The plane that runs it is its `lanes` wide, the width the device commits to.
+    /// - The plane that runs it is as wide as the lanes it was built with ([`new`](Self::new)),
+    ///   the width the device commits to.
     ///
     /// # Panics
     ///

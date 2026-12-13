@@ -24,7 +24,7 @@ pub struct PlaneColumnsReduceMicrokernel {
 impl PlaneColumnsReduceMicrokernel {
     /// # Assumptions
     ///
-    /// - `columns` is a power of two, at most `lanes`.
+    /// - `lanes` and `columns` are powers of two, `columns` at most `lanes`.
     ///
     /// # Panics
     ///
@@ -60,8 +60,9 @@ impl PlaneColumnsReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - The plane that runs it is its `lanes` wide, the width the device commits to, and `plane`
-    ///   is a region of the levels [`levels`](PlaneColumnsReduceMicrokernel::levels) states.
+    /// - The plane that runs it is as wide as the lanes it was built with ([`new`](Self::new)),
+    ///   the width the device commits to, and `plane` is a region of the levels
+    ///   [`levels`](PlaneColumnsReduceMicrokernel::levels) states.
     ///
     /// # Panics
     ///

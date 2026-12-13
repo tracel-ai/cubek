@@ -29,6 +29,7 @@ impl UnitGroupColumnWriteMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - `out`'s tile masks every write past its operand's edge.
     ///
     /// # Panics
     ///

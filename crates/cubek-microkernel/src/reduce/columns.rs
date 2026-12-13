@@ -47,7 +47,7 @@ impl RowColumns {
 
     /// Whether the lanes lie across the columns, a run of lane bits a column.
     pub const fn spreads(&self) -> bool {
-        self.columns.is_power_of_two() && self.columns <= self.lanes
+        self.lanes.is_power_of_two() && self.columns.is_power_of_two() && self.columns <= self.lanes
     }
 
     /// The levels of a plane that lie across boxes of rows `owner` side by side: the one box, read
@@ -123,6 +123,18 @@ mod tests {
             !RowColumns {
                 lanes: LANE_COUNT,
                 columns: 2 * LANE_COUNT
+            }
+            .spreads()
+        );
+    }
+
+    /// Forty-eight lanes in four columns: twelve a column, no run of lane bits.
+    #[test]
+    fn lanes_short_of_a_power_of_two_do_not() {
+        assert!(
+            !RowColumns {
+                lanes: 48,
+                columns: 4
             }
             .spreads()
         );

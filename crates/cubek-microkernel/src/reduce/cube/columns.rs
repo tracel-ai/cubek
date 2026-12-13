@@ -28,7 +28,7 @@ pub struct CubeColumnsReduceMicrokernel {
 impl CubeColumnsReduceMicrokernel {
     /// # Assumptions
     ///
-    /// - `columns` is a power of two, at most `lanes`.
+    /// - `lanes` and `columns` are powers of two, `columns` at most `lanes`.
     ///
     /// # Panics
     ///
@@ -66,8 +66,9 @@ impl CubeColumnsReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - Each plane of the cube that runs it is its `lanes` wide, its `planes` planes in all, and
-    ///   `cube` is a region of the levels [`levels`](CubeColumnsReduceMicrokernel::levels) states.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to, and `cube` is a
+    ///   region of the levels [`levels`](CubeColumnsReduceMicrokernel::levels) states.
     ///
     /// # Panics
     ///
