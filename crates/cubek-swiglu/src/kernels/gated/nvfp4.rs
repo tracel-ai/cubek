@@ -1,7 +1,7 @@
 //! NVFP4 layout and output descriptors for fused gated SwiGLU + NVFP4 quantization.
 
-use crate::kernels::GatedSink;
-use cubecl::ir::{ElemType, FloatKind};
+use crate::kernels::{BoundElement, GatedSink};
+use cubecl::ir::ElemType;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::swiglu::cube::{
@@ -292,12 +292,8 @@ impl GatedNvfp4Output {
     /// unsupported `bound_elem`.
     pub fn validate_handles(&self) -> Result<(), Decline> {
         let word_bytes = core::mem::size_of::<u32>() as u64;
-        let bound_bytes = match self.bound_elem {
-            ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16) => {
-                self.bound_elem.size() as u64
-            }
-            _ => return Err(GATED_NVFP4_BUFFER_MISSTATED),
-        };
+        let bound = BoundElement::try_from(self.bound_elem)?;
+        let bound_bytes = ElemType::from(bound).size() as u64;
         let min_words = self
             .layout
             .min_words()
@@ -358,6 +354,7 @@ pub(crate) fn handle_fits(handle: &Handle, min_bytes: u64, align_bytes: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::ir::FloatKind;
 
     fn valid_tile_order() -> Nvfp4LayoutSpec {
         Nvfp4LayoutSpec::TileOrder {

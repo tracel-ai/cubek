@@ -1,10 +1,11 @@
 //! The gated product's routine ([`CubeStagedGatedProductRoutine`]).
 
 use crate::kernels::{
-    GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
-    GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
-    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GatedOutput, GatedProductCall, GatedProductProblem,
-    GatedSink, GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand,
+    BoundElement, GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED,
+    GATED_NVFP4_NEEDS_E2M1_CONVERSION, GATED_NVFP4_NEEDS_E4M3_CONVERSION,
+    GATED_NVFP4_OUT_ELEMENT_UNSERVED, GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GatedOutput,
+    GatedProductCall, GatedProductProblem, GatedSink, GatedSwigluDestination, GatedSwigluOperand,
+    GatedSwigluSinkOperand,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
@@ -112,8 +113,10 @@ impl CubeStagedGatedProductRoutine {
     /// A [`Broken`](Decline::Broken) decline before anything launches where the call does not
     /// state the problem the blueprint was prepared on: sink mismatch
     /// (`call.sink() != blueprint.mode`), invalid `amax`
-    /// ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), weight not laid in pairs,
-    /// output shape mismatch
+    /// ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), NVFP4 buffers or bound
+    /// element misstated
+    /// ([`GATED_NVFP4_BUFFER_MISSTATED`](crate::kernels::GATED_NVFP4_BUFFER_MISSTATED)), weight
+    /// not laid in pairs, output shape mismatch
     /// ([`GATED_HALF_MISSHAPEN`](cubek_matmul::kernels::GATED_HALF_MISSHAPEN)); where the
     /// blueprint was not prepared for the call's roles; and where a descriptor finds false what
     /// the preparation claimed.
@@ -132,6 +135,10 @@ impl CubeStagedGatedProductRoutine {
             return Result::broken(GATED_CALL_PREPARED);
         }
         let tensors = call.tensors().or_broken(GATED_CALL_PREPARED)?;
+        let bound = match &call.output {
+            GatedOutput::Nvfp4(nvfp4) => Some(BoundElement::try_from(nvfp4.bound_elem)?),
+            GatedOutput::Half { .. } => None,
+        };
         let sink_microkernel = blueprint.sink;
         let box_rows = blueprint.product.cube_box_row_count();
         let box_cols = blueprint.product.cube_box_col_count();
@@ -146,23 +153,28 @@ impl CubeStagedGatedProductRoutine {
         blueprint
             .product
             .dispatch::<GatedSwigluDestination>(&tensors, |region| {
-                let sink = match (&call.output, sink_microkernel) {
-                    (GatedOutput::Half { amax, .. }, GatedSinkMicrokernel::Half(microkernel)) => {
-                        half_sink_operand(
-                            region
-                                .half
-                                .expect("GatedOutput::Half binds the half tensor"),
-                            amax.as_ref(),
-                            microkernel,
-                        )
-                    }
-                    (GatedOutput::Nvfp4(nvfp4), GatedSinkMicrokernel::Nvfp4(microkernel)) => {
-                        GatedSwigluSinkOperand::Nvfp4 {
-                            output: nvfp4.clone(),
-                            microkernel,
-                        }
-                    }
-                    _ => unreachable!("sink_matches checked above"),
+                let sink = match (&call.output, sink_microkernel, bound) {
+                    (
+                        GatedOutput::Half { amax, .. },
+                        GatedSinkMicrokernel::Half(microkernel),
+                        _,
+                    ) => half_sink_operand(
+                        region
+                            .half
+                            .expect("GatedOutput::Half binds the half tensor"),
+                        amax.as_ref(),
+                        microkernel,
+                    ),
+                    (
+                        GatedOutput::Nvfp4(nvfp4),
+                        GatedSinkMicrokernel::Nvfp4(microkernel),
+                        Some(bound),
+                    ) => GatedSwigluSinkOperand::Nvfp4 {
+                        output: nvfp4.clone(),
+                        bound,
+                        microkernel,
+                    },
+                    _ => unreachable!("sink_matches and the bound were checked above"),
                 };
                 GatedSwigluOperand {
                     sink,

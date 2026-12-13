@@ -2,7 +2,7 @@
 //! shared memory, gated into either a float half (optionally recording `amax`) or packed NVFP4
 //! buffers directly in registers ([`GatedSwigluDestination`]).
 
-use crate::kernels::GatedNvfp4Output;
+use crate::kernels::{GATED_NVFP4_BUFFER_MISSTATED, GatedNvfp4Output};
 use core::marker::PhantomData;
 use cubecl::ir::{ElemType, ExpandValue, FloatKind, VectorSize};
 use cubecl::std::tensor::{
@@ -10,8 +10,8 @@ use cubecl::std::tensor::{
 };
 use cubecl::tile::kind::{GlobalOperand, Write};
 use cubecl::tile::launch::{
-    Destination, DestinationLaunch, OpenedDestination, OpenedDestinationExpand, ServedDestination,
-    ServedDestinationExpand, Unbound,
+    Decline, Destination, DestinationLaunch, OpenedDestination, OpenedDestinationExpand,
+    ServedDestination, ServedDestinationExpand, Unbound,
 };
 use cubecl::tile::layout::RuntimeGeometry;
 use cubecl::tile::{
@@ -390,6 +390,41 @@ impl<E: Numeric> OpenedDestination for GatedSwigluOpenedDestination<E> {
     }
 }
 
+/// The float element an NVFP4 sink's calibration bound holds, which picks the [`BoundScalar`]
+/// its launch binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundElement {
+    F32,
+    F16,
+    Bf16,
+}
+
+impl TryFrom<ElemType> for BoundElement {
+    type Error = Decline;
+
+    /// # Errors
+    ///
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] for an element other than `f32`, `f16` and `bf16`.
+    fn try_from(element: ElemType) -> Result<Self, Decline> {
+        match element {
+            ElemType::Float(FloatKind::F32) => Ok(Self::F32),
+            ElemType::Float(FloatKind::F16) => Ok(Self::F16),
+            ElemType::Float(FloatKind::BF16) => Ok(Self::Bf16),
+            _ => Err(GATED_NVFP4_BUFFER_MISSTATED),
+        }
+    }
+}
+
+impl From<BoundElement> for ElemType {
+    fn from(element: BoundElement) -> Self {
+        match element {
+            BoundElement::F32 => ElemType::Float(FloatKind::F32),
+            BoundElement::F16 => ElemType::Float(FloatKind::F16),
+            BoundElement::Bf16 => ElemType::Float(FloatKind::BF16),
+        }
+    }
+}
+
 /// Host-side sink operand for [`GatedSwigluOperand`].
 pub enum GatedSwigluSinkOperand {
     Half {
@@ -399,6 +434,7 @@ pub enum GatedSwigluSinkOperand {
     },
     Nvfp4 {
         output: GatedNvfp4Output,
+        bound: BoundElement,
         microkernel: CubeRegionSwigluNvfp4Microkernel,
     },
 }
@@ -436,8 +472,9 @@ impl DestinationLaunch for GatedSwigluDestination {
             )),
             GatedSwigluSinkOperand::Nvfp4 {
                 output: nvfp4,
+                bound,
                 microkernel,
-            } => nvfp4_sink_arg(nvfp4, microkernel),
+            } => nvfp4_sink_arg(nvfp4, bound, microkernel),
         };
         GatedSwigluArgLaunch::new(
             sink,
@@ -463,24 +500,25 @@ impl DestinationLaunch for GatedSwigluDestination {
     }
 }
 
-/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`].
+/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`] whose
+/// bound holds `bound`.
 fn nvfp4_sink_arg(
     nvfp4: GatedNvfp4Output,
+    bound: BoundElement,
     microkernel: CubeRegionSwigluNvfp4Microkernel,
 ) -> GatedSwigluSinkArgArgs {
     // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
     // usable byte capacity for `bound`, `out_words`, `out_scales`, and `out_global_scale`.
-    let bound = match nvfp4.bound_elem {
-        ElemType::Float(FloatKind::F32) => {
+    let bound = match bound {
+        BoundElement::F32 => {
             BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        ElemType::Float(FloatKind::F16) => {
+        BoundElement::F16 => {
             BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        ElemType::Float(FloatKind::BF16) => {
+        BoundElement::Bf16 => {
             BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        other => panic!("GatedSwigluDestination: unsupported bound element {other:?}"),
     };
     GatedSwigluSinkArgArgs::Nvfp4(GatedNvfp4SinkArgLaunch::new(
         unsafe { BufferArg::from_raw_parts(nvfp4.out_words, nvfp4.out_words_len) },
@@ -572,6 +610,33 @@ mod tests {
             AxisLayout::from_space(&space, NB, NI),
             AxisLayout::Split(128)
         );
+    }
+
+    #[test]
+    fn bound_element_reads_the_floats_a_bound_holds() {
+        for (element, bound) in [
+            (ElemType::Float(FloatKind::F32), BoundElement::F32),
+            (ElemType::Float(FloatKind::F16), BoundElement::F16),
+            (ElemType::Float(FloatKind::BF16), BoundElement::Bf16),
+        ] {
+            assert_eq!(BoundElement::try_from(element), Ok(bound));
+            assert_eq!(ElemType::from(bound), element);
+        }
+    }
+
+    #[test]
+    fn bound_element_declines_any_other_element_as_misstated() {
+        for element in [
+            ElemType::Float(FloatKind::F64),
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::UInt(cubecl::ir::UIntKind::U32),
+        ] {
+            assert_eq!(
+                BoundElement::try_from(element),
+                Err(GATED_NVFP4_BUFFER_MISSTATED),
+                "{element:?}"
+            );
+        }
     }
 
     #[test]
