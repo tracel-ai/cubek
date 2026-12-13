@@ -82,3 +82,34 @@ fn unserved(element: ElemType) -> Result<(), Decline> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::std::tensor::TensorHandle;
+
+    /// A uniform draw into `bool` or a float of eight bits or fewer declines before it launches,
+    /// naming the element.
+    #[test]
+    fn a_uniform_draw_declines_bool_and_every_float_of_eight_bits_or_fewer() {
+        let client = cubecl::test_device().client();
+        let elements = [
+            (ElemType::Bool, "bool"),
+            (ElemType::Float(FloatKind::E2M1), "e2m1"),
+            (ElemType::Float(FloatKind::E2M1x2), "e2m1"),
+            (ElemType::Float(FloatKind::E2M3), "e2m3"),
+            (ElemType::Float(FloatKind::E3M2), "e3m2"),
+            (ElemType::Float(FloatKind::E4M3), "e4m3"),
+            (ElemType::Float(FloatKind::E5M2), "e5m2"),
+            (ElemType::Float(FloatKind::UE8M0), "ue8m0"),
+        ];
+        for (element, name) in elements {
+            let output = TensorHandle::empty(&client, vec![4], element).binding();
+            let declined = random_uniform(&client, 0.0, 1.0, output, element, 0);
+            assert!(
+                matches!(declined, Err(Decline::Unserved { why }) if why.ends_with(name)),
+                "{element:?} gave {declined:?}"
+            );
+        }
+    }
+}
