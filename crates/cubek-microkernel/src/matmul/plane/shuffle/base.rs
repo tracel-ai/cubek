@@ -245,7 +245,7 @@ impl PlaneShuffleMatmulMicrokernel {
 
 impl PlaneShuffleMatmulMicrokernel {
     /// What an rhs lined along neither of its dimensions is declined with.
-    pub(crate) const STRIDED_RHS: Decline = Decline::Unserved {
+    const STRIDED_RHS: Decline = Decline::Unserved {
         why: "the plane shuffle reads an rhs lined along `K` or `N`",
     };
 
@@ -306,7 +306,7 @@ impl PlaneShuffleMatmulMicrokernel {
 
     /// Elements of `K` one unit reads a step: its block's depth, each a vector where the rhs
     /// runs along `K`, or a packed rhs's step of it.
-    pub(crate) fn depth(&self) -> usize {
+    fn depth(&self) -> usize {
         self.depth
     }
 
