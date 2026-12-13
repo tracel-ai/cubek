@@ -32,6 +32,15 @@ impl ReduceCase {
             ReduceWrites::Indices => I32,
         }
     }
+
+    /// `cell` as the output's element holds it: an empty slot's index, `u32::MAX`, wraps to `-1`
+    /// in an `i32`.
+    fn stored(&self, cell: f32) -> f32 {
+        match self.out() == I32 && cell == u32::MAX as f32 {
+            true => -1.0,
+            false => cell,
+        }
+    }
 }
 
 /// What a microkernel reads of a row, as its launch lays it.
@@ -144,6 +153,12 @@ impl HostReduce {
             .rows
             .iter()
             .map(|row| self.case.operation.reference_cells(&self.values_read(row)))
+            .map(|cells| {
+                cells
+                    .into_iter()
+                    .map(|cell| self.case.stored(cell))
+                    .collect()
+            })
             .collect();
         let values = match self.case.lines {
             LineDirection::Along => per_row.concat(),
