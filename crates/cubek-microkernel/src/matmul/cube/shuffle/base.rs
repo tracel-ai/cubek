@@ -167,8 +167,8 @@ impl core::fmt::Display for CubeShuffleMatmulMicrokernelSettings {
     }
 }
 
-/// The label a cube shuffle's settings and the microkernel they size share, so a filter on one
-/// matches the other.
+/// The label a cube shuffle's settings and the microkernel they size both write: their plane's
+/// label, then the cube's own knobs.
 fn cube_label(
     f: &mut core::fmt::Formatter<'_>,
     plane: &dyn core::fmt::Display,
