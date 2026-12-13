@@ -504,13 +504,7 @@ impl PlaneFragmentMatmulMicrokernel {
     pub fn registers_per_unit(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
         let bytes = match self.instruction {
             PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
-                let [tile_m, tile_n] = self.tile_edges();
-                let [_, _, (_, k)] = self.shape();
-                // Bits rather than bytes: an `e2m1` value is half of one.
-                let plane = tile_m * tile_n * item.sum.size()
-                    + tile_m * k * item.elements.lhs.size_bits() / 8
-                    + tile_n * k * item.elements.rhs.size_bits() / 8;
-                plane.div_ceil(plane_width.max(1))
+                self.plane_bytes(item, plane_width)
             }
             // The accumulator alone: its operands stay in shared memory.
             PlaneFragmentInstruction::Wgmma { .. } => {
@@ -526,8 +520,7 @@ impl PlaneFragmentMatmulMicrokernel {
     pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
         let bytes = match self.instruction {
             PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
-                let [tile_m, tile_n] = self.tile_edges();
-                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
+                self.plane_accumulator_bytes(item, plane_width)
             }
             PlaneFragmentInstruction::Wgmma { .. } => {
                 self.group_accumulator_bytes(item, plane_width)
@@ -1078,6 +1071,25 @@ impl PlaneFragmentMatmulMicrokernel {
             })
     }
 
+    /// Bytes one unit of a `plane_width`-wide plane keeps of its accumulator and of one step's
+    /// operands, spread over the plane's units.
+    fn plane_bytes(&self, item: &MatmulWorkItem, plane_width: usize) -> usize {
+        let [tile_m, tile_n] = self.tile_edges();
+        let [_, _, (_, k)] = self.shape();
+        // Bits rather than bytes: an `e2m1` value is half of one.
+        let plane = tile_m * tile_n * item.sum.size()
+            + tile_m * k * item.elements.lhs.size_bits() / 8
+            + tile_n * k * item.elements.rhs.size_bits() / 8;
+        plane.div_ceil(plane_width.max(1))
+    }
+
+    /// Bytes one unit of a `plane_width`-wide plane keeps of its accumulator, spread over the
+    /// plane's units.
+    fn plane_accumulator_bytes(&self, item: &MatmulWorkItem, plane_width: usize) -> usize {
+        let [tile_m, tile_n] = self.tile_edges();
+        (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
+    }
+
     /// Bytes one unit of a plane group's `plane_width`-wide planes keeps of the group's
     /// accumulator, spread over its planes.
     fn group_accumulator_bytes(&self, item: &MatmulWorkItem, plane_width: usize) -> usize {
@@ -1115,18 +1127,7 @@ impl PlaneFragmentMatmulMicrokernel {
         let [_, _, (_, k)] = self.shape();
         match (self.blocks, self.k_stated) {
             (Some(space), PlaneFragmentKStatement::Blocks) => {
-                let block = space
-                    .operand(MatmulOperand::Rhs)
-                    .grouping(K, space.k)
-                    .expect("a plane reading a packed rhs as stored reads it grouped along K");
-                // A span of whole blocks, or, shorter than one, part of a single block: an `f16`
-                // step of 16 inside MXFP4's block of 32.
-                let (blocks, inside) = blocked(K);
-                let span = Space::new(&[(K, k * depth)]);
-                match span.count_along(K, &Space::new(&[(K, block)])) {
-                    Some(count) => vec![(blocks, count), (inside, block)],
-                    None => vec![(blocks, 1), (inside, span.along(K))],
-                }
+                blocked_k_dimensions(&space, k * depth)
             }
             _ => vec![(self.dimensions.k, k * depth)],
         }
@@ -1335,33 +1336,30 @@ impl PlaneFragmentMatmulMicrokernel {
     /// The edges along `m` and `n` of the tile one plane holds: its settings' grid of the device's
     /// matrix unit, or of its instruction's calls; the plane group MMA's one instruction.
     fn tile_edges(&self) -> [usize; 2] {
-        let grid = self.grid;
         match (self.instruction, self.unit) {
-            (PlaneFragmentInstruction::Wgmma { .. }, _) => {
-                let [(_, m), (_, n), _] = self.shape();
-                [m, n]
-            }
+            (PlaneFragmentInstruction::Wgmma { .. }, _) => self.instruction_edges(),
             (
                 _,
                 PlaneUnit::Matrix {
                     unit: [m, n, _],
                     calls: [calls_m, calls_n, _],
                 },
-            ) => [
-                grid.along_m.get() * m * calls_m,
-                grid.along_n.get() * n * calls_n,
-            ],
+            ) => self.grid.tile_edges([m * calls_m, n * calls_n]),
             (
                 _,
                 PlaneUnit::Elements {
                     tile: [tile_m, tile_n, _],
                 },
             ) => [tile_m, tile_n],
-            (_, PlaneUnit::Instruction) => {
-                let [(_, m), (_, n), _] = self.shape();
-                [grid.along_m.get() * m, grid.along_n.get() * n]
-            }
+            (_, PlaneUnit::Instruction) => self.grid.tile_edges(self.instruction_edges()),
         }
+    }
+
+    /// Its instruction's edges along `m` and `n`, its rows along the dimension the settings lay
+    /// them along.
+    fn instruction_edges(&self) -> [usize; 2] {
+        let [(_, m), (_, n), _] = self.shape();
+        [m, n]
     }
 
     /// The instruction steps of `K` one stage walks: its settings' depth in the device's matrix
@@ -1641,7 +1639,27 @@ fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
     }
 }
 
-/// The extent of `[m, n, k]` along `dim`; one along an dimension the product does not name.
+/// The dimensions a span of `span` values of `K` is stated over in `space`'s blocks: the blocks it
+/// covers along `KB` beside the whole of each along `KI`, or, shorter than one block, one block
+/// along `KB` and its part along `KI`: an `f16` step of 16 inside MXFP4's block of 32.
+///
+/// # Panics
+///
+/// On a space whose rhs no scale groups along `K`.
+fn blocked_k_dimensions(space: &MatmulBlocks, span: usize) -> Vec<(Dimension, usize)> {
+    let block = space
+        .operand(MatmulOperand::Rhs)
+        .grouping(K, space.k)
+        .expect("a plane reading a packed rhs as stored reads it grouped along K");
+    let (blocks, inside) = blocked(K);
+    let span = Space::new(&[(K, span)]);
+    match span.count_along(K, &Space::new(&[(K, block)])) {
+        Some(count) => vec![(blocks, count), (inside, block)],
+        None => vec![(blocks, 1), (inside, span.along(K))],
+    }
+}
+
+/// The extent of `[m, n, k]` along `dim`; one along a dimension the product does not name.
 fn along([m, n, k]: [usize; 3], dim: Option<MatmulDim>) -> usize {
     match dim {
         Some(MatmulDim::M) => m,

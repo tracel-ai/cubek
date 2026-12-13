@@ -100,13 +100,7 @@ impl MatmulLayout {
     /// On a col operand of rank below two.
     pub fn buffer_alignment(self, shape: &[usize], strides: &[usize]) -> ElemAlignment {
         match self {
-            Self::Col => {
-                let rank = shape.len();
-                let (mut shape, mut strides) = (shape.to_vec(), strides.to_vec());
-                shape.swap(rank - 2, rank - 1);
-                strides.swap(rank - 2, rank - 1);
-                ElemAlignment::new(&shape, &strides)
-            }
+            Self::Col => transposed_alignment(shape, strides),
             Self::Row | Self::Strided => ElemAlignment::new(shape, strides),
         }
     }
@@ -120,6 +114,20 @@ impl core::fmt::Display for MatmulLayout {
             Self::Strided => "strided",
         })
     }
+}
+
+/// The alignment of an operand of `shape` at `strides` over its buffer transposed: its last two
+/// dimensions exchanged.
+///
+/// # Panics
+///
+/// On a rank below two.
+fn transposed_alignment(shape: &[usize], strides: &[usize]) -> ElemAlignment {
+    let rank = shape.len();
+    let (mut shape, mut strides) = (shape.to_vec(), strides.to_vec());
+    shape.swap(rank - 2, rank - 1);
+    strides.swap(rank - 2, rank - 1);
+    ElemAlignment::new(&shape, &strides)
 }
 
 #[cfg(test)]

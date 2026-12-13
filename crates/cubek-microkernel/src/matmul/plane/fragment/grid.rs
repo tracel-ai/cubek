@@ -59,14 +59,16 @@ impl PlaneFragmentGrid {
     pub fn unit_tile(&self, hw: &Hardware, item: &MatmulWorkItem) -> Option<[usize; 2]> {
         hw.plane_dim().ok()?;
         let ([m, n, _], [calls_m, calls_n, _]) = self.unit_of(hw, item, None)?;
-        Some([
-            self.along_m.get() * m * calls_m,
-            self.along_n.get() * n * calls_n,
-        ])
+        Some(self.tile_edges([m * calls_m, n * calls_n]))
     }
 }
 
 impl PlaneFragmentGrid {
+    /// The edges along `m` and `n` of its grid of cells `cell` wide along each.
+    pub(crate) fn tile_edges(&self, [m, n]: [usize; 2]) -> [usize; 2] {
+        [self.along_m.get() * m, self.along_n.get() * n]
+    }
+
     /// The device's matrix unit for `item`'s elements and the calls of it every load fills whole,
     /// along the caller's dimensions: its edges exchanged where this grid lays the instruction's
     /// rows along `n`, its `k` dividing `block` where one is given.

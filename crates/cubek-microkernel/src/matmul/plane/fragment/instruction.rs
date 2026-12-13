@@ -115,13 +115,7 @@ impl PlaneFragmentInstruction {
     pub fn cost(self, target: &TargetProperties) -> StepCost {
         let instruction = self.tile_instruction();
         let (bounced_cell, widest_line) = match self {
-            Self::Cmma { shape } => {
-                let cell = [shape.m as usize, shape.n as usize];
-                (
-                    instruction.hides_cell_positions(target).then_some(cell),
-                    instruction.widest_line(target, cell, shape.cd_type),
-                )
-            }
+            Self::Cmma { shape } => cmma_drain(instruction, shape, target),
             Self::Mma { .. } | Self::Wgmma { .. } => (None, [1, 1]),
         };
         StepCost {
@@ -261,6 +255,21 @@ impl PlaneFragmentInstruction {
             .planes()
             .expect("a plane group spans whole planes")
     }
+}
+
+/// What draining a cmma fragment of `shape` through `instruction` spends on `target`: the call's
+/// cell it bounces through shared memory where the compiler hides which unit holds a cell, and the
+/// widest line its units write.
+fn cmma_drain(
+    instruction: Instruction,
+    shape: MmaConfig,
+    target: &TargetProperties,
+) -> (Option<[usize; 2]>, [usize; 2]) {
+    let cell = [shape.m as usize, shape.n as usize];
+    (
+        instruction.hides_cell_positions(target).then_some(cell),
+        instruction.widest_line(target, cell, shape.cd_type),
+    )
 }
 
 impl core::fmt::Display for PlaneFragmentInstruction {
