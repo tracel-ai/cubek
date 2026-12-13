@@ -64,18 +64,21 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
                 ),
             });
             let innermost = operand.innermost(order);
-            if innermost == S {
+            let edge = match (innermost == S, partitioning.overhangs(innermost)) {
                 // The keys are read up to the attended length, known only at run time.
-                vectorization.require(VectorRequirement::Masked {
+                (true, _) => Some(VectorRequirement::Masked {
                     operand,
                     extent: MaskedExtent::Unknown,
-                });
-            } else if partitioning.overhangs(innermost) {
-                vectorization.require(VectorRequirement::masked(
+                }),
+                (false, true) => Some(VectorRequirement::masked(
                     operand,
                     partitioning.space(),
                     innermost,
-                ));
+                )),
+                (false, false) => None,
+            };
+            if let Some(edge) = edge {
+                vectorization.require(edge);
             }
         }
         // An operand lined with others takes the narrowest width any of them reads at, each at

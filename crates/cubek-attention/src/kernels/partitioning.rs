@@ -17,14 +17,20 @@ use cubek_microkernel::attention::{B, G, KV, Q, S};
 ///
 /// Or, for a routine whose units share nothing, a unit of the launch for every box
 /// ([`over_units`](Self::over_units)).
+///
+/// Every value it answers is computed once, as it is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttentionPartitioning {
     partitioning: Partitioning,
-    key_cubes: KeyCubes,
-    /// Steps of the walk through `S` a page holds, where the walk takes a page at a time.
-    page_steps: Option<NonZeroUsize>,
+    /// The partitioning a kernel compiles against ([`kernel`](Self::kernel)).
+    kernel: Partitioning,
     /// The box one cube covers, its `S` a cube's run of the walk where several share a box.
     cube_space: Space,
+    /// The box one step of the walk through `S` covers, where the cubes walk `S`.
+    stage: Option<Space>,
+    cubes_along_keys: NonZeroUsize,
+    boxes: usize,
+    cubes: usize,
 }
 
 /// How the cubes of one batch and key head share the walk through `S`.
@@ -80,24 +86,22 @@ impl AttentionPartitioning {
         cubes_along_keys: NonZeroUsize,
         queries: QueryOrder,
     ) -> Self {
-        let walked = match page_steps {
-            Some(steps) => step.walk(&[(S, steps.get())]),
-            None => step,
+        let walked = Self::paged(step, page_steps);
+        // A box to its cube walks the whole of `S`; cubes sharing a box each take a run of it.
+        let shared = match cubes_along_keys.get() {
+            1 => None,
+            cubes => Some(cubes),
         };
-        let cubes = match cubes_along_keys.get() {
-            1 => walked.walk_every(&[S]).cubes(&[Q, G]),
-            cubes => walked.cubes(&[Q, G, S]).across(S, cubes).interleaved(S),
-        };
-        let cubes = match queries {
-            QueryOrder::InOrder => cubes,
-            QueryOrder::LastFirst => cubes.reversed(Q),
-        };
-        let levels = match cubes_along_keys.get() {
+        let levels = match shared {
             // Each sequence and key head is a level of its own: a run of the sequence's queries
             // is placed there, and the cubes below cut it in boxes.
-            1 => cubes.cubes(&[B, KV]),
+            None => Self::ordered(walked.walk_every(&[S]).cubes(&[Q, G]), queries).cubes(&[B, KV]),
             // Cubes sharing a box hold the grid's `Z` for their keys: the sequences ride it too.
-            _ => cubes.batches(&[B, KV]),
+            Some(cubes) => Self::ordered(
+                walked.cubes(&[Q, G, S]).across(S, cubes).interleaved(S),
+                queries,
+            )
+            .batches(&[B, KV]),
         }
         .build();
         let keys = space.extent(S);
@@ -105,12 +109,9 @@ impl AttentionPartitioning {
         // Where cubes share a box, the cube level's own tile is one step of `S`, or one page,
         // distributed in runs: the box states the run, as long as the longest cube's.
         let tile = partitioning.box_of(ComputeScope::Cube);
-        let run = match cubes_along_keys.get() {
-            1 => tile.extent(S),
-            cubes => {
-                let step = tile.extent(S);
-                keys.div_ceil(step).max(1).div_ceil(cubes) * step
-            }
+        let run = match shared {
+            None => tile.extent(S),
+            Some(cubes) => keys.div_ceil(tile.extent(S)).max(1).div_ceil(cubes) * tile.extent(S),
         };
         let cube_space = Space::new(
             &tile
@@ -118,12 +119,20 @@ impl AttentionPartitioning {
                 .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
                 .collect::<Vec<_>>(),
         );
-        Self {
+        let walks = match (shared, page_steps) {
+            // The cube level steps `S` itself, a run each: its tile is one step.
+            (Some(_), None) => Stage::CubeTile,
+            // A cube walks the pages, then the steps inside each.
+            (None, Some(_)) => Stage::Walk(1),
+            // The cube's own tile, a page where cubes take pages in turns, is walked in steps.
+            (_, _) => Stage::Walk(0),
+        };
+        Self::computed(
             partitioning,
-            key_cubes: KeyCubes::EveryBox(cubes_along_keys),
-            page_steps,
             cube_space,
-        }
+            walks,
+            KeyCubes::EveryBox(cubes_along_keys),
+        )
     }
 
     /// As [`new`](Self::new) with one cube per box, placing `KV` alone on `Z` and walking `B` at
@@ -135,24 +144,24 @@ impl AttentionPartitioning {
         page_steps: Option<NonZeroUsize>,
         queries: QueryOrder,
     ) -> Self {
-        let walked = match page_steps {
-            Some(steps) => step.walk(&[(S, steps.get())]),
-            None => step,
-        };
-        let cubes = walked.walk_every(&[S]).cubes(&[Q, G]);
-        let cubes = match queries {
-            QueryOrder::InOrder => cubes,
-            QueryOrder::LastFirst => cubes.reversed(Q),
-        };
-        let levels = cubes.cubes(&[KV]).walk_every(&[B]).build();
-        let partitioning = Partitioning::new(space, levels);
+        let cubes = Self::ordered(
+            Self::paged(step, page_steps)
+                .walk_every(&[S])
+                .cubes(&[Q, G]),
+            queries,
+        );
+        let partitioning = Partitioning::new(space, cubes.cubes(&[KV]).walk_every(&[B]).build());
         let cube_space = partitioning.box_of(ComputeScope::Cube);
-        Self {
+        let walks = match page_steps {
+            Some(_) => Stage::Walk(1),
+            None => Stage::Walk(0),
+        };
+        Self::computed(
             partitioning,
-            key_cubes: KeyCubes::EveryBox(Self::ONE_CUBE_A_BOX),
-            page_steps,
             cube_space,
-        }
+            walks,
+            KeyCubes::EveryBox(Self::ONE_CUBE_A_BOX),
+        )
     }
 
     /// `space`, every dimension of the problem, partitioned with `step` the levels inside one step
@@ -170,12 +179,12 @@ impl AttentionPartitioning {
             .build();
         let partitioning = Partitioning::new(space, levels);
         let cube_space = partitioning.box_of(ComputeScope::Cube);
-        Self {
+        Self::computed(
             partitioning,
-            key_cubes: KeyCubes::Line(cubes),
-            page_steps: None,
             cube_space,
-        }
+            Stage::Walk(0),
+            KeyCubes::Line(cubes),
+        )
     }
 
     /// `space`, every dimension of the problem, partitioned with `inside` a unit's box, every box
@@ -184,45 +193,35 @@ impl AttentionPartitioning {
     /// units it holds, laid along the queries.
     pub fn over_units(space: Space, inside: Levels, cube: UnitCube) -> Self {
         let units = cube.units();
-        let levels = inside.launch_units(&[Q, G, B, KV], cube);
-        Self::spanning_launch(space, levels, ComputeScope::Unit, units)
-    }
-
-    /// `space` partitioned by `levels`, whose outermost hands every box of queries and heads to an
-    /// instance of `scope` of the launch, `per_cube` of them a cube. A cube's box is its
-    /// instances' laid along the queries.
-    fn spanning_launch(space: Space, levels: Levels, scope: ComputeScope, per_cube: usize) -> Self {
-        let partitioning = Partitioning::new(space, levels.build());
-        let instance = partitioning.box_of(scope);
+        let partitioning =
+            Partitioning::new(space, inside.launch_units(&[Q, G, B, KV], cube).build());
+        let instance = partitioning.box_of(ComputeScope::Unit);
         let cube_space = Space::new(
             &instance
                 .extents()
                 .map(|(dimension, extent)| match dimension == Q {
-                    true => (dimension, extent * per_cube),
+                    true => (dimension, extent * units),
                     false => (dimension, extent),
                 })
                 .collect::<Vec<_>>(),
         );
-        Self {
+        Self::computed(
             partitioning,
-            key_cubes: KeyCubes::EveryBox(Self::ONE_CUBE_A_BOX),
-            page_steps: None,
             cube_space,
-        }
+            Stage::Walk(0),
+            KeyCubes::EveryBox(Self::ONE_CUBE_A_BOX),
+        )
     }
 
     /// The box one cube covers: its queries of its heads, all of `D` and `DV`, and all of `S`, or
     /// its run of it where several cubes share the box.
-    pub fn cube_space(&self) -> Space {
-        self.cube_space.clone()
+    pub fn cube_space(&self) -> &Space {
+        &self.cube_space
     }
 
     /// Cubes sharing every box of rows, each on its own run of `S`.
     pub fn cubes_along_keys(&self) -> NonZeroUsize {
-        match self.key_cubes {
-            KeyCubes::EveryBox(cubes) => cubes,
-            KeyCubes::Line(_) => Self::ONE_CUBE_A_BOX,
-        }
+        self.cubes_along_keys
     }
 
     /// The box one step of the walk through `S` covers: what a staged routine stages at once.
@@ -230,34 +229,10 @@ impl AttentionPartitioning {
     /// # Panics
     ///
     /// A partitioning whose cubes walk no `S`, alone or in runs.
-    pub fn stage(&self) -> Space {
-        match (self.cubes_along_keys().get() > 1, self.page_steps) {
-            // The cube level steps `S` itself, a run each: its tile is one step.
-            (true, None) => self.partitioning.box_of(ComputeScope::Cube),
-            // A cube walks the pages, then the steps inside each.
-            (false, Some(_)) => self.walk_inside_cube(1),
-            // The cube's own tile, a page where cubes take pages in turns, is walked in steps.
-            (_, _) => self.walk_inside_cube(0),
-        }
-    }
-
-    /// The tile of the walk through `S` inside a cube past `outer` such walks.
-    fn walk_inside_cube(&self, outer: usize) -> Space {
-        // Where the planes or units span the launch, the levels inside the outermost cut a plane's
-        // or a unit's box.
-        let outermost = &self.partitioning.levels()[0];
-        let mut enclosing = match (outermost.spans_launch(), outermost.coverage().scope()) {
-            (true, Some(scope)) => self.partitioning.box_of(scope),
-            _ => self.cube_space(),
-        };
-        let mut walks = self.partitioning.levels()[1..].iter().filter_map(|level| {
-            let tile = level.child(&enclosing);
-            enclosing = tile.clone();
-            (level.coverage() == Coverage::Walk && level.tile(S).is_some()).then_some(tile)
-        });
-        walks
-            .nth(outer)
-            .expect("the partitioning walks no S inside its cubes")
+    pub fn stage(&self) -> &Space {
+        self.stage
+            .as_ref()
+            .expect("the partitioning should walk S inside its cubes")
     }
 
     /// The innermost box: what one instruction, or one unit's block, covers.
@@ -278,34 +253,110 @@ impl AttentionPartitioning {
     /// Cubes one batch and key head of the problem spawns: one for every box of queries and
     /// heads, times the cubes sharing each, or the cubes sharing the line of its boxes' steps.
     pub fn cubes(&self) -> usize {
-        match self.key_cubes {
-            KeyCubes::EveryBox(cubes) => self.boxes() * cubes.get(),
-            KeyCubes::Line(cubes) => cubes.get(),
-        }
+        self.cubes
     }
 
     /// Boxes of queries and heads one batch and key head of the problem holds.
     pub fn boxes(&self) -> usize {
-        let (space, cube) = (self.partitioning.space(), self.cube_space());
-        let boxes = |dimension| space.extent(dimension).div_ceil(cube.extent(dimension));
-        boxes(Q) * boxes(G)
+        self.boxes
     }
 
     /// The partitioning a kernel compiles against: every extent a launch varies (the batches, the
     /// key heads, the queries and the keys) left to the launch, and the group and the dims a row
     /// spans compiled in, which a row's registers and fragments are sized by.
-    pub fn kernel(&self) -> Partitioning {
-        Partitioning::new(
-            self.partitioning
-                .space()
-                .clone()
-                .with_dynamic(&[B, KV, Q, S]),
-            self.partitioning.levels().to_vec(),
-        )
+    pub fn kernel(&self) -> &Partitioning {
+        &self.kernel
     }
 
     /// The tile DSL's partitioning, for what it reads of it: the launch and the binding.
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
+    }
+}
+
+/// Which box of the partitioning's walk through `S` one step covers.
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    /// The cube level's own tile, where it steps `S` itself.
+    CubeTile,
+    /// The tile of the walk through `S` inside a cube past this many such walks.
+    Walk(usize),
+}
+
+impl AttentionPartitioning {
+    /// `partitioning`, whose cubes each cover `cube_space` and share the keys as `key_cubes`
+    /// says, with every value it answers computed: its stage the box `walks` names.
+    fn computed(
+        partitioning: Partitioning,
+        cube_space: Space,
+        walks: Stage,
+        key_cubes: KeyCubes,
+    ) -> Self {
+        let stage = match walks {
+            Stage::CubeTile => Some(partitioning.box_of(ComputeScope::Cube)),
+            Stage::Walk(outer) => Self::walk_inside_cube(&partitioning, &cube_space, outer),
+        };
+        let space = partitioning.space();
+        let along = |dimension| {
+            space
+                .extent(dimension)
+                .div_ceil(cube_space.extent(dimension))
+        };
+        let boxes = along(Q) * along(G);
+        let (cubes_along_keys, cubes) = match key_cubes {
+            KeyCubes::EveryBox(cubes) => (cubes, boxes * cubes.get()),
+            KeyCubes::Line(cubes) => (Self::ONE_CUBE_A_BOX, cubes.get()),
+        };
+        let kernel = Partitioning::new(
+            space.clone().with_dynamic(&[B, KV, Q, S]),
+            partitioning.levels().to_vec(),
+        );
+        Self {
+            partitioning,
+            kernel,
+            cube_space,
+            stage,
+            cubes_along_keys,
+            boxes,
+            cubes,
+        }
+    }
+
+    /// `step` walking pages of `page_steps` steps, where there are pages.
+    fn paged(step: Levels, page_steps: Option<NonZeroUsize>) -> Levels {
+        match page_steps {
+            Some(steps) => step.walk(&[(S, steps.get())]),
+            None => step,
+        }
+    }
+
+    /// `cubes` taking the boxes of queries in `queries` order.
+    fn ordered(cubes: Levels, queries: QueryOrder) -> Levels {
+        match queries {
+            QueryOrder::InOrder => cubes,
+            QueryOrder::LastFirst => cubes.reversed(Q),
+        }
+    }
+
+    /// The tile of the walk through `S` inside a cube of `partitioning`, which covers
+    /// `cube_space`, past `outer` such walks; none where the cubes walk no `S`.
+    fn walk_inside_cube(
+        partitioning: &Partitioning,
+        cube_space: &Space,
+        outer: usize,
+    ) -> Option<Space> {
+        // Where the planes or units span the launch, the levels inside the outermost cut a plane's
+        // or a unit's box.
+        let outermost = &partitioning.levels()[0];
+        let mut enclosing = match (outermost.spans_launch(), outermost.coverage().scope()) {
+            (true, Some(scope)) => partitioning.box_of(scope),
+            _ => cube_space.clone(),
+        };
+        let mut walks = partitioning.levels()[1..].iter().filter_map(|level| {
+            let tile = level.child(&enclosing);
+            enclosing = tile.clone();
+            (level.coverage() == Coverage::Walk && level.tile(S).is_some()).then_some(tile)
+        });
+        walks.nth(outer)
     }
 }

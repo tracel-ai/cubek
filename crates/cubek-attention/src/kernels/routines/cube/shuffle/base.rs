@@ -1,5 +1,5 @@
 use super::kernel::cube_shuffle_attention_kernel;
-use crate::kernels::routines::cube::packed::PackedQueryGrid;
+use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
@@ -111,33 +111,32 @@ impl Routine for CubeShuffleAttentionRoutine {
         }
         let item = problem.work_item();
         let microkernel = CubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let mut partitioning = AttentionPartitioning::new(
-            problem.space(),
-            microkernel.tiling(),
-            microkernel.page_steps,
-            AttentionPartitioning::ONE_CUBE_A_BOX,
-            settings.queries,
-        );
-        let storage = microkernel.stage_storage(&partitioning.stage());
-        let cube = CubeResources {
-            plane_width: hw.plane_dim()?,
-            shared_memory: microkernel.shared_memory(hw, &item, &storage),
-        };
-        let (cube_count, compact) = PackedQueryGrid::cube_count(
-            hw,
-            problem,
-            microkernel.seq_q(),
-            microkernel.heads,
-            partitioning.as_tile().cube_count(),
-        );
-        if compact {
-            partitioning = AttentionPartitioning::compact_packed_queries(
+        let packed =
+            PackedQueryGrid::for_problem(hw, problem, microkernel.seq_q(), microkernel.heads);
+        let partitioning = match packed {
+            PackedQueryGrid::FromPartitioning => AttentionPartitioning::new(
+                problem.space(),
+                microkernel.tiling(),
+                microkernel.page_steps,
+                AttentionPartitioning::ONE_CUBE_A_BOX,
+                settings.queries,
+            ),
+            PackedQueryGrid::Compact(_) => AttentionPartitioning::compact_packed_queries(
                 problem.space(),
                 microkernel.tiling(),
                 microkernel.page_steps,
                 settings.queries,
-            );
-        }
+            ),
+        };
+        let storage = microkernel.stage_storage(partitioning.stage());
+        let cube = CubeResources {
+            plane_width: hw.plane_dim()?,
+            shared_memory: microkernel.shared_memory(hw, &item, &storage),
+        };
+        let (cube_count, compact) = match packed {
+            PackedQueryGrid::FromPartitioning => (partitioning.as_tile().cube_count(), false),
+            PackedQueryGrid::Compact(count) => (count, true),
+        };
         let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
@@ -182,7 +181,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         let scale = binder.scale();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
-            return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
+            return Result::broken(COMPACT_REQUIRES_QUERY_ENDS);
         }
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
@@ -229,7 +228,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::AttentionCacheLayout;
+    use crate::kernels::{AttentionCacheLayout, QueryLayout};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::S;
     use cubek_std::devices;
@@ -306,5 +305,37 @@ mod tests {
         );
         assert_eq!(blueprint.partitioning.stage().extent(S), keys);
         assert_eq!(blueprint.partitioning.cube_space().extent(S), 2048);
+    }
+
+    /// A sparse serving batch, its queries end to end, compacts its grid onto the tiles its
+    /// queries span, and stages each step as the same problem dense does, over paged and
+    /// unpaged caches alike.
+    #[test]
+    fn a_compact_grid_stages_as_the_dense_one() {
+        let hw = devices::rtx_pro_6000();
+        let settings = &CubeShuffleAttentionRoutine::settings(&hw)[0];
+        let dense = AttentionRoutineProblem::dense((129, 32, 8), (64, 2048), (128, 128), F16);
+        for cache in [
+            AttentionCacheLayout::Sequences,
+            AttentionCacheLayout::Pages { page_size: 64 },
+        ] {
+            let dense = AttentionRoutineProblem {
+                cache,
+                ..dense.clone()
+            };
+            let packed = AttentionRoutineProblem {
+                queries: QueryLayout::EndToEnd { total_count: 64 },
+                ..dense.clone()
+            };
+            let (dense, dense_grid) = CubeShuffleAttentionRoutine::prepare(&hw, &dense, settings)
+                .expect("the lead prepares on the RTX PRO 6000");
+            let (packed, packed_grid) =
+                CubeShuffleAttentionRoutine::prepare(&hw, &packed, settings)
+                    .expect("the lead prepares on the RTX PRO 6000");
+
+            assert!(packed.compact_packed_queries && !dense.compact_packed_queries);
+            assert_eq!(packed.partitioning.stage(), dense.partitioning.stage());
+            assert_eq!(packed_grid.shared_memory, dense_grid.shared_memory);
+        }
     }
 }

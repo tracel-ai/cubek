@@ -13,14 +13,19 @@ use cubecl::tile::Partitioning;
 use cubek_microkernel::attention::Q;
 use cubek_std::Hardware;
 
-/// Compact `(tiles, g_blocks, kv_heads)` grid decisions for packed-query attention launches.
-pub struct PackedQueryGrid;
+/// Condition violated when a compact packed-query blueprint is dispatched without `query_ends`.
+pub const COMPACT_REQUIRES_QUERY_ENDS: &str = "a compact packed-query launch requires query_ends";
+
+/// The grid a cube routine's launch over queries spreads its cubes on: as its partitioning deals
+/// them, or compacted onto `(tiles, g_blocks, kv_heads)` where the queries lie end to end, each
+/// cube routed to its `(sequence, q_block)` ([`PackedTileRoute`]).
+#[derive(Debug, Clone)]
+pub enum PackedQueryGrid {
+    FromPartitioning,
+    Compact(CubeCount),
+}
 
 impl PackedQueryGrid {
-    /// Condition violated when a compact packed-query blueprint is dispatched without `query_ends`.
-    pub const COMPACT_REQUIRES_QUERY_ENDS: &str =
-        "a compact packed-query launch requires query_ends";
-
     /// Host-side cap on the number of `q_block`-sized tiles a single sequence can occupy.
     ///
     /// Clamping `longest` to `total_queries` before dividing in `usize` avoids both `u32`
@@ -37,109 +42,94 @@ impl PackedQueryGrid {
             .min(u32::MAX as usize) as u32
     }
 
-    /// Decides in Kernel Selection whether a packed-query launch should use the compact
-    /// `(tiles, g_blocks, kv_heads)` cube grid instead of the dense `default_count`.
-    ///
-    /// Compaction is enabled only where `problem`'s queries lie end to end, the
-    /// compact grid fits `hw.properties.hardware.max_cube_count`, and either:
-    /// - `max_tiles < batch * ceil(longest / q_block)` (strictly fewer cubes, avoiding an
-    ///   `O(batch)` scan when dense decode batches or `batch == 1` save zero cubes), or
-    /// - `default_count`'s Z axis exceeds `max_z` while the compact grid fits.
+    /// The grid a launch over `problem` on `hw` spreads its cubes on, boxes of `q_block` queries
+    /// and `g_block` heads: compacted only where `problem`'s queries lie end to end, the compact
+    /// grid fits `hw`'s, and either it spawns strictly fewer cubes than the partitioning's
+    /// `batch · ceil(longest / q_block)` (no `O(batch)` scan where dense decode batches or a
+    /// single sequence save none), or the partitioning's `Z`, a cube a sequence and key head,
+    /// exceeds the device's while the compact grid fits.
     ///
     /// # Assumptions
     ///
     /// - `q_block >= 1` and `g_block >= 1`.
-    pub fn cube_count(
+    pub fn for_problem(
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         q_block: usize,
         g_block: usize,
-        default_count: CubeCount,
-    ) -> (CubeCount, bool) {
+    ) -> Self {
         let QueryLayout::EndToEnd {
             total_count: total_queries,
         } = problem.queries
         else {
-            return (default_count, false);
+            return Self::FromPartitioning;
         };
         let by_longest = problem
             .batch_count
             .saturating_mul(problem.query_count.div_ceil(q_block));
-        let max_tiles = Self::tile_bound(
+        let max_tiles = tile_bound(
             total_queries,
             problem.batch_count,
             problem.query_count,
             q_block,
         );
         let max_cube = hw.properties.hardware.max_cube_count;
-        if by_longest == 0
-            || !Self::should_compact(max_tiles, by_longest, &default_count, max_cube.2)
-        {
-            return (default_count, false);
+        let dense_z = problem.batch_count.saturating_mul(problem.kv_head_count);
+        if by_longest == 0 || !should_compact(max_tiles, by_longest, dense_z, max_cube.2) {
+            return Self::FromPartitioning;
         }
         let x = max_tiles.max(1);
         let g_blocks = problem.group_count.div_ceil(g_block);
         let kv_heads = problem.kv_head_count;
-        if !Self::fits_hardware(x, g_blocks, kv_heads, max_cube) {
-            return (default_count, false);
+        if !fits_hardware(x, g_blocks, kv_heads, max_cube) {
+            return Self::FromPartitioning;
         }
-        (
-            CubeCount::Static(x as u32, g_blocks as u32, kv_heads as u32),
-            true,
-        )
+        Self::Compact(CubeCount::Static(
+            x as u32,
+            g_blocks as u32,
+            kv_heads as u32,
+        ))
     }
 }
 
-impl PackedQueryGrid {
-    /// Tight upper bound on the number of non-empty `q_block`-sized query tiles any partition of
-    /// `total_queries` queries across `batch` sequences (each of length at most `longest`) can
-    /// span.
-    ///
-    /// # Assumptions
-    ///
-    /// - `q_block >= 1`.
-    ///
-    /// # Guarantees
-    ///
-    /// For every sequence partition `q_0 + ... + q_{batch-1} <= total_queries` with
-    /// `q_i <= longest`, `sum_i ceil(q_i / q_block) <= tile_bound(...)`.
-    fn tile_bound(total_queries: usize, batch: usize, longest: usize, q_block: usize) -> usize {
-        if total_queries == 0 || batch == 0 || longest == 0 {
-            return 0;
-        }
-        let active_sequences = batch.min(total_queries);
-        let extra_tiles = (total_queries - active_sequences) / q_block;
-        let by_total = active_sequences
-            .saturating_add(extra_tiles)
-            .min(total_queries);
-        let by_longest = batch.saturating_mul(longest.div_ceil(q_block));
-        by_total.min(by_longest)
+/// Tight upper bound on the number of non-empty `q_block`-sized query tiles any partition of
+/// `total_queries` queries across `batch` sequences (each of length at most `longest`) can span.
+///
+/// # Assumptions
+///
+/// - `q_block >= 1`.
+///
+/// # Guarantees
+///
+/// For every sequence partition `q_0 + ... + q_{batch-1} <= total_queries` with
+/// `q_i <= longest`, `sum_i ceil(q_i / q_block) <= tile_bound(...)`.
+fn tile_bound(total_queries: usize, batch: usize, longest: usize, q_block: usize) -> usize {
+    if total_queries == 0 || batch == 0 || longest == 0 {
+        return 0;
     }
+    let active_sequences = batch.min(total_queries);
+    let extra_tiles = (total_queries - active_sequences) / q_block;
+    let by_total = active_sequences
+        .saturating_add(extra_tiles)
+        .min(total_queries);
+    let by_longest = batch.saturating_mul(longest.div_ceil(q_block));
+    by_total.min(by_longest)
+}
 
-    fn should_compact(
-        max_tiles: usize,
-        by_longest: usize,
-        default_count: &CubeCount,
-        max_z: u32,
-    ) -> bool {
-        max_tiles < by_longest || Self::default_exceeds_z(default_count, max_z)
-    }
+/// Whether a compact grid of `max_tiles` tiles is worth it against the partitioning's
+/// `by_longest` cubes along the queries and `dense_z` along `Z`, on a device of `max_z`.
+fn should_compact(max_tiles: usize, by_longest: usize, dense_z: usize, max_z: u32) -> bool {
+    max_tiles < by_longest || dense_z > max_z as usize
+}
 
-    fn default_exceeds_z(default_count: &CubeCount, max_z: u32) -> bool {
-        match *default_count {
-            CubeCount::Static(_, _, z) => z > max_z,
-            CubeCount::Dynamic(_) => false,
-        }
-    }
-
-    fn fits_hardware(
-        x: usize,
-        g_blocks: usize,
-        kv_heads: usize,
-        (max_x, max_y, max_z): (u32, u32, u32),
-    ) -> bool {
-        x <= max_x as usize && g_blocks <= max_y as usize && kv_heads <= max_z as usize
-    }
+/// Whether a grid of `x · g_blocks · kv_heads` cubes fits the device's.
+fn fits_hardware(
+    x: usize,
+    g_blocks: usize,
+    kv_heads: usize,
+    (max_x, max_y, max_z): (u32, u32, u32),
+) -> bool {
+    x <= max_x as usize && g_blocks <= max_y as usize && kv_heads <= max_z as usize
 }
 
 /// The `(sequence, q_block)` routed to a compact packed-query cube, or `valid == false` when this
@@ -261,14 +251,32 @@ fn scan_packed_tiles(
         let len_q = end - start;
         let seq_tiles = ceil_div_u32(len_q, q_block_u32).min(max_q_blocks);
         if remaining < seq_tiles {
-            *target_seq = seq;
-            *target_q_block = select_q_block(remaining, seq_tiles, last_first);
-            *found = true;
+            mark_found(
+                target_seq,
+                target_q_block,
+                found,
+                seq,
+                select_q_block(remaining, seq_tiles, last_first),
+            );
         } else {
             remaining -= seq_tiles;
         }
         seq += 1usize;
     }
+}
+
+/// The route found: `sequence`'s tile `q_block`.
+#[cube]
+fn mark_found(
+    target_seq: &mut usize,
+    target_q_block: &mut usize,
+    found: &mut bool,
+    sequence: usize,
+    q_block: usize,
+) {
+    *target_seq = sequence;
+    *target_q_block = q_block;
+    *found = true;
 }
 
 /// Overflow-free `ceil(n / d)` for `u32` (assumes `d >= 1`).
@@ -322,10 +330,12 @@ mod tests {
         )
     }
 
-    fn static_dims(count: CubeCount) -> (u32, u32, u32) {
-        match count {
-            CubeCount::Static(x, y, z) => (x, y, z),
-            CubeCount::Dynamic(_) => panic!("expected static cube count"),
+    /// The compact grid's dims, where the launch compacts.
+    fn compact_dims(grid: PackedQueryGrid) -> Option<(u32, u32, u32)> {
+        match grid {
+            PackedQueryGrid::FromPartitioning => None,
+            PackedQueryGrid::Compact(CubeCount::Static(x, y, z)) => Some((x, y, z)),
+            PackedQueryGrid::Compact(CubeCount::Dynamic(_)) => panic!("expected static cube count"),
         }
     }
 
@@ -335,7 +345,7 @@ mod tests {
             for total in 0usize..=12 {
                 for batch in 0usize..=6 {
                     for longest in 0usize..=total.max(1) {
-                        let bound = PackedQueryGrid::tile_bound(total, batch, longest, q_block);
+                        let bound = tile_bound(total, batch, longest, q_block);
                         let mut worst = 0usize;
                         enumerate_partitions(batch, total, longest, 0, q_block, &mut worst);
                         assert!(
@@ -375,10 +385,10 @@ mod tests {
 
     #[test]
     fn tile_bound_matches_expected_serving_counts() {
-        assert_eq!(PackedQueryGrid::tile_bound(1024, 1, 1024, 32), 32);
-        assert_eq!(PackedQueryGrid::tile_bound(1024, 129, 1024, 32), 156);
-        assert_eq!(PackedQueryGrid::tile_bound(32, 129, 32, 32), 32);
-        assert_eq!(PackedQueryGrid::tile_bound(0, 129, 32, 32), 0);
+        assert_eq!(tile_bound(1024, 1, 1024, 32), 32);
+        assert_eq!(tile_bound(1024, 129, 1024, 32), 156);
+        assert_eq!(tile_bound(32, 129, 32, 32), 32);
+        assert_eq!(tile_bound(0, 129, 32, 32), 0);
     }
 
     #[test]
@@ -393,28 +403,26 @@ mod tests {
     }
 
     #[test]
-    fn cube_count_leaves_non_packed_unchanged() {
+    fn the_grid_leaves_non_packed_unchanged() {
         let hw = devices::rtx_pro_6000();
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &base_problem(), 32, 4, CubeCount::Static(1, 1, 8));
-        assert_eq!((static_dims(count), compact), ((1, 1, 8), false));
+        let grid = PackedQueryGrid::for_problem(&hw, &base_problem(), 32, 4);
+        assert_eq!(compact_dims(grid), None);
     }
 
     #[test]
-    fn cube_count_skips_compaction_when_single_sequence_saves_no_cubes() {
+    fn the_grid_skips_compaction_when_single_sequence_saves_no_cubes() {
         let hw = devices::rtx_pro_6000();
         let single = AttentionRoutineProblem {
             queries: QueryLayout::EndToEnd { total_count: 1024 },
             query_count: 1024,
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &single, 32, 4, CubeCount::Static(32, 1, 8));
-        assert_eq!((static_dims(count), compact), ((32, 1, 8), false));
+        let grid = PackedQueryGrid::for_problem(&hw, &single, 32, 4);
+        assert_eq!(compact_dims(grid), None);
     }
 
     #[test]
-    fn cube_count_skips_compaction_when_dense_decode_saves_no_cubes() {
+    fn the_grid_skips_compaction_when_dense_decode_saves_no_cubes() {
         let hw = devices::rtx_pro_6000();
         let decode = AttentionRoutineProblem {
             batch_count: 128,
@@ -422,13 +430,12 @@ mod tests {
             queries: QueryLayout::EndToEnd { total_count: 128 },
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &decode, 32, 4, CubeCount::Static(1, 1, 1024));
-        assert_eq!((static_dims(count), compact), ((1, 1, 1024), false));
+        let grid = PackedQueryGrid::for_problem(&hw, &decode, 32, 4);
+        assert_eq!(compact_dims(grid), None);
     }
 
     #[test]
-    fn cube_count_compacts_sparse_serving_batch() {
+    fn the_grid_compacts_sparse_serving_batch() {
         let hw = devices::rtx_pro_6000();
         let serving = AttentionRoutineProblem {
             batch_count: 129,
@@ -436,13 +443,12 @@ mod tests {
             queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &serving, 32, 4, CubeCount::Static(32, 1, 1032));
-        assert_eq!((static_dims(count), compact), ((156, 1, 8), true));
+        let grid = PackedQueryGrid::for_problem(&hw, &serving, 32, 4);
+        assert_eq!(compact_dims(grid), Some((156, 1, 8)));
     }
 
     #[test]
-    fn cube_count_compacts_zero_total_queries_to_one_idle_cube() {
+    fn the_grid_compacts_zero_total_queries_to_one_idle_cube() {
         let hw = devices::rtx_pro_6000();
         let empty = AttentionRoutineProblem {
             batch_count: 129,
@@ -450,13 +456,12 @@ mod tests {
             queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &empty, 32, 4, CubeCount::Static(1, 1, 1032));
-        assert_eq!((static_dims(count), compact), ((1, 1, 8), true));
+        let grid = PackedQueryGrid::for_problem(&hw, &empty, 32, 4);
+        assert_eq!(compact_dims(grid), Some((1, 1, 8)));
     }
 
     #[test]
-    fn cube_count_skips_compaction_when_batch_or_seq_q_is_zero() {
+    fn the_grid_skips_compaction_when_batch_or_seq_q_is_zero() {
         let hw = devices::rtx_pro_6000();
         let empty = AttentionRoutineProblem {
             batch_count: 0,
@@ -464,13 +469,12 @@ mod tests {
             queries: QueryLayout::EndToEnd { total_count: 0 },
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &empty, 32, 4, CubeCount::Static(1, 1, 0));
-        assert_eq!((static_dims(count), compact), ((1, 1, 0), false));
+        let grid = PackedQueryGrid::for_problem(&hw, &empty, 32, 4);
+        assert_eq!(compact_dims(grid), None);
     }
 
     #[test]
-    fn cube_count_compacts_when_default_z_exceeds_hardware_limit() {
+    fn the_grid_compacts_when_default_z_exceeds_hardware_limit() {
         let hw = devices::rtx_pro_6000();
         let (_, _, max_z) = hw.properties.hardware.max_cube_count;
         let wide_decode = AttentionRoutineProblem {
@@ -481,18 +485,12 @@ mod tests {
             },
             ..base_problem()
         };
-        let (count, compact) = PackedQueryGrid::cube_count(
-            &hw,
-            &wide_decode,
-            32,
-            4,
-            CubeCount::Static(1, 1, max_z.saturating_add(1)),
-        );
-        assert_eq!((static_dims(count), compact), ((max_z + 1, 1, 8), true));
+        let grid = PackedQueryGrid::for_problem(&hw, &wide_decode, 32, 4);
+        assert_eq!(compact_dims(grid), Some((max_z + 1, 1, 8)));
     }
 
     #[test]
-    fn cube_count_skips_compaction_when_compact_grid_exceeds_hardware_cap() {
+    fn the_grid_skips_compaction_when_compact_grid_exceeds_hardware_cap() {
         let mut hw = devices::rtx_pro_6000();
         std::sync::Arc::make_mut(&mut hw.properties)
             .hardware
@@ -504,9 +502,8 @@ mod tests {
             queries: QueryLayout::EndToEnd { total_count: 1024 },
             ..base_problem()
         };
-        let (count, compact) =
-            PackedQueryGrid::cube_count(&hw, &serving, 32, 4, CubeCount::Static(32, 1, 1032));
-        assert_eq!((static_dims(count), compact), ((32, 1, 1032), false));
+        let grid = PackedQueryGrid::for_problem(&hw, &serving, 32, 4);
+        assert_eq!(compact_dims(grid), None);
     }
 
     struct RouteCase<'a> {

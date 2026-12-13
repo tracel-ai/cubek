@@ -148,7 +148,7 @@ impl<'a> AttentionBinder<'a> {
         let partitioning = &blueprint.partitioning;
         let launcher = Launcher::new(
             &self.tensors.client,
-            partitioning.kernel(),
+            partitioning.kernel().clone(),
             partitioning.as_tile().space(),
             LaunchGrid::Stated {
                 cube_count: grid.launch.cube_count.clone(),

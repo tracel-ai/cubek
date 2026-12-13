@@ -37,7 +37,9 @@ impl ScoreScale {
             Self::Custom(scale) => scale,
         }
     }
+}
 
+impl ScoreScale {
     /// The bits of a custom scale, none for the standard one: what equality and hashing compare.
     fn identity(self) -> Option<u32> {
         match self {

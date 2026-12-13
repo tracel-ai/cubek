@@ -1,5 +1,5 @@
 use super::kernel::cube_staged_attention_kernel;
-use crate::kernels::routines::cube::packed::PackedQueryGrid;
+use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, KeyFixup,
@@ -136,33 +136,32 @@ impl Routine for CubeStagedAttentionRoutine {
         if packed && microkernel.cache_order() != CacheOrder::AS_STORED {
             return Err(STAGED_PACKED_TRANSPOSED);
         }
-        let mut partitioning = AttentionPartitioning::new(
-            problem.space(),
-            microkernel.tiling(),
-            microkernel.page_steps,
-            AttentionPartitioning::ONE_CUBE_A_BOX,
-            settings.queries,
-        );
-        let storage = microkernel.stage_storage(&partitioning.stage());
-        let cube = CubeResources {
-            plane_width: hw.plane_dim()?,
-            shared_memory: microkernel.shared_memory(hw, &item, &storage),
-        };
-        let (cube_count, compact) = PackedQueryGrid::cube_count(
-            hw,
-            problem,
-            microkernel.seq_q(),
-            microkernel.heads,
-            partitioning.as_tile().cube_count(),
-        );
-        if compact {
-            partitioning = AttentionPartitioning::compact_packed_queries(
+        let packed =
+            PackedQueryGrid::for_problem(hw, problem, microkernel.seq_q(), microkernel.heads);
+        let partitioning = match packed {
+            PackedQueryGrid::FromPartitioning => AttentionPartitioning::new(
+                problem.space(),
+                microkernel.tiling(),
+                microkernel.page_steps,
+                AttentionPartitioning::ONE_CUBE_A_BOX,
+                settings.queries,
+            ),
+            PackedQueryGrid::Compact(_) => AttentionPartitioning::compact_packed_queries(
                 problem.space(),
                 microkernel.tiling(),
                 microkernel.page_steps,
                 settings.queries,
-            );
-        }
+            ),
+        };
+        let storage = microkernel.stage_storage(partitioning.stage());
+        let cube = CubeResources {
+            plane_width: hw.plane_dim()?,
+            shared_memory: microkernel.shared_memory(hw, &item, &storage),
+        };
+        let (cube_count, compact) = match packed {
+            PackedQueryGrid::FromPartitioning => (partitioning.as_tile().cube_count(), false),
+            PackedQueryGrid::Compact(count) => (count, true),
+        };
         let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         if settings.microkernel.planes_along_keys.get() > 1 {
             microkernel.plane.merges_rows()?;
@@ -207,7 +206,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
         let scale = binder.scale();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
-            return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
+            return Result::broken(COMPACT_REQUIRES_QUERY_ENDS);
         }
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
