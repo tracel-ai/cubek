@@ -106,6 +106,11 @@ impl AttentionAdmitter {
     /// Nothing, where no two cells of `tensor` lie at one address: its dims of more than one
     /// element, by stride, each step at least past the whole of the dim before.
     ///
+    /// # Guarantees
+    ///
+    /// A sufficient check, not an exact one: a layout whose dims do not nest by stride is declined,
+    /// even where its cells lie apart.
+    ///
     /// # Errors
     ///
     /// [`ATTENTION_OUTPUT_OVERLAPS`].

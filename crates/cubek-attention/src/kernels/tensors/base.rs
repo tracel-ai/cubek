@@ -81,7 +81,9 @@ pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::Unserved {
 };
 
 /// What a launch declines before preparing anything: an output or a logsumexp whose strides lay
-/// two of its cells at one address, which two writers would race on.
+/// two of its cells at one address, which two writers would race on. The check is sufficient, not
+/// exact: dims whose strides do not nest, each past the whole of the one before, are declined even
+/// where their cells lie apart.
 pub const ATTENTION_OUTPUT_OVERLAPS: Decline = Decline::Unserved {
     why: "an output or a logsumexp lays each of its cells at an address of its own",
 };
