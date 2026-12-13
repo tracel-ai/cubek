@@ -3,7 +3,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
 /// keys and values from tiles, leaving its partial in its slot for the split-keys merge. Each
@@ -13,6 +12,7 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicro
 /// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_attention_arrival_kernel`'s.
+/// - `cubes`: the cubes that split each box's keys, a slot each; `val_dim`: elements of a value.
 #[cube(launch_unchecked)]
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -39,7 +39,8 @@ pub fn hypercube_attention_partial_kernel<
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
-    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
+    #[comptime] cubes: usize,
+    #[comptime] val_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
@@ -65,7 +66,7 @@ pub fn hypercube_attention_partial_kernel<
         &first_step,
         comptime!(microkernel.cube().seq_q()),
         comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        cubes,
     );
 
     let _ = microkernel
@@ -82,8 +83,8 @@ pub fn hypercube_attention_partial_kernel<
             slot_out,
             slot_max,
             slot_sum,
-            comptime!(merge.plane().splits()),
-            comptime!(merge.plane().val_dim()),
+            cubes,
+            val_dim,
         );
 }
 
@@ -91,7 +92,8 @@ pub fn hypercube_attention_partial_kernel<
 /// values as they read them ([`PackedStepReads`]).
 ///
 /// - `query`, `key`, `value`, `slot_out`, `slot_max`, `slot_sum`, `mask`, `len`, `queries`, `keys`,
-///   `scale`: as [`hypercube_attention_partial_kernel`]'s, the keys and values packed.
+///   `scale`, `cubes`, `val_dim`: as [`hypercube_attention_partial_kernel`]'s, the keys and values
+///   packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
 pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
@@ -109,7 +111,8 @@ pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
-    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
+    #[comptime] cubes: usize,
+    #[comptime] val_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
@@ -141,7 +144,7 @@ pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
         &first_step,
         comptime!(microkernel.cube().seq_q()),
         comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        cubes,
     );
 
     let _ = microkernel
@@ -158,7 +161,7 @@ pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
             slot_out,
             slot_max,
             slot_sum,
-            comptime!(merge.plane().splits()),
-            comptime!(merge.plane().val_dim()),
+            cubes,
+            val_dim,
         );
 }

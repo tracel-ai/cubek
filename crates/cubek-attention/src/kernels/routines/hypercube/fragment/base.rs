@@ -190,7 +190,7 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
-        let merge = self.cubes_merge(&problem, &blueprint);
+        let cubes = blueprint.partitioning.cubes_along_keys().get();
         let microkernel = blueprint.microkernel;
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -224,7 +224,7 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 microkernel,
-                merge,
+                cubes,
                 problem.visibility,
                 blueprint.shared_memory.clone(),
                 [sum, staged, probabilities],

@@ -479,4 +479,18 @@ mod tests {
         assert_eq!(merge.queries(), microkernel.plane.seq_q());
         assert_eq!(merge.val_dim(), item.val_dim);
     }
+
+    /// A cube whose planes do not split the keys holds no slots, so no shared memory.
+    #[test]
+    fn a_cube_without_planes_along_the_keys_holds_no_shared_memory() {
+        let hw = devices::strix_halo();
+        let item = f16_item();
+        let settings = CubeUnstagedAttentionMicrokernelSettings {
+            planes_along_keys: NonZeroUsize::MIN,
+            ..CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let microkernel = CubeUnstagedAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs the plane shuffle");
+        assert_eq!(microkernel.shared_memory(&item), 0);
+    }
 }

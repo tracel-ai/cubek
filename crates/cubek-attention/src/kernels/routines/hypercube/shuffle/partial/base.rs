@@ -97,7 +97,8 @@ fn leave_over_tiles(
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.merge,
+            launch.merge.plane().splits(),
+            launch.merge.plane().val_dim(),
             launch.visibility,
             launch.operand_elements,
         );
@@ -129,7 +130,8 @@ fn leave_over_packed(launch: HypercubeShuffleLaunch, cache: PackedCacheBinding) 
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.merge,
+            launch.merge.plane().splits(),
+            launch.merge.plane().val_dim(),
             launch.visibility,
             launch.kernel_elements,
         );

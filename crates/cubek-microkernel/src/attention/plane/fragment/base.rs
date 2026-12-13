@@ -816,3 +816,62 @@ fn block_edge(step: usize, extent: usize, element: ElemType) -> usize {
         .find(|edge| edge * element.size() >= BLOCK_ROW_BYTES)
         .unwrap_or(extent)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::{AttentionCacheKind, AttentionReading};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// A plane that keeps its score in its fragments holds no window, and one that reads it
+    /// through windows holds its scores' and probabilities' cells.
+    #[test]
+    fn a_score_kept_in_fragments_holds_no_window() {
+        // The manual mma, whose accumulator the device lays out as its A, beside a cmma.
+        let shape = |m, n, k| MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        };
+        let hw = devices::offering_mma(
+            devices::offering_cmma(devices::h100(), [shape(16, 16, 16)]),
+            [shape(16, 8, 16), shape(16, 8, 8)],
+        );
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let held = |score| {
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &item,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT.held_in(score),
+            )
+            .expect("the device runs f16 fragments")
+        };
+        let fragments = held(ScoreHolder::Fragments);
+        assert_eq!(fragments.score_holder(), ScoreHolder::Fragments);
+        assert_eq!(fragments.window_bytes(&item), 0);
+        let window = held(ScoreHolder::Window);
+        let cells = window.seq_q() * window.seq_kv();
+        assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
+    }
+}

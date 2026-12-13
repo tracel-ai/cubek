@@ -2,7 +2,6 @@ use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
 /// Every cube walking its run of its box with plane fragments that read its stage, over the keys
 /// its queries see, each plane leaving its partial in its slot
@@ -13,6 +12,7 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicro
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_attention_arrival_kernel`'s.
+/// - `cubes`: the cubes that split each box's keys, a slot each.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the query and keys' stage element is defined from them at launch, which the kernel \
@@ -34,7 +34,7 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
     scale: f32,
     partitioning: Partitioning,
     #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
-    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
+    #[comptime] cubes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
@@ -65,7 +65,6 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
     let o = out.tile_mut(&partitioning);
     let bias = visible.step_bias::<EA>(&partitioning, &first_step);
 
-    let cubes = comptime!(merge.plane().splits());
     let steps = visible.steps(
         &first_step,
         comptime!(microkernel.cube().seq_q()),
