@@ -16,7 +16,7 @@ use cubek_matmul::kernels::{
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
 use cubek_microkernel::swiglu::cube::{
-    CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel, Nvfp4Packing,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
@@ -236,7 +236,8 @@ impl CubeStagedGatedProductRoutine {
             return Err(GATED_NVFP4_NEEDS_PLANES);
         }
         let n_half = problem.product.n;
-        if n_half == 0 || !n_half.is_multiple_of(64) {
+        let packing = Nvfp4Packing::nvfp4();
+        if n_half == 0 || !n_half.is_multiple_of(packing.group_value_count) {
             return Err(GATED_NVFP4_LAYOUT_UNSERVED);
         }
         let Some((tile_k, tile_rows)) = tile else {
@@ -258,11 +259,13 @@ impl CubeStagedGatedProductRoutine {
         if !sink.is_nvfp4() {
             return Ok(());
         }
-        if !box_n_role.is_multiple_of(64) {
+        let packing = Nvfp4Packing::nvfp4();
+        if !box_n_role.is_multiple_of(packing.group_value_count) {
             return Err(GATED_NVFP4_BOX_N_UNALIGNED);
         }
         let plane_width = grid.planes().width;
-        if plane_width < 8 || !plane_width.is_multiple_of(8) {
+        let group_lanes = packing.group_lane_count;
+        if plane_width < group_lanes || !plane_width.is_multiple_of(group_lanes) {
             return Err(GATED_NVFP4_NEEDS_PLANES);
         }
         Ok(())
