@@ -2,7 +2,7 @@ use super::strided::across_planes;
 use crate::reduce::columns::RowColumns;
 use crate::reduce::read::UnitWalkReduceMicrokernel;
 use crate::reduce::write::UnitGroupColumnWriteMicrokernel;
-use crate::reduce::{Accumulable, ReduceWorkItem};
+use crate::reduce::{Accumulable, BATCH, REDUCED, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -133,15 +133,15 @@ fn cube_columns_reduce_microkernel<
         unit_bits: per_column - 1
     });
     let plane = C::across(read.carrier, column, item.operation.monoid());
-    let lane = UNIT_POS_PLANE as usize;
-    let total = across_planes::<Acc, N, C>(
-        plane,
-        lane / per_column,
-        lane.is_multiple_of(per_column),
-        columns,
-        planes,
-        item,
-    );
+    // The unit's column and its place in it, as the units level states them.
+    let mut unit_column = 0usize;
+    let mut heads_its_column = false;
+    for unit in cube.walk().region(0).leaves() {
+        unit_column = unit.coord(BATCH);
+        heads_its_column = unit.coord(REDUCED) == 0;
+    }
+    let total =
+        across_planes::<Acc, N, C>(plane, unit_column, heads_its_column, columns, planes, item);
     comptime!(UnitGroupColumnWriteMicrokernel::new(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(cube, total, out, indices, read.value_count);
