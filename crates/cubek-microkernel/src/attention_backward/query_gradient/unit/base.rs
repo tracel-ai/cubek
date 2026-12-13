@@ -215,3 +215,7 @@ impl Microkernel for UnitQueryGradientMicrokernel {
         );
     }
 }
+
+mod microkernel;
+
+pub use microkernel::*;

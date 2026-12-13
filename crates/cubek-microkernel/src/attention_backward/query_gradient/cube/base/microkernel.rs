@@ -1,4 +1,4 @@
-use super::base::CubeQueryGradientMicrokernel;
+use super::CubeQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use crate::attention_backward::{ScoreWindows, drain_scaled, stage_storage};

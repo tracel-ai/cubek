@@ -1,5 +1,5 @@
-use super::base::CubeKeyGradientMicrokernel;
-use super::share::{QueryGradientShare, StageQueryGradientShare};
+use super::super::share::{QueryGradientShare, StageQueryGradientShare};
+use super::CubeKeyGradientMicrokernel;
 use crate::attention::{Q, S};
 use crate::attention_backward::key_gradient::plane::{
     KeyGradientSums, PlaneKeyGradientMicrokernel,

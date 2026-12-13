@@ -1,4 +1,4 @@
-use super::base::UnitQueryGradientMicrokernel;
+use super::UnitQueryGradientMicrokernel;
 use crate::attention::S;
 use crate::attention_backward::drain_scaled;
 use crate::matmul::unit::unit_registers_microkernel;

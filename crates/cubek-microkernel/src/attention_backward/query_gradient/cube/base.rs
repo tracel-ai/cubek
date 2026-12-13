@@ -198,3 +198,7 @@ impl Microkernel for CubeQueryGradientMicrokernel {
         self.plane.estimate(item, partitioning, planes, estimate);
     }
 }
+
+mod microkernel;
+
+pub use microkernel::*;

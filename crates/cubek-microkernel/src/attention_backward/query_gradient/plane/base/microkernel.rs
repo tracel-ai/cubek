@@ -1,4 +1,4 @@
-use super::base::PlaneQueryGradientMicrokernel;
+use super::PlaneQueryGradientMicrokernel;
 use crate::attention::{G, Q, S};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;

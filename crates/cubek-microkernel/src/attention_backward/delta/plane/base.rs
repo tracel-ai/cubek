@@ -114,3 +114,7 @@ impl Microkernel for PlaneDeltaMicrokernel {
         });
     }
 }
+
+mod microkernel;
+
+pub use microkernel::*;

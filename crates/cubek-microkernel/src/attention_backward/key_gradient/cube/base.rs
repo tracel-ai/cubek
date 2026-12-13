@@ -182,3 +182,7 @@ impl Microkernel for CubeKeyGradientMicrokernel {
         self.plane.estimate(item, partitioning, planes, estimate);
     }
 }
+
+mod microkernel;
+
+pub use microkernel::*;
