@@ -84,6 +84,14 @@ impl HypercubeUnstagedAttentionMicrokernel {
     }
 
     /// Bytes of shared memory one cube holds: what its planes leave their slots through.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is the item it was resolved for.
+    ///
+    /// # Guarantees
+    ///
+    /// - Counts every byte its cubes' partial task declares in shared memory.
     pub fn shared_memory(&self, item: &AttentionWorkItem) -> usize {
         self.cube.partial_bytes(item)
     }
@@ -91,6 +99,16 @@ impl HypercubeUnstagedAttentionMicrokernel {
     /// The merge of a box's slots over `item`'s value dim, a slot for each of the
     /// `cubes_along_keys` sharing it, its `queries` merged by one plane, a row's work shared among
     /// its units.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is the item it was resolved for, `cubes_along_keys` the cubes that split each
+    ///   box's keys at launch, and `queries` at most the rows of a box.
+    ///
+    /// # Guarantees
+    ///
+    /// - Merges the slots as its cubes' partial task leaves them: a slot a cube along the keys,
+    ///   each row over the whole value dim.
     pub fn cubes_merge(
         &self,
         item: &AttentionWorkItem,

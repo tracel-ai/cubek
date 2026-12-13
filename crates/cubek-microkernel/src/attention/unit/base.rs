@@ -45,8 +45,8 @@ impl UnitAttentionMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - The tiles span this microkernel's [`step_tiling`](Self::step_tiling) on every step, and
-    ///   `steps` is at most the walk's.
+    /// - The tiles span one step of this microkernel's [`tiling`](Self::tiling) on every step,
+    ///   and `steps` is at most the walk's.
     ///
     /// # Guarantees
     ///
@@ -77,15 +77,23 @@ impl UnitAttentionMicrokernel {
     }
 
     /// The levels inside one unit's rows, which a routine states the rest of the partitioning
-    /// around: its [`step_tiling`](Self::step_tiling), walked through all of `S`.
+    /// around: the levels inside one step, a step of keys against the rows of one head over the
+    /// whole head and value dims, walked through all of `S`.
     pub fn tiling(&self) -> Levels {
         self.step_tiling().walk_every(&[S])
     }
 
+    /// Keys one step scores: the score's columns.
+    pub fn seq_kv(&self) -> usize {
+        self.score.block().columns.get()
+    }
+}
+
+impl UnitAttentionMicrokernel {
     /// The levels inside one unit's rows of one step: a step of keys against the rows of one head,
     /// the whole head and value dims. Below it lies the score's walk through `D`, one step of the
     /// whole head dim, inside which both multiplications contract their blocks.
-    pub fn step_tiling(&self) -> Levels {
+    pub(crate) fn step_tiling(&self) -> Levels {
         Levels::leaf(&[
             (Q, self.seq_q()),
             (G, 1),
@@ -96,13 +104,6 @@ impl UnitAttentionMicrokernel {
         .walk_every(&[D])
     }
 
-    /// Keys one step scores: the score's columns.
-    pub fn seq_kv(&self) -> usize {
-        self.score.block().columns.get()
-    }
-}
-
-impl UnitAttentionMicrokernel {
     /// The settings it was resolved from.
     fn listed_as(&self) -> UnitAttentionMicrokernelSettings {
         let block = self.score.block();

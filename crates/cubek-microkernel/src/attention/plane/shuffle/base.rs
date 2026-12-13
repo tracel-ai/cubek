@@ -7,13 +7,13 @@ use crate::attention::{
     AttentionWorkItem, CacheOrder, G, Q, S,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Space};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
-    ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
+    ArithmeticInstruction, CubePlanes, CubeStaging, KernelEstimate, Microkernel, UnitWork,
 };
 
 /// A few rows of one head a plane owns in its units' registers, the head and value dims split
@@ -198,30 +198,10 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.staging = Some(
-            AttentionStagingCount {
-                seq_kv: self.seq_kv(),
-                ring: AttentionStagingCount::UNPIPELINED,
-                engine: cubecl::tile::launch::CopyEngine::Units,
-                fill: cubecl::tile::launch::MoveFill::AsStored,
-                runs: AttentionOperands {
-                    query: item.head_dim,
-                    key: item.head_dim,
-                    value: item.val_dim,
-                    out: item.val_dim,
-                },
-                readers: AttentionOperands {
-                    query: 1,
-                    key: 1,
-                    value: 1,
-                    out: 1,
-                },
-            }
-            .staging(item, cube_space),
-        );
+        estimate.staging = Some(plane_staging(self.seq_kv(), item, cube_space));
         estimate.work = Some(UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: self.registers_per_unit(item),
+            registers: registers_per_unit(self.listed_as(), item),
         });
     }
 }
@@ -275,17 +255,6 @@ impl PlaneShuffleAttentionMicrokernel {
         self.teams
     }
 
-    /// 32-bit registers one unit keeps: its lines of every row's query and output and their
-    /// softmax state, and the lines of each key in flight. The compiler adds addressing on top.
-    fn registers_per_unit(&self, item: &AttentionWorkItem) -> u32 {
-        let units_per_key = self.units_per_key;
-        let held = self.seq_q() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
-        let key_bytes = item.head_dim.div_ceil(units_per_key) * item.elements.key.size();
-        let value_bytes = item.val_dim.div_ceil(units_per_key) * item.elements.value.size();
-        let in_flight = self.keys_in_flight * (key_bytes + value_bytes);
-        (held * item.sum.size() + in_flight).div_ceil(4) as u32
-    }
-
     /// The settings it was resolved from, which tell its candidates apart.
     pub(crate) fn listed_as(&self) -> PlaneShuffleAttentionMicrokernelSettings {
         let count = |count: usize| NonZeroUsize::new(count).expect("a resolved count is positive");
@@ -295,6 +264,45 @@ impl PlaneShuffleAttentionMicrokernel {
             keys_in_flight: count(self.keys_in_flight),
         }
     }
+}
+
+/// What one plane reads of each operand over `cube_space`: each key and value of its walk once
+/// for its rows, `seq_kv` keys a step, a step in flight.
+fn plane_staging(seq_kv: usize, item: &AttentionWorkItem, cube_space: &Space) -> CubeStaging {
+    let count = AttentionStagingCount {
+        seq_kv,
+        ring: AttentionStagingCount::UNPIPELINED,
+        engine: CopyEngine::Units,
+        fill: MoveFill::AsStored,
+        runs: AttentionOperands {
+            query: item.head_dim,
+            key: item.head_dim,
+            value: item.val_dim,
+            out: item.val_dim,
+        },
+        readers: AttentionOperands {
+            query: 1,
+            key: 1,
+            value: 1,
+            out: 1,
+        },
+    };
+    count.staging(item, cube_space)
+}
+
+/// 32-bit registers one unit at `settings` keeps for `item`: its lines of every row's query and
+/// output and their softmax state, and the lines of each key in flight. The compiler adds
+/// addressing on top.
+fn registers_per_unit(
+    settings: PlaneShuffleAttentionMicrokernelSettings,
+    item: &AttentionWorkItem,
+) -> u32 {
+    let units_per_key = settings.units_per_key.get();
+    let held = settings.seq_q.get() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
+    let key_bytes = item.head_dim.div_ceil(units_per_key) * item.elements.key.size();
+    let value_bytes = item.val_dim.div_ceil(units_per_key) * item.elements.value.size();
+    let in_flight = settings.keys_in_flight.get() * (key_bytes + value_bytes);
+    (held * item.sum.size() + in_flight).div_ceil(4) as u32
 }
 
 #[cfg(test)]
@@ -325,15 +333,10 @@ mod tests {
             head_dim: 128,
             val_dim: 128,
         };
-        let plane = PlaneShuffleAttentionMicrokernel {
-            seq_q: 4,
-            units_per_key: 16,
-            keys_in_flight: 2,
-            teams: 2,
-        };
+        let settings = PlaneShuffleAttentionMicrokernelSettings::DEFAULT;
         // Two keys in flight, each unit holding 8 of a value's 128 elements, one byte more each.
         assert_eq!(
-            plane.registers_per_unit(&item(f16)) - plane.registers_per_unit(&item(e4m3)),
+            registers_per_unit(settings, &item(f16)) - registers_per_unit(settings, &item(e4m3)),
             2 * 8 / 4
         );
     }

@@ -11,7 +11,7 @@ use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::{Levels, Region, Space, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
-use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StagedOperand};
+use cubek_std::microkernel::{CubePlanes, CubeStaging, KernelEstimate, Microkernel, StagedOperand};
 
 mod microkernel;
 
@@ -139,32 +139,26 @@ impl CubeUnstagedAttentionMicrokernel {
         self.plane
     }
 
-    /// The merge its planes that split the same rows' keys meet in, over `item`'s value dim: a
-    /// slot for each of those planes, a merged row's work shared among a plane's units.
-    pub fn planes_merge(&self, item: &AttentionWorkItem) -> PlaneSplitKeysMergeMicrokernel {
-        self.planes_merge_over(item.val_dim)
-    }
-
     /// Bytes of shared memory one cube holds: the slots its planes that split the same rows' keys
     /// meet in, a slot for every plane of every row, a line of each element of a value and its
     /// running max and sum; none where no planes split them.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is the item it was resolved for.
+    ///
+    /// # Guarantees
+    ///
+    /// - Counts every byte its [`attention`](Self::attention) task declares in shared memory.
     pub fn shared_memory(&self, item: &AttentionWorkItem) -> usize {
-        let layout = self.layout;
-        if layout.planes_along_keys == 1 {
-            return 0;
-        }
-        layout.planes() * self.plane.seq_q() * (item.val_dim + 2) * item.sum.size()
+        self.plan().shared_memory(item)
     }
 }
 
 /// Its planes, and the steps a page holds where it walks pages.
 impl core::fmt::Display for CubeUnstagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {}", self.plane, self.listed_as())?;
-        if let Some(steps) = self.page_steps {
-            write!(f, " page_steps={steps}")?;
-        }
-        Ok(())
+        self.plan().fmt(f)
     }
 }
 
@@ -223,7 +217,7 @@ impl Microkernel for CubeUnstagedAttentionMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         self.plane.estimate(item, cube_space, planes, estimate);
-        estimate.staging = Some(self.staging(item).staging(item, cube_space));
+        estimate.staging = Some(self.plan().staging(item, cube_space));
     }
 }
 
@@ -277,6 +271,12 @@ impl CubeUnstagedAttentionMicrokernel {
 }
 
 impl CubeUnstagedAttentionMicrokernel {
+    /// The merge its planes that split the same rows' keys meet in, over `item`'s value dim: a
+    /// slot for each of those planes, a merged row's work shared among a plane's units.
+    pub(crate) fn planes_merge(&self, item: &AttentionWorkItem) -> PlaneSplitKeysMergeMicrokernel {
+        self.planes_merge_over(item.val_dim)
+    }
+
     /// [`planes_merge`](Self::planes_merge) over `val_dim` elements a row.
     fn planes_merge_over(&self, val_dim: usize) -> PlaneSplitKeysMergeMicrokernel {
         let splits = self.layout.planes_along_keys;
@@ -287,17 +287,6 @@ impl CubeUnstagedAttentionMicrokernel {
     /// meet in first ([`shared_memory`](Self::shared_memory)).
     pub(crate) fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         self.shared_memory(item)
-    }
-
-    /// The settings it was resolved from.
-    fn listed_as(&self) -> CubeUnstagedAttentionMicrokernelSettings {
-        let count = |count: usize| NonZeroUsize::new(count).expect("a resolved count is positive");
-        CubeUnstagedAttentionMicrokernelSettings {
-            plane: self.plane.listed_as(),
-            heads: count(self.layout.heads),
-            planes_along_queries: count(self.layout.planes_along_queries),
-            planes_along_keys: count(self.layout.planes_along_keys),
-        }
     }
 
     /// This cube walking `item`'s paged cache a page at a time where a page holds a whole number
@@ -315,13 +304,57 @@ impl CubeUnstagedAttentionMicrokernel {
         Self { page_steps, ..self }
     }
 
-    /// What one cube reads of each operand: its box of the query and every key and value of its
-    /// walk, once for every group of planes holding different rows, each plane reading its own.
-    fn staging(&self, item: &AttentionWorkItem) -> AttentionStagingCount {
-        let readers = self.layout.row_groups() as u64;
-        let fill = StagedOperand::stage_fill(&item.stage(self.seq_kv(), self.cache_order()));
-        AttentionStagingCount {
-            seq_kv: self.seq_kv(),
+    /// What its host functions compute from its resolved values.
+    fn plan(&self) -> CubeUnstagedAttentionPlan<'_> {
+        CubeUnstagedAttentionPlan { cube: self }
+    }
+}
+
+/// What the unstaged cube's host functions compute from its resolved values.
+struct CubeUnstagedAttentionPlan<'a> {
+    pub cube: &'a CubeUnstagedAttentionMicrokernel,
+}
+
+impl CubeUnstagedAttentionPlan<'_> {
+    /// [`CubeUnstagedAttentionMicrokernel::shared_memory`].
+    fn shared_memory(&self, item: &AttentionWorkItem) -> usize {
+        let layout = self.cube.layout;
+        if layout.planes_along_keys == 1 {
+            return 0;
+        }
+        layout.planes() * self.cube.plane.seq_q() * (item.val_dim + 2) * item.sum.size()
+    }
+
+    /// Its planes, and the steps a page holds where it walks pages.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.cube.plane, self.listed_as())?;
+        if let Some(steps) = self.cube.page_steps {
+            write!(f, " page_steps={steps}")?;
+        }
+        Ok(())
+    }
+
+    /// The settings it was resolved from.
+    fn listed_as(&self) -> CubeUnstagedAttentionMicrokernelSettings {
+        let layout = self.cube.layout;
+        let count = |count: usize| NonZeroUsize::new(count).expect("a resolved count is positive");
+        CubeUnstagedAttentionMicrokernelSettings {
+            plane: self.cube.plane.listed_as(),
+            heads: count(layout.heads),
+            planes_along_queries: count(layout.planes_along_queries),
+            planes_along_keys: count(layout.planes_along_keys),
+        }
+    }
+
+    /// One cube's reads of `item` over `cube_space`: its box of the query, and every key and value
+    /// of its walk once for every group of planes holding different rows, each plane reading its
+    /// own.
+    fn staging(&self, item: &AttentionWorkItem, cube_space: &Space) -> CubeStaging {
+        let cube = self.cube;
+        let readers = cube.layout.row_groups() as u64;
+        let fill = StagedOperand::stage_fill(&item.stage(cube.seq_kv(), cube.cache_order()));
+        let count = AttentionStagingCount {
+            seq_kv: cube.seq_kv(),
             ring: AttentionStagingCount::UNPIPELINED,
             engine: CopyEngine::Units,
             fill,
@@ -337,7 +370,8 @@ impl CubeUnstagedAttentionMicrokernel {
                 value: readers,
                 out: 1,
             },
-        }
+        };
+        count.staging(item, cube_space)
     }
 }
 

@@ -1,12 +1,13 @@
 use crate::attention::CacheLines;
 use crate::attention::cube::CubePlaneLayout;
 use crate::attention::plane::{
-    PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
+    PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings, QueryHolder,
+    ScoreHolder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::stage::Pipelining;
-use cubek_std::microkernel::{FRAGMENTS_AHEAD, StageLayout};
+use cubek_std::microkernel::{FRAGMENTS_AHEAD, Microkernel, StageLayout};
 use cubek_std::{Hardware, manual_mma};
 
 /// The settings of the plane fragments on each of its planes, the heads a cube holds and the planes
@@ -63,6 +64,38 @@ impl CubeStagedAttentionMicrokernelSettings {
 }
 
 impl CubeStagedAttentionMicrokernelSettings {
+    /// Why a cube declines planes that split the keys beside more than one plane along a head's
+    /// queries: the softmax state they merge lies in slots indexed by their place along the keys.
+    pub(crate) const ROW_GROUPS_SHARE_SLOTS: &str = "planes that split the keys merge their \
+         softmax state in slots indexed by their place along the keys alone, so they hold one \
+         head and one plane along its queries";
+
+    /// Why a cube may decline planes that split the keys of several heads: the item's group
+    /// bounds its heads, which the settings alone do not tell.
+    pub(crate) const SPLIT_KEYS_ON_ONE_HEAD: &str = "planes that split the keys hold one head of \
+         the item's group, and run on plane fragments the device runs";
+
+    /// Why a cube at these settings may find no candidate: the planes that split the keys, where
+    /// they cannot merge whatever the item; both causes where the item's group decides whether
+    /// their heads share slots; else the plane fragments' reason.
+    pub(crate) fn decline(&self) -> &'static str {
+        let merges = self.planes_along_keys.get() > 1;
+        let along_queries = self.planes_along_queries.get() > 1;
+        match (
+            merges,
+            along_queries,
+            self.plane.score,
+            self.heads.get() > 1,
+        ) {
+            (true, true, _, _) => Self::ROW_GROUPS_SHARE_SLOTS,
+            (true, false, ScoreHolder::Fragments, _) => {
+                PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED
+            }
+            (true, false, ScoreHolder::Window, true) => Self::SPLIT_KEYS_ON_ONE_HEAD,
+            _ => PlaneFragmentAttentionMicrokernel::DECLINE,
+        }
+    }
+
     /// Whether a plane on `hw` lays a stage as these settings name it. A swizzled stage is read
     /// swizzled only through the manual `mma`, which hands every row its own address; a cmma
     /// fragment reads a tile off a pointer and a stride, so the tile pads its rows instead
