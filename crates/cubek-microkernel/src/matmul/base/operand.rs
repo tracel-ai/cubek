@@ -183,6 +183,11 @@ impl MatmulOperands<Operand> {
     /// NVFP4 in tile order against an `f16` input on a device of 128-bit loads: the `f16` input
     /// loaded eight of `k` at a time, a word of four scales covering sixty-four of `k`, and the
     /// values two words, one block, down `k` a read: one column by sixty-four of `k`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Each input's operand states its reads over the product's dimensions it names, `M` and `K`
+    ///   for the lhs, `K` and `N` for the rhs.
     pub fn vector_region(
         &self,
         hw: &Hardware,
@@ -211,6 +216,11 @@ impl MatmulOperands<Operand> {
     /// Whether a product of `n` columns and `k` deep, its inputs read so and loaded at `elements`,
     /// is whole reads along both, each read of a packed input inside one scale tile, and two
     /// packed inputs' reads along `K` whole words of each other.
+    ///
+    /// # Assumptions
+    ///
+    /// - Each input's operand states its reads over the product's dimensions it names, `M` and `K`
+    ///   for the lhs, `K` and `N` for the rhs.
     ///
     /// # Errors
     ///

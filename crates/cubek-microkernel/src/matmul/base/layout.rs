@@ -22,7 +22,7 @@ pub enum MatmulLayout {
 
 impl MatmulLayout {
     /// Which of `dimensions` a matrix of `extents` at `strides` is contiguous along, and what its
-    /// buffer steps across its lines — or `None` for a matrix no cut here walks.
+    /// buffer steps across its lines, or `None` for a matrix no cut here walks.
     ///
     /// The reading, apart from the tensor it is usually read off, because both of
     /// its declines are about the strides alone. The cuts walk one dimension in vectors
@@ -90,6 +90,14 @@ impl MatmulLayout {
 
     /// The alignment of an operand of `shape` at `strides` over the order its buffer steps: a col
     /// one's over its transposed buffer, any other's over the dimensions the product names.
+    ///
+    /// # Assumptions
+    ///
+    /// - `shape` and `strides` have the same rank, at least two for a col operand.
+    ///
+    /// # Panics
+    ///
+    /// On a col operand of rank below two.
     pub fn buffer_alignment(self, shape: &[usize], strides: &[usize]) -> ElemAlignment {
         match self {
             Self::Col => {
