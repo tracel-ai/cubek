@@ -758,7 +758,7 @@ mod tests {
     }
 
     /// On a device lacking every feature it reads (planes, stores reaching other cubes, atomics), it
-    /// declines with the reason its microkernel names.
+    /// declines for want of the atomic counters its cubes arrive by, the first it checks.
     #[test]
     fn declines_lacking_every_feature() {
         let problem = MatmulRoutineProblem::dense(64, 64, 512, F16);
@@ -768,15 +768,7 @@ mod tests {
             &problem,
             &HypercubeLastArrivalMatmulRoutineSettings::DEFAULT,
         );
-        assert!(
-            matches!(
-                declined,
-                Err(Decline::Unserved {
-                    why: HypercubeStagedMatmulMicrokernel::DECLINE
-                })
-            ),
-            "{declined:?}"
-        );
+        assert_eq!(declined.err(), Some(MATMUL_ATOMIC_U32_UNSUPPORTED));
     }
 
     /// Where one cube's stores do not reach another within a launch, which is how its cubes meet,
