@@ -223,7 +223,7 @@ impl CubeStagedGatedProductRoutine {
     }
 
     fn check_amax_support(hw: &Hardware) -> Result<(), Decline> {
-        Self::check_amax_plane_ops(hw)?;
+        Self::check_plane_ops(hw)?;
         Self::check_amax_atomics(hw)
     }
 
@@ -239,7 +239,7 @@ impl CubeStagedGatedProductRoutine {
         if !valid_out {
             return Err(GATED_NVFP4_OUT_ELEMENT_UNSERVED);
         }
-        let has_planes = hw.properties.features.plane.contains(Plane::Ops);
+        Self::check_plane_ops(hw)?;
         let has_e2m1 = hw
             .properties
             .features
@@ -250,9 +250,6 @@ impl CubeStagedGatedProductRoutine {
             .features
             .type_usage(ElemType::Float(FloatKind::E4M3))
             .contains(TypeUsage::Conversion);
-        if !has_planes {
-            return Err(Decline::PlanesUnavailable);
-        }
         if !has_e2m1 {
             return Err(GATED_NVFP4_NEEDS_E2M1_CONVERSION);
         }
@@ -295,7 +292,7 @@ impl CubeStagedGatedProductRoutine {
         Ok(())
     }
 
-    fn check_amax_plane_ops(hw: &Hardware) -> Result<(), Decline> {
+    fn check_plane_ops(hw: &Hardware) -> Result<(), Decline> {
         if !hw.properties.features.plane.contains(Plane::Ops) {
             return Err(Decline::PlanesUnavailable);
         }
