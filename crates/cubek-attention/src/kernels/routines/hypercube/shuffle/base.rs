@@ -593,11 +593,13 @@ mod tests {
         }
     }
 
+    /// The split-keys partial prepares over every FP8 cache.
     #[test]
     fn the_partial_reads_every_fp8_cache() {
         assert_every_fp8_cache_read::<HypercubeShufflePartialAttentionRoutine>();
     }
 
+    /// The last arrival prepares over every FP8 cache.
     #[test]
     fn the_last_arrival_reads_every_fp8_cache() {
         assert_every_fp8_cache_read::<HypercubeLastArrivalShuffleAttentionRoutine>();
