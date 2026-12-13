@@ -172,7 +172,7 @@ mod tests {
     /// packing's Guarantees: a block of two lanes met under the mask `1`, and a group of four
     /// blocks.
     #[test]
-    fn nvfp4_packing_keeps_the_values_it_was_written_with() {
+    fn nvfp4_packing_holds_the_values_the_microkernel_and_the_admission_rely_on() {
         let packing = Nvfp4Packing::nvfp4();
         assert_eq!(packing.largest_value(), 6.0f32);
         assert_eq!(packing.largest_block_scale(), 448.0f32);
