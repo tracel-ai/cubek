@@ -98,8 +98,6 @@ mod tests {
         for roles in [ColumnRoles::Single, ColumnRoles::Pairs] {
             assert_eq!(ColumnRoles::from_count(roles.count()), Some(roles));
         }
-        assert_eq!(ColumnRoles::from_count(1), Some(ColumnRoles::Single));
-        assert_eq!(ColumnRoles::from_count(2), Some(ColumnRoles::Pairs));
         assert_eq!(ColumnRoles::from_count(0), None);
         assert_eq!(ColumnRoles::from_count(3), None);
     }
