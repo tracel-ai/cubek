@@ -73,7 +73,7 @@ impl HypercubeStagedLaunch {
                 why: "every hypercube staged candidate decodes its stages, which bind words",
             })?;
         let one_box = OneCube::new(
-            microkernel.cube.tiling().cubes(&[M, N]).build(),
+            microkernel.cube.statement().tiling.cubes(&[M, N]).build(),
             ComputeScope::Cube,
             steps,
         );

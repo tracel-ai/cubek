@@ -378,14 +378,15 @@ impl HypercubeLastArrivalMatmulRoutine {
         // The problem its microkernel plans on, every packed input read as it reads it: placed
         // again only where that re-read it.
         let stated = item(problem)?;
-        let read = problem.read_as(stated.2.planned_space());
+        let read = problem.read_as(stated.2.statement().planned_space);
         let problem: &MatmulRoutineProblem = &read;
         let (view, item, microkernel) = match read {
             Cow::Borrowed(_) => stated,
             Cow::Owned(_) => item(problem)?,
         };
         let by_tma = fill.engine == CopyEngine::Tma;
-        let block_scales = problem.block_scales_for(microkernel.block_scales(), by_tma)?;
+        let block_scales =
+            problem.block_scales_for(microkernel.statement().block_scales, by_tma)?;
         if microkernel.cube.decoded().is_some() {
             view.check_reads(hw)?;
         }
@@ -399,7 +400,7 @@ impl HypercubeLastArrivalMatmulRoutine {
         let target = Self::cubes(hw, settings)?;
         let dimensions = [item.dimensions.m, item.dimensions.n];
         let cube_space = view
-            .shared_partitioning(microkernel.cube.tiling(), &dimensions, target)
+            .shared_partitioning(microkernel.cube.statement().tiling, &dimensions, target)
             .cube_space();
         let contracted = microkernel.cube.contracted(&item);
         let neighbours = CubeStagedNeighbours {

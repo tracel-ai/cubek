@@ -224,8 +224,10 @@ impl<'a> CubeStagedPlacement<'a> {
 
     /// The problem `settings`' microkernel plans and is bound on, its stages filled by `fill` and
     /// its box stored by `store`: `problem` with every packed input read as that microkernel reads
-    /// it ([`MatmulMicrokernel::planned_space`]), which [`new`](Self::new) then places. Beside it,
-    /// the microkernel, where `problem` is read as it was stated, so `new` need not pick it again.
+    /// it
+    /// ([`MatmulStatement::planned_space`](cubek_microkernel::matmul::MatmulStatement::planned_space)),
+    /// which [`new`](Self::new) then places. Beside it, the microkernel, where `problem` is read
+    /// as it was stated, so `new` need not pick it again.
     pub(crate) fn planned<'p>(
         hw: &Hardware,
         problem: &'p MatmulRoutineProblem,
@@ -241,10 +243,12 @@ impl<'a> CubeStagedPlacement<'a> {
     > {
         let item = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)?.work_item();
         let microkernel = Self::pick(hw, &item, settings, fill, store)?;
-        Ok(match problem.read_as(microkernel.planned_space()) {
-            Cow::Borrowed(stated) => (Cow::Borrowed(stated), Some(microkernel)),
-            read => (read, None),
-        })
+        Ok(
+            match problem.read_as(microkernel.statement().planned_space) {
+                Cow::Borrowed(stated) => (Cow::Borrowed(stated), Some(microkernel)),
+                read => (read, None),
+            },
+        )
     }
 
     /// The first of `settings`' microkernels on `hw` for `item`, its stages filled by `fill` and its
@@ -320,8 +324,11 @@ impl<'a> CubeStagedPlacement<'a> {
             ..
         } = self;
         let microkernel = resolved.microkernel;
-        let block_scales =
-            problem.block_scales_for(microkernel.block_scales(), microkernel.fills_by_tma())?;
+        let statement = microkernel.statement();
+        let block_scales = problem.block_scales_for(
+            statement.block_scales,
+            statement.fill_engine == CopyEngine::Tma,
+        )?;
         let inside = microkernel.launch_tiling_in(cube_space.roles());
         let partitioning = view.partitioning(
             inside.clone(),
@@ -637,14 +644,15 @@ pub(crate) fn bind_tma_inputs_for<Out: MatmulLanding>(
         CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => None,
         // A packed product's inputs through descriptors over its block-split space.
         CopyEngine::Tma if tensors.work_item().blocks.is_some() => {
+            let statement = microkernel.statement();
             Some(tensors.tma_packed_operands(
                 launcher,
                 &stage,
                 storage,
-                microkernel.plane.orders,
+                statement.orders,
                 widths,
-                microkernel.block_scales(),
-                microkernel.planned_space(),
+                statement.block_scales,
+                statement.planned_space,
             )?)
         }
         CopyEngine::Tma => Some(tensors.tma_operands(&stage, storage, microkernel.plane.orders)?),

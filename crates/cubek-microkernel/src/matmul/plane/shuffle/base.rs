@@ -1,7 +1,7 @@
 use crate::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings};
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
-    MatmulOperands, MatmulRows, MatmulWorkItem,
+    MatmulOperands, MatmulRows, MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -181,6 +181,20 @@ impl PlaneShuffleMatmulMicrokernel {
         matches!(spread.walk, Walked::Above(_)).then(|| self.in_turns(blocks, &spread))
     }
 
+    /// The levels inside one plane, which a routine states the rest of the partitioning around:
+    /// `step_levels`, then the walk through all of `K`, above the units where
+    /// they take `K` in turns, below them where each takes a run of a packed rhs's `K`.
+    fn tiling(&self) -> Levels {
+        let Some(blocks) = &self.blocks else {
+            return self.float_step_levels().walk_every(&[self.dimensions.k]);
+        };
+        let spread = self.spread(blocks);
+        match spread.walk {
+            Walked::Above(_) => self.in_turns(blocks, &spread).walk_every(&[blocked(K).0]),
+            Walked::Below(dimension, steps) => self.in_runs(&spread, (dimension, steps)),
+        }
+    }
+
     /// `step_levels` for a float rhs.
     ///
     /// A dimension the units do not spread over is not stated: the tile DSL reads a stated level of
@@ -354,7 +368,8 @@ impl PlaneShuffleMatmulMicrokernel {
             .collect()
     }
 
-    /// The extent along `dim` of one unit's step: the leaf of [`tiling`](Self::tiling).
+    /// The extent along `dim` of one unit's step: the leaf of its statement's
+    /// [`tiling`](crate::matmul::MatmulStatement::tiling).
     pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
         match dim {
             MatmulDim::M => self.rows,
@@ -574,26 +589,12 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for PlaneShuffleMatmulMicrokernel {
-    /// The levels inside one plane, which a routine states the rest of the partitioning around:
-    /// `step_levels`, then the walk through all of `K`, above the units where
-    /// they take `K` in turns, below them where each takes a run of a packed rhs's `K`.
-    fn tiling(&self) -> Levels {
-        let Some(blocks) = &self.blocks else {
-            return self.float_step_levels().walk_every(&[self.dimensions.k]);
-        };
-        let spread = self.spread(blocks);
-        match spread.walk {
-            Walked::Above(_) => self.in_turns(blocks, &spread).walk_every(&[blocked(K).0]),
-            Walked::Below(dimension, steps) => self.in_runs(&spread, (dimension, steps)),
+    /// Its tiling is the plane's levels, its planned space a packed rhs's blocks.
+    fn statement(&self) -> MatmulStatement {
+        MatmulStatement {
+            planned_space: self.blocks.map(|blocks| blocks.space),
+            ..MatmulStatement::new(self.tiling(), self.orders)
         }
-    }
-
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        self.orders
-    }
-
-    fn planned_space(&self) -> Option<MatmulBlocks> {
-        self.blocks.map(|blocks| blocks.space)
     }
 }
 

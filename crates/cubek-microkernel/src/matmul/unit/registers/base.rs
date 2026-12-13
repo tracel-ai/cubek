@@ -1,7 +1,7 @@
 use crate::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
-    MatmulRows, MatmulWorkItem,
+    MatmulRows, MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -253,15 +253,14 @@ impl Microkernel for UnitRegistersMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for UnitRegistersMatmulMicrokernel {
-    /// The levels inside one unit's block, which a routine states the rest of the partitioning
-    /// around: one step of the block, walked through all of `K`.
-    fn tiling(&self) -> Levels {
+    /// Its tiling is the levels inside one unit's block, which a routine states the rest of the
+    /// partitioning around: one step of the block, walked through all of `K`.
+    fn statement(&self) -> MatmulStatement {
         let [rows, columns, depth] = self.extents();
         let MatmulDimensions { m, n, k } = self.dimensions;
-        Levels::leaf(&[(m, rows), (n, columns), (k, depth)]).walk_every(&[k])
-    }
-
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        self.orders
+        MatmulStatement::new(
+            Levels::leaf(&[(m, rows), (n, columns), (k, depth)]).walk_every(&[k]),
+            self.orders,
+        )
     }
 }

@@ -1443,7 +1443,7 @@ mod base {
         let placed = MatmulView::new(&problem, CubeStagedMatmulRoutine::ROWS_KIND)
             .expect(MatmulView::PREPARED)
             .partitioning(
-                blueprint.microkernel.tiling(),
+                blueprint.microkernel.statement().tiling,
                 &[M, N],
                 settings.cube_order,
                 MatmulView::ONE_CUBE_A_BOX,
@@ -1929,7 +1929,11 @@ mod base {
                 let instruction = blueprint.microkernel.plane.instruction;
                 assert_eq!(instruction.form(), Some(form), "{form:?}");
                 assert_eq!(instruction.shape()[2].1, k, "{form:?}");
-                assert_eq!(blueprint.microkernel.block_scales(), scales, "{form:?}");
+                assert_eq!(
+                    blueprint.microkernel.statement().block_scales,
+                    scales,
+                    "{form:?}"
+                );
             }
         }
     }
@@ -2259,7 +2263,7 @@ mod base {
             .expect("the setting prepares against an NVFP4 weight");
         let fill = blueprint.microkernel.fill;
         assert!(
-            blueprint.microkernel.decoded_stage().is_some(),
+            blueprint.microkernel.statement().decoded_stage.is_some(),
             "the fill decodes the weight"
         );
         assert_eq!(fill.engine_of(MoveFill::AsStored), CopyEngine::AsyncCopy);

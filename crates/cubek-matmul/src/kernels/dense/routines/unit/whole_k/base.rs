@@ -235,7 +235,8 @@ impl Routine for UnitWholeKMatmulRoutine {
             .max(1);
         let partitioning = view.plane_partitioning(
             microkernel
-                .tiling()
+                .statement()
+                .tiling
                 .units_distributed(N, settings.blocks_per_plane.get()),
             &[M, N],
             PlaneOrder::new(&[(N, planes)], CubeOrder::RowMajor),

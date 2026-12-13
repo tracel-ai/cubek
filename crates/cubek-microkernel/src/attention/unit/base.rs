@@ -220,7 +220,7 @@ impl AttentionMicrokernel for UnitAttentionMicrokernel {
     /// stored.
     fn cache_order(&self) -> CacheOrder {
         CacheOrder {
-            key: self.score.orders().rhs.into(),
+            key: self.score.statement().orders.rhs.into(),
             ..CacheOrder::AS_STORED
         }
     }

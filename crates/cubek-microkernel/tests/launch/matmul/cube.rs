@@ -53,7 +53,7 @@ impl CubeShuffleLaunch {
         let microkernel = CubeShuffleMatmulMicrokernel::best(hw, &item, settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
-        let levels = microkernel.tiling().cubes(&[M, N]).build();
+        let levels = microkernel.statement().tiling.cubes(&[M, N]).build();
         Ok(Self {
             microkernel,
             elements,
@@ -190,7 +190,7 @@ impl CubeStagedLaunch {
             })?;
         let contracted = microkernel.contracted(&item);
         let placed = OneCube::new(
-            microkernel.tiling().cubes(&[M, N]).build(),
+            microkernel.statement().tiling.cubes(&[M, N]).build(),
             ComputeScope::Cube,
             steps,
         );

@@ -242,7 +242,7 @@ impl CubeShuffleMatmulRoutine {
             microkernel.meet = CubeMeet::InSlots;
         }
         let partitioning = view.partitioning(
-            microkernel.tiling(),
+            microkernel.statement().tiling,
             &[M, N],
             CubeOrder::RowMajor,
             MatmulView::ONE_CUBE_A_BOX,
@@ -271,7 +271,7 @@ impl CubeShuffleMatmulRoutine {
         // The problem its microkernel plans on, every packed input read as it reads it.
         let stated = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?.work_item();
         let planning = CubeShuffleMatmulMicrokernel::best(hw, &stated, &settings.microkernel)?;
-        let read = problem.read_as(planning.planned_space());
+        let read = problem.read_as(planning.statement().planned_space);
         let problem: &MatmulRoutineProblem = &read;
         let packing = &problem.inputs.rhs.packing().unwrap_or(*packing);
         let view = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?;
@@ -294,13 +294,13 @@ impl CubeShuffleMatmulRoutine {
                 let boxes = problem.n.div_ceil(microkernel.plane.columns()).max(1);
                 let cubes = (per.get() * workers as usize).min(boxes);
                 view.persistent_partitioning(
-                    microkernel.tiling(),
+                    microkernel.statement().tiling,
                     &[columns],
                     NonZeroUsize::new(cubes).expect("at least one box"),
                 )
             }
             (None, _) => view.partitioning(
-                microkernel.tiling(),
+                microkernel.statement().tiling,
                 &[columns],
                 CubeOrder::RowMajor,
                 MatmulView::ONE_CUBE_A_BOX,

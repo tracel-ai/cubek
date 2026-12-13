@@ -61,7 +61,7 @@ impl UnitRegistersMatmulRoutine {
         space: &Space,
         microkernel: &UnitRegistersMatmulMicrokernel,
     ) -> VectorRegion {
-        let orders = microkernel.orders();
+        let orders = microkernel.statement().orders;
         let mut vectorization = Vectorization::new();
         problem.require_reads(orders, &mut vectorization);
         vectorization.require(microkernel.lined());
@@ -292,7 +292,10 @@ impl Routine for UnitRegistersMatmulRoutine {
         let plane_width = Self::plane_width(hw, planes.count());
         let blocks_per_plane = settings.fitted_blocks_per_plane(problem.n, plane_width);
         let partitioning = view.plane_partitioning(
-            microkernel.tiling().units_distributed(N, blocks_per_plane),
+            microkernel
+                .statement()
+                .tiling
+                .units_distributed(N, blocks_per_plane),
             &[M, N],
             PlaneOrder::new(&planes.counts(), settings.cube_order),
         );

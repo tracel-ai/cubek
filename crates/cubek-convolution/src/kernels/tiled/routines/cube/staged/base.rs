@@ -10,7 +10,9 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedNeighbours, CubeStagedWalk,
 };
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{
+    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -112,9 +114,9 @@ impl Routine for CubeStagedConvRoutine {
         microkernel.fill = CubeStagedFill::on(hw);
         let bounces = microkernel.bounces_masked_output();
         let item = problem.work_item();
-        let staging = match bounces || microkernel.masks_output(item.layouts.out) {
-            true => ConvStaging::Masked,
-            false => ConvStaging::Staged,
+        let staging = match (bounces, microkernel.output_write(item.layouts.out)) {
+            (true, _) | (false, MatmulOutputWrite::Masked) => ConvStaging::Masked,
+            (false, MatmulOutputWrite::Direct) => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
             stage: partitioning.block().stage(&roles),

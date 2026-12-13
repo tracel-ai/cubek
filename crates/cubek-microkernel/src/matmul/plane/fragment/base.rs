@@ -4,7 +4,7 @@ use crate::matmul::plane::{
 };
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
-    MatmulOperands, MatmulRows, MatmulStage, MatmulWorkItem,
+    MatmulOperands, MatmulOutputWrite, MatmulRows, MatmulStage, MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::features::MmaConfig;
@@ -1070,16 +1070,17 @@ impl PlaneFragmentMatmulMicrokernel {
         .build()
     }
 
-    /// [`tiling`](Self::tiling), its leaf also spanning `held`: dimensions of the caller's that
-    /// this product does not name, each whole at every leaf, as attention's value holds the head
-    /// dim its score contracts.
+    /// The statement's [`tiling`](MatmulStatement::tiling), its leaf also spanning `held`:
+    /// dimensions of the caller's that this product does not name, each whole at every leaf, as
+    /// attention's value holds the head dim its score contracts.
     pub fn tiling_holding(&self, held: &[(Dimension, usize)]) -> Levels {
         self.tiling_levels(held, &[])
     }
 
-    /// [`tiling`](Self::tiling) through a stage `blocks` deep: its steps of `K` walk every block
-    /// along `blocks.0` too, each step one grid of instructions inside one block. What a stage of
-    /// several scale blocks of `K` is contracted in, the instruction stepping inside a block.
+    /// The statement's [`tiling`](MatmulStatement::tiling) through a stage `blocks` deep: its
+    /// steps of `K` walk every block along `blocks.0` too, each step one grid of instructions
+    /// inside one block. What a stage of several scale blocks of `K` is contracted in, the
+    /// instruction stepping inside a block.
     pub(crate) fn tiling_over(&self, blocks: (Dimension, usize)) -> Levels {
         self.tiling_levels(&[], &[blocks])
     }
@@ -1484,26 +1485,25 @@ impl core::fmt::Display for PlaneFragmentMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
-    /// The levels inside one plane's tile, which a routine states the rest of the partitioning
-    /// around: the steps of `K` it walks through one stage, and below them the instructions the
-    /// plane holds, a grid of fragments, one matrix instruction each.
-    fn tiling(&self) -> Levels {
-        self.tiling_levels(&[], &[])
-    }
-
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        self.orders
+    /// Its tiling is the levels inside one plane's tile, which a routine states the rest of the
+    /// partitioning around: the steps of `K` it walks through one stage, and below them the
+    /// instructions the plane holds, a grid of fragments, one matrix instruction each.
+    fn statement(&self) -> MatmulStatement {
+        MatmulStatement {
+            outer_scale: OuterScale::of(self.tile_instruction()),
+            ..MatmulStatement::new(self.tiling_levels(&[], &[]), self.orders)
+        }
     }
 
     /// A cmma fragment's store writes its cells as contiguous rows of columns, so an output laid any
     /// other way is written under the mask.
-    fn masks_output(&self, out: MatmulLayout) -> bool {
-        matches!(self.instruction, PlaneFragmentInstruction::Cmma { .. })
-            && out != MatmulLayout::Row
-    }
-
-    fn outer_scale(&self) -> OuterScale {
-        OuterScale::of(self.tile_instruction())
+    fn output_write(&self, out: MatmulLayout) -> MatmulOutputWrite {
+        match (self.instruction, out) {
+            (PlaneFragmentInstruction::Cmma { .. }, MatmulLayout::Col | MatmulLayout::Strided) => {
+                MatmulOutputWrite::Masked
+            }
+            _ => MatmulOutputWrite::Direct,
+        }
     }
 }
 

@@ -413,7 +413,7 @@ impl PlaneShuffleMatmulRoutine {
         let microkernel =
             PlaneShuffleMatmulMicrokernel::best(hw, &view.work_item(), &settings.microkernel)?;
         let partitioning = view.plane_partitioning(
-            microkernel.tiling(),
+            microkernel.statement().tiling,
             &[M, N],
             PlaneOrder::new(
                 &[(N, Self::float_planes(problem, &microkernel, settings))],
@@ -441,7 +441,7 @@ impl PlaneShuffleMatmulRoutine {
         // before any step is checked, which is the planned reads'.
         let item = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?.work_item();
         let planning = PlaneShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let read = problem.read_as(planning.planned_space());
+        let read = problem.read_as(planning.statement().planned_space);
         let problem: &MatmulRoutineProblem = &read;
         let packing = &problem.inputs.rhs.packing().unwrap_or(*packing);
         let PlaneShufflePackedPlacement {
@@ -461,7 +461,8 @@ impl PlaneShuffleMatmulRoutine {
             (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (None, _) => order,
         };
-        let partitioning = view.plane_partitioning(microkernel.tiling(), &[columns], order);
+        let partitioning =
+            view.plane_partitioning(microkernel.statement().tiling, &[columns], order);
         let cube = CubeResources {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,

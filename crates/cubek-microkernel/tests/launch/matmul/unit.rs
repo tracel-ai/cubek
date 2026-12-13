@@ -45,7 +45,8 @@ impl UnitRegistersLaunch {
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
-            .tiling()
+            .statement()
+            .tiling
             .launch_units(
                 &[M, N],
                 UnitCube {

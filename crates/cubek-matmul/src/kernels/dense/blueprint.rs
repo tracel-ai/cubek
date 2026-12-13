@@ -34,7 +34,7 @@ impl<M: MatmulMicrokernel, SM> MatmulBlueprint<M, SM> {
         mut vectorization: Vectorization<MatmulOperand>,
         shared_memory: SM,
     ) -> Self {
-        let orders = microkernel.orders();
+        let orders = microkernel.statement().orders;
         problem.require_reads(orders, &mut vectorization);
         for operand in MatmulOperand::ALL {
             let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));

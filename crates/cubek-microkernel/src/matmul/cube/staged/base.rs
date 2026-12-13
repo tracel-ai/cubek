@@ -9,7 +9,8 @@ use crate::matmul::plane::{
 };
 use crate::matmul::{
     MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
-    MatmulOperands, MatmulRead, MatmulStage, MatmulStagingCount, MatmulWorkItem,
+    MatmulOperands, MatmulOutputWrite, MatmulRead, MatmulStage, MatmulStagingCount,
+    MatmulStatement, MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
@@ -20,8 +21,7 @@ use cubecl::tile::space::Coverage;
 use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOperands};
 use cubecl::tile::{BaseRegion, Dimension, FragmentSource, Levels, Scratch, Space, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::{BlockScales, OuterScale, Packing};
+use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, KB, M, N};
 use cubek_std::microkernel::{
     CubePlanes, FillRegisters, KernelEstimate, Microkernel, RingLayout, StageLayout, StagedOperand,
@@ -481,10 +481,10 @@ impl CubeStagedMatmulMicrokernel {
         unreachable!("a staged cube's tiling walks `K`")
     }
 
-    /// The levels a cube launches: its [`tiling`](Self::tiling), beside the planes its fill sets
-    /// aside to fill the stages. Those take no tile of any level, so they change no box or stage
-    /// the tiling's placement gave; launched over its tiling instead, a cube would hold too few
-    /// planes for its fill.
+    /// The levels a cube launches: its statement's [`tiling`](MatmulStatement::tiling), beside
+    /// the planes its fill sets aside to fill the stages. Those take no tile of any level, so they
+    /// change no box or stage the tiling's placement gave; launched over its tiling instead, a
+    /// cube would hold too few planes for its fill.
     pub fn launch_tiling(&self) -> Levels {
         self.launch_tiling_in(1)
     }
@@ -500,9 +500,9 @@ impl CubeStagedMatmulMicrokernel {
     }
 
     /// The levels inside one cube's box holding `roles` roles of a weight whose columns hold
-    /// several matrices ([`MatmulCubeSpace::roles`]): its
-    /// [`tiling`](MatmulMicrokernel::tiling), its planes cutting the roles first, so each holds
-    /// one ([`MatmulPlaneLayout::counts_in`]).
+    /// several matrices ([`MatmulCubeSpace::roles`]): its statement's
+    /// [`tiling`](MatmulStatement::tiling), its planes cutting the roles first, so each holds one
+    /// ([`MatmulPlaneLayout::counts_in`]).
     ///
     /// # Assumptions
     ///
@@ -514,7 +514,7 @@ impl CubeStagedMatmulMicrokernel {
     pub fn tiling_in(&self, roles: usize) -> Levels {
         let walked = self.walked();
         let tiling = match self.depth {
-            CubeStagedDepth::Steps => self.plane.tiling(),
+            CubeStagedDepth::Steps => self.plane.statement().tiling,
             CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
         };
         let mut planes = self.planes.counts_in(roles, self.plane.dimensions);
@@ -536,10 +536,11 @@ impl CubeStagedMatmulMicrokernel {
     }
 
     /// This microkernel as `hw` runs it for `item`, handed the box `cube_space` (of its
-    /// [`tiling`](Self::tiling) placed over the problem): its ring and scratch decided, how its
-    /// stages hold their cells, the width of its planes and the shared memory a cube holds. The
-    /// routine launches it over its [`launch_tiling`](Self::launch_tiling). Whether its fill and
-    /// store engines serve the problem's buffers is the routine's to check.
+    /// statement's [`tiling`](MatmulStatement::tiling) placed over the problem): its ring and
+    /// scratch decided, how its stages hold their cells, the width of its planes and the shared
+    /// memory a cube holds. The routine launches it over its
+    /// [`launch_tiling`](Self::launch_tiling). Whether its fill and store engines serve the
+    /// problem's buffers is the routine's to check.
     ///
     /// Its fragments bounce through a scratch wherever they cannot land their cells on their own:
     /// into an output they add into, where the planes merge along `K`, and into one they cannot
@@ -583,7 +584,8 @@ impl CubeStagedMatmulMicrokernel {
         let placed = CubeStagedBox {
             stage: self.stage(cube_space),
             contracting_planes: self.contracting_planes(),
-            masks_output: cube_space.overhangs_output || self.masks_output(item.layouts.out),
+            masks_output: cube_space.overhangs_output
+                || self.output_write(item.layouts.out) == MatmulOutputWrite::Masked,
             storage: None,
             neighbours,
         };
@@ -742,7 +744,7 @@ pub struct CubeStagedBox {
     pub contracting_planes: usize,
     /// Whether the output's writes are masked, as they are where the boxes overhang it
     /// ([`MatmulCubeSpace::overhangs_output`]) or its layout asks it
-    /// ([`MatmulMicrokernel::masks_output`]). A masked write is one a fragment's store
+    /// ([`MatmulMicrokernel::output_write`]). A masked write is one a fragment's store
     /// cannot make, so a fragment bounces through scratch
     /// ([`CubeStagedMatmulMicrokernel::bounces_masked_output`]).
     pub masks_output: bool,
@@ -1207,57 +1209,44 @@ impl core::fmt::Display for CubeStagedMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for CubeStagedMatmulMicrokernel {
-    /// The levels inside one cube's box, which a routine places the cubes around: the plane's own,
-    /// distributed over the cube's planes along its rows and columns and, where they split it, the
-    /// contraction, walked through all of it a stage at a time. Every box and stage it gives is
-    /// the cube's, whatever its fill turns out to set aside.
+    /// Its tiling is the levels inside one cube's box, which a routine places the cubes around:
+    /// the plane's own, distributed over the cube's planes along its rows and columns and, where
+    /// they split it, the contraction, walked through all of it a stage at a time. Every box and
+    /// stage it gives is the cube's, whatever its fill turns out to set aside.
     ///
     /// A stage of scale blocks walks `KB`, its planes' steps inside each block
     /// (`PlaneFragmentMatmulMicrokernel::tiling_over`), and its planes split `KB`.
     ///
     /// An instruction several planes issue together, a plane group MMA's, distributes the box over
     /// groups of them instead: the layout counts groups.
-    fn tiling(&self) -> Levels {
-        self.tiling_in(1)
-    }
-
-    /// Its planes' order: they read the rhs's tiles out of its stages.
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        self.plane.orders
-    }
-
-    /// Its planes', where they store their fragments into the output themselves.
-    fn masks_output(&self, out: MatmulLayout) -> bool {
-        self.store == CubeStagedStore::Fragments && self.plane.masks_output(out)
-    }
-
-    fn fills_by_tma(&self) -> bool {
-        self.fill.engine == CopyEngine::Tma
-    }
-
-    /// As their words where its planes' instruction is block-scaled and takes a word of them as its
-    /// scale register: the word's blocks are one step of it, NVFP4's four of sixteen under a step
-    /// of 64. As fields otherwise, each read and narrowed as the planes load it, kept beside the
-    /// values: MXFP8's word of four `ue8m0` scales covers four of its steps of 32.
-    fn block_scales(&self) -> BlockScales {
-        match self.plane.instruction.form() {
+    ///
+    /// Its orders are its planes': they read the rhs's tiles out of its stages. A packed input's
+    /// block scales are read as their words where its planes' instruction is block-scaled and
+    /// takes a word of them as its scale register: the word's blocks are one step of it, NVFP4's
+    /// four of sixteen under a step of 64. As fields otherwise, each read and narrowed as the
+    /// planes load it, kept beside the values: MXFP8's word of four `ue8m0` scales covers four of
+    /// its steps of 32. Its outer scale is its planes', its decoded stage [`Self::decoded`].
+    fn statement(&self) -> MatmulStatement {
+        let block_scales = match self.plane.instruction.form() {
             Some(form) if self.plane.instruction.scale_word_is_a_step(form) => BlockScales::Words,
             Some(_) | None => BlockScales::Fields,
+        };
+        MatmulStatement {
+            fill_engine: self.fill.engine,
+            block_scales,
+            outer_scale: self.plane.statement().outer_scale,
+            planned_space: self.planned,
+            decoded_stage: self.decoded(),
+            ..MatmulStatement::new(self.tiling_in(1), self.plane.orders)
         }
     }
 
-    /// Its planes'.
-    fn outer_scale(&self) -> OuterScale {
-        self.plane.outer_scale()
-    }
-
-    /// Its decoded stage element ([`Self::decoded`]).
-    fn decoded_stage(&self) -> Option<ElemType> {
-        self.decoded()
-    }
-
-    fn planned_space(&self) -> Option<MatmulBlocks> {
-        self.planned
+    /// Its planes', where they store their fragments into the output themselves.
+    fn output_write(&self, out: MatmulLayout) -> MatmulOutputWrite {
+        match (self.store, self.plane.output_write(out)) {
+            (CubeStagedStore::Fragments, MatmulOutputWrite::Masked) => MatmulOutputWrite::Masked,
+            _ => MatmulOutputWrite::Direct,
+        }
     }
 }
 
@@ -1468,9 +1457,18 @@ mod tests {
             &CubeStagedMatmulMicrokernelSettings::DEFAULT,
         )
         .expect("the device offers the instruction");
-        assert!(!cube.masks_output(MatmulLayout::Row));
-        assert!(cube.masks_output(MatmulLayout::Col));
-        assert!(cube.masks_output(MatmulLayout::Strided));
+        assert_eq!(
+            cube.output_write(MatmulLayout::Row),
+            MatmulOutputWrite::Direct
+        );
+        assert_eq!(
+            cube.output_write(MatmulLayout::Col),
+            MatmulOutputWrite::Masked
+        );
+        assert_eq!(
+            cube.output_write(MatmulLayout::Strided),
+            MatmulOutputWrite::Masked
+        );
     }
 
     /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
@@ -1559,7 +1557,7 @@ mod tests {
         let item = |lhs| decoding_nvfp4(lhs, f16, f32);
         let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
         let one = CubeStagedMatmulMicrokernel::best(&hw, &item(None), &settings).unwrap();
-        assert_eq!(one.decoded_stage(), Some(f16));
+        assert_eq!(one.statement().decoded_stage, Some(f16));
         let both = CubeStagedMatmulMicrokernel::best(&hw, &item(nvfp4), &settings);
         assert!(both.is_err(), "{both:?}");
     }
@@ -1641,7 +1639,7 @@ mod tests {
             &CubeStagedMatmulMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        assert_eq!(staged.decoded_stage(), Some(f16));
+        assert_eq!(staged.statement().decoded_stage, Some(f16));
         let mut estimate = staged_estimate();
         staged.count_shared(&item, BOXES, &mut estimate);
         let bytes = (BOXES.lhs + BOXES.rhs) * f16.size() as u64;

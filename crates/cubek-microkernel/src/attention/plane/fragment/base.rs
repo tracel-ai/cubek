@@ -345,7 +345,7 @@ impl AttentionMicrokernel for PlaneFragmentAttentionMicrokernel {
     /// The keys in the lines its score's instruction reads them in, the values in its settings'.
     fn cache_order(&self) -> CacheOrder {
         CacheOrder {
-            key: self.score.orders().rhs.into(),
+            key: self.score.statement().orders.rhs.into(),
             value: self.settings.value_lines,
         }
     }

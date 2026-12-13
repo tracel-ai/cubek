@@ -1,19 +1,16 @@
-use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::{
     CubeStagedDrain, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
     MatmulCubeSpace, MatmulPlaneLayout,
 };
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use crate::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
+    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
+    MatmulWorkItem,
 };
-use cubecl::ir::ElemType;
+use cubecl::tile::Scratch;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Levels, Scratch};
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout};
 
@@ -256,39 +253,14 @@ impl core::fmt::Display for HypercubeStagedMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for HypercubeStagedMatmulMicrokernel {
-    /// Its cube's levels: each cube of the hypercube runs one cube microkernel's box.
-    fn tiling(&self) -> Levels {
-        self.cube.tiling()
-    }
-
-    /// Its cubes' order: their planes read the rhs's tiles out of their stages.
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        self.cube.orders()
+    /// Its cubes': each cube of the hypercube runs one cube microkernel's box.
+    fn statement(&self) -> MatmulStatement {
+        self.cube.statement()
     }
 
     /// Its cubes'.
-    fn masks_output(&self, out: MatmulLayout) -> bool {
-        self.cube.masks_output(out)
-    }
-
-    /// Its cubes': how they read a packed input's block scales.
-    fn block_scales(&self) -> BlockScales {
-        self.cube.block_scales()
-    }
-
-    /// Its cubes': where the scale a whole packed input shares is multiplied in.
-    fn outer_scale(&self) -> OuterScale {
-        self.cube.outer_scale()
-    }
-
-    /// Its cubes': the element their fill decodes their inputs into.
-    fn decoded_stage(&self) -> Option<ElemType> {
-        self.cube.decoded_stage()
-    }
-
-    /// Its cubes': the space they planned on.
-    fn planned_space(&self) -> Option<MatmulBlocks> {
-        self.cube.planned_space()
+    fn output_write(&self, out: MatmulLayout) -> MatmulOutputWrite {
+        self.cube.output_write(out)
     }
 }
 
@@ -296,10 +268,11 @@ impl MatmulMicrokernel for HypercubeStagedMatmulMicrokernel {
 mod tests {
     use super::*;
     use crate::matmul::{
-        MatmulBlocks, MatmulDestination, MatmulDimensions, MatmulLayout, MatmulReading, MatmulRows,
+        MatmulBlocks, MatmulDestination, MatmulDimensions, MatmulOperands, MatmulReading,
+        MatmulRows,
     };
     use cubecl::features::MmaConfig;
-    use cubecl::ir::FloatKind;
+    use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
@@ -381,7 +354,11 @@ mod tests {
             &HypercubeStagedMatmulMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        assert_eq!(hypercube.decoded_stage(), Some(f16));
-        assert_eq!(hypercube.block_scales(), hypercube.cube.block_scales());
+        let statement = hypercube.statement();
+        assert_eq!(statement.decoded_stage, Some(f16));
+        assert_eq!(
+            statement.block_scales,
+            hypercube.cube.statement().block_scales
+        );
     }
 }

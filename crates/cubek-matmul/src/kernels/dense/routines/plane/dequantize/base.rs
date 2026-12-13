@@ -253,7 +253,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let alone = Self::alone(problem);
         let item = MatmulView::new(&alone, PlaneShuffleMatmulRoutine::ROWS_KIND)?.work_item();
         let planning = PlaneShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let read = alone.read_as(planning.planned_space());
+        let read = alone.read_as(planning.statement().planned_space);
         let problem: &MatmulRoutineProblem = &read;
         let PlaneShufflePackedPlacement {
             microkernel,
@@ -263,7 +263,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let packing = &problem.inputs.rhs.packing().expect(PACKED_INPUT_PLACED);
         let partitioning = MatmulView::new(problem, PlaneShuffleMatmulRoutine::ROWS_KIND)?
             .partitioning(
-                microkernel.tiling().planes(&[(columns, planes)]),
+                microkernel.statement().tiling.planes(&[(columns, planes)]),
                 &[columns],
                 CubeOrder::RowMajor,
                 MatmulView::ONE_CUBE_A_BOX,

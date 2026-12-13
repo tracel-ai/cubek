@@ -106,7 +106,8 @@ impl MatmulLaunch for PlaneFragmentLaunch {
         let partitioning = Partitioning::new(
             space.clone(),
             self.microkernel
-                .tiling()
+                .statement()
+                .tiling
                 .walk_every(&[K])
                 .launch_planes(
                     &[M, N],
@@ -243,7 +244,8 @@ impl PlaneShuffleLaunch {
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
-            .tiling()
+            .statement()
+            .tiling
             .launch_planes(&[M, N], PlaneOrder::new(&[(N, 1)], CubeOrder::RowMajor))
             .build();
         Ok(Self {

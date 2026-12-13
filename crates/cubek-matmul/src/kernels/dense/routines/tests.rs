@@ -132,7 +132,7 @@ mod plane_shuffle {
                     }
                     let (blueprint, _) =
                         prepared.unwrap_or_else(|error| panic!("{name} at {settings}: {error:?}"));
-                    let read = problem.read_as(blueprint.microkernel.planned_space());
+                    let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
@@ -168,7 +168,7 @@ mod cube_shuffle {
                         continue;
                     };
                     prepared += 1;
-                    let read = problem.read_as(blueprint.microkernel.planned_space());
+                    let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
@@ -248,7 +248,7 @@ mod cube_staged {
                     tile_order_prepared += 1;
                 }
                 let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane.instruction.shape();
-                let read = problem.read_as(blueprint.microkernel.planned_space());
+                let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                 let region = BaseRegion::new(
                     &vector_region(&hw, &read),
                     Space::new(&[(M, m), (N, n), (K, k)]),
@@ -297,7 +297,7 @@ mod cube_staged {
                     continue;
                 };
                 // A stage holding the rhs as it is stored decodes nothing into it.
-                if blueprint.microkernel.decoded_stage().is_none() {
+                if blueprint.microkernel.statement().decoded_stage.is_none() {
                     continue;
                 }
                 let StageStorage::Tiled { chunks, .. } = blueprint.shared_memory else {

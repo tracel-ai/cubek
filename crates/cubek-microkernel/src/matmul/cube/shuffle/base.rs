@@ -1,18 +1,17 @@
-use crate::matmul::MatmulBlocks;
 use crate::matmul::cube::MatmulCubeSpace;
 use crate::matmul::plane::{
     PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
     PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
 };
 use crate::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRead, MatmulWorkItem,
+    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRead, MatmulStatement,
+    MatmulWorkItem,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, LaneMap, Levels, SoftwareMatmul, Space};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::OuterScale;
 use cubek_std::matmul_dimensions::{K, blocked};
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 
@@ -545,44 +544,42 @@ impl core::fmt::Display for CubeShuffleMatmulMicrokernel {
 }
 
 impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
-    /// The levels inside one cube's run, which a routine states the cubes around: its planes'
-    /// steps through all of `K`, split between the planes along [`split`](Self::split). Software
-    /// planes take the steps in turns, plane `p` the steps `p`, `p + P`, `p + 2P`…, so the cube
-    /// reads `P` neighbouring steps at once, one run of memory where the rhs lays its steps of
-    /// `K` one after another, and the planes need not divide them. Tensor-core planes take each
-    /// a contiguous run: they split `K` in windows sized for one.
-    fn tiling(&self) -> Levels {
+    /// Its tiling is the levels inside one cube's run, which a routine states the cubes around:
+    /// its planes' steps through all of `K`, split between the planes along
+    /// [`split`](Self::split). Software planes take the steps in turns, plane `p` the steps `p`,
+    /// `p + P`, `p + 2P`…, so the cube reads `P` neighbouring steps at once, one run of memory
+    /// where the rhs lays its steps of `K` one after another, and the planes need not divide them.
+    /// Tensor-core planes take each a contiguous run: they split `K` in windows sized for one.
+    ///
+    /// Its orders are its planes': a float rhs's as the plane shuffle binds it, a packed rhs's
+    /// words over the dimensions the product names. Its outer scale and planned space are its
+    /// planes'.
+    fn statement(&self) -> MatmulStatement {
         let levels = self
             .plane
             .step_levels()
             .planes_across(self.split(), self.planes_along_k.get());
-        match self.plane {
-            CubeShufflePlane::Shuffle(_) => levels.interleaved(self.split()),
-            CubeShufflePlane::Fragment(_) => levels,
-        }
-    }
-
-    /// Its planes' orders: a float rhs's as the plane shuffle binds it, a packed rhs's
-    /// words over the dimensions the product names.
-    fn orders(&self) -> MatmulOperands<BindingOrder> {
-        match self.plane {
-            CubeShufflePlane::Shuffle(plane) => plane.orders,
-            CubeShufflePlane::Fragment(_) => MatmulOperands::all(BindingOrder::Stated),
-        }
-    }
-
-    /// Its planes'.
-    fn outer_scale(&self) -> OuterScale {
-        match self.plane {
-            CubeShufflePlane::Shuffle(plane) => plane.outer_scale(),
-            CubeShufflePlane::Fragment(plane) => plane.outer_scale(),
-        }
-    }
-
-    fn planned_space(&self) -> Option<MatmulBlocks> {
-        match self.plane {
-            CubeShufflePlane::Shuffle(plane) => plane.planned_space(),
-            CubeShufflePlane::Fragment(plane) => plane.blocks,
+        let (tiling, orders, outer_scale, planned_space) = match self.plane {
+            CubeShufflePlane::Shuffle(plane) => {
+                let statement = plane.statement();
+                (
+                    levels.interleaved(self.split()),
+                    plane.orders,
+                    statement.outer_scale,
+                    statement.planned_space,
+                )
+            }
+            CubeShufflePlane::Fragment(plane) => (
+                levels,
+                MatmulOperands::all(BindingOrder::Stated),
+                plane.statement().outer_scale,
+                plane.blocks,
+            ),
+        };
+        MatmulStatement {
+            outer_scale,
+            planned_space,
+            ..MatmulStatement::new(tiling, orders)
         }
     }
 }
@@ -643,7 +640,7 @@ mod tests {
             CubeShuffleMatmulMicrokernel::candidates(&hw, &item, &settings).collect();
         assert!(!cubes.is_empty());
         for cube in cubes {
-            assert!(!cube.tiling().build().is_empty(), "{cube}");
+            assert!(!cube.statement().tiling.build().is_empty(), "{cube}");
         }
     }
 }
