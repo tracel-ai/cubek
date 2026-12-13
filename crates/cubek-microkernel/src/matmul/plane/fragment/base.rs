@@ -218,14 +218,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// - [`Unoffered`](PlaneFragmentDecoding::Unoffered) exactly where no plane runs against a
     ///   packed rhs for either 16-bit lhs.
     pub fn decoding_on(hw: &Hardware) -> PlaneFragmentDecoding {
-        let f32 = ElemType::Float(FloatKind::F32);
-        let offered = [FloatKind::F16, FloatKind::BF16]
-            .into_iter()
-            .any(|kind| Self::decodes(hw, ElemType::Float(kind), f32));
-        match offered {
-            true => Self::lane_decoding(hw),
-            false => PlaneFragmentDecoding::Unoffered,
-        }
+        decoding(hw)
     }
 
     /// Whether `hw`'s planes decode each code of a packed rhs once
@@ -1613,6 +1606,19 @@ impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
     }
 }
 
+/// How `hw`'s planes decode a packed rhs for a 16-bit lhs summed in `f32`, `Unoffered` where
+/// neither 16-bit lhs runs against one.
+fn decoding(hw: &Hardware) -> PlaneFragmentDecoding {
+    let f32 = ElemType::Float(FloatKind::F32);
+    let offered = [FloatKind::F16, FloatKind::BF16]
+        .into_iter()
+        .any(|kind| PlaneFragmentMatmulMicrokernel::decodes(hw, ElemType::Float(kind), f32));
+    match offered {
+        true => PlaneFragmentMatmulMicrokernel::lane_decoding(hw),
+        false => PlaneFragmentDecoding::Unoffered,
+    }
+}
+
 /// Why `item` is one no plane fragment serves on any device, if it is.
 fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
     let Some(space) = &item.blocks else {
@@ -1964,6 +1970,30 @@ mod tests {
             rows: MatmulRows::Tiled,
             ..float
         }
+    }
+
+    /// NVIDIA's planes and RDNA4's decode each code of a packed rhs once, RDNA3's each code
+    /// repeated, as its lanes hold each cell of `B` in both halves of a plane; a device offering
+    /// no decoding instruction runs no plane against one.
+    #[test]
+    fn decoding_on_names_how_each_device_decodes_a_packed_rhs() {
+        let decoding = PlaneFragmentMatmulMicrokernel::decoding_on;
+        assert_eq!(
+            decoding(&decoding_and_block_scaled()),
+            PlaneFragmentDecoding::EachCodeOnce
+        );
+        assert_eq!(
+            decoding(&devices::rdna4()),
+            PlaneFragmentDecoding::EachCodeOnce
+        );
+        assert_eq!(
+            decoding(&devices::rdna3()),
+            PlaneFragmentDecoding::EachCodeRepeated
+        );
+        assert_eq!(
+            decoding(&devices::strix_halo()),
+            PlaneFragmentDecoding::Unoffered
+        );
     }
 
     /// A plane decodes a packed rhs as its fragments load where it reads one through the decoding
