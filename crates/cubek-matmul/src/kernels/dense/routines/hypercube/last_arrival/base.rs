@@ -1091,10 +1091,11 @@ mod tests {
         ));
     }
 
-    /// Each listed float setting is one candidate a race measures, taken in the order listed and
-    /// never deduplicated, so the list's members and their order are what a race takes. The
-    /// fourth and the seventh are alike, the staged cube's box with a second stage in flight at
-    /// four cubes a worker: dropping either changes the race.
+    /// Each listed float setting is one Tunable of a race's set, in the order listed and the
+    /// repeat included, so the list's members, order and names are the set's. The fourth and the
+    /// seventh are alike, the staged cube's box with a second stage in flight at four cubes a
+    /// worker: a round never measures the seventh, since an earlier candidate compiles its
+    /// launch, but dropping either changes the set.
     #[test]
     fn lists_every_float_candidate_a_race_takes_in_order() {
         let hw = offering(devices::strix_halo());
