@@ -3,8 +3,8 @@
 use crate::elements::MatmulElements;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
-    GroupedLhs, MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem, MatmulTensors,
-    MatmulWorkspaceCapacity, SlabRows,
+    FLOAT_FEW_ROWS, GroupedLhs, MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem,
+    MatmulTensors, MatmulWorkspaceCapacity, QUANTIZED_FEW_ROWS, SlabRows,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::quant::scheme::QuantScheme;
@@ -486,7 +486,8 @@ mod destination_serde {
 /// - Zero extents (`0` is never clamped to `1`).
 /// - Exact power-of-two divisibility along `k`, `n`, and col-major `m` (so re-keying any
 ///   representative produces the identical key across row, col, pitched, and tiled layouts).
-/// - Few-rows streamed admission (`m_count * batch_count` stays on the same side of `8` and `16`).
+/// - Few-rows streamed admission (`m_count * batch_count` stays on the same side of
+///   [`FLOAT_FEW_ROWS`] and [`QUANTIZED_FEW_ROWS`]).
 /// - Distinct input/output element types, output layout, output/operand start alignments,
 ///   destination kind, caller-requested `MatmulReading`, workspace availability, and index tables.
 #[derive(Hash, Eq, PartialEq, Clone, Serialize, Deserialize, AutotuneKey)]
@@ -758,9 +759,10 @@ impl MatmulKey {
             n => KeyedExtent::ceil_pow2(n, max_n_align).extent_count(),
         };
 
-        // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches <= 16` so few-rows
-        // admission thresholds (8 and 16) are never crossed by independent anchoring; otherwise
-        // anchor `m` preserving divisibility along `M` for col-major LHS idempotency.
+        // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches` is at most
+        // `EXACT_STREAMED_PRODUCT_CEILING`, so the few-rows admission thresholds
+        // (`FLOAT_FEW_ROWS`, `QUANTIZED_FEW_ROWS`) are never crossed by independent anchoring;
+        // otherwise anchor `m` preserving divisibility along `M` for col-major LHS idempotency.
         let m_align = match lhs_raw.layout == OperandLayout::Along(M) {
             true => LineAlignment::MAX_LANE_COUNT,
             false => 1,
@@ -971,14 +973,29 @@ impl MatmulKey {
     }
 }
 
+// The key anchors `batches` to its power-of-two bucket and `m` to a representative in
+// `(bucket / 2, bucket]` of its own, which lies on the same side of every power of two as `m`;
+// past `EXACT_STREAMED_PRODUCT_CEILING`, their product then lies past every power of two
+// `m * batches` is past. It keeps the side of a few-rows boundary only where the boundary is a
+// power of two.
+const _: () = assert!(
+    FLOAT_FEW_ROWS.is_power_of_two() && QUANTIZED_FEW_ROWS.is_power_of_two(),
+    "the key keeps the few-rows boundaries only where they are powers of two"
+);
+
 impl MatmulKey {
     const MAX_M_BUCKET_COUNT: usize = 8192;
     const MAX_BATCH_BUCKET_COUNT: usize = 64;
     const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
     const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
-    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so few-rows
-    /// admission boundaries (`8` and `16`) never cross when anchoring `m` and `batches`.
-    const EXACT_STREAMED_PRODUCT_CEILING: usize = 16;
+    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so the few-rows
+    /// admission boundaries ([`FLOAT_FEW_ROWS`], [`QUANTIZED_FEW_ROWS`]) never cross when
+    /// anchoring `m` and `batches`: the larger of the two.
+    const EXACT_STREAMED_PRODUCT_CEILING: usize = if FLOAT_FEW_ROWS > QUANTIZED_FEW_ROWS {
+        FLOAT_FEW_ROWS
+    } else {
+        QUANTIZED_FEW_ROWS
+    };
 
     pub(crate) fn to_float_problem(&self) -> MatmulRoutineProblem {
         let held = |batching| match batching {
@@ -1349,6 +1366,16 @@ mod tests {
             MatmulBatching::from_metadata(&distinct),
             MatmulBatching::Batched
         );
+    }
+
+    /// The races route a float product of at most eight streamed rows and a packed one of at most
+    /// sixteen to the few-rows candidates, and the key keeps every streamed product up to sixteen
+    /// exact.
+    #[test]
+    fn few_rows_boundaries_keep_their_values() {
+        assert_eq!(FLOAT_FEW_ROWS, 8);
+        assert_eq!(QUANTIZED_FEW_ROWS, 16);
+        assert_eq!(MatmulKey::EXACT_STREAMED_PRODUCT_CEILING, 16);
     }
 
     #[test]
