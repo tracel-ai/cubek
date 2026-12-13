@@ -60,6 +60,7 @@ fn a_plane_never_writes_a_uniform_upper_bound() {
         width: 4,
         element,
         cut_lines: 0,
+        spare_lines: 0,
     });
     Random { hw }.check(cases);
 }

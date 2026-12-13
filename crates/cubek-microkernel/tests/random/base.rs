@@ -21,6 +21,9 @@ pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
+/// What the buffer holds before the launch, and keeps where nothing may write.
+const POISON: f32 = -7.0;
+
 /// The seeds of every launch: the three Tausworthe generators', then the LCG's.
 const SEEDS: [u32; 4] = [12_345, 67_890, 13_579, 24_680];
 
@@ -110,28 +113,28 @@ fn rounded(element: ElemType, value: f32) -> f32 {
 /// The largest value of `element` below `upper`.
 fn largest_below(element: ElemType, upper: f32) -> f32 {
     match element {
-        F16 => f16_below(upper),
-        BF16 => bf16_below(upper),
+        F16 => half_below(
+            upper,
+            |value| half::f16::from_f32(value).to_bits(),
+            |bits| half::f16::from_bits(bits).to_f32(),
+        ),
+        BF16 => half_below(
+            upper,
+            |value| half::bf16::from_f32(value).to_bits(),
+            |bits| half::bf16::from_bits(bits).to_f32(),
+        ),
         _ => upper.next_down(),
     }
 }
 
-/// The largest `f16` below `upper`: its nearest value, stepped down while it is not below.
-fn f16_below(upper: f32) -> f32 {
-    let mut value = half::f16::from_f32(upper);
-    while value.to_f32() >= upper {
-        value = half::f16::from_bits(bits_before(value.to_bits()));
+/// The largest 16-bit float below `upper`, `round` giving the bits of an `f32`'s nearest value
+/// and `widen` the value of bits: the nearest value, stepped down while it is not below.
+fn half_below(upper: f32, round: impl Fn(f32) -> u16, widen: impl Fn(u16) -> f32) -> f32 {
+    let mut bits = round(upper);
+    while widen(bits) >= upper {
+        bits = bits_before(bits);
     }
-    value.to_f32()
-}
-
-/// The largest `bf16` below `upper`: its nearest value, stepped down while it is not below.
-fn bf16_below(upper: f32) -> f32 {
-    let mut value = half::bf16::from_f32(upper);
-    while value.to_f32() >= upper {
-        value = half::bf16::from_bits(bits_before(value.to_bits()));
-    }
-    value.to_f32()
+    widen(bits)
 }
 
 /// The 16-bit float before `bits`, sign and magnitude: a step toward zero above zero, away below,
@@ -208,7 +211,8 @@ pub enum RandomScope {
 }
 
 /// A distribution drawn by a scope in `element`, `width` values a line, into an output whose end
-/// cuts the last `cut_lines` lines of the run.
+/// cuts the last `cut_lines` lines of the run, in a buffer `spare_lines` lines longer than the
+/// output, which nothing may write.
 #[derive(Debug, Clone, Copy)]
 pub struct RandomCase {
     pub distribution: HostDistribution,
@@ -216,6 +220,7 @@ pub struct RandomCase {
     pub width: usize,
     pub element: ElemType,
     pub cut_lines: usize,
+    pub spare_lines: usize,
 }
 
 impl RandomCase {
@@ -236,6 +241,7 @@ impl RandomCase {
                         width,
                         element,
                         cut_lines: 0,
+                        spare_lines: 0,
                     })
                 })
             })
@@ -327,10 +333,10 @@ impl ScopeChecker for Random {
             });
         }
         let launch = self.launch_at(case)?;
-        let values = launch.output_lines * launch.width;
+        let values = (launch.output_lines + case.spare_lines) * launch.width;
         let out = TestInput::builder(client.clone(), shape![values])
             .dtype(case.element)
-            .custom(vec![-7.0; values])
+            .custom(vec![POISON; values])
             .generate_without_host_data();
         let arg = out.clone().binding().into_tensor_arg();
         let seeds = SeedsLaunch::new(SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3]);
@@ -360,7 +366,8 @@ impl ScopeChecker for Random {
         let launch = self
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        let values = Self::values(&launch, case.distribution, case.element);
+        let mut values = Self::values(&launch, case.distribution, case.element);
+        values.extend(vec![POISON; case.spare_lines * launch.width]);
         let shape = shape![values.len()];
         vec![HostData::row_major(HostDataVec::F32(values), shape)]
     }

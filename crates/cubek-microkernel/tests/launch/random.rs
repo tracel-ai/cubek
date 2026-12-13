@@ -48,7 +48,8 @@ pub struct RandomLaunch {
 impl RandomLaunch {
     /// `units` units' runs of `lines` lines each, `width` values a line, at `settings`, of a
     /// distribution drawing `lines_per_draw` lines at a time, into an output `cut_lines` lines
-    /// shorter: bound unchecked where it cuts none.
+    /// shorter, a cube a plane of units: bound unchecked where it cuts none and the units fill
+    /// whole cubes.
     ///
     /// # Errors
     ///
