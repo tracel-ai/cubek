@@ -12,7 +12,7 @@ use cubek_std::microkernel::Microkernel;
 /// instruction is not a setting: the tile layer picks it for the product
 /// ([`Instruction::for_accumulator`](cubecl::tile::Instruction::for_accumulator)).
 ///
-/// A resolved [`PlaneFragmentMatmulMicrokernel`](super::PlaneFragmentMatmulMicrokernel) states the
+/// A resolved [`PlaneFragmentMatmulMicrokernel`] states the
 /// same fields in its own instruction's calls: the tile cut into fragments.
 ///
 /// A plane group MMA holds one instruction a plane group, `along_n` times its form's granularity

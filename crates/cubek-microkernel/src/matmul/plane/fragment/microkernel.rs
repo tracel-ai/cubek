@@ -179,7 +179,7 @@ fn routed_steps(
     }
 }
 
-/// One step of [`walk_steps`]: `a · b` over `step` added into `sum`.
+/// One step of `walk_steps`: `a · b` over `step` added into `sum`.
 #[cube]
 fn contract_step(
     step: &Region,
