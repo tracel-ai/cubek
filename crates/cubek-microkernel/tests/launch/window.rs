@@ -51,7 +51,8 @@ pub struct Channels {
 
 /// A launch over an NHWC input `[1, input[0], input[1], channels]` gathered under `windows`: a
 /// plane's units take `channel_block` channels each, side by side, and every cube one output
-/// position, walking its channels a block of the plane at a time.
+/// position, walking its channels a block of the plane at a time. The input and the output bind
+/// in lines of `width` channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowedLaunch {
     /// The window along the rows, then the columns.
@@ -62,6 +63,8 @@ pub struct WindowedLaunch {
     /// Channels one unit takes at each step of the walk.
     pub channel_block: usize,
     pub plane_width: usize,
+    /// Channels of a line of the input and of the output.
+    pub width: usize,
 }
 
 impl WindowedLaunch {
@@ -73,6 +76,7 @@ impl WindowedLaunch {
         windows: [WindowDimension; 2],
         input: [usize; 2],
         channels: Channels,
+        width: usize,
     ) -> Result<Self, Decline> {
         let Channels {
             count: channels,
@@ -90,6 +94,7 @@ impl WindowedLaunch {
             channels,
             channel_block,
             plane_width,
+            width,
         })
     }
 
@@ -150,7 +155,7 @@ impl WindowedLaunch {
         TileTensorLaunch::new(
             input,
             element,
-            1,
+            self.width,
             TileSpec::new(projection).boundary(BoundaryPolicy::Every(Boundary::Zero)),
         )
     }
@@ -160,7 +165,7 @@ impl WindowedLaunch {
         TileTensorLaunch::new(
             output,
             element,
-            1,
+            self.width,
             TileSpec::direct(&[BATCH, OUTPUT_H, OUTPUT_W, CHANNEL]),
         )
     }

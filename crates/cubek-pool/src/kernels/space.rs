@@ -2,7 +2,7 @@ use super::geometry::TileGeometry;
 use cubecl::tile::{
     Dimension, Level, Levels, Partitioning, Projection, Space, layout::PhysicalAxisMap,
 };
-use cubek_microkernel::pool::PoolWorkItem;
+use cubek_microkernel::pool::{PoolCubeSpace, PoolWorkItem};
 
 pub const BATCH: Dimension = Dimension(0);
 pub const OUTPUT_H: Dimension = Dimension(1);
@@ -104,10 +104,15 @@ impl PoolSpace {
 /// What one unit of `partitioning` is handed: its leaf's output positions, each its channel run.
 pub fn work_item(partitioning: &Partitioning) -> PoolWorkItem {
     let leaf = partitioning.leaf();
-    let channels = leaf.extent(CHANNEL);
     PoolWorkItem {
-        channels,
-        outputs: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * channels,
+        output_count: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * leaf.extent(CHANNEL),
+    }
+}
+
+/// What the microkernel reads of the box a cube of `partitioning` covers: a unit's channel run.
+pub fn cube_space(partitioning: &Partitioning) -> PoolCubeSpace {
+    PoolCubeSpace {
+        channel_count: partitioning.leaf().extent(CHANNEL),
     }
 }
 

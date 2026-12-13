@@ -6,5 +6,4 @@ mod microkernel;
 mod settings;
 
 pub use base::CubeInterpolateMicrokernel;
-pub use microkernel::*;
 pub use settings::CubeInterpolateMicrokernelSettings;

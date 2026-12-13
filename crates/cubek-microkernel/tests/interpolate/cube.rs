@@ -9,7 +9,8 @@ use crate::interpolate::{F16, F32, Interpolate, InterpolateCase};
 
 /// A cube sums every window's weighted taps as the host does: windows that tile the input, that
 /// overlap and are padded, and whose taps are spread apart, square and not, a unit one channel a
-/// step and four, over one block of the plane and over three.
+/// step and four, over one block of the plane and over three, four channels in lines of one and
+/// of four.
 #[test]
 fn a_cube_sums_every_window_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -61,12 +62,15 @@ fn a_cube_sums_every_window_like_the_host() {
         .into_iter()
         .flat_map(|element| {
             windows.into_iter().flat_map(move |windows| {
-                [(1, 1), (4, 3)].map(|(channel_block, walks)| InterpolateCase {
-                    element,
-                    windows,
-                    input: [9, 7],
-                    channel_block,
-                    walks,
+                [(1, 1, 1), (4, 3, 1), (4, 3, 4)].map(|(channel_block, walks, widest)| {
+                    InterpolateCase {
+                        element,
+                        windows,
+                        input: [9, 7],
+                        channel_block,
+                        walks,
+                        widest,
+                    }
                 })
             })
         })

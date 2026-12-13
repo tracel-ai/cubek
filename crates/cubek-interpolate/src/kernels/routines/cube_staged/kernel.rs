@@ -3,9 +3,7 @@ use crate::kernels::filter::{SeparableFilterFamily, separable_weights};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, StageStorage, Stages, TileTensor};
 use cubecl::{ir::ElemType, prelude::*};
-use cubek_microkernel::interpolate::cube::{
-    CubeInterpolateMicrokernel, cube_interpolate_microkernel,
-};
+use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
 
 /// Every cube of the launch, resampling its box of the output one channel block at a time, each
 /// block's tap window staged in shared memory once and read there by every tap. Where `padded`,
@@ -40,12 +38,11 @@ pub fn cube_staged_interpolate_kernel<E: Float, F: SeparableFilterFamily>(
             let output_block = output.at(block);
             let weights_block = weights.at(block);
             slot.consume(|input_block| {
-                cube_interpolate_microkernel(
+                microkernel.runtime().interpolate(
                     block,
                     &output_block,
                     &weights_block,
                     input_block,
-                    microkernel,
                 );
             });
         });

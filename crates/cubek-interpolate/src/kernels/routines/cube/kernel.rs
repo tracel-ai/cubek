@@ -2,9 +2,7 @@ use crate::kernels::coordinate::Rational;
 use crate::kernels::filter::{SeparableFilterFamily, separable_weights};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{ir::ElemType, prelude::*};
-use cubek_microkernel::interpolate::cube::{
-    CubeInterpolateMicrokernel, cube_interpolate_microkernel,
-};
+use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
 
 /// Every cube of the launch, resampling its box of the output one channel block at a time, each
 /// block's taps read from the input where it lies.
@@ -23,12 +21,11 @@ pub fn cube_interpolate_kernel<E: Float, F: SeparableFilterFamily>(
     let output = output.tile_mut(&partitioning);
     for cube in partitioning {
         for block in cube.walk() {
-            cube_interpolate_microkernel(
+            microkernel.runtime().interpolate(
                 &block,
                 &output.at(&block),
                 &weights.at(&block),
                 &input.at(&block),
-                microkernel,
             );
         }
     }

@@ -79,7 +79,8 @@ pub struct Interpolate {
     pub hw: Hardware,
 }
 
-/// An input of `element` resampled under `windows`, a unit `channel_block` channels a step.
+/// An input of `element` resampled under `windows`, a unit `channel_block` channels a step, bound
+/// in lines as wide as the microkernel admits up to `widest`.
 #[derive(Debug, Clone, Copy)]
 pub struct InterpolateCase {
     pub element: ElemType,
@@ -88,6 +89,7 @@ pub struct InterpolateCase {
     /// Channels per unit of the plane: the case has `channel_block · plane · walks` channels.
     pub channel_block: usize,
     pub walks: usize,
+    pub widest: usize,
 }
 
 impl Interpolate {
@@ -102,6 +104,7 @@ impl Interpolate {
             case.windows,
             case.input,
             Channels { count, per_unit },
+            case.widest,
         )
     }
 }

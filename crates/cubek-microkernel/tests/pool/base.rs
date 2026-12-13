@@ -13,18 +13,18 @@ use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestIn
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A max pool on the host: its NHWC input, distinct eighths exact in `f16` so every window has
-/// one largest tap, and what it writes.
+/// A max pool on the host: its NHWC input, distinct eighths from `lowest` up, exact in `f16` so
+/// every window has one largest tap, and what it writes.
 struct HostPool {
     input: Vec<f32>,
     launch: PoolLaunch,
 }
 
 impl HostPool {
-    fn new(launch: PoolLaunch) -> Self {
+    fn new(launch: PoolLaunch, lowest: f32) -> Self {
         let [h, w] = launch.windowed.input;
         let input = (0..h * w * launch.windowed.channels)
-            .map(|i| ((i * 97) % 251) as f32 / 8.0 - 15.0)
+            .map(|i| ((i * 97) % 251) as f32 / 8.0 + lowest)
             .collect();
         Self { input, launch }
     }
@@ -65,7 +65,8 @@ pub struct Pool {
     pub hw: Hardware,
 }
 
-/// An input of `element` pooled under `windows`, a unit `channel_block` channels a step.
+/// An input of `element` pooled under `windows`, a unit `channel_block` channels a step, bound in
+/// lines as wide as the microkernel admits up to `widest`.
 #[derive(Debug, Clone, Copy)]
 pub struct PoolCase {
     pub element: ElemType,
@@ -74,6 +75,10 @@ pub struct PoolCase {
     /// Channels per unit of the plane: the case has `channel_block · plane · walks` channels.
     pub channel_block: usize,
     pub walks: usize,
+    pub widest: usize,
+    /// The input's lowest value: it spans 31.25 from there, so a value of -32 or less makes every
+    /// tap negative.
+    pub lowest: f32,
 }
 
 impl Pool {
@@ -88,6 +93,7 @@ impl Pool {
             case.windows,
             case.input,
             Channels { count, per_unit },
+            case.widest,
         )
     }
 }
@@ -100,7 +106,7 @@ impl ScopeChecker for Pool {
         let windowed = launch.windowed;
         let ([h, w], c) = (windowed.input, windowed.channels);
         let [out_h, out_w] = windowed.outputs();
-        let host = HostPool::new(launch);
+        let host = HostPool::new(launch, case.lowest);
         let input = TestInput::builder(client.clone(), shape![1, h, w, c])
             .dtype(case.element)
             .custom(host.input)
@@ -126,7 +132,7 @@ impl ScopeChecker for Pool {
         let launch = self
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        vec![HostPool::new(launch).out()]
+        vec![HostPool::new(launch, case.lowest).out()]
     }
 
     /// A max picks one of its taps: exact.

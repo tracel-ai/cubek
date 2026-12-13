@@ -3,7 +3,7 @@ use cubecl::tile::{
     Dimension, Level, Levels, Partitioning, Projection, Space,
     layout::{Compaction, PhysicalAxisMap},
 };
-use cubek_microkernel::interpolate::InterpolateWorkItem;
+use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateWorkItem};
 
 pub const BATCH: Dimension = Dimension(0);
 pub const OUTPUT_H: Dimension = Dimension(1);
@@ -99,10 +99,15 @@ impl InterpolateSpace {
 /// What one unit of `partitioning` is handed: its leaf's output positions, each its channel run.
 pub fn work_item(partitioning: &Partitioning) -> InterpolateWorkItem {
     let leaf = partitioning.leaf();
-    let channels = leaf.extent(CHANNEL);
     InterpolateWorkItem {
-        channels,
-        outputs: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * channels,
+        output_count: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * leaf.extent(CHANNEL),
+    }
+}
+
+/// What the microkernel reads of the box a cube of `partitioning` covers: a unit's channel run.
+pub fn cube_space(partitioning: &Partitioning) -> InterpolateCubeSpace {
+    InterpolateCubeSpace {
+        channel_count: partitioning.leaf().extent(CHANNEL),
     }
 }
 

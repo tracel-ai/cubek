@@ -101,15 +101,13 @@ impl Routine for CubeInterpolateRoutine {
             .collect()
     }
 
-    /// Its blocks hand the microkernel a unit's channel run: the operands' lines divide it.
+    /// Its own code reads nothing: every access is its microkernel's, over a unit's channel run.
     fn vectorize(
         microkernel: &CubeInterpolateMicrokernel,
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        let channels = partitioning.leaf().extent(space::CHANNEL);
-        InterpolateOperand::require_along_channels(channels, vectorization);
-        microkernel.vectorize(&(), vectorization);
+        microkernel.vectorize(&space::cube_space(partitioning), vectorization);
     }
 
     fn prepare(
@@ -150,7 +148,7 @@ impl Routine for CubeInterpolateRoutine {
     ) {
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &(),
+            &space::cube_space(&blueprint.partitioning),
             grid.planes(),
             estimate,
         );
