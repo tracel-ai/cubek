@@ -35,6 +35,7 @@ impl MicrokernelLauncher for UnitRegionMicrokernelLauncher {
 /// - `input`: the unit region's line of each unit, the values of a row along the reduced dimension, or a value of a
 ///   row a lane across it.
 /// - `out`: the unit region's cells, one a row.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn unit_region_write_kernel<Acc: Numeric, Out: Numeric, N: Size>(
     input: &TileTensor<'_>,

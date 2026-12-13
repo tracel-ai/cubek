@@ -60,7 +60,7 @@ impl RowColumns {
     /// The units a plane of the launch holds, a cube of `planes` such planes: the whole cube where
     /// its levels ([`cube_levels`](Self::cube_levels)) state no plane, one line across, and a
     /// plane's units where they split the cube into planes.
-    pub fn launch_plane_width(&self, planes: usize) -> usize {
+    pub fn launch_plane_width_at_plane_count(&self, planes: usize) -> usize {
         match self.column_count {
             1 => self.lane_count * planes,
             _ => self.lane_count,

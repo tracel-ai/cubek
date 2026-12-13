@@ -14,8 +14,10 @@ pub trait Accumulable<Acc: Numeric, N: Size>:
     ///
     /// # Assumptions
     ///
-    /// - Each lane of `indices` is above that lane's in every earlier call on `acc`, as a unit's
-    ///   reads along a row are, or is `u32::MAX` where the lane reads the identity past the row.
+    /// - Where the carrier keeps indices
+    ///   ([`ReduceCarrier::carries_indices`](crate::reduce::ReduceCarrier::carries_indices)), each
+    ///   lane of `indices` is above that lane's in every earlier call on `acc`, as a unit's reads
+    ///   along a row are, or is `u32::MAX` where the lane reads the identity past the row.
     ///
     /// # Guarantees
     ///

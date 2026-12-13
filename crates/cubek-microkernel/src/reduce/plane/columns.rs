@@ -29,7 +29,9 @@ impl PlaneColumnsReduceMicrokernel {
     ///
     /// # Panics
     ///
-    /// Where an Assumption is broken.
+    /// - Where `columns` do not spread over `lanes`: either is no power of two, or `columns`
+    ///   exceeds `lanes`.
+    /// - Where `item`'s lines run along the reduced dimension.
     pub fn new(item: ReduceWorkItem, lanes: usize, columns: usize) -> Self {
         assert!(
             RowColumns {

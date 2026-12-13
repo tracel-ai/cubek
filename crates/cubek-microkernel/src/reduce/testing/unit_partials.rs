@@ -33,6 +33,7 @@ impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
 /// Its operands' leaves:
 /// - `input`: the partials of each row, laid along or across the reduced dimension.
 /// - `out`: the unit partials's cells, one a row.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn unit_partials_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
     input: &TileTensor<'_>,

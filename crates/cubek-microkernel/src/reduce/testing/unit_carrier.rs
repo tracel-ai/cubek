@@ -35,6 +35,7 @@ impl MicrokernelLauncher for UnitCarrierMicrokernelLauncher {
 /// - `input`: the unit carrier's line of each unit, the values of a row along the reduced dimension, or a value of a
 ///   row a lane across it.
 /// - `out`: the unit carrier's cells, one a row.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn unit_carrier_write_kernel<Acc: Numeric, Out: Numeric, N: Size>(
     input: &TileTensor<'_>,

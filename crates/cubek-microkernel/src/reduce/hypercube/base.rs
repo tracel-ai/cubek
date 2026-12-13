@@ -37,7 +37,11 @@ impl HypercubeLastArrivalReduceMicrokernel {
         self.part
     }
 
-    /// The item its cubes reduce, as its part reads it.
+    /// The item its cubes reduce.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its part's item, the one its cubes read and its kernel counts a line's row lanes from.
     pub fn item(&self) -> ReduceWorkItem {
         self.part.item()
     }

@@ -129,6 +129,7 @@ impl MicrokernelLauncher for CubeStridedOverhangMicrokernelLauncher {
 /// - `input`: the cube strided's rows, laid along or across the reduced dimension, the identity
 ///   past each row's end.
 /// - `out`: the cube strided's cells, one a row (`k` for a top-k).
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn cube_strided_reduce_kernel<
     In: Numeric,

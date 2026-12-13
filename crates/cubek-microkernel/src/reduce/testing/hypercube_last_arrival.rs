@@ -148,6 +148,9 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
 /// - `partials`: every part's carrier of every row, in the accumulator's element.
 /// - `partial_indices`: the index of every value `partials` keeps, in `u32`, where it keeps any.
 /// - `arrivals`: one `u32` counter a row, at zero.
+/// - `parts`: one scalar, the parts a row splits into, a cube each.
+/// - `part_lines`: one scalar, the lines of a part.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn hypercube_reduce_kernel<
     In: Numeric,

@@ -81,11 +81,8 @@ impl CubeStagedReduceMicrokernel {
     /// The units its levels make a plane of the launch: the whole cube where they state no plane,
     /// one line of rows across, and a plane's lanes where they split the units into planes.
     pub fn launch_plane_width(&self) -> usize {
-        self.row_columns().launch_plane_width(self.planes)
-    }
-
-    pub fn lanes(&self) -> usize {
-        self.lanes
+        self.row_columns()
+            .launch_plane_width_at_plane_count(self.planes)
     }
 
     /// Its read of one line of rows into a carrier.
@@ -317,6 +314,11 @@ impl CubeStagedReduceMicrokernel {
             planes,
             lines_across: 1,
         }
+    }
+
+    /// Units of each plane: what the component tests launch its planes at.
+    pub(crate) fn lanes(&self) -> usize {
+        self.lanes
     }
 }
 

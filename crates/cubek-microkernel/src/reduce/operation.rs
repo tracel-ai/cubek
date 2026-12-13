@@ -513,11 +513,11 @@ mod tests {
         );
     }
 
-    /// A top-k with indices keeps a `u32` beside each value.
+    /// A top-k with indices keeps a `u32` beside each value: 256 bytes over 4 slots of 8.
     #[test]
     fn a_top_k_line_spreads_the_bytes_over_its_values_and_indices() {
         const REGISTER_BYTES: usize = 256;
-        const VALUE_BYTES: usize = 2;
+        const VALUE_BYTES: usize = 4;
         const KEPT_COUNT: usize = 4;
         assert_eq!(
             ReduceCarrier::TopK { k: KEPT_COUNT }
