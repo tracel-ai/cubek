@@ -52,7 +52,8 @@ pub enum MatmulReading {
 pub struct MatmulBlocks {
     pub packings: MatmulOperands<Option<Packing>>,
     /// Rows of the lhs, all of them: a microkernel that does not stage holds every one, so the
-    /// rhs is read once; one that stages cuts them into boxes.
+    /// rhs is read once; one that stages cuts them into boxes. A plane's own space holds the rows
+    /// it holds instead ([`over_rows`](Self::over_rows)).
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -101,6 +102,13 @@ impl MatmulBlocks {
             }
         }
         Some(Self { packings, ..*self })
+    }
+
+    /// This space over `rows` rows of the lhs, its reads unchanged: what a plane that holds `rows`
+    /// plans on and is compiled with, so every product whose rows it holds runs one kernel. The
+    /// product's own rows stay its routine's to bind.
+    pub fn over_rows(&self, rows: usize) -> Self {
+        Self { m: rows, ..*self }
     }
 
     /// This space with every packed input read a scale block at a time ([`Packing::by_block`]):

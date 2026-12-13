@@ -6,7 +6,7 @@ use cubecl::tile::launch::VectorRequirement;
 use cubecl::tile::{Dimension, Levels, SoftwareMatmul};
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{Spread, Walked};
-use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, M, blocked};
 
 /// Bytes one stored word of a packed rhs holds: it binds one `u32` per line whatever it packs.
 const WORD_BYTES: usize = core::mem::size_of::<u32>();
@@ -66,17 +66,10 @@ impl PlaneShufflePlan {
     /// The dimension a unit's columns land on, and how many of it a unit holds: the one of the
     /// dimensions a packed rhs's blocks split `N` into.
     pub fn column_cut(&self) -> (Dimension, usize) {
-        let Some(blocks) = &self.blocks else {
-            return (self.dimensions.n, self.column_element_count);
-        };
-        let [cut] = blocks
-            .space
-            .operand(MatmulOperand::Rhs)
-            .cut(N, blocks.space.n, blocks.columns)[..]
-        else {
-            unreachable!("candidates hold the columns to one split dimension");
-        };
-        cut
+        self.blocks
+            .map_or((self.dimensions.n, self.column_element_count), |blocks| {
+                blocks.column_cut
+            })
     }
 
     /// The extent along `dim` of one unit's step: the leaf of its statement's
@@ -173,7 +166,8 @@ impl PlaneShufflePlan {
             .filter(move |_| float)
     }
 
-    /// Its statement: the plane's levels, its planned space a packed rhs's blocks.
+    /// Its statement: the plane's levels, its planned space a packed rhs's blocks over the rows it
+    /// holds.
     pub fn statement(&self) -> MatmulStatement {
         MatmulStatement {
             planned_space: self.blocks.map(|blocks| blocks.space),
@@ -233,9 +227,10 @@ impl PlaneShufflePlan {
     /// The unit's step and the plane's units, the units taking `K`'s scale blocks in turns.
     fn in_turns(&self, blocks: &PlaneShuffleBlocks, spread: &Spread) -> Levels {
         let space = &blocks.space;
-        let along_k = space
-            .operand(MatmulOperand::Rhs)
-            .span(K, space.k, blocks.depth);
+        let along_k =
+            space
+                .operand(MatmulOperand::Rhs)
+                .span(K, space.k, blocks.depth_element_count);
         let leaf = Levels::leaf(
             &[self.column_cut()]
                 .into_iter()

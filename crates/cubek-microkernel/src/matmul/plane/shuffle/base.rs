@@ -74,23 +74,24 @@ impl PlaneShuffleMatmulMicrokernel {
     }
 }
 
-/// A packed rhs as the plane shuffle reads it: its blocks, and the step a unit's columns and its
-/// share of `K` move in.
+/// A packed rhs as the plane shuffle reads it: its blocks over the rows the plane holds, and the
+/// cut a unit's columns and its share of `K` move in.
 ///
 /// Its levels are stated over the problem's block-split space: the dimensions the
 /// blocks split `N` and `K` into, and the position inside a block of `M`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleBlocks {
-    /// The space the rhs's blocks cut.
+    /// The space the rhs's blocks cut, over the rows the plane holds
+    /// ([`MatmulBlocks::over_rows`]): every product whose rows it holds runs one kernel.
     pub space: MatmulBlocks,
-    /// Elements of `N` one unit reads: the settings' steps of `N`, narrowed until `n` closes in
-    /// them.
+    /// The dimension a unit's columns land on, one of those the blocks split `N` into, and how
+    /// many of it a unit holds: the settings' steps of `N`, narrowed until `n` closes in them.
     ///
     /// Read off an extent, an exception to the crate's rule: the space is cut into scale blocks
     /// and compiled in whole, so a unit's columns are a cut of that space.
-    pub columns: usize,
+    pub column_cut: (Dimension, usize),
     /// Elements of `K` one unit reads a turn: one step, a word of scales where they group `K`.
-    pub depth: usize,
+    pub depth_element_count: usize,
 }
 
 impl PlaneShuffleMatmulMicrokernel {
@@ -295,12 +296,13 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
                 });
                 let packed = planned.into_iter().flat_map(move |space| {
                     let planned = item.with_blocks(space);
-                    packed_steps(hw, &planned, &settings, space, shared).map(
-                        move |(units_along_k, blocks)| {
+                    let held = space.over_rows(rows);
+                    packed_steps(hw, &planned, &settings, held, shared).map(
+                        move |(units_along_k, columns, blocks)| {
                             let cell = space.operand(MatmulOperand::Rhs).read(K);
                             sized(
                                 units_along_k,
-                                (blocks.columns, blocks.depth, cell),
+                                (columns, blocks.depth_element_count, cell),
                                 Some(blocks),
                             )
                         },
@@ -425,8 +427,8 @@ fn order_of(layout: MatmulLayout) -> Option<BindingOrder> {
     }
 }
 
-/// The columns a unit reads of a packed rhs, whose blocks cut `space`, and the units along `K`
-/// that spread it, for each count of steps of `N` ([`VectorRegion`](cubecl::tile::VectorRegion))
+/// The units along `K` that spread a packed rhs whose blocks cut `space`, the columns a unit reads
+/// of it and the blocks it reads them in, for each count of steps of `N` ([`VectorRegion`](cubecl::tile::VectorRegion))
 /// from the settings' down to one whose columns close `n` on one split dimension and leave `shared`
 /// units, the plane's share left by the units along `M`, whole groups along `N`.
 ///
@@ -446,7 +448,7 @@ fn packed_steps(
     settings: &PlaneShuffleMatmulMicrokernelSettings,
     space: MatmulBlocks,
     shared: usize,
-) -> impl Iterator<Item = (usize, PlaneShuffleBlocks)> + use<> {
+) -> impl Iterator<Item = (usize, usize, PlaneShuffleBlocks)> + use<> {
     let operand = space.operand(MatmulOperand::Rhs);
     let vectors = space.operands().vector_region(hw, &item.elements);
     let (depth, columns_a_step) = (vectors.along(K), vectors.along(N));
@@ -484,19 +486,19 @@ fn packed_steps(
         .rev()
         .map(move |steps| steps * columns_a_step)
         .filter(move |&columns| {
-            space.n.is_multiple_of(columns)
-                && (space.n / columns).is_multiple_of(groups_along_n)
-                && operand.cut(N, space.n, columns).len() == 1
+            space.n.is_multiple_of(columns) && (space.n / columns).is_multiple_of(groups_along_n)
         })
-        .map(move |columns| {
-            (
+        .filter_map(move |columns| match operand.cut(N, space.n, columns)[..] {
+            [column_cut] => Some((
                 units_along_k,
+                columns,
                 PlaneShuffleBlocks {
                     space,
-                    columns,
-                    depth,
+                    column_cut,
+                    depth_element_count: depth,
                 },
-            )
+            )),
+            _ => None,
         })
 }
 

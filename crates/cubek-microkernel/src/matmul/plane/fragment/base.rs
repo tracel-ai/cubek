@@ -56,8 +56,9 @@ pub struct PlaneFragmentMatmulMicrokernel {
     /// The caller's dimensions its levels are stated along.
     #[cube(comptime)]
     dimensions: MatmulDimensions,
-    /// The block-split space a packed rhs it reads straight from memory puts the product in:
-    /// none for a float rhs, or one decoded into a stage before the plane reads it.
+    /// The block-split space a packed rhs it reads straight from memory puts the product in,
+    /// over the rows of its own tile ([`with_blocks`](Self::with_blocks)): none for a float rhs,
+    /// or one decoded into a stage before the plane reads it.
     #[cube(comptime)]
     blocks: Option<MatmulBlocks>,
     /// How the tiles it reads state `K` (`k_dimensions`).
@@ -688,7 +689,7 @@ impl PlaneFragmentMatmulMicrokernel {
             .rev()
             .filter(move |&along_n| offered && space.n.is_multiple_of(along_n * columns))
             .filter_map(move |along_n| {
-                Some(Self {
+                let plane = Self {
                     instruction,
                     cost: instruction.cost(&hw.target),
                     orders: instruction.orders(item.layouts),
@@ -697,10 +698,11 @@ impl PlaneFragmentMatmulMicrokernel {
                         ..grid
                     },
                     dimensions: item.dimensions,
-                    blocks: Some(space),
+                    blocks: None,
                     k_stated: PlaneFragmentKStatement::Caller,
                     unit: PlaneUnit::Instruction,
-                })
+                };
+                Some(plane.with_blocks(Some(space)))
             })
     }
 
@@ -1060,16 +1062,17 @@ impl PlaneFragmentMatmulMicrokernel {
             // word of four scales of thirty-two, so its scales are read one at a time.
             .filter_map(move |instruction| {
                 let [_, _, (_, k)] = instruction.shape();
-                Some(Self {
+                let plane = Self {
                     instruction,
                     cost: instruction.cost(&hw.target),
                     orders: instruction.orders(item.layouts),
                     grid,
                     dimensions: item.dimensions,
-                    blocks: Some(space.within(k, k)?),
+                    blocks: None,
                     k_stated: PlaneFragmentKStatement::Blocks,
                     unit: PlaneUnit::Instruction,
-                })
+                };
+                Some(plane.with_blocks(Some(space.within(k, k)?)))
             })
     }
 
@@ -1439,7 +1442,8 @@ impl PlaneFragmentMatmulMicrokernel {
         self.dimensions
     }
 
-    /// The block-split space a packed rhs it reads straight from memory puts the product in.
+    /// The block-split space a packed rhs it reads straight from memory puts the product in, over
+    /// the rows of its own tile.
     pub(crate) fn blocks(&self) -> Option<MatmulBlocks> {
         self.blocks
     }
@@ -1468,10 +1472,15 @@ impl PlaneFragmentMatmulMicrokernel {
         }
     }
 
-    /// This plane reading the packed rhs of `blocks`, or a float one.
-    #[cfg(test)]
+    /// This plane reading the packed rhs of `blocks`, or a float one: their space over the rows
+    /// of its own tile ([`MatmulBlocks::over_rows`]), so every product whose rows it covers runs
+    /// one kernel.
     pub(crate) fn with_blocks(self, blocks: Option<MatmulBlocks>) -> Self {
-        Self { blocks, ..self }
+        let [rows, _] = self.tile_edges();
+        Self {
+            blocks: blocks.map(|space| space.over_rows(rows)),
+            ..self
+        }
     }
 }
 
@@ -2041,6 +2050,34 @@ mod tests {
         let codes = first(&both_codes(), settings);
         assert!(codes.instruction.block_scaled());
         assert!(!codes.decodes_packed_rhs());
+    }
+
+    /// A plane over a packed rhs holds none of the product's rows: the planes offered are the same
+    /// for every product whose rows they cover, a decoding plane holding eight rows whole against
+    /// five to eight, and a block-scaled plane whose rows a stage tiles against 33 and 34.
+    #[test]
+    fn a_plane_over_a_packed_rhs_holds_none_of_the_products_rows() {
+        let hw = decoding_and_block_scaled();
+        let planes = |item: MatmulWorkItem, m, settings| {
+            let blocks = item.blocks.map(|space| MatmulBlocks { m, ..space });
+            let item = MatmulWorkItem { blocks, ..item };
+            PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings).collect::<Vec<_>>()
+        };
+        let (packed, _) = against_blocks_of(16);
+        let whole = MatmulWorkItem {
+            rows: MatmulRows::Whole(8),
+            ..packed
+        };
+        let windowed = PlaneFragmentMatmulMicrokernelSettings::windowed(4, 2);
+        let held = planes(whole, 8, windowed);
+        assert!(!held.is_empty());
+        for m in 5..8 {
+            assert_eq!(planes(whole, m, windowed), held, "{m} rows");
+        }
+        let settings = PlaneFragmentMatmulMicrokernelSettings::DEFAULT;
+        let tiled = planes(both_codes(), 33, settings);
+        assert!(!tiled.is_empty());
+        assert_eq!(planes(both_codes(), 34, settings), tiled);
     }
 
     /// Both inputs read as the codes they store are served by the block-scaled instruction, and

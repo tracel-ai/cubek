@@ -1174,6 +1174,24 @@ mod tests {
         );
     }
 
+    /// Every packed product whose rows round to one count held runs one kernel: the microkernel
+    /// its launch compiles holds the rows it holds, not the product's.
+    #[test]
+    fn packed_products_holding_the_same_rows_compile_one_microkernel() {
+        let hw = devices::strix_halo();
+        let settings = PlaneShuffleMatmulRoutineSettings::PACKED;
+        let microkernel = |m| {
+            let (blueprint, _) =
+                PlaneShuffleMatmulRoutine::prepare(&hw, &packed_projection(m), &settings)
+                    .expect("PACKED prepares on a committed wave32");
+            blueprint.microkernel
+        };
+        let held = microkernel(8);
+        for m in 5..8 {
+            assert_eq!(microkernel(m), held, "{m} rows");
+        }
+    }
+
     /// A product of no rows, or of more than a work item holds, is declined before anything is
     /// sized to it; a two-level rhs prepares as a one-level one does.
     #[test]
