@@ -100,7 +100,9 @@ impl CubeMeet {
             CubeMeet::InSlots => planes,
         }
     }
+}
 
+impl CubeMeet {
     /// Bytes of shared memory `planes` planes meeting this way hold over a box of `cells` of the
     /// output: one `sum` element a cell of each copy of the box ([`copies`](Self::copies)).
     pub(crate) fn shared_memory(self, planes: usize, cells: usize, sum: ElemType) -> usize {
@@ -537,16 +539,7 @@ impl CubeShufflePlaneDispatch {
     /// depth.
     fn step_depth(&self, leaf: &Space) -> usize {
         match self {
-            CubeShufflePlaneDispatch::Shuffle(plane) => {
-                let depth = match plane.blocks() {
-                    None => leaf.extent(plane.dimensions().k),
-                    Some(_) => {
-                        let (blocks, inside) = blocked(K);
-                        leaf.extent(blocks) * leaf.extent(inside)
-                    }
-                };
-                depth * plane.units_along_k()
-            }
+            CubeShufflePlaneDispatch::Shuffle(plane) => shuffle_step_depth(plane, leaf),
             CubeShufflePlaneDispatch::Fragment(plane) => plane.tile_extent(plane.dimensions().k),
         }
     }
@@ -630,6 +623,17 @@ impl CubeShufflePlaneDispatch {
             }
         }
     }
+}
+
+/// Values of `K` one step of a software plane covers, `leaf` its step's box: a unit's slice by the
+/// units sharing a step, over both dimensions a packed rhs's `K` is split into.
+fn shuffle_step_depth(plane: &PlaneShuffleMatmulMicrokernel, leaf: &Space) -> usize {
+    let (blocks, inside) = blocked(K);
+    let depth = match plane.blocks() {
+        None => leaf.extent(plane.dimensions().k),
+        Some(_) => leaf.extent(blocks) * leaf.extent(inside),
+    };
+    depth * plane.units_along_k()
 }
 
 /// The statement of a cube of software planes tiled as `tiling`: their orders, outer scale and

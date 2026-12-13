@@ -63,6 +63,12 @@ impl CubeStagedMatmulResolved {
     pub fn drain(&self) -> CubeStagedDrain {
         self.drain
     }
+
+    /// The dimension the contraction sums its inputs along, which their stages are laid out by:
+    /// its planes' `K`.
+    pub fn contracted(&self) -> Dimension {
+        self.plane.dimensions().k
+    }
 }
 
 #[cube]
@@ -288,7 +294,10 @@ impl CubeStagedMatmulResolved {
             Role::Compute => Self::contract_laps(&run, &mut stages, &sum, walk),
         }
 
-        Self::free_ring_for_box(&stages, walk);
+        match walk.store {
+            CubeStagedStore::Tma => Self::free_ring_for_box(&stages),
+            CubeStagedStore::Fragments => {}
+        }
 
         PlanesSumDrainer {
             sum: sum.mul(&a_scale).mul(&b_scale),
@@ -404,14 +413,11 @@ impl CubeStagedMatmulResolved {
         });
     }
 
-    /// Under the TMA store, the ring freed and the cube met on a barrier, so the box declared next
-    /// takes the stages' bytes with no plane still reading them.
-    fn free_ring_for_box(stages: &Stages<OperandPair>, #[comptime] walk: CubeStagedMatmulResolved) {
-        // One branch holding two statements: split out, the pair would name nothing of its own.
-        if comptime!(walk.store == CubeStagedStore::Tma) {
-            stages.free();
-            sync_cube();
-        }
+    /// The ring freed and the cube met on a barrier, so the box the TMA store declares next takes
+    /// the stages' bytes with no plane still reading them.
+    fn free_ring_for_box(stages: &Stages<OperandPair>) {
+        stages.free();
+        sync_cube();
     }
 
     /// `c = a · b` over `run`, its `planes` along `along` each contracting their slice of every
@@ -587,12 +593,6 @@ impl CubeStagedMatmulResolved {
             reads: microkernel.reads(),
             room,
         }
-    }
-
-    /// The dimension the contraction sums its inputs along, which their stages are laid out by:
-    /// its planes' `K`.
-    pub fn contracted(&self) -> Dimension {
-        self.plane.dimensions().k
     }
 
     /// The side of the product its stages do not hold, read where it lies.

@@ -469,9 +469,10 @@ pub struct CubeStagedBox {
     pub contracting_planes: usize,
     /// How the output is written: masked where the boxes overhang it
     /// ([`MatmulCubeSpace::overhangs_output`]) or its layout asks it
-    /// ([`MatmulMicrokernel::output_write`]). A masked write is one a fragment's store
-    /// cannot make, so a fragment bounces through scratch
-    /// ([`CubeStagedMatmulMicrokernel::bounces_masked_output`]).
+    /// ([`MatmulMicrokernel::output_write`]), or where the routine placing the box has its
+    /// fragments write under the mask, as a convolution does wherever they can bounce. A masked
+    /// write is one a fragment's store cannot make, so a fragment that can bounce does, through
+    /// scratch ([`CubeStagedMatmulMicrokernel::bounces_masked_output`]).
     pub output_write: MatmulOutputWrite,
     /// How the stages hold their cells, where the routine lays them out and the microkernel's
     /// layout does not.
