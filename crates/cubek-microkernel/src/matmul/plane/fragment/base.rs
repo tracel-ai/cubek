@@ -30,10 +30,11 @@ use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
 /// instruction is the device's matrix instruction the tile layer picks; a device that offers none
 /// for the elements runs no plane.
 ///
-/// Against a packed rhs the plane reads the rhs straight from memory and holds every row: one fragment of rows, its settings' fragments along `n`, each a
-/// window of `K` its steps deep, so each unit reads its run of `K` in whole loads and the rhs
-/// decodes into the lhs's element as each fragment loads (the tile DSL's lane runs); the
-/// fragments share the lhs the plane loads (`step_levels`).
+/// Against a packed rhs the plane reads the rhs straight from memory and holds every row: one
+/// fragment of rows, its settings' fragments along `n`, each a window of `K` its steps deep, so
+/// each unit reads its run of `K` in whole loads and the rhs decodes into the lhs's element as each
+/// fragment loads (the tile DSL's lane runs); the fragments share the lhs the plane loads
+/// (`step_levels`).
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentMatmulMicrokernel {
     /// What its fragments contract through.
@@ -71,9 +72,9 @@ pub struct PlaneFragmentMatmulMicrokernel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PlaneUnit {
     /// The device's matrix unit for the product's elements, `m × n × k` along the caller's
-    /// dimensions, and the calls of it every load fills whole along each ([`BaseRegion`](cubecl::tile::BaseRegion)): the
-    /// plane states its tile as a grid of them, each one unit deep, and the tile cuts it into the
-    /// calls of the instruction it picks.
+    /// dimensions, and the calls of it every load fills whole along each
+    /// ([`BaseRegion`](cubecl::tile::BaseRegion)): the plane states its tile as a grid of them,
+    /// each one unit deep, and the tile cuts it into the calls of the instruction it picks.
     Matrix { unit: [usize; 3], calls: [usize; 3] },
     /// Elements: the plane states its tile as it is, `m × n × k` along the caller's dimensions, a
     /// problem's extents included, and the tile cuts it into the calls of the instruction it picks
@@ -204,7 +205,9 @@ impl PlaneFragmentMatmulMicrokernel {
     /// What a packed item holding none or more than [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS)
     /// rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the plane fragment holds from one to `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` rows whole against a packed rhs, the rows of one fragment, or rows a stage tiles",
+        why: "the plane fragment holds from one to \
+              `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` rows whole against a packed rhs, \
+              the rows of one fragment, or rows a stage tiles",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
@@ -226,7 +229,8 @@ impl PlaneFragmentMatmulMicrokernel {
     }
 
     /// Whether `hw`'s planes decode each code of a packed rhs once
-    /// ([`EachCodeOnce`](PlaneFragmentDecoding::EachCodeOnce) of [`decoding_on`](Self::decoding_on)).
+    /// ([`EachCodeOnce`](PlaneFragmentDecoding::EachCodeOnce) of
+    /// [`decoding_on`](Self::decoding_on)).
     pub fn decodes_on(hw: &Hardware) -> bool {
         Self::decoding_on(hw) == PlaneFragmentDecoding::EachCodeOnce
     }
@@ -549,7 +553,8 @@ impl PlaneFragmentMatmulMicrokernel {
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of
     /// sixteen-value blocks along `K`, read along `K` alone, is declined with.
     const OPERANDS_UNSERVED: Decline = Decline::Unserved {
-        why: "the plane fragment contracts a packed rhs against a 16-bit lhs, the rhs read along K alone, in blocks of sixteen",
+        why: "the plane fragment contracts a packed rhs against a 16-bit lhs, the rhs read along K \
+              alone, in blocks of sixteen",
     };
 
     /// The instruction whose fragments decode a packed rhs as they load on `hw`, over an lhs of
@@ -730,9 +735,9 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// The planes against a float rhs. A plane's settings count the device's
     /// [`matrix_unit`](Self::matrix_unit) for the elements, the fewest of its calls every load
-    /// fills whole ([`BaseRegion`](cubecl::tile::BaseRegion)), so the instruction never changes what a setting means. With
-    /// fragments one instruction deep, held by a plane, the one plane holding that tile, which the
-    /// tile cuts into the calls of the instruction it picks for it
+    /// fills whole ([`BaseRegion`](cubecl::tile::BaseRegion)), so the instruction never changes
+    /// what a setting means. With fragments one instruction deep, held by a plane, the one plane
+    /// holding that tile, which the tile cuts into the calls of the instruction it picks for it
     /// ([`Instruction::for_accumulator`]); otherwise the planes that state their fragments
     /// ([`stated_candidates`](Self::stated_candidates)).
     fn float_candidates(
@@ -1007,7 +1012,8 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// This plane stating its fragments, a grid of its instruction's calls, where its settings
     /// count the device's matrix unit ([`stated_candidates`](Self::stated_candidates)). `None`
-    /// where the instruction does not cut the plane's tile in whole [`BaseRegion`](cubecl::tile::BaseRegion)s.
+    /// where the instruction does not cut the plane's tile in whole
+    /// [`BaseRegion`](cubecl::tile::BaseRegion)s.
     fn stated(self, hw: &Hardware, elements: MatmulOperands<ElemType>) -> Option<Self> {
         let PlaneUnit::Matrix { unit, calls } = self.unit else {
             return Some(self);
@@ -1135,8 +1141,8 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// How a stage it reads holds its cells where one TMA box lands it whole
     /// ([`PlaneFragmentInstruction::landed_stage_tile`]): each tile the whole stage deep along
-    /// every dimension `K` is stated over, its rows swizzled where its instruction reads them so and in
-    /// order where it cannot, since a box lands no padding (`read_by`).
+    /// every dimension `K` is stated over, its rows swizzled where its instruction reads them so
+    /// and in order where it cannot, since a box lands no padding (`read_by`).
     pub(crate) fn landed_stage_storage(&self, stage: &MatmulStage) -> StageStorage {
         let (beside, dimensions): (Vec<Dimension>, _) =
             (stage.beside().collect(), stage.dimensions());
@@ -1514,8 +1520,8 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     /// where the device commits to one plane width. Where the settings deal the tiles to
     /// plane groups, the plane group MMA alone, where it runs. Against a packed rhs, the planes
     /// that decode it as they load, at the grids
-    /// [`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed) names, narrowed until their columns
-    /// close `n`.
+    /// [`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed) names, narrowed until their
+    /// columns close `n`.
     fn candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -1543,8 +1549,8 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     }
 
     /// The leaf a unit reads is one instruction's tile of each operand: it reads each input in
-    /// stretches of the leaf's extent along the dimension its tiles lie along. It writes only its accumulator; the drain into the output is
-    /// its walker's.
+    /// stretches of the leaf's extent along the dimension its tiles lie along. It writes only its
+    /// accumulator; the drain into the output is its walker's.
     ///
     /// Nothing against a packed rhs: every width follows from its packing.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MatmulOperand>) {
@@ -1595,8 +1601,8 @@ impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
         }
     }
 
-    /// A cmma fragment's store writes its cells as contiguous rows of columns, so an output laid any
-    /// other way is written under the mask.
+    /// A cmma fragment's store writes its cells as contiguous rows of columns, so an output laid
+    /// any other way is written under the mask.
     fn output_write(&self, out: MatmulLayout) -> MatmulOutputWrite {
         match (self.instruction, out) {
             (PlaneFragmentInstruction::Cmma { .. }, MatmulLayout::Col | MatmulLayout::Strided) => {

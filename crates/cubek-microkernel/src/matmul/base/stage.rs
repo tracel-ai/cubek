@@ -113,12 +113,12 @@ impl MatmulStage {
         }
     }
 
-    /// The boxes of one stage of the operands `staged` names, each stored in its own element of `elements` and bound
-    /// in the order `orders` says, for a fill that reads them as `reads` say. An operand it reads
-    /// at another element is decoded on its way into the stage where `packings` says it is a
-    /// packed input, its block scales bound as words or a scale alone, which the tile DSL's
-    /// register fetch holds either way, a word each; one that is not packed (rounded to tf32, read
-    /// at another float) is converted.
+    /// The boxes of one stage of the operands `staged` names, each stored in its own element of
+    /// `elements` and bound in the order `orders` says, for a fill that reads them as `reads` say.
+    /// An operand it reads at another element is decoded on its way into the stage where `packings`
+    /// says it is a packed input, its block scales bound as words or a scale alone, which the tile
+    /// DSL's register fetch holds either way, a word each; one that is not packed (rounded to tf32,
+    /// read at another float) is converted.
     pub fn operands(
         &self,
         staged: StagedOperands,

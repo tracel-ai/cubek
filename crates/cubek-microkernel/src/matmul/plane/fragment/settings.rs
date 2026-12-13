@@ -6,14 +6,14 @@ use cubek_std::microkernel::Microkernel;
 /// The shape of the tile a plane holds along `m` and `n`, and how deep along `K` it walks per
 /// stage, in units: steps of the device's matrix unit for the product's elements, its largest
 /// square instruction
-/// ([`PlaneFragmentMatmulMicrokernel::matrix_unit`](super::PlaneFragmentMatmulMicrokernel::matrix_unit)), each
-/// the fewest calls of it every load fills whole ([`BaseRegion`](cubecl::tile::BaseRegion)). So a
-/// setting is one tile shape in elements on a device, whichever instruction cuts it. The
+/// ([`PlaneFragmentMatmulMicrokernel::matrix_unit`](super::PlaneFragmentMatmulMicrokernel::matrix_unit)),
+/// each the fewest calls of it every load fills whole ([`BaseRegion`](cubecl::tile::BaseRegion)).
+/// So a setting is one tile shape in elements on a device, whichever instruction cuts it. The
 /// instruction is not a setting: the tile layer picks it for the product
 /// ([`Instruction::for_accumulator`](cubecl::tile::Instruction::for_accumulator)).
 ///
-/// A resolved [`PlaneFragmentMatmulMicrokernel`](super::PlaneFragmentMatmulMicrokernel) states the same
-/// fields in its own instruction's calls: the tile cut into fragments.
+/// A resolved [`PlaneFragmentMatmulMicrokernel`](super::PlaneFragmentMatmulMicrokernel) states the
+/// same fields in its own instruction's calls: the tile cut into fragments.
 ///
 /// A plane group MMA holds one instruction a plane group, `along_n` times its form's granularity
 /// wide: there `along_m` is one, and the steps along `n` size the instruction rather than a grid of
@@ -133,7 +133,9 @@ impl PlaneFragmentMatmulMicrokernelSettings {
 }
 
 /// Why a grid dealt to plane groups serves nothing on a device.
-const PLANE_GROUP_DECLINE: &str = "the plane group MMA needs a device offering its form for the product's elements and a bulk tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the grid's columns span, and stages whose rows are one swizzle span";
+const PLANE_GROUP_DECLINE: &str = "the plane group MMA needs a device offering its form for the product's elements and a bulk \
+     tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the \
+     grid's columns span, and stages whose rows are one swizzle span";
 
 impl core::fmt::Display for PlaneFragmentMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

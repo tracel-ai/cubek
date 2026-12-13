@@ -32,11 +32,11 @@ use cubek_std::microkernel::{
 /// rhs's is a few vectors of columns, each read at a few rows of `K`.
 ///
 /// Against a packed rhs ([`PlaneShuffleBlocks`]) the units multiply each read by its block's
-/// scale, and a step is the rhs's ([`VectorRegion`](cubecl::tile::VectorRegion)). Where the scales group `K`, a unit takes
-/// a word of scales a turn and the units take turns, so a unit holds whole blocks and the walk
-/// over them sits above the units; where they do not, each unit takes a contiguous run of `K`. A
-/// unit's columns are whole reads of the rhs, or whole words of scales where the scales group
-/// `N`.
+/// scale, and a step is the rhs's ([`VectorRegion`](cubecl::tile::VectorRegion)). Where the scales
+/// group `K`, a unit takes a word of scales a turn and the units take turns, so a unit holds whole
+/// blocks and the walk over them sits above the units; where they do not, each unit takes a
+/// contiguous run of `K`. A unit's columns are whole reads of the rhs, or whole words of scales
+/// where the scales group `N`.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulMicrokernel {
     /// Its rows and step, the plane's units, the operands' orders and dimensions, and a packed
@@ -102,12 +102,14 @@ impl PlaneShuffleMatmulMicrokernel {
     /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
     /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
     pub const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
-        why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's",
+        why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
+              of the lhs along K is longer than the rhs's",
     };
 
     /// What a product of no rows, or of more than [`MAX_ROWS`](Self::MAX_ROWS), is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs",
+        why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, \
+              every one against one read of the rhs",
     };
 
     /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
@@ -212,7 +214,8 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n";
+    const DECLINE: &'static str = "the plane shuffle needs a plane width the device commits to, and against a packed rhs \
+         settings one read deep, a split of K its scale words close and unit columns that close n";
 
     /// [`DECLINE`](Self::DECLINE), and for settings reading in stored tiles or by block that
     /// they read a packed rhs alone.
@@ -346,8 +349,9 @@ fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
     }
 }
 
-/// The rows the plane holds of `item`: every one, from one to [`MAX_ROWS`](PlaneShuffleMatmulMicrokernel::MAX_ROWS).
-/// None for an item outside them, or that tiles its rows.
+/// The rows the plane holds of `item`: every one, from one to
+/// [`MAX_ROWS`](PlaneShuffleMatmulMicrokernel::MAX_ROWS). None for an item outside them, or that
+/// tiles its rows.
 fn rows_held(item: &MatmulWorkItem) -> Option<usize> {
     match item.rows {
         MatmulRows::Whole(rows)
@@ -419,9 +423,9 @@ fn order_of(layout: MatmulLayout) -> Option<BindingOrder> {
 }
 
 /// The columns a unit reads of a packed rhs, whose blocks cut `space`, and the units along `K`
-/// that spread it, for each count of steps of `N` ([`VectorRegion`](cubecl::tile::VectorRegion)) from the settings' down to
-/// one whose columns close `n` on one split dimension and leave `shared` units, the plane's
-/// share left by the units along `M`, whole groups along `N`.
+/// that spread it, for each count of steps of `N` ([`VectorRegion`](cubecl::tile::VectorRegion))
+/// from the settings' down to one whose columns close `n` on one split dimension and leave `shared`
+/// units, the plane's share left by the units along `M`, whole groups along `N`.
 ///
 /// A unit reads one step of `K` a turn, the units as many as the scales' words divide: where
 /// the units take a word of scales a turn, a turn is a step along `K`, and a step a load makes
