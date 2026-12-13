@@ -1,5 +1,5 @@
 use super::base::PlaneKeyGradientMicrokernel;
-use crate::attention::{D, DV, Q, S};
+use crate::attention::{D, DV, Q, S, StepRange};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
@@ -30,7 +30,7 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
     logsumexp: &Tile,
     delta: &Tile,
     bias: &Tile,
-    first_step: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: PlaneKeyGradientMicrokernel,
     #[comptime] pipelining: Pipelining,
@@ -69,12 +69,6 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
         let head = heads.region(g);
         let queries = head.walk();
 
-        // The queries from `first_step` to the head's last: a range takes its count of steps, so
-        // the steps before the first are not walked past the end. A key past every query takes
-        // none.
-        let first = first_step.min(queries.total());
-        let steps = queries.total() - first;
-
         let mut stages = Stages::smem(
             &queries,
             &query.at(&head),
@@ -84,29 +78,33 @@ pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
             None,
         );
 
-        stages.walk(queries.range(first, steps), |slot, stage| {
-            let (bias, logsumexp, delta) = (bias.at(stage), logsumexp.at(stage), delta.at(stage));
-            slot.consume(|query, out_gradient| {
-                PlaneKeyGradientMicrokernel::step::<EA, ES>(
-                    stage,
-                    &sums,
-                    &windows,
-                    &ComptimeOption::new_None(),
-                    &staged_key,
-                    &staged_value,
-                    query,
-                    out_gradient,
-                    &bias,
-                    &logsumexp,
-                    &delta,
-                    scale,
-                    microkernel,
-                    microkernel.score_levels(&[(S, planes)]),
-                    microkernel.score_gradient_levels(&[(S, planes)]),
-                    pipelining.fragments,
-                );
-            });
-        });
+        stages.walk(
+            queries.range(steps.first_step, steps.step_count),
+            |slot, stage| {
+                let (bias, logsumexp, delta) =
+                    (bias.at(stage), logsumexp.at(stage), delta.at(stage));
+                slot.consume(|query, out_gradient| {
+                    PlaneKeyGradientMicrokernel::step::<EA, ES>(
+                        stage,
+                        &sums,
+                        &windows,
+                        &ComptimeOption::new_None(),
+                        &staged_key,
+                        &staged_value,
+                        query,
+                        out_gradient,
+                        &bias,
+                        &logsumexp,
+                        &delta,
+                        scale,
+                        microkernel,
+                        microkernel.score_levels(&[(S, planes)]),
+                        microkernel.score_gradient_levels(&[(S, planes)]),
+                        pipelining.fragments,
+                    );
+                });
+            },
+        );
     }
 
     sums.store::<EA>(key_gradient, value_gradient, scale, microkernel);

@@ -287,7 +287,7 @@ fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float
     #[comptime] microkernel: CubeAttentionMicrokernel,
     #[comptime] value_dim: usize,
 ) {
-    let steps = visible.steps(cube, microkernel.seq_q(), microkernel.region_keys(), 1usize);
+    let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
 
     cube_unstaged_attention_microkernel::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
         cube,

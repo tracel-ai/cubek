@@ -1,5 +1,5 @@
 use super::base::UnitQueryGradientMicrokernel;
-use crate::attention::S;
+use crate::attention::{S, StepRange};
 use crate::attention_backward::drain_scaled;
 use crate::matmul::unit::unit_registers_microkernel;
 use cubecl::tile::{Region, Semiring, Tile};
@@ -25,7 +25,7 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
     out_gradient: &Tile,
     logsumexp: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: UnitQueryGradientMicrokernel,
 ) {
@@ -41,7 +41,7 @@ pub fn unit_query_gradient_microkernel<EA: Float>(
     );
 
     sum.zero();
-    for step in queries.walk().range(0, steps) {
+    for step in queries.walk().range(steps.first_step, steps.step_count) {
         let (query, key, value) = (query.at(&step), key.at(&step), value.at(&step));
         let (out_gradient, bias) = (out_gradient.at(&step), bias.at(&step));
 

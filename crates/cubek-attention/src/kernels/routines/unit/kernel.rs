@@ -54,11 +54,10 @@ pub fn unit_attention_kernel<EA: Float>(
         let k = key.within(S, 0, visible.attended as usize);
         let v = value.within(S, 0, visible.attended as usize);
         let bias = visible.bias::<EA>(&partitioning);
-        let steps = visible.steps(
+        let steps = visible.key_steps(
             &unit,
             microkernel.settings.seq_q.get(),
             microkernel.seq_kv(),
-            1usize,
         );
 
         unit_attention_microkernel::<EA>(

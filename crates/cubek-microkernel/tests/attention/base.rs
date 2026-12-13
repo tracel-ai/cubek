@@ -22,9 +22,9 @@ use crate::matmul::{F16, F32};
 pub(crate) const DIMS: [usize; 2] = [64, 64];
 
 /// The visibilities that hide keys from a query: causal with the queries the first positions and
-/// the last, a sliding window of five, and the seven most recent keys. Five and seven divide no
-/// step, so a window's edge falls inside one.
-pub(crate) const HIDING: [AttentionVisibility; 4] = [
+/// the last, sliding windows placed first and last (both narrower and wider than a step), and the
+/// most recent keys. Non-power-of-two widths place window boundaries inside steps.
+pub(crate) const HIDING: [AttentionVisibility; 6] = [
     AttentionVisibility::Causal {
         queries: QueryPlacement::First,
     },
@@ -33,6 +33,14 @@ pub(crate) const HIDING: [AttentionVisibility; 4] = [
     },
     AttentionVisibility::Windowed {
         window: NonZeroUsize::new(5).unwrap(),
+        queries: QueryPlacement::Last,
+    },
+    AttentionVisibility::Windowed {
+        window: NonZeroUsize::new(7).unwrap(),
+        queries: QueryPlacement::First,
+    },
+    AttentionVisibility::Windowed {
+        window: NonZeroUsize::new(29).unwrap(),
         queries: QueryPlacement::Last,
     },
     AttentionVisibility::Recent {

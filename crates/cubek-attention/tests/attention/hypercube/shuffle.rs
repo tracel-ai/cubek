@@ -7,7 +7,8 @@ use cubek_attention::kernels::{
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    DECODE_WINDOWED, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED, DECODE_WINDOWED_TINY_LONG,
+    DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -50,8 +51,16 @@ fn every_hypercube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
 /// the merge must leave the boxes that do as they are.
 #[test]
 fn every_hypercube_shuffle_setting_decodes_through_a_window() {
+    let cases = [
+        DECODE_WINDOWED,
+        DECODE_WINDOWED_LONG,
+        DECODE_WINDOWED_LONG_PAGED,
+        DECODE_WINDOWED_TINY_LONG,
+    ];
     let partial = Forward::split_keys(HypercubeShufflePartialAttentionRoutine::new());
+    partial.check(partial.at_its_lead(&cases));
     partial.check(partial.at_every_setting(&[DECODE_WINDOWED]));
     let last_arrival = Forward::new(HypercubeLastArrivalShuffleAttentionRoutine::new());
+    last_arrival.check(last_arrival.at_its_lead(&cases));
     last_arrival.check(last_arrival.at_every_setting(&[DECODE_WINDOWED]));
 }

@@ -352,12 +352,16 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &ComptimeOption::new_None(),
         visibility,
     );
-    let steps = visible.steps(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
+    if turn.cube_slot >= turn.active_cube_count {
+        terminate!();
+    }
     let slot_box = cube_unstaged_attention_partial_microkernel::<
         EA,
         E,
@@ -365,12 +369,12 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         TileStepReads<E>,
         TileStepReads<E>,
     >(
-        run,
+        run.range(turn.walk_start, turn.step_count),
+        turn.cube_slot,
         &q.at(&first_step),
         &key,
         &value,
         &visible,
-        steps,
         EA::cast_from(scale),
         slot_out,
         slot_max,
@@ -387,7 +391,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         out,
         logsumexp,
         arrivals,
-        merge.cubes,
+        turn.active_cube_count,
         merge,
     );
 }

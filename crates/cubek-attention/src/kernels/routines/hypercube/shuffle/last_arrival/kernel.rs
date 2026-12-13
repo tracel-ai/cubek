@@ -69,23 +69,16 @@ pub fn hypercube_attention_arrival_kernel<
         &mask,
         visibility,
     );
-    let active_cubes = visible.active_cubes(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
-    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
-    if cube_slot >= active_cubes {
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
+    if turn.cube_slot >= turn.active_cube_count {
         terminate!();
     }
-
-    let steps = visible.steps(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
 
     let slot_box = cube_unstaged_attention_partial_microkernel::<
         EA,
@@ -94,13 +87,13 @@ pub fn hypercube_attention_arrival_kernel<
         TileStepReads<EK>,
         TileStepReads<EV>,
     >(
-        run,
+        run.range(turn.walk_start, turn.step_count),
+        turn.cube_slot,
         // The query spans no key: its box is the first step's.
         &q.at(&first_step),
         &key,
         &value,
         &visible,
-        steps,
         EA::cast_from(scale),
         slot_out,
         slot_max,
@@ -118,7 +111,7 @@ pub fn hypercube_attention_arrival_kernel<
         out,
         logsumexp,
         arrivals,
-        active_cubes,
+        turn.active_cube_count,
         merge,
     );
 }
@@ -176,33 +169,26 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         &mask,
         visibility,
     );
-    let active_cubes = visible.active_cubes(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
-    let cube_slot = first_step.origin(S) / microkernel.cube.region_keys();
-    if cube_slot >= active_cubes {
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
+    if turn.cube_slot >= turn.active_cube_count {
         terminate!();
     }
 
-    let steps = visible.steps(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
-
     let slot_box =
         cube_unstaged_attention_partial_microkernel::<EA, E, N, PackedStepReads, PackedStepReads>(
-            run,
+            run.range(turn.walk_start, turn.step_count),
+            turn.cube_slot,
             // The query spans no key: its box is the first step's.
             &q.at(&first_step),
             &key,
             &value,
             &visible,
-            steps,
             EA::cast_from(scale),
             slot_out,
             slot_max,
@@ -221,7 +207,7 @@ pub fn hypercube_attention_arrival_packed_kernel<EA: Float, E: Float, N: Size>(
         out,
         ComptimeOption::new_None(),
         arrivals,
-        active_cubes,
+        turn.active_cube_count,
         merge,
     );
 }

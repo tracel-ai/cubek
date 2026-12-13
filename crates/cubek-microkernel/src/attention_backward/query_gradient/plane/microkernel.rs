@@ -1,5 +1,5 @@
 use super::base::PlaneQueryGradientMicrokernel;
-use crate::attention::{G, Q, S};
+use crate::attention::{G, Q, S, StepRange};
 use crate::attention_backward::{ScoreWindows, drain_scaled};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
@@ -30,7 +30,7 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     out_gradient: &Tile,
     logsumexp: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: PlaneQueryGradientMicrokernel,
     #[comptime] pipelining: Pipelining,
@@ -40,7 +40,7 @@ pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     let mut delta = delta.clone();
     delta.dot::<EA>(out_gradient, out);
 
-    let walk = queries.walk().range(0, steps);
+    let walk = queries.walk().range(steps.first_step, steps.step_count);
 
     // The query and the output's gradient span no key: staged once, before the walk.
     let mut staged_query = query.stage_for(&walk, StageStorage::STRIDED, None);

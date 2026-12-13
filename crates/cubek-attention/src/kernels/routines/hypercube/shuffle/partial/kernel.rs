@@ -3,7 +3,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::cube_unstaged_attention_partial_microkernel;
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
@@ -62,12 +62,13 @@ pub fn hypercube_attention_partial_kernel<
         &mask,
         visibility,
     );
-    let steps = visible.steps(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
 
     let _ = cube_unstaged_attention_partial_microkernel::<
         EA,
@@ -76,13 +77,13 @@ pub fn hypercube_attention_partial_kernel<
         TileStepReads<EK>,
         TileStepReads<EV>,
     >(
-        run,
+        run.range(turn.walk_start, turn.step_count),
+        turn.cube_slot,
         // The query spans no key: its box is the first step's.
         &q.at(&first_step),
         &key,
         &value,
         &visible,
-        steps,
         EA::cast_from(scale),
         slot_out,
         slot_max,
@@ -143,21 +144,22 @@ pub fn hypercube_attention_partial_packed_kernel<EA: Float, E: Float, N: Size>(
         &mask,
         visibility,
     );
-    let steps = visible.steps(
-        &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
-    );
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.region_keys(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
 
     let _ = cube_unstaged_attention_partial_microkernel::<EA, E, N, PackedStepReads, PackedStepReads>(
-        run,
+        run.range(turn.walk_start, turn.step_count),
+        turn.cube_slot,
         // The query spans no key: its box is the first step's.
         &q.at(&first_step),
         &key,
         &value,
         &visible,
-        steps,
         EA::cast_from(scale),
         slot_out,
         slot_max,

@@ -4,7 +4,9 @@ use crate::attention::plane::{
     PlaneFragmentAttention, PlaneFragmentAttentionExpand, PlaneShuffleAttention,
     PlaneShuffleAttentionExpand, StepReads, StepReadsExpand, query_for_planes,
 };
-use crate::attention::{B, DV, G, KV, Q, S, StepBias, VisibleKeys};
+use crate::attention::{
+    B, DV, G, InterleavedStepTurn, KV, KeySpan, Q, S, StepBias, StepRange, StepSplit, VisibleKeys,
+};
 use crate::split_keys_merge::plane::{
     plane_merge_rows_microkernel, plane_merge_rows_partial_microkernel,
     plane_merge_slot_rows_microkernel,
@@ -33,26 +35,17 @@ struct StepRun {
 
 #[cube]
 impl StepRun {
-    /// One cube walking the first `step_count` consecutive steps of its box.
-    fn cube(step_count: usize, #[comptime] region_key_count: usize) -> Self {
-        StepRun {
-            walk_start: 0usize.runtime(),
-            first_step: 0usize.runtime(),
-            step_count,
-            region_key_count,
-            turn_count: 1usize,
-        }
-    }
-
-    /// One cube of `turn_count` cubes taking steps in turns starting at global step `first_step`.
+    /// One cube of `turn_count` cubes taking steps in turns starting at local `walk_start` and
+    /// global step `first_step`.
     fn interleaved(
+        walk_start: usize,
         first_step: usize,
         step_count: usize,
         #[comptime] region_key_count: usize,
         #[comptime] turn_count: usize,
     ) -> Self {
         StepRun {
-            walk_start: 0usize.runtime(),
+            walk_start,
             first_step,
             step_count,
             region_key_count,
@@ -138,14 +131,14 @@ impl<EA: Float, N: Size> CubeSlotPlanes<EA, N> for PlaneShuffleAttention<EA, N> 
 /// output, which sums the planes that split the same rows' keys, and each row's logsumexp written
 /// where the caller asks for it.
 ///
-/// `cube` is the region the cube owns, its walk the stages of keys, of which it takes the first
-/// `steps`, each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are
-/// windowed to it.
+/// `cube` is the region the cube owns, its walk the stages of keys, of which it takes `steps`,
+/// each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are windowed to
+/// it.
 ///
 /// # Assumptions
 ///
 /// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], all units in the cube execute
-/// uniformly, and `steps` does not exceed `cube.walk().total()`.
+/// uniformly, and `steps.first_step + steps.step_count <= cube.walk().total()`.
 ///
 /// # Guarantees
 ///
@@ -164,7 +157,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &StepBias,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: CubeAttentionMicrokernel,
     #[comptime] storage: StageStorage,
@@ -173,7 +166,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     // last lies inside them, and fills unchecked.
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
         || cube.walk().over_run(S),
-        StepRun::cube(steps, microkernel.seq_kv()),
+        StepRun::slice(steps.first_step, steps.step_count, microkernel.seq_kv()),
         out,
         query,
         key,
@@ -196,9 +189,8 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
 /// Each row's logsumexp is written where the caller asks for it, by the plane that writes the row.
 ///
 /// `cube` is the region the cube owns, its walk the steps of keys or the pages of them, of which
-/// it takes the first `steps`; `out`, `logsumexp` and `query` are windowed to it. The query is
-/// read in `E` and the output written in `EO`, the keys and values in what `key` and `value`
-/// read them in.
+/// it takes `steps`; `out`, `logsumexp` and `query` are windowed to it. The query is read in `E`
+/// and the output written in `EO`, the keys and values in what `key` and `value` read them in.
 #[cube]
 pub fn cube_unstaged_attention_microkernel<
     EA: Float,
@@ -215,14 +207,14 @@ pub fn cube_unstaged_attention_microkernel<
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeAttentionMicrokernel,
 ) {
+    let walk = cube.walk().range(steps.first_step, steps.step_count);
     let mut planes = CubeAttentionMicrokernel::unstaged_walk::<EA, E, N, K, L>(
-        &cube.walk(),
-        steps,
+        &walk,
         query,
         key,
         value,
@@ -275,8 +267,8 @@ pub fn cube_unstaged_attention_microkernel<
 /// (`store_plane_partials`): what a cube sharing its box with other cubes runs. Returns the box as
 /// the slots hold it.
 ///
-/// `run` is the cube level's walk, this cube's run of the steps of keys or the pages of them, of
-/// which it takes the first `steps`. `query`, which spans no key, is windowed to the box; `key`
+/// `run` is this cube's walk ranged to the steps of keys or pages it walks, and `cube_slot` is its
+/// dense merge slot in `0..splits`. `query`, which spans no key, is windowed to the box; `key`
 /// and `value` are where each step's lines come from ([`StepReads`]), `value_dim` elements of a
 /// value.
 #[cube]
@@ -288,11 +280,11 @@ pub fn cube_unstaged_attention_partial_microkernel<
     L: StepReads<N>,
 >(
     run: Walk,
+    cube_slot: usize,
     query: &Tile,
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
     scale: EA,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -303,7 +295,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
 ) -> SlotBox {
     let mut planes = CubeAttentionMicrokernel::unstaged_walk::<EA, E, N, K, L>(
         &run,
-        steps,
         query,
         key,
         value,
@@ -313,9 +304,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
         microkernel,
     );
 
-    // The cube's run starts at its step, or page, of the first `splits`: the cubes take them in
-    // turns.
-    let cube_slot = run.region(0).origin(S) / microkernel.region_keys();
     CubeAttentionMicrokernel::store_plane_partials::<EA, N, PlaneShuffleAttention<EA, N>>(
         &mut planes,
         &run,
@@ -342,12 +330,13 @@ pub fn cube_unstaged_attention_partial_microkernel<
 /// # Assumptions
 ///
 /// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], all units in the cube execute
-/// uniformly, `splits > 0`, `out` spans a static [`DV`] dimension, and `steps` does not exceed
-/// `partitioning.walk().total()`.
+/// uniformly, `splits > 0`, `out` spans a static [`DV`] dimension,
+/// `turn.walk_start + turn.step_count <= partitioning.walk().total()`, and
+/// `turn.cube_slot < splits`.
 ///
 /// # Guarantees
 ///
-/// Writes each plane's unnormalized partial into its slot of `slot_out`, `slot_max`, and
+/// Writes each plane's unnormalized partial into `turn.cube_slot` of `slot_out`, `slot_max`, and
 /// `slot_sum`, returning the box's [`SlotBox`].
 ///
 /// # Panics
@@ -362,7 +351,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &StepBias,
-    steps: usize,
+    turn: InterleavedStepTurn,
     scale: EA,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
@@ -371,14 +360,16 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     #[comptime] splits: usize,
     #[comptime] storage: StageStorage,
 ) -> SlotBox {
-    // The cubes take the steps in turns, this one every `splits` from its first. Its steps rise,
-    // and only a box's last are masked, so the ones every row sees whole come first and take no
-    // bias. A step of the walk is a region of the keys, a page of steps where the keys are paged.
     let run = partitioning.walk();
-    let first = run.region(0).origin(S) / microkernel.region_keys();
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
         || partitioning.walk(),
-        StepRun::interleaved(first, steps, microkernel.region_keys(), splits),
+        StepRun::interleaved(
+            turn.walk_start,
+            turn.first_global_step,
+            turn.step_count,
+            microkernel.region_keys(),
+            splits,
+        ),
         out,
         query,
         key,
@@ -389,12 +380,10 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    // The cube's run starts at its step of the first `splits`, the cubes taking them in turns:
-    // that step is its slot.
     CubeAttentionMicrokernel::store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
         &mut planes,
         &run,
-        first,
+        turn.cube_slot,
         slot_out,
         slot_max,
         slot_sum,
@@ -413,18 +402,19 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 /// the last to count merges every holder's slots into the box's output, normalized, with the
 /// logsumexp where asked, then leaves the counter at zero.
 ///
-/// The cube takes `steps` steps of `cube`'s walk from step `first`, and `run` is that run, read
-/// for where the slots lie. `out`, `logsumexp` and `query`, which span no key, are
-/// windowed to `cube`, the box; `key`, `value` and `bias` are read at the walk's regions, each
-/// stage of them held as `storage`. A run of no step leaves an empty partial, which merges to
-/// nothing. No cube waits on another: the merge does not depend on how the device schedules them.
-/// The walk is one, whichever end it takes, so the cube holds its stages once.
+/// The cube takes `steps` of `cube`'s walk, and `run` is that run, read for where the slots lie.
+/// `out`, `logsumexp` and `query`, which span no key, are windowed to `cube`, the box; `key`,
+/// `value` and `bias` are read at the walk's regions, each stage of them held as `storage`. A run
+/// of no step leaves an empty partial, which merges to nothing. No cube waits on another: the
+/// merge does not depend on how the device schedules them. The walk is one, whichever end it
+/// takes, so the cube holds its stages once.
 ///
 /// # Assumptions
 ///
 /// `microkernel.plane` is [`CubeAttentionPlane::Fragment`], all units in the cube execute
 /// uniformly, `holders >= 1`, `holder < holders`, `holders <= splits`, `arrivals[counter]` starts
-/// at `0`, `out` spans a static [`DV`] dimension, and `first + steps <= cube.walk().total()`.
+/// at `0`, `out` spans a static [`DV`] dimension, and
+/// `steps.first_step + steps.step_count <= cube.walk().total()`.
 ///
 /// # Guarantees
 ///
@@ -438,8 +428,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 #[cube]
 pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     cube: &Region,
-    first: usize,
-    steps: usize,
+    steps: StepRange,
     run: &Walk,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
@@ -464,7 +453,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     // Every stage but the box's last lies inside the attended keys, and fills unchecked.
     let mut planes = CubeAttentionMicrokernel::staged_walk::<EA, EV>(
         || cube.walk().over_run(S),
-        StepRun::slice(first, steps, microkernel.seq_kv()),
+        StepRun::slice(steps.first_step, steps.step_count, microkernel.seq_kv()),
         out,
         query,
         key,
@@ -524,7 +513,7 @@ fn open_fragment_planes<EA: Float, EV: Float>(
     )
 }
 
-/// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
+/// Run the pipelined unmasked interior followed by the single-stage masked boundary steps.
 #[cube]
 fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     stages: &mut Stages<OperandPair>,
@@ -536,7 +525,7 @@ fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     bias: &StepBias,
     scale: EA,
 ) {
-    let unmasked = bias.unmasked_steps(
+    let split = bias.split_steps(
         run.first_step,
         run.step_count,
         run.region_key_count,
@@ -544,17 +533,23 @@ fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     );
     walk_pipelined::<EA, EV>(
         stages,
-        unmasked_walk.range(run.walk_start, unmasked),
+        unmasked_walk.range(
+            run.walk_start + split.leading_masked_count,
+            split.unmasked_count,
+        ),
         planes,
         unmasked_bias,
         scale,
     );
-    walk_tail::<EA, EV>(
+    walk_boundary::<EA, EV>(
         stages,
-        tail_walk.range(run.walk_start + unmasked, run.step_count - unmasked),
+        &tail_walk,
+        run.walk_start,
+        &split,
         planes,
         &bias.masked,
         scale,
+        bias.has_leading_mask,
     );
 }
 
@@ -576,17 +571,41 @@ fn walk_pipelined<EA: Float, EV: Float>(
     });
 }
 
-/// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
-/// boundary tail emits a single step body and allocates no second set of prefetch buffers.
+/// Local walk index for the `k`-th masked boundary step across leading and trailing segments.
 #[cube]
-fn walk_tail<EA: Float, EV: Float>(
+fn boundary_step_index(
+    walk_start: usize,
+    split: &StepSplit,
+    k: usize,
+    #[comptime] has_leading_mask: bool,
+) -> usize {
+    if comptime!(has_leading_mask) {
+        select(
+            k < split.leading_masked_count,
+            walk_start + k,
+            walk_start + k + split.unmasked_count,
+        )
+    } else {
+        walk_start + split.unmasked_count + k
+    }
+}
+
+/// Walk the leading and trailing masked boundary steps one stage at a time through [`TAIL_SLOT`],
+/// so the boundary emits a single step body and allocates no second set of prefetch buffers.
+#[cube]
+fn walk_boundary<EA: Float, EV: Float>(
     stages: &mut Stages<OperandPair>,
-    walk: Walk,
+    walk: &Walk,
+    walk_start: usize,
+    split: &StepSplit,
     planes: &mut PlaneFragmentAttention<EA, EV>,
     bias: &Tile,
     scale: EA,
+    #[comptime] has_leading_mask: bool,
 ) {
-    for stage in walk {
+    for k in 0..split.masked_count() {
+        let idx = boundary_step_index(walk_start, split, k, has_leading_mask);
+        let stage = walk.region(idx);
         stages.fill(TAIL_SLOT, &stage);
         stages.slot_mut(TAIL_SLOT).publish();
         stages.consume(TAIL_SLOT, &stage, |key, value| {
@@ -845,10 +864,10 @@ impl CubeAttentionMicrokernel {
         output.write();
     }
 
-    /// A cube's planes over the first `steps` regions of `walk`, its steps or its pages
-    /// ([`Self::over_pages`]), each plane reading its part of every step's keys
-    /// and values where they lie into its rows of one head with the plane shuffle. Returns the
-    /// planes' rows as the walk leaves them, for the level above to end.
+    /// A cube's planes over every region of `walk`, already ranged to its visible steps or pages
+    /// ([`Self::over_pages`]), each plane reading its part of every step's keys and values where
+    /// they lie into its rows of one head with the plane shuffle. Returns the planes' rows as the
+    /// walk leaves them, for the level above to end.
     ///
     /// `query`, which spans no key, is windowed to the cube's box; `key` and `value` are where each
     /// step's lines come from ([`StepReads`]), `value_dim` elements of a value, each row seeing the
@@ -856,7 +875,6 @@ impl CubeAttentionMicrokernel {
     #[allow(clippy::too_many_arguments)]
     fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         walk: &Walk,
-        steps: usize,
         query: &Tile,
         key: &K,
         value: &L,
@@ -880,30 +898,29 @@ impl CubeAttentionMicrokernel {
         };
 
         let first_step = walk.region(0);
-        let seen_by_all = visible.seen_by_all(&first_step);
+        let seen_by_all = visible.seen_by_all(&first_step, microkernel.seq_q());
         let keys = microkernel.seq_kv();
 
         if microkernel.page_steps.is_some() {
             Self::walk_pages::<EA, N, K, L>(
                 &mut planes,
                 walk,
-                steps,
                 key,
                 value,
                 visible,
-                seen_by_all,
+                &seen_by_all,
                 microkernel.seq_q(),
                 keys,
+                microkernel.region_keys(),
             );
         } else {
             Self::walk_reading_ahead::<EA, N, K, L>(
                 &mut planes,
                 walk,
-                steps,
                 key,
                 value,
                 visible,
-                seen_by_all,
+                &seen_by_all,
                 keys,
             );
         }
@@ -911,37 +928,38 @@ impl CubeAttentionMicrokernel {
         planes
     }
 
-    /// Walk `steps` pages of `walk`, cutting each page's keys and values once.
+    /// Walk every page of `walk`, cutting each page's keys and values once.
     #[allow(clippy::too_many_arguments)]
     fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         planes: &mut PlaneShuffleAttention<EA, N>,
         walk: &Walk,
-        steps: usize,
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        seen_by_all: usize,
+        seen_by_all: &KeySpan,
         #[comptime] rows: usize,
         #[comptime] keys: usize,
+        #[comptime] page_keys: usize,
     ) {
-        for p in 0..steps.min(walk.total()) {
+        for p in 0..walk.total() {
             let page = walk.region(p);
-            let (page_keys, page_values) = (key.at(&page), value.at(&page));
+            let (page_keys_tile, page_values) = (key.at(&page), value.at(&page));
             Self::step_page::<EA, N, K, L>(
                 planes,
                 &page,
-                &page_keys,
+                &page_keys_tile,
                 &page_values,
                 visible,
                 seen_by_all,
                 rows,
                 keys,
+                page_keys,
             );
         }
     }
 
     /// Walk all visible steps inside `page`, skipping per-key bounds and visibility checks when the
-    /// entire page lies below `seen_by_all`.
+    /// entire page lies within `seen_by_all`.
     #[allow(clippy::too_many_arguments)]
     fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         planes: &mut PlaneShuffleAttention<EA, N>,
@@ -949,37 +967,46 @@ impl CubeAttentionMicrokernel {
         page_keys: &K,
         page_values: &L,
         visible: &VisibleKeys,
-        seen_by_all: usize,
+        seen_by_all: &KeySpan,
         #[comptime] rows: usize,
         #[comptime] keys: usize,
+        #[comptime] page_key_count: usize,
     ) {
         let in_page = page.walk();
         let page_len = in_page.total() * keys;
+        let has_unmasked = visible.has_unmasked_step_of_key_count(page_key_count);
 
-        if page.origin(S) + page_len <= seen_by_all {
+        if comptime!(has_unmasked) && seen_by_all.contains_range(page.origin(S), page_len) {
             Self::step_in_page::<EA, N, K, L>(
                 planes,
                 &in_page,
                 page_keys,
                 page_values,
                 visible,
-                in_page.total(),
+                StepRange {
+                    first_step: 0usize.runtime(),
+                    step_count: in_page.total(),
+                },
                 false,
             );
         } else {
+            let steps = visible
+                .visible_keys(page, rows)
+                .relative_to(page.origin(S), page_len)
+                .steps_of_position_count(keys);
             Self::step_in_page::<EA, N, K, L>(
                 planes,
                 &in_page,
                 page_keys,
                 page_values,
                 visible,
-                visible.steps(page, rows, keys, 1usize).min(in_page.total()),
+                steps,
                 true,
             );
         }
     }
 
-    /// Execute `count` steps of `in_page` with `checked` bounds/visibility handling.
+    /// Execute `steps` of `in_page` with `checked` bounds/visibility handling.
     #[allow(clippy::too_many_arguments)]
     fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         planes: &mut PlaneShuffleAttention<EA, N>,
@@ -987,10 +1014,10 @@ impl CubeAttentionMicrokernel {
         page_keys: &K,
         page_values: &L,
         visible: &VisibleKeys,
-        count: usize,
+        steps: StepRange,
         #[comptime] checked: bool,
     ) {
-        for i in 0..count {
+        for i in steps.first_step..steps.first_step + steps.step_count {
             Self::step_region::<EA, N, K, L>(
                 planes,
                 &in_page.region(i),
@@ -1002,21 +1029,20 @@ impl CubeAttentionMicrokernel {
         }
     }
 
-    /// `steps` of `walk` run by `planes`, each cut with the page table entry read during the step
-    /// before it, so the table load overlaps that step's compute. Keys and values read one page
-    /// table, so the key's entry serves both.
+    /// Every step of `walk` run by `planes`, each cut with the page table entry read during the
+    /// step before it, so the table load overlaps that step's compute. Keys and values read one
+    /// page table, so the key's entry serves both.
     #[allow(clippy::too_many_arguments)]
     fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         planes: &mut PlaneShuffleAttention<EA, N>,
         walk: &Walk,
-        steps: usize,
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        seen_by_all: usize,
+        seen_by_all: &KeySpan,
         #[comptime] step_keys: usize,
     ) {
-        let count = steps.min(walk.total());
+        let count = walk.total();
         if count > 0 {
             Self::walk_reading_ahead_nonempty::<EA, N, K, L>(
                 planes,
@@ -1040,10 +1066,10 @@ impl CubeAttentionMicrokernel {
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        seen_by_all: usize,
+        seen_by_all: &KeySpan,
         #[comptime] step_keys: usize,
     ) {
-        let last = walk.total() - 1;
+        let last = count - 1;
         let mut entry = Self::plane_page_entry::<N, K>(walk, key, 0);
 
         for i in 0..count {
@@ -1063,7 +1089,7 @@ impl CubeAttentionMicrokernel {
         }
     }
 
-    /// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie below
+    /// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie within
     /// `seen_by_all`.
     #[allow(clippy::too_many_arguments)]
     fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -1072,10 +1098,11 @@ impl CubeAttentionMicrokernel {
         keys: &K,
         values: &L,
         visible: &VisibleKeys,
-        seen_by_all: usize,
+        seen_by_all: &KeySpan,
         #[comptime] step_keys: usize,
     ) {
-        if step.origin(S) + step_keys <= seen_by_all {
+        let has_unmasked = visible.has_unmasked_step_of_key_count(step_keys);
+        if comptime!(has_unmasked) && seen_by_all.contains_range(step.origin(S), step_keys) {
             Self::step_region::<EA, N, K, L>(planes, step, keys, values, visible, false);
         } else {
             Self::step_region::<EA, N, K, L>(planes, step, keys, values, visible, true);

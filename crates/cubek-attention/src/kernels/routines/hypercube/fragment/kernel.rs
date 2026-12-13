@@ -64,14 +64,20 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
         .tile(&partitioning)
         .within(S, 0, visible.attended as usize);
     let o = out.tile_mut(&partitioning);
-    let bias = visible.step_bias::<EA>(&partitioning, &first_step);
-
-    let steps = visible.steps(
+    let bias = visible.step_bias::<EA>(
+        &partitioning,
         &first_step,
         microkernel.cube.seq_q(),
         microkernel.cube.seq_kv(),
-        merge.cubes,
     );
+
+    let turn = visible
+        .key_steps(
+            &first_step,
+            microkernel.cube.seq_q(),
+            microkernel.cube.seq_kv(),
+        )
+        .interleaved_turn(run.position(S), merge.cubes);
 
     // The query and the output span no key: their box is the first step's.
     let _ = cube_staged_attention_partial_microkernel::<EA, EV>(
@@ -81,7 +87,7 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
         &k,
         &v,
         &bias,
-        steps,
+        turn,
         EA::cast_from(scale),
         slot_out,
         slot_max,

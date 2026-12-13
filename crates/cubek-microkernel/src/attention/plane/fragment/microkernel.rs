@@ -1,5 +1,5 @@
 use super::{PlaneFragmentAttentionMicrokernel, QueryHolder, ScoreHolder};
-use crate::attention::{DV, G, Q, S};
+use crate::attention::{DV, G, Q, S, StepRange};
 use crate::matmul::MatmulOperands;
 use crate::matmul::plane::plane_fragment_microkernel;
 use core::marker::PhantomData;
@@ -541,13 +541,13 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
 ) {
-    let walk = rows.walk().range(0, steps);
+    let walk = rows.walk().range(steps.first_step, steps.step_count);
     let decoded = microkernel.decoded_stage();
     let staged = query_for_planes(query, &walk, microkernel, StageStorage::STRIDED);
     if microkernel.query_holder() == QueryHolder::Stage {
