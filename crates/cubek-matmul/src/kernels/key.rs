@@ -740,15 +740,13 @@ impl MatmulKey {
 
         let is_packed = matches!(lhs_in.kind, OperandKind::Quantized(_))
             || matches!(rhs_in.kind, OperandKind::Quantized(_));
-        let has_pairs = lhs_raw.roles == ColumnRoles::Pairs || rhs_raw.roles == ColumnRoles::Pairs;
         let max_k_align = match is_packed {
             true => Self::MAX_PACKED_K_ALIGN_COUNT,
             false => LineAlignment::MAX_LANE_COUNT,
         };
-        let max_n_align = match (is_packed, has_pairs) {
-            (true, _) => Self::MAX_PACKED_N_ALIGN_COUNT,
-            (false, true) => 2 * LineAlignment::MAX_LANE_COUNT,
-            (false, false) => LineAlignment::MAX_LANE_COUNT,
+        let max_n_align = match is_packed {
+            true => Self::MAX_PACKED_N_ALIGN_COUNT,
+            false => LineAlignment::MAX_LANE_COUNT,
         };
 
         let k_count = match k {
