@@ -82,6 +82,10 @@ impl Strategy {
             return tiled::Strategy::Cmma(crate::kernels::CubeStagedMatmulRoutineSettings::DEFAULT)
                 .launch_ref(client, lhs, rhs, out, dtypes);
         }
+        #[cfg(feature = "tiled")]
+        if crate::kernels::metal4_mpp::try_launch_ref(client, &lhs, &rhs, &out, dtypes) {
+            return Ok(());
+        }
         let (first_lhs, first_rhs, first_out) = (lhs.clone(), rhs.clone(), out.clone());
         launch_with_fallback(
             dtypes,
@@ -106,6 +110,9 @@ impl Strategy {
         out: TensorBinding,
         dtypes: &mut MatmulElems,
     ) -> Result<(), MatmulSetupError> {
+        if crate::kernels::metal4_mpp::try_launch_ref(client, &lhs, &rhs, &out, dtypes) {
+            return Ok(());
+        }
         let (first_lhs, first_rhs, first_out) = (lhs.clone(), rhs.clone(), out.clone());
         launch_with_fallback(
             dtypes,

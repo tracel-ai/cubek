@@ -10,6 +10,7 @@
 //! [`MatmulTuneKey`], names a winner by its [`MatmulRoutineSettings`], and hands [`select`] the
 //! plan of the race a product goes to ([`MatmulAutotune`](select::MatmulAutotune)).
 
+pub mod metal4_mpp;
 pub mod plan;
 pub mod select;
 pub mod tensor;

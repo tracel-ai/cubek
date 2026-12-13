@@ -88,3 +88,40 @@ fn auto_sends_a_weight_stored_in_tiles_to_the_tiled_cmma() {
         in_reads: false,
     })]);
 }
+
+/// Verifies `Metal4Mpp` through `Strategy::Auto` on Apple Metal 4 GPUs across `NN`/`NT`/`TN`/`TT`,
+/// non-tile-aligned extents, mixed `BF16`/`F16` -> `F32` outputs, and 3D batch broadcasting.
+/// Skipped on non-Metal or Metal 3 devices.
+#[cfg(feature = "tiled")]
+#[test]
+fn auto_metal4_mpp_matches_the_host_across_layouts_dtypes_and_ranks() {
+    let client = cubecl::test_device().client();
+    if !cubek_matmul::kernels::metal4_mpp::supports_metal4_mpp(&client) {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device does not support Apple Metal 4 MPP".to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let bf16 = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::BF16);
+    let auto = ByStrategy::new(Strategy::Auto, Declines::Never);
+    auto.check([
+        Product::of(bf16).m(77).n(93).k(41),
+        Product::of(bf16).m(77).n(93).k(41).rhs_along_k(),
+        Product::of(bf16).m(77).n(93).k(41).lhs_along_m(),
+        Product::of(bf16)
+            .m(77)
+            .n(93)
+            .k(41)
+            .lhs_along_m()
+            .rhs_along_k(),
+        Product::of(bf16).m(128).n(192).k(96).writing(F32),
+        Product::of(F16).m(128).n(192).k(96).writing(F32),
+        Product::of(F32).m(77).n(93).k(41),
+        Product::of(bf16)
+            .m(64)
+            .n(96)
+            .k(48)
+            .batched(shape![3], shape![1]),
+    ]);
+}
