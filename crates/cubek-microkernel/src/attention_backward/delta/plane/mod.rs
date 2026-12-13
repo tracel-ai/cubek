@@ -1,3 +1,5 @@
 mod base;
+mod settings;
 
-pub use base::{PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings};
+pub use base::PlaneDeltaMicrokernel;
+pub use settings::PlaneDeltaMicrokernelSettings;

@@ -157,14 +157,13 @@ pub fn plane_delta_kernel<EA: Float>(
     out_gradient: &TileTensor<'_>,
     delta: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] microkernel: PlaneDeltaMicrokernel,
     #[define(EA)] _sum: ElemType,
 ) {
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
     let delta = delta.tile_mut(&partitioning);
 
     for plane in &partitioning {
-        microkernel.runtime().delta::<EA>(
+        PlaneDeltaMicrokernel::delta::<EA>(
             &plane,
             &delta.at(&plane),
             &d_o.at(&plane),

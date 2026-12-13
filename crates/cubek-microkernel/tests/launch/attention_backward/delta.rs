@@ -69,7 +69,7 @@ impl PlaneDeltaLaunch {
         let partitioning = Partitioning::new(
             space.clone(),
             self.microkernel
-                .tiling()
+                .tiling(&self.item)
                 .launch_planes(
                     &[Q, G, B, KV],
                     PlaneOrder::new(&[(Q, 1)], CubeOrder::RowMajor),
@@ -96,7 +96,6 @@ impl PlaneDeltaLaunch {
                 bound(out_gradient, element, &[B, KV, G, Q, DV]),
                 bound(delta, sum, &[B, KV, G, Q]),
                 launcher.partitioning_arg(),
-                self.microkernel,
                 sum,
             );
         }
@@ -117,13 +116,12 @@ fn plane_delta_kernel<EA: Float>(
     out_gradient: &TileTensor<'_>,
     delta: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] microkernel: PlaneDeltaMicrokernel,
     #[define(EA)] _sum: ElemType,
 ) {
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
     let delta = delta.tile_mut(&partitioning);
     for plane in &partitioning {
-        microkernel.runtime().delta::<EA>(
+        PlaneDeltaMicrokernel::delta::<EA>(
             &plane,
             &delta.at(&plane),
             &d_o.at(&plane),

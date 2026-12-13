@@ -9,10 +9,10 @@ use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
 use cubek_std::microkernel::OperandSource;
 
-/// What every backward microkernel declines on an item whose head or value dim is empty: each
-/// contracts both.
+/// What every backward microkernel declines on an item with an empty dim it contracts: the
+/// gradients contract the head and the value dim, the dot product the value dim only.
 pub const ATTENTION_BACKWARD_NO_DIMS: Decline = Decline::Unserved {
-    why: "attention's backward microkernels contract a head dim and a value dim of at least one",
+    why: "attention's backward microkernels contract no empty head or value dim",
 };
 
 /// A work item of attention's backward pass as its microkernels see it: the element the inputs
@@ -36,10 +36,17 @@ impl AttentionBackwardWorkItem {
     ///
     /// [`ATTENTION_BACKWARD_NO_DIMS`], where either is zero.
     pub fn dims(&self) -> Result<[NonZeroUsize; 2], Decline> {
-        NonZeroUsize::new(self.head_dim)
-            .zip(NonZeroUsize::new(self.val_dim))
-            .map(|(head, value)| [head, value])
-            .ok_or(ATTENTION_BACKWARD_NO_DIMS)
+        let head = NonZeroUsize::new(self.head_dim).ok_or(ATTENTION_BACKWARD_NO_DIMS)?;
+        Ok([head, self.value_dim()?])
+    }
+
+    /// The value dim.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_BACKWARD_NO_DIMS`], where it is zero.
+    pub fn value_dim(&self) -> Result<NonZeroUsize, Decline> {
+        NonZeroUsize::new(self.val_dim).ok_or(ATTENTION_BACKWARD_NO_DIMS)
     }
 
     /// Bytes of one row of a query and of its output gradient, or of a key and of its value, at
@@ -61,6 +68,10 @@ impl AttentionBackwardWorkItem {
 
     /// The gradient against the probabilities, `out_gradient · valueᵀ`, its rows along `rows` as
     /// the [`score`](Self::score)'s are. Both factors lie contiguous along `DV`, the contraction.
+    ///
+    /// # Assumptions
+    ///
+    /// - `rows` is `Q` or `S`.
     pub fn score_gradient(&self, rows: Dimension) -> MatmulWorkItem {
         self.stored_product(rows, Self::columns_beside(rows), DV)
     }
@@ -160,5 +171,44 @@ impl AttentionBackwardWorkItem {
             reading: MatmulReading::AsStored,
             sources: MatmulOperands::all(OperandSource::Direct),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::FloatKind;
+
+    fn item(head_dim: usize, val_dim: usize) -> AttentionBackwardWorkItem {
+        AttentionBackwardWorkItem {
+            element: ElemType::Float(FloatKind::F16),
+            sum: ElemType::Float(FloatKind::F32),
+            group: 1,
+            head_dim,
+            val_dim,
+        }
+    }
+
+    /// Both dims come back where neither is empty, and either empty one declines on its cause.
+    #[test]
+    fn an_empty_dim_declines() {
+        let dims = item(64, 32).dims().map(|dims| dims.map(NonZeroUsize::get));
+        assert_eq!(dims, Ok([64, 32]));
+        for (head_dim, val_dim) in [(0, 32), (64, 0)] {
+            let dims = item(head_dim, val_dim).dims();
+            assert_eq!(
+                dims,
+                Err(ATTENTION_BACKWARD_NO_DIMS),
+                "{head_dim}x{val_dim}"
+            );
+        }
+    }
+
+    /// The value dim alone declines only where it is empty, whatever the head dim.
+    #[test]
+    fn the_value_dim_declines_only_where_empty() {
+        let value = item(0, 32).value_dim().map(NonZeroUsize::get);
+        assert_eq!(value, Ok(32));
+        assert_eq!(item(64, 0).value_dim(), Err(ATTENTION_BACKWARD_NO_DIMS));
     }
 }

@@ -1,9 +1,10 @@
 use crate::attention::{DV, G, Q};
+use crate::attention_backward::delta::plane::PlaneDeltaMicrokernelSettings;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Region, Tile};
-use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -15,32 +16,22 @@ mod microkernel;
 /// unit's dot product of the output with its gradient along the whole value dim, a line of each
 /// at a time.
 ///
+/// The device code takes nothing of it: [`delta`](Self::delta) is run on any plane's queries, and
+/// only the partitioning around it, which [`tiling`](Self::tiling) states, places them.
+///
+/// # Assumptions
+///
+/// - A function taking a work item reads the one [`candidates`](Microkernel::candidates) built it
+///   for.
+///
 /// # Guarantees
 ///
 /// - [`delta`](Self::delta) writes `delta = Σ_dv out_gradient · out`, summed in `EA`, for every
 ///   query of the plane.
-#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneDeltaMicrokernel {
     /// Queries a plane owns: its units, one a query.
-    #[cube(comptime)]
     queries: NonZeroUsize,
-    /// The value dim a row of the output spans.
-    #[cube(comptime)]
-    val_dim: NonZeroUsize,
-}
-
-/// The plane dot product's settings: it has no knob, its queries being the device's plane width.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneDeltaMicrokernelSettings;
-
-impl PlaneDeltaMicrokernelSettings {
-    pub const DEFAULT: Self = Self;
-}
-
-impl core::fmt::Display for PlaneDeltaMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "queries=plane")
-    }
 }
 
 #[cube]
@@ -53,16 +44,16 @@ impl PlaneDeltaMicrokernel {
     ///
     /// - `plane` is one plane's region of a partitioning holding [`tiling`](Self::tiling) below
     ///   its planes, and every tile is windowed to it.
-    pub fn delta<EA: Float>(&self, plane: &Region, delta: &Tile, out_gradient: &Tile, out: &Tile) {
+    pub fn delta<EA: Float>(plane: &Region, delta: &Tile, out_gradient: &Tile, out: &Tile) {
         microkernel::plane_delta::<EA>(plane, delta, out_gradient, out)
     }
 }
 
 impl PlaneDeltaMicrokernel {
     /// The levels inside one plane's queries, which a routine states the rest of the partitioning
-    /// around: its queries of one head, one a unit, each over the whole value dim.
-    pub fn tiling(&self) -> Levels {
-        tiling(self.queries, self.val_dim)
+    /// around: its queries of one head, one a unit, each over the whole value dim of `item`.
+    pub fn tiling(&self, item: &AttentionBackwardWorkItem) -> Levels {
+        tiling(self, item)
     }
 
     /// Queries one plane owns, one a unit: the device's plane width.
@@ -92,21 +83,19 @@ impl Microkernel for PlaneDeltaMicrokernel {
         vec![Self::Settings::DEFAULT]
     }
 
-    /// One, a query a unit of the device's plane, at the item's value dim; none on a device that
-    /// commits to no plane width. An item with no value dim has nothing to sum.
+    /// An item with a value dim: the dot product contracts it, and reads no head dim.
+    fn admits(item: &AttentionBackwardWorkItem) -> Result<(), Decline> {
+        item.value_dim().map(drop)
+    }
+
+    /// One, a query a unit of the device's plane; none on a device that commits to no plane
+    /// width.
     fn candidates(
         hw: &Hardware,
-        item: &AttentionBackwardWorkItem,
+        _item: &AttentionBackwardWorkItem,
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let queries = hw
-            .plane_dim()
-            .ok()
-            .and_then(|width| NonZeroUsize::new(width as usize));
-        queries
-            .zip(NonZeroUsize::new(item.val_dim))
-            .map(|(queries, val_dim)| Self { queries, val_dim })
-            .into_iter()
+        queries(hw).map(|queries| Self { queries }).into_iter()
     }
 
     /// The output and its gradient are read a line of each at a time, so they share a width; the
@@ -141,14 +130,23 @@ impl Microkernel for PlaneDeltaMicrokernel {
 /// 32-bit registers a unit holds: its query's sum, and a value of the output and of its gradient.
 const DELTA_REGISTERS: u32 = 3;
 
-/// A plane's `queries` queries of one head, one a unit, each over a value dim of `val_dim`.
-fn tiling(queries: NonZeroUsize, val_dim: NonZeroUsize) -> Levels {
-    Levels::leaf(&[(Q, 1), (G, 1), (DV, val_dim.get())]).units(&[(Q, queries.get())])
+/// [`PlaneDeltaMicrokernel::tiling`]: the plane's queries of one head, one a unit, each over the
+/// item's value dim.
+fn tiling(plane: &PlaneDeltaMicrokernel, item: &AttentionBackwardWorkItem) -> Levels {
+    Levels::leaf(&[(Q, 1), (G, 1), (DV, item.val_dim)]).units(&[(Q, plane.queries.get())])
+}
+
+/// The device's plane width, one query a unit; `None` where it commits to none.
+fn queries(hw: &Hardware) -> Option<NonZeroUsize> {
+    hw.plane_dim()
+        .ok()
+        .and_then(|width| NonZeroUsize::new(width as usize))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention_backward::ATTENTION_BACKWARD_NO_DIMS;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
 
@@ -171,7 +169,30 @@ mod tests {
             &PlaneDeltaMicrokernelSettings::DEFAULT,
         )
         .expect("a device of 64-wide planes runs the plane dot product");
-        assert_eq!(plane.queries.get(), 64);
+        assert_eq!(plane.seq_q(), 64);
+    }
+
+    /// An item with no value dim declines on its cause, and one with no head dim runs: the dot
+    /// product contracts the value dim only.
+    #[test]
+    fn an_empty_value_dim_declines_and_an_empty_head_dim_runs() {
+        let (hw, settings) = (
+            devices::cdna_wave64(),
+            PlaneDeltaMicrokernelSettings::DEFAULT,
+        );
+        let no_values = AttentionBackwardWorkItem {
+            val_dim: 0,
+            ..item()
+        };
+        let no_heads = AttentionBackwardWorkItem {
+            head_dim: 0,
+            ..item()
+        };
+        assert_eq!(
+            PlaneDeltaMicrokernel::best(&hw, &no_values, &settings),
+            Err(ATTENTION_BACKWARD_NO_DIMS)
+        );
+        assert!(PlaneDeltaMicrokernel::best(&hw, &no_heads, &settings).is_ok());
     }
 
     /// A device that commits to no plane width, or offers no plane operations, runs none.
