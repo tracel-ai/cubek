@@ -87,7 +87,8 @@ impl PoolLaunch {
 
 /// Every cube walking its channels, a block at a time.
 ///
-/// - `input`: the NHWC input, gathered over every output position's window, masked past its edge.
+/// - `input`: the NHWC input, gathered over every output position's window, every tap past its
+///   edge masked.
 /// - `output`: the NHWC output, one cell per output position and channel.
 /// - `partitioning`: the cubes, the planes' rows and the units' cells and channel runs.
 /// - `microkernel`: what each block of a cube's walk runs.

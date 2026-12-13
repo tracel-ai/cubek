@@ -69,6 +69,7 @@ fn a_cube_max_pools_every_window_like_the_host() {
                     walks,
                     widest,
                     lowest: -15.0,
+                    nan_tap: None,
                 })
             })
         })
@@ -77,7 +78,8 @@ fn a_cube_max_pools_every_window_like_the_host() {
 }
 
 /// A padded tap never wins a window: every tap of the input is negative, so a padded one read as
-/// zero would, at the edges of windows that overlap padding on one side and on both.
+/// zero would, at the edges of windows that overlap padding on one side and on both. A window
+/// padded through holds `-inf`, and a NaN tap, on the input's corner, wins every window it is in.
 #[test]
 fn a_padded_tap_never_wins_a_window() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -110,19 +112,36 @@ fn a_padded_tap_never_wins_a_window() {
                 padding: 2,
             },
         ],
+        [
+            WindowDimension {
+                taps: 1,
+                stride: 1,
+                dilation: 1,
+                padding: 1,
+            },
+            WindowDimension {
+                taps: 2,
+                stride: 1,
+                dilation: 1,
+                padding: 1,
+            },
+        ],
     ];
     let cases: Vec<_> = [F16, F32]
         .into_iter()
         .flat_map(|element| {
             windows.into_iter().flat_map(move |windows| {
-                [(1, 1, 1), (4, 3, 4)].map(|(channel_block, walks, widest)| PoolCase {
-                    element,
-                    windows,
-                    input: [9, 7],
-                    channel_block,
-                    walks,
-                    widest,
-                    lowest: -32.0,
+                [None, Some(0)].into_iter().flat_map(move |nan_tap| {
+                    [(1, 1, 1), (4, 3, 4)].map(|(channel_block, walks, widest)| PoolCase {
+                        element,
+                        windows,
+                        input: [9, 7],
+                        channel_block,
+                        walks,
+                        widest,
+                        lowest: -32.0,
+                        nan_tap,
+                    })
                 })
             })
         })

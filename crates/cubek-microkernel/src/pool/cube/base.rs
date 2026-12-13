@@ -25,7 +25,7 @@ impl CubeMaxPoolMicrokernel {
     /// - `block` is a block of a cube's walk whose levels below it are a plane's rows and a unit's
     ///   cells, and `output` and `input` are tiles at `block`, `input` spanning the tap dimensions
     ///   `output` omits.
-    /// - `input` is masked past its edge and stores its values unpacked.
+    /// - Every tap past `input`'s edge is masked, and `input` stores its values unpacked.
     /// - The operands are bound at a width [`vectorize`](Microkernel::vectorize) admits for the
     ///   box the launch's cubes cover.
     ///
@@ -34,7 +34,8 @@ impl CubeMaxPoolMicrokernel {
     /// - Each unit writes every output cell of its own and reads only its own windows: no two
     ///   units touch one cell of `output`, and it issues no barrier.
     /// - Every output cell holds the largest tap of its window that lies inside the input,
-    ///   whatever it held: a NaN tap wins, and a window with no tap inside holds `-inf`.
+    ///   whatever it held: a NaN tap wins, and a window with no tap inside holds the element's
+    ///   lowest value (`-inf` for a float).
     ///
     /// # Panics
     ///

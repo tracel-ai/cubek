@@ -13,23 +13,27 @@ use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestIn
 pub const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A max pool on the host: its NHWC input, distinct eighths from `lowest` up, exact in `f16` so
-/// every window has one largest tap, and what it writes.
+/// A max pool on the host: its NHWC input, distinct eighths from the case's lowest value up, exact
+/// in `f16` so every window has one largest tap, NaN where the case says, and what it writes.
 struct HostPool {
     input: Vec<f32>,
     launch: PoolLaunch,
 }
 
 impl HostPool {
-    fn new(launch: PoolLaunch, lowest: f32) -> Self {
+    fn new(launch: PoolLaunch, case: &PoolCase) -> Self {
         let [h, w] = launch.windowed.input;
-        let input = (0..h * w * launch.windowed.channels)
-            .map(|i| ((i * 97) % 251) as f32 / 8.0 + lowest)
+        let mut input: Vec<f32> = (0..h * w * launch.windowed.channels)
+            .map(|i| ((i * 97) % 251) as f32 / 8.0 + case.lowest)
             .collect();
+        if let Some(at) = case.nan_tap {
+            input[at] = f32::NAN;
+        }
         Self { input, launch }
     }
 
-    /// Every output cell's largest tap inside the input, `[1, oh, ow, c]`.
+    /// Every output cell's largest tap inside the input, `[1, oh, ow, c]`: NaN where a tap is,
+    /// `-inf` where no tap lies inside.
     fn out(&self) -> HostData {
         let launch = &self.launch.windowed;
         let ([h, w], c) = (launch.input, launch.channels);
@@ -51,7 +55,11 @@ impl HostPool {
                     });
                     out.push(
                         taps.map(|(ih, iw)| self.input[(ih * w + iw) * c + channel])
-                            .fold(f32::NEG_INFINITY, f32::max),
+                            .fold(f32::NEG_INFINITY, |max, tap| match max.is_nan() {
+                                true => max,
+                                false if tap.is_nan() => tap,
+                                false => max.max(tap),
+                            }),
                     );
                 }
             }
@@ -79,6 +87,8 @@ pub struct PoolCase {
     /// The input's lowest value: it spans 31.25 from there, so a value of -32 or less makes every
     /// tap negative.
     pub lowest: f32,
+    /// The index in the NHWC input of a tap made NaN, if any.
+    pub nan_tap: Option<usize>,
 }
 
 impl Pool {
@@ -106,7 +116,7 @@ impl ScopeChecker for Pool {
         let windowed = launch.windowed;
         let ([h, w], c) = (windowed.input, windowed.channels);
         let [out_h, out_w] = windowed.outputs();
-        let host = HostPool::new(launch, case.lowest);
+        let host = HostPool::new(launch, case);
         let input = TestInput::builder(client.clone(), shape![1, h, w, c])
             .dtype(case.element)
             .custom(host.input)
@@ -132,7 +142,7 @@ impl ScopeChecker for Pool {
         let launch = self
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        vec![HostPool::new(launch, case.lowest).out()]
+        vec![HostPool::new(launch, case).out()]
     }
 
     /// A max picks one of its taps: exact.
