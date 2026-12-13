@@ -268,8 +268,10 @@ impl AttentionPartitioning {
 
     /// Runs of the keys that share one box's rows, each leaving its partial in a slot of its own:
     /// the cubes sharing every box, or, where the cubes share the line of every box's steps, as
-    /// many as can end inside one box. A run holds at least `line_boxes / cubes` boxes' steps, so
-    /// at most `cubes / line_boxes` runs fit inside one box, and one more ends in it.
+    /// many as can end inside one box, rounded up to a power of two so problems of nearby sizes
+    /// compile one kernel. A run holds at least `line_boxes / cubes` boxes' steps, so at most
+    /// `cubes / line_boxes` runs fit inside one box, and one more ends in it; a slot past the runs
+    /// a box holds is written and read by none.
     pub fn split_count(&self) -> usize {
         self.split_count
     }
@@ -322,7 +324,7 @@ impl AttentionPartitioning {
             KeyCubes::Line(cubes) => (
                 Self::ONE_CUBE_A_BOX,
                 cubes.get(),
-                cubes.get().div_ceil(line_boxes) + 1,
+                (cubes.get().div_ceil(line_boxes) + 1).next_power_of_two(),
             ),
         };
         let kernel = Partitioning::new(
@@ -377,5 +379,42 @@ impl AttentionPartitioning {
             (level.coverage() == Coverage::Walk && level.tile(S).is_some()).then_some(tile)
         });
         walks.nth(outer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::AttentionRoutineProblem;
+    use cubecl::ir::{ElemType, FloatKind};
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    /// 132 cubes sharing the line of a decode step's boxes, of eight queries and one head each:
+    /// one batch's 32 boxes, 4096 keys apiece, and 200 batches' 6400.
+    fn shared(batch: usize) -> AttentionPartitioning {
+        let problem = AttentionRoutineProblem::dense((batch, 32, 8), (1, 4096), (128, 128), F16);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        AttentionPartitioning::shared(problem.space(), step, NonZeroUsize::new(132).unwrap())
+    }
+
+    /// Where the cubes outnumber the boxes, the runs that can end in one box, `132 / 32` and one
+    /// more, round up to a power of two, past them and within twice the cubes.
+    #[test]
+    fn the_slots_of_a_few_boxes_round_up_to_a_power_of_two() {
+        let partitioning = shared(1);
+
+        let slots = partitioning.split_count();
+        assert!(slots.is_power_of_two(), "{slots}");
+        assert!(
+            (132usize.div_ceil(32) + 1..=2 * 132).contains(&slots),
+            "{slots}"
+        );
+    }
+
+    /// Where the boxes outnumber the cubes, a box holds at most two runs' parts: two slots.
+    #[test]
+    fn the_slots_of_more_boxes_than_cubes_are_two() {
+        assert_eq!(shared(200).split_count(), 2);
     }
 }

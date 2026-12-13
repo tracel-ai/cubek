@@ -35,9 +35,10 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 ///
 /// # Guarantees
 ///
-/// The slots a row holds, which its kernel compiles, are the runs that can share a box
-/// ([`AttentionPartitioning::split_count`]): at most one more than the grid's cubes, the device's
-/// workers times the setting's count, whatever the problem.
+/// The slots a row holds, which its kernel compiles, are the runs that can share a box rounded up
+/// to a power of two ([`AttentionPartitioning::split_count`]): at most twice the grid's cubes, the
+/// device's workers times the setting's count, whatever the problem. A slot past the runs sharing
+/// its box is neither written nor read: the last arrival merges only its box's runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HypercubeStreamFragmentAttentionRoutine;
 
