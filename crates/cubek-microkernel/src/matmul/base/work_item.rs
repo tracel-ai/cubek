@@ -116,15 +116,6 @@ impl MatmulBlocks {
         Some(Self { packings, ..*self })
     }
 
-    /// The dimension an input's matrix lies across: its rows' dimension, `M` for the lhs and `N`
-    /// for the rhs.
-    fn across(input: MatmulOperand) -> Dimension {
-        match input {
-            MatmulOperand::Lhs => M,
-            _ => N,
-        }
-    }
-
     /// What one read of `operand` and of its scales brings: a float one's a value, no scales.
     pub fn operand(&self, operand: MatmulOperand) -> Operand {
         self.packings
@@ -180,6 +171,17 @@ impl MatmulBlocks {
             dims.push((inside, inside_count, dim_step));
         }
         dims
+    }
+}
+
+impl MatmulBlocks {
+    /// The dimension an input's matrix lies across: its rows' dimension, `M` for the lhs and `N`
+    /// for the rhs.
+    fn across(input: MatmulOperand) -> Dimension {
+        match input {
+            MatmulOperand::Lhs => M,
+            _ => N,
+        }
     }
 }
 

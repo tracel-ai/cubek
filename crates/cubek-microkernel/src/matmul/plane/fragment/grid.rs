@@ -60,7 +60,9 @@ impl PlaneFragmentGrid {
             self.along_n.get() * n * calls_n,
         ])
     }
+}
 
+impl PlaneFragmentGrid {
     /// The device's matrix unit for `item`'s elements and the calls of it every load fills whole,
     /// along the caller's dimensions: its edges exchanged where this grid lays the instruction's
     /// rows along `n`, its `k` dividing `block` where one is given.

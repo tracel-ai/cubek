@@ -73,10 +73,6 @@ impl core::fmt::Display for UnitRegistersMatmulMicrokernelSettings {
 }
 
 impl UnitRegistersMatmulMicrokernel {
-    /// The most rows a block holds where it holds every row whole: the plane shuffle's, so the
-    /// few-rows autotune's row bound is one number for both.
-    const MAX_WHOLE_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
-
     /// What a work item holding no rows, or more than a block holds whole, is declined with.
     pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the unit microkernel holds from one to `PlaneShuffleMatmulMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs",
@@ -149,6 +145,10 @@ impl UnitRegistersMatmulMicrokernel {
 }
 
 impl UnitRegistersMatmulMicrokernel {
+    /// The most rows a block holds where it holds every row whole: the plane shuffle's, so the
+    /// few-rows autotune's row bound is one number for both.
+    const MAX_WHOLE_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
+
     /// The extent along `dim` of one step of the block.
     fn extent(&self, dim: MatmulDim) -> usize {
         let [rows, columns, depth] = self.extents();

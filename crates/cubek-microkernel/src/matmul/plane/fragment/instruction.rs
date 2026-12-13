@@ -39,14 +39,6 @@ pub enum PlaneFragmentInstruction {
 }
 
 impl PlaneFragmentInstruction {
-    /// Planes in the group that issues one plane group MMA together
-    /// ([`ComputeScope::MMA_PLANE_GROUP`]).
-    fn plane_group_planes() -> usize {
-        ComputeScope::MMA_PLANE_GROUP
-            .planes()
-            .expect("a plane group spans whole planes")
-    }
-
     /// Units in each plane of the group that issues a plane group MMA: the only plane width its
     /// MMA runs at.
     pub fn plane_group_plane_units() -> usize {
@@ -258,6 +250,16 @@ impl PlaneFragmentInstruction {
             shape: instruction.shape,
             operands: MmaOperands::BlockScaled(instruction.form),
         }
+    }
+}
+
+impl PlaneFragmentInstruction {
+    /// Planes in the group that issues one plane group MMA together
+    /// ([`ComputeScope::MMA_PLANE_GROUP`]).
+    fn plane_group_planes() -> usize {
+        ComputeScope::MMA_PLANE_GROUP
+            .planes()
+            .expect("a plane group spans whole planes")
     }
 }
 

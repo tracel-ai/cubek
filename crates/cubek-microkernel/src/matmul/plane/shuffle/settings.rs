@@ -220,7 +220,9 @@ impl PlaneShuffleKSplit {
             .find(|units| plane_width.is_multiple_of(*units))
             .unwrap_or(1)
     }
+}
 
+impl PlaneShuffleKSplit {
     /// Steps down `K` one `run` of `item`'s float rhs holds, a step `depth` reads deep, over the
     /// window a plane `plane_width` units wide reads: one where the rhs runs across `K`.
     fn steps_down_k(

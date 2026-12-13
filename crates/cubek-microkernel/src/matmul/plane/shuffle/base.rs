@@ -152,6 +152,88 @@ impl PlaneShuffleMatmulMicrokernel {
         why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs",
     };
 
+    /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
+    /// where the rhs runs along `N`, or a packed rhs's steps of them.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// Rows of the lhs one unit holds, each against every column it reads.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Groups of units the plane holds beside each other along `N`, each reading its own run of
+    /// columns.
+    pub fn groups_along_n(&self) -> usize {
+        self.groups_along_n
+    }
+
+    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
+    /// `K`.
+    pub fn units_along_k(&self) -> usize {
+        self.units_along_k
+    }
+
+    /// The plane width this kernel is compiled for, which its launch must match: the units add
+    /// their partials across exactly this many lanes.
+    pub fn plane_width(&self) -> usize {
+        self.groups_along_n * self.units_along_m * self.units_along_k
+    }
+
+    /// The dimension a unit's columns land on, and how many of it a unit holds: the one of the
+    /// dimensions a packed rhs's blocks split `N` into.
+    pub fn column_cut(&self) -> (Dimension, usize) {
+        let Some(blocks) = &self.blocks else {
+            return (self.dimensions.n, self.columns());
+        };
+        let [cut] = blocks
+            .space
+            .operand(MatmulOperand::Rhs)
+            .cut(N, blocks.space.n, blocks.columns)[..]
+        else {
+            unreachable!("candidates hold the columns to one split dimension");
+        };
+        cut
+    }
+
+    /// The extent along `dim` of one unit's step: the leaf of its statement's
+    /// [`tiling`](crate::matmul::MatmulStatement::tiling).
+    pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
+        match dim {
+            MatmulDim::M => self.rows,
+            MatmulDim::N => self.columns(),
+            MatmulDim::K => self.depth(),
+        }
+    }
+
+    /// 32-bit registers one unit keeps: its accumulator, summed in `item.sum`, and one step's
+    /// block of the lhs and the rhs, a packed rhs's a word a column. The compiler adds
+    /// addressing and loop state on top.
+    pub fn registers_per_unit(&self, item: &MatmulWorkItem) -> u32 {
+        let [rows, columns] = [self.rows, self.columns()];
+        let (lhs, rhs) = match &self.blocks {
+            None => (
+                rows * self.depth(),
+                columns * self.depth() * item.elements.rhs.size(),
+            ),
+            Some(blocks) => (
+                rows * blocks.space.operand(MatmulOperand::Rhs).read(K),
+                columns * WORD_BYTES,
+            ),
+        };
+        let bytes =
+            self.accumulator_scalars() * item.sum.size() + lhs * item.elements.lhs.size() + rhs;
+        bytes.div_ceil(4) as u32
+    }
+
+    /// The software matmul a plane's sum opens as: all of one unit's accumulator.
+    pub fn software_matmul(&self) -> SoftwareMatmul {
+        SoftwareMatmul::with_register_budget(self.accumulator_scalars())
+    }
+}
+
+impl PlaneShuffleMatmulMicrokernel {
     /// Why settings reading in stored tiles or by block serve nothing on a device: they read a
     /// packed rhs alone, and against one need what [`DECLINE`](Microkernel::DECLINE) names.
     const PACKED_SETTINGS_DECLINE: &'static str = "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n";
@@ -216,33 +298,10 @@ impl PlaneShuffleMatmulMicrokernel {
         }
     }
 
-    /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
-    /// where the rhs runs along `N`, or a packed rhs's steps of them.
-    pub fn columns(&self) -> usize {
-        self.columns
-    }
-
     /// Elements of `K` one unit reads a step: its block's depth, each a vector where the rhs
     /// runs along `K`, or a packed rhs's step of it.
     pub(crate) fn depth(&self) -> usize {
         self.depth
-    }
-
-    /// Rows of the lhs one unit holds, each against every column it reads.
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    /// Groups of units the plane holds beside each other along `N`, each reading its own run of
-    /// columns.
-    pub fn groups_along_n(&self) -> usize {
-        self.groups_along_n
-    }
-
-    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
-    /// `K`.
-    pub fn units_along_k(&self) -> usize {
-        self.units_along_k
     }
 
     /// The turns the plane's units take through a packed rhs's `K`, a word of scale blocks a
@@ -253,12 +312,6 @@ impl PlaneShuffleMatmulMicrokernel {
         space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
         let [(_, blocks), _] = space.operand(MatmulOperand::Rhs).dimensions(K, space.k);
         Some(blocks / (space.operand(MatmulOperand::Rhs).scales_per_word() * self.units_along_k))
-    }
-
-    /// The plane width this kernel is compiled for, which its launch must match: the units add
-    /// their partials across exactly this many lanes.
-    pub fn plane_width(&self) -> usize {
-        self.groups_along_n * self.units_along_m * self.units_along_k
     }
 
     /// What one step of the plane covers where its units take `K` in turns: one unit's step, and
@@ -385,22 +438,6 @@ impl PlaneShuffleMatmulMicrokernel {
             })
     }
 
-    /// The dimension a unit's columns land on, and how many of it a unit holds: the one of the
-    /// dimensions a packed rhs's blocks split `N` into.
-    pub fn column_cut(&self) -> (Dimension, usize) {
-        let Some(blocks) = &self.blocks else {
-            return (self.dimensions.n, self.columns());
-        };
-        let [cut] = blocks
-            .space
-            .operand(MatmulOperand::Rhs)
-            .cut(N, blocks.space.n, blocks.columns)[..]
-        else {
-            unreachable!("candidates hold the columns to one split dimension");
-        };
-        cut
-    }
-
     /// The cut of `M` a unit's rows land on in a packed rhs's space, where units along `M`
     /// split them.
     fn row_cut(&self) -> Option<(Dimension, usize)> {
@@ -460,44 +497,19 @@ impl PlaneShuffleMatmulMicrokernel {
             .collect()
     }
 
-    /// The extent along `dim` of one unit's step: the leaf of its statement's
-    /// [`tiling`](crate::matmul::MatmulStatement::tiling).
-    pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
-        match dim {
-            MatmulDim::M => self.rows,
-            MatmulDim::N => self.columns(),
-            MatmulDim::K => self.depth(),
-        }
-    }
-
-    /// 32-bit registers one unit keeps: its accumulator, summed in `item.sum`, and one step's
-    /// block of the lhs and the rhs, a packed rhs's a word a column. The compiler adds
-    /// addressing and loop state on top.
-    pub fn registers_per_unit(&self, item: &MatmulWorkItem) -> u32 {
-        let [rows, columns] = [self.rows, self.columns()];
-        let (lhs, rhs) = match &self.blocks {
-            None => (
-                rows * self.depth(),
-                columns * self.depth() * item.elements.rhs.size(),
-            ),
-            Some(blocks) => (
-                rows * blocks.space.operand(MatmulOperand::Rhs).read(K),
-                columns * WORD_BYTES,
-            ),
-        };
-        let bytes =
-            self.accumulator_scalars() * item.sum.size() + lhs * item.elements.lhs.size() + rhs;
-        bytes.div_ceil(4) as u32
-    }
-
     /// Scalars one unit's accumulator holds: a cell per row and column.
     fn accumulator_scalars(&self) -> usize {
         self.rows * self.columns * self.cell
     }
 
-    /// The software matmul a plane's sum opens as: all of one unit's accumulator.
-    pub fn software_matmul(&self) -> SoftwareMatmul {
-        SoftwareMatmul::with_register_budget(self.accumulator_scalars())
+    /// The rhs's scale blocks and the step a unit moves in, where it is packed.
+    pub(crate) fn blocks(&self) -> Option<PlaneShuffleBlocks> {
+        self.blocks
+    }
+
+    /// The caller's dimensions its levels are stated along.
+    pub(crate) fn dimensions(&self) -> MatmulDimensions {
+        self.dimensions
     }
 }
 
@@ -518,18 +530,6 @@ impl core::fmt::Display for PlaneShuffleMatmulMicrokernel {
             self.units_along_k,
             self.groups_along_n
         )
-    }
-}
-
-impl PlaneShuffleMatmulMicrokernel {
-    /// The rhs's scale blocks and the step a unit moves in, where it is packed.
-    pub(crate) fn blocks(&self) -> Option<PlaneShuffleBlocks> {
-        self.blocks
-    }
-
-    /// The caller's dimensions its levels are stated along.
-    pub(crate) fn dimensions(&self) -> MatmulDimensions {
-        self.dimensions
     }
 }
 

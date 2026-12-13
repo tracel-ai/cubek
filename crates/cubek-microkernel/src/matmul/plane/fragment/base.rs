@@ -71,6 +71,33 @@ pub struct PlaneFragmentMatmulMicrokernel {
     unit: PlaneUnit,
 }
 
+/// What one count of a [`PlaneFragmentMatmulMicrokernel`]'s grid stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PlaneUnit {
+    /// The device's matrix unit for the product's elements, `m × n × k` along the caller's
+    /// dimensions, and the calls of it every load fills whole along each ([`BaseRegion`](cubecl::tile::BaseRegion)): the
+    /// plane states its tile as a grid of them, each one unit deep, and the tile cuts it into the
+    /// calls of the instruction it picks.
+    Matrix { unit: [usize; 3], calls: [usize; 3] },
+    /// Elements: the plane states its tile as it is, `m × n × k` along the caller's dimensions, a
+    /// problem's extents included, and the tile cuts it into the calls of the instruction it picks
+    /// and walks its `k` in their steps. Its settings' counts are not read.
+    Elements { tile: [usize; 3] },
+    /// Its instruction: the plane states its fragments, a grid of the instruction's calls.
+    Instruction,
+}
+
+/// How the tiles a [`PlaneFragmentMatmulMicrokernel`] reads state `K`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaneFragmentKStatement {
+    /// Along the caller's `K` dimension: a float operand's, or a packed rhs read straight from
+    /// memory.
+    Caller,
+    /// In a packed rhs's blocks, `KB` beside `KI`: what the block-scaled instruction reads, and a
+    /// stage holding the rhs as it is stored.
+    Blocks,
+}
+
 #[cube]
 impl PlaneFragmentMatmulMicrokernel {
     /// One stage of one plane's tile: `a · b` added into `sum` through the instruction the sum was
@@ -169,50 +196,320 @@ impl PlaneFragmentMatmulMicrokernel {
         .planes(planes)
         .build()
     }
-}
 
-/// What one count of a [`PlaneFragmentMatmulMicrokernel`]'s grid stands for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PlaneUnit {
-    /// The device's matrix unit for the product's elements, `m × n × k` along the caller's
-    /// dimensions, and the calls of it every load fills whole along each ([`BaseRegion`](cubecl::tile::BaseRegion)): the
-    /// plane states its tile as a grid of them, each one unit deep, and the tile cuts it into the
-    /// calls of the instruction it picks.
-    Matrix { unit: [usize; 3], calls: [usize; 3] },
-    /// Elements: the plane states its tile as it is, `m × n × k` along the caller's dimensions, a
-    /// problem's extents included, and the tile cuts it into the calls of the instruction it picks
-    /// and walks its `k` in their steps. Its settings' counts are not read.
-    Elements { tile: [usize; 3] },
-    /// Its instruction: the plane states its fragments, a grid of the instruction's calls.
-    Instruction,
-}
-
-/// How the tiles a [`PlaneFragmentMatmulMicrokernel`] reads state `K`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlaneFragmentKStatement {
-    /// Along the caller's `K` dimension: a float operand's, or a packed rhs read straight from
-    /// memory.
-    Caller,
-    /// In a packed rhs's blocks, `KB` beside `KI`: what the block-scaled instruction reads, and a
-    /// stage holding the rhs as it is stored.
-    Blocks,
-}
-
-impl PlaneFragmentMatmulMicrokernel {
     /// The most rows a plane holds against a packed rhs: one fragment's, the decoding
     /// instruction's `m`, every row held whole.
     pub const MAX_PACKED_ROWS: usize = 16;
-
-    /// The values of `K` a fragment's lane run looks one scale up for: NVFP4's block. A packed
-    /// rhs's fragments decode under scale blocks a whole number of them long, NVFP4's sixteen
-    /// values or MXFP4's thirty-two.
-    const DECODED_BLOCK: usize = 16;
 
     /// What a packed item holding none or more than [`MAX_PACKED_ROWS`](Self::MAX_PACKED_ROWS)
     /// rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the plane fragment holds from one to `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROWS` rows whole against a packed rhs, the rows of one fragment, or rows a stage tiles",
     };
+
+    /// Whether `hw` runs a plane against a packed rhs for any lhs: for one of the
+    /// 16-bit floats, summed in `f32`.
+    pub fn decodes_on(hw: &Hardware) -> bool {
+        let f32 = ElemType::Float(FloatKind::F32);
+        [FloatKind::F16, FloatKind::BF16]
+            .into_iter()
+            .any(|kind| Self::decodes(hw, ElemType::Float(kind), f32))
+    }
+
+    /// The matrix unit `hw` offers a product of `lhs` by `rhs` summed in `sum`: the first of the
+    /// Steps the device allows a plane ([`ProductStep::sizes`]), the one that contracts the most,
+    /// the squarest among those that contract as much. A float plane's settings count their tile's
+    /// shape in it: `8 × 8 × 8` on an M2, `16 × 16 × 16` for `f16` on NVIDIA and `16 × 16 × 8` for
+    /// its tf32. `None` where the device offers none.
+    pub fn matrix_unit(
+        hw: &Hardware,
+        lhs: ElemType,
+        rhs: ElemType,
+        sum: ElemType,
+    ) -> Option<[usize; 3]> {
+        PlaneFragmentGrid::matrix_unit(hw, lhs, rhs, sum, None)
+    }
+
+    /// A plane holding `step`'s tile of `item`, `m × n × k` in elements along the caller's
+    /// dimensions ([`PlaneUnit::Elements`]), its sum drained into an output
+    /// ([`Instruction::for_accumulator`]), `step` stating the sources its kernel opens the sum on.
+    /// `None` where the tile picks neither the fragment API nor the crate's own transport over
+    /// plain values.
+    pub fn draining(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
+        step: ProductStep,
+    ) -> Option<Self> {
+        let grid = PlaneFragmentGrid::from(settings);
+        let (device, target) = (&hw.properties, &hw.target);
+        let pick = Instruction::for_accumulator(
+            device,
+            target,
+            step.holder,
+            step.lhs,
+            step.rhs,
+            step.sum,
+            step.shape,
+        )?;
+        Self::holding(item, grid, step, pick, step.cost(device, target)?)
+    }
+
+    /// [`draining`](Self::draining), its sum's rows scaled between its products, as an online
+    /// softmax's output is ([`Instruction::for_rescaled_accumulator`]): held in the crate's own
+    /// transport where it offers the fragment API's call, it bounces nothing through a scratch.
+    pub fn rescaling(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
+        step: ProductStep,
+    ) -> Option<Self> {
+        let grid = PlaneFragmentGrid::from(settings);
+        let (device, target) = (&hw.properties, &hw.target);
+        let pick = Instruction::for_rescaled_accumulator(
+            device, target, step.lhs, step.rhs, step.sum, step.shape,
+        )?;
+        Self::holding(item, grid, step, pick, step.rescaled_cost(device, target)?)
+    }
+
+    /// [`draining`](Self::draining), its sum kept where it lies for the next product to read as
+    /// its `A` ([`Instruction::for_stage_accumulator`]): never drained, it spends nothing a drain
+    /// does.
+    pub fn keeping(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
+        step: ProductStep,
+    ) -> Option<Self> {
+        let grid = PlaneFragmentGrid::from(settings);
+        let pick = Instruction::for_stage_accumulator(
+            &hw.properties,
+            &hw.target,
+            step.lhs,
+            step.rhs,
+            step.sum,
+            step.shape,
+        )?;
+        let kept = StepCost {
+            bounced_cell: None,
+            widest_line: [1, 1],
+        };
+        Self::holding(item, grid, step, pick, kept)
+    }
+
+    /// [`keeping`](Self::keeping), its lhs held in registers across the products
+    /// ([`Instruction::for_held_factor_accumulator`]).
+    pub fn keeping_held_lhs(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: PlaneFragmentMatmulMicrokernelSettings,
+        step: ProductStep,
+    ) -> Option<Self> {
+        let grid = PlaneFragmentGrid::from(settings);
+        let pick = Instruction::for_held_factor_accumulator(
+            &hw.properties,
+            &hw.target,
+            step.lhs,
+            step.rhs,
+            step.sum,
+            step.shape,
+        )?;
+        let kept = StepCost {
+            bounced_cell: None,
+            widest_line: [1, 1],
+        };
+        Self::holding(item, grid, step, pick, kept)
+    }
+
+    /// Where a product reading this plane's kept sum as its `A` finds it: in its fragments, runs of
+    /// the cells each of its calls fills ([`keeping`](Self::keeping)).
+    pub fn kept_sum(&self) -> FragmentSource {
+        let [(_, m), (_, n), _] = self.instruction.shape();
+        FragmentSource::Fragments {
+            instruction: self.tile_instruction(),
+            cell: [m, n],
+        }
+    }
+
+    /// This plane as the tile opens its sum on fragments loaded from `lhs` and `rhs`, as its
+    /// kernel states them: the tile's pick for the plane's tile where the tile cuts it, this plane
+    /// where the tile picks its stated instruction for them. `None` where it picks neither, so a
+    /// kernel opening its sum there would find no instruction, or another one than the plane was
+    /// sized for.
+    pub fn opened_on(
+        self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        lhs: FragmentSource,
+        rhs: FragmentSource,
+    ) -> Option<Self> {
+        let elements = match (self.unit, self.instruction) {
+            (
+                PlaneUnit::Matrix { .. },
+                PlaneFragmentInstruction::Cmma { shape }
+                | PlaneFragmentInstruction::Mma { shape, .. },
+            ) => shape,
+            (
+                PlaneUnit::Elements { tile: [_, _, k] },
+                PlaneFragmentInstruction::Cmma { shape }
+                | PlaneFragmentInstruction::Mma { shape, .. },
+            ) => MmaConfig {
+                k: k as u32,
+                ..shape
+            },
+            // The tile cuts only into the fragment API's or its own transport's calls.
+            (PlaneUnit::Instruction, _) | (_, PlaneFragmentInstruction::Wgmma { .. }) => {
+                return self.tiles_pick(hw, item.sum, lhs, rhs).then_some(self);
+            }
+        };
+        let (instruction, step, cost) =
+            Self::tiles_cut(hw, &self.grid, self.tile_edges(), elements, lhs, rhs)?;
+        Some(Self {
+            instruction,
+            step: Some(step),
+            cost,
+            orders: instruction.orders(item.layouts),
+            ..self
+        })
+    }
+
+    /// How a stage it reads holds its cells, laid out as `layout` and filled by `engine`'s
+    /// units: where it blocks the stage, in its instruction's tiles
+    /// ([`PlaneFragmentInstruction::stage_tile`]), each one step deep along every dimension `K` is
+    /// stated over, their rows arranged as its instruction reads them (`read_by`).
+    pub fn stage_storage(
+        &self,
+        layout: StageLayout,
+        engine: CopyEngine,
+        stage: &MatmulStage,
+    ) -> StageStorage {
+        let beside: Vec<Dimension> = stage.beside().collect();
+        let tile = Self::over_k(
+            self.instruction
+                .stage_tile(&beside, stage.dimensions(), self.grid.rows_along),
+            &self.k_dimensions(1),
+        );
+        self.read_by(layout.storage(stage.space(), tile), engine)
+    }
+
+    /// `stated` as a stage this plane reads and `engine` fills lays it, its rows arranged by the
+    /// tile for the instruction its fragments load through ([`StageStorage::read_by`]): the
+    /// tile's pick for how its kernel opens the sum, a kept sum's included, which its Step alone
+    /// would not say.
+    pub fn read_by(&self, stated: StageStorage, engine: CopyEngine) -> StageStorage {
+        stated.read_by(self.tile_instruction(), engine)
+    }
+
+    /// The statement's [`tiling`](MatmulStatement::tiling), its leaf also spanning `held`:
+    /// dimensions of the caller's that this product does not name, each whole at every leaf, as
+    /// attention's value holds the head dim its score contracts.
+    pub fn tiling_holding(&self, held: &[(Dimension, usize)]) -> Levels {
+        self.tiling_levels(held, &[])
+    }
+
+    /// The extent along `dimension`, one of the caller's, of the tile one plane holds: its edges
+    /// along `m` and `n` (`tile_edges`), and the steps of `K` it walks through
+    /// one stage; a tile stated in elements, as it states it.
+    pub fn tile_extent(&self, dimension: Dimension) -> usize {
+        match self.unit {
+            PlaneUnit::Elements { tile } => along(tile, self.dimensions.dim(dimension)),
+            PlaneUnit::Matrix { .. } | PlaneUnit::Instruction => self.stated_extent(dimension),
+        }
+    }
+
+    /// The values of `K` one unit reads in one run where it decodes a packed rhs as it loads its
+    /// fragments on `hw`: its share of each of the settings' steps of its instruction. A load of
+    /// the rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
+    /// block-scaled instruction's.
+    pub fn decoding_run(&self, hw: &Hardware) -> Option<usize> {
+        let run = Self::decoding_values(hw)?;
+        self.decodes_packed_rhs()
+            .then(|| self.grid.depth.get() * run)
+    }
+
+    /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
+    /// rhs on any instruction but the block-scaled one, which reads the codes as they lie.
+    pub fn decodes_packed_rhs(&self) -> bool {
+        self.blocks
+            .is_some_and(|blocks| blocks.packings.rhs.is_some())
+            && !self.instruction.block_scaled()
+    }
+
+    /// The extent along `dim` of the leaf a unit reads: one fragment's tile, as deep as its
+    /// [`PlaneFragmentDepth`] says.
+    pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
+        let depth = match self.grid.fragment_depth {
+            PlaneFragmentDepth::Instruction => 1,
+            PlaneFragmentDepth::Stage => self.grid.depth.get(),
+        };
+        let [(_, m), (_, n), (_, k)] = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                self.fragment_shape(depth)
+            }
+            PlaneFragmentInstruction::Wgmma { .. } => self.shape(),
+        };
+        match dim {
+            MatmulDim::M => m,
+            MatmulDim::N => n,
+            MatmulDim::K => k,
+        }
+    }
+
+    /// The instruction as the tile DSL names it: the tile layer's pick for this plane's
+    /// fragments, which its candidates keep alone.
+    pub fn tile_instruction(&self) -> Instruction {
+        self.instruction.tile_instruction()
+    }
+
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps this microkernel's work in:
+    /// its share of every accumulator, and of one step's operands. A lower bound: the compiler
+    /// adds addressing and loop state around them.
+    pub fn registers_per_unit(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        let bytes = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                let [tile_m, tile_n] = self.tile_edges();
+                let [_, _, (_, k)] = self.shape();
+                // Bits rather than bytes: an `e2m1` value is half of one.
+                let plane = tile_m * tile_n * item.sum.size()
+                    + tile_m * k * item.elements.lhs.size_bits() / 8
+                    + tile_n * k * item.elements.rhs.size_bits() / 8;
+                plane.div_ceil(plane_width.max(1))
+            }
+            // The accumulator alone, spread over the group's planes: its operands stay in
+            // shared memory.
+            PlaneFragmentInstruction::Wgmma { .. } => {
+                let [(_, m), (_, n), _] = self.shape();
+                let units = self.instruction.planes() * plane_width.max(1);
+                (m * n * item.sum.size()).div_ceil(units)
+            }
+        };
+        bytes.div_ceil(4) as u32
+    }
+
+    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of every
+    /// accumulator in: what [`registers_per_unit`](Self::registers_per_unit) counts besides one
+    /// step's operands, live through the whole walk.
+    pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
+        let bytes = match self.instruction {
+            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
+                let [tile_m, tile_n] = self.tile_edges();
+                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
+            }
+            PlaneFragmentInstruction::Wgmma { .. } => {
+                let [(_, m), (_, n), _] = self.shape();
+                let units = self.instruction.planes() * plane_width.max(1);
+                (m * n * item.sum.size()).div_ceil(units)
+            }
+        };
+        bytes.div_ceil(4) as u32
+    }
+}
+
+impl PlaneFragmentMatmulMicrokernel {
+    /// The values of `K` a fragment's lane run looks one scale up for: NVFP4's block. A packed
+    /// rhs's fragments decode under scale blocks a whole number of them long, NVFP4's sixteen
+    /// values or MXFP4's thirty-two.
+    const DECODED_BLOCK: usize = 16;
 
     /// Why a grid dealt to plane groups serves nothing on a device: the rules the plane group MMA
     /// runs under ([`wgmma`](Self::wgmma)).
@@ -258,15 +555,6 @@ impl PlaneFragmentMatmulMicrokernel {
         let offered = Self::decoding_instruction(hw, lhs, sum)
             .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
         offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
-    }
-
-    /// Whether `hw` runs a plane against a packed rhs for any lhs: for one of the
-    /// 16-bit floats, summed in `f32`.
-    pub fn decodes_on(hw: &Hardware) -> bool {
-        let f32 = ElemType::Float(FloatKind::F32);
-        [FloatKind::F16, FloatKind::BF16]
-            .into_iter()
-            .any(|kind| Self::decodes(hw, ElemType::Float(kind), f32))
     }
 
     /// Whether a packed `item`'s operands are what the fragments contract: a 16-bit lhs,
@@ -374,20 +662,6 @@ impl PlaneFragmentMatmulMicrokernel {
                     unit: PlaneUnit::Instruction,
                 })
             })
-    }
-
-    /// The matrix unit `hw` offers a product of `lhs` by `rhs` summed in `sum`: the first of the
-    /// Steps the device allows a plane ([`ProductStep::sizes`]), the one that contracts the most,
-    /// the squarest among those that contract as much. A float plane's settings count their tile's
-    /// shape in it: `8 × 8 × 8` on an M2, `16 × 16 × 16` for `f16` on NVIDIA and `16 × 16 × 8` for
-    /// its tf32. `None` where the device offers none.
-    pub fn matrix_unit(
-        hw: &Hardware,
-        lhs: ElemType,
-        rhs: ElemType,
-        sum: ElemType,
-    ) -> Option<[usize; 3]> {
-        PlaneFragmentGrid::matrix_unit(hw, lhs, rhs, sum, None)
     }
 
     /// The plane against decoded stages of `item`, cut by the tile as a float plane is, its unit
@@ -642,97 +916,6 @@ impl PlaneFragmentMatmulMicrokernel {
         }
     }
 
-    /// A plane holding `step`'s tile of `item`, `m × n × k` in elements along the caller's
-    /// dimensions ([`PlaneUnit::Elements`]), its sum drained into an output
-    /// ([`Instruction::for_accumulator`]), `step` stating the sources its kernel opens the sum on.
-    /// `None` where the tile picks neither the fragment API nor the crate's own transport over
-    /// plain values.
-    pub fn draining(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        settings: PlaneFragmentMatmulMicrokernelSettings,
-        step: ProductStep,
-    ) -> Option<Self> {
-        let grid = PlaneFragmentGrid::from(settings);
-        let (device, target) = (&hw.properties, &hw.target);
-        let pick = Instruction::for_accumulator(
-            device,
-            target,
-            step.holder,
-            step.lhs,
-            step.rhs,
-            step.sum,
-            step.shape,
-        )?;
-        Self::holding(item, grid, step, pick, step.cost(device, target)?)
-    }
-
-    /// [`draining`](Self::draining), its sum's rows scaled between its products, as an online
-    /// softmax's output is ([`Instruction::for_rescaled_accumulator`]): held in the crate's own
-    /// transport where it offers the fragment API's call, it bounces nothing through a scratch.
-    pub fn rescaling(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        settings: PlaneFragmentMatmulMicrokernelSettings,
-        step: ProductStep,
-    ) -> Option<Self> {
-        let grid = PlaneFragmentGrid::from(settings);
-        let (device, target) = (&hw.properties, &hw.target);
-        let pick = Instruction::for_rescaled_accumulator(
-            device, target, step.lhs, step.rhs, step.sum, step.shape,
-        )?;
-        Self::holding(item, grid, step, pick, step.rescaled_cost(device, target)?)
-    }
-
-    /// [`draining`](Self::draining), its sum kept where it lies for the next product to read as
-    /// its `A` ([`Instruction::for_stage_accumulator`]): never drained, it spends nothing a drain
-    /// does.
-    pub fn keeping(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        settings: PlaneFragmentMatmulMicrokernelSettings,
-        step: ProductStep,
-    ) -> Option<Self> {
-        let grid = PlaneFragmentGrid::from(settings);
-        let pick = Instruction::for_stage_accumulator(
-            &hw.properties,
-            &hw.target,
-            step.lhs,
-            step.rhs,
-            step.sum,
-            step.shape,
-        )?;
-        let kept = StepCost {
-            bounced_cell: None,
-            widest_line: [1, 1],
-        };
-        Self::holding(item, grid, step, pick, kept)
-    }
-
-    /// [`keeping`](Self::keeping), its lhs held in registers across the products
-    /// ([`Instruction::for_held_factor_accumulator`]).
-    pub fn keeping_held_lhs(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        settings: PlaneFragmentMatmulMicrokernelSettings,
-        step: ProductStep,
-    ) -> Option<Self> {
-        let grid = PlaneFragmentGrid::from(settings);
-        let pick = Instruction::for_held_factor_accumulator(
-            &hw.properties,
-            &hw.target,
-            step.lhs,
-            step.rhs,
-            step.sum,
-            step.shape,
-        )?;
-        let kept = StepCost {
-            bounced_cell: None,
-            widest_line: [1, 1],
-        };
-        Self::holding(item, grid, step, pick, kept)
-    }
-
     /// A plane holding `step`'s tile on the tile's `pick` for it, spending `cost`.
     fn holding(
         item: &MatmulWorkItem,
@@ -744,58 +927,6 @@ impl PlaneFragmentMatmulMicrokernel {
         let instruction = Self::picked(pick, [item.elements.lhs, item.elements.rhs, item.sum])?;
         let unit = PlaneUnit::Elements { tile: step.shape };
         Some(Self::over(instruction, Some(step), cost, unit, item, grid))
-    }
-
-    /// Where a product reading this plane's kept sum as its `A` finds it: in its fragments, runs of
-    /// the cells each of its calls fills ([`keeping`](Self::keeping)).
-    pub fn kept_sum(&self) -> FragmentSource {
-        let [(_, m), (_, n), _] = self.instruction.shape();
-        FragmentSource::Fragments {
-            instruction: self.tile_instruction(),
-            cell: [m, n],
-        }
-    }
-
-    /// This plane as the tile opens its sum on fragments loaded from `lhs` and `rhs`, as its
-    /// kernel states them: the tile's pick for the plane's tile where the tile cuts it, this plane
-    /// where the tile picks its stated instruction for them. `None` where it picks neither, so a
-    /// kernel opening its sum there would find no instruction, or another one than the plane was
-    /// sized for.
-    pub fn opened_on(
-        self,
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        lhs: FragmentSource,
-        rhs: FragmentSource,
-    ) -> Option<Self> {
-        let elements = match (self.unit, self.instruction) {
-            (
-                PlaneUnit::Matrix { .. },
-                PlaneFragmentInstruction::Cmma { shape }
-                | PlaneFragmentInstruction::Mma { shape, .. },
-            ) => shape,
-            (
-                PlaneUnit::Elements { tile: [_, _, k] },
-                PlaneFragmentInstruction::Cmma { shape }
-                | PlaneFragmentInstruction::Mma { shape, .. },
-            ) => MmaConfig {
-                k: k as u32,
-                ..shape
-            },
-            // The tile cuts only into the fragment API's or its own transport's calls.
-            (PlaneUnit::Instruction, _) | (_, PlaneFragmentInstruction::Wgmma { .. }) => {
-                return self.tiles_pick(hw, item.sum, lhs, rhs).then_some(self);
-            }
-        };
-        let (instruction, step, cost) =
-            Self::tiles_cut(hw, &self.grid, self.tile_edges(), elements, lhs, rhs)?;
-        Some(Self {
-            instruction,
-            step: Some(step),
-            cost,
-            orders: instruction.orders(item.layouts),
-            ..self
-        })
     }
 
     /// Whether the tile picks this plane's instruction for one of its fragments, as deep as its
@@ -948,25 +1079,6 @@ impl PlaneFragmentMatmulMicrokernel {
         }
     }
 
-    /// How a stage it reads holds its cells, laid out as `layout` and filled by `engine`'s
-    /// units: where it blocks the stage, in its instruction's tiles
-    /// ([`PlaneFragmentInstruction::stage_tile`]), each one step deep along every dimension `K` is
-    /// stated over, their rows arranged as its instruction reads them (`read_by`).
-    pub fn stage_storage(
-        &self,
-        layout: StageLayout,
-        engine: CopyEngine,
-        stage: &MatmulStage,
-    ) -> StageStorage {
-        let beside: Vec<Dimension> = stage.beside().collect();
-        let tile = Self::over_k(
-            self.instruction
-                .stage_tile(&beside, stage.dimensions(), self.grid.rows_along),
-            &self.k_dimensions(1),
-        );
-        self.read_by(layout.storage(stage.space(), tile), engine)
-    }
-
     /// How a stage it reads holds its cells where one TMA box lands it whole
     /// ([`PlaneFragmentInstruction::landed_stage_tile`]): each tile the whole stage deep along
     /// every dimension `K` is stated over, its rows swizzled where its instruction reads them so and in
@@ -991,14 +1103,6 @@ impl PlaneFragmentMatmulMicrokernel {
             order: StageOrder::AsSource,
         };
         self.read_by(swizzled, CopyEngine::Tma)
-    }
-
-    /// `stated` as a stage this plane reads and `engine` fills lays it, its rows arranged by the
-    /// tile for the instruction its fragments load through ([`StageStorage::read_by`]): the
-    /// tile's pick for how its kernel opens the sum, a kept sum's included, which its Step alone
-    /// would not say.
-    pub fn read_by(&self, stated: StageStorage, engine: CopyEngine) -> StageStorage {
-        stated.read_by(self.tile_instruction(), engine)
     }
 
     /// `tile` with its extents along `K` restated as `k_dimensions`: an instruction tiles `K` as
@@ -1062,13 +1166,6 @@ impl PlaneFragmentMatmulMicrokernel {
             along_n => leaf.walk(&[(n, along_n)]),
         };
         Some(fragments.units(&[]))
-    }
-
-    /// The statement's [`tiling`](MatmulStatement::tiling), its leaf also spanning `held`:
-    /// dimensions of the caller's that this product does not name, each whole at every leaf, as
-    /// attention's value holds the head dim its score contracts.
-    pub fn tiling_holding(&self, held: &[(Dimension, usize)]) -> Levels {
-        self.tiling_levels(held, &[])
     }
 
     /// The statement's [`tiling`](MatmulStatement::tiling) through a stage `blocks` deep: its
@@ -1146,16 +1243,6 @@ impl PlaneFragmentMatmulMicrokernel {
         tiling.walk(&steps)
     }
 
-    /// The extent along `dimension`, one of the caller's, of the tile one plane holds: its edges
-    /// along `m` and `n` (`tile_edges`), and the steps of `K` it walks through
-    /// one stage; a tile stated in elements, as it states it.
-    pub fn tile_extent(&self, dimension: Dimension) -> usize {
-        match self.unit {
-            PlaneUnit::Elements { tile } => along(tile, self.dimensions.dim(dimension)),
-            PlaneUnit::Matrix { .. } | PlaneUnit::Instruction => self.stated_extent(dimension),
-        }
-    }
-
     /// [`tile_extent`](Self::tile_extent) where the plane states its tile in units: its edges
     /// along `m` and `n`, and the steps of `K` it walks through one stage.
     fn stated_extent(&self, dimension: Dimension) -> usize {
@@ -1231,93 +1318,6 @@ impl PlaneFragmentMatmulMicrokernel {
         [m, n, (dim, k * depth)]
     }
 
-    /// The values of `K` one unit reads in one run where it decodes a packed rhs as it loads its
-    /// fragments on `hw`: its share of each of the settings' steps of its instruction. A load of
-    /// the rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
-    /// block-scaled instruction's.
-    pub fn decoding_run(&self, hw: &Hardware) -> Option<usize> {
-        let run = Self::decoding_values(hw)?;
-        self.decodes_packed_rhs()
-            .then(|| self.grid.depth.get() * run)
-    }
-
-    /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
-    /// rhs on any instruction but the block-scaled one, which reads the codes as they lie.
-    pub fn decodes_packed_rhs(&self) -> bool {
-        self.blocks
-            .is_some_and(|blocks| blocks.packings.rhs.is_some())
-            && !self.instruction.block_scaled()
-    }
-
-    /// The extent along `dim` of the leaf a unit reads: one fragment's tile, as deep as its
-    /// [`PlaneFragmentDepth`] says.
-    pub fn leaf_extent(&self, dim: MatmulDim) -> usize {
-        let depth = match self.grid.fragment_depth {
-            PlaneFragmentDepth::Instruction => 1,
-            PlaneFragmentDepth::Stage => self.grid.depth.get(),
-        };
-        let [(_, m), (_, n), (_, k)] = match self.instruction {
-            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
-                self.fragment_shape(depth)
-            }
-            PlaneFragmentInstruction::Wgmma { .. } => self.shape(),
-        };
-        match dim {
-            MatmulDim::M => m,
-            MatmulDim::N => n,
-            MatmulDim::K => k,
-        }
-    }
-
-    /// The instruction as the tile DSL names it: the tile layer's pick for this plane's
-    /// fragments, which its candidates keep alone.
-    pub fn tile_instruction(&self) -> Instruction {
-        self.instruction.tile_instruction()
-    }
-
-    /// 32-bit registers one unit of a `plane_width`-wide plane keeps this microkernel's work in:
-    /// its share of every accumulator, and of one step's operands. A lower bound: the compiler
-    /// adds addressing and loop state around them.
-    pub fn registers_per_unit(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
-        let bytes = match self.instruction {
-            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
-                let [tile_m, tile_n] = self.tile_edges();
-                let [_, _, (_, k)] = self.shape();
-                // Bits rather than bytes: an `e2m1` value is half of one.
-                let plane = tile_m * tile_n * item.sum.size()
-                    + tile_m * k * item.elements.lhs.size_bits() / 8
-                    + tile_n * k * item.elements.rhs.size_bits() / 8;
-                plane.div_ceil(plane_width.max(1))
-            }
-            // The accumulator alone, spread over the group's planes: its operands stay in
-            // shared memory.
-            PlaneFragmentInstruction::Wgmma { .. } => {
-                let [(_, m), (_, n), _] = self.shape();
-                let units = self.instruction.planes() * plane_width.max(1);
-                (m * n * item.sum.size()).div_ceil(units)
-            }
-        };
-        bytes.div_ceil(4) as u32
-    }
-
-    /// 32-bit registers one unit of a `plane_width`-wide plane keeps its share of every
-    /// accumulator in: what [`registers_per_unit`](Self::registers_per_unit) counts besides one
-    /// step's operands, live through the whole walk.
-    pub fn accumulator_registers(&self, item: &MatmulWorkItem, plane_width: usize) -> u32 {
-        let bytes = match self.instruction {
-            PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. } => {
-                let [tile_m, tile_n] = self.tile_edges();
-                (tile_m * tile_n * item.sum.size()).div_ceil(plane_width.max(1))
-            }
-            PlaneFragmentInstruction::Wgmma { .. } => {
-                let [(_, m), (_, n), _] = self.shape();
-                let units = self.instruction.planes() * plane_width.max(1);
-                (m * n * item.sum.size()).div_ceil(units)
-            }
-        };
-        bytes.div_ceil(4) as u32
-    }
-
     /// Bytes of the window one plane's sum bounces through where `scratch` holds one: one call's
     /// cell or its whole tile of `item`'s sum ([`StepCost::scratch_cells`]). None where its units
     /// write their own cells.
@@ -1365,9 +1365,7 @@ impl PlaneFragmentMatmulMicrokernel {
             && spans_a_swizzle(rhs);
         runs.then_some(PlaneFragmentInstruction::Wgmma { config, n })
     }
-}
 
-impl PlaneFragmentMatmulMicrokernel {
     /// The caller's dimensions its levels are stated along.
     pub(crate) fn dimensions(&self) -> MatmulDimensions {
         self.dimensions
