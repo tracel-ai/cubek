@@ -1,21 +1,20 @@
-use crate::row_store::{ROWS, RowStore, WIDTH};
-use cubecl::tile::{Dimension, Levels, Partitioning, Space, space::ComputeScope};
-use cubek_std::matmul_dimensions::batch_dimension;
+//! How a SwiGLU routine places its microkernel's runs over a problem.
 
-/// A row: the dimension the halves are paired along, one row of the gate beside one of the up, and
-/// the rows of the product the output feeds.
-pub const R: Dimension = ROWS;
-/// The half of a fused row, two wide: the gate, then the up. The output does not run along it. The
-/// label of the matmul dimensions' first batch, which nothing in this family's space batches over:
-/// a label of cubek's, so no dimension it adds to the space a packed matrix binds over can take it.
-pub const H: Dimension = batch_dimension(0);
-/// The width of a half, which the output takes: the contraction of the product it feeds. A packed
-/// store states it as its blocks ([`RowStore::width_dimensions`]).
-pub const D: Dimension = WIDTH;
+use cubecl::tile::{Levels, Partitioning, Space, space::ComputeScope};
+use cubek_microkernel::row_store::RowStore;
+use cubek_microkernel::swiglu::R;
 
 /// How a routine of this kind places its microkernel's runs over a problem: a cube for every box
 /// of rows and of a run of their width, both halves of it, and inside the cube's box the levels
 /// the routine and its microkernel state.
+///
+/// # Assumptions
+///
+/// - The levels inside a box keep both halves of a run in one cube.
+///
+/// # Guarantees
+///
+/// - Every run of every row falls in exactly one cube's box, with its gate and its up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwigluPartitioning {
     partitioning: Partitioning,
@@ -27,6 +26,15 @@ impl SwigluPartitioning {
     /// `space`, every dimension of the problem, partitioned with `inside` a cube's box, the rows
     /// stored as `store` says: the boxes of rows ride the grid's `x`, the most cubes a device
     /// spawns along any dimension, and the runs of a row its `y`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `space` states its rows and its width as `store` does ([`RowStore::rows_dimensions`],
+    ///   [`RowStore::width_dimensions`]).
+    ///
+    /// # Guarantees
+    ///
+    /// - A cube for every box of rows and run of their width.
     pub fn new(space: Space, inside: Levels, store: RowStore) -> Self {
         Self {
             partitioning: Partitioning::new(space, inside.cubes(&[R, store.cut()]).build()),
@@ -35,6 +43,10 @@ impl SwigluPartitioning {
     }
 
     /// The box one cube covers: its rows, and the run of their width it holds.
+    ///
+    /// # Guarantees
+    ///
+    /// - Both halves of the run: the box of the stated levels, not clipped to the problem.
     pub fn cube_box(&self) -> Space {
         self.partitioning.box_of(ComputeScope::Cube)
     }
@@ -42,18 +54,31 @@ impl SwigluPartitioning {
     /// The partitioning a kernel compiles against: the rows of a plain store left to the launch
     /// ([`RowStore::dynamic_dimensions`]), the width compiled in, since it is a model's `d_ff` and
     /// the autotune key holds it exactly.
-    pub fn kernel(&self) -> Partitioning {
-        Partitioning::new(
-            self.partitioning
-                .space()
-                .clone()
-                .with_dynamic(self.store.dynamic_dimensions()),
-            self.partitioning.levels().to_vec(),
-        )
+    ///
+    /// # Guarantees
+    ///
+    /// - The same levels over the same space, only a plain store's rows dynamic.
+    pub fn to_kernel(&self) -> Partitioning {
+        kernel_of(&self.partitioning, self.store)
     }
 
     /// The tile engine's partitioning, for the launch and the binding.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every extent static, as the launch binds them.
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
+}
+
+/// `partitioning` with the dimensions `store` leaves to the launch dynamic.
+fn kernel_of(partitioning: &Partitioning, store: RowStore) -> Partitioning {
+    Partitioning::new(
+        partitioning
+            .space()
+            .clone()
+            .with_dynamic(store.dynamic_dimensions()),
+        partitioning.levels().to_vec(),
+    )
 }

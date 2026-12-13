@@ -10,8 +10,8 @@ use cubek_std::routine::{Grid, Routine};
 /// A routine of this kind around microkernel `M`: it prepares a [`SwigluBlueprint`] and launches
 /// it on tensors.
 ///
-/// A routine states what is its own — how it places its microkernel's runs, and the kernel it
-/// dispatches through any destination — and the launches around those are written once, on its
+/// A routine states what is its own (how it places its microkernel's runs, and the kernel it
+/// dispatches through any destination), and the launches around those are written once, on its
 /// candidate ([`SwigluRoutineCandidate`](crate::kernels::SwigluRoutineCandidate)).
 ///
 /// # Assumptions

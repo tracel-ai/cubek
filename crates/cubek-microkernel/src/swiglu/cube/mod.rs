@@ -5,8 +5,14 @@ mod base;
 mod microkernel;
 mod region;
 mod region_nvfp4;
+mod settings;
 
-pub use base::*;
-pub use microkernel::*;
-pub use region::*;
-pub use region_nvfp4::*;
+pub use base::CubeSwigluMicrokernel;
+pub use region::{CubeRegionSwigluMicrokernel, SwigluBoxBounds};
+pub use region_nvfp4::{
+    BoundScalar, BoundScalarArgs, BoundScalarExpand, CubeRegionNvfp4SwigluMicrokernel,
+    Nvfp4OutputLayout, Nvfp4OutputLayoutArgs, Nvfp4OutputLayoutExpand, RowsNvfp4Layout,
+    RowsNvfp4LayoutExpand, RowsNvfp4LayoutLaunch, TileOrderNvfp4Layout, TileOrderNvfp4LayoutExpand,
+    TileOrderNvfp4LayoutLaunch,
+};
+pub use settings::CubeSwigluMicrokernelSettings;

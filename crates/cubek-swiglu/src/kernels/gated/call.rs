@@ -241,7 +241,7 @@ impl GatedProductCall {
         let word_bytes = core::mem::size_of::<u32>() as u64;
         if !valid_dtype
             || elements == 0
-            || !super::nvfp4::handle_fits(&amax.handle, word_bytes, word_bytes)
+            || !GatedNvfp4Output::handle_fits(&amax.handle, word_bytes, word_bytes)
         {
             return Err(GATED_AMAX_MISSTATED);
         }

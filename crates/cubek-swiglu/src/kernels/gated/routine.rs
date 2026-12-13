@@ -3,7 +3,7 @@
 use crate::kernels::{
     GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_PLANES,
     GatedOutput, GatedProductCall, GatedProductProblem, GatedSink, GatedSwigluDestination,
-    GatedSwigluOperand, GatedSwigluSinkOperand,
+    GatedSwigluOperand, GatedSwigluSinkOperand, Nvfp4LayoutSpec,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
@@ -245,7 +245,7 @@ impl CubeStagedGatedProductRoutine {
         let Some((tile_k, tile_rows)) = tile else {
             return Ok(());
         };
-        super::nvfp4::validate_tile_order_dims(
+        Nvfp4LayoutSpec::validate_tile_order_dims(
             problem.product.stated_rows,
             n_half,
             tile_k,

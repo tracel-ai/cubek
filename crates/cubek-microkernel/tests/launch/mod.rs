@@ -12,7 +12,7 @@ pub mod attention;
 pub mod attention_backward;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
-#[cfg(feature = "matmul")]
+#[cfg(any(feature = "matmul", feature = "rms-norm", feature = "swiglu"))]
 mod lines;
 #[cfg(feature = "matmul")]
 pub mod matmul;
@@ -31,7 +31,7 @@ pub mod swiglu;
 #[cfg(any(feature = "pool", feature = "interpolate"))]
 mod window;
 
-#[cfg(feature = "matmul")]
+#[cfg(any(feature = "matmul", feature = "rms-norm", feature = "swiglu"))]
 pub use lines::Lines;
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 pub use row_batch::RowBatch;
