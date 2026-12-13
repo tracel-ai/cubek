@@ -9,8 +9,8 @@ use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::rms_norm::cube::{
-    CubeRmsNormMicrokernel, CubeRmsNormMicrokernelSettings, UnitGroupRmsNormMicrokernel,
-    UnitGroupRmsNormMicrokernelSettings,
+    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings, CubeRmsNormMicrokernel,
+    CubeRmsNormMicrokernelSettings,
 };
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
@@ -29,7 +29,7 @@ pub enum RmsNormSettings {
     Cube(CubeRmsNormMicrokernelSettings),
     /// A cube of `groups` groups, a row each.
     CubeGroups {
-        group: UnitGroupRmsNormMicrokernelSettings,
+        group: CubeGroupsRmsNormMicrokernelSettings,
         groups: usize,
     },
 }
@@ -40,7 +40,7 @@ pub enum RmsNormMicrokernel {
     Plane(PlaneRmsNormMicrokernel),
     Cube(CubeRmsNormMicrokernel),
     CubeGroups {
-        microkernel: UnitGroupRmsNormMicrokernel,
+        microkernel: CubeGroupsRmsNormMicrokernel,
         groups: usize,
     },
 }
@@ -55,8 +55,8 @@ pub struct RmsNormLaunch {
 }
 
 impl RmsNormLaunch {
-    /// The RMS norm microkernel `hw` runs at `settings` over `batch`'s rows of `element`, its
-    /// operands bound as `lines` says.
+    /// The RMS norm microkernel `hw` runs at `settings` over `batch`'s rows of `element`, planned
+    /// at the width `planned` says and its operands bound as `bound` says.
     ///
     /// # Errors
     ///
@@ -66,17 +66,20 @@ impl RmsNormLaunch {
         element: ElemType,
         batch: RowBatch,
         settings: &RmsNormSettings,
-        lines: Lines,
+        planned: Lines,
+        bound: Lines,
     ) -> Result<Self, Decline> {
         let RowBatch { rows, dim } = batch;
         let ceiling = |_| hw.vector_ceiling(element);
         let mut vectorization = Vectorization::new();
-        RmsNormOperand::require_along_run(dim, &mut vectorization);
+        for requirement in RmsNormOperand::along_run(dim) {
+            vectorization.require(requirement);
+        }
         let item = RmsNormWorkItem {
             element,
             dim,
             store: RowStore::Plain,
-            width: lines.width(RmsNormOperand::Input, &vectorization, ceiling),
+            lane_count: planned.width(RmsNormOperand::Input, &vectorization, ceiling),
         };
         let microkernel = match settings {
             RmsNormSettings::Plane(settings) => {
@@ -86,7 +89,7 @@ impl RmsNormLaunch {
                 RmsNormMicrokernel::Cube(CubeRmsNormMicrokernel::best(hw, &item, settings)?)
             }
             RmsNormSettings::CubeGroups { group, groups } => RmsNormMicrokernel::CubeGroups {
-                microkernel: UnitGroupRmsNormMicrokernel::best(hw, &item, group)?,
+                microkernel: CubeGroupsRmsNormMicrokernel::best(hw, &item, group)?,
                 groups: *groups,
             },
         };
@@ -99,7 +102,7 @@ impl RmsNormLaunch {
                 microkernel.vectorize(&(), &mut vectorization)
             }
         }
-        let width = lines.width(RmsNormOperand::Input, &vectorization, ceiling);
+        let width = bound.width(RmsNormOperand::Input, &vectorization, ceiling);
         Ok(Self {
             microkernel,
             item,
@@ -172,7 +175,6 @@ impl RmsNormLaunch {
                     client,
                     launcher.cube_count(),
                     launcher.cube_dim(),
-                    width,
                     input,
                     weight,
                     out,
@@ -185,7 +187,6 @@ impl RmsNormLaunch {
                     client,
                     launcher.cube_count(),
                     launcher.cube_dim(),
-                    width,
                     input,
                     weight,
                     out,
@@ -201,7 +202,6 @@ impl RmsNormLaunch {
                     client,
                     launcher.cube_count(),
                     launcher.cube_dim(),
-                    width,
                     input,
                     weight,
                     out,
@@ -225,7 +225,7 @@ impl RmsNormLaunch {
 /// - `epsilon`: what the mean square is offset by before its root.
 /// - `partitioning`: the launch's planes and the row each owns.
 #[cube(launch_unchecked)]
-fn plane_rms_norm_kernel<E: Float, N: Size>(
+fn plane_rms_norm_kernel<E: Float>(
     input: &TileTensor<'_>,
     weight: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
@@ -243,7 +243,7 @@ fn plane_rms_norm_kernel<E: Float, N: Size>(
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         microkernel
             .runtime()
-            .rms_norm::<E, N>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
+            .rms_norm::<E>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
     }
 }
 
@@ -255,7 +255,7 @@ fn plane_rms_norm_kernel<E: Float, N: Size>(
 /// - `epsilon`: what the mean square is offset by before its root.
 /// - `partitioning`: the launch's cubes, the row each owns and its planes' runs of it.
 #[cube(launch_unchecked)]
-fn cube_rms_norm_kernel<E: Float, N: Size>(
+fn cube_rms_norm_kernel<E: Float>(
     input: &TileTensor<'_>,
     weight: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
@@ -270,7 +270,7 @@ fn cube_rms_norm_kernel<E: Float, N: Size>(
         out.tile_mut(&partitioning),
     );
     for cube in &partitioning {
-        microkernel.runtime().rms_norm::<E, N>(
+        microkernel.runtime().rms_norm::<E>(
             &cube,
             &x.at(&cube),
             &w.at(&cube),
@@ -289,13 +289,13 @@ fn cube_rms_norm_kernel<E: Float, N: Size>(
 /// - `epsilon`: what the mean square is offset by before its root.
 /// - `partitioning`: the launch's cubes and the rows their `groups` groups own.
 #[cube(launch_unchecked)]
-fn cube_groups_rms_norm_kernel<E: Float, N: Size>(
+fn cube_groups_rms_norm_kernel<E: Float>(
     input: &TileTensor<'_>,
     weight: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     epsilon: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitGroupRmsNormMicrokernel,
+    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
     #[comptime] groups: usize,
     #[define(E)] _element: ElemType,
 ) {
@@ -305,7 +305,7 @@ fn cube_groups_rms_norm_kernel<E: Float, N: Size>(
         out.tile_mut(&partitioning),
     );
     for cube in &partitioning {
-        microkernel.runtime().rms_norm::<E, N>(
+        microkernel.runtime().rms_norm::<E>(
             &cube,
             &x.at(&cube),
             &w.at(&cube),

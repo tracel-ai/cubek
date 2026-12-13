@@ -10,15 +10,11 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// The `ε` every case adds to the mean of squares.
 const EPSILON: f32 = 1e-5;
-
-/// Rows of one and several, a width of whole lines, one no wide read divides, and one narrower
-/// than a plane's lanes.
-pub(crate) const SHAPES: [(usize, usize); 3] = [(1, 1024), (3, 1000), (2, 70)];
 
 /// An RMS norm on the host: its rows and weight, eighths exact in `f16`, and what it writes.
 struct HostRmsNorm {
@@ -31,9 +27,7 @@ impl HostRmsNorm {
     fn new(batch: RowBatch) -> Self {
         let RowBatch { rows, dim } = batch;
         Self {
-            input: (0..rows * dim)
-                .map(|i| ((i * 37) % 65) as f32 / 8.0 - 4.0)
-                .collect(),
+            input: RowBatch::eighths(rows * dim),
             weight: (0..dim).map(|i| ((i * 11) % 17) as f32 / 8.0).collect(),
             batch,
         }
@@ -59,34 +53,39 @@ impl HostRmsNorm {
 }
 
 /// The RMS norm microkernel `hw` picks for each case.
-pub(crate) struct RmsNorm {
+pub struct RmsNorm {
     pub hw: Hardware,
 }
 
-/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick, its operands
-/// bound as `lines` says.
+/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick, planned at the
+/// width `planned` says and its operands bound as `bound` says.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RmsNormCase {
+pub struct RmsNormCase {
     pub element: ElemType,
     pub batch: RowBatch,
     pub settings: RmsNormSettings,
-    pub lines: Lines,
+    pub planned: Lines,
+    pub bound: Lines,
 }
 
 impl RmsNormCase {
-    /// Every shape in `f16` and `f32` at each of `settings`, bound a value a line and as wide as
-    /// the microkernel admits.
-    pub(crate) fn every_shape(settings: impl IntoIterator<Item = RmsNormSettings>) -> Vec<Self> {
+    /// Every shape in `f16` and `f32` at each of `settings`: bound a value a line, as wide as the
+    /// microkernel admits, and planned that wide but bound a value a line, which its Guarantee of
+    /// every narrower width promises.
+    pub fn every_shape(settings: impl IntoIterator<Item = RmsNormSettings>) -> Vec<Self> {
+        let [one, widest] = Lines::EVERY.map(|lines| (lines, lines));
+        let widths = [one, widest, (Lines::Widest, Lines::One)];
         settings
             .into_iter()
             .flat_map(|settings| {
                 [F16, F32].into_iter().flat_map(move |element| {
-                    Lines::EVERY.into_iter().flat_map(move |lines| {
-                        SHAPES.map(|(rows, dim)| Self {
+                    widths.into_iter().flat_map(move |(planned, bound)| {
+                        RowBatch::SHAPES.map(|batch| Self {
                             element,
-                            batch: RowBatch { rows, dim },
+                            batch,
                             settings,
-                            lines,
+                            planned,
+                            bound,
                         })
                     })
                 })
@@ -105,7 +104,8 @@ impl RmsNorm {
             case.element,
             case.batch,
             &case.settings,
-            case.lines,
+            case.planned,
+            case.bound,
         )
     }
 }

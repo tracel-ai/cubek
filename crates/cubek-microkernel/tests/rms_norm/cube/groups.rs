@@ -3,10 +3,10 @@
 use crate::launch::rms_norm::RmsNormSettings;
 use crate::launch::{Lines, RowBatch};
 use cubek_microkernel::rms_norm::cube::{
-    UnitGroupRmsNormMicrokernel, UnitGroupRmsNormMicrokernelSettings,
+    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings,
 };
-use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
+use cubek_std::{Hardware, devices};
 use cubek_test_utils::ScopeChecker;
 
 use crate::rms_norm::{F32, RmsNorm, RmsNormCase};
@@ -16,7 +16,7 @@ use crate::rms_norm::{F32, RmsNorm, RmsNormCase};
 #[test]
 fn a_group_normalizes_every_row_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    let settings = UnitGroupRmsNormMicrokernel::settings(&hw)
+    let settings = CubeGroupsRmsNormMicrokernel::settings(&hw)
         .into_iter()
         .flat_map(|group| [1, 2].map(|groups| RmsNormSettings::CubeGroups { group, groups }));
     RmsNorm { hw }.check(RmsNormCase::every_shape(settings));
@@ -28,7 +28,7 @@ fn a_group_normalizes_every_row_like_the_host() {
 fn a_row_past_the_unrolled_walk_normalizes_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
     let settings = RmsNormSettings::CubeGroups {
-        group: UnitGroupRmsNormMicrokernelSettings::DEFAULT,
+        group: CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
         groups: 1,
     };
     let case = RmsNormCase {
@@ -38,7 +38,20 @@ fn a_row_past_the_unrolled_walk_normalizes_like_the_host() {
             dim: 262144,
         },
         settings,
-        lines: Lines::Widest,
+        planned: Lines::Widest,
+        bound: Lines::Widest,
     };
     RmsNorm { hw }.check([case]);
+}
+
+/// A group picked for a device that commits to no plane width sums its partials in halves through
+/// shared memory, and normalizes every row as the host does on the device the test runs on.
+#[test]
+fn a_group_summing_in_halves_normalizes_every_row_like_the_host() {
+    let hw = devices::wgpu_no_subgroups();
+    let settings = [1, 2].map(|groups| RmsNormSettings::CubeGroups {
+        group: CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
+        groups,
+    });
+    RmsNorm { hw }.check(RmsNormCase::every_shape(settings));
 }

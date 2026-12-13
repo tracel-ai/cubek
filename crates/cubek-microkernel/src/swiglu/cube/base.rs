@@ -178,3 +178,84 @@ fn unit_work(width: usize, element: ElemType) -> UnitWork {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::row_store::RowStore;
+    use core::num::NonZeroUsize;
+    use cubecl::ir::FloatKind;
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// A run is the longest dividing the row that its group holds at the lines the settings
+    /// target: 1024 lines of a row are one run of a 256-unit group, four lines a unit.
+    #[test]
+    fn a_run_is_the_longest_its_group_holds() {
+        let item = SwigluWorkItem {
+            element: F16,
+            dim: 8192,
+            store: RowStore::Plain,
+            lane_count: 8,
+        };
+        let settings = CubeSwigluMicrokernelSettings::DEFAULT;
+        let cube = CubeSwigluMicrokernel::best(&devices::strix_halo(), &item, &settings).unwrap();
+        assert_eq!((cube.run(), cube.units()), (8192, 256));
+    }
+
+    /// A group shrinks to a run shorter than its units: 16 lines take 16 units.
+    #[test]
+    fn a_group_shrinks_to_a_short_run() {
+        let item = SwigluWorkItem {
+            element: F16,
+            dim: 128,
+            store: RowStore::Plain,
+            lane_count: 8,
+        };
+        let settings = CubeSwigluMicrokernelSettings::DEFAULT;
+        let cube = CubeSwigluMicrokernel::best(&devices::strix_halo(), &item, &settings).unwrap();
+        assert_eq!((cube.run(), cube.units()), (128, 16));
+    }
+
+    /// A prime row longer than a group unrolls, no divisor of it filling the group, is one run,
+    /// every unit walking more lines than it unrolls, rather than runs of a line in cubes of a
+    /// unit.
+    #[test]
+    fn a_long_prime_row_is_one_run_walked_in_a_loop() {
+        let item = SwigluWorkItem {
+            element: F32,
+            dim: 5003,
+            store: RowStore::Plain,
+            lane_count: 1,
+        };
+        let settings = CubeSwigluMicrokernelSettings::DEFAULT;
+        let cube = CubeSwigluMicrokernel::best(&devices::strix_halo(), &item, &settings).unwrap();
+        assert_eq!((cube.run(), cube.units()), (5003, 256));
+        let share = RunShare {
+            elements: cube.run(),
+            units: cube.units(),
+        };
+        assert!(share.per_unit_at_width(1) > RunShare::MAX_UNROLLED_LINES);
+    }
+
+    /// Under a packed store a run is whole words of block scales: no run of at most 64 elements
+    /// is a word of 128, so the row is one run.
+    #[test]
+    fn a_packed_run_is_whole_words_of_scales() {
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let item = SwigluWorkItem {
+            element: F32,
+            dim: 8192,
+            store,
+            lane_count: 1,
+        };
+        let settings = CubeSwigluMicrokernelSettings::SPREAD;
+        let cube = CubeSwigluMicrokernel::best(&devices::strix_halo(), &item, &settings).unwrap();
+        assert_eq!(cube.run(), 8192);
+        assert!(cube.run().is_multiple_of(store.cube_run_step(item.dim)));
+    }
+}

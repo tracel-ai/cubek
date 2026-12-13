@@ -172,3 +172,80 @@ impl Microkernel for CubeRmsNormMicrokernel {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::row_store::RowStore;
+    use core::num::NonZeroUsize;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
+    use cubek_std::devices;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// A device that commits to no plane width runs no cube of planes, and says why.
+    #[test]
+    fn a_device_without_a_committed_plane_width_runs_no_cube_of_planes() {
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 1024,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        let settings = CubeRmsNormMicrokernelSettings::DEFAULT;
+        assert_eq!(
+            CubeRmsNormMicrokernel::best(&devices::wgpu_no_subgroups(), &item, &settings),
+            Err(Decline::Unserved {
+                why: CubeRmsNormMicrokernel::DECLINE
+            })
+        );
+    }
+
+    /// The planes are the most up to the target that divide the row's lines: four do not divide
+    /// 250 lines, two do.
+    #[test]
+    fn a_cube_takes_the_most_planes_dividing_its_row() {
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 1000,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        let settings = CubeRmsNormMicrokernelSettings::DEFAULT;
+        let cube = CubeRmsNormMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
+        assert_eq!((cube.planes(), cube.run()), (2, 500));
+    }
+
+    /// No plane is left without a line a lane: 64 lines over 32-lane planes take two planes, not
+    /// the sixteen the target asks.
+    #[test]
+    fn a_cube_leaves_every_lane_a_line() {
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 64,
+            store: RowStore::Plain,
+            lane_count: 1,
+        };
+        let settings = CubeRmsNormMicrokernelSettings::TARGETS[3];
+        let cube = CubeRmsNormMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
+        assert_eq!((cube.planes(), cube.run()), (2, 32));
+    }
+
+    /// Under a packed store a plane's run is whole blocks: four planes would split 192 elements
+    /// into runs of 48, so three take runs of 64, two blocks of 32.
+    #[test]
+    fn a_packed_cube_splits_its_row_in_whole_blocks() {
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 192,
+            store: RowStore::Packed {
+                block: NonZeroUsize::new(32).unwrap(),
+                scales_per_word: NonZeroUsize::new(1).unwrap(),
+            },
+            lane_count: 1,
+        };
+        let settings = CubeRmsNormMicrokernelSettings::DEFAULT;
+        let cube = CubeRmsNormMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
+        assert_eq!((cube.planes(), cube.run()), (3, 64));
+    }
+}

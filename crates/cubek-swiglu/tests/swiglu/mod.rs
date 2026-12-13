@@ -3,4 +3,4 @@ mod cube;
 mod encoded;
 mod gated;
 
-pub(crate) use base::*;
+pub use base::*;

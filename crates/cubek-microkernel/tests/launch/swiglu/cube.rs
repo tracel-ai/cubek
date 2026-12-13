@@ -25,7 +25,8 @@ pub struct SwigluLaunch {
 
 impl SwigluLaunch {
     /// The cube SwiGLU microkernel `hw` runs at `settings` over `batch`'s rows of `element`, each
-    /// half its `dim` wide, its operands bound as `lines` says.
+    /// half its `dim` wide, planned at the width `planned` says and its operands bound as `bound`
+    /// says.
     ///
     /// # Errors
     ///
@@ -35,21 +36,24 @@ impl SwigluLaunch {
         element: ElemType,
         batch: RowBatch,
         settings: &CubeSwigluMicrokernelSettings,
-        lines: Lines,
+        planned: Lines,
+        bound: Lines,
     ) -> Result<Self, Decline> {
         let RowBatch { rows, dim } = batch;
         let ceiling = |_| hw.vector_ceiling(element);
         let mut vectorization = Vectorization::new();
-        SwigluOperand::require_along_run(dim, &mut vectorization);
+        for requirement in SwigluOperand::along_run(dim) {
+            vectorization.require(requirement);
+        }
         let item = SwigluWorkItem {
             element,
             dim,
             store: RowStore::Plain,
-            width: lines.width(SwigluOperand::Input, &vectorization, ceiling),
+            lane_count: planned.width(SwigluOperand::Input, &vectorization, ceiling),
         };
         let microkernel = CubeSwigluMicrokernel::best(hw, &item, settings)?;
         microkernel.vectorize(&(), &mut vectorization);
-        let width = lines.width(SwigluOperand::Input, &vectorization, ceiling);
+        let width = bound.width(SwigluOperand::Input, &vectorization, ceiling);
         Ok(Self {
             microkernel,
             item,
@@ -100,7 +104,6 @@ impl SwigluLaunch {
                 client,
                 launcher.cube_count(),
                 launcher.cube_dim(),
-                width,
                 TileTensorLaunch::new(input, element, width, TileSpec::direct(&[R, H, D])),
                 TileTensorLaunch::new(out, element, width, TileSpec::direct(&[R, D])),
                 launcher.partitioning_arg(),
@@ -119,7 +122,7 @@ impl SwigluLaunch {
 /// - `out`: the gated rows, `[rows, dim]`, written once.
 /// - `partitioning`: the launch's cubes and the run each one's group owns.
 #[cube(launch_unchecked)]
-fn cube_swiglu_kernel<E: Float, N: Size>(
+fn cube_swiglu_kernel<E: Float>(
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
@@ -131,6 +134,6 @@ fn cube_swiglu_kernel<E: Float, N: Size>(
     for cube in &partitioning {
         microkernel
             .runtime()
-            .swiglu::<E, N>(&cube, &x.at(&cube), &o.at(&cube), CubeStage::Direct);
+            .swiglu::<E>(&cube, &x.at(&cube), &o.at(&cube), CubeStage::Direct);
     }
 }

@@ -195,3 +195,50 @@ impl Microkernel for PlaneRmsNormMicrokernel {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::row_store::RowStore;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
+    use cubek_std::devices;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// A device that commits to no plane width runs no plane microkernel, and says why.
+    #[test]
+    fn a_device_without_a_committed_plane_width_runs_no_plane() {
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 1024,
+            store: RowStore::Plain,
+            lane_count: 4,
+        };
+        for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
+            assert_eq!(
+                PlaneRmsNormMicrokernel::best(&hw, &item, &PlaneRmsNormMicrokernelSettings),
+                Err(Decline::Unserved {
+                    why: PlaneRmsNormMicrokernel::DECLINE
+                })
+            );
+        }
+    }
+
+    /// A row a value a line, each lane's share far past what its walk unrolls, is the plane's,
+    /// at the device's committed width, over the whole row.
+    #[test]
+    fn a_plane_holds_a_row_past_its_unrolled_walk() {
+        let hw = devices::m2_pro();
+        let item = RmsNormWorkItem {
+            element: F32,
+            dim: 262144,
+            store: RowStore::Plain,
+            lane_count: 1,
+        };
+        let plane =
+            PlaneRmsNormMicrokernel::best(&hw, &item, &PlaneRmsNormMicrokernelSettings).unwrap();
+        assert_eq!(plane.lanes(), hw.plane_dim().unwrap() as usize);
+        assert_eq!(plane.run(), 262144);
+        assert!(plane.share().per_unit_at_width(1) > RunShare::MAX_UNROLLED_LINES);
+    }
+}
