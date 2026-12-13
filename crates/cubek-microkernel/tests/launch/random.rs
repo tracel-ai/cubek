@@ -145,8 +145,8 @@ impl RandomLaunch {
         let launcher = Launcher::new(client, partitioning, &space, grid)?;
         let out = TileTensorLaunch::new(out, element, self.width, TileSpec::direct(&[VALUES]));
         // SAFETY: the output is bound through the launcher at its own extent, which masks the
-        // writes of a run it cuts short, and the kernel indexes no buffer but through its tile; it
-        // holds no shared memory.
+        // writes of a run it cuts short, the microkernels write no line past their own tiles, and
+        // the kernel indexes no buffer but through its tile; it holds no shared memory.
         unsafe {
             match self.microkernel {
                 RandomMicrokernel::Unit(microkernel) => unit_random_kernel::launch_unchecked::<D>(

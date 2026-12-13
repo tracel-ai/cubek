@@ -37,7 +37,8 @@ impl UnitRandomMicrokernel {
     /// - Component `c` of line `i` of `out` is component `c` of line `i % D::LINES_PER_DRAW` of
     ///   draw `i / D::LINES_PER_DRAW` off the generator of stream `ABSOLUTE_POS · N + c`, `N` the
     ///   width `out` is bound at.
-    /// - It writes every line of `out`, and none past it; it issues no barrier.
+    /// - It writes every line of `out`, and none past it, whether or not `out` is bound checked;
+    ///   it issues no barrier.
     ///
     /// # Panics
     ///

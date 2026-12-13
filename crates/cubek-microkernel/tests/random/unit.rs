@@ -71,3 +71,17 @@ fn a_unit_never_writes_a_uniform_upper_bound() {
     });
     Random { hw }.check(cases);
 }
+
+/// Two odd runs side by side, bound unchecked as an output they fill exactly is: each unit's last
+/// normal draw writes its one line inside its run and leaves the other unit's first line alone.
+#[test]
+fn odd_unit_runs_bound_unchecked_write_only_their_own_lines() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = UnitRandomMicrokernel::settings(&hw)[0];
+    let scope = RandomScope::Unit {
+        settings,
+        lines: 63,
+        units: 2,
+    };
+    Random { hw }.check(RandomCase::every_distribution(scope, &[1], &[F32]));
+}
