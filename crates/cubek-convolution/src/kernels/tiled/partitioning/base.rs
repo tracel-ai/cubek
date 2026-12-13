@@ -1,5 +1,6 @@
 use super::{ConvBlock, ConvTiles};
 use crate::kernels::tiled::{ConvProblem, ConvRoles};
+use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::VectorRequirement;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
@@ -268,8 +269,8 @@ fn placed_in_registers(
         .units_distributed(dimensions.n, blocks_per_plane)
         .launch_planes(&roles.plane_dimensions().collect::<Vec<_>>(), order)
         .build();
-    let (rows, columns) = (microkernel.rows, microkernel.settings.columns.get());
-    let depth = microkernel.settings.depth.get();
+    let block = microkernel.block();
+    let [rows, columns, depth] = [block.rows, block.columns, block.depth].map(NonZeroUsize::get);
     let contracted_cells = roles
         .contracted
         .in_order()

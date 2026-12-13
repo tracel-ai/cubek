@@ -42,8 +42,6 @@ const WORD_BYTES: usize = core::mem::size_of::<u32>();
 /// `N`.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulMicrokernel {
-    #[cube(comptime)]
-    pub settings: PlaneShuffleMatmulMicrokernelSettings,
     /// Rows of the lhs one unit holds, each against every column it reads: every row of the
     /// product, or the settings' share of them.
     ///
@@ -51,40 +49,47 @@ pub struct PlaneShuffleMatmulMicrokernel {
     /// beside each step of the rhs, so each row count is a kernel of its own whatever the
     /// binding says.
     #[cube(comptime)]
-    pub rows: usize,
+    rows: usize,
+    /// Elements of the output's columns one unit reads a step: the settings' columns, each a
+    /// vector where the rhs runs along `N`, or a packed rhs's steps of them.
+    #[cube(comptime)]
+    columns: usize,
+    /// Elements of `K` one unit reads a step: the settings' depth, each a vector where the rhs
+    /// runs along `K`, or a packed rhs's step of it.
+    #[cube(comptime)]
+    depth: usize,
+    /// Scalars one cell of a unit's accumulator holds: a col rhs's line of partials, summed on
+    /// drain, a packed rhs's read along `K`, one for a row rhs. Widths settle after the
+    /// microkernel, so a line covers the widest vector the rhs could bind.
+    #[cube(comptime)]
+    cell: usize,
     /// Units side by side along `M`, each holding its own `rows`: one where a unit holds every
     /// row.
     #[cube(comptime)]
-    pub units_along_m: usize,
+    units_along_m: usize,
     /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
     /// `K`: its settings' `k_split`, resolved against the plane's share left by the units along
     /// `M`, the device's transaction size and the element.
     #[cube(comptime)]
-    pub units_along_k: usize,
+    units_along_k: usize,
     /// Groups of `units_along_m × units_along_k` units the plane holds beside each other along
     /// `N`: the rest of the width the device commits to, so the groups and their units fill the
     /// plane exactly.
     #[cube(comptime)]
-    pub groups_along_n: usize,
-    /// The widest vector the device reads the rhs's element in, which sizes a read along the
-    /// rhs's dimension and the accumulator's register budget: a col rhs's cell holds a vector of
-    /// partials, and the widths are settled after the microkernel, so the budget covers the widest
-    /// vector it could bind. A narrower bound vector inlines inside it.
-    #[cube(comptime)]
-    pub rhs_vector_ceiling: usize,
+    groups_along_n: usize,
     /// The order each operand is read in. The rhs's is the dimension each unit's step runs along:
     /// [`InBufferOrder`](BindingOrder::InBufferOrder) for a col rhs, contiguous along `K`,
     /// and [`Stated`](BindingOrder::Stated) for a row rhs, contiguous along `N`; the others are
     /// read as the product names them.
     #[cube(comptime)]
-    pub orders: MatmulOperands<BindingOrder>,
+    orders: MatmulOperands<BindingOrder>,
     /// The caller's dimensions its levels are stated along.
     #[cube(comptime)]
-    pub dimensions: MatmulDimensions,
+    dimensions: MatmulDimensions,
     /// The rhs's scale blocks and the step a unit moves in, where it is packed; none for a
     /// float rhs.
     #[cube(comptime)]
-    pub blocks: Option<PlaneShuffleBlocks>,
+    blocks: Option<PlaneShuffleBlocks>,
 }
 
 #[cube]
@@ -147,10 +152,58 @@ impl PlaneShuffleMatmulMicrokernel {
         why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs",
     };
 
+    /// Why settings reading in stored tiles or by block serve nothing on a device: they read a
+    /// packed rhs alone, and against one need what [`DECLINE`](Microkernel::DECLINE) names.
+    const PACKED_SETTINGS_DECLINE: &'static str = "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n";
+
     /// What an rhs lined along neither of its dimensions is declined with.
     pub(crate) const STRIDED_RHS: Decline = Decline::Unserved {
         why: "the plane shuffle reads an rhs lined along `K` or `N`",
     };
+
+    /// The rows the plane holds of `item`: every one, from one to [`MAX_ROWS`](Self::MAX_ROWS).
+    /// None for an item outside them, or that tiles its rows.
+    fn rows_held(item: &MatmulWorkItem) -> Option<usize> {
+        match item.rows {
+            MatmulRows::Whole(rows) if (1..=Self::MAX_ROWS).contains(&rows) => Some(rows),
+            MatmulRows::Whole(_) | MatmulRows::Tiled => None,
+        }
+    }
+
+    /// `settings` where they read `item`'s rhs as a float one: none for a packed rhs, nor for
+    /// settings reading one in stored tiles or by block, which a float rhs has none of.
+    fn float_settings<'a>(
+        item: &MatmulWorkItem,
+        settings: &'a PlaneShuffleMatmulMicrokernelSettings,
+    ) -> Option<&'a PlaneShuffleMatmulMicrokernelSettings> {
+        match (item.blocks, settings.by_block, settings.k_split) {
+            (Some(_), _, _)
+            | (None, true, _)
+            | (None, false, PlaneShuffleKSplit::Run(Run::StoredTile)) => None,
+            (
+                None,
+                false,
+                PlaneShuffleKSplit::WholePlane
+                | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
+            ) => Some(settings),
+        }
+    }
+
+    /// A unit's step against a float rhs read in `rhs` order at `settings`, as its columns and
+    /// depth in elements and its accumulator's cell in scalars: a read along the rhs's own
+    /// dimension is one vector of `rhs_vectors` elements, the widest the device reads it in, and a
+    /// col rhs's cell a line of partials as wide.
+    fn float_step(
+        settings: &PlaneShuffleMatmulMicrokernelSettings,
+        rhs: BindingOrder,
+        rhs_vectors: usize,
+    ) -> (usize, usize, usize) {
+        let (columns, depth) = (settings.columns.get(), settings.depth.get());
+        match rhs {
+            BindingOrder::InBufferOrder => (columns, depth * rhs_vectors, rhs_vectors),
+            BindingOrder::Stated => (columns * rhs_vectors, depth, 1),
+        }
+    }
 
     /// The order this microkernel reads an rhs `layout` lies as in, where it reads it: a col
     /// rhs in its buffer's order, a row rhs as the product names it, and none for an rhs
@@ -166,27 +219,30 @@ impl PlaneShuffleMatmulMicrokernel {
     /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
     /// where the rhs runs along `N`, or a packed rhs's steps of them.
     pub fn columns(&self) -> usize {
-        if let Some(blocks) = &self.blocks {
-            return blocks.columns;
-        }
-        self.settings.columns.get()
-            * match self.orders.rhs {
-                BindingOrder::InBufferOrder => 1,
-                BindingOrder::Stated => self.rhs_vector_ceiling,
-            }
+        self.columns
     }
 
     /// Elements of `K` one unit reads a step: its block's depth, each a vector where the rhs
     /// runs along `K`, or a packed rhs's step of it.
     pub(crate) fn depth(&self) -> usize {
-        if let Some(blocks) = &self.blocks {
-            return blocks.depth;
-        }
-        self.settings.depth.get()
-            * match self.orders.rhs {
-                BindingOrder::InBufferOrder => self.rhs_vector_ceiling,
-                BindingOrder::Stated => 1,
-            }
+        self.depth
+    }
+
+    /// Rows of the lhs one unit holds, each against every column it reads.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Groups of units the plane holds beside each other along `N`, each reading its own run of
+    /// columns.
+    pub fn groups_along_n(&self) -> usize {
+        self.groups_along_n
+    }
+
+    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
+    /// `K`.
+    pub fn units_along_k(&self) -> usize {
+        self.units_along_k
     }
 
     /// The turns the plane's units take through a packed rhs's `K`, a word of scale blocks a
@@ -275,7 +331,7 @@ impl PlaneShuffleMatmulMicrokernel {
         settings: &PlaneShuffleMatmulMicrokernelSettings,
         space: MatmulBlocks,
         shared: usize,
-    ) -> impl Iterator<Item = (usize, PlaneShuffleBlocks)> {
+    ) -> impl Iterator<Item = (usize, PlaneShuffleBlocks)> + use<> {
         let operand = space.operand(MatmulOperand::Rhs);
         let vectors = space.operands().vector_region(hw, &item.elements);
         let (depth, columns_a_step) = (vectors.along(K), vectors.along(N));
@@ -434,15 +490,9 @@ impl PlaneShuffleMatmulMicrokernel {
         bytes.div_ceil(4) as u32
     }
 
-    /// Scalars one unit's accumulator holds: a cell per row and column, which for a col rhs is
-    /// a line of partials summed on drain, a packed rhs's a read of its values along `K`.
+    /// Scalars one unit's accumulator holds: a cell per row and column.
     fn accumulator_scalars(&self) -> usize {
-        let cell = match (&self.blocks, self.orders.rhs) {
-            (Some(blocks), _) => blocks.space.operand(MatmulOperand::Rhs).read(K),
-            (None, BindingOrder::InBufferOrder) => self.rhs_vector_ceiling,
-            (None, BindingOrder::Stated) => 1,
-        };
-        self.rows * self.columns() * cell
+        self.rows * self.columns * self.cell
     }
 
     /// The software matmul a plane's sum opens as: all of one unit's accumulator.
@@ -451,14 +501,23 @@ impl PlaneShuffleMatmulMicrokernel {
     }
 }
 
-/// Its rows, its settings, and how the rhs lies.
+/// Its rows, a unit's step in elements, its units along `M`, `K` and `N`, and how the rhs lies.
 impl core::fmt::Display for PlaneShuffleMatmulMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let weight = match self.orders.rhs {
             BindingOrder::InBufferOrder => "col",
             BindingOrder::Stated => "row",
         };
-        write!(f, "rows={} {} rhs={weight}", self.rows, self.settings)
+        write!(
+            f,
+            "rows={} block={}x{} units={}x{}x{} rhs={weight}",
+            self.rows,
+            self.columns,
+            self.depth,
+            self.units_along_m,
+            self.units_along_k,
+            self.groups_along_n
+        )
     }
 }
 
@@ -472,12 +531,6 @@ impl PlaneShuffleMatmulMicrokernel {
     pub(crate) fn dimensions(&self) -> MatmulDimensions {
         self.dimensions
     }
-
-    /// Units sharing one run of columns and rows, each taking every `units_along_k`-th step of
-    /// `K`.
-    pub(crate) fn units_along_k(&self) -> usize {
-        self.units_along_k
-    }
 }
 
 impl Microkernel for PlaneShuffleMatmulMicrokernel {
@@ -486,7 +539,22 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the plane shuffle needs a plane width the device commits to, and against a packed rhs unit columns that close n";
+    const DECLINE: &'static str = "the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n";
+
+    /// [`DECLINE`](Self::DECLINE), and for settings reading in stored tiles or by block that
+    /// they read a packed rhs alone.
+    fn decline(settings: &Self::Settings) -> &'static str {
+        match (settings.by_block, settings.k_split) {
+            (true, _) | (false, PlaneShuffleKSplit::Run(Run::StoredTile)) => {
+                Self::PACKED_SETTINGS_DECLINE
+            }
+            (
+                false,
+                PlaneShuffleKSplit::WholePlane
+                | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
+            ) => Self::DECLINE,
+        }
+    }
 
     /// The default, then one dimension off it at a time, then the blocks a star never reaches: deep
     /// reads by units that own their columns, the row rhs's wide blocks, and the default at two
@@ -509,10 +577,7 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     /// From one row to [`MAX_ROWS`](Self::MAX_ROWS), every one held whole, an rhs lined along one
     /// of its dimensions, and a packed lhs read along `K` no longer than a packed rhs.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
-        match item.rows {
-            MatmulRows::Whole(rows) if (1..=Self::MAX_ROWS).contains(&rows) => {}
-            MatmulRows::Whole(_) | MatmulRows::Tiled => return Err(Self::ROWS_OUT_OF_RANGE),
-        }
+        Self::rows_held(item).ok_or(Self::ROWS_OUT_OF_RANGE)?;
         let lhs_read_past_rhs = item.blocks.is_some_and(|space| {
             let [lhs, rhs] = MatmulOperand::INPUTS.map(|input| space.packings.get(input));
             lhs.zip(rhs)
@@ -537,59 +602,64 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
         item: &MatmulWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let rows = match item.rows {
-            MatmulRows::Whole(rows) if (1..=Self::MAX_ROWS).contains(&rows) => Some(rows),
-            MatmulRows::Whole(_) | MatmulRows::Tiled => None,
-        };
+        let settings = *settings;
         let rhs = Self::order_of(item.layouts.rhs);
         let plane_width = hw.plane_size().ok().map(|width| width as usize);
-        let Some(((rows, rhs), plane_width)) = rows.zip(rhs).zip(plane_width) else {
-            return Vec::new().into_iter();
-        };
-        let units_along_m = settings.units_along_m(rows, plane_width);
-        // The plane's share left by the units along `M`, for the units along `K` and `N`.
-        let shared = plane_width / units_along_m;
-        let sized = |units_along_k: usize, blocks| Self {
-            settings: *settings,
-            rows: rows / units_along_m,
-            units_along_m,
-            units_along_k,
-            groups_along_n: shared / units_along_k,
-            rhs_vector_ceiling: hw.vector_ceiling(item.elements.rhs),
-            orders: MatmulOperands {
-                rhs,
-                ..MatmulOperands::all(BindingOrder::Stated)
-            },
-            dimensions: item.dimensions,
-            blocks,
-        };
-        match item.blocks {
-            // One tile reads a packed rhs's stored tiles, which a float rhs has none of.
-            None if settings.k_split == PlaneShuffleKSplit::Run(Run::StoredTile) => Vec::new(),
-            None if settings.by_block => Vec::new(),
-            None => {
-                let units_along_k = settings.k_split.units(hw, item, settings.depth, shared);
-                vec![sized(units_along_k, None)]
-            }
-            // Read by block, the units load one block of one row of each packed input and its
-            // scale: the space is planned so, and its routine binds it as planned.
-            Some(space) => {
-                let planned = match settings.by_block {
+        let sizing = Self::rows_held(item).zip(rhs).zip(plane_width);
+        sizing
+            .into_iter()
+            .flat_map(move |((rows, rhs), plane_width)| {
+                let units_along_m = settings.units_along_m(rows, plane_width);
+                // The plane's share left by the units along `M`, for the units along `K` and `N`.
+                let shared = plane_width / units_along_m;
+                let sized = move |units_along_k: usize, step: (usize, usize, usize), blocks| {
+                    let (columns, depth, cell) = step;
+                    Self {
+                        rows: rows / units_along_m,
+                        columns,
+                        depth,
+                        cell,
+                        units_along_m,
+                        units_along_k,
+                        groups_along_n: shared / units_along_k,
+                        orders: MatmulOperands {
+                            rhs,
+                            ..MatmulOperands::all(BindingOrder::Stated)
+                        },
+                        dimensions: item.dimensions,
+                        blocks,
+                    }
+                };
+                let float = Self::float_settings(item, &settings).map(move |settings| {
+                    let units_along_k = settings.k_split.units(hw, item, settings.depth, shared);
+                    let rhs_vectors = hw.vector_ceiling(item.elements.rhs);
+                    sized(
+                        units_along_k,
+                        Self::float_step(settings, rhs, rhs_vectors),
+                        None,
+                    )
+                });
+                // Read by block, the units load one block of one row of each packed input and its
+                // scale: the space is planned so, and its routine binds it as planned.
+                let planned = item.blocks.and_then(|space| match settings.by_block {
                     true => space.by_block(),
                     false => Some(space),
-                };
-                planned
-                    .into_iter()
-                    .flat_map(|space| {
-                        let planned = item.with_blocks(space);
-                        Self::packed_steps(hw, &planned, settings, space, shared)
-                            .collect::<Vec<_>>()
-                    })
-                    .map(|(units_along_k, blocks)| sized(units_along_k, Some(blocks)))
-                    .collect()
-            }
-        }
-        .into_iter()
+                });
+                let packed = planned.into_iter().flat_map(move |space| {
+                    let planned = item.with_blocks(space);
+                    Self::packed_steps(hw, &planned, &settings, space, shared).map(
+                        move |(units_along_k, blocks)| {
+                            let cell = space.operand(MatmulOperand::Rhs).read(K);
+                            sized(
+                                units_along_k,
+                                (blocks.columns, blocks.depth, cell),
+                                Some(blocks),
+                            )
+                        },
+                    )
+                });
+                float.into_iter().chain(packed)
+            })
     }
 
     /// Each operand's step is the leaf's extent along the dimension it is bound innermost along:
@@ -619,7 +689,7 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
         });
         // A col rhs sums each cell from a line of partials along `K`, one lane each, so a unit
         // holding more than one column writes its cells one element at a time.
-        if self.orders.rhs == BindingOrder::InBufferOrder && self.settings.columns.get() > 1 {
+        if self.orders.rhs == BindingOrder::InBufferOrder && self.columns > 1 {
             vectorization.require(VectorRequirement::Elementwise {
                 operand: MatmulOperand::Out,
             });

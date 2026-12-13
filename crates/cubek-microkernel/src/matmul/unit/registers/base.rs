@@ -9,14 +9,13 @@ use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Region, SoftwareMatmul, Space, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube};
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
 };
 use cubek_std::{Hardware, UNIT_REGISTERS};
 
 /// A block of the output one unit owns, summed in registers while it walks `K`, as its settings
-/// size it. It asks nothing of the hardware, so it is its settings and the order it reads the rhs
+/// size it. It asks nothing of the hardware, so it is its block and the order it reads the rhs
 /// in. Where its work item holds every row whole, the block holds all of them, compiled in.
 ///
 /// It reads the rhs along the dimension its buffer runs: a col rhs down `K`, a line of it merged
@@ -24,17 +23,15 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// along `N`, lined with the output's cells.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRegistersMatmulMicrokernel {
+    /// The block it owns: the settings' rows, or every row of a work item that holds them whole.
     #[cube(comptime)]
-    pub settings: UnitRegistersMatmulMicrokernelSettings,
-    /// The block's rows: the settings', or every row of a work item that holds them whole.
-    #[cube(comptime)]
-    pub rows: usize,
+    block: UnitRegistersBlock,
     /// The order each operand is read in.
     #[cube(comptime)]
-    pub orders: MatmulOperands<BindingOrder>,
+    orders: MatmulOperands<BindingOrder>,
     /// The caller's dimensions its levels are stated along.
     #[cube(comptime)]
-    pub dimensions: MatmulDimensions,
+    dimensions: MatmulDimensions,
 }
 
 #[cube]
@@ -76,26 +73,6 @@ impl core::fmt::Display for UnitRegistersMatmulMicrokernelSettings {
 }
 
 impl UnitRegistersMatmulMicrokernel {
-    /// The block one unit owns, and how deep one step of its walk reads.
-    ///
-    /// # Assumptions
-    ///
-    /// - It was built by [`best`](Microkernel::best), whose `admits` declines a work item holding
-    ///   no rows whole.
-    ///
-    /// # Panics
-    ///
-    /// Where its Assumption is broken: a block of no rows.
-    pub fn block(&self) -> UnitRegistersBlock {
-        UnitRegistersBlock {
-            rows: NonZeroUsize::new(self.rows).expect("a unit's block holds a row"),
-            columns: self.settings.columns,
-            depth: self.settings.depth,
-        }
-    }
-}
-
-impl UnitRegistersMatmulMicrokernel {
     /// The most rows a block holds where it holds every row whole: the plane shuffle's, so the
     /// few-rows autotune's row bound is one number for both.
     const MAX_WHOLE_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
@@ -104,6 +81,11 @@ impl UnitRegistersMatmulMicrokernel {
     pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the unit microkernel holds from one to `PlaneShuffleMatmulMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs",
     };
+
+    /// The block one unit owns, and how deep one step of its walk reads.
+    pub fn block(&self) -> UnitRegistersBlock {
+        self.block
+    }
 
     /// 32-bit registers one unit keeps its block in: its accumulator, and one step's rows of the
     /// lhs and columns of the rhs. A lower bound: the compiler adds addressing and loop state.
@@ -158,12 +140,15 @@ impl UnitRegistersMatmulMicrokernel {
         }
     }
 
-    /// The region of its block: what its registers compute at once.
+    /// The region of its block along the caller's dimensions: what its registers compute at once.
     pub fn region(&self) -> Space {
         let [rows, columns, depth] = self.extents();
-        Space::new(&[(M, rows), (N, columns), (K, depth)])
+        let MatmulDimensions { m, n, k } = self.dimensions;
+        Space::new(&[(m, rows), (n, columns), (k, depth)])
     }
+}
 
+impl UnitRegistersMatmulMicrokernel {
     /// The extent along `dim` of one step of the block.
     fn extent(&self, dim: MatmulDim) -> usize {
         let [rows, columns, depth] = self.extents();
@@ -176,11 +161,12 @@ impl UnitRegistersMatmulMicrokernel {
 
     /// The block's `rows × columns`, and the `depth` one step reads.
     fn extents(&self) -> [usize; 3] {
-        [
-            self.rows,
-            self.settings.columns.get(),
-            self.settings.depth.get(),
-        ]
+        let UnitRegistersBlock {
+            rows,
+            columns,
+            depth,
+        } = self.block;
+        [rows.get(), columns.get(), depth.get()]
     }
 }
 
@@ -240,18 +226,22 @@ impl Microkernel for UnitRegistersMatmulMicrokernel {
             MatmulLayout::Row | MatmulLayout::Strided => BindingOrder::Stated,
         };
         let rows = match item.rows {
-            MatmulRows::Whole(rows) => rows,
-            MatmulRows::Tiled => settings.rows.get(),
+            MatmulRows::Whole(rows) => NonZeroUsize::new(rows),
+            MatmulRows::Tiled => Some(settings.rows),
         };
-        core::iter::once(Self {
-            settings: *settings,
-            rows,
+        rows.map(|rows| Self {
+            block: UnitRegistersBlock {
+                rows,
+                columns: settings.columns,
+                depth: settings.depth,
+            },
             orders: MatmulOperands {
                 rhs,
                 ..MatmulOperands::all(BindingOrder::Stated)
             },
             dimensions: item.dimensions,
         })
+        .into_iter()
     }
 
     /// The lhs's step is the block's depth down `K`, and the rhs's its extent along its own

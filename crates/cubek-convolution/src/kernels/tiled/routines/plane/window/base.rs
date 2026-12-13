@@ -14,6 +14,7 @@ use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
+use cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
 };
@@ -68,10 +69,12 @@ impl PlaneWindowConvRoutine {
         let tiles = AcrossCounts {
             // The resolved rows, which a work item holding its rows whole sets apart from the
             // settings'.
-            row_count: problem.extent(dimensions.m).div_ceil(microkernel.rows),
+            row_count: problem
+                .extent(dimensions.m)
+                .div_ceil(microkernel.block().rows.get()),
             across_count: problem.across_extent(),
         };
-        let columns = microkernel.settings.columns.get() * blocks;
+        let columns = microkernel.block().columns.get() * blocks;
         let launch_tiles =
             tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
         PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
@@ -108,7 +111,7 @@ impl PlaneWindowConvRoutine {
             true => vec![
                 VectorRequirement::Access {
                     operand: MatmulOperand::Out,
-                    elements: microkernel.settings.columns.get(),
+                    elements: microkernel.block().columns.get(),
                 },
                 VectorRequirement::Together {
                     operand: MatmulOperand::Rhs,
@@ -303,7 +306,9 @@ impl ConvRoutine for PlaneWindowConvRoutine {
                 out,
                 bias.into(),
                 launcher.partitioning_arg(),
-                blueprint.microkernel.software_matmul().split_edge(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    blueprint.microkernel.software_matmul().split_edge(),
+                ),
                 blueprint.bounded.clone(),
                 placement.bias.clone(),
                 extents,
@@ -381,8 +386,8 @@ mod tests {
                 let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|refusal| panic!("{operation:?} at {settings}: {refusal:?}"));
                 let block = (
-                    blueprint.microkernel.rows,
-                    blueprint.microkernel.settings.columns.get(),
+                    blueprint.microkernel.block().rows.get(),
+                    blueprint.microkernel.block().columns.get(),
                 );
                 let expected = form.size(settings.block, &hw, problem.sum);
                 assert_eq!(block, expected, "{operation:?} at {settings}");

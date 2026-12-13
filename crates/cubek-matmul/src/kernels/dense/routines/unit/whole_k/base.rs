@@ -184,7 +184,7 @@ impl Routine for UnitWholeKMatmulRoutine {
         );
         let (cube, block) = (partitioning.cube_space().space, partitioning.leaf());
         let plane_row = block.extent(N) * Self::blocks_per_plane(partitioning);
-        let rhs_run = match blueprint.microkernel.orders.rhs {
+        let rhs_run = match blueprint.microkernel.statement().orders.rhs {
             BindingOrder::InBufferOrder => cube.extent(K),
             BindingOrder::Stated => plane_row,
         };

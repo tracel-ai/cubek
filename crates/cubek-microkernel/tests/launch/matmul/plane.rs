@@ -14,7 +14,7 @@ use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
     PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
-    plane_fragment_microkernel, plane_shuffle_microkernel, plane_window_microkernel,
+    PlaneWindowMatmulMicrokernel, plane_fragment_microkernel, plane_shuffle_microkernel,
 };
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
@@ -63,10 +63,10 @@ impl PlaneFragmentLaunch {
         let microkernel = PlaneFragmentMatmulMicrokernel::best(hw, &item, settings)?;
         let [m, n, k] = [M, N, K].map(|dimension| microkernel.tile_extent(dimension));
         let stage = MatmulStage::new(Space::new(&[(M, m), (N, n), (K, k)]), MatmulDimensions::MNK);
-        let plane_width = microkernel.instruction.units(hw)?;
+        let plane_width = microkernel.instruction().units(hw)?;
         // The launch stages the plane's operands itself, as a cube staged fill would.
         let mut vectorization = Vectorization::new();
-        for requirement in stage.runs(StagedOperands::Both, microkernel.orders) {
+        for requirement in stage.runs(StagedOperands::Both, microkernel.statement().orders) {
             vectorization.require(requirement);
         }
         microkernel.vectorize(&(), &mut vectorization);
@@ -410,7 +410,9 @@ impl MatmulLaunch for PlaneWindowLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                self.microkernel.software_matmul().split_edge(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    self.microkernel.software_matmul().split_edge(),
+                ),
                 [self.elements.sum, self.elements.out],
             );
         }
@@ -429,13 +431,13 @@ fn plane_window_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_window_microkernel(plane, &a, &b, &c, block);
+        microkernel.runtime().matmul(plane, &a, &b, &c);
     }
 }
