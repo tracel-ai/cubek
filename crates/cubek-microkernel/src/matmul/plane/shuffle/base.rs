@@ -247,7 +247,11 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
         let settings = *settings;
         let rhs = order_of(item.layouts.rhs);
         let plane_width = hw.plane_size().ok().map(|width| width as usize);
-        let sizing = rows_held(item).zip(rhs).zip(plane_width);
+        let sizing = lhs_read_within_rhs(item)
+            .ok()
+            .and(rows_held(item))
+            .zip(rhs)
+            .zip(plane_width);
         sizing
             .into_iter()
             .flat_map(move |((rows, rhs), plane_width)| {
@@ -337,14 +341,7 @@ impl MatmulMicrokernel for PlaneShuffleMatmulMicrokernel {
 /// Why `item` is one no plane shuffle serves on any device, if it is.
 fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
     rows_held(item).ok_or(PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE)?;
-    let lhs_read_past_rhs = item.blocks.is_some_and(|space| {
-        let [lhs, rhs] = MatmulOperand::INPUTS.map(|input| space.packings.get(input));
-        lhs.zip(rhs)
-            .is_some_and(|(lhs, rhs)| lhs.operand.read(K) > rhs.operand.read(K))
-    });
-    if lhs_read_past_rhs {
-        return Err(PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS);
-    }
+    lhs_read_within_rhs(item)?;
     match item.layouts.rhs {
         MatmulLayout::Col | MatmulLayout::Row => Ok(()),
         MatmulLayout::Strided => Err(PlaneShuffleMatmulMicrokernel::STRIDED_RHS),
@@ -361,6 +358,20 @@ fn rows_held(item: &MatmulWorkItem) -> Option<usize> {
             Some(rows)
         }
         MatmulRows::Whole(_) | MatmulRows::Tiled => None,
+    }
+}
+
+/// That a packed lhs's read along `K` ends within a packed rhs's, where both are packed: a longer
+/// one would split an lhs word between the rhs's reads.
+fn lhs_read_within_rhs(item: &MatmulWorkItem) -> Result<(), Decline> {
+    let past = item.blocks.is_some_and(|space| {
+        let [lhs, rhs] = MatmulOperand::INPUTS.map(|input| space.packings.get(input));
+        lhs.zip(rhs)
+            .is_some_and(|(lhs, rhs)| lhs.operand.read(K) > rhs.operand.read(K))
+    });
+    match past {
+        true => Err(PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS),
+        false => Ok(()),
     }
 }
 
@@ -489,13 +500,74 @@ mod tests {
     use super::*;
     use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
+    use cubek_std::matmul_dimensions::M;
     use cubek_std::microkernel::OperandSource;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    /// `value` packed down `K` of an input laid over `dimensions`, under `f32` scales of 32 along
+    /// it.
+    fn packed_down_k(value: QuantValue, dimensions: [Dimension; 2]) -> Packing {
+        let (block, store) = match dimensions[0] {
+            K => ([32, 1], QuantStore::PackedU32(1)),
+            _ => ([1, 32], QuantStore::PackedU32(0)),
+        };
+        let scheme = QuantScheme::default()
+            .with_value(value)
+            .with_levels([BlockScale::per_block(block, ScaleDtype::F32)])
+            .with_store(store);
+        Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions).expect("one dimension a block"),
+            scheme,
+        }
+    }
+
+    /// Eight rows of a packed `lhs` against a packed col `rhs`, both read down `K`.
+    fn two_packed(lhs: QuantValue, rhs: QuantValue) -> MatmulWorkItem {
+        MatmulWorkItem {
+            elements: MatmulOperands {
+                out: F16,
+                ..MatmulOperands::all(F32)
+            },
+            blocks: Some(MatmulBlocks {
+                packings: MatmulOperands {
+                    lhs: Some(packed_down_k(lhs, [M, K])),
+                    rhs: Some(packed_down_k(rhs, [K, N])),
+                    out: None,
+                },
+                m: 8,
+                n: 64,
+                k: 1024,
+            }),
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            ..item(8)
+        }
+    }
+
+    /// A `q4` lhs's word of eight read against a `q8` rhs's word of four yields no plane, as
+    /// `admits` declines it; the other way round, a `q8` lhs against a `q4` rhs yields some.
+    #[test]
+    fn a_packed_lhs_read_past_the_rhs_yields_no_plane() {
+        let hw = devices::m2_pro();
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None);
+        let planes = |item: &MatmulWorkItem| {
+            PlaneShuffleMatmulMicrokernel::candidates(&hw, item, &settings).count()
+        };
+        let past = two_packed(QuantValue::Q4S, QuantValue::Q8S);
+        assert_eq!(
+            PlaneShuffleMatmulMicrokernel::admits(&past),
+            Err(PlaneShuffleMatmulMicrokernel::PACKED_LHS_READ_PAST_RHS)
+        );
+        assert_eq!(planes(&past), 0);
+        let within = two_packed(QuantValue::Q8S, QuantValue::Q4S);
+        assert_eq!(PlaneShuffleMatmulMicrokernel::admits(&within), Ok(()));
+        assert!(planes(&within) > 0);
+    }
 
     /// `rows` rows of `f16` against a col rhs, every row held whole.
     fn item(rows: usize) -> MatmulWorkItem {

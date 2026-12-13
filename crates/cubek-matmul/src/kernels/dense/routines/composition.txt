@@ -156,7 +156,7 @@ served by: none
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -182,7 +182,7 @@ served by: plane-shuffle 12/20, plane-dequantize 1/1, cube-shuffle 15/21
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -190,7 +190,7 @@ served by: cube-shuffle 3/21
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -608,7 +608,7 @@ served by: none
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -633,7 +633,7 @@ served by: plane-shuffle 12/20, plane-dequantize 1/1, cube-shuffle 15/21
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -641,7 +641,7 @@ served by: cube-shuffle 3/21
 served by: cube-shuffle 3/21
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1046,7 +1046,7 @@ served by: none
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1071,7 +1071,7 @@ served by: plane-shuffle 12/20, plane-dequantize 1/1, cube-shuffle 15/16
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1079,7 +1079,7 @@ served by: cube-shuffle 3/16
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1336,7 +1336,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1345,7 +1345,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1354,7 +1354,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1363,7 +1363,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1372,7 +1372,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1388,7 +1388,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1397,7 +1397,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1406,7 +1406,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1415,7 +1415,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1424,7 +1424,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1433,7 +1433,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1442,7 +1442,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1456,7 +1456,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1465,7 +1465,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1481,7 +1481,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1495,7 +1495,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1504,7 +1504,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1523,7 +1523,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1549,7 +1549,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1563,7 +1563,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1572,7 +1572,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1581,7 +1581,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1590,7 +1590,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1604,7 +1604,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1613,7 +1613,7 @@ served by: none
   refused (cube-shuffle): the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers, unit-whole-k): this routine reads float operands; a packed one runs on the packed routines
 
@@ -1622,7 +1622,7 @@ served by: unit-registers 12/12
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (unit-whole-k): the unit microkernel holds from one to `PlaneShuffleMatmulMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs
+  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS` rows whole, each a row of the block it unrolls
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
 
 # rdna-vulkan · 512 rows · f16 × q8 (rows)
@@ -1670,7 +1670,7 @@ served by: unit-registers 12/12
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (unit-whole-k): the unit microkernel holds from one to `PlaneShuffleMatmulMicrokernel::MAX_ROWS` rows whole, every one against one read of the rhs
+  refused (unit-whole-k): the unit microkernel holds from one to `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS` rows whole, each a row of the block it unrolls
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
 
 # rdna-vulkan · 512 rows · bf16 × q8 (rows)
@@ -2035,7 +2035,7 @@ served by: none
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -2060,7 +2060,7 @@ served by: plane-shuffle 12/20, plane-dequantize 1/1, cube-shuffle 15/16
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -2068,7 +2068,7 @@ served by: cube-shuffle 3/16
 served by: cube-shuffle 3/16
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
-  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n
+  refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
