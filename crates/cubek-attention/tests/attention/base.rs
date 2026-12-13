@@ -1,7 +1,8 @@
 //! What every attention routine computes: `out = softmax(scale · q · kᵀ) · v` over the keys each
-//! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`.
-//! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
-//! among the keys last or first, and a mask differs from head to head.
+//! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`,
+//! each into a caller's buffer whose axes lie in memory in another order. The cases are chosen to
+//! be awkward: no step of queries or keys divides them, the queries sit among the keys last or
+//! first, and a mask differs from head to head.
 
 use core::f64::consts::LN_2;
 use core::fmt::Debug;
@@ -11,7 +12,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubecl::zspace::{Shape, shape};
+use cubecl::zspace::{Shape, Strides, shape};
 use cubek_attention::{
     Attention, AttentionCache, AttentionCandidate, AttentionKernel, AttentionQueries,
     AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
@@ -21,7 +22,8 @@ use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
-    Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
+    Distribution, HostAttention, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput,
+    TestOutcome, ValidationResult, Written,
 };
 use half::f16;
 use std::collections::HashMap;
@@ -401,50 +403,29 @@ impl AttentionCase {
             value: 1.0,
         });
         let (key_scale, value_scale) = (key_scale as f64, value_scale as f64);
+        let host = HostAttention { scale };
         let mut out = vec![0f32; batch * seq_q * heads * val_dim];
         let mut logsumexp = vec![0f32; batch * heads * seq_q];
         for b in 0..batch {
             for h in 0..heads {
                 let kv = h / group;
+                let key = |j, d| k[((b * kv_heads + kv) * seq_kv + j) * head_dim + d] as f64;
+                let value = |j, c| v[((b * kv_heads + kv) * seq_kv + j) * val_dim + c] as f64;
                 for i in 0..seq_q {
-                    let query = &q[((b * heads + h) * seq_q + i) * head_dim..][..head_dim];
-                    let scores: Vec<Option<f64>> = (0..seq_kv)
-                        .map(|j| {
-                            self.sees(b, h, i, j).then(|| {
-                                let key =
-                                    &k[((b * kv_heads + kv) * seq_kv + j) * head_dim..][..head_dim];
-                                query
-                                    .iter()
-                                    .zip(key)
-                                    .map(|(x, y)| *x as f64 * *y as f64 * key_scale)
-                                    .sum::<f64>()
-                                    * scale
-                            })
-                        })
-                        .collect();
-                    let max = scores
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .reduce(f64::max)
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let total: f64 = scores.iter().flatten().map(|s| (s - max).exp()).sum();
-                    logsumexp[(b * heads + h) * seq_q + i] = (max + total.ln()) as f32;
-                    for c in 0..val_dim {
-                        let value: f64 = scores
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(j, s)| s.map(|s| (j, s)))
-                            .map(|(j, s)| {
-                                (s - max).exp()
-                                    * v[((b * kv_heads + kv) * seq_kv + j) * val_dim + c] as f64
-                                    * value_scale
-                            })
-                            .sum();
-                        out[((b * seq_q + i) * heads + h) * val_dim + c] = match total > 0.0 {
-                            true => (value / total) as f32,
-                            false => 0.0,
-                        };
+                    let at = ((b * heads + h) * seq_q + i) * head_dim;
+                    let query: Vec<f64> = q[at..at + head_dim].iter().map(|&x| x as f64).collect();
+                    let seen: Vec<usize> = (0..seq_kv).filter(|&j| self.sees(b, h, i, j)).collect();
+                    let attended = host.attend(
+                        &query,
+                        &seen,
+                        |j, d| key(j, d) * key_scale,
+                        |j, c| value(j, c) * value_scale,
+                        val_dim,
+                    );
+                    logsumexp[(b * heads + h) * seq_q + i] = attended.logsumexp as f32;
+                    let row = ((b * seq_q + i) * heads + h) * val_dim;
+                    for (cell, attended) in out[row..row + val_dim].iter_mut().zip(attended.out) {
+                        *cell = attended as f32;
                     }
                 }
             }
@@ -510,14 +491,16 @@ impl AttentionCase {
             }
             None => source,
         };
-        let (out_handle, out) = PlainTensor::empty_contiguous(
+        let (out_handle, out) = laid_out(
             client,
-            shape![self.batch, self.seq_q, self.heads, self.val_dim],
+            [self.batch, self.seq_q, self.heads, self.val_dim],
+            [0, 2, 1, 3],
             f16::elem_type_native(),
         );
-        let (logsumexp_handle, logsumexp) = PlainTensor::empty_contiguous(
+        let (logsumexp_handle, logsumexp) = laid_out(
             client,
-            shape![self.batch, self.heads, self.seq_q],
+            [self.batch, self.heads, self.seq_q],
+            [0, 2, 1],
             f32::elem_type_native(),
         );
         let tensors = AttentionTensors::attention(
@@ -561,6 +544,26 @@ impl AttentionCase {
     }
 }
 
+/// An empty buffer shaped `shape` whose axes lie in memory in `order`, outermost first: a
+/// permutation of the axes that leaves `shape` non-contiguous, so a kernel writing it as if it
+/// were contiguous fails.
+fn laid_out<const N: usize>(
+    client: &Client,
+    shape: [usize; N],
+    order: [usize; N],
+    element: ElemType,
+) -> (TensorHandle, PlainTensor) {
+    let mut strides = [0; N];
+    let mut stride = 1;
+    for &axis in order.iter().rev() {
+        strides[axis] = stride;
+        stride *= shape[axis];
+    }
+    let memory = client.empty(stride * element.size());
+    let handle = TensorHandle::new(memory, Shape::new(shape), Strides::new(&strides), element);
+    (handle.clone(), PlainTensor::from_handle(handle))
+}
+
 /// A kernel run as a strategy says on one case.
 #[derive(Clone)]
 pub(crate) struct ForwardCase {
@@ -582,14 +585,25 @@ impl Debug for ForwardCase {
 pub(crate) struct Forward {
     kernel: AttentionKernel,
     hw: Hardware,
+    /// The launches each case runs, one after another on one workspace, each into tensors of its
+    /// own.
+    launch_count: usize,
 }
 
 impl Forward {
     /// `kernel`, against the host.
     pub(crate) fn new(kernel: AttentionKernel) -> Self {
+        Self::on_one_workspace(kernel, 1)
+    }
+
+    /// `kernel`, launched `launch_count` times on each case on one workspace, every launch
+    /// against the host: a launch that leaves its workspace other than it found it fails the
+    /// next.
+    pub(crate) fn on_one_workspace(kernel: AttentionKernel, launch_count: usize) -> Self {
         Self {
             kernel,
             hw: Hardware::from_client(&cubecl::test_device().client()),
+            launch_count,
         }
     }
 
@@ -637,27 +651,54 @@ impl Forward {
 impl ScopeChecker for Forward {
     type Case = ForwardCase;
 
+    /// Each case's outcome, and one skip where there is no case: the device lists no setting of
+    /// the kernel, or none of the ones a test asks for.
+    #[track_caller]
+    fn check(&self, cases: impl IntoIterator<Item = Self::Case>) {
+        let client = cubecl::test_device().client();
+        let mut cases = cases.into_iter().peekable();
+        if cases.peek().is_none() {
+            let why = format!("the device lists no setting of {} to check", self.kernel);
+            TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
+        }
+        for case in cases {
+            self.outcome(&client, &case).enforce();
+        }
+    }
+
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        let (tensors, out, logsumexp) = case.case.tensors(client);
         let attention = Attention::new(case.strategy);
-        let workspace = AttentionWorkspace::allocate(client, attention.workspace_bytes(&tensors));
-        attention.execute(&tensors.with_workspace(workspace))?;
-        Ok(vec![
-            Written {
-                name: "out",
-                tensor: out,
-                host: HostDataType::F32,
-            },
-            Written {
-                name: "logsumexp",
-                tensor: logsumexp,
-                host: HostDataType::F32,
-            },
-        ])
+        let launches: Vec<_> = (0..self.launch_count)
+            .map(|_| case.case.tensors(client))
+            .collect();
+        let bytes = attention.workspace_bytes(&launches[0].0);
+        let workspace = AttentionWorkspace::allocate(client, bytes);
+        let mut written = Vec::with_capacity(2 * self.launch_count);
+        for (index, (tensors, out, logsumexp)) in launches.into_iter().enumerate() {
+            attention.execute(&tensors.with_workspace(workspace.clone()))?;
+            let names = match index {
+                0 => ["out", "logsumexp"],
+                _ => ["out, launched again", "logsumexp, launched again"],
+            };
+            written.extend(
+                [out, logsumexp]
+                    .into_iter()
+                    .zip(names)
+                    .map(|(tensor, name)| Written {
+                        name,
+                        tensor,
+                        host: HostDataType::F32,
+                    }),
+            );
+        }
+        Ok(written)
     }
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
-        case.case.reference().into()
+        let reference = case.case.reference();
+        (0..self.launch_count)
+            .flat_map(|_| reference.clone())
+            .collect()
     }
 
     /// `f16` inputs, and a softmax the device's `exp` takes. Over `e4m3` values the probabilities

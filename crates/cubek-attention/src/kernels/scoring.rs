@@ -67,3 +67,24 @@ impl core::hash::Hash for ScoreScale {
         self.identity().hash(state);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The standard scale over a head of 128 features is `1 / √128`.
+    #[test]
+    fn the_standard_scale_is_the_inverse_root_of_the_head_dim() {
+        let scale = ScoreScale::Standard.value_for_head_dim(128);
+
+        assert_eq!(scale, 1.0 / 128f32.sqrt());
+    }
+
+    /// A custom scale is taken whatever the head dim.
+    #[test]
+    fn a_custom_scale_ignores_the_head_dim() {
+        let scale = ScoreScale::Custom(0.25).value_for_head_dim(128);
+
+        assert_eq!(scale, 0.25);
+    }
+}

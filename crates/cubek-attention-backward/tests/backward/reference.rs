@@ -10,7 +10,9 @@ use cubek_attention_backward::{AttentionBackwardGradients, AttentionBackwardTens
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
-use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
+use cubek_test_utils::{
+    HostAttention, HostData, HostDataType, TestInput, TestOutcome, ValidationResult,
+};
 
 /// The shape of one backward pass, and how its queries see its keys.
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +108,7 @@ impl Reference {
         let (out_gradient, d_o) = input([batch, heads, seq_q, val_dim], 4);
         let get = |data: &HostData, index: [usize; 4]| data.get_f32(&index) as f64;
         let scale = case.scale();
+        let host = HostAttention { scale };
 
         let mut out = vec![0f64; batch * heads * seq_q * val_dim];
         let mut logsumexp = vec![0f64; batch * heads * seq_q];
@@ -115,39 +118,19 @@ impl Reference {
         for b in 0..batch {
             for h in 0..heads {
                 let kv = h / group;
+                let key = |j, d| get(&k, [b, kv, j, d]);
+                let value = |j, c| get(&v, [b, kv, j, c]);
                 for i in 0..seq_q {
                     let row = (b * heads + h) * seq_q + i;
-                    let scores: Vec<Option<f64>> = (0..seq_kv)
-                        .map(|j| {
-                            case.sees(b, h, i, j).then(|| {
-                                (0..head_dim)
-                                    .map(|d| get(&q, [b, h, i, d]) * get(&k, [b, kv, j, d]))
-                                    .sum::<f64>()
-                                    * scale
-                            })
-                        })
-                        .collect();
-                    let max = scores
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .reduce(f64::max)
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let lse = max
-                        + scores
-                            .iter()
-                            .flatten()
-                            .map(|s| (s - max).exp())
-                            .sum::<f64>()
-                            .ln();
-                    logsumexp[row] = lse;
-                    let p: Vec<f64> = scores
-                        .iter()
-                        .map(|s| s.map_or(0., |s| (s - lse).exp()))
-                        .collect();
-                    for c in 0..val_dim {
-                        out[row * val_dim + c] =
-                            (0..seq_kv).map(|j| p[j] * get(&v, [b, kv, j, c])).sum();
+                    let query: Vec<f64> = (0..head_dim).map(|d| get(&q, [b, h, i, d])).collect();
+                    let seen: Vec<usize> = (0..seq_kv).filter(|&j| case.sees(b, h, i, j)).collect();
+                    let attended = host.attend(&query, &seen, key, value, val_dim);
+                    logsumexp[row] = attended.logsumexp;
+                    out[row * val_dim..(row + 1) * val_dim].copy_from_slice(&attended.out);
+                    // Each key's probability, zero for a key the query does not see.
+                    let mut p = vec![0f64; seq_kv];
+                    for (&j, score) in seen.iter().zip(host.scores(&query, &seen, key)) {
+                        p[j] = (score - attended.logsumexp).exp();
                     }
                     let delta: f64 = (0..val_dim)
                         .map(|c| get(&d_o, [b, h, i, c]) * out[row * val_dim + c])

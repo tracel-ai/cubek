@@ -172,13 +172,16 @@ fn check_packed(case: Case) {
                     .map(|d| q.get_f32(&[b, h, i, d]) as f64)
                     .collect();
                 let seen: Vec<usize> = (0..seq_kv).filter(|&j| case.sees(b, h, i, j)).collect();
-                out.extend(host.attend(
-                    &query,
-                    &seen,
-                    |j, d| decoded_keys.decoded(key_row(j), d),
-                    |j, c| decoded_values.decoded(key_row(j), c),
-                    val_dim,
-                ));
+                out.extend(
+                    host.attend(
+                        &query,
+                        &seen,
+                        |j, d| decoded_keys.decoded(key_row(j), d),
+                        |j, c| decoded_values.decoded(key_row(j), c),
+                        val_dim,
+                    )
+                    .out,
+                );
             }
         }
     }

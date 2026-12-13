@@ -316,7 +316,7 @@ impl PagedPool {
                         }
                     };
                     let value = |j, c| values.decoded(self.vector(sequence, kv, j), c);
-                    out.extend(host.attend(&query, &seen, key, value, COORDS_COUNT));
+                    out.extend(host.attend(&query, &seen, key, value, COORDS_COUNT).out);
                 }
                 row += 1;
             }
