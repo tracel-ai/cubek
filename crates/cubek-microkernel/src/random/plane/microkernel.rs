@@ -9,6 +9,8 @@ const MOST_UNROLLED_STEP_COUNT: usize = 8;
 /// One plane's run: each draw of `D` off this lane's generator, seeded for its position in the
 /// launch, written to the lines of one step of `plane`'s walk, a line of each row of the step,
 /// the row's lines one per lane. The steps are written out where the walk holds a known few.
+///
+/// Assumes what `PlaneRandomMicrokernel::random` assumes.
 #[cube]
 pub fn plane_random_microkernel<D: Distribution, E: Numeric, N: Size>(
     plane: &Region,

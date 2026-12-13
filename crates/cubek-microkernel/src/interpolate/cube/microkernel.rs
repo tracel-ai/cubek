@@ -5,6 +5,8 @@ use cubecl::{self as cubecl, cube};
 /// One block of the cube's walk: this plane's rows, then this unit's columns and channel lines,
 /// each output cell contracting its whole tap window, `weights` by `input`, into `output`, in the
 /// registers `software_matmul` lays out.
+///
+/// Assumes what `CubeInterpolateMicrokernel::interpolate` assumes.
 #[cube]
 pub fn cube_interpolate_microkernel(
     block: &Region,

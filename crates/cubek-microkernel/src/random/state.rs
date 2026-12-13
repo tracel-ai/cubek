@@ -95,7 +95,12 @@ impl<N: Size> PrngState<N> {
         }
     }
 
-    /// Advance every generator and return their combined output.
+    /// The next draw off this state.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each of the four generators steps once, component by component.
+    /// - It returns their xor, component `c` from component `c`'s generators alone.
     pub fn advance(&mut self) -> Vector<u32, N> {
         self.taus_0 = taus_step(self.taus_0, TAUS_0);
         self.taus_1 = taus_step(self.taus_1, TAUS_1);

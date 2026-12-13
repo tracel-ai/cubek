@@ -14,7 +14,7 @@ pub enum TranscendentalForm {
 impl TranscendentalForm {
     /// Both forms, the one `hw` is expected to run faster first: polynomials where a core sweeps
     /// the units, as on a CPU runtime, the instructions where cubes spread over workers.
-    pub(crate) fn by_preference(hw: &Hardware) -> [Self; 2] {
+    pub(crate) fn from_hardware(hw: &Hardware) -> [Self; 2] {
         match hw.unit_dispatch() {
             UnitDispatch::Sweeping { .. } => [Self::Polynomial, Self::Instructions],
             UnitDispatch::Spread => [Self::Instructions, Self::Polynomial],
@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn a_cpu_runtime_prefers_polynomials() {
-        let forms = TranscendentalForm::by_preference(&devices::cpu_12());
+        let forms = TranscendentalForm::from_hardware(&devices::cpu_12());
         assert_eq!(
             forms,
             [
@@ -50,7 +50,7 @@ mod tests {
 
     #[test]
     fn a_gpu_prefers_its_instructions() {
-        let forms = TranscendentalForm::by_preference(&devices::m2_pro());
+        let forms = TranscendentalForm::from_hardware(&devices::m2_pro());
         assert_eq!(
             forms,
             [

@@ -92,7 +92,7 @@ impl Microkernel for UnitRandomMicrokernel {
 
 /// The settings at each transcendental form, `hw`'s preferred first.
 fn listed_settings(hw: &Hardware) -> Vec<UnitRandomMicrokernelSettings> {
-    TranscendentalForm::by_preference(hw)
+    TranscendentalForm::from_hardware(hw)
         .map(|form| UnitRandomMicrokernelSettings { form })
         .to_vec()
 }

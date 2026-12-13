@@ -3,7 +3,7 @@ use crate::kernels::filter::SeparableFilterFamily;
 use crate::kernels::geometry::TileGeometry;
 use crate::kernels::space;
 use crate::kernels::{
-    CubeInterpolateRoutineSettings, InterpolateBinding, InterpolateRoutine,
+    CubeInterpolateRoutine, CubeInterpolateRoutineSettings, InterpolateBinding, InterpolateRoutine,
     InterpolateRoutineProblem, InterpolateTensors,
 };
 use cubecl::tile::Partitioning;
@@ -56,16 +56,13 @@ impl Routine for CubeStagedInterpolateRoutine {
             .collect()
     }
 
-    /// Its own code reads nothing: every access is its microkernel's, over a unit's channel run.
+    /// As [`CubeInterpolateRoutine`]'s: the stage changes no access its microkernel makes.
     fn vectorize(
         microkernel: &CubeInterpolateMicrokernel,
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        let cube_space = InterpolateCubeSpace {
-            channel_count: partitioning.leaf().extent(space::CHANNEL),
-        };
-        microkernel.vectorize(&cube_space, vectorization);
+        CubeInterpolateRoutine::vectorize(microkernel, partitioning, vectorization);
     }
 
     fn prepare(
