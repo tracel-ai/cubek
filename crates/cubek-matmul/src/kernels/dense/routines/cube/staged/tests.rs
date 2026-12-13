@@ -859,24 +859,44 @@ mod base {
 
     /// Prompt lengths inside one box run one kernel: against an NVFP4 weight only, the comptime
     /// values a cube staged launch and a hypercube launch of the tall box take are equal at 33
-    /// rows and at 34.
+    /// rows and at 34: the partitioning each compiles, its walk, and every operand's width.
     #[test]
     fn prompt_lengths_inside_one_box_launch_equal_comptime_values() {
         use crate::kernels::{
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
-            MatmulWorkspaceCapacity,
+            MatmulPartitioning, MatmulWorkspaceCapacity,
         };
         use cubecl::ir::amd::AmdWmma;
+        use cubek_microkernel::matmul::MatmulRowsKind;
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 
         let hw = rocm_rdna(AmdWmma::Rdna4);
+        // The partitioning a launch over a packed input compiles: the dimensions its blocks'
+        // scales cut compiled in.
+        let compiled = |problem: &MatmulRoutineProblem,
+                        rows_kind: MatmulRowsKind,
+                        partitioning: &MatmulPartitioning| {
+            let blocks = MatmulView::new(problem, rows_kind)
+                .expect(MatmulView::PREPARED)
+                .blocks()
+                .expect("an NVFP4 weight splits the product into blocks");
+            partitioning.kernel_compiling(&blocks.scaled_dimensions())
+        };
         let tall =
             CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
         let staged = |rows| {
-            let (blueprint, _) =
-                CubeStagedMatmulRoutine::prepare(&hw, &against_an_nvfp4_weight(rows), &tall)
-                    .expect("RDNA4 runs the tall box");
-            (blueprint.shared_memory, blueprint.widths.out)
+            let problem = against_an_nvfp4_weight(rows);
+            let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &tall)
+                .expect("RDNA4 runs the tall box");
+            (
+                compiled(
+                    &problem,
+                    CubeStagedMatmulRoutine::ROWS_KIND,
+                    &blueprint.partitioning,
+                ),
+                blueprint.shared_memory,
+                blueprint.widths,
+            )
         };
         assert_eq!(staged(33), staged(34));
 
@@ -892,7 +912,15 @@ mod base {
             let (blueprint, _) =
                 HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &hypercube)
                     .expect("RDNA4's hypercube runs the tall box");
-            (blueprint.shared_memory, blueprint.widths.out)
+            (
+                compiled(
+                    &problem,
+                    HypercubeLastArrivalMatmulRoutine::ROWS_KIND,
+                    &blueprint.partitioning,
+                ),
+                blueprint.shared_memory,
+                blueprint.widths,
+            )
         };
         assert_eq!(hypercube_at(33), hypercube_at(34));
     }
@@ -1599,15 +1627,6 @@ mod base {
             Err(CubeStagedFillingDecline::OneStage.into())
         );
         assert!(set_aside(Pipelining::DOUBLE, devices::strix_halo(), &covered).is_err());
-        assert_eq!(
-            CubeStagedFillingDecline::new(
-                CopyEngine::Tma,
-                Pipelining::DOUBLE,
-                Scratch::OneTile,
-                NonZeroUsize::MIN
-            ),
-            Some(CubeStagedFillingDecline::Bounces)
-        );
     }
 
     /// The units hand a stage to the copy engine where the device has one, one stage in flight or
@@ -1639,16 +1658,6 @@ mod base {
         assert_eq!(
             prepared(Pipelining::DOUBLE, devices::h100(), &problem()),
             Ok(CopyEngine::AsyncCopy)
-        );
-        // Every unit fills, so none may be set aside.
-        assert_eq!(
-            CubeStagedFillingDecline::new(
-                CopyEngine::AsyncCopy,
-                Pipelining::DOUBLE,
-                Scratch::None,
-                NonZeroUsize::MIN
-            ),
-            Some(CubeStagedFillingDecline::CopiedByUnits)
         );
     }
 

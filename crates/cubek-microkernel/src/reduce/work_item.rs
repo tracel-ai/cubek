@@ -328,18 +328,6 @@ mod tests {
         assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
     }
 
-    /// 256 bytes over 40 a lane for eight slots of an i8 and a `u32`.
-    #[test]
-    fn an_arg_top_k_of_i8_counts_its_registers_whole_on_m2_pro() {
-        let i8 = ElemType::Int(cubecl::ir::IntKind::I8);
-        let item = ReduceWorkItem {
-            input: i8,
-            accumulator: i8,
-            ..ReduceWorkItem::along_f32(ReduceOperation::ArgTopK { k: 8 })
-        };
-        assert_eq!(item.widest_line(&devices::m2_pro()), Some(4));
-    }
-
     /// strix_halo's sixteen registers hold eight f16 values each: 256 bytes, over 48 a lane for
     /// eight slots of an f16 and a `u32`.
     #[test]

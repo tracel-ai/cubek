@@ -11,7 +11,7 @@ use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, N, NI};
 
 /// What a routine's launch compiles: the microkernel, the partitioning that places its
-/// work items, the width each operand binds at, and how the routine lays out shared memory.
+/// work items, the width each operand binds at, and what its cubes walk beside the microkernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulBlueprint<M, SM = ()> {
     pub microkernel: M,
@@ -19,7 +19,12 @@ pub struct MatmulBlueprint<M, SM = ()> {
     pub widths: MatmulOperands<usize>,
     /// How each packed operand's block scales are bound when stages are filled without TMA.
     pub block_scales: MatmulOperands<BlockScales>,
-    /// How the routine lays out the shared memory its walk holds; `()` for one that holds none.
+    /// What a cube staged or hypercube routine's cubes walk, as its microkernel's resolution
+    /// settled it: the resolved walk each cube runs, its ring's room counted, and how a stage it
+    /// holds lays its cells out
+    /// ([`CubeStagedMatmulRoutineWalk`](crate::kernels::CubeStagedMatmulRoutineWalk),
+    /// [`HypercubeLastArrivalMatmulRoutineWalk`](crate::kernels::HypercubeLastArrivalMatmulRoutineWalk));
+    /// `()` for a routine whose cubes walk no stages.
     pub shared_memory: SM,
 }
 

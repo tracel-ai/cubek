@@ -34,6 +34,9 @@ interpolate = []
 pool = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
+# Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel
+# its routine prepared. Only dev-dependencies turn it on.
+testing = []
 
 [dependencies]
 cubek-std = { workspace = true }

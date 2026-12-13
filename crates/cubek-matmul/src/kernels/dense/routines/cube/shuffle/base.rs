@@ -705,7 +705,7 @@ mod tests {
                     Err(Decline::Unserved { why }) => {
                         assert_eq!(
                             why,
-                            CubeShuffleMatmulMicrokernel::FRAGMENT_DECLINE,
+                            CubeShuffleMatmulMicrokernel::decline(&settings.microkernel),
                             "{other:?}"
                         )
                     }
@@ -734,24 +734,41 @@ mod tests {
         );
     }
 
-    /// Row counts in one bucket run one kernel: the comptime values a cube shuffle launch takes
-    /// against an NVFP4 rhs are equal at 5 rows and at 8, its planes software or tensor-core.
+    /// Row counts in one bucket lay the launch out alike: the comptime values a cube shuffle launch
+    /// takes against an NVFP4 rhs are equal at 5 rows and at 8, its planes software or tensor-core:
+    /// the levels it compiles and every extent of its space but the rows, its resolved microkernel
+    /// and reads, whether its cubes share boxes, and every operand's width. The rows it compiles
+    /// are those its cube's box holds, every row of the product where its planes cut no `M`.
     #[test]
     fn row_counts_in_one_bucket_launch_equal_comptime_values() {
+        use cubek_std::matmul_dimensions::MI;
+
         let hw = tensor_cores();
         let launched = |rows, settings: &CubeShuffleMatmulRoutineSettings| {
             let problem = nvfp4(&hw, rows, 2560, 4096);
             let (blueprint, _) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, settings)
                 .unwrap_or_else(|error| panic!("{rows} rows at {settings}: {error:?}"));
-            let item = MatmulView::new(&problem, CubeShuffleMatmulRoutine::ROWS_KIND)
-                .expect(MatmulView::PREPARED)
-                .work_item();
+            let view = MatmulView::new(&problem, CubeShuffleMatmulRoutine::ROWS_KIND)
+                .expect(MatmulView::PREPARED);
+            let blocks = view
+                .blocks()
+                .expect("an NVFP4 rhs splits the product into blocks");
+            let item = view.work_item();
+            let compiled = blueprint
+                .partitioning
+                .kernel_compiling(&blocks.scaled_dimensions());
+            let extents: Vec<_> = compiled
+                .space()
+                .extents()
+                .filter(|&(dimension, _)| dimension != MI)
+                .collect();
             let microkernel = blueprint.microkernel;
             (
+                (compiled.levels().to_vec(), extents),
                 microkernel.resolved(),
                 microkernel.reads(&item),
                 blueprint.partitioning.shares_boxes(),
-                blueprint.widths.out,
+                blueprint.widths,
             )
         };
         for settings in [CubeShuffleMatmulRoutineSettings::PACKED, fragments(1, 8)] {
