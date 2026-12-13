@@ -480,9 +480,9 @@ mod destination_serde {
     }
 }
 
-/// Unified autotune key for tiled matrix multiplication. [`from_metadata`](Self::from_metadata)
-/// buckets a launch's extents into one; [`dense`](Self::dense) and a struct literal take them as
-/// given.
+/// Unified autotune key for tiled matrix multiplication. [`from_metadata`](Self::from_metadata),
+/// and [`from_tensors`](Self::from_tensors) through it, bucket a launch's extents into one;
+/// [`dense`](Self::dense) and a struct literal take them as given.
 #[derive(Hash, Eq, PartialEq, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct MatmulKey {
     pub elements: MatmulElements,
@@ -597,6 +597,11 @@ pub struct OperandMetadata<'a> {
 
 impl MatmulKey {
     /// Constructs a [`MatmulKey`] directly from validated [`MatmulTensors`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Those of [`from_metadata`](Self::from_metadata), on the metadata and options `tensors`
+    ///   states.
     pub fn from_tensors<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> Self {
         let problem = tensors.problem();
         let lhs_meta = match problem.index {
@@ -672,21 +677,25 @@ impl MatmulKey {
     ///   pitched and tiled layouts.
     /// - A zero extent keys as zero, never clamped to `1`.
     /// - Each of `m`, `n`, `k` and the batch count takes `O(log N)` distinct values over extents
-    ///   up to `N`: a nonzero extent keys to a value in its power-of-two bucket, fixed by the
-    ///   bucket and the divisibility it keeps, with `m`'s bucket capped at `MAX_M_BUCKET_COUNT`
-    ///   and the batch count's at `MAX_BATCH_BUCKET_COUNT`. Only where the rhs is shared and more
-    ///   than one batch streams between one and `MAX_EXACT_STREAMED_ROW_COUNT` rows do `m` and
-    ///   the batch count stay exact.
+    ///   up to `N`: a nonzero extent no larger than the largest power of two a `usize` holds keys
+    ///   to a value in its power-of-two bucket, fixed by the bucket and the divisibility it keeps,
+    ///   with `m`'s bucket capped at `MAX_M_BUCKET_COUNT` (8192) and the batch count's at
+    ///   `MAX_BATCH_BUCKET_COUNT` (64), but for the few `m` and batch counts the next bullet keeps
+    ///   as given.
+    /// - Where the rhs is shared, more than one batch streams and `m * batches` lies between one
+    ///   and the larger of [`FLOAT_FEW_ROWS`] and [`QUANTIZED_FEW_ROWS`], `m` and the batch count
+    ///   are kept as given.
     /// - Power-of-two divisibility along `k`, `n` and col-major `m` is kept up to each extent's
     ///   alignment ceiling: [`LineAlignment::MAX_LANE_COUNT`] along a float product's `k` and `n`
-    ///   and along col-major `m`, and `MAX_PACKED_K_ALIGN_COUNT` and `MAX_PACKED_N_ALIGN_COUNT`
-    ///   along a packed product's `k` and `n`.
+    ///   and along col-major `m`, and `MAX_PACKED_K_ALIGN_COUNT` (8192) and
+    ///   `MAX_PACKED_N_ALIGN_COUNT` (4096) along a packed product's `k` and `n`.
     /// - Where the rhs is shared, [`streamed_rows`](Self::streamed_rows) is at most
     ///   [`FLOAT_FEW_ROWS`], and at most [`QUANTIZED_FEW_ROWS`], exactly where the launch's
     ///   `m * batches` is.
     /// - Launches that differ in their elements, output layout, destination, requested
-    ///   `MatmulReading`, workspace or index table, or in an output or operand start alignment
-    ///   classed up to [`StartAlignment::MAX_BYTES`], key differently.
+    ///   `MatmulReading`, whether a workspace is bound, the index table as [`MatmulIndexKey`]
+    ///   classes it, or an output or operand start alignment classed up to
+    ///   [`StartAlignment::MAX_BYTES`], key differently.
     ///
     /// # Panics
     ///
