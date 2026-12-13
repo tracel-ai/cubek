@@ -1,5 +1,5 @@
 use crate::random::{
-    Distribution, DistributionArgs, DrawnLines, PrngState, Transcendentals,
+    Distribution, DistributionArgs, DrawnLines, PrngState, TranscendentalForm,
     to_unit_interval_closed_open,
 };
 use cubecl::prelude::*;
@@ -35,7 +35,7 @@ impl Distribution for Uniform {
         out: &mut Tile,
         lines: &DrawnLines,
         nth: usize,
-        #[comptime] _transcendentals: Transcendentals,
+        #[comptime] _form: TranscendentalForm,
     ) {
         let uniform = fma(
             to_unit_interval_closed_open(state.advance()),

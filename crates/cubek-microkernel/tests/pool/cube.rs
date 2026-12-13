@@ -1,7 +1,7 @@
 //! The cube max pool microkernel alone: each block of a cube's walk, its units each a run of
 //! channels of one output position.
 
-use crate::launch::pool::WindowDimension;
+use crate::launch::WindowDimension;
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 

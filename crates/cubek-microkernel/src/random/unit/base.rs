@@ -1,4 +1,5 @@
-use crate::random::Transcendentals;
+use super::settings::UnitRandomMicrokernelSettings;
+use crate::random::TranscendentalForm;
 use cubecl::tile::launch::Vectorization;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -10,17 +11,7 @@ use cubek_std::microkernel::{
 /// Every device runs it: it asks nothing of the plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRandomMicrokernel {
-    pub transcendentals: Transcendentals,
-}
-
-/// A unit's draws have nothing a measurement settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnitRandomMicrokernelSettings;
-
-impl core::fmt::Display for UnitRandomMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("one-unit")
-    }
+    pub form: TranscendentalForm,
 }
 
 impl Microkernel for UnitRandomMicrokernel {
@@ -41,7 +32,7 @@ impl Microkernel for UnitRandomMicrokernel {
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         core::iter::once(Self {
-            transcendentals: Transcendentals::of(hw),
+            form: TranscendentalForm::from_hardware(hw),
         })
     }
 

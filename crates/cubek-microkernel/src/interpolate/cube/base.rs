@@ -1,3 +1,4 @@
+use super::settings::CubeInterpolateMicrokernelSettings;
 use crate::interpolate::{InterpolateOperand, InterpolateWorkItem};
 use cubecl::tile::SoftwareMatmul;
 use cubecl::tile::launch::Vectorization;
@@ -13,16 +14,6 @@ use cubek_std::microkernel::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeInterpolateMicrokernel {
     pub software_matmul: SoftwareMatmul,
-}
-
-/// A block's microkernel has nothing a measurement settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeInterpolateMicrokernelSettings;
-
-impl core::fmt::Display for CubeInterpolateMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("registers")
-    }
 }
 
 impl Microkernel for CubeInterpolateMicrokernel {

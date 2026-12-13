@@ -23,7 +23,7 @@ pub fn unit_random_microkernel<D: Distribution, E: Numeric, N: Size>(
             out,
             &lines,
             nth,
-            microkernel.transcendentals,
+            microkernel.form,
         );
     }
 }

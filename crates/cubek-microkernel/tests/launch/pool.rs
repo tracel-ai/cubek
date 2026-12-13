@@ -13,7 +13,7 @@ use cubek_microkernel::pool::cube::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-pub use super::window::{Channels, WindowDimension, WindowedLaunch};
+use super::window::{Channels, WindowDimension, WindowedLaunch};
 
 /// A max pool microkernel ready to launch.
 #[derive(Debug, Clone, Copy)]

@@ -1,7 +1,8 @@
 //! What every max pool microkernel computes alone: each output cell the largest tap of its window
 //! that lies inside the input.
 
-use crate::launch::pool::{Channels, PoolLaunch, WindowDimension};
+use crate::launch::pool::PoolLaunch;
+use crate::launch::{Channels, WindowDimension};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -9,8 +10,8 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// A max pool on the host: its NHWC input, distinct eighths exact in `f16` so every window has
 /// one largest tap, and what it writes.
@@ -60,13 +61,13 @@ impl HostPool {
 }
 
 /// The max pool microkernel `hw` picks for each case.
-pub(crate) struct Pool {
+pub struct Pool {
     pub hw: Hardware,
 }
 
 /// An input of `element` pooled under `windows`, a unit `channel_block` channels a step.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PoolCase {
+pub struct PoolCase {
     pub element: ElemType,
     pub windows: [WindowDimension; 2],
     pub input: [usize; 2],

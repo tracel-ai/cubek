@@ -1,5 +1,5 @@
 use crate::random::{
-    Distribution, DistributionArgs, DrawnLines, PrngState, Transcendentals, polynomial,
+    Distribution, DistributionArgs, DrawnLines, PrngState, TranscendentalForm, polynomial,
     to_unit_interval_open,
 };
 use core::f32::consts::PI;
@@ -37,19 +37,19 @@ impl Distribution for Normal {
         out: &mut Tile,
         lines: &DrawnLines,
         nth: usize,
-        #[comptime] transcendentals: Transcendentals,
+        #[comptime] form: TranscendentalForm,
     ) {
         // Both arms need the open interval: `ln(0)` is `-inf` in hardware and a large
         // finite value in the polynomial arm, so a closed draw would disagree.
         let unit_0 = to_unit_interval_open(state.advance());
         let unit_1 = to_unit_interval_open(state.advance());
 
-        let (log, cosine, sine) = match transcendentals {
-            Transcendentals::Instructions => {
+        let (log, cosine, sine) = match form {
+            TranscendentalForm::Instructions => {
                 let angle = Vector::new(2.0f32 * PI) * unit_1;
                 (unit_0.ln(), angle.cos(), angle.sin())
             }
-            Transcendentals::Polynomial => {
+            TranscendentalForm::Polynomial => {
                 let (cosine, sine) = polynomial::cos_sin_turns(unit_1);
                 (polynomial::ln(unit_0), cosine, sine)
             }

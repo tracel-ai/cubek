@@ -3,6 +3,8 @@
 
 mod base;
 mod microkernel;
+mod settings;
 
-pub use base::*;
+pub use base::CubeMaxPoolMicrokernel;
 pub use microkernel::*;
+pub use settings::CubeMaxPoolMicrokernelSettings;

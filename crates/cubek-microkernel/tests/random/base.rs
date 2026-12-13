@@ -19,14 +19,14 @@ const SEEDS: [u32; 4] = [12_345, 67_890, 13_579, 24_680];
 
 /// The distributions a draw turns the generator's values into.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum HostDistribution {
+pub enum HostDistribution {
     Uniform { lower: f32, upper: f32 },
     Bernoulli { probability: f32 },
     Normal { mean: f32, std: f32 },
 }
 
 /// Every distribution, at parameters away from their defaults.
-pub(crate) const DISTRIBUTIONS: [HostDistribution; 3] = [
+pub const DISTRIBUTIONS: [HostDistribution; 3] = [
     HostDistribution::Uniform {
         lower: -3.0,
         upper: 5.0,
@@ -115,13 +115,13 @@ impl HostGenerator {
 }
 
 /// The random microkernel `hw` picks for each case.
-pub(crate) struct Random {
+pub struct Random {
     pub hw: Hardware,
 }
 
 /// Which microkernel draws the run.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RandomScope {
+pub enum RandomScope {
     /// One unit, over `lines` lines.
     Unit { lines: usize },
     /// One plane at its settings.
@@ -130,7 +130,7 @@ pub(crate) enum RandomScope {
 
 /// A distribution drawn by a scope, `width` values a line.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RandomCase {
+pub struct RandomCase {
     pub distribution: HostDistribution,
     pub scope: RandomScope,
     pub width: usize,
@@ -138,7 +138,7 @@ pub(crate) struct RandomCase {
 
 impl RandomCase {
     /// Every distribution drawn by `scope`, at each of `widths`.
-    pub(crate) fn every_distribution(scope: RandomScope, widths: &[usize]) -> Vec<Self> {
+    pub fn every_distribution(scope: RandomScope, widths: &[usize]) -> Vec<Self> {
         widths
             .iter()
             .flat_map(|&width| {

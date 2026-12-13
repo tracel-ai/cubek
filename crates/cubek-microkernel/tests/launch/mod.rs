@@ -33,5 +33,7 @@ mod window;
 
 #[cfg(feature = "matmul")]
 pub use lines::Lines;
+#[cfg(any(feature = "pool", feature = "interpolate"))]
+pub use window::{Channels, WindowDimension};
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 pub use row_batch::RowBatch;

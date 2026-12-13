@@ -1,7 +1,8 @@
 //! What every interpolate microkernel computes alone: each output cell its window's taps inside
 //! the input, each weighted, summed.
 
-use crate::launch::interpolate::{Channels, InterpolateLaunch, WindowDimension};
+use crate::launch::interpolate::InterpolateLaunch;
+use crate::launch::{Channels, WindowDimension};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -9,8 +10,8 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// An interpolation on the host: its NHWC input and its weights, eighths and sixteenths exact in
 /// `f16`, and what it writes.
@@ -74,13 +75,13 @@ impl HostInterpolate {
 }
 
 /// The interpolate microkernel `hw` picks for each case.
-pub(crate) struct Interpolate {
+pub struct Interpolate {
     pub hw: Hardware,
 }
 
 /// An input of `element` resampled under `windows`, a unit `channel_block` channels a step.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct InterpolateCase {
+pub struct InterpolateCase {
     pub element: ElemType,
     pub windows: [WindowDimension; 2],
     pub input: [usize; 2],

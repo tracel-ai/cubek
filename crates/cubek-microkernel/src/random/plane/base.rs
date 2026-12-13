@@ -1,4 +1,5 @@
-use crate::random::Transcendentals;
+use super::settings::PlaneRandomMicrokernelSettings;
+use crate::random::TranscendentalForm;
 use cubecl::tile::launch::Vectorization;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -11,21 +12,9 @@ use cubek_std::microkernel::{
 /// Every device runs it: its lanes share nothing, so a plane of one unit is a plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRandomMicrokernel {
-    pub transcendentals: Transcendentals,
+    pub form: TranscendentalForm,
     /// Values one lane writes over the plane's run.
     pub values_per_lane: usize,
-}
-
-/// How many values a lane writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneRandomMicrokernelSettings {
-    pub values_per_lane: usize,
-}
-
-impl core::fmt::Display for PlaneRandomMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "values-per-lane={}", self.values_per_lane)
-    }
 }
 
 impl Microkernel for PlaneRandomMicrokernel {
@@ -49,7 +38,7 @@ impl Microkernel for PlaneRandomMicrokernel {
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         core::iter::once(Self {
-            transcendentals: Transcendentals::of(hw),
+            form: TranscendentalForm::from_hardware(hw),
             values_per_lane: settings.values_per_lane,
         })
     }

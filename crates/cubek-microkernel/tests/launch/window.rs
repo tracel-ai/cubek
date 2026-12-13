@@ -10,12 +10,12 @@ use cubecl::tile::{
 };
 use cubek_std::Hardware;
 
-pub(crate) const BATCH: Dimension = Dimension(0);
-pub(crate) const OUTPUT_H: Dimension = Dimension(1);
-pub(crate) const OUTPUT_W: Dimension = Dimension(2);
-pub(crate) const TAP_H: Dimension = Dimension(3);
-pub(crate) const TAP_W: Dimension = Dimension(4);
-pub(crate) const CHANNEL: Dimension = Dimension(5);
+pub const BATCH: Dimension = Dimension(0);
+pub const OUTPUT_H: Dimension = Dimension(1);
+pub const OUTPUT_W: Dimension = Dimension(2);
+pub const TAP_H: Dimension = Dimension(3);
+pub const TAP_W: Dimension = Dimension(4);
+pub const CHANNEL: Dimension = Dimension(5);
 
 /// How a window of one dimension lands on the input: output position `o` and tap `t` read input
 /// position `o · stride + t · dilation - padding`.
@@ -32,7 +32,9 @@ impl WindowDimension {
     pub fn outputs(&self, input: usize) -> usize {
         (input + 2 * self.padding - self.dilation * (self.taps - 1) - 1) / self.stride + 1
     }
+}
 
+impl WindowDimension {
     /// The input dimension this window reads, from `output` and `tap`.
     fn input_dimension(&self, output: Dimension, tap: Dimension) -> PhysicalAxisMap {
         PhysicalAxisMap::affine(&[(output, self.stride), (tap, self.dilation)])
@@ -66,7 +68,7 @@ impl WindowedLaunch {
     /// # Errors
     ///
     /// Why the `channels` do not walk in whole blocks of the plane.
-    pub(crate) fn new(
+    pub fn new(
         hw: &Hardware,
         windows: [WindowDimension; 2],
         input: [usize; 2],
@@ -101,7 +103,7 @@ impl WindowedLaunch {
     /// # Errors
     ///
     /// Why the tile DSL cannot place it.
-    pub(crate) fn launcher(&self, client: &Client) -> Result<Launcher, Decline> {
+    pub fn launcher(&self, client: &Client) -> Result<Launcher, Decline> {
         let [rows, cols] = self.windows;
         let [out_h, out_w] = self.outputs();
         let space = Space::new(&[
@@ -134,7 +136,7 @@ impl WindowedLaunch {
     }
 
     /// `input` gathered over every output position's window, its reads past the edge masked.
-    pub(crate) fn gathered(&self, input: TensorArg, element: ElemType) -> TileTensorLaunch {
+    pub fn gathered(&self, input: TensorArg, element: ElemType) -> TileTensorLaunch {
         let [rows, cols] = self.windows;
         let projection = Projection::new(
             &[BATCH, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W, CHANNEL],
@@ -154,7 +156,7 @@ impl WindowedLaunch {
     }
 
     /// `output` `[1, oh, ow, channels]`, row-major.
-    pub(crate) fn output(&self, output: TensorArg, element: ElemType) -> TileTensorLaunch {
+    pub fn output(&self, output: TensorArg, element: ElemType) -> TileTensorLaunch {
         TileTensorLaunch::new(
             output,
             element,

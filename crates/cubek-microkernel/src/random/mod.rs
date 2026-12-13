@@ -13,6 +13,7 @@ mod normal;
 pub mod plane;
 pub mod polynomial;
 mod state;
+mod transcendental_form;
 mod uniform;
 pub mod unit;
 
@@ -21,4 +22,5 @@ pub use distribution::*;
 pub use interval::*;
 pub use normal::*;
 pub use state::*;
+pub use transcendental_form::*;
 pub use uniform::*;

@@ -16,8 +16,7 @@ use cubek_microkernel::interpolate::cube::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-use super::window::{BATCH, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W};
-pub use super::window::{Channels, WindowDimension, WindowedLaunch};
+use super::window::{BATCH, Channels, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W, WindowDimension, WindowedLaunch};
 
 /// An interpolate microkernel ready to launch.
 #[derive(Debug, Clone, Copy)]

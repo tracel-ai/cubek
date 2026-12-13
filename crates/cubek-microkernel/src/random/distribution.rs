@@ -1,7 +1,6 @@
-use crate::random::PrngState;
+use crate::random::{PrngState, TranscendentalForm};
 use cubecl::prelude::*;
 use cubecl::tile::Tile;
-use cubek_std::Hardware;
 
 /// A distribution's host side: its parameters as one launch argument, and how many output lines
 /// one draw writes.
@@ -13,28 +12,6 @@ pub trait DistributionArgs: Send + Sync + 'static {
     const LINES_PER_DRAW: usize;
 
     fn args(self) -> <Self::Args as LaunchArg>::RuntimeArg;
-}
-
-/// How a draw evaluates the transcendentals a distribution needs: the device's instructions, or
-/// polynomials where the device has no vector math to issue them as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Transcendentals {
-    /// `ln`, `cos` and `sin` as the device's instructions: a GPU's.
-    Instructions,
-    /// [`polynomial`](crate::random::polynomial)s: a CPU's, whose JIT scalarizes every
-    /// transcendental into a libm call per component.
-    Polynomial,
-}
-
-impl Transcendentals {
-    /// The way `hw` evaluates transcendentals cheaply: a CPU runtime's JIT has no vector math
-    /// behind them.
-    pub fn of(hw: &Hardware) -> Self {
-        match hw.properties.hardware.num_cpu_cores {
-            Some(_) => Self::Polynomial,
-            None => Self::Instructions,
-        }
-    }
 }
 
 /// A distribution a unit draws from: its parameters, splat to the line once, and how one draw
@@ -54,7 +31,7 @@ pub trait Distribution: DistributionArgs {
         out: &mut Tile,
         lines: &DrawnLines,
         nth: usize,
-        #[comptime] transcendentals: Transcendentals,
+        #[comptime] form: TranscendentalForm,
     );
 }
 
