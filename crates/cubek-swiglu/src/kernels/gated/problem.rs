@@ -4,6 +4,7 @@ use crate::kernels::GatedSink;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
 use cubek_matmul::kernels::MatmulRoutineProblem;
+use cubek_microkernel::swiglu::cube::Nvfp4Packing;
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
@@ -64,7 +65,7 @@ fn nvfp4_demand(
     extra_weight: usize,
     out_elem_bytes: usize,
 ) -> Work {
-    let out_bytes = elements / 2 + elements / 16;
+    let out_bytes = Nvfp4Packing::nvfp4().stored_bytes_of_values(elements);
     let plain_out_bytes = elements * out_elem_bytes;
     Work {
         compute_ops: roles * one_role.compute_ops

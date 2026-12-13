@@ -69,6 +69,14 @@ impl Nvfp4Packing {
     pub fn nvfp4() -> Self {
         Self::from_scheme(&NVFP4)
     }
+
+    /// Bytes `value_count` values of a row take packed, with the block scales of their whole
+    /// blocks.
+    pub fn stored_bytes_of_values(&self, value_count: usize) -> usize {
+        let byte_bits = u8::BITS as usize;
+        value_count / (byte_bits / self.value_bits)
+            + value_count / self.block_value_count * (self.scale_bits / byte_bits)
+    }
 }
 
 impl Nvfp4Packing {
@@ -129,5 +137,24 @@ mod tests {
         assert_eq!(packing.group_lane_count, 8usize);
         assert_eq!(packing.block_lane_count, 2usize);
         assert_eq!(packing.block_partner_lane_mask, 1usize);
+    }
+
+    /// Half a byte a value and a byte a whole block, as the gated product counted them.
+    #[test]
+    fn stored_bytes_are_half_a_byte_a_value_and_a_byte_a_block() {
+        let packing = Nvfp4Packing::nvfp4();
+        let large = [
+            u32::MAX as usize,
+            usize::MAX / 3,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for value_count in (0..=4096).chain(large) {
+            assert_eq!(
+                packing.stored_bytes_of_values(value_count),
+                value_count / 2 + value_count / 16,
+                "{value_count} values"
+            );
+        }
     }
 }

@@ -413,7 +413,7 @@ fn half_sink_operand(
 
 fn output_run_bytes(sink: GatedSink, columns: usize, out_elem: ElemType) -> usize {
     match sink.is_nvfp4() {
-        true => columns / 2 + columns / 16,
+        true => Nvfp4Packing::nvfp4().stored_bytes_of_values(columns),
         false => columns * out_elem.size(),
     }
 }
