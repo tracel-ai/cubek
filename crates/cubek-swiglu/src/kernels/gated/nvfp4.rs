@@ -197,7 +197,7 @@ impl Nvfp4LayoutSpec {
         strip_words: usize,
         strip_scale_words: usize,
     ) -> Result<(), Decline> {
-        validate_tile_order_dims(rows, n_half, tile_k, tile_rows)?;
+        Self::validate_tile_order_dims(rows, n_half, tile_k, tile_rows)?;
         let k_tiles = n_half / tile_k;
         let min_strip_words = k_tiles
             .checked_mul(tile_rows)
@@ -223,6 +223,25 @@ impl Nvfp4LayoutSpec {
             true => Ok(()),
             false => Err(GATED_NVFP4_LAYOUT_UNSERVED),
         }
+    }
+
+    /// Validates that `TileOrder` tile extents are positive, `tile_k` is a multiple of 64, and
+    /// `tile_k`/`tile_rows` evenly divide `n_half`/`rows`.
+    pub(crate) fn validate_tile_order_dims(
+        rows: usize,
+        n_half: usize,
+        tile_k: usize,
+        tile_rows: usize,
+    ) -> Result<(), Decline> {
+        if tile_k == 0
+            || !tile_k.is_multiple_of(64)
+            || tile_rows == 0
+            || !n_half.is_multiple_of(tile_k)
+            || !rows.is_multiple_of(tile_rows)
+        {
+            return Err(GATED_NVFP4_LAYOUT_UNSERVED);
+        }
+        Ok(())
     }
 
     pub(crate) fn into_launch_args(self) -> Nvfp4OutputLayoutArgs {
@@ -296,10 +315,10 @@ impl GatedNvfp4Output {
             .ok_or(GATED_NVFP4_BUFFER_MISSTATED)?;
         let ok = self.out_words_len >= min_words
             && self.out_scales_len >= min_scale_words
-            && handle_fits(&self.out_words, words_bytes, word_bytes)
-            && handle_fits(&self.out_scales, scales_bytes, word_bytes)
-            && handle_fits(&self.out_global_scale, word_bytes, word_bytes)
-            && handle_fits(&self.bound, bound_bytes, bound_bytes);
+            && Self::handle_fits(&self.out_words, words_bytes, word_bytes)
+            && Self::handle_fits(&self.out_scales, scales_bytes, word_bytes)
+            && Self::handle_fits(&self.out_global_scale, word_bytes, word_bytes)
+            && Self::handle_fits(&self.bound, bound_bytes, bound_bytes);
         match ok {
             true => Ok(()),
             false => Err(GATED_NVFP4_BUFFER_MISSTATED),
@@ -307,34 +326,17 @@ impl GatedNvfp4Output {
     }
 }
 
-/// Validates that `TileOrder` tile extents are positive, `tile_k` is a multiple of 64, and
-/// `tile_k`/`tile_rows` evenly divide `n_half`/`rows`.
-pub(crate) fn validate_tile_order_dims(
-    rows: usize,
-    n_half: usize,
-    tile_k: usize,
-    tile_rows: usize,
-) -> Result<(), Decline> {
-    if tile_k == 0
-        || !tile_k.is_multiple_of(64)
-        || tile_rows == 0
-        || !n_half.is_multiple_of(tile_k)
-        || !rows.is_multiple_of(tile_rows)
-    {
-        return Err(GATED_NVFP4_LAYOUT_UNSERVED);
+impl GatedNvfp4Output {
+    /// Whether `handle` is aligned to `align_bytes` and has at least `min_bytes` usable bytes.
+    pub(crate) fn handle_fits(handle: &Handle, min_bytes: u64, align_bytes: u64) -> bool {
+        let offset_start = handle.offset_start.unwrap_or(0);
+        let offset_end = handle.offset_end.unwrap_or(0);
+        let usable = handle
+            .size()
+            .saturating_sub(offset_start)
+            .saturating_sub(offset_end);
+        usable >= min_bytes && offset_start.is_multiple_of(align_bytes)
     }
-    Ok(())
-}
-
-/// Whether `handle` is aligned to `align_bytes` and has at least `min_bytes` usable bytes.
-pub(crate) fn handle_fits(handle: &Handle, min_bytes: u64, align_bytes: u64) -> bool {
-    let offset_start = handle.offset_start.unwrap_or(0);
-    let offset_end = handle.offset_end.unwrap_or(0);
-    let usable = handle
-        .size()
-        .saturating_sub(offset_start)
-        .saturating_sub(offset_end);
-    usable >= min_bytes && offset_start.is_multiple_of(align_bytes)
 }
 
 #[cfg(test)]

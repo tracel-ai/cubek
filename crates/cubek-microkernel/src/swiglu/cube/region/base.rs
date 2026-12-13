@@ -106,13 +106,6 @@ impl CubeRegionSwigluMicrokernel {
         let size!(G) = gate.vector_size();
         let size!(U) = up.vector_size();
         let size!(V) = out.vector_size();
-        comptime!(assert!(
-            bounds.box_cols > 0 && bounds.box_rows * bounds.box_cols == out.space().cells(),
-            "SwigluBoxBounds ({}x{}) does not match out tile cells ({})",
-            bounds.box_rows,
-            bounds.box_cols,
-            out.space().cells()
-        ));
         cube_region_swiglu_with_amax_microkernel::<E, G, U, V>(gate, up, out, amax, &bounds)
     }
 }

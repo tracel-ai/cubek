@@ -28,7 +28,7 @@ pub fn cube_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     let dest = O::serve::<E, N>(out, &partitioning);
     let o = dest.tile();
     for cube in &partitioning {
-        microkernel.runtime().rms_norm::<E, N>(
+        microkernel.runtime().rms_norm::<E>(
             &cube,
             &x.at(&cube),
             &w.at(&cube),

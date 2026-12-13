@@ -34,7 +34,9 @@ impl<M> RmsNormBlueprint<M> {
         partitioning: RmsNormPartitioning,
         mut vectorization: Vectorization<RmsNormOperand>,
     ) -> Self {
-        problem.require_binding(&mut vectorization);
+        for requirement in problem.binding_requirements() {
+            vectorization.require(requirement);
+        }
         for operand in RmsNormOperand::ALL {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);

@@ -7,7 +7,7 @@
 //! units, and writes the row scaled out of the registers it read it into. What tells the scopes
 //! apart is only where the partials meet: across a plane's lanes, across a cube's planes after
 //! each plane has summed its own, or in shared memory between a group of the cube's units that
-//! need not be a plane ([`cube::UnitGroupRmsNormMicrokernel`]).
+//! need not be a plane ([`cube::CubeGroupsRmsNormMicrokernel`]).
 
 pub mod cube;
 mod dimensions;

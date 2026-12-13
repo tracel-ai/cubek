@@ -1,4 +1,4 @@
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::VectorRequirement;
 
 /// One of the operands of `out = silu(gate) ⊙ up`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,16 +14,19 @@ impl SwigluOperand {
     pub const ALL: [Self; 2] = [Self::Input, Self::Out];
 
     /// What every microkernel of this kind requires of the operands, each reading and writing a
-    /// run of `elements` of a half one line of each at a time: the two share one width, and it
-    /// divides the run.
-    pub fn require_along_run(elements: usize, vectorization: &mut Vectorization<Self>) {
-        for operand in Self::ALL {
-            vectorization.require(VectorRequirement::Access { operand, elements });
-        }
-        vectorization.require(VectorRequirement::Together {
+    /// run of `elements` of a half one line of each at a time.
+    ///
+    /// # Guarantees
+    ///
+    /// - An access of `elements` for each operand, and the output together with the input: the
+    ///   two share one width, and it divides the run.
+    pub fn along_run(elements: usize) -> impl Iterator<Item = VectorRequirement<Self>> {
+        let accesses = Self::ALL.map(|operand| VectorRequirement::Access { operand, elements });
+        let together = VectorRequirement::Together {
             operand: Self::Input,
             with: Self::Out,
-        });
+        };
+        accesses.into_iter().chain([together])
     }
 }
 

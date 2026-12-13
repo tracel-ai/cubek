@@ -4,5 +4,5 @@ mod base;
 mod microkernel;
 mod settings;
 
-pub use base::{GroupSum, UnitGroupRmsNormMicrokernel};
-pub use settings::UnitGroupRmsNormMicrokernelSettings;
+pub use base::{CubeGroupsRmsNormMicrokernel, GroupSum};
+pub use settings::CubeGroupsRmsNormMicrokernelSettings;

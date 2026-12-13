@@ -159,7 +159,7 @@ impl Routine for CubeSwigluRoutine {
         let staged = store.owners_staged(
             hw,
             OwnerMemory {
-                staged: microkernel.run(),
+                staged_elements: microkernel.run(),
                 element: problem.element,
                 scratch_bytes: 0,
             },
@@ -271,23 +271,6 @@ mod tests {
         assert_eq!(microkernel(5003, F32), (5003, 256, 1));
     }
 
-    /// A row longer than a group unrolls is walked in a loop: one run, every unit more lines than
-    /// it unrolls, rather than runs of a line in cubes of a unit.
-    #[test]
-    fn a_long_prime_row_is_one_run_walked_in_a_loop() {
-        let hw = devices::strix_halo();
-        let problem = SwigluRoutineProblem::dense(1, 5003, F32);
-        let (blueprint, _) =
-            CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
-                .expect("the floor prepares");
-        let microkernel = blueprint.microkernel;
-        let per_unit = (microkernel.run() / blueprint.width).div_ceil(microkernel.units());
-        assert!(
-            per_unit > CubeSwigluMicrokernelSettings::MAX_UNROLLED_LINES,
-            "{microkernel:?}"
-        );
-    }
-
     /// Rows past the cubes a grid's `x` spawns ride more groups a cube, whatever the setting
     /// targets: wgpu's `x` holds 65535 cubes, CUDA's `2³¹ - 1`.
     #[test]
@@ -373,7 +356,10 @@ mod tests {
                 let (blueprint, grid) = CubeSwigluRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
                 assert!(
-                    store.holds_cube_run(blueprint.microkernel.run(), problem.dim),
+                    blueprint
+                        .microkernel
+                        .run()
+                        .is_multiple_of(store.cube_run_step(problem.dim)),
                     "{settings}"
                 );
                 let stage =

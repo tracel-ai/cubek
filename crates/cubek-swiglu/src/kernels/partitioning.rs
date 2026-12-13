@@ -33,18 +33,23 @@ impl SwigluPartitioning {
     /// The partitioning a kernel compiles against: the rows of a plain store left to the launch
     /// ([`RowStore::dynamic_dimensions`]), the width compiled in, since it is a model's `d_ff` and
     /// the autotune key holds it exactly.
-    pub fn kernel(&self) -> Partitioning {
-        Partitioning::new(
-            self.partitioning
-                .space()
-                .clone()
-                .with_dynamic(self.store.dynamic_dimensions()),
-            self.partitioning.levels().to_vec(),
-        )
+    pub fn to_kernel(&self) -> Partitioning {
+        kernel_of(&self.partitioning, self.store)
     }
 
     /// The tile engine's partitioning, for the launch and the binding.
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
+}
+
+/// `partitioning` with the dimensions `store` leaves to the launch dynamic.
+fn kernel_of(partitioning: &Partitioning, store: RowStore) -> Partitioning {
+    Partitioning::new(
+        partitioning
+            .space()
+            .clone()
+            .with_dynamic(store.dynamic_dimensions()),
+        partitioning.levels().to_vec(),
+    )
 }

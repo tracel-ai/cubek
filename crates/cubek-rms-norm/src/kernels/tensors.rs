@@ -34,7 +34,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// otherwise; the weight as `[d]`, whatever leading dims of one it carries, or as `[r, d]`, a row
 /// for each row of an entry; the output allocated dense in the input's shape and written through
 /// the same `[b, r, d]` view. So every operand
-/// binds at the one width a dense row does ([`RmsNormWorkItem::width`]), which is the width a
+/// binds at the one width a dense row does ([`RmsNormWorkItem::lane_count`]), which is the width a
 /// tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`RmsNormOutputBuffer`] the launch allocates, a [`Geometry`] the
@@ -42,7 +42,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the launch encodes its rows into
 /// or writes them into the tiles of.
 ///
-/// [`RmsNormWorkItem::width`]: cubek_microkernel::rms_norm::RmsNormWorkItem::width
+/// [`RmsNormWorkItem::lane_count`]: cubek_microkernel::rms_norm::RmsNormWorkItem::lane_count
 #[derive(Clone)]
 pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     client: Client,
@@ -549,7 +549,7 @@ impl<Out> RmsNormTensors<Out> {
         // The grid's launcher, settled over the extents on its first launch and cloned after.
         let launcher = grid.launcher(self.client(), || {
             (
-                partitioning.kernel(),
+                partitioning.to_kernel(),
                 partitioning.as_tile().space().clone(),
             )
         })?;

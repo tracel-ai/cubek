@@ -35,36 +35,35 @@ impl RmsNormRoutineProblem {
             element: self.element,
             dim: self.dim,
             store: self.store,
-            width,
+            lane_count: width,
         }
     }
 
     /// The widest width the operands bind at on `hw`: what their binding requires
-    /// ([`require_binding`](Self::require_binding)), each read along the whole row, beside the
+    /// ([`binding_requirements`](Self::binding_requirements)), each read along the whole row, beside the
     /// others, settled at the device's widest read.
     pub fn widest_width(&self, hw: &Hardware) -> usize {
         let mut vectorization = Vectorization::new();
-        RmsNormOperand::require_along_run(self.dim, &mut vectorization);
-        self.require_binding(&mut vectorization);
+        for requirement in RmsNormOperand::along_run(self.dim).chain(self.binding_requirements()) {
+            vectorization.require(requirement);
+        }
         vectorization.width(RmsNormOperand::Input, |_| hw.vector_ceiling(self.element))
     }
 
     /// What binding the operands requires of their width: each buffer's alignment and where its
     /// view starts.
-    pub fn require_binding(&self, vectorization: &mut Vectorization<RmsNormOperand>) {
-        for operand in RmsNormOperand::ALL {
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: self.elem_alignments.get(operand),
-            });
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: ElemAlignment::at_start(
-                    self.start_bytes.get(operand),
-                    self.element.size(),
-                ),
-            });
-        }
+    ///
+    /// # Guarantees
+    ///
+    /// - Two alignments for each operand: its buffer's, and its view's start.
+    pub fn binding_requirements(
+        &self,
+    ) -> impl Iterator<Item = VectorRequirement<RmsNormOperand>> + '_ {
+        RmsNormOperand::ALL.into_iter().flat_map(move |operand| {
+            let start = ElemAlignment::at_start(self.start_bytes.get(operand), self.element.size());
+            [self.elem_alignments.get(operand), start]
+                .map(|alignment| VectorRequirement::Aligned { operand, alignment })
+        })
     }
 
     /// Every dimension of the problem at its extent, its rows and its dim as the store states them:

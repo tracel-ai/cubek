@@ -18,7 +18,7 @@ use cubecl::{self as cubecl, cube, e2m1x2, e4m3, prelude::*};
 /// - Lanes `0, 2, 4, 6` of the 8-lane group pack their 4 `ue4m3` bytes into 1 `u32` on lane 0,
 ///   which writes it to `out_scales`.
 #[cube]
-pub fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
+pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
     gate: &Tile,
     up: &Tile,
     bounds: &SwigluBoxBounds,
@@ -32,18 +32,18 @@ pub fn cube_region_swiglu_nvfp4_microkernel<E: Float, G: Size, U: Size>(
     let space = comptime!(gate.space());
     comptime!(assert!(
         space == up.space(),
-        "cube_region_swiglu_nvfp4_microkernel: gate and up must span the same space"
+        "cube_region_nvfp4_swiglu_microkernel: gate and up must span the same space"
     ));
     let box_m = comptime!(bounds.box_rows);
     let box_n_role = comptime!(bounds.box_cols);
     comptime!(assert!(
         box_n_role > 0 && box_n_role.is_multiple_of(64) && box_m * box_n_role == space.cells(),
-        "cube_region_swiglu_nvfp4_microkernel: bounds ({box_m}x{box_n_role}) must match tile cells ({}) with cols divisible by 64",
+        "cube_region_nvfp4_swiglu_microkernel: bounds ({box_m}x{box_n_role}) must match tile cells ({}) with cols divisible by 64",
         space.cells()
     ));
     comptime!(assert!(
         gate_width.is_power_of_two() && up_width.is_power_of_two(),
-        "cube_region_swiglu_nvfp4_microkernel: vector widths ({gate_width}, {up_width}) must be powers of two"
+        "cube_region_nvfp4_swiglu_microkernel: vector widths ({gate_width}, {up_width}) must be powers of two"
     ));
 
     let coarse = bound.nvfp4_coarse_scale();

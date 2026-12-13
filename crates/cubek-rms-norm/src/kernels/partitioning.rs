@@ -41,33 +41,43 @@ impl RmsNormPartitioning {
     /// The box one cube covers: its rows of one batch entry, all of `D`. Where the planes span the
     /// launch, the rows of a cube's planes, which take consecutive rows.
     pub fn cube_box(&self) -> Space {
-        let outer = &self.partitioning.levels()[0];
-        match outer.plane_order() {
-            None => self.partitioning.box_of(ComputeScope::Cube),
-            Some(order) => {
-                let plane = self.partitioning.box_of(ComputeScope::Plane);
-                Space::new(&[
-                    (R, plane.extent(R) * order.planes_per_cube()),
-                    (D, plane.extent(D)),
-                    (B, plane.extent(B)),
-                ])
-            }
-        }
+        cube_box_of(&self.partitioning)
     }
 
     /// The partitioning a kernel compiles against: the batch and the rows of a plain store left to
     /// the launch ([`RowStore::dynamic_dimensions`]), the dim compiled in, since every owner sizes
     /// its registers by it.
-    pub fn kernel(&self) -> Partitioning {
-        let dynamic = [&[B], self.store.dynamic_dimensions()].concat();
-        Partitioning::new(
-            self.partitioning.space().clone().with_dynamic(&dynamic),
-            self.partitioning.levels().to_vec(),
-        )
+    pub fn to_kernel(&self) -> Partitioning {
+        kernel_of(&self.partitioning, self.store)
     }
 
     /// The tile engine's partitioning, for the launch and the binding.
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
+}
+
+/// The box one cube of `partitioning` covers, its planes' rows where they span the launch.
+fn cube_box_of(partitioning: &Partitioning) -> Space {
+    let outer = &partitioning.levels()[0];
+    match outer.plane_order() {
+        None => partitioning.box_of(ComputeScope::Cube),
+        Some(order) => {
+            let plane = partitioning.box_of(ComputeScope::Plane);
+            Space::new(&[
+                (R, plane.extent(R) * order.planes_per_cube()),
+                (D, plane.extent(D)),
+                (B, plane.extent(B)),
+            ])
+        }
+    }
+}
+
+/// `partitioning` with the batch and the dimensions `store` leaves to the launch dynamic.
+fn kernel_of(partitioning: &Partitioning, store: RowStore) -> Partitioning {
+    let dynamic = [&[B], store.dynamic_dimensions()].concat();
+    Partitioning::new(
+        partitioning.space().clone().with_dynamic(&dynamic),
+        partitioning.levels().to_vec(),
+    )
 }

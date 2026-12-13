@@ -86,7 +86,7 @@ impl Routine for CubeRmsNormRoutine {
     }
 
     /// The planes are launched as wide as the device commits to, along `y`, one run of the row
-    /// each; a run the widest width leaves too many lines a lane for its registers declines.
+    /// each, its lanes walking their shares of it, however long.
     fn prepare(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,

@@ -1,4 +1,4 @@
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::VectorRequirement;
 
 /// One of the operands of `out = x / sqrt(mean(x²) + eps) · weight`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,18 +16,19 @@ impl RmsNormOperand {
     pub const ALL: [Self; 3] = [Self::Input, Self::Weight, Self::Out];
 
     /// What every microkernel of this kind requires of the operands, each reading and writing a
-    /// run of `elements` of the row one line of each at a time: the three share one width, and it
-    /// divides the run.
-    pub fn require_along_run(elements: usize, vectorization: &mut Vectorization<Self>) {
-        for operand in Self::ALL {
-            vectorization.require(VectorRequirement::Access { operand, elements });
-        }
-        for with in [Self::Weight, Self::Out] {
-            vectorization.require(VectorRequirement::Together {
-                operand: Self::Input,
-                with,
-            });
-        }
+    /// run of `elements` of the row one line of each at a time.
+    ///
+    /// # Guarantees
+    ///
+    /// - An access of `elements` for each operand, and the weight and the output together with
+    ///   the input: the three share one width, and it divides the run.
+    pub fn along_run(elements: usize) -> impl Iterator<Item = VectorRequirement<Self>> {
+        let accesses = Self::ALL.map(|operand| VectorRequirement::Access { operand, elements });
+        let together = [Self::Weight, Self::Out].map(|with| VectorRequirement::Together {
+            operand: Self::Input,
+            with,
+        });
+        accesses.into_iter().chain(together)
     }
 }
 

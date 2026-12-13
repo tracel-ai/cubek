@@ -24,7 +24,7 @@ impl<M> SwigluBlueprint<M> {
     /// `microkernel` placed by `partitioning`: the blueprint once its width is settled.
     ///
     /// To the requirements the routine and its microkernel enqueued in `vectorization`, the
-    /// binding adds its own ([`SwigluRoutineProblem::require_binding`]), and the masking of every
+    /// binding adds its own ([`SwigluRoutineProblem::binding_requirements`]), and the masking of every
     /// operand where the tiles overhang the row. The operands then bind at the widest width this
     /// device reads their element in that they all admit.
     pub fn new(
@@ -34,7 +34,9 @@ impl<M> SwigluBlueprint<M> {
         partitioning: SwigluPartitioning,
         mut vectorization: Vectorization<SwigluOperand>,
     ) -> Self {
-        problem.require_binding(&mut vectorization);
+        for requirement in problem.binding_requirements() {
+            vectorization.require(requirement);
+        }
         for operand in SwigluOperand::ALL {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);

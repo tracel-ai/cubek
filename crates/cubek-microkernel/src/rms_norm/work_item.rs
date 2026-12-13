@@ -1,4 +1,4 @@
-use crate::row_store::RowStore;
+use crate::row_store::{RowStore, RunShare};
 use cubecl::ir::ElemType;
 
 /// A row of this kind as its microkernels see it: the element every operand is stored in, the
@@ -7,7 +7,7 @@ use cubecl::ir::ElemType;
 ///
 /// # Assumptions
 ///
-/// - `width` divides `dim`.
+/// - `dim` and `lane_count` are at least one, and `lane_count` divides `dim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmsNormWorkItem {
     pub element: ElemType,
@@ -17,12 +17,16 @@ pub struct RmsNormWorkItem {
     pub store: RowStore,
     /// The widest width the operands bind at, which a microkernel plans its units' shares at: what
     /// the routine's binding of its operands settles before a microkernel is chosen.
-    pub width: usize,
+    pub lane_count: usize,
 }
 
 impl RmsNormWorkItem {
-    /// Lines of the row at [`width`](Self::width).
+    /// Lines of the row at [`lane_count`](Self::lane_count) elements a line.
+    ///
+    /// # Guarantees
+    ///
+    /// - At least one, and whole lines of the row.
     pub fn lines(&self) -> usize {
-        self.dim.div_ceil(self.width.max(1)).max(1)
+        RunShare::lines_of(self.dim, self.lane_count)
     }
 }

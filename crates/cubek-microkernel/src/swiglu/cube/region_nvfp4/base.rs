@@ -1,6 +1,6 @@
 use super::bound::BoundScalar;
 use super::layout::Nvfp4OutputLayout;
-use super::microkernel::cube_region_swiglu_nvfp4_microkernel;
+use super::microkernel::cube_region_nvfp4_swiglu_microkernel;
 use crate::swiglu::cube::SwigluBoxBounds;
 use cubecl::ir::ElemType;
 use cubecl::tile::Tile;
@@ -9,6 +9,16 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 /// A cube gating a Region of a product drained into shared memory (`silu(gate) ⊙ up`) and
 /// quantizing the result directly to packed NVFP4 (`e2m1` nibbles + `ue4m3` block scales) in
 /// registers, without writing an intermediate float tensor to global memory.
+///
+/// # Assumptions
+///
+/// - The device converts to `e2m1` and `ue4m3` and runs plane shuffles, as
+///   [`swiglu_nvfp4`](Self::swiglu_nvfp4) states with its other Assumptions.
+///
+/// # Guarantees
+///
+/// - Its task method's: every in-bound 64-element group of the Region is encoded once, its
+///   values saturated to the format's range.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRegionNvfp4SwigluMicrokernel {
     #[cube(comptime)]
@@ -76,7 +86,7 @@ impl CubeRegionNvfp4SwigluMicrokernel {
         let define!(E) = comptime!(self.element);
         let size!(G) = gate.vector_size();
         let size!(U) = up.vector_size();
-        cube_region_swiglu_nvfp4_microkernel::<E, G, U>(
+        cube_region_nvfp4_swiglu_microkernel::<E, G, U>(
             gate, up, &bounds, bound, layout, out_words, out_scales,
         )
     }

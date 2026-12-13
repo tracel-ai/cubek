@@ -30,7 +30,7 @@ pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
 /// in one instruction, so no unit waits on another outside its plane, and which cube holds a
 /// plane matters to the launch alone.
 ///
-/// It runs where the device commits to a plane width and the row fits the plane's registers.
+/// It runs where the device commits to a plane width.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneRmsNormRoutine;
 
@@ -108,7 +108,7 @@ impl Routine for PlaneRmsNormRoutine {
     }
 
     /// The plane is launched as wide as the device commits to, its lanes summing across exactly
-    /// that many; a row the widest width leaves too many lines a lane for its registers declines.
+    /// that many, each walking its share of the row, however long.
     fn prepare(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,
@@ -203,18 +203,14 @@ mod tests {
         }
     }
 
-    /// A row longer than a plane's registers hold is the cube's, and the plane declines it.
+    /// A row longer than a plane's lanes hold within their unrolled walk still prepares: each
+    /// lane walks its longer share in a loop.
     #[test]
-    fn a_long_row_outgrows_the_plane() {
+    fn a_long_row_prepares_on_the_plane() {
         let hw = devices::strix_halo();
         let long = RmsNormRoutineProblem::dense(1, 8192, F16);
         let prepared =
             PlaneRmsNormRoutine::prepare(&hw, &long, &PlaneRmsNormRoutineSettings::DEFAULT);
-        assert!(prepared.is_err(), "{prepared:?}");
-        let model = RmsNormRoutineProblem::dense(1, 2560, F16);
-        assert!(
-            PlaneRmsNormRoutine::prepare(&hw, &model, &PlaneRmsNormRoutineSettings::DEFAULT)
-                .is_ok()
-        );
+        assert!(prepared.is_ok(), "{prepared:?}");
     }
 }

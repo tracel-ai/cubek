@@ -84,16 +84,21 @@ fn owner_lines(
     }
 }
 
-/// Nothing under a direct `form`; under an encoded one, `stage` encoded into `out` between two
-/// meetings of the cube.
+/// Nothing under a direct `form`; under an encoded one, `stage` encoded into `out`
+/// ([`encode_between_meetings`]).
 #[cube]
 fn encode_stage(out: &mut Tile, stage: &Tile, #[comptime] form: CubeStage) {
     match form {
         CubeStage::Direct => {}
-        CubeStage::Encoded { .. } => {
-            sync_cube();
-            out.quantize_from(stage);
-            sync_cube();
-        }
+        CubeStage::Encoded { .. } => encode_between_meetings(out, stage),
     }
+}
+
+/// `stage` encoded into `out` once the cube has met, so every owner's run is written, and the
+/// cube meeting again, so the stage may be written again.
+#[cube]
+fn encode_between_meetings(out: &mut Tile, stage: &Tile) {
+    sync_cube();
+    out.quantize_from(stage);
+    sync_cube();
 }

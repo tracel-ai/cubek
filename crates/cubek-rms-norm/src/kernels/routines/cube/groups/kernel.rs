@@ -2,7 +2,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::rms_norm::cube::UnitGroupRmsNormMicrokernel;
+use cubek_microkernel::rms_norm::cube::CubeGroupsRmsNormMicrokernel;
 use cubek_microkernel::row_store::CubeStage;
 
 /// Every cube, running its groups' rows, written out as `stage` says.
@@ -19,7 +19,7 @@ pub fn cube_groups_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     out: &mut O::Arg<E>,
     epsilon: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitGroupRmsNormMicrokernel,
+    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
     #[define(E)] _element: ElemType,
@@ -29,7 +29,7 @@ pub fn cube_groups_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     let dest = O::serve::<E, N>(out, &partitioning);
     let o = dest.tile();
     for cube in &partitioning {
-        microkernel.runtime().rms_norm::<E, N>(
+        microkernel.runtime().rms_norm::<E>(
             &cube,
             &x.at(&cube),
             &w.at(&cube),

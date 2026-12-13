@@ -30,7 +30,7 @@ pub fn plane_rms_norm_kernel<E: Float, N: Size, O: Destination>(
         let mut row_out = OwnerLines::from_window(o.at(&plane));
         microkernel
             .runtime()
-            .rms_norm::<E, N>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
+            .rms_norm::<E>(&x.at(&plane), &w.at(&plane), &mut row_out, epsilon);
     }
     dest.finish();
 }

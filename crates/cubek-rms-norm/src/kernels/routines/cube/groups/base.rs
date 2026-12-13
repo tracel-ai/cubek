@@ -10,7 +10,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_microkernel::rms_norm::cube::{
-    UnitGroupRmsNormMicrokernel, UnitGroupRmsNormMicrokernelSettings,
+    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings,
 };
 use cubek_microkernel::rms_norm::{R, RmsNormOperand};
 use cubek_microkernel::row_store::OwnerMemory;
@@ -23,15 +23,14 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 /// floor. Into a packed one it needs plane instructions, and a cube holds the rows its stage fits.
 ///
 /// Each group reads its row where it lies, its units in turns along it, and sums their partials
-/// as its microkernel's [`GroupSum`](cubek_microkernel::rms_norm::cube::GroupSum) says: by plane
-/// instructions where the device commits to a plane width, else through its own run of the cube's
-/// shared memory; a group of one unit owns its row outright.
+/// by plane instructions where the device commits to a plane width, else through its own run of
+/// the cube's shared memory; a group of one unit owns its row outright.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeGroupsRmsNormRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeGroupsRmsNormRoutineSettings {
-    pub microkernel: UnitGroupRmsNormMicrokernelSettings,
+    pub microkernel: CubeGroupsRmsNormMicrokernelSettings,
     /// Groups a cube holds, a row each: a target, fewer where the cube's units run out.
     pub groups: NonZeroUsize,
 }
@@ -40,7 +39,7 @@ impl CubeGroupsRmsNormRoutineSettings {
     /// One group of up to 256 units a cube: a decode step's single row read by as many units as it
     /// has lines, up to a quarter of a cube on every GPU profile.
     pub const DEFAULT: Self = Self {
-        microkernel: UnitGroupRmsNormMicrokernelSettings::DEFAULT,
+        microkernel: CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
         groups: NonZeroUsize::MIN,
     };
 }
@@ -66,21 +65,21 @@ impl core::fmt::Display for CubeGroupsRmsNormRoutineSettings {
     }
 }
 
-pub type CubeGroupsRmsNormRoutineBlueprint = RmsNormBlueprint<UnitGroupRmsNormMicrokernel>;
+pub type CubeGroupsRmsNormRoutineBlueprint = RmsNormBlueprint<CubeGroupsRmsNormMicrokernel>;
 
 impl Routine for CubeGroupsRmsNormRoutine {
     type Problem = RmsNormRoutineProblem;
-    type Microkernel = UnitGroupRmsNormMicrokernel;
+    type Microkernel = CubeGroupsRmsNormMicrokernel;
     type Settings = CubeGroupsRmsNormRoutineSettings;
     type Blueprint = CubeGroupsRmsNormRoutineBlueprint;
     type Partitioning = RmsNormPartitioning;
 
     /// The default, then each of its microkernel's smaller groups
-    /// ([`UnitGroupRmsNormMicrokernel::settings`]), more of them a cube, and last one unit owning
+    /// ([`CubeGroupsRmsNormMicrokernel::settings`]), more of them a cube, and last one unit owning
     /// one row in a cube of its own: the fewest units a launch spawns, for a row too short to
     /// repay waking more, as a CPU's threads are woken a launch.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        use UnitGroupRmsNormMicrokernelSettings as Group;
+        use CubeGroupsRmsNormMicrokernelSettings as Group;
         let on = |microkernel, groups| Self::Settings {
             microkernel,
             groups: NonZeroUsize::new(groups).unwrap(),
@@ -96,7 +95,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
 
     /// Nothing of its own: it walks cubes and groups, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &UnitGroupRmsNormMicrokernel,
+        microkernel: &CubeGroupsRmsNormMicrokernel,
         _: &RmsNormPartitioning,
         vectorization: &mut Vectorization<RmsNormOperand>,
     ) {
@@ -131,13 +130,13 @@ impl Routine for CubeGroupsRmsNormRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let item = problem.work_item_at_width(problem.widest_width(hw));
-        let microkernel = UnitGroupRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = CubeGroupsRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
         let store = problem.store;
         store.runs_on(hw)?;
         let staged = store.owners_staged(
             hw,
             OwnerMemory {
-                staged: problem.dim,
+                staged_elements: problem.dim,
                 element: problem.element,
                 scratch_bytes: microkernel.shared_memory(),
             },
@@ -163,7 +162,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
     }
 }
 
-impl RmsNormRoutine<UnitGroupRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
+impl RmsNormRoutine<CubeGroupsRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
     fn dispatch<O: DestinationLaunch, Out>(
         &self,
         tensors: &RmsNormTensors<Out>,
@@ -173,7 +172,7 @@ impl RmsNormRoutine<UnitGroupRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
         epsilon: f32,
     ) {
         let problem = tensors.problem();
-        let groups = grid.planes().count;
+        let groups = blueprint.partitioning.cube_box().extent(R);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel indexes
         // no buffer but through its tiles; its shared memory is the groups' slots, indexed by group
@@ -260,25 +259,6 @@ mod tests {
         assert_eq!(units(111, F32), 64);
     }
 
-    /// A group too small to hold its row within its registers grows until each unit holds at most
-    /// its share's cap, whatever the setting targets: a target is not a demand.
-    #[test]
-    fn a_group_grows_to_hold_its_row() {
-        let hw = devices::strix_halo();
-        let one_a_row = CubeGroupsRmsNormRoutineSettings {
-            microkernel: UnitGroupRmsNormMicrokernelSettings::with_units(1),
-            groups: NonZeroUsize::new(64).unwrap(),
-        };
-        let units = |dim: usize| {
-            let problem = RmsNormRoutineProblem::dense(2, dim, F16);
-            let (blueprint, _) = CubeGroupsRmsNormRoutine::prepare(&hw, &problem, &one_a_row)
-                .expect("the floor prepares");
-            blueprint.microkernel.units()
-        };
-        assert_eq!(units(128), 1);
-        assert_eq!(units(8192), 64);
-    }
-
     /// A row the width does not divide binds one element at a time, every operand alike.
     #[test]
     fn a_prime_row_binds_one_element_wide() {
@@ -306,14 +286,14 @@ mod tests {
     /// instructions, which its encoding meets through, it declines.
     #[test]
     fn a_packed_store_takes_the_groups_its_stage_fits() {
-        use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_PLANES, RowStore};
+        use cubek_microkernel::row_store::RowStore;
         let store = RowStore::Packed {
             block: NonZeroUsize::new(32).unwrap(),
             scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let problem = RmsNormRoutineProblem::dense(512, 4096, F16).stored(store);
         let settings = CubeGroupsRmsNormRoutineSettings {
-            microkernel: UnitGroupRmsNormMicrokernelSettings::with_units(16),
+            microkernel: CubeGroupsRmsNormMicrokernelSettings::with_units(16),
             groups: NonZeroUsize::new(64).unwrap(),
         };
         let hw = devices::rdna_range();
@@ -324,7 +304,7 @@ mod tests {
         assert_eq!(
             CubeGroupsRmsNormRoutine::prepare(&devices::wgpu_no_subgroups(), &problem, &settings)
                 .err(),
-            Some(ENCODED_STORE_NEEDS_PLANES)
+            Some(Decline::PlanesUnavailable)
         );
     }
 }

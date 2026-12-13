@@ -20,6 +20,13 @@ pub fn cube_region_swiglu_with_amax_microkernel<E: Float, G: Size, U: Size, V: S
     let cube_max = Shared::<[Atomic<u32>]>::new_slice(1usize);
     init_cube_amax(&cube_max);
 
+    comptime!(assert!(
+        bounds.box_cols > 0 && bounds.box_rows * bounds.box_cols == out.space().cells(),
+        "SwigluBoxBounds ({}x{}) does not match out tile cells ({})",
+        bounds.box_rows,
+        bounds.box_cols,
+        out.space().cells()
+    ));
     let full_box = bounds.row_origin + comptime!(bounds.box_rows) <= bounds.rows
         && bounds.col_origin + comptime!(bounds.box_cols) <= bounds.cols;
     let most = if full_box {
@@ -47,13 +54,10 @@ fn gate_box<E: Float, G: Size, U: Size, V: Size>(
     #[comptime] masked: bool,
 ) -> Vector<E, V> {
     let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
-    let chunk = comptime!(gate_width.max(up_width).max(width));
-    let lines = comptime!(chunk / width);
-    let chunks = comptime!(out.space().cells() / chunk);
     if comptime!(gate_width == width && up_width == width) {
-        gate_box_matched::<E, V>(gate, up, out, chunks, bounds, masked)
+        gate_box_matched::<E, V>(gate, up, out, bounds, masked)
     } else {
-        gate_box_repacked::<E, G, U, V>(gate, up, out, chunks, chunk, lines, bounds, masked)
+        gate_box_repacked::<E, G, U, V>(gate, up, out, bounds, masked)
     }
 }
 
@@ -62,10 +66,11 @@ fn gate_box_matched<E: Float, V: Size>(
     gate: &Tile,
     up: &Tile,
     out: &Tile,
-    #[comptime] chunks: usize,
     bounds: &SwigluBoxBounds,
     #[comptime] masked: bool,
 ) -> Vector<E, V> {
+    let width = V::value();
+    let chunks = comptime!(out.space().cells() / width);
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
     let gate_vals = gate.flat::<E, V>();
@@ -84,24 +89,23 @@ fn gate_box_repacked<E: Float, G: Size, U: Size, V: Size>(
     gate: &Tile,
     up: &Tile,
     out: &Tile,
-    #[comptime] chunks: usize,
-    #[comptime] chunk: usize,
-    #[comptime] lines: usize,
     bounds: &SwigluBoxBounds,
     #[comptime] masked: bool,
 ) -> Vector<E, V> {
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
-    let width = V::value();
+    let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
+    let size!(C) = comptime!(gate_width.max(up_width).max(width));
+    let chunk = C::value();
+    let (lines, chunks) = comptime!((chunk / width, out.space().cells() / chunk));
     let mut most = Vector::<E, V>::new(E::new(0.0));
     for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-        let g = cells_of::<E, G>(gate, at, chunk);
-        let u = cells_of::<E, U>(up, at, chunk);
+        let g = cells_of::<E, G, C>(gate, at);
+        let u = cells_of::<E, U, C>(up, at);
         #[unroll]
         for line in 0..lines {
-            let first = comptime!(line * width);
             let vec_idx = at * lines + line;
-            let value = gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first));
+            let value = gated::<E, V>(vector_at::<E, V>(&g, line), vector_at::<E, V>(&u, line));
             written.write(vec_idx, value);
             most = update_most::<E, V>(most, value, vec_idx, bounds, masked);
         }
@@ -214,24 +218,17 @@ pub fn cube_region_swiglu_microkernel<E: Float, G: Size, U: Size, V: Size>(
 ) {
     // A width is read outside `comptime!`, where it expands to the size the kernel defined.
     let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
-    let chunk = comptime!(gate_width.max(up_width).max(width));
-    let lines = comptime!(chunk / width);
-    let chunks = comptime!(out.space().cells() / chunk);
-
     if comptime!(gate_width == width && up_width == width) {
-        swiglu_matched::<E, V>(gate, up, out, chunks);
+        swiglu_matched::<E, V>(gate, up, out);
     } else {
-        swiglu_repacked::<E, G, U, V>(gate, up, out, chunks, chunk, lines);
+        swiglu_repacked::<E, G, U, V>(gate, up, out);
     }
 }
 
 #[cube]
-fn swiglu_matched<E: Float, V: Size>(
-    gate: &Tile,
-    up: &Tile,
-    out: &Tile,
-    #[comptime] chunks: usize,
-) {
+fn swiglu_matched<E: Float, V: Size>(gate: &Tile, up: &Tile, out: &Tile) {
+    let width = V::value();
+    let chunks = comptime!(out.space().cells() / width);
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
     let gate_vals = gate.flat::<E, V>();
@@ -242,36 +239,31 @@ fn swiglu_matched<E: Float, V: Size>(
 }
 
 #[cube]
-fn swiglu_repacked<E: Float, G: Size, U: Size, V: Size>(
-    gate: &Tile,
-    up: &Tile,
-    out: &Tile,
-    #[comptime] chunks: usize,
-    #[comptime] chunk: usize,
-    #[comptime] lines: usize,
-) {
+fn swiglu_repacked<E: Float, G: Size, U: Size, V: Size>(gate: &Tile, up: &Tile, out: &Tile) {
     let mut window = out.clone();
     let mut written = window.flat_mut::<E, V>();
-    let width = V::value();
+    let (gate_width, up_width, width) = (G::value(), U::value(), V::value());
+    let size!(C) = comptime!(gate_width.max(up_width).max(width));
+    let chunk = C::value();
+    let (lines, chunks) = comptime!((chunk / width, out.space().cells() / chunk));
     for at in range_stepped(UNIT_POS as usize, chunks, CUBE_DIM as usize) {
-        let g = cells_of::<E, G>(gate, at, chunk);
-        let u = cells_of::<E, U>(up, at, chunk);
+        let g = cells_of::<E, G, C>(gate, at);
+        let u = cells_of::<E, U, C>(up, at);
         #[unroll]
         for line in 0..lines {
-            let first = comptime!(line * width);
             written.write(
                 at * lines + line,
-                gated::<E, V>(vector_at::<E, V>(&g, first), vector_at::<E, V>(&u, first)),
+                gated::<E, V>(vector_at::<E, V>(&g, line), vector_at::<E, V>(&u, line)),
             );
         }
     }
 }
 
-/// The `chunk` cells of chunk `at` of `tile`, read `W` a vector, one cell an entry.
+/// The `C` cells of chunk `at` of `tile`, read `W` a vector, one cell an entry.
 #[cube]
-fn cells_of<E: Float, W: Size>(tile: &Tile, at: usize, #[comptime] chunk: usize) -> Array<E> {
+fn cells_of<E: Float, W: Size, C: Size>(tile: &Tile, at: usize) -> Array<E> {
     let values = tile.flat::<E, W>();
-    let width = W::value();
+    let (width, chunk) = (W::value(), C::value());
     let lines = comptime!(chunk / width);
     let mut cells = Array::<E>::new(chunk);
     #[unroll]
@@ -285,9 +277,11 @@ fn cells_of<E: Float, W: Size>(tile: &Tile, at: usize, #[comptime] chunk: usize)
     cells
 }
 
-/// The vector of `cells` from `first` on, `V` of them.
+/// Line `line` of `cells`, `V` of them from `line · V` on.
 #[cube]
-fn vector_at<E: Float, V: Size>(cells: &Array<E>, #[comptime] first: usize) -> Vector<E, V> {
+fn vector_at<E: Float, V: Size>(cells: &Array<E>, #[comptime] line: usize) -> Vector<E, V> {
+    let width = V::value();
+    let first = comptime!(line * width);
     let mut vector = Vector::<E, V>::empty();
     #[unroll]
     for cell in 0..V::value() {

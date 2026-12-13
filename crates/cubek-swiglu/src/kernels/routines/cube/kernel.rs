@@ -25,7 +25,7 @@ pub fn cube_swiglu_kernel<E: Float, N: Size, O: Destination>(
     for cube in &partitioning {
         microkernel
             .runtime()
-            .swiglu::<E, N>(&cube, &x.at(&cube), &o.at(&cube), stage.clone());
+            .swiglu::<E>(&cube, &x.at(&cube), &o.at(&cube), stage.clone());
     }
     dest.finish();
 }

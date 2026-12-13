@@ -1,40 +1,39 @@
 use super::GroupSum;
-use crate::rms_norm::held_row::{HeldRow, HeldRowShape};
+use crate::rms_norm::held_row::HeldRow;
 use crate::rms_norm::scale::RmsNormScale;
-use crate::row_store::{CubeStage, CubeStore};
+use crate::row_store::{CubeStage, CubeStore, RunShare};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// One cube's rows, `groups` of them, each owned by a group of units laid out as `held` says:
+/// One cube's rows, `groups` of them, each owned by a group of units laid out as `share` says:
 /// each unit reads its lines of the group's row, the group sums its units' partials as `sum` says,
-/// and each unit writes its lines scaled for a row of `dim` through one store of the cube.
+/// and each unit writes its lines scaled for the row through one store of the cube.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub fn unit_group_rms_norm_microkernel<E: Float, N: Size>(
+pub fn cube_groups_rms_norm_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
     weight: &Tile,
     out: &Tile,
     epsilon: f32,
-    #[comptime] held: HeldRowShape,
+    #[comptime] share: RunShare,
     #[comptime] sum: GroupSum,
-    #[comptime] dim: usize,
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
 ) {
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
-    let scale = RmsNormScale::new(epsilon, dim);
+    let scale = RmsNormScale::new(epsilon, share.elements);
     let width = N::value();
-    let row_lines = comptime!(held.lines_at_width(width));
+    let row_lines = comptime!(share.lines_at_width(width));
 
     for group in cube {
         // A group's units lie along `x` and the cube's groups along `y`, as its resources state
         // them.
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);
-        let mut row = HeldRow::<E, N>::new(held);
+        let mut row = HeldRow::<E, N>::new(share);
         let partial = row.load(&input.at(&group), unit);
-        let total = group_sum(partial, slot, unit, held.units, groups, sum);
+        let total = group_sum(partial, slot, unit, share.units, groups, sum);
 
         let mut row_out = store.owner(&group, slot * row_lines);
         row.write(

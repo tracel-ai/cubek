@@ -7,11 +7,22 @@ pub struct CubeSwigluMicrokernelSettings {
     /// cube holds, nor than the run has lines.
     pub units: NonZeroUsize,
     /// A target, not a demand: the lines a unit takes where its run holds that many for each of
-    /// its units, at most [`MAX_UNROLLED_LINES`](Self::MAX_UNROLLED_LINES).
+    /// its units, at most 16, past which a unit's walk does not unroll.
     pub lines: NonZeroUsize,
 }
 
 impl CubeSwigluMicrokernelSettings {
+    /// The targets a round times: the default, then the same group a line each, then groups of
+    /// 64 units: of a line each, which spreads a decode step's single row over the most cubes, and
+    /// of more lines, what a prompt's many rows want.
+    pub const TARGETS: [Self; 5] = [
+        Self::DEFAULT,
+        Self::ONE_LINE,
+        Self::SPREAD,
+        Self::SHORT_RUNS,
+        Self::LONG_RUNS,
+    ];
+
     /// A run of 256 units, four lines each: a decode step's row of a model's `d_ff` in a few
     /// cubes, each unit with several loads in flight.
     pub const DEFAULT: Self = Self {
@@ -38,10 +49,6 @@ impl CubeSwigluMicrokernelSettings {
         units: NonZeroUsize::new(64).unwrap(),
         lines: NonZeroUsize::new(16).unwrap(),
     };
-
-    /// The most lines one unit unrolls: past it an unrolled walk takes longer to compile than the
-    /// launch it serves takes to run, and a longer share is walked in a loop.
-    pub const MAX_UNROLLED_LINES: usize = 16;
 }
 
 impl core::fmt::Display for CubeSwigluMicrokernelSettings {

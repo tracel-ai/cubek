@@ -1,6 +1,6 @@
 use super::CubeSwigluMicrokernelSettings;
 use super::microkernel::cube_swiglu_microkernel;
-use crate::row_store::CubeStage;
+use crate::row_store::{CubeStage, RunShare};
 use crate::swiglu::{SwigluOperand, SwigluWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Vectorization;
@@ -33,8 +33,7 @@ use cubek_std::microkernel::{
 /// # Guarantees
 ///
 /// - Its run is whole lines at its work item's width, and it runs at every narrower width that
-///   divides the run, a unit's share walked in a loop past
-///   [`MAX_UNROLLED_LINES`](CubeSwigluMicrokernelSettings::MAX_UNROLLED_LINES).
+///   divides the run, a unit's share past 16 lines walked in a loop.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeSwigluMicrokernel {
     #[cube(comptime)]
@@ -45,11 +44,20 @@ pub struct CubeSwigluMicrokernel {
 
 impl CubeSwigluMicrokernel {
     /// Elements of the row one run spans.
+    ///
+    /// # Guarantees
+    ///
+    /// - Whole lines of the row at its work item's width, dividing the row, and a run the store
+    ///   lets a cube encode.
     pub fn run(&self) -> usize {
         self.run
     }
 
     /// Units sharing a run.
+    ///
+    /// # Guarantees
+    ///
+    /// - A power of two, at most a cube's units and the run's lines at its work item's width.
     pub fn units(&self) -> usize {
         self.units
     }
@@ -59,26 +67,33 @@ impl CubeSwigluMicrokernel {
 impl CubeSwigluMicrokernel {
     /// `out = silu(gate) ⊙ up` over the cube's runs: `input` windowed to the cube's box, both
     /// halves of it, `out` the cube's window of the output, which its groups write through one
-    /// store, straight or staged and encoded as `stage` says, its lines `N` elements of `E` wide.
-    /// `cube` is the cube's Region, which it walks group by group.
+    /// store, straight or staged and encoded as `stage` says, its elements `E`. `cube` is the
+    /// cube's Region, which it walks group by group.
     ///
     /// The Scope Instance is one cube: every unit reads its lines of both halves of `input` and
     /// writes them into `out`, its units sharing nothing. It issues no barrier but under an
     /// encoded stage, two.
-    pub fn swiglu<E: Float, N: Size>(
+    ///
+    /// # Assumptions
+    ///
+    /// - `out` binds at `input`'s width, and it divides the run.
+    /// - Every unit of the cube calls it once, in uniform control flow.
+    pub fn swiglu<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
         out: &Tile,
         #[comptime] stage: CubeStage,
     ) {
+        let size!(N) = input.vector_size();
         cube_swiglu_microkernel::<E, N>(
             cube,
             input,
             out,
-            self.run,
-            self.units,
-            CubeSwigluMicrokernelSettings::MAX_UNROLLED_LINES,
+            comptime!(RunShare {
+                elements: self.run,
+                units: self.units
+            }),
             stage,
         )
     }
@@ -97,19 +112,12 @@ impl Microkernel for CubeSwigluMicrokernel {
     type Operand = SwigluOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the cube's runs ask nothing of the hardware";
+    const DECLINE: &'static str =
+        "none: the cube's runs ask nothing of the device, so every device runs one";
 
-    /// The default, then the same group a line each, then groups of 64 units: of a line each,
-    /// which spreads a decode step's single row over the most cubes, and of more lines, what a
-    /// prompt's many rows want.
+    /// Each group a round times ([`TARGETS`](CubeSwigluMicrokernelSettings::TARGETS)).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![
-            Self::Settings::DEFAULT,
-            Self::Settings::ONE_LINE,
-            Self::Settings::SPREAD,
-            Self::Settings::SHORT_RUNS,
-            Self::Settings::LONG_RUNS,
-        ]
+        Self::Settings::TARGETS.into()
     }
 
     /// The group the settings target, a power of two no larger than a cube holds, and the longest
@@ -121,18 +129,14 @@ impl Microkernel for CubeSwigluMicrokernel {
         item: &SwigluWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let power_below = |count: usize| 1usize << count.max(1).ilog2();
-        let (width, row_lines) = (item.width, item.lines());
-        let units = power_below(settings.units.get()).min(power_below(
-            hw.properties.hardware.max_units_per_cube as usize,
-        ));
-        let lines = settings.lines.get().min(Self::Settings::MAX_UNROLLED_LINES);
+        let (width, row_lines) = (item.lane_count, item.lines());
+        let max_units = hw.properties.hardware.max_units_per_cube as usize;
+        let units = RunShare::units_within(settings.units.get().min(max_units));
+        let lines = settings.lines.get().min(RunShare::MAX_UNROLLED_LINES);
+        let cube_step = item.store.cube_run_step(item.dim);
         let divisor = (1..=(units * lines).min(row_lines))
             .rev()
-            .find(|&run| {
-                row_lines.is_multiple_of(run)
-                    && item.store.holds_cube_run(run * width, row_lines * width)
-            })
+            .find(|&run| row_lines.is_multiple_of(run) && (run * width).is_multiple_of(cube_step))
             .unwrap_or(row_lines);
         let run_lines = match divisor < units.min(row_lines) {
             true => row_lines,
@@ -140,13 +144,15 @@ impl Microkernel for CubeSwigluMicrokernel {
         };
         core::iter::once(Self {
             run: run_lines * width,
-            units: units.min(power_below(run_lines)),
+            units: units.min(RunShare::units_within(run_lines)),
         })
     }
 
-    /// Every operand along its run ([`SwigluOperand::require_along_run`]).
+    /// Every operand along its run ([`SwigluOperand::along_run`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<SwigluOperand>) {
-        SwigluOperand::require_along_run(self.run, vectorization);
+        for requirement in SwigluOperand::along_run(self.run) {
+            vectorization.require(requirement);
+        }
     }
 
     /// Each unit holds a line of either half at a time beside its result, at the item's width,
@@ -158,7 +164,7 @@ impl Microkernel for CubeSwigluMicrokernel {
         _planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        estimate.work = Some(unit_work(item.width, item.element));
+        estimate.work = Some(unit_work(item.lane_count, item.element));
     }
 }
 
@@ -171,3 +177,4 @@ fn unit_work(width: usize, element: ElemType) -> UnitWork {
         registers: bytes.div_ceil(size_of::<u32>()) as u32,
     }
 }
+

@@ -11,14 +11,33 @@ pub struct CubeRmsNormMicrokernelSettings {
 }
 
 impl CubeRmsNormMicrokernelSettings {
-    pub const DEFAULT: Self = Self {
-        plane: PlaneRmsNormMicrokernelSettings,
-        planes: NonZeroUsize::new(4).unwrap(),
-    };
+    /// Four planes a row.
+    pub const DEFAULT: Self = Self::with_planes(4);
+
+    /// The targets a round times: four planes a row, then two, eight and sixteen.
+    pub const TARGETS: [Self; 4] = [
+        Self::DEFAULT,
+        Self::with_planes(2),
+        Self::with_planes(8),
+        Self::with_planes(16),
+    ];
+
+    /// `planes` planes a row.
+    ///
+    /// # Panics
+    ///
+    /// Where `planes` is zero.
+    const fn with_planes(planes: usize) -> Self {
+        Self {
+            plane: PlaneRmsNormMicrokernelSettings,
+            planes: NonZeroUsize::new(planes).unwrap(),
+        }
+    }
 }
 
+/// Its planes: the plane microkernel has no knob.
 impl core::fmt::Display for CubeRmsNormMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "planes={} {}", self.planes, self.plane)
+        write!(f, "planes={}", self.planes)
     }
 }
