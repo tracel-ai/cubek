@@ -54,6 +54,10 @@ pub struct AttentionRoutineProblem {
     /// How the queries lie: `query_count` of every sequence along their dimension, or end to end,
     /// `query_count` then the longest run.
     pub queries: QueryLayout,
+    /// The query's elements its buffer holds, each counted once however often its view repeats it
+    /// at stride zero: what converting the query writes. Read off its strides at admission; a
+    /// key, which holds no strides, states the elements its extents count, never fewer.
+    pub distinct_query_count: usize,
     /// The bytes of the caller's workspace where one is attached: what a launch that keeps
     /// partials, counters or a converted query there needs.
     pub workspace: Option<AttentionWorkspaceBytes>,
@@ -361,6 +365,7 @@ impl AttentionRoutineProblem {
             queries: QueryLayout::Dense {
                 dimension: QueryDimension::Positions,
             },
+            distinct_query_count: batch * heads * queries * head,
             workspace: None,
         }
     }

@@ -5,9 +5,7 @@
 //! against a cache of gigabytes.
 
 use super::kernel::unit_convert_query_attention_kernel;
-use crate::kernels::{
-    ATTENTION_EXTENT_EMPTY, AttentionRoutineProblem, AttentionWorkspaceBytes, QueryLayout,
-};
+use crate::kernels::{ATTENTION_EXTENT_EMPTY, AttentionRoutineProblem, AttentionWorkspaceBytes};
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -22,7 +20,6 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::attention::AttentionOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -39,7 +36,8 @@ pub const CONVERTED_QUERY_UNCOUNTED: Decline = Decline::Unserved {
 };
 
 /// The `element_count` values of a query stored at `stored`, converted to `served` into the
-/// workspace whose capacity the attention states, `None` where none is attached.
+/// workspace whose capacity the attention states, `None` where none is attached: each value its
+/// buffer holds once, however often its view repeats it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitConvertQueryAttentionProblem {
     pub element_count: usize,
@@ -49,17 +47,12 @@ pub struct UnitConvertQueryAttentionProblem {
 }
 
 impl UnitConvertQueryAttentionProblem {
-    /// The conversion of `problem`'s query to `served`: every value it holds once, queries end to
-    /// end counted once and not once a sequence, into `problem`'s workspace.
+    /// The conversion of `problem`'s query to `served`: the values its buffer holds, each once
+    /// ([`distinct_query_count`](AttentionRoutineProblem::distinct_query_count)), into
+    /// `problem`'s workspace.
     pub fn for_query(problem: &AttentionRoutineProblem, served: ElemType) -> Self {
-        let element_count = match problem.queries {
-            QueryLayout::EndToEnd { total_count } => {
-                problem.heads() * total_count * problem.head_dim_count
-            }
-            QueryLayout::Dense { .. } => problem.elements_of(AttentionOperand::Query),
-        };
         Self {
-            element_count,
+            element_count: problem.distinct_query_count,
             stored: problem.elements.query,
             served,
             workspace: problem.workspace,
@@ -266,19 +259,24 @@ impl Routine for UnitConvertQueryAttentionRoutine {
 }
 
 impl UnitConvertQueryAttentionRoutine {
-    /// Where `query` converted to `served` lies in `handle`: from the end of what it holds,
-    /// contiguous over what `query` holds once ([`distinct_element_count`](Self::distinct_element_count)),
+    /// Where `query` converted as `conversion` says lies in `handle`: from its start, contiguous
+    /// over what `query` holds once ([`distinct_element_count`](Self::distinct_element_count)),
     /// viewed at `query`'s shape, a dim `query` repeats at stride zero repeated the same way.
     /// Queries packed end to end and viewed once a sequence, the batch at stride zero, convert as
     /// the packed queries, not once a sequence.
     ///
     /// # Assumptions
     ///
-    /// `handle` holds the distinct elements of `query` at `served`.
-    pub fn converted_view(handle: &Handle, query: &PlainTensor, served: ElemType) -> PlainTensor {
+    /// `conversion` counts the distinct elements of `query`, and `handle` holds its
+    /// [`workspace_bytes`](UnitConvertQueryAttentionProblem::workspace_bytes).
+    pub fn converted_view(
+        handle: &Handle,
+        query: &PlainTensor,
+        conversion: &UnitConvertQueryAttentionProblem,
+    ) -> PlainTensor {
         let (shape, strides) = (&query.binding().shape, &query.binding().strides);
         let distinct = Self::distinct_shape(shape, strides);
-        let bytes = (distinct.iter().product::<usize>() * served.size()) as u64;
+        let bytes = conversion.workspace_bytes().query_bytes;
         let region = handle.clone().offset_end(handle.size_in_used() - bytes);
         let contiguous = row_major_contiguous_strides(&distinct);
         let repeated = strides
@@ -295,7 +293,7 @@ impl UnitConvertQueryAttentionRoutine {
             shape: shape.clone(),
             tiling: Tiling::UNTILED,
         };
-        PlainTensor::new(binding, served)
+        PlainTensor::new(binding, conversion.served)
     }
 
     /// How many elements `tensor` has in memory, each counted once however often its view repeats
@@ -312,16 +310,21 @@ impl UnitConvertQueryAttentionRoutine {
     ///
     /// # Assumptions
     ///
-    /// `grid` is what [`prepare`](Routine::prepare) gave on the device of `client` for a problem of
-    /// at least the [`distinct_element_count`](Self::distinct_element_count) of `query`.
-    pub fn launch(client: &Client, grid: &Grid, query: &PlainTensor, converted: &PlainTensor) {
+    /// `problem` counts the distinct elements of `query`, and `grid` is what
+    /// [`prepare`](Routine::prepare) gave for it on the device of `client`.
+    pub fn launch(
+        client: &Client,
+        problem: &UnitConvertQueryAttentionProblem,
+        grid: &Grid,
+        query: &PlainTensor,
+        converted: &PlainTensor,
+    ) {
         let strides = &query.binding().strides;
         let distinct = Self::distinct_shape(&query.binding().shape, strides);
-        let elements: usize = distinct.iter().product();
         let read = query.viewed(Metadata::new(distinct.clone(), strides.clone()));
         let written =
             converted.viewed(Metadata::new(distinct, converted.binding().strides.clone()));
-        // SAFETY: every unit past `elements` returns before it reads; each reads `query` at its
+        // SAFETY: every unit past the problem's elements returns before it reads; each reads `query` at its
         // own coordinate through its strides and writes its own element of `converted`.
         unsafe {
             unit_convert_query_attention_kernel::launch_unchecked(
@@ -330,7 +333,7 @@ impl UnitConvertQueryAttentionRoutine {
                 grid.launch.cube_dim,
                 read.binding().clone().into_tensor_arg(),
                 written.binding().clone().into_tensor_arg(),
-                elements as u32,
+                problem.element_count as u32,
                 [query.elem(), converted.elem()],
             );
         }

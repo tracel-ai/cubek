@@ -75,10 +75,15 @@ fn convert_harness<S: Float, D: Float>(
 fn a_converted_element_is_its_host_cast() {
     let client: Client = cubecl::test_device().client();
     let query = query(&client);
-    let f32 = f32::elem_type_native();
-    let bytes = QUERIES * HEADS * HEAD * f32.size();
+    let problem = UnitConvertQueryAttentionProblem {
+        element_count: QUERIES * HEADS * HEAD,
+        stored: query.elem(),
+        served: f32::elem_type_native(),
+        workspace: None,
+    };
+    let bytes = problem.workspace_bytes().query_bytes as usize;
     let converted =
-        UnitConvertQueryAttentionRoutine::converted_view(&client.empty(bytes), &query, f32);
+        UnitConvertQueryAttentionRoutine::converted_view(&client.empty(bytes), &query, &problem);
     let distinct = [1, HEADS, QUERIES, HEAD];
     let source = query.viewed(Metadata::new(distinct, query.binding().strides.clone()));
     let written = converted.viewed(Metadata::new(distinct, converted.binding().strides.clone()));
@@ -112,12 +117,12 @@ fn a_converted_query_is_its_host_cast() {
     let converted = UnitConvertQueryAttentionRoutine::converted_view(
         &client.empty(bytes as usize),
         &query,
-        f32,
+        &problem,
     );
     let (_, grid) = UnitConvertQueryAttentionRoutine::prepare_first_served(&hw, &problem)
         .expect("the conversion should prepare on any device");
 
-    UnitConvertQueryAttentionRoutine::launch(&client, &grid, &query, &converted);
+    UnitConvertQueryAttentionRoutine::launch(&client, &problem, &grid, &query, &converted);
 
     assert_eq!(converted.binding().handle.size_in_used(), bytes);
     assert_eq!(converted.binding().strides[0], 0);

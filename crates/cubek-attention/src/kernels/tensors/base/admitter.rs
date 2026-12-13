@@ -62,11 +62,8 @@ impl AttentionAdmitter {
         if query.shape().rank() != 4 {
             return Err(ATTENTION_QUERIES_UNREAD);
         }
-        if u32::try_from(UnitConvertQueryAttentionRoutine::distinct_element_count(
-            &query,
-        ))
-        .is_err()
-        {
+        let distinct_query_count = UnitConvertQueryAttentionRoutine::distinct_element_count(&query);
+        if u32::try_from(distinct_query_count).is_err() {
             return Err(ATTENTION_QUERIES_UNCOUNTED);
         }
         kv.admit()?;
@@ -81,6 +78,7 @@ impl AttentionAdmitter {
         Self::admit_out(&query, &out, kv.val_dim(), &admitted)?;
         Self::admit_unaliased(&out)?;
         let kv = BlockPageReader::new(&self.client).read(kv, scoring.visibility)?;
+        let query = (query, distinct_query_count);
         Ok(self.assemble(query, group, kv, lengths, scoring, admitted, out))
     }
 
@@ -208,15 +206,18 @@ impl AttentionAdmitter {
         Ok(heads / kv_heads)
     }
 
-    /// The tensors of an attention of `query`, `group` heads a key head, over `kv`, written into
-    /// `out`: the query and the output viewed along the query dimension, and the problem they
-    /// state. Where `admitted` says every sequence's queries lie end to end, the output does too,
-    /// `[Σ q_b, h, dv]`, viewed once a sequence as the query is, and the queries are read along
-    /// their positions.
-    #[allow(clippy::too_many_arguments)]
+    /// The tensors of an attention of `query`, of the distinct elements counted beside it, `group`
+    /// heads a key head, over `kv`, written into `out`: the query and the output viewed along the
+    /// query dimension, and the problem they state. Where `admitted` says every sequence's queries
+    /// lie end to end, the output does too, `[Σ q_b, h, dv]`, viewed once a sequence as the query
+    /// is, and the queries are read along their positions.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every admitted operand of the call, each consumed into the tensors"
+    )]
     fn assemble(
         &self,
-        query: PlainTensor,
+        (query, distinct_query_count): (PlainTensor, usize),
         group: usize,
         kv: KvSource,
         lengths: PlainTensor,
@@ -253,7 +254,7 @@ impl AttentionAdmitter {
         let query = dimension.view(&query, group, [0, 1, 2, 3]);
         let out_view = dimension.view(&out_plain, group, [0, 2, 1, 3]);
         let problem = Self::stated_problem(
-            &query,
+            (&query, distinct_query_count),
             &kv,
             &out_view,
             scoring,
@@ -275,11 +276,12 @@ impl AttentionAdmitter {
         }
     }
 
-    /// The problem of `query`, viewed `[b, kv, g, q, d]` along `layout`'s dimension, over `kv`,
-    /// written into `out_view`, scored as `scoring` says, of the batch, the query heads and a
-    /// sequence's queries the caller states, the longest where they lie end to end.
+    /// The problem of `query`, viewed `[b, kv, g, q, d]` along `layout`'s dimension, of the
+    /// distinct elements counted beside it, over `kv`, written into `out_view`, scored as
+    /// `scoring` says, of the batch, the query heads and a sequence's queries the caller states,
+    /// the longest where they lie end to end.
     fn stated_problem(
-        query: &PlainTensor,
+        (query, distinct_query_count): (&PlainTensor, usize),
         kv: &KvSource,
         out_view: &PlainTensor,
         scoring: AttentionScoring,
@@ -342,6 +344,7 @@ impl AttentionAdmitter {
             },
             cache: kv.layout(),
             queries: layout,
+            distinct_query_count,
             workspace: None,
         }
     }

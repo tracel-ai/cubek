@@ -183,6 +183,10 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
             key.query_layout
                 .dimension()
                 .read(group, key.query_count, key.visibility);
+        let distinct_query_count = match key.query_layout {
+            QueryLayout::EndToEnd { total_count } => key.head_count * total_count,
+            QueryLayout::Dense { .. } => key.batch_count * key.head_count * key.query_count,
+        } * key.head_dim_count;
         Ok(Self {
             batch_count: key.batch_count,
             kv_head_count: key.kv_head_count,
@@ -216,6 +220,7 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
                 None => AttentionCacheLayout::Sequences,
             },
             queries: key.query_layout,
+            distinct_query_count,
             workspace: key
                 .has_workspace
                 .then_some(AttentionWorkspaceBytes::UNBOUNDED),
