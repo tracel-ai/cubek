@@ -47,11 +47,9 @@ pub struct CubeStagedTmaStoredMatmulRoutineSettings {
 }
 
 impl CubeStagedTmaStoredMatmulRoutine {
-    /// The settings a block-scaled product read as stored races on `hw`
-    /// (`block_scaled`): for a prompt's rows, four by four steps on two by
-    /// four planes, and two by four on four by two or two by four planes, three stages in flight,
-    /// which a contraction of a few thousand finishes sooner with; and the first beside two
-    /// filling planes, four stages in flight. None without a bulk tensor copy.
+    /// The settings a block-scaled product read as stored races on `hw`: the boxes
+    /// `block_scaled_whole_box_settings` lists, each kept where this routine serves it on a product
+    /// of its own box. None without a bulk tensor copy.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
         Self::block_scaled_whole_box_settings(
             hw,

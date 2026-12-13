@@ -176,7 +176,9 @@ impl HypercubeLastArrivalMatmulRoutine {
     }
     /// Low-M split-K TMA-staged block-scaled settings for `hw`: narrow projections at decode rows
     /// have fewer output boxes than hardware workers, so sharing each box's `K` across a
-    /// worker-sized grid fills the device while keeping each stage one tile deep for TMA.
+    /// worker-sized grid fills the device while keeping each stage one tile deep for TMA. None on
+    /// a device without a bulk tensor copy, whose cubes do not meet within a launch, or that
+    /// reports no workers.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
             return Vec::new();
