@@ -91,6 +91,7 @@ impl Routine for PlaneRandomRoutine {
         problem: &RandomRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.served()?;
         let microkernel = PlaneRandomMicrokernel::best(hw, &(), &settings.microkernel)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);

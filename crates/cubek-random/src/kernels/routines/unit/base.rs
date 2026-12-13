@@ -71,6 +71,7 @@ impl Routine for UnitRandomRoutine {
         problem: &RandomRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.served()?;
         let microkernel = UnitRandomMicrokernel::best(hw, &(), &settings.microkernel)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);

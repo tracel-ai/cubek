@@ -82,13 +82,17 @@ pub struct RandomTensor<D: Distribution> {
 
 impl<D: Distribution> RandomTensor<D> {
     /// `output`, stored in `element`, filled with draws of `D`, `D::LINES_PER_DRAW` lines at a
-    /// time.
+    /// time; the problem records why `D` writes no value of `element`, where it writes none.
     pub fn new(client: &Client, output: TensorBinding, element: ElemType) -> Self {
         let output = flattened(output);
         let problem = RandomRoutineProblem {
             values: output.shape.iter().product(),
             element,
             lines_per_draw: D::LINES_PER_DRAW,
+            unserved: D::UNSERVED_ELEMENTS
+                .iter()
+                .find(|&&(unserved, _)| unserved == element)
+                .map(|&(_, why)| why),
             alignment: ElemAlignment::new(&output.shape, &output.strides),
         };
         Self {

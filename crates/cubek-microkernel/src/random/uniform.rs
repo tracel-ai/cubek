@@ -12,6 +12,7 @@ use cubecl::prelude::*;
 /// - `lower_bound` is below `upper_bound`, and both are finite in the output's element.
 /// - The output's element is an integer, `f16`, `bf16`, `tf32`, `flex32`, `f32` or `f64`: a
 ///   narrower float rounds a draw clamped on the `f32` grid, which can still reach `upper_bound`.
+///   [`UNSERVED_ELEMENTS`](Distribution::UNSERVED_ELEMENTS) lists the others.
 ///
 /// # Guarantees
 ///
@@ -45,6 +46,37 @@ impl Distribution for Uniform {
     type Args = UniformArgs;
     type Params<N: Size> = UniformParams<N>;
     const LINES_PER_DRAW: usize = 1;
+    const UNSERVED_ELEMENTS: &'static [(ElemType, &'static str)] = &[
+        (ElemType::Bool, "a uniform draw writes no bool"),
+        (
+            ElemType::Float(FloatKind::E2M1),
+            "a uniform draw writes no e2m1",
+        ),
+        (
+            ElemType::Float(FloatKind::E2M1x2),
+            "a uniform draw writes no e2m1",
+        ),
+        (
+            ElemType::Float(FloatKind::E2M3),
+            "a uniform draw writes no e2m3",
+        ),
+        (
+            ElemType::Float(FloatKind::E3M2),
+            "a uniform draw writes no e3m2",
+        ),
+        (
+            ElemType::Float(FloatKind::E4M3),
+            "a uniform draw writes no e4m3",
+        ),
+        (
+            ElemType::Float(FloatKind::E5M2),
+            "a uniform draw writes no e5m2",
+        ),
+        (
+            ElemType::Float(FloatKind::UE8M0),
+            "a uniform draw writes no ue8m0",
+        ),
+    ];
 
     fn params<E: Numeric, N: Size>(args: &UniformArgs) -> UniformParams<N> {
         UniformParams::<N> {

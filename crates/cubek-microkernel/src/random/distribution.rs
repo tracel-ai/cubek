@@ -1,4 +1,5 @@
 use crate::random::{PrngState, TranscendentalForm};
+use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 
 /// A family of draws: the launch argument holding a distribution's parameters, the lines one draw
@@ -22,6 +23,9 @@ pub trait Distribution: Send + Sync + 'static {
     /// Output lines one draw writes: the Box-Muller transform emits a pair, the other
     /// distributions one each.
     const LINES_PER_DRAW: usize;
+
+    /// The elements a draw writes no value of, each with why, for a routine to decline.
+    const UNSERVED_ELEMENTS: &'static [(ElemType, &'static str)] = &[];
 
     /// `args` splat once for draws written in `E`, so a unit's draws share one set of them.
     fn params<E: Numeric, N: Size>(args: &Self::Args) -> Self::Params<N>;
