@@ -51,10 +51,9 @@ pub struct CubeShuffleMatmulMicrokernel {
     /// How its planes add their partial sums into one.
     #[cube(comptime)]
     meet: CubeMeet,
-    /// Whether it reads a packed rhs a scale block at a time
-    /// ([`Operand::by_block`](cubek_std::layout::stored::Operand::by_block)).
+    /// How its software planes load a packed rhs.
     #[cube(comptime)]
-    by_block: bool,
+    rhs_load: CubeShuffleRhsLoad,
 }
 
 /// The plane microkernel a cube shuffle's planes run.
@@ -101,25 +100,85 @@ impl CubeMeet {
             CubeMeet::InSlots => planes,
         }
     }
+
+    /// Bytes of shared memory `planes` planes meeting this way hold over a box of `cells` of the
+    /// output: one `sum` element a cell of each copy of the box ([`copies`](Self::copies)).
+    pub fn shared_memory(self, planes: usize, cells: usize, sum: ElemType) -> usize {
+        cells * self.copies(planes) * sum.size()
+    }
 }
 
+/// How a cube shuffle's software planes load a packed rhs, which its label names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeShuffleRhsLoad {
+    /// The load the rhs is stored in, a word of scales a turn: a float rhs, which has no scales,
+    /// and a tensor-core plane's too.
+    AsStored,
+    /// One scale block of one row a load, each unit one block of `K` and its one scale a step
+    /// ([`Operand::by_block`](cubek_std::layout::stored::Operand::by_block)): the plane's units
+    /// side by side then read one run of a column a load.
+    ByBlock,
+}
+
+impl CubeShuffleRhsLoad {
+    /// The load software planes sized by `settings` take.
+    fn of(settings: &PlaneShuffleMatmulMicrokernelSettings) -> Self {
+        match settings.by_block {
+            true => Self::ByBlock,
+            false => Self::AsStored,
+        }
+    }
+}
+
+/// The knobs of a [`CubeShuffleMatmulMicrokernel`]: its planes' own, which say how a software
+/// plane loads a packed rhs ([`by_block`](Self::by_block)), and how many planes share a run of
+/// columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleMatmulMicrokernelSettings {
+    /// What each of its planes runs.
     pub plane: CubeShufflePlaneSettings,
     /// Planes sharing one run of columns, each on its own slice of every step of `K`.
     pub planes_along_k: NonZeroUsize,
-    /// Whether its software planes read a packed rhs a scale block at a time, each unit one
-    /// block of `K` and its one scale a step, rather than the word of scales the rhs is stored in
-    /// ([`Operand::by_block`](cubek_std::layout::stored::Operand::by_block)): the plane's units
-    /// side by side then read one run of a column a load.
-    pub by_block: bool,
 }
 
 /// The settings of the plane microkernel a cube shuffle's planes run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeShufflePlaneSettings {
+    /// Software planes, their units taking `K` in turns.
     Shuffle(PlaneShuffleMatmulMicrokernelSettings),
+    /// Tensor-core planes, against a packed rhs.
     Fragment(PlaneFragmentMatmulMicrokernelSettings),
+}
+
+impl CubeShufflePlaneSettings {
+    /// These settings with software planes loading a packed rhs a scale block at a time; a
+    /// tensor-core plane's, which load it by windows of their fragments, unchanged.
+    const fn by_block(self) -> Self {
+        match self {
+            Self::Shuffle(settings) => Self::Shuffle(settings.by_block()),
+            Self::Fragment(settings) => Self::Fragment(settings),
+        }
+    }
+
+    /// How these settings' planes load a packed rhs.
+    fn rhs_load(&self) -> CubeShuffleRhsLoad {
+        match self {
+            Self::Shuffle(settings) => CubeShuffleRhsLoad::of(settings),
+            Self::Fragment(_) => CubeShuffleRhsLoad::AsStored,
+        }
+    }
+
+    /// These settings as a cube's label names its plane: without the load by block, which the
+    /// cube's label writes after its own knobs, so labels stored before keep their order.
+    fn labelled(self) -> Self {
+        match self {
+            Self::Shuffle(settings) => Self::Shuffle(PlaneShuffleMatmulMicrokernelSettings {
+                by_block: false,
+                ..settings
+            }),
+            Self::Fragment(settings) => Self::Fragment(settings),
+        }
+    }
 }
 
 impl CubeShuffleMatmulMicrokernelSettings {
@@ -147,23 +206,81 @@ impl CubeShuffleMatmulMicrokernelSettings {
         Self {
             plane,
             planes_along_k: NonZeroUsize::new(planes_along_k).unwrap(),
-            by_block: false,
         }
     }
 
-    /// These settings reading a packed rhs a scale block at a time
-    /// ([`by_block`](Self::by_block)).
+    /// These settings with their software planes loading a packed rhs a scale block at a time
+    /// ([`CubeShuffleRhsLoad::ByBlock`]): the planes' own settings say so, and a tensor-core
+    /// plane's are unchanged.
     pub const fn by_block(self) -> Self {
         Self {
-            by_block: true,
+            plane: self.plane.by_block(),
             ..self
         }
+    }
+
+    /// How its software planes load a packed rhs.
+    pub fn rhs_load(&self) -> CubeShuffleRhsLoad {
+        self.plane.rhs_load()
+    }
+}
+
+impl CubeShuffleMatmulMicrokernelSettings {
+    /// The settings [`CubeShuffleMatmulMicrokernel`] lists
+    /// ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)).
+    fn listed() -> Vec<Self> {
+        use CubeShufflePlaneSettings::Shuffle;
+        use PlaneShuffleMatmulMicrokernelSettings as Plane;
+        vec![
+            Self::DEFAULT,
+            Self::new(Shuffle(Plane::TWO_READS), 2),
+            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
+            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
+        ]
+    }
+
+    /// As [`CubeShuffleMatmulMicrokernel::packed_settings`].
+    fn packed(hw: &Hardware) -> Vec<Self> {
+        use CubeShufflePlaneSettings::{Fragment, Shuffle};
+        use PlaneShuffleMatmulMicrokernelSettings as Plane;
+        let cube = Self::new;
+        let fragments = |along_n| {
+            Fragment(PlaneFragmentMatmulMicrokernelSettings::windowed(
+                along_n,
+                CubeShuffleMatmulMicrokernel::WINDOW_STEPS,
+            ))
+        };
+        let mut settings = vec![
+            Self::PACKED,
+            cube(Shuffle(Plane::stepping(1, None)), 8),
+            cube(Shuffle(Plane::stepping(2, Some(2))), 2),
+            cube(Shuffle(Plane::stepping(2, Some(2))), 4),
+            cube(Shuffle(Plane::stepping(4, None)), 8),
+            cube(Shuffle(Plane::stepping(4, Some(2))), 4),
+            cube(Shuffle(Plane::stepping(4, Some(2))), 8),
+            cube(Shuffle(Plane::stepping(1, None)), 16),
+        ];
+        if PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
+            settings.extend([
+                cube(fragments(1), 8),
+                cube(fragments(2), 8),
+                cube(fragments(1), 4),
+                cube(fragments(2), 4),
+                cube(fragments(1), 16),
+            ]);
+        }
+        settings
     }
 }
 
 impl core::fmt::Display for CubeShuffleMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        cube_label(f, &self.plane, self.planes_along_k, self.by_block)
+        cube_label(
+            f,
+            &self.plane.labelled(),
+            self.planes_along_k,
+            self.rhs_load(),
+        )
     }
 }
 
@@ -173,13 +290,13 @@ fn cube_label(
     f: &mut core::fmt::Formatter<'_>,
     plane: &dyn core::fmt::Display,
     planes_along_k: NonZeroUsize,
-    by_block: bool,
+    rhs_load: CubeShuffleRhsLoad,
 ) -> core::fmt::Result {
     write!(f, "{plane} planes_along_k={planes_along_k}")?;
-    if by_block {
-        write!(f, " by_block")?;
+    match rhs_load {
+        CubeShuffleRhsLoad::AsStored => Ok(()),
+        CubeShuffleRhsLoad::ByBlock => write!(f, " by_block"),
     }
-    Ok(())
 }
 
 impl core::fmt::Display for CubeShufflePlaneSettings {
@@ -211,35 +328,7 @@ impl CubeShuffleMatmulMicrokernel {
     /// planes. None on a device that does not offer the plane's decoding instruction: there they
     /// would only be tried and declined.
     pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulMicrokernelSettings> {
-        use CubeShufflePlaneSettings::{Fragment, Shuffle};
-        use PlaneShuffleMatmulMicrokernelSettings as Plane;
-        let cube = CubeShuffleMatmulMicrokernelSettings::new;
-        let fragments = |along_n| {
-            Fragment(PlaneFragmentMatmulMicrokernelSettings::windowed(
-                along_n,
-                Self::WINDOW_STEPS,
-            ))
-        };
-        let mut settings = vec![
-            CubeShuffleMatmulMicrokernelSettings::PACKED,
-            cube(Shuffle(Plane::stepping(1, None)), 8),
-            cube(Shuffle(Plane::stepping(2, Some(2))), 2),
-            cube(Shuffle(Plane::stepping(2, Some(2))), 4),
-            cube(Shuffle(Plane::stepping(4, None)), 8),
-            cube(Shuffle(Plane::stepping(4, Some(2))), 4),
-            cube(Shuffle(Plane::stepping(4, Some(2))), 8),
-            cube(Shuffle(Plane::stepping(1, None)), 16),
-        ];
-        if PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
-            settings.extend([
-                cube(fragments(1), 8),
-                cube(fragments(2), 8),
-                cube(fragments(1), 4),
-                cube(fragments(2), 4),
-                cube(fragments(1), 16),
-            ]);
-        }
-        settings
+        CubeShuffleMatmulMicrokernelSettings::packed(hw)
     }
 
     /// This microkernel with its planes meeting as `meet` says: a routine whose cubes reuse their
@@ -291,13 +380,7 @@ impl CubeShuffleMatmulMicrokernel {
 
     /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
     pub fn split(&self) -> Dimension {
-        match self.plane {
-            CubeShufflePlaneDispatch::Shuffle(plane) => match plane.blocks() {
-                None => plane.dimensions().k,
-                Some(_) => blocked(K).0,
-            },
-            CubeShufflePlaneDispatch::Fragment(_) => blocked(K).0,
-        }
+        self.plane.split()
     }
 
     /// Bytes of shared memory one cube holds over a box of `cells` of the output: the accumulator
@@ -305,7 +388,14 @@ impl CubeShuffleMatmulMicrokernel {
     /// tile DSL sizes that buffer itself, dense over the cube's box of the output at one `sum`
     /// element a cell, which is what this counts; its sizing is not exposed to read.
     pub fn shared_memory(&self, item: &MatmulWorkItem, cells: usize) -> usize {
-        cells * self.meet.copies(self.planes_along_k.get()) * item.sum.size()
+        self.meet
+            .shared_memory(self.planes_along_k.get(), cells, item.sum)
+    }
+
+    /// The software matmul its planes' sum opens as; `None` where they hold fragments, whose
+    /// instruction the tile layer picks.
+    pub(crate) fn software_matmul(&self) -> Option<SoftwareMatmul> {
+        self.plane.software_matmul()
     }
 }
 
@@ -337,23 +427,17 @@ impl CubeShuffleMatmulMicrokernel {
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
     ) {
-        let microkernel = comptime!(CubeShuffleMatmulMicrokernel {
+        cube_shuffle_microkernel::<EA, D>(cube, dest, a, b, self.decisions(), reads)
+    }
+
+    /// Its knobs, as one value known before its kernel compiles.
+    fn decisions(&self) -> comptime_type!(CubeShuffleMatmulMicrokernel) {
+        comptime!(CubeShuffleMatmulMicrokernel {
             plane: self.plane,
             planes_along_k: self.planes_along_k,
             meet: self.meet,
-            by_block: self.by_block,
-        });
-        cube_shuffle_microkernel::<EA, D>(
-            cube,
-            dest,
-            a,
-            b,
-            comptime!(microkernel.plane.software_matmul()),
-            comptime!(microkernel.meet),
-            comptime!(microkernel.split()),
-            comptime!(microkernel.planes_along_k.get()),
-            reads,
-        )
+            rhs_load: self.rhs_load,
+        })
     }
 }
 
@@ -375,23 +459,13 @@ impl CubeShuffleMatmulMicrokernel {
         item: &MatmulWorkItem,
         settings: &PlaneShuffleMatmulMicrokernelSettings,
         target: usize,
-        by_block: bool,
     ) -> impl Iterator<Item = Self> {
         let col_weight = item.layouts.rhs == MatmulLayout::Col;
         let meet = CubeMeet::of(hw, item.sum);
-        // Its planes load as the cube's schedule says: a block of one row a load where it reads
-        // by block, the space planned so.
-        let settings = PlaneShuffleMatmulMicrokernelSettings {
-            by_block,
-            ..*settings
-        };
-        // The settings are built here, and a plane's candidates borrow the settings they are
-        // handed, so its planes are listed before the iterator leaves.
+        let rhs_load = CubeShuffleRhsLoad::of(settings);
         let planes = PlaneShuffleMatmulMicrokernel::admits(item)
             .is_ok()
-            .then(|| {
-                PlaneShuffleMatmulMicrokernel::candidates(hw, item, &settings).collect::<Vec<_>>()
-            });
+            .then(|| PlaneShuffleMatmulMicrokernel::candidates(hw, item, settings));
         planes.into_iter().flatten().filter_map(move |plane| {
             let planes = match plane.blocks() {
                 None => col_weight.then_some(target)?,
@@ -403,7 +477,7 @@ impl CubeShuffleMatmulMicrokernel {
                     plane: CubeShufflePlaneDispatch::Shuffle(plane),
                     planes_along_k,
                     meet,
-                    by_block,
+                    rhs_load,
                 })
         })
     }
@@ -426,7 +500,7 @@ impl CubeShuffleMatmulMicrokernel {
                 plane: CubeShufflePlaneDispatch::Fragment(plane),
                 planes_along_k: NonZeroUsize::new(target.min(windows))?,
                 meet,
-                by_block: false,
+                rhs_load: CubeShuffleRhsLoad::AsStored,
             })
         })
     }
@@ -507,6 +581,115 @@ impl CubeShufflePlaneDispatch {
     }
 }
 
+impl CubeShufflePlaneDispatch {
+    /// The dimension the planes split `K` along: `K` itself, or a packed rhs's scale blocks.
+    fn split(&self) -> Dimension {
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(plane) => match plane.blocks() {
+                None => plane.dimensions().k,
+                Some(_) => blocked(K).0,
+            },
+            CubeShufflePlaneDispatch::Fragment(_) => blocked(K).0,
+        }
+    }
+
+    /// The statement of a cube whose `planes` planes run this plane, split along
+    /// [`split`](Self::split): software planes take the steps in turns, tensor-core planes each a
+    /// contiguous run ([`MatmulMicrokernel::statement`]).
+    fn statement(&self, planes: usize) -> MatmulStatement {
+        let split = self.split();
+        let levels = self.step_levels().planes_across(split, planes);
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(plane) => {
+                shuffle_statement(plane, levels.interleaved(split))
+            }
+            CubeShufflePlaneDispatch::Fragment(plane) => MatmulStatement {
+                outer_scale: plane.statement().outer_scale,
+                planned_space: plane.blocks(),
+                ..MatmulStatement::new(levels, MatmulOperands::all(BindingOrder::Stated))
+            },
+        }
+    }
+
+    /// What the plane asks of the operands' widths ([`Microkernel::vectorize`]).
+    fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(plane) => {
+                shuffle_vectors(plane).for_each(|requirement| vectorization.require(requirement))
+            }
+            CubeShufflePlaneDispatch::Fragment(plane) => plane.vectorize(&(), vectorization),
+        }
+    }
+
+    /// The plane's estimate of the work ([`Microkernel::estimate`]).
+    fn estimate(&self, item: &MatmulWorkItem, planes: CubePlanes, estimate: &mut KernelEstimate) {
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(plane) => plane.estimate(item, &(), planes, estimate),
+            CubeShufflePlaneDispatch::Fragment(plane) => {
+                plane.estimate(item, &(), planes, estimate)
+            }
+        }
+    }
+}
+
+/// The statement of a cube of software planes tiled as `tiling`: their orders, outer scale and
+/// planned space, the rest a statement's own.
+fn shuffle_statement(plane: &PlaneShuffleMatmulMicrokernel, tiling: Levels) -> MatmulStatement {
+    let statement = plane.statement();
+    MatmulStatement {
+        outer_scale: statement.outer_scale,
+        planned_space: statement.planned_space,
+        ..MatmulStatement::new(tiling, statement.orders)
+    }
+}
+
+/// What a cube of software planes asks of the operands' widths: each input's step as the plane
+/// reads it, a col rhs's merged with the lhs's a vector of each at a time, and the output one
+/// element at a time, copied out of the accumulator's atomics. Nothing against a packed rhs,
+/// whose packing sets every width.
+fn shuffle_vectors(
+    plane: &PlaneShuffleMatmulMicrokernel,
+) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> {
+    let orders = plane.statement().orders;
+    let steps = MatmulOperand::INPUTS.map(|operand| VectorRequirement::Access {
+        operand,
+        elements: plane.leaf_extent(orders.innermost(operand)),
+    });
+    let merged = [
+        VectorRequirement::Together {
+            operand: MatmulOperand::Rhs,
+            with: MatmulOperand::Lhs,
+        },
+        VectorRequirement::Elementwise {
+            operand: MatmulOperand::Out,
+        },
+    ];
+    let float = plane
+        .blocks()
+        .is_none()
+        .then_some(steps.into_iter().chain(merged));
+    float.into_iter().flatten()
+}
+
+/// Whether a cube shuffle admits `item` ([`Microkernel::admits`]): of a float rhs on matmul's own
+/// dimensions and in cols, or of a packed rhs on its block-split space, either way its words lie,
+/// which one of its planes admits.
+fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
+    let None = item.blocks else {
+        let shuffle = PlaneShuffleMatmulMicrokernel::admits(item);
+        return match PlaneFragmentMatmulMicrokernel::admits(item) {
+            Ok(()) => Ok(()),
+            Err(_) => shuffle,
+        };
+    };
+    MatmulCubeSpace::admits(item)?;
+    PlaneShuffleMatmulMicrokernel::admits(item)?;
+    match item.layouts.rhs {
+        MatmulLayout::Row => Err(CubeShuffleMatmulMicrokernel::ROW_RHS_UNSUPPORTED),
+        MatmulLayout::Col | MatmulLayout::Strided => Ok(()),
+    }
+}
+
 impl core::fmt::Display for CubeShufflePlaneDispatch {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -531,33 +714,14 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     /// units beside more columns a cube, with four planes along `K` and eight. Against a packed
     /// rhs a routine races [`packed_settings`](Self::packed_settings).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        use CubeShufflePlaneSettings::Shuffle;
-        use PlaneShuffleMatmulMicrokernelSettings as Plane;
-        vec![
-            Self::Settings::DEFAULT,
-            Self::Settings::new(Shuffle(Plane::TWO_READS), 2),
-            Self::Settings::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
-            Self::Settings::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
-        ]
+        Self::Settings::listed()
     }
 
     /// Its planes' items: of a float rhs on matmul's own dimensions and in cols
     /// ([`ROW_RHS_UNSUPPORTED`](Self::ROW_RHS_UNSUPPORTED)), or of a packed rhs on its
     /// block-split space, either way its words lie, which one of its planes admits.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
-        let None = item.blocks else {
-            let shuffle = PlaneShuffleMatmulMicrokernel::admits(item);
-            return match PlaneFragmentMatmulMicrokernel::admits(item) {
-                Ok(()) => Ok(()),
-                Err(_) => shuffle,
-            };
-        };
-        MatmulCubeSpace::admits(item)?;
-        PlaneShuffleMatmulMicrokernel::admits(item)?;
-        match item.layouts.rhs {
-            MatmulLayout::Row => Err(Self::ROW_RHS_UNSUPPORTED),
-            MatmulLayout::Col | MatmulLayout::Strided => Ok(()),
-        }
+        admits_item(item)
     }
 
     /// Why a setting's cubes come back empty: its plane's reason.
@@ -577,16 +741,9 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let target = settings.planes_along_k.get();
         let (shuffle, fragment) = match &settings.plane {
-            CubeShufflePlaneSettings::Shuffle(plane) => (
-                Some(Self::shuffle_cubes(
-                    hw,
-                    item,
-                    plane,
-                    target,
-                    settings.by_block,
-                )),
-                None,
-            ),
+            CubeShufflePlaneSettings::Shuffle(plane) => {
+                (Some(Self::shuffle_cubes(hw, item, plane, target)), None)
+            }
             CubeShufflePlaneSettings::Fragment(plane) => {
                 (None, Some(Self::fragment_cubes(hw, item, plane, target)))
             }
@@ -604,27 +761,7 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     /// Nothing against a packed rhs under software planes: every width follows from its
     /// packing. A tensor-core plane states its own.
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MatmulOperand>) {
-        let plane = match self.plane {
-            CubeShufflePlaneDispatch::Shuffle(plane) if plane.blocks().is_none() => plane,
-            CubeShufflePlaneDispatch::Shuffle(_) => return,
-            CubeShufflePlaneDispatch::Fragment(plane) => {
-                return plane.vectorize(&(), vectorization);
-            }
-        };
-        let orders = plane.statement().orders;
-        for operand in MatmulOperand::INPUTS {
-            vectorization.require(VectorRequirement::Access {
-                operand,
-                elements: plane.leaf_extent(orders.innermost(operand)),
-            });
-        }
-        vectorization.require(VectorRequirement::Together {
-            operand: MatmulOperand::Rhs,
-            with: MatmulOperand::Lhs,
-        });
-        vectorization.require(VectorRequirement::Elementwise {
-            operand: MatmulOperand::Out,
-        });
+        self.plane.vectorize(vectorization);
     }
 
     /// Its planes' microkernel, for the work. The reads and the drain are its routine's to count,
@@ -636,19 +773,14 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        match &self.plane {
-            CubeShufflePlaneDispatch::Shuffle(plane) => plane.estimate(item, &(), planes, estimate),
-            CubeShufflePlaneDispatch::Fragment(plane) => {
-                plane.estimate(item, &(), planes, estimate)
-            }
-        }
+        self.plane.estimate(item, planes, estimate);
     }
 }
 
 /// Its planes' microkernel, and how many share a run.
 impl core::fmt::Display for CubeShuffleMatmulMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        cube_label(f, &self.plane, self.planes_along_k, self.by_block)
+        cube_label(f, &self.plane, self.planes_along_k, self.rhs_load)
     }
 }
 
@@ -664,32 +796,7 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
     /// words over the dimensions the product names. Its outer scale and planned space are its
     /// planes'.
     fn statement(&self) -> MatmulStatement {
-        let levels = self
-            .plane
-            .step_levels()
-            .planes_across(self.split(), self.planes_along_k.get());
-        let (tiling, orders, outer_scale, planned_space) = match self.plane {
-            CubeShufflePlaneDispatch::Shuffle(plane) => {
-                let statement = plane.statement();
-                (
-                    levels.interleaved(self.split()),
-                    statement.orders,
-                    statement.outer_scale,
-                    statement.planned_space,
-                )
-            }
-            CubeShufflePlaneDispatch::Fragment(plane) => (
-                levels,
-                MatmulOperands::all(BindingOrder::Stated),
-                plane.statement().outer_scale,
-                plane.blocks(),
-            ),
-        };
-        MatmulStatement {
-            outer_scale,
-            planned_space,
-            ..MatmulStatement::new(tiling, orders)
-        }
+        self.plane.statement(self.planes_along_k.get())
     }
 }
 

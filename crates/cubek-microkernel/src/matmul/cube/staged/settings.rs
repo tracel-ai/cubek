@@ -217,6 +217,88 @@ impl CubeStagedMatmulMicrokernelSettings {
     }
 }
 
+impl CubeStagedMatmulMicrokernelSettings {
+    /// The settings [`CubeStagedMatmulMicrokernel`](crate::matmul::cube::CubeStagedMatmulMicrokernel)
+    /// lists ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)), in the
+    /// order its documentation gives.
+    pub(crate) fn listed() -> Vec<Self> {
+        use PlaneFragmentMatmulMicrokernelSettings as Plane;
+        let lead = Self::DEFAULT;
+        let layout = MatmulPlaneLayout::new;
+        let boxed = |(rows, columns, depth), (plane_rows, plane_columns)| {
+            Self::boxed(
+                Plane::grid(rows, columns, depth),
+                layout(plane_rows, plane_columns),
+            )
+        };
+
+        let grids = [(4, 4, 2), (2, 4, 1), (4, 2, 1), (2, 2, 1)]
+            .map(|grid| boxed(grid, (lead.planes.along_m.get(), lead.planes.along_n.get())));
+        let layouts = [(2, 2), (4, 2), (4, 4)].map(|planes| boxed((4, 4, 1), planes));
+
+        let deep = grids[0];
+        let deep_on_2x2 = boxed((4, 4, 2), (2, 2));
+        let deep_on_4x2 = boxed((4, 4, 2), (4, 2));
+        let small_on_2x1 = boxed((2, 4, 2), (2, 1));
+        let small_on_2x2 = boxed((2, 4, 2), (2, 2));
+        let small_cubes = [
+            ((4, 4, 2), (1, 2)),
+            ((8, 2, 2), (1, 2)),
+            ((2, 4, 4), (2, 1)),
+            ((4, 4, 2), (4, 1)),
+            ((8, 4, 2), (4, 1)),
+        ]
+        .map(|(grid, planes)| boxed(grid, planes));
+        let in_order = |settings: Self| Self {
+            stage_layout: StageLayout::Blocks,
+            ..settings
+        };
+        let rows_in_order = [layouts[0], small_cubes[2]].map(in_order);
+        let boxes = [deep_on_2x2, deep_on_4x2, small_on_2x1, small_on_2x2];
+
+        let double = Pipelining::DOUBLE;
+        // Whether a second stage takes a slot of its own or waits in the units' registers, and
+        // whether two slots fit the device's shared memory (a deep box on eight planes stages
+        // 40 KB padded, past a core of 64 KB), is the tile's: each box is listed once.
+        let rings = [
+            lead.pipelined(double),
+            deep.pipelined(double),
+            deep_on_2x2.pipelined(double),
+            deep_on_4x2.pipelined(double),
+            small_on_2x1.pipelined(double),
+            small_on_2x2.pipelined(double),
+        ];
+        let split_lead = Self::SPLIT_ALONG_K;
+        let on_two_along_n = Self::SPLIT_ALONG_K_ON_TWO_ALONG_N;
+        let short = Self::SPLIT_ALONG_K_ONE_FRAGMENT_HIGH;
+        let splits = [
+            split_lead.split_along_k(2),
+            split_lead.split_along_k(8),
+            Self {
+                scratch: Scratch::WholeGrid,
+                ..split_lead
+            },
+            split_lead.pipelined(double),
+            split_lead.split_along_k(2).pipelined(double),
+            on_two_along_n.pipelined(double),
+            short,
+            short.pipelined(double),
+        ];
+
+        [lead]
+            .into_iter()
+            .chain(grids)
+            .chain(layouts)
+            .chain(boxes)
+            .chain(small_cubes)
+            .chain(rings)
+            .chain(rows_in_order)
+            .chain([split_lead])
+            .chain(splits)
+            .collect()
+    }
+}
+
 /// Nothing for one plane along `K`, a one-fragment scratch, both inputs staged, the swizzled stage
 /// layout or a stage of one step, so the settings that hold them keep their names.
 impl core::fmt::Display for CubeStagedMatmulMicrokernelSettings {

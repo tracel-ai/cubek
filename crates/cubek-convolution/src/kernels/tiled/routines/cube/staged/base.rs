@@ -116,16 +116,20 @@ impl Routine for CubeStagedConvRoutine {
             MatmulOperands::AS_BOUND,
         )
         .with_fill(CubeStagedFill::on(hw));
-        let bounces = microkernel.bounces_masked_output();
         let item = problem.work_item();
-        let staging = match (bounces, microkernel.output_write(item.layouts.out)) {
-            (true, _) | (false, MatmulOutputWrite::Masked) => ConvStaging::Masked,
-            (false, MatmulOutputWrite::Direct) => ConvStaging::Staged,
+        // A fragment that bounces its cells writes them under the mask, whatever the layout.
+        let output_write = match microkernel.bounces_masked_output() {
+            true => MatmulOutputWrite::Masked,
+            false => microkernel.output_write(item.layouts.out),
+        };
+        let staging = match output_write {
+            MatmulOutputWrite::Masked => ConvStaging::Masked,
+            MatmulOutputWrite::Direct => ConvStaging::Staged,
         };
         let placed = CubeStagedBox {
             stage: partitioning.block().stage(&roles),
             contracting_planes: settings.planes() * plane.instruction().planes(),
-            masks_output: bounces,
+            output_write,
             storage: Some(partitioning.storage()),
             neighbours: CubeStagedNeighbours::NONE,
         };

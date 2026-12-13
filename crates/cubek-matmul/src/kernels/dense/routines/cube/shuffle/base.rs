@@ -12,6 +12,7 @@ use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::{
     CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
+    CubeShuffleRhsLoad,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Packing;
@@ -224,7 +225,9 @@ impl CubeShuffleMatmulRoutine {
         settings: &CubeShuffleMatmulRoutineSettings,
     ) -> Result<(CubeShuffleMatmulRoutineBlueprint, Grid), Decline> {
         problem.check_plain()?;
-        if settings.cubes_per_worker.is_some() || settings.microkernel.by_block {
+        if settings.cubes_per_worker.is_some()
+            || settings.microkernel.rhs_load() == CubeShuffleRhsLoad::ByBlock
+        {
             return Err(Self::PACKED_ONLY);
         }
         let view = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?;

@@ -137,13 +137,13 @@ impl LoadingSchedule {
     pub const fn settings(self) -> CubeShuffleMatmulRoutineSettings {
         let plane = PlaneShuffleMatmulMicrokernelSettings {
             k_split: self.units_along_k,
+            by_block: self.by_block,
             ..PlaneShuffleMatmulMicrokernelSettings::stepping(self.columns.get(), None)
         };
         CubeShuffleMatmulRoutineSettings {
             microkernel: CubeShuffleMatmulMicrokernelSettings {
                 plane: CubeShufflePlaneSettings::Shuffle(plane),
                 planes_along_k: self.planes,
-                by_block: self.by_block,
             },
             cubes_per_worker: self.cubes_per_worker,
         }

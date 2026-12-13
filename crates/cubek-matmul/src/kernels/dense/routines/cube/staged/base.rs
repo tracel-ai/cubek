@@ -890,7 +890,9 @@ fn out_width_in_blocks(
     let operand = MatmulOperand::Out;
     let [_, (inside, inside_extent)] = blocks.dimensions(N);
     let mut vectorization = Vectorization::new();
-    microkernel.store().vectorize(&mut vectorization);
+    for requirement in microkernel.store().vector_requirements() {
+        vectorization.require(requirement);
+    }
     vectorization.require(VectorRequirement::Access {
         operand,
         elements: microkernel.plane().leaf_extent(MatmulDim::N),

@@ -3,5 +3,5 @@ mod microkernel;
 
 pub use base::{
     CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
-    CubeShufflePlaneSettings,
+    CubeShufflePlaneSettings, CubeShuffleRhsLoad,
 };

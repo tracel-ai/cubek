@@ -8,7 +8,6 @@ use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{
     CopyEngine, Decline, MemoryKind, MoveDestination, MoveFill, MoveSource, VectorRequirement,
-    Vectorization,
 };
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
@@ -446,12 +445,12 @@ impl CubeStagedFill {
 
     /// What its engine asks of the operands' widths: a descriptor moves whole elements, so a
     /// TMA-filled stage reads both operands one element wide.
-    pub fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
-        if self.engine == CopyEngine::Tma {
-            for operand in MatmulOperand::INPUTS {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
-        }
+    pub fn vector_requirements(&self) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> {
+        let landed = (self.engine == CopyEngine::Tma).then_some(MatmulOperand::INPUTS);
+        landed
+            .into_iter()
+            .flatten()
+            .map(|operand| VectorRequirement::Elementwise { operand })
     }
 }
 
@@ -468,32 +467,44 @@ impl From<CubeStagedTmaDecline> for Decline {
                 MatmulOperand::Lhs => {
                     "the lhs is stored in tiles a descriptor cannot land a stage of row by row"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "the rhs is stored in tiles a descriptor cannot land a stage of row by row"
+                }
+                MatmulOperand::Out => {
+                    "the output is stored in tiles a descriptor cannot land a stage of row by row"
                 }
             },
             CubeStagedTmaDecline::Misaligned(operand) => match operand {
                 MatmulOperand::Lhs => {
                     "the lhs's rows are not whole 16-byte lines contiguous along their own dimension"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "the rhs's rows are not whole 16-byte lines contiguous along their own dimension"
+                }
+                MatmulOperand::Out => {
+                    "the output's rows are not whole 16-byte lines contiguous along their own dimension"
                 }
             },
             CubeStagedTmaDecline::UnalignedStart(operand) => match operand {
                 MatmulOperand::Lhs => {
                     "the lhs's view starts at an address a descriptor cannot encode"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "the rhs's view starts at an address a descriptor cannot encode"
+                }
+                MatmulOperand::Out => {
+                    "the output's view starts at an address a descriptor cannot encode"
                 }
             },
             CubeStagedTmaDecline::Unlanded(operand) => match operand {
                 MatmulOperand::Lhs => {
                     "one box cannot land the lhs's stage as its instruction reads it"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "one box cannot land the rhs's stage as its instruction reads it"
+                }
+                MatmulOperand::Out => {
+                    "one box cannot land the output's stage as its instruction reads it"
                 }
             },
             CubeStagedTmaDecline::BoxPastDescriptor => {
@@ -506,24 +517,33 @@ impl From<CubeStagedTmaDecline> for Decline {
                 MatmulOperand::Lhs => {
                     "a stage is deeper than one of the lhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "a stage is deeper than one of the rhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                }
+                MatmulOperand::Out => {
+                    "a stage is deeper than one of the output's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
                 }
             },
             CubeStagedTmaDecline::ScalesReadAlone(operand) => match operand {
                 MatmulOperand::Lhs => {
                     "the lhs's block scales are read one at a time, and the engine lands values beside words of scales only"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "the rhs's block scales are read one at a time, and the engine lands values beside words of scales only"
+                }
+                MatmulOperand::Out => {
+                    "the output's block scales are read one at a time, and the engine lands values beside words of scales only"
                 }
             },
             CubeStagedTmaDecline::ScalesDeeperThanATile(operand) => match operand {
                 MatmulOperand::Lhs => {
                     "a stage is deeper than one of the lhs's tiles, and its block scales lie in tiles a box lands one tile deep"
                 }
-                MatmulOperand::Rhs | MatmulOperand::Out => {
+                MatmulOperand::Rhs => {
                     "a stage is deeper than one of the rhs's tiles, and its block scales lie in tiles a box lands one tile deep"
+                }
+                MatmulOperand::Out => {
+                    "a stage is deeper than one of the output's tiles, and its block scales lie in tiles a box lands one tile deep"
                 }
             },
             CubeStagedTmaDecline::RolesApart => {
