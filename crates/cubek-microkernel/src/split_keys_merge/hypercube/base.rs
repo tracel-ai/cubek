@@ -31,7 +31,7 @@ impl HypercubeSplitKeysMergeMicrokernel {
 
     /// The merge of the cubes' slots by `plane`, its splits the cubes sharing a box and its
     /// queries a box's.
-    pub fn new(plane: PlaneSplitKeysMergeMicrokernel) -> Self {
+    pub fn from_plane(plane: PlaneSplitKeysMergeMicrokernel) -> Self {
         Self { plane }
     }
 

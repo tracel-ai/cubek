@@ -420,8 +420,8 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
     let q = query.tile(&partitioning);
-    let k = TileStepReads::<E>::new(&key.tile(&partitioning));
-    let v = TileStepReads::<E>::new(&value.tile(&partitioning));
+    let k = TileStepReads::<E>::from_tile(&key.tile(&partitioning));
+    let v = TileStepReads::<E>::from_tile(&value.tile(&partitioning));
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
     for sequence in &partitioning {

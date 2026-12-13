@@ -47,8 +47,8 @@ pub fn cube_shuffle_attention_kernel<
     let mask = mask.map(|mask| mask.tile(&partitioning));
 
     let q = query.tile(&partitioning);
-    let k = TileStepReads::<EK>::new(&key.tile(&partitioning));
-    let v = TileStepReads::<EV>::new(&value.tile(&partitioning));
+    let k = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
+    let v = TileStepReads::<EV>::from_tile(&value.tile(&partitioning));
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));

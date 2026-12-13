@@ -45,8 +45,8 @@ pub fn hypercube_attention_partial_kernel<
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
-    let key = TileStepReads::<EK>::new(&key.tile(&partitioning));
-    let value = TileStepReads::<EV>::new(&value.tile(&partitioning));
+    let key = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
+    let value = TileStepReads::<EV>::from_tile(&value.tile(&partitioning));
 
     // The cube level's walk: this cube's run of the steps, or pages, of keys.
     let run = partitioning.walk();

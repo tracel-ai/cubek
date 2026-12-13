@@ -316,8 +316,8 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
-    let key = TileStepReads::<E>::new(&key.tile(&partitioning));
-    let value = TileStepReads::<E>::new(&value.tile(&partitioning));
+    let key = TileStepReads::<E>::from_tile(&key.tile(&partitioning));
+    let value = TileStepReads::<E>::from_tile(&value.tile(&partitioning));
     // The cube level's walk: this cube's run of the steps of keys.
     let run = partitioning.walk();
     let first_step = run.region(0);

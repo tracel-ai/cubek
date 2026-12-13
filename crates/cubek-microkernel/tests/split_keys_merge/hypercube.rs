@@ -52,12 +52,14 @@ impl ScopeChecker for HypercubeMerge {
         } = *case;
         let count = |count: usize| NonZeroUsize::new(count).expect("a case counts at least one");
         let launch = HypercubeMergeLaunch {
-            merge: HypercubeSplitKeysMergeMicrokernel::new(PlaneSplitKeysMergeMicrokernel::new(
-                self.hw.dispatch_plane_size() as usize,
-                val_dim,
-                count(splits),
-                count(box_queries),
-            )),
+            merge: HypercubeSplitKeysMergeMicrokernel::from_plane(
+                PlaneSplitKeysMergeMicrokernel::new(
+                    self.hw.dispatch_plane_size() as usize,
+                    val_dim,
+                    count(splits),
+                    count(box_queries),
+                ),
+            ),
             cubes,
             queries,
             planes,
