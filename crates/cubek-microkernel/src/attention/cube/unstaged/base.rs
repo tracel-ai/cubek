@@ -64,6 +64,9 @@ impl CubeUnstagedAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale) · value` over the
+    ///   keys of the first `steps` steps, or pages of them, that `visible` admits it, normalized,
+    ///   and its row of `logsumexp`, where it is given, the log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -103,7 +106,7 @@ impl CubeUnstagedAttentionMicrokernel {
 impl CubeUnstagedAttentionMicrokernel {
     /// Keys one region of the cube's walk covers: a step, or a page where it walks over pages.
     pub fn region_keys(&self) -> usize {
-        self.seq_kv() * self.page_steps.map_or(1, NonZeroUsize::get)
+        self.plan().region_keys()
     }
 
     /// Steps of keys a page of the cache holds, where the cube walks its keys a page at a time:
@@ -116,7 +119,7 @@ impl CubeUnstagedAttentionMicrokernel {
     /// states: its heads and the planes along their queries and keys, each running the plane
     /// shuffle's box.
     pub fn tiling(&self) -> Levels {
-        self.plane.tiling().planes(&self.layout.counts())
+        self.plan().tiling()
     }
 
     /// Query positions of one head a cube's box holds.
@@ -183,11 +186,7 @@ impl Microkernel for CubeUnstagedAttentionMicrokernel {
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let layout = CubePlaneLayout {
-            heads: settings.heads.get().min(item.group),
-            planes_along_queries: settings.planes_along_queries.get(),
-            planes_along_keys: settings.planes_along_keys.get(),
-        };
+        let layout = settings.plane_layout().within_group(item.group);
         let units = hw.plane_dim().ok();
         PlaneShuffleAttentionMicrokernel::candidates(hw, item, &settings.plane).filter_map(
             move |plane| {
@@ -316,6 +315,16 @@ struct CubeUnstagedAttentionPlan<'a> {
 }
 
 impl CubeUnstagedAttentionPlan<'_> {
+    /// [`CubeUnstagedAttentionMicrokernel::region_keys`].
+    fn region_keys(&self) -> usize {
+        self.cube.seq_kv() * self.cube.page_steps.map_or(1, NonZeroUsize::get)
+    }
+
+    /// [`CubeUnstagedAttentionMicrokernel::tiling`].
+    fn tiling(&self) -> Levels {
+        self.cube.plane.tiling().planes(&self.cube.layout.counts())
+    }
+
     /// [`CubeUnstagedAttentionMicrokernel::shared_memory`].
     fn shared_memory(&self, item: &AttentionWorkItem) -> usize {
         let layout = self.cube.layout;

@@ -51,8 +51,9 @@ impl PlaneShuffleAttentionMicrokernel {
     /// logsumexp where the caller asks for it. Run by one plane, whose units call it together; it
     /// issues no barrier.
     ///
-    /// `rows` is the region the plane owns, its walk the steps of keys; `out`, `logsumexp` and
-    /// `query` are windowed to it. The query is read in `E` and the output written in `EO`, the
+    /// `rows` holds the plane's rows: the region the plane owns, or a cube's whose planes each take
+    /// their window of it, its walk the steps of keys; `out`, `logsumexp` and `query` are windowed
+    /// to it. The query is read in `E` and the output written in `EO`, the
     /// keys and values in what `key` and `value` read them in, `value_dim` elements a value, each
     /// row seeing the keys `visible` admits.
     ///
@@ -63,6 +64,9 @@ impl PlaneShuffleAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale) · value` over the
+    ///   keys of the first `steps` steps that `visible` admits it, normalized, and its row of
+    ///   `logsumexp`, where it is given, the log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -221,9 +225,10 @@ impl PlaneShuffleAttentionMicrokernel {
     /// Its rows of one head against a step of keys, the head and value dims whole. The plane's
     /// units lie over them in teams it places itself.
     pub fn tiling(&self) -> Levels {
-        Levels::leaf(&[(Q, self.seq_q()), (G, 1), (S, self.seq_kv())])
+        plane_tiling(self.seq_q(), self.seq_kv())
     }
 
+    /// Rows the plane holds, of one head.
     pub fn seq_q(&self) -> usize {
         self.seq_q
     }
@@ -264,6 +269,11 @@ impl PlaneShuffleAttentionMicrokernel {
             keys_in_flight: count(self.keys_in_flight),
         }
     }
+}
+
+/// `seq_q` rows of one head against a step of `seq_kv` keys, the head and value dims whole.
+fn plane_tiling(seq_q: usize, seq_kv: usize) -> Levels {
+    Levels::leaf(&[(Q, seq_q), (G, 1), (S, seq_kv)])
 }
 
 /// What one plane reads of each operand over `cube_space`: each key and value of its walk once

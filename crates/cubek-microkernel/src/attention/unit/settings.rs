@@ -8,6 +8,7 @@ pub struct UnitAttentionMicrokernelSettings {
 }
 
 impl UnitAttentionMicrokernelSettings {
+    /// The lead: one row a unit against eight keys a step.
     pub const DEFAULT: Self = Self::new(1, 8);
 
     /// `rows` rows a unit against `keys` keys a step.

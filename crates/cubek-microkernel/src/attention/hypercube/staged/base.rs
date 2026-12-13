@@ -50,6 +50,10 @@ impl HypercubeStagedAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row's slot holds its partial over the keys of the cube's run that it sees, as
+    ///   [`cubes_merge`](Self::cubes_merge) reads it: the values weighted by the exponentials of
+    ///   its scores less its running max, undivided, in `slot_out`, that max in `slot_max`, and the
+    ///   exponentials' sum in `slot_sum`.
     /// - Writes each plane's unnormalized partial into its slot of `slot_out`, `slot_max` and
     ///   `slot_sum`, and no other cell of them.
     #[allow(clippy::too_many_arguments)]
@@ -102,7 +106,8 @@ impl HypercubeStagedAttentionMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - One cube's stores reach another within the launch where `holders` is more than one
+    /// - Every holder's stores reach the last holder to count in: the holders are one cube, or one
+    ///   cube's stores reach another within the launch
     ///   ([`HypercubeSplitKeysMergeMicrokernel::runs_on`]).
     /// - `holder < holders <= splits`, `arrivals[counter]` starts at zero, `out` spans a static
     ///   `DV` dimension, and `first + steps` is at most `cube.walk().total()`.

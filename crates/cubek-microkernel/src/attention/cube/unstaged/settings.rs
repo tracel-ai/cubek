@@ -17,15 +17,6 @@ pub struct CubeUnstagedAttentionMicrokernelSettings {
 }
 
 impl CubeUnstagedAttentionMicrokernelSettings {
-    /// The planes it asks a cube for, before an item's group bounds its heads.
-    pub fn plane_layout(&self) -> CubePlaneLayout {
-        CubePlaneLayout {
-            heads: self.heads.get(),
-            planes_along_queries: self.planes_along_queries.get(),
-            planes_along_keys: self.planes_along_keys.get(),
-        }
-    }
-
     /// The lead: four planes of the plane shuffle's default splitting one head's keys, a cube's
     /// worth of planes on every box of rows, where the shuffle alone would leave a cube one plane.
     pub const DEFAULT: Self = Self {
@@ -72,6 +63,17 @@ impl CubeUnstagedAttentionMicrokernelSettings {
             .chain(along_keys)
             .chain([rows, units, in_flight, heads, split])
             .collect()
+    }
+}
+
+impl CubeUnstagedAttentionMicrokernelSettings {
+    /// The planes it asks a cube for, before an item's group bounds its heads.
+    pub(crate) fn plane_layout(&self) -> CubePlaneLayout {
+        CubePlaneLayout::new(
+            self.heads,
+            self.planes_along_queries,
+            self.planes_along_keys,
+        )
     }
 }
 

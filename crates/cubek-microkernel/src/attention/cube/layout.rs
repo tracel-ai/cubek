@@ -1,4 +1,5 @@
 use crate::attention::{G, Q, S};
+use core::num::NonZeroUsize;
 use cubecl::tile::Dimension;
 
 /// How a cube lays its planes over its box: a plane for every head it holds, along every plane of
@@ -44,5 +45,29 @@ impl core::fmt::Display for CubePlaneLayout {
             .into_iter()
             .filter(|(_, count)| *count > 1)
             .try_for_each(|(name, count)| write!(f, " {name}={count}"))
+    }
+}
+
+impl CubePlaneLayout {
+    /// The planes settings ask a cube for: `heads` heads, each held by `planes_along_queries`
+    /// planes along its queries and `planes_along_keys` along their keys.
+    pub(crate) fn new(
+        heads: NonZeroUsize,
+        planes_along_queries: NonZeroUsize,
+        planes_along_keys: NonZeroUsize,
+    ) -> Self {
+        Self {
+            heads: heads.get(),
+            planes_along_queries: planes_along_queries.get(),
+            planes_along_keys: planes_along_keys.get(),
+        }
+    }
+
+    /// This layout on an item whose group holds `group` heads: no more heads than the group has.
+    pub(crate) fn within_group(self, group: usize) -> Self {
+        Self {
+            heads: self.heads.min(group),
+            ..self
+        }
     }
 }

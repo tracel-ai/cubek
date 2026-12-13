@@ -89,6 +89,9 @@ impl PlaneSplitKeysMergeMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each query it writes holds its slots `0..active_splits` merged: the slots' outputs, each
+    ///   rescaled from its max to their greatest, summed and divided by their sums rescaled alike,
+    ///   and its logsumexp, where the caller asks for it, from that greatest max and sum.
     /// - Reads only slots `0..active_splits`, and writes the box's first queries, as many as one
     ///   plane holds, and no other cell.
     #[allow(clippy::too_many_arguments)]
@@ -129,6 +132,7 @@ impl PlaneSplitKeysMergeMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each query it writes holds what [`merge`](Self::merge) writes there.
     /// - Writes only the queries whose remainder by `plane_count` is `plane_index`.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_strided<EA: Float, E: Float, N: Size>(
@@ -174,6 +178,9 @@ impl PlaneSplitKeysMergeMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row it writes holds its every split's slot merged: the slots' outputs, each rescaled
+    ///   from its max to their greatest, summed and divided by their sums rescaled alike, and its
+    ///   logsumexp, where the caller asks for it, from that greatest max and sum.
     /// - Writes only the plane's share of the group's rows.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_rows<EA: Float, E: Float, N: Size>(
@@ -214,6 +221,9 @@ impl PlaneSplitKeysMergeMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row it writes holds its slots `0..holders` merged: the slots' outputs, each rescaled
+    ///   from its max to their greatest, summed and divided by their sums rescaled alike, and its
+    ///   logsumexp, where the caller asks for it, from that greatest max and sum.
     /// - Writes only the plane's first `rows` rows.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_slot_rows<EA: Float, E: Float, N: Size>(
@@ -255,6 +265,9 @@ impl PlaneSplitKeysMergeMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row it writes holds its every split's slot merged, undivided: the slots' outputs,
+    ///   each rescaled from its max to their greatest, summed, in `out`; that greatest max in
+    ///   `max`; and the slots' sums rescaled alike and summed in `sum`.
     /// - Writes only the slots of the plane's share of its first `rows` rows.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_rows_partial<EA: Float, N: Size>(

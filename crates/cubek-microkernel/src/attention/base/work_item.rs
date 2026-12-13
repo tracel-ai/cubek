@@ -292,19 +292,6 @@ impl AttentionWorkItem {
         }
     }
 
-    /// `staging` with one cube's partial of a box covering `cube_space` written to its slot
-    /// ([`partial_stream`](Self::partial_stream)); none where there is no staging.
-    pub fn with_partial_write(
-        &self,
-        staging: Option<CubeStaging>,
-        cube_space: &Space,
-    ) -> Option<CubeStaging> {
-        staging.map(|mut staging| {
-            staging.writes.push(self.partial_stream(cube_space));
-            staging
-        })
-    }
-
     /// The query as a cube stages it once for its walk: one batch and one head of keys, `queries`
     /// rows of each of `heads` of its heads, over the whole head dim, its lines along it.
     pub fn staged_query(&self, heads: usize, queries: usize) -> StagedOperand {
@@ -319,6 +306,21 @@ impl AttentionWorkItem {
             ]),
             D,
         )
+    }
+}
+
+impl AttentionWorkItem {
+    /// `staging` with one cube's partial of a box covering `cube_space` written to its slot
+    /// ([`partial_stream`](Self::partial_stream)); none where there is no staging.
+    pub(crate) fn with_partial_write(
+        &self,
+        staging: Option<CubeStaging>,
+        cube_space: &Space,
+    ) -> Option<CubeStaging> {
+        staging.map(|mut staging| {
+            staging.writes.push(self.partial_stream(cube_space));
+            staging
+        })
     }
 }
 

@@ -99,6 +99,9 @@ impl PlaneFragmentAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
+    ///   over the keys of the first `steps` stages, normalized, and its row of `logsumexp`, where
+    ///   it is given, the log-sum-exp of those scores.
     /// - Writes every cell of `out`, and of `logsumexp` where it is given, and no other.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, EV: Float>(
@@ -282,10 +285,12 @@ impl PlaneFragmentAttentionMicrokernel {
         self.plan().reads_keys_in_runs()
     }
 
+    /// Rows the plane holds, of one head: the value's rows.
     pub fn seq_q(&self) -> usize {
         self.value.tile_extent(Q)
     }
 
+    /// Keys one stage holds: the keys the value contracts.
     pub fn seq_kv(&self) -> usize {
         self.value.tile_extent(S)
     }
@@ -583,13 +588,7 @@ struct PlaneFragmentAttentionPlan<'a> {
 impl PlaneFragmentAttentionPlan<'_> {
     /// [`PlaneFragmentAttentionMicrokernel`]'s [`vectorize`](Microkernel::vectorize).
     fn vectorize(&self, vectorization: &mut Vectorization<AttentionOperand>) {
-        let mut score = Vectorization::new();
-        self.plane.score.vectorize(&(), &mut score);
-        vectorization.restate(score, AttentionOperand::of_score);
-
-        let mut value = Vectorization::new();
-        self.plane.value.vectorize(&(), &mut value);
-        vectorization.restate(value, AttentionOperand::of_value);
+        AttentionOperand::restate_products(&self.plane.score, &self.plane.value, vectorization);
 
         vectorization.require(VectorRequirement::Access {
             operand: AttentionOperand::Out,

@@ -31,15 +31,6 @@ pub struct CubeStagedAttentionMicrokernelSettings {
 }
 
 impl CubeStagedAttentionMicrokernelSettings {
-    /// The planes it asks a cube for, before an item's group bounds its heads.
-    pub fn plane_layout(&self) -> CubePlaneLayout {
-        CubePlaneLayout {
-            heads: self.heads.get(),
-            planes_along_queries: self.planes_along_queries.get(),
-            planes_along_keys: self.planes_along_keys.get(),
-        }
-    }
-
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
     /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
     /// stages in padded rows: a row a chunk longer puts the rows a fragment reads together in
@@ -64,6 +55,15 @@ impl CubeStagedAttentionMicrokernelSettings {
 }
 
 impl CubeStagedAttentionMicrokernelSettings {
+    /// The planes it asks a cube for, before an item's group bounds its heads.
+    pub(crate) fn plane_layout(&self) -> CubePlaneLayout {
+        CubePlaneLayout::new(
+            self.heads,
+            self.planes_along_queries,
+            self.planes_along_keys,
+        )
+    }
+
     /// Why a cube declines planes that split the keys beside more than one plane along a head's
     /// queries: the softmax state they merge lies in slots indexed by their place along the keys.
     pub(crate) const ROW_GROUPS_SHARE_SLOTS: &str = "planes that split the keys merge their \

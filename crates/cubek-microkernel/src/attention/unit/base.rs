@@ -50,6 +50,9 @@ impl UnitAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
+    ///   over the keys of the first `steps` steps, normalized, and its row of `logsumexp`, where it
+    ///   is given, the log-sum-exp of those scores.
     /// - Writes every cell of `out`, and of `logsumexp` where it is given, and no other.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float>(
@@ -94,14 +97,7 @@ impl UnitAttentionMicrokernel {
     /// the whole head and value dims. Below it lies the score's walk through `D`, one step of the
     /// whole head dim, inside which both multiplications contract their blocks.
     pub(crate) fn step_tiling(&self) -> Levels {
-        Levels::leaf(&[
-            (Q, self.seq_q()),
-            (G, 1),
-            (S, self.seq_kv()),
-            (D, self.head_dim()),
-            (DV, self.val_dim()),
-        ])
-        .walk_every(&[D])
+        self.plan().step_tiling()
     }
 
     /// The settings it was resolved from.
@@ -111,12 +107,6 @@ impl UnitAttentionMicrokernel {
             seq_q: block.rows,
             seq_kv: block.columns,
         }
-    }
-
-    /// 32-bit registers one unit keeps the softmax's running max and sum of every row in, beside
-    /// both multiplications' blocks.
-    fn softmax_registers(&self, item: &AttentionWorkItem) -> u32 {
-        (2 * self.seq_q() * item.sum.size()).div_ceil(4) as u32
     }
 
     /// The head dim a row of the query spans: the score's depth.
@@ -137,6 +127,11 @@ impl UnitAttentionMicrokernel {
     /// The value as the shared microkernel is handed it: out of the score's register block.
     fn value_item(item: &AttentionWorkItem) -> MatmulWorkItem {
         item.value(item.sum)
+    }
+
+    /// What its host functions compute from its resolved values.
+    fn plan(&self) -> UnitAttentionPlan<'_> {
+        UnitAttentionPlan { unit: self }
     }
 }
 
@@ -201,12 +196,7 @@ impl Microkernel for UnitAttentionMicrokernel {
     /// value reads the values along `DV` and writes the output along `DV`, lining its block with
     /// both. The score's block, a value a cell, is the value's lhs, read in registers.
     fn vectorize(&self, _cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
-        let mut score = Vectorization::new();
-        self.score.vectorize(&(), &mut score);
-        vectorization.restate(score, AttentionOperand::of_score);
-        let mut value = Vectorization::new();
-        self.value.vectorize(&(), &mut value);
-        vectorization.restate(value, AttentionOperand::of_value);
+        AttentionOperand::restate_products(&self.score, &self.value, vectorization);
     }
 
     /// Each multiplication's shared microkernel sets the work of its block; the unit holds both
@@ -219,18 +209,7 @@ impl Microkernel for UnitAttentionMicrokernel {
         planes: CubePlanes,
         estimate: &mut KernelEstimate,
     ) {
-        self.score
-            .estimate(&Self::score_item(item), &(), planes, estimate);
-        let score = estimate.work.take();
-        self.value
-            .estimate(&Self::value_item(item), &(), planes, estimate);
-        let softmax = UnitWork {
-            instruction: ArithmeticInstruction::Vector,
-            registers: self.softmax_registers(item),
-        };
-        estimate.work = score
-            .zip(estimate.work)
-            .map(|(score, value)| score.beside(value).beside(softmax));
+        self.plan().estimate(item, planes, estimate);
     }
 }
 
@@ -242,5 +221,54 @@ impl AttentionMicrokernel for UnitAttentionMicrokernel {
             key: self.score.statement().orders.rhs.into(),
             ..CacheOrder::AS_STORED
         }
+    }
+}
+
+/// What the unit's host functions compute from its resolved values.
+struct UnitAttentionPlan<'a> {
+    pub unit: &'a UnitAttentionMicrokernel,
+}
+
+impl UnitAttentionPlan<'_> {
+    /// [`UnitAttentionMicrokernel::step_tiling`].
+    fn step_tiling(&self) -> Levels {
+        let unit = self.unit;
+        Levels::leaf(&[
+            (Q, unit.seq_q()),
+            (G, 1),
+            (S, unit.seq_kv()),
+            (D, unit.head_dim()),
+            (DV, unit.val_dim()),
+        ])
+        .walk_every(&[D])
+    }
+
+    /// [`Microkernel::estimate`] of the unit: each multiplication's shared microkernel's work,
+    /// held beside the other's and the softmax's.
+    fn estimate(
+        &self,
+        item: &AttentionWorkItem,
+        planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        let unit = self.unit;
+        let score_item = UnitAttentionMicrokernel::score_item(item);
+        unit.score.estimate(&score_item, &(), planes, estimate);
+        let score = estimate.work.take();
+        let value_item = UnitAttentionMicrokernel::value_item(item);
+        unit.value.estimate(&value_item, &(), planes, estimate);
+        let softmax = UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: self.softmax_registers(item),
+        };
+        estimate.work = score
+            .zip(estimate.work)
+            .map(|(score, value)| score.beside(value).beside(softmax));
+    }
+
+    /// 32-bit registers one unit keeps the softmax's running max and sum of every row in, beside
+    /// both multiplications' blocks.
+    fn softmax_registers(&self, item: &AttentionWorkItem) -> u32 {
+        (2 * self.unit.seq_q() * item.sum.size()).div_ceil(4) as u32
     }
 }

@@ -77,6 +77,9 @@ impl CubeStagedAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
+    ///   over the keys of the first `steps` stages, normalized, and its row of `logsumexp`, where
+    ///   it is given, the log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, EV: Float>(
@@ -227,11 +230,7 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let layout = CubePlaneLayout {
-            heads: settings.heads.get().min(item.group),
-            planes_along_queries: settings.planes_along_queries.get(),
-            planes_along_keys: settings.planes_along_keys.get(),
-        };
+        let layout = settings.plane_layout().within_group(item.group);
         let merges = layout.planes_along_keys > 1;
         let units = hw
             .plane_dim()

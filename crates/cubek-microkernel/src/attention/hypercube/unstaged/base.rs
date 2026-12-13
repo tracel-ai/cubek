@@ -52,6 +52,10 @@ impl HypercubeUnstagedAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
+    /// - Each row's slot holds its partial over the keys of the cube's run that it sees, as
+    ///   [`cubes_merge`](Self::cubes_merge) reads it: the values weighted by the exponentials of
+    ///   its scores less its running max, undivided, in `slot_out`, that max in `slot_max`, and the
+    ///   exponentials' sum in `slot_sum`.
     /// - Writes each row's unnormalized partial into the cube's slot of `slot_out`, `slot_max` and
     ///   `slot_sum`, and no other cell of them.
     #[allow(clippy::too_many_arguments)]
