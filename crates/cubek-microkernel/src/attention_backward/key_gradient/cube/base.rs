@@ -42,11 +42,9 @@ pub struct CubeKeyGradientMicrokernel {
 
 #[cube]
 impl CubeKeyGradientMicrokernel {
-    /// One cube's keys of one key head: each plane's keys' and values' gradients, over every head
-    /// of the group, each head walking its steps of queries from `first_step` on, each plane
-    /// taking every stage with the plane microkernel's step. Run by every unit of one cube
-    /// together; it reads every input tile, writes both gradients, and meets the cube on cube
-    /// barriers.
+    /// One cube's keys of one key head, over every head of the group, each head walking its steps
+    /// of queries from `first_step` on, each plane taking every stage with the plane
+    /// microkernel's step. Run by every unit of one cube together, which reads every input tile.
     ///
     /// The cube stages its keys and values once, and each head's queries and output gradient a
     /// stage at a time for all its planes, as many stages in flight as `pipelining` says.
@@ -58,6 +56,12 @@ impl CubeKeyGradientMicrokernel {
     /// - `bias` holds the masking at each score's own coordinates, and a query past the edge
     ///   reads zero and is masked there.
     /// - `first_step` is the first step of queries that sees any of the cube's keys.
+    ///
+    /// # Guarantees
+    ///
+    /// - `key_gradient` and `value_gradient` hold its keys' gradients, as the plane microkernel
+    ///   computes them for each plane's keys.
+    /// - Every unit of the cube reaches each cube barrier: the cube walks one count of steps.
     #[allow(clippy::too_many_arguments)]
     pub fn key_gradient<EA: Float, ES: Float>(
         &self,

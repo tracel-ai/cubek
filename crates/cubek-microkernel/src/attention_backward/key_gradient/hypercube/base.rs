@@ -58,16 +58,22 @@ pub enum QueryGradientMeeting {
 
 #[cube]
 impl HypercubeKeyGradientMicrokernel {
-    /// One cube's keys of one key head, as [`CubeKeyGradientMicrokernel::key_gradient`] computes
-    /// them, each stage then adding `scale · score_gradient · key` for the stage's queries into
-    /// `query_gradient`, which every cube that sees those queries adds into. Run by every unit of
-    /// one cube together; it reads every input tile, writes both of its own gradients, adds
-    /// atomically into `query_gradient`, and meets the cube on cube barriers.
+    /// One cube's keys of one key head, as [`CubeKeyGradientMicrokernel::key_gradient`] walks
+    /// them, each stage then sharing its queries' part of the query's gradient. Run by every unit
+    /// of one cube together, which reads every input tile.
     ///
     /// # Assumptions
     ///
     /// - The assumptions of [`CubeKeyGradientMicrokernel::key_gradient`].
     /// - `query_gradient` is windowed to `cube`, and adds atomically.
+    ///
+    /// # Guarantees
+    ///
+    /// - `key_gradient` and `value_gradient` hold what
+    ///   [`CubeKeyGradientMicrokernel::key_gradient`] writes.
+    /// - `query_gradient` gains `scale · score_gradient · key` for each stage's queries, added
+    ///   atomically, as every cube that sees those queries adds.
+    /// - Every unit of the cube reaches each cube barrier: the cube walks one count of steps.
     #[allow(clippy::too_many_arguments)]
     pub fn key_gradient<EA: Float, ES: Float>(
         &self,
@@ -344,7 +350,7 @@ fn share_bytes(
 /// [`HypercubeKeyGradientMicrokernel::meeting`].
 fn meeting(hypercube: &HypercubeKeyGradientMicrokernel) -> QueryGradientMeeting {
     match (hypercube.plane_count(), hypercube.cube.holder()) {
-        (0 | 1, _) | (_, ScoreHolder::Fragments) => QueryGradientMeeting::Apart,
+        (1, _) | (_, ScoreHolder::Fragments) => QueryGradientMeeting::Apart,
         (_, ScoreHolder::Window) => QueryGradientMeeting::SharedMemory,
     }
 }

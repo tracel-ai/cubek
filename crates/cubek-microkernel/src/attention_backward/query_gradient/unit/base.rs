@@ -46,11 +46,9 @@ pub struct UnitQueryGradientMicrokernel {
 
 #[cube]
 impl UnitQueryGradientMicrokernel {
-    /// One unit's queries of one head: `delta = Σ_dv out_gradient · out`, then
-    /// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over
-    /// the first `steps` steps of the queries' walk through `S`, summed in `EA`, the
-    /// probabilities read back from each query's `logsumexp`. Run by one unit alone, which reads
-    /// every input tile and writes `delta` and `query_gradient`; no barrier.
+    /// One unit's queries of one head, over the first `steps` steps of the queries' walk through
+    /// `S`, the probabilities read back from each query's `logsumexp`. Run by one unit alone,
+    /// which reads every input tile.
     ///
     /// # Assumptions
     ///
@@ -59,6 +57,13 @@ impl UnitQueryGradientMicrokernel {
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
     /// - `logsumexp` is the forward's, and a row whose every key is masked holds its minimum.
+    ///
+    /// # Guarantees
+    ///
+    /// - `delta` holds each query's `Σ_dv out_gradient · out`, written before the walk.
+    /// - `query_gradient` holds `scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key`,
+    ///   summed in `EA`.
+    /// - It issues no barrier.
     #[allow(clippy::too_many_arguments)]
     pub fn query_gradient<EA: Float>(
         &self,
@@ -120,7 +125,7 @@ impl UnitQueryGradientMicrokernel {
 /// Its queries and keys.
 impl core::fmt::Display for UnitQueryGradientMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "queries={} keys={}", self.seq_q(), self.seq_kv())
+        fmt(self, f)
     }
 }
 
@@ -226,6 +231,11 @@ fn vectorize(
         product.bind(vectorization);
     }
     vectorization.restate(AttentionBackwardOperand::query_rows(), Some);
+}
+
+/// [`UnitQueryGradientMicrokernel`]'s `Display`: its queries, then the keys of a step.
+fn fmt(unit: &UnitQueryGradientMicrokernel, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(f, "queries={} keys={}", unit.seq_q(), unit.seq_kv())
 }
 
 #[cfg(test)]

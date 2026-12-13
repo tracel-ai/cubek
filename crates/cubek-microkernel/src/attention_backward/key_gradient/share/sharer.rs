@@ -47,13 +47,48 @@ impl QueryGradientSharer {
         }
     }
 
+    /// Every plane's rows of `stage`'s query gradient (`share_rows`), between
+    /// two meetings of the cube: once every plane has left its part of the score's gradient in
+    /// `score_gradient`, and once all have read it, before any plane writes the window again.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every unit of the cube reaches both meetings, whatever its plane's rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn share_stage<EA: Float>(
+        &self,
+        stage: &Region,
+        score_gradient: &Tile,
+        key: &Tile,
+        scale: EA,
+        #[comptime] planes: usize,
+        #[comptime] rows: usize,
+        #[comptime] fragments: FragmentLoads,
+    ) {
+        sync_cube();
+
+        for plane in stage {
+            self.share_rows::<EA>(
+                stage,
+                &plane,
+                score_gradient,
+                key,
+                scale,
+                planes,
+                rows,
+                fragments,
+            );
+        }
+
+        sync_cube();
+    }
+
     /// `plane`'s rows of `stage`'s query gradient, `planes` planes sharing the stage's `rows`
     /// queries: `score_gradient · key` contracted over all the cube's keys, `score_gradient` the
     /// window every plane left its part of the score's gradient in and `key` the cube's staged
-    /// keys, scaled by `scale` and added into the sum. The caller meets the cube before, once every
-    /// plane has left its part, and after, before any plane writes the window again.
+    /// keys, scaled by `scale` and added into the sum.
     #[allow(clippy::too_many_arguments)]
-    pub fn share_rows<EA: Float>(
+    fn share_rows<EA: Float>(
         &self,
         stage: &Region,
         plane: &Region,

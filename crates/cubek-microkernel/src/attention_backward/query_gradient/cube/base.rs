@@ -44,11 +44,9 @@ pub struct CubeQueryGradientMicrokernel {
 
 #[cube]
 impl CubeQueryGradientMicrokernel {
-    /// One cube's queries of some heads: each plane's dot products of the output with its
-    /// gradient, then its queries' gradient over the first `steps` steps of the cube's walk
-    /// through `S`, each plane taking every stage with the plane microkernel's step. Run by every
-    /// unit of one cube together; it reads every input tile, writes `delta` and `query_gradient`,
-    /// and meets the cube on cube barriers.
+    /// One cube's queries of some heads, over the first `steps` steps of the cube's walk through
+    /// `S`, each plane taking every stage with the plane microkernel's step. Run by every unit of
+    /// one cube together, which reads every input tile.
     ///
     /// The cube stages its box of the query and of the output's gradient once, and the keys and
     /// values a stage at a time for all its planes, as many stages in flight as `pipelining` says.
@@ -59,6 +57,13 @@ impl CubeQueryGradientMicrokernel {
     ///   cubes, and every tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
+    ///
+    /// # Guarantees
+    ///
+    /// - `delta` holds each of its queries' dot products of the output with its gradient, and
+    ///   `query_gradient` their gradient, as the plane microkernel computes them for each plane's
+    ///   queries.
+    /// - Every unit of the cube reaches each cube barrier: the cube walks one count of steps.
     #[allow(clippy::too_many_arguments)]
     pub fn query_gradient<EA: Float, ES: Float>(
         &self,

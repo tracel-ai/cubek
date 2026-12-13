@@ -142,20 +142,25 @@ impl ScoreWindows {
         score: PlaneFragmentMatmulMicrokernel,
     ) -> StageStorage {
         match holder {
-            ScoreHolder::Fragments => {
-                let [_, _, (_, depth)] = score.instruction().shape();
-                let block = [B, KV, G]
-                    .map(|dimension| (dimension, 1))
-                    .into_iter()
-                    .chain([Q, S, D, DV].map(|dimension| (dimension, depth)))
-                    .collect();
-                StageStorage::Tiled {
-                    block,
-                    chunks: RowChunks::Swizzled,
-                    order: StageOrder::AsSource,
-                }
-            }
+            ScoreHolder::Fragments => fragment_stages(score),
             ScoreHolder::Window => StageStorage::STRIDED,
         }
+    }
+}
+
+/// [`ScoreWindows::stage_storage`] for a plane holding its score in `score`'s manual-mma
+/// fragments: tiles of the instruction's depth along every dimension of a row, one along the
+/// batch dimensions, each row's chunks swizzled over the banks.
+fn fragment_stages(score: PlaneFragmentMatmulMicrokernel) -> StageStorage {
+    let [_, _, (_, depth)] = score.instruction().shape();
+    let block = [B, KV, G]
+        .map(|dimension| (dimension, 1))
+        .into_iter()
+        .chain([Q, S, D, DV].map(|dimension| (dimension, depth)))
+        .collect();
+    StageStorage::Tiled {
+        block,
+        chunks: RowChunks::Swizzled,
+        order: StageOrder::AsSource,
     }
 }

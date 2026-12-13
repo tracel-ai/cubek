@@ -157,24 +157,16 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
                 // free again once all have read it.
                 #[comptime]
                 match (&sharer, &left) {
-                    (ComptimeOption::Some(share), ComptimeOption::Some(left)) => {
-                        sync_cube();
-
-                        for plane in stage {
-                            share.share_rows::<EA>(
-                                stage,
-                                &plane,
-                                left,
-                                &staged_key,
-                                scale,
-                                microkernel.plane_count(),
-                                microkernel.seq_q(),
-                                pipelining.fragments,
-                            );
-                        }
-
-                        sync_cube();
-                    }
+                    (ComptimeOption::Some(share), ComptimeOption::Some(left)) => share
+                        .share_stage::<EA>(
+                            stage,
+                            left,
+                            &staged_key,
+                            scale,
+                            microkernel.plane_count(),
+                            microkernel.seq_q(),
+                            pipelining.fragments,
+                        ),
                     (ComptimeOption::Some(_), ComptimeOption::None) | (ComptimeOption::None, _) => {
                     }
                 }

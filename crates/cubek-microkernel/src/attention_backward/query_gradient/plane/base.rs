@@ -62,12 +62,9 @@ pub struct PlaneQueryGradientMicrokernel {
 
 #[cube]
 impl PlaneQueryGradientMicrokernel {
-    /// One plane's queries of one head: `delta = Σ_dv out_gradient · out`, then
-    /// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over
-    /// the first `steps` steps of the queries' walk through `S`, summed in `EA`, the
-    /// probabilities read back from each query's `logsumexp`. Run by one plane, whose units all
-    /// call it together; it reads every input tile, writes `delta` and `query_gradient`, and
-    /// meets the plane on plane barriers only.
+    /// One plane's queries of one head, over the first `steps` steps of the queries' walk through
+    /// `S`, the probabilities read back from each query's `logsumexp`. Run by one plane, whose
+    /// units all call it together, and which reads every input tile.
     ///
     /// The plane stages its query and the output's gradient once, as its own copies, and its keys
     /// and values a stage at a time, as many stages in flight as `pipelining` says. Its scores,
@@ -81,6 +78,13 @@ impl PlaneQueryGradientMicrokernel {
     ///   below its planes, and every tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
+    ///
+    /// # Guarantees
+    ///
+    /// - `delta` holds each query's `Σ_dv out_gradient · out`, written before the walk.
+    /// - `query_gradient` holds `scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key`,
+    ///   summed in `EA`.
+    /// - It meets on plane barriers only, never the cube's.
     #[allow(clippy::too_many_arguments)]
     pub fn query_gradient<EA: Float, ES: Float>(
         &self,

@@ -36,14 +36,18 @@ pub struct PlaneDeltaMicrokernel {
 
 #[cube]
 impl PlaneDeltaMicrokernel {
-    /// One plane's queries, one a unit: `delta = Σ_dv out_gradient · out`, summed in `EA`. Run by
-    /// one plane, each unit reading its query's row of `out_gradient` and `out` and writing its
-    /// cell of `delta`; no barrier.
+    /// One plane's queries, one a unit. Run by one plane, each unit reading its query's row of
+    /// `out_gradient` and `out`.
     ///
     /// # Assumptions
     ///
     /// - `plane` is one plane's region of a partitioning holding [`tiling`](Self::tiling) below
     ///   its planes, and every tile is windowed to it.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each unit's cell of `delta` holds its query's `Σ_dv out_gradient · out`, summed in `EA`.
+    /// - It issues no barrier.
     pub fn delta<EA: Float>(plane: &Region, delta: &Tile, out_gradient: &Tile, out: &Tile) {
         microkernel::plane_delta::<EA>(plane, delta, out_gradient, out)
     }
@@ -176,10 +180,10 @@ mod tests {
         assert_eq!(plane.seq_q(), 64);
     }
 
-    /// An item with no value dim declines on its cause, and one with no head dim runs: the dot
-    /// product contracts the value dim only.
+    /// Only an empty value dim declines, on its cause: the dot product contracts the value dim
+    /// alone, so an item with no head dim still runs.
     #[test]
-    fn an_empty_value_dim_declines_and_an_empty_head_dim_runs() {
+    fn only_an_empty_value_dim_declines() {
         let (hw, settings) = (
             devices::cdna_wave64(),
             PlaneDeltaMicrokernelSettings::DEFAULT,

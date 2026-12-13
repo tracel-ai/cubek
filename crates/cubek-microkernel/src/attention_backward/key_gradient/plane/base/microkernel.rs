@@ -344,11 +344,18 @@ fn held_step<EA: Float, ES: Float>(
     #[comptime]
     match left {
         ComptimeOption::Some(window) => {
-            // The window on the gradient's grid is the plane's part of `window`: drained at the
-            // depth the gradient sits.
-            gradients.drained_into(&window.with_levels(1usize, score_gradient_levels));
-            sync_plane();
+            leave_score_gradient(&gradients, window, score_gradient_levels)
         }
         ComptimeOption::None => {}
     }
+}
+
+/// The held gradient against the score, `gradients`, drained into the plane's part of `window`,
+/// for a share of the query's gradient to read; the plane meets once it lands.
+#[cube]
+fn leave_score_gradient(gradients: &Tile, window: &Tile, #[comptime] levels: Vec<Level>) {
+    // The window on the gradient's grid is the plane's part of `window`: drained at the depth the
+    // gradient sits.
+    gradients.drained_into(&window.with_levels(1usize, levels));
+    sync_plane();
 }

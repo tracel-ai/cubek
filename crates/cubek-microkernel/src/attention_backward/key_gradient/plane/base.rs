@@ -68,14 +68,10 @@ pub struct PlaneKeyGradientMicrokernel {
 
 #[cube]
 impl PlaneKeyGradientMicrokernel {
-    /// One plane's keys of one key head:
-    /// `value_gradient = Σ_{g, q} probabilities · out_gradient` and
-    /// `key_gradient = scale · Σ_{g, q} probabilities ⊙ (value · out_gradientᵀ − delta) · query`,
-    /// the scores held keys first, summed in `EA`, the probabilities read back from each query's
-    /// `logsumexp`. Each head of the group walks its steps of queries from `first_step` on: the
-    /// queries before it see none of the plane's keys. Run by one plane, whose units all call it
-    /// together; it reads every input tile, writes both gradients, and meets the plane on plane
-    /// barriers only.
+    /// One plane's keys of one key head, the scores held keys first, the probabilities read back
+    /// from each query's `logsumexp`. Each head of the group walks its steps of queries from
+    /// `first_step` on: the queries before it see none of the plane's keys. Run by one plane,
+    /// whose units all call it together, and which reads every input tile.
     ///
     /// The plane stages its keys and values once, as its own copies, and each head's queries and
     /// output gradient a stage at a time, as many stages in flight as `pipelining` says. Its
@@ -90,6 +86,13 @@ impl PlaneKeyGradientMicrokernel {
     /// - `bias` holds the masking at each score's own coordinates, and a query past the edge
     ///   reads zero and is masked there.
     /// - `first_step` is the first step of queries that sees any of the plane's keys.
+    ///
+    /// # Guarantees
+    ///
+    /// - `value_gradient` holds `Σ_{g, q} probabilities · out_gradient`, and `key_gradient`
+    ///   holds `scale · Σ_{g, q} probabilities ⊙ (value · out_gradientᵀ − delta) · query`, both
+    ///   summed in `EA`.
+    /// - It meets on plane barriers only, never the cube's.
     #[allow(clippy::too_many_arguments)]
     pub fn key_gradient<EA: Float, ES: Float>(
         &self,
