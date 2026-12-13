@@ -312,4 +312,47 @@ mod tests {
         };
         assert_eq!(bytes(gathered), rows_of_m + rows_of_k);
     }
+
+    /// A ring reads each operand it stages once a stage, a stretch of the stage's extent along
+    /// the dimension the operand is bound innermost along, and nothing of an operand it does not.
+    #[test]
+    fn runs_require_one_access_per_staged_operand() {
+        let MatmulDimensions { m, n, k, .. } = MatmulDimensions::MNK;
+        let stage = MatmulStage::new(
+            Space::new(&[(m, 16), (n, 32), (k, 64)]),
+            MatmulDimensions::MNK,
+        );
+        let col_rhs = MatmulOperands {
+            rhs: BindingOrder::InBufferOrder,
+            ..MatmulOperands::all(BindingOrder::Stated)
+        };
+        let access = |operand, elements| VectorRequirement::Access { operand, elements };
+        let runs = |staged| stage.runs(staged, col_rhs).collect::<Vec<_>>();
+        assert_eq!(
+            runs(StagedOperands::Both),
+            [
+                access(MatmulOperand::Lhs, 64),
+                access(MatmulOperand::Rhs, 64)
+            ]
+        );
+        assert_eq!(runs(StagedOperands::Rhs), [access(MatmulOperand::Rhs, 64)]);
+        assert_eq!(
+            stage
+                .runs(
+                    StagedOperands::Lhs,
+                    MatmulOperands::all(BindingOrder::Stated)
+                )
+                .collect::<Vec<_>>(),
+            [access(MatmulOperand::Lhs, 64)]
+        );
+        assert_eq!(
+            stage
+                .runs(
+                    StagedOperands::Rhs,
+                    MatmulOperands::all(BindingOrder::Stated)
+                )
+                .collect::<Vec<_>>(),
+            [access(MatmulOperand::Rhs, 32)]
+        );
+    }
 }

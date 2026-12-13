@@ -148,3 +148,48 @@ fn calls_cutting(edge: usize, region: &BaseRegion, dimension: Dimension) -> Opti
     let regions = Space::new(&[(dimension, edge)]).count_along(dimension, &region.space())?;
     NonZeroUsize::new(regions * region.instructions(dimension))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulLayout, MatmulReading};
+    use crate::matmul::{MatmulRows, MatmulWorkItem};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
+    use cubek_std::devices;
+    use cubek_std::microkernel::OperandSource;
+
+    /// The tile a grid counts in the device's matrix unit is its counts times the unit, each
+    /// edge one call where a load fills one; a device committing to no plane width holds none.
+    #[test]
+    fn unit_tile_is_the_grid_times_the_matrix_unit() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let unit = [MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f32,
+            m: 16,
+            n: 16,
+            k: 16,
+        }];
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let grid = PlaneFragmentGrid::from(PlaneFragmentMatmulMicrokernelSettings::grid(2, 3, 1));
+        let hw = devices::offering_cmma(devices::strix_halo(), unit);
+        assert_eq!(grid.unit_tile(&hw, &item), Some([32, 48]));
+        let uncommitted = devices::offering_cmma(devices::wgpu_no_subgroups(), unit);
+        assert_eq!(grid.unit_tile(&uncommitted, &item), None);
+        let unoffered = devices::lacking_every_feature(devices::strix_halo());
+        assert_eq!(grid.unit_tile(&unoffered, &item), None);
+    }
+}

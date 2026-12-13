@@ -1980,4 +1980,134 @@ mod tests {
         assert!(!served(MatmulRows::Whole(17), windowed));
         assert!(!served(MatmulRows::Whole(16), tall));
     }
+
+    /// Widening a plane changes its grid's counts alone.
+    #[test]
+    fn widened_keeps_every_value_but_the_grid() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let cmma = PlaneFragmentInstruction::Cmma {
+            shape: MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            },
+        };
+        let plane = plane(
+            cmma,
+            PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
+            PlaneFragmentRowsAlong::M,
+        );
+        let [along_m, along_n, depth] = [2, 3, 4].map(|count| NonZeroUsize::new(count).unwrap());
+        assert_eq!(
+            plane.widened(along_m, along_n, depth),
+            PlaneFragmentMatmulMicrokernel {
+                grid: PlaneFragmentGrid {
+                    along_m,
+                    along_n,
+                    depth,
+                    ..plane.grid
+                },
+                ..plane
+            }
+        );
+    }
+
+    /// A product beside a plane contracts through the plane's instruction at what it costs on the
+    /// device, in the product's own orders and dimensions, stating its fragments over no packed
+    /// input.
+    #[test]
+    fn beside_takes_the_score_instruction_over_the_product() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let (item, _) = against_blocks_of(16);
+        let score = PlaneFragmentMatmulMicrokernel::candidates(
+            &hw,
+            &MatmulWorkItem {
+                elements: MatmulOperands::all(f16),
+                blocks: None,
+                rows: MatmulRows::Tiled,
+                ..item
+            },
+            &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
+        )
+        .next()
+        .expect("the device offers the score's instruction");
+        let product = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            layouts: MatmulOperands::all(MatmulLayout::Col),
+            dimensions: MatmulDimensions { m: M, n: K, k: N },
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            ..item
+        };
+        let [along_m, along_n, depth] = [1, 2, 3].map(|count| NonZeroUsize::new(count).unwrap());
+        let beside = score.beside(&hw, &product, along_m, along_n, depth);
+        assert_eq!(beside.instruction, score.instruction);
+        assert_eq!(beside.cost, score.instruction.cost(&hw.target));
+        assert_eq!(beside.orders, score.instruction.orders(product.layouts));
+        assert_eq!(beside.dimensions, product.dimensions);
+        assert_eq!(beside.step, None);
+        assert_eq!(beside.blocks, None);
+        assert_eq!(beside.unit, PlaneUnit::Instruction);
+        assert_eq!(
+            [beside.grid.along_m, beside.grid.along_n, beside.grid.depth],
+            [along_m, along_n, depth]
+        );
+    }
+
+    /// A cmma fragment writes its cells as rows of columns: an output laid any other way is
+    /// written under the mask, while the crate's own transport writes any output directly.
+    #[test]
+    fn cmma_output_write_is_masked_off_row_major() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let shape = MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: ElemType::Float(FloatKind::F32),
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let settings = PlaneFragmentMatmulMicrokernelSettings::DEFAULT;
+        let cmma = plane(
+            PlaneFragmentInstruction::Cmma { shape },
+            settings,
+            PlaneFragmentRowsAlong::M,
+        );
+        let mma = plane(
+            PlaneFragmentInstruction::mma(shape),
+            settings,
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(
+            cmma.output_write(MatmulLayout::Row),
+            MatmulOutputWrite::Direct
+        );
+        assert_eq!(
+            cmma.output_write(MatmulLayout::Col),
+            MatmulOutputWrite::Masked
+        );
+        assert_eq!(
+            cmma.output_write(MatmulLayout::Strided),
+            MatmulOutputWrite::Masked
+        );
+        assert_eq!(
+            mma.output_write(MatmulLayout::Col),
+            MatmulOutputWrite::Direct
+        );
+    }
 }
