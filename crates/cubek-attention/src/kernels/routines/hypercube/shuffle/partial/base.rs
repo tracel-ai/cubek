@@ -2,8 +2,8 @@ use super::kernel::{
     hypercube_attention_partial_kernel, hypercube_attention_partial_packed_kernel,
 };
 use crate::kernels::{
-    AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
+    AttentionBinder, AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem,
+    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
     HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding, PartialAttentionRoutine,
 };
@@ -67,7 +67,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         grid: Grid,
     ) -> Result<(), Decline> {
         let slots = args.partial_args()?;
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         let shape = Self::slots_shape(tensors.problem(), &blueprint);
         let (launch, cache) =
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);

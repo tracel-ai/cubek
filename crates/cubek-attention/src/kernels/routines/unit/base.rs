@@ -1,8 +1,8 @@
 use super::kernel::unit_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
-    PACKED_QUERIES_UNREAD, QueryLayout,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceArgs, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -169,7 +169,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
@@ -191,7 +191,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                tensors.scale(),
+                AttentionBinder::new(tensors).scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.visibility,

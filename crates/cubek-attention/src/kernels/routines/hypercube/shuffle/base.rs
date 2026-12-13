@@ -1,7 +1,7 @@
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionCacheLayout,
-    AttentionPartitioning, AttentionRoutineProblem, AttentionTensors, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryLayout, QueryOrder,
+    AttentionBinder, AttentionBinding, AttentionBlueprint, AttentionCacheBinding,
+    AttentionCacheLayout, AttentionPartitioning, AttentionRoutineProblem, AttentionTensors,
+    HypercubeMerge, PACKED_QUERIES_UNREAD, PLANE_SHUFFLE_ONE_WIDTH, QueryLayout, QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -95,7 +95,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             slots,
             query_count: problem.query_count as u32,
             key_count: problem.key_count as u32,
-            scale: tensors.scale(),
+            scale: AttentionBinder::new(tensors).scale(),
             microkernel: blueprint.microkernel,
             shape,
             visibility: problem.visibility,

@@ -1,9 +1,9 @@
 use super::kernel::hypercube_fragment_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
-    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, PartialAttentionRoutine,
-    QueryLayout, QueryOrder,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD,
+    PartialAttentionRoutine, QueryLayout, QueryOrder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
@@ -202,7 +202,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         grid: Grid,
     ) -> Result<(), Decline> {
         let [slot_out, slot_max, slot_sum] = args.partial_args()?;
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         let problem = tensors.problem();
         let shape = Self::merge_shape(problem, &blueprint);
         let microkernel = blueprint.microkernel;
@@ -234,7 +234,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                tensors.scale(),
+                AttentionBinder::new(tensors).scale(),
                 binding.launcher.partitioning_arg(),
                 microkernel,
                 shape,

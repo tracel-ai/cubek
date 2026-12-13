@@ -1,9 +1,9 @@
 use super::kernel::cube_shuffle_attention_kernel;
 use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
-    PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceArgs, PLANE_SHUFFLE_ONE_WIDTH, QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -166,7 +166,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }
@@ -200,7 +200,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                tensors.scale(),
+                AttentionBinder::new(tensors).scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.value_dim_count,

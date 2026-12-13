@@ -10,7 +10,6 @@
 //! ([`AttentionCandidate`]) on a call's tensors, keyed by [`AttentionKey`], and runs the measured
 //! choice as a configured strategy.
 
-mod binding;
 mod blueprint;
 mod candidate;
 mod conversion;
@@ -59,7 +58,6 @@ pub use workspace::{
     AttentionWorkspaceBytes,
 };
 
-pub(crate) use binding::*;
 pub(crate) use blueprint::*;
 pub(crate) use executor::AttentionExecutor;
 pub(crate) use partitioning::*;

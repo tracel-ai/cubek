@@ -1,8 +1,9 @@
 use super::kernel::hypercube_stream_fragment_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
-    AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
+    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge, PACKED_QUERIES_UNREAD,
+    QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -254,7 +255,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     ) -> Result<(), Decline> {
         let [slot_out, slot_max, slot_sum] = args.partial_args()?;
         let arrivals = args.arrival_arg()?;
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         let microkernel = blueprint.microkernel;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
@@ -292,7 +293,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,
-                tensors.scale(),
+                AttentionBinder::new(tensors).scale(),
                 binding.launcher.partitioning_arg(),
                 microkernel,
                 splits,

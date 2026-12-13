@@ -2,8 +2,8 @@ use super::kernel::{
     hypercube_attention_arrival_kernel, hypercube_attention_arrival_packed_kernel,
 };
 use crate::kernels::{
-    AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
+    AttentionBinder, AttentionCacheBinding, AttentionRoutine, AttentionRoutineProblem,
+    AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
     HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
@@ -54,7 +54,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     ) -> Result<(), Decline> {
         let slots = args.partial_args()?;
         let arrivals = args.arrival_arg()?;
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         let shape = Self::slots_shape(tensors.problem(), &blueprint);
         let (launch, cache) =
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
@@ -96,8 +96,8 @@ fn arrive_over_tiles(
             launch.query,
             key,
             value,
-            tensors.out_arg(),
-            tensors.logsumexp_arg().into(),
+            AttentionBinder::new(tensors).out_arg(),
+            AttentionBinder::new(tensors).logsumexp_arg().into(),
             slot_out,
             slot_max,
             slot_sum,
@@ -137,7 +137,7 @@ fn arrive_over_packed(
             cache.key,
             cache.value,
             cache.fixup.into(),
-            tensors.out_arg(),
+            AttentionBinder::new(tensors).out_arg(),
             slot_out,
             slot_max,
             slot_sum,

@@ -1,5 +1,7 @@
 use super::kernel::plane_split_keys_merge_kernel;
-use crate::kernels::{AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs};
+use crate::kernels::{
+    AttentionBinder, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs,
+};
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
@@ -138,8 +140,8 @@ impl PlaneSplitKeysMergeRoutine {
                 blueprint.launch.cube_count,
                 blueprint.launch.cube_dim,
                 blueprint.slot_width,
-                tensors.out_arg(),
-                tensors.logsumexp_arg().into(),
+                AttentionBinder::new(tensors).out_arg(),
+                AttentionBinder::new(tensors).logsumexp_arg().into(),
                 slot_out,
                 slot_max,
                 slot_sum,

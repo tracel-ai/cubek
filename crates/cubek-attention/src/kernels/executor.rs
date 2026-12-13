@@ -2,7 +2,7 @@
 //! ([`AttentionExecutor`]).
 
 use crate::kernels::{
-    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionBlueprint,
+    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionBinder, AttentionBlueprint,
     AttentionCacheLayout, AttentionCandidate, AttentionEstimate, AttentionKernel, AttentionKey,
     AttentionLaunchPreparer, AttentionPrepared, AttentionPreparedBlueprint, AttentionRace,
     AttentionRoutine, AttentionRoutineProblem, AttentionRoutineSettings, AttentionTensors,
@@ -358,8 +358,9 @@ impl AttentionExecutor {
         blueprint: &AttentionPreparedBlueprint,
         tensors: &AttentionTensors,
     ) -> Result<(), Decline> {
-        let args = tensors.workspace_args(slots, query)?;
-        tensors.convert_query(&args);
+        let binder = AttentionBinder::new(tensors);
+        let args = binder.workspace_args(slots, query)?;
+        binder.convert_query(&args);
         match blueprint {
             AttentionPreparedBlueprint::Unit(launch) => {
                 Self::dispatch_one::<UnitAttentionRoutine, _, _>(tensors, &args, launch)

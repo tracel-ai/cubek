@@ -1,9 +1,9 @@
 use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::PackedQueryGrid;
 use crate::kernels::{
-    AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning, AttentionRoutine,
-    AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, KeyFixup, PackedLayout,
-    QueryOrder,
+    AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
+    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, KeyFixup,
+    PackedLayout, QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -191,7 +191,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
         blueprint: CubeStagedAttentionRoutineBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid, args)?;
+        let binding = AttentionBinder::new(tensors).bind(&blueprint, &grid, args)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
             return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
         }
@@ -231,7 +231,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAtte
                 binding.query_count,
                 max_q_blocks,
                 problem.key_count as u32,
-                tensors.scale(),
+                AttentionBinder::new(tensors).scale(),
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 blueprint.shared_memory.clone(),
