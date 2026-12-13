@@ -13,7 +13,7 @@ pub struct UnitRegionWriteMicrokernel {
 }
 
 impl UnitRegionWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
@@ -68,7 +68,7 @@ fn unit_region_write_microkernel<
     let mut cells = out.at(region);
     let cell_indices = indices.clone().map(|tile| tile.at(region));
     if writes {
-        comptime!(UnitCarrierWriteMicrokernel::new(item))
+        comptime!(UnitCarrierWriteMicrokernel::from_item(item))
             .runtime()
             .write::<Out, Idx, Acc, N, C>(total, &mut cells, &cell_indices, values);
     }

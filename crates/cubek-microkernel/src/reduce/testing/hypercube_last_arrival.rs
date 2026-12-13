@@ -132,7 +132,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
                 self.parts,
                 part_lines,
                 rows.value_count,
-                HypercubeLastArrivalReduceMicrokernel::new(part),
+                HypercubeLastArrivalReduceMicrokernel::from_part(part),
                 elements,
             )
         }

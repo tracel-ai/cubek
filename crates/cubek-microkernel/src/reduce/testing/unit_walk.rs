@@ -73,7 +73,7 @@ fn unit_walk_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, Vector<Acc, N>>(&plane, &x);
-        comptime!(UnitGroupColumnWriteMicrokernel::new(item))
+        comptime!(UnitGroupColumnWriteMicrokernel::from_item(item))
             .runtime()
             .write::<Out, Out, Acc, N, Vector<Acc, N>>(
                 &plane,

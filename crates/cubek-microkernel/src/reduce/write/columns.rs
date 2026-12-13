@@ -15,7 +15,7 @@ pub struct UnitGroupColumnWriteMicrokernel {
 }
 
 impl UnitGroupColumnWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
@@ -74,7 +74,7 @@ fn unit_group_column_write_microkernel<
     values: usize,
     #[comptime] item: ReduceWorkItem,
 ) {
-    let write = comptime!(UnitRegionWriteMicrokernel::new(item));
+    let write = comptime!(UnitRegionWriteMicrokernel::from_item(item));
     for unit in region.walk().region(0).leaves() {
         write.runtime().write::<Out, Idx, Acc, N, C>(
             &unit,

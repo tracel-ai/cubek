@@ -46,7 +46,7 @@ impl MicrokernelLauncher for UnitGroupColumnMicrokernelLauncher {
             unit_group_column_write_kernel,
             sizes: [],
             [],
-            UnitGroupColumnWriteMicrokernel::new(launch.rows.item),
+            UnitGroupColumnWriteMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }

@@ -156,7 +156,7 @@ fn cube_strided_reduce_kernel<
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, F::Carrier<Acc, N, K>>(&window, first_line, values);
-        comptime!(UnitRegionWriteMicrokernel::new(item))
+        comptime!(UnitRegionWriteMicrokernel::from_item(item))
             .runtime()
             .write::<Out, Out, Acc, N, F::Carrier<Acc, N, K>>(
                 &cube,

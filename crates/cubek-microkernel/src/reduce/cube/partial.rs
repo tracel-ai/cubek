@@ -17,7 +17,7 @@ pub struct CubePartialReduceMicrokernel {
 }
 
 impl CubePartialReduceMicrokernel {
-    pub fn new(cube: CubeStridedReduceMicrokernel) -> Self {
+    pub fn from_strided(cube: CubeStridedReduceMicrokernel) -> Self {
         Self { cube }
     }
 }
@@ -83,7 +83,7 @@ fn cube_partial_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
         .reduce::<In, Acc, N, C>(input, first_line, values);
 
     if UNIT_POS == 0 {
-        comptime!(UnitPartialStoreMicrokernel::new(cube.item()))
+        comptime!(UnitPartialStoreMicrokernel::from_item(cube.item()))
             .runtime()
             .store::<Acc, N, C>(read.carrier, partials, partial_indices, part);
     }

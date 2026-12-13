@@ -86,7 +86,7 @@ impl CubeStagedReduceMicrokernel {
     }
 
     /// Its read of one line of rows into a carrier.
-    pub fn strided(&self) -> CubeStridedReduceMicrokernel {
+    pub fn as_strided(&self) -> CubeStridedReduceMicrokernel {
         CubeStridedReduceMicrokernel::new(self.item, self.lanes, self.planes)
     }
 
@@ -509,7 +509,7 @@ mod tests {
     fn its_strided_read_is_of_its_own_cube() {
         let cube = sum();
         let strided = CubeStridedReduceMicrokernel::new(cube.item, cube.lanes, cube.planes);
-        assert_eq!(cube.strided(), strided);
+        assert_eq!(cube.as_strided(), strided);
     }
 
     #[test]

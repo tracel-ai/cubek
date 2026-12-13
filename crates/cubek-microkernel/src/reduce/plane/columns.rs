@@ -136,7 +136,7 @@ fn plane_columns_reduce_microkernel<
         unit_bits: per_column - 1
     });
     let total = C::across(read.carrier, column, item.operation.monoid());
-    comptime!(UnitGroupColumnWriteMicrokernel::new(item))
+    comptime!(UnitGroupColumnWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(plane, total, out, indices, read.value_count);
 }

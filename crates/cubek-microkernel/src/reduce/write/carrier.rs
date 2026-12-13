@@ -16,7 +16,7 @@ pub struct UnitCarrierWriteMicrokernel {
 }
 
 impl UnitCarrierWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
@@ -64,7 +64,7 @@ fn unit_carrier_write_microkernel<
     #[comptime] item: ReduceWorkItem,
 ) {
     let width = N::value();
-    let lines = comptime!(UnitLinesWriteMicrokernel::new(item));
+    let lines = comptime!(UnitLinesWriteMicrokernel::from_item(item));
     match comptime!(item.row_lanes_at_lane_count(width) > 1) {
         true => lines.runtime().write::<Out, Idx, Acc, N, Const<1>, C>(
             C::one_row(acc, item.operation.monoid()),

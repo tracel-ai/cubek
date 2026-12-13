@@ -85,7 +85,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
                 launch.input,
                 out,
                 launch.launcher.partitioning_arg(),
-                HypercubeAtomicReduceMicrokernel::new(part),
+                HypercubeAtomicReduceMicrokernel::from_part(part),
                 [rows.item.input, rows.item.accumulator, rows.out],
             )
         }

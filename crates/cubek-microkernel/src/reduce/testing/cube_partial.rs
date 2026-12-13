@@ -41,7 +41,7 @@ impl MicrokernelLauncher for CubePartialMicrokernelLauncher {
             cube_partial_reduce_kernel,
             sizes: [],
             [launch.rows.item],
-            CubePartialReduceMicrokernel::new(CubeStridedReduceMicrokernel::new(launch.rows.item, launch.rows.plane_lane_count, self.planes)),
+            CubePartialReduceMicrokernel::from_strided(CubeStridedReduceMicrokernel::new(launch.rows.item, launch.rows.plane_lane_count, self.planes)),
             elements,
         );
     }

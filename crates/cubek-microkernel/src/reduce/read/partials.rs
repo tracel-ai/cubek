@@ -15,7 +15,7 @@ pub struct UnitPartialsReduceMicrokernel {
 }
 
 impl UnitPartialsReduceMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
@@ -100,7 +100,7 @@ fn unit_partials_reduce_microkernel<
         merged = C::combine(merged, stored, monoid);
     }
 
-    comptime!(UnitCarrierWriteMicrokernel::new(item))
+    comptime!(UnitCarrierWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(merged, out, indices, values);
 }

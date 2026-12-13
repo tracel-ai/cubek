@@ -14,7 +14,7 @@ pub struct UnitPartialStoreMicrokernel {
 }
 
 impl UnitPartialStoreMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }

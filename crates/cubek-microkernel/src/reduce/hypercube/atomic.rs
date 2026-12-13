@@ -149,7 +149,7 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
 #[cfg(test)]
 impl HypercubeAtomicReduceMicrokernel {
     /// The microkernel whose cubes sum their part with `part`: what the component tests launch.
-    pub(crate) fn new(part: CubeStagedReduceMicrokernel) -> Self {
+    pub(crate) fn from_part(part: CubeStagedReduceMicrokernel) -> Self {
         Self { part }
     }
 }
@@ -218,7 +218,10 @@ mod tests {
         let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let part = CubeStagedReduceMicrokernel::new(item, lanes, planes);
-        assert_eq!(HypercubeAtomicReduceMicrokernel::new(part).part(), part);
+        assert_eq!(
+            HypercubeAtomicReduceMicrokernel::from_part(part).part(),
+            part
+        );
     }
 
     /// Rows 300 values long along the reduced dimension, a value a line, in three parts.
@@ -242,7 +245,7 @@ mod tests {
         let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let part = CubeStagedReduceMicrokernel::new(item, lanes, planes);
-        let hypercube = HypercubeAtomicReduceMicrokernel::new(part);
+        let hypercube = HypercubeAtomicReduceMicrokernel::from_part(part);
         assert_eq!(hypercube.to_string(), part.to_string());
     }
 }

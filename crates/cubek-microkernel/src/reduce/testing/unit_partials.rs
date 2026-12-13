@@ -22,7 +22,7 @@ impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
             unit_partials_reduce_kernel,
             sizes: [],
             [launch.rows.value_count],
-            UnitPartialsReduceMicrokernel::new(launch.rows.item),
+            UnitPartialsReduceMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }

@@ -84,7 +84,7 @@ impl ScopeChecker for BothHalvesScopeChecker {
                 ),
                 launcher.partitioning_arg(),
                 *index,
-                UnitLinesWriteMicrokernel::new(rows.item),
+                UnitLinesWriteMicrokernel::from_item(rows.item),
                 [F32, F32, I32],
             );
         }

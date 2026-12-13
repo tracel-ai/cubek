@@ -154,7 +154,7 @@ fn cube_columns_reduce_microkernel<
     }
     let total =
         across_planes::<Acc, N, C>(plane, unit_column, heads_its_column, columns, planes, item);
-    comptime!(UnitGroupColumnWriteMicrokernel::new(item))
+    comptime!(UnitGroupColumnWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(cube, total, out, indices, read.value_count);
 }

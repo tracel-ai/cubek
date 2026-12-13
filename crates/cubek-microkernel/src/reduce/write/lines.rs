@@ -15,7 +15,7 @@ pub struct UnitLinesWriteMicrokernel {
 }
 
 impl UnitLinesWriteMicrokernel {
-    pub fn new(item: ReduceWorkItem) -> Self {
+    pub fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }

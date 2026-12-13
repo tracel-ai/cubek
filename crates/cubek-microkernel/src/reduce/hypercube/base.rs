@@ -138,7 +138,7 @@ impl core::fmt::Display for HypercubeLastArrivalReduceMicrokernel {
 #[cfg(test)]
 impl HypercubeLastArrivalReduceMicrokernel {
     /// The microkernel whose cubes reduce their part with `part`: what the component tests launch.
-    pub(crate) fn new(part: CubeStridedReduceMicrokernel) -> Self {
+    pub(crate) fn from_part(part: CubeStridedReduceMicrokernel) -> Self {
         Self { part }
     }
 }
@@ -171,7 +171,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
         CubeStagedReduceMicrokernel::candidates(hw, item, settings)
             .filter(move |_| meets)
             .map(|cube| Self {
-                part: cube.strided(),
+                part: cube.as_strided(),
             })
     }
 
@@ -187,7 +187,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
             return Err(Decline::Unserved { why: Self::DECLINE });
         }
         Ok(Self {
-            part: part.strided(),
+            part: part.as_strided(),
         })
     }
 
@@ -245,7 +245,7 @@ fn hypercube_last_arrival_reduce_microkernel<
     values: usize,
     #[comptime] cube: CubeStridedReduceMicrokernel,
 ) {
-    comptime!(CubePartialReduceMicrokernel::new(cube))
+    comptime!(CubePartialReduceMicrokernel::from_strided(cube))
         .runtime()
         .reduce::<In, Acc, N, C>(input, partials, partial_indices, part, first_line, values);
 
@@ -256,7 +256,7 @@ fn hypercube_last_arrival_reduce_microkernel<
 
     let merges = last && UNIT_POS == 0;
     if merges {
-        comptime!(UnitPartialsReduceMicrokernel::new(cube.item()))
+        comptime!(UnitPartialsReduceMicrokernel::from_item(cube.item()))
             .runtime()
             .reduce::<Out, Idx, Acc, N, C>(
                 &*partials,
@@ -316,7 +316,7 @@ mod tests {
         const LINE_LANE_COUNT: usize = 4;
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let part = CubeStridedReduceMicrokernel::new(item, LANE_COUNT, PLANE_COUNT);
-        let hypercube = HypercubeLastArrivalReduceMicrokernel::new(part);
+        let hypercube = HypercubeLastArrivalReduceMicrokernel::from_part(part);
         assert_eq!(
             hypercube.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT),
             part.shared_memory_bytes_at_lane_count(LINE_LANE_COUNT) + size_of::<u32>()
@@ -348,7 +348,7 @@ mod tests {
             width: 32,
         };
         let mut estimate = empty_estimate();
-        HypercubeLastArrivalReduceMicrokernel::new(part).estimate(
+        HypercubeLastArrivalReduceMicrokernel::from_part(part).estimate(
             &item,
             &(),
             planes,
@@ -440,7 +440,7 @@ mod tests {
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let part = CubeStridedReduceMicrokernel::new(item, lanes, planes);
         let mut vectorization = Vectorization::new();
-        HypercubeLastArrivalReduceMicrokernel::new(part).vectorize(&(), &mut vectorization);
+        HypercubeLastArrivalReduceMicrokernel::from_part(part).vectorize(&(), &mut vectorization);
         assert_eq!(vectorization.width(ReduceOperand::Out, |_| 8), 1);
     }
 
@@ -449,7 +449,7 @@ mod tests {
         let (lanes, planes) = (32, 4);
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let part = CubeStridedReduceMicrokernel::new(item, lanes, planes);
-        let hypercube = HypercubeLastArrivalReduceMicrokernel::new(part);
+        let hypercube = HypercubeLastArrivalReduceMicrokernel::from_part(part);
         assert_eq!(hypercube.to_string(), part.to_string());
     }
 }

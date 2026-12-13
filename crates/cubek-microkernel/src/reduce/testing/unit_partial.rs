@@ -22,7 +22,7 @@ impl MicrokernelLauncher for UnitPartialMicrokernelLauncher {
             unit_partial_store_kernel,
             sizes: [],
             [],
-            UnitPartialStoreMicrokernel::new(launch.rows.item),
+            UnitPartialStoreMicrokernel::from_item(launch.rows.item),
             accumulator,
         );
     }

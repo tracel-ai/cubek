@@ -23,7 +23,7 @@ impl MicrokernelLauncher for UnitCarrierMicrokernelLauncher {
             unit_carrier_write_kernel,
             sizes: [],
             [launch.rows.value_count],
-            UnitCarrierWriteMicrokernel::new(launch.rows.item),
+            UnitCarrierWriteMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }

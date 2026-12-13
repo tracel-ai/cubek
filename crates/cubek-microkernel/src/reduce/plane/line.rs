@@ -89,7 +89,7 @@ fn plane_line_reduce_microkernel<
         .runtime()
         .reduce::<In, Acc, N, C>(&window, UNIT_POS_PLANE as usize, 0, values);
     let total = C::across(read.carrier, UnitShare::Plane, item.operation.monoid());
-    comptime!(UnitRegionWriteMicrokernel::new(item))
+    comptime!(UnitRegionWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(
             plane,

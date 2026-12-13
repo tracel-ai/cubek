@@ -98,7 +98,7 @@ fn cube_line_reduce_microkernel<
     let read = comptime!(CubeStridedReduceMicrokernel::new(item, lanes, planes))
         .runtime()
         .reduce::<In, Acc, N, C>(&window, 0, values);
-    comptime!(UnitRegionWriteMicrokernel::new(item))
+    comptime!(UnitRegionWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(
             cube,

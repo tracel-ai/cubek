@@ -22,7 +22,7 @@ impl MicrokernelLauncher for UnitDirectMicrokernelLauncher {
             unit_reduce_kernel::<F>,
             sizes: [launch.rows.cells()],
             [],
-            UnitDirectReduceMicrokernel::new(launch.rows.item),
+            UnitDirectReduceMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }

@@ -108,7 +108,7 @@ impl Microkernel for UnitDirectReduceMicrokernel {
 #[cfg(test)]
 impl UnitDirectReduceMicrokernel {
     /// The microkernel of `item`, as its one candidate is: what the component tests launch.
-    pub(crate) fn new(item: ReduceWorkItem) -> Self {
+    pub(crate) fn from_item(item: ReduceWorkItem) -> Self {
         Self { item }
     }
 }
@@ -152,7 +152,7 @@ fn unit_direct_reduce_microkernel<
         );
     }
 
-    comptime!(UnitCarrierWriteMicrokernel::new(item))
+    comptime!(UnitCarrierWriteMicrokernel::from_item(item))
         .runtime()
         .write::<Out, Idx, Acc, N, C>(acc, out, indices, values);
 }
@@ -173,7 +173,7 @@ mod tests {
     }
 
     fn sum() -> UnitDirectReduceMicrokernel {
-        UnitDirectReduceMicrokernel::new(ReduceWorkItem::along_f32(ReduceOperation::Sum))
+        UnitDirectReduceMicrokernel::from_item(ReduceWorkItem::along_f32(ReduceOperation::Sum))
     }
 
     #[test]
