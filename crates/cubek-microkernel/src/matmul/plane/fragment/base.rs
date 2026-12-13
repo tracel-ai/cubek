@@ -222,13 +222,6 @@ impl PlaneFragmentMatmulMicrokernel {
         decoding(hw)
     }
 
-    /// Whether `hw`'s planes decode each code of a packed rhs once
-    /// ([`EachCodeOnce`](PlaneFragmentDecoding::EachCodeOnce) of
-    /// [`decoding_on`](Self::decoding_on)).
-    pub fn decodes_on(hw: &Hardware) -> bool {
-        Self::decoding_on(hw) == PlaneFragmentDecoding::EachCodeOnce
-    }
-
     /// The matrix unit `hw` offers a product of `lhs` by `rhs` summed in `sum`: the first of the
     /// Steps the device allows a plane ([`ProductStep::sizes`]), the one that contracts the most,
     /// the squarest among those that contract as much. A float plane's settings count their tile's
@@ -2155,7 +2148,10 @@ mod tests {
                 k: 16,
             }],
         );
-        assert!(PlaneFragmentMatmulMicrokernel::decodes_on(&hw));
+        assert_eq!(
+            PlaneFragmentMatmulMicrokernel::decoding_on(&hw),
+            PlaneFragmentDecoding::EachCodeOnce
+        );
         let (item, _) = against_blocks_of(16);
         let windowed = PlaneFragmentMatmulMicrokernelSettings::windowed(4, 2);
         let tall = PlaneFragmentMatmulMicrokernelSettings {

@@ -1,7 +1,7 @@
 use super::microkernel::CubeShuffleMatmulResolved;
 use crate::matmul::cube::MatmulCubeSpace;
 use crate::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
     PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
 };
 use crate::matmul::{
@@ -244,14 +244,17 @@ impl CubeShuffleMatmulMicrokernelSettings {
             cube(Shuffle(Plane::stepping(4, Some(2))), 8),
             cube(Shuffle(Plane::stepping(1, None)), 16),
         ];
-        if PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
-            settings.extend([
+        match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
+            PlaneFragmentDecoding::EachCodeOnce => settings.extend([
                 cube(fragments(1), 8),
                 cube(fragments(2), 8),
                 cube(fragments(1), 4),
                 cube(fragments(2), 4),
                 cube(fragments(1), 16),
-            ]);
+            ]),
+            // A device decoding each code repeated stores its packed weights block by block,
+            // which a fragment plane declines: its cubes would race only declines.
+            PlaneFragmentDecoding::EachCodeRepeated | PlaneFragmentDecoding::Unoffered => {}
         }
         settings
     }
@@ -798,7 +801,8 @@ mod tests {
                 .any(|settings| matches!(settings.plane, CubeShufflePlaneSettings::Fragment(_)));
             assert_eq!(
                 fragments,
-                PlaneFragmentMatmulMicrokernel::decodes_on(&hw),
+                PlaneFragmentMatmulMicrokernel::decoding_on(&hw)
+                    == PlaneFragmentDecoding::EachCodeOnce,
                 "{hw:?}"
             );
         }
