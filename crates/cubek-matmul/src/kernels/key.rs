@@ -1433,7 +1433,7 @@ mod tests {
 
     /// Where the key anchors `m` and `batches` rather than keeping them, the anchored streamed
     /// rows keep the launch's side of both few-rows boundaries: past the exact ceiling, with one
-    /// batch under either lhs layout, and with the batch count past its cap.
+    /// batch under either lhs layout, with the batch count past its cap, and with `m` past its.
     #[test]
     fn anchored_streamed_rows_keep_their_side_of_the_few_rows_boundaries() {
         let rhs = Metadata::new([1, 64, 128], [64 * 128, 128, 1]);
@@ -1444,8 +1444,13 @@ mod tests {
             };
             Metadata::new([batches, m, 64], strides)
         };
-        for (m, batches, col_major) in [(1, 17, false), (9, 1, false), (9, 1, true), (1, 65, false)]
-        {
+        for (m, batches, col_major) in [
+            (1, 17, false),
+            (9, 1, false),
+            (9, 1, true),
+            (1, 65, false),
+            (8193, 1, false),
+        ] {
             let key = float_key(&lhs(m, batches, col_major), &rhs, F16, 0, None);
             let rows = key.streamed_rows().expect("the rhs is shared");
             for boundary in [FLOAT_FEW_ROWS, QUANTIZED_FEW_ROWS] {
