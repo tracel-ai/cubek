@@ -304,3 +304,20 @@ impl core::fmt::Display for PlaneShuffleKSplit {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings reading in stored tiles or by block are declined for what reading a packed rhs
+    /// alone needs; every other setting for what the shuffle needs.
+    #[test]
+    fn packed_only_settings_name_their_own_decline() {
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None);
+        assert_eq!(settings.by_block().decline(), PACKED_SETTINGS_DECLINE);
+        assert_eq!(settings.one_tile().decline(), PACKED_SETTINGS_DECLINE);
+        for float in [settings, settings.one_transaction()] {
+            assert_eq!(float.decline(), PlaneShuffleMatmulMicrokernel::DECLINE);
+        }
+    }
+}

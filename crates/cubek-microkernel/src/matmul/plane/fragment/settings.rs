@@ -171,3 +171,20 @@ fn rows_token(
         PlaneFragmentRowsAlong::N => write!(f, " rows_along=n"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grid dealt to plane groups is declined for what the plane group MMA needs, any other
+    /// for what the fragment needs.
+    #[test]
+    fn a_grid_dealt_to_plane_groups_names_its_own_decline() {
+        let grid = PlaneFragmentMatmulMicrokernelSettings::DEFAULT;
+        assert_eq!(
+            grid.held_by(ComputeScope::MMA_PLANE_GROUP).decline(),
+            PLANE_GROUP_DECLINE
+        );
+        assert_eq!(grid.decline(), PlaneFragmentMatmulMicrokernel::DECLINE);
+    }
+}

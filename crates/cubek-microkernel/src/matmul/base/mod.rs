@@ -4,7 +4,6 @@ mod dimensions_kind;
 mod layout;
 mod microkernel;
 mod operand;
-mod reads;
 mod stage;
 mod staging_count;
 mod work_item;
@@ -14,8 +13,9 @@ pub use dimensions::{MatmulDim, MatmulDimensions};
 pub use dimensions_kind::MatmulDimensionsKind;
 pub use layout::MatmulLayout;
 pub use microkernel::{MatmulMicrokernel, MatmulOutputWrite, MatmulStatement};
-pub use operand::{MatmulOperand, MatmulOperands, MatmulRead};
-pub use reads::{MATMUL_PACKED_READS_SPLIT, MATMUL_READS_UNCLOSED};
+pub use operand::{
+    MATMUL_PACKED_READS_SPLIT, MATMUL_READS_UNCLOSED, MatmulOperand, MatmulOperands, MatmulRead,
+};
 pub use stage::MatmulStage;
 pub use staging_count::MatmulStagingCount;
 pub use work_item::{

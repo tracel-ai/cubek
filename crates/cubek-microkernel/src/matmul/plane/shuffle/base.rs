@@ -567,6 +567,55 @@ mod tests {
         assert!(planes(&within) > 0);
     }
 
+    /// `admits` holds from one row to `MAX_ROWS`, every one whole, and an rhs lined along `K` or
+    /// `N`; candidates yield no plane outside the rows either.
+    #[test]
+    fn admits_refuses_rows_out_of_range_and_a_strided_rhs() {
+        let settings = PlaneShuffleMatmulMicrokernelSettings::DEFAULT;
+        let hw = devices::m2_pro();
+        let max = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
+        let out_of_range = [
+            item(0),
+            item(max + 1),
+            MatmulWorkItem {
+                rows: MatmulRows::Tiled,
+                ..item(1)
+            },
+        ];
+        for item in out_of_range {
+            assert_eq!(
+                PlaneShuffleMatmulMicrokernel::admits(&item),
+                Err(PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE),
+                "{:?}",
+                item.rows
+            );
+            let planes = PlaneShuffleMatmulMicrokernel::candidates(&hw, &item, &settings);
+            assert_eq!(planes.count(), 0, "{:?}", item.rows);
+        }
+        assert_eq!(PlaneShuffleMatmulMicrokernel::admits(&item(max)), Ok(()));
+        let strided = MatmulWorkItem {
+            layouts: MatmulOperands {
+                rhs: MatmulLayout::Strided,
+                ..item(1).layouts
+            },
+            ..item(1)
+        };
+        assert_eq!(
+            PlaneShuffleMatmulMicrokernel::admits(&strided),
+            Err(PlaneShuffleMatmulMicrokernel::STRIDED_RHS)
+        );
+    }
+
+    /// A device committing to no plane width, as RDNA's wave32 or wave64 range does, runs no
+    /// plane: its units add their partials across a width the kernel is compiled for.
+    #[test]
+    fn a_device_committing_to_no_plane_width_runs_no_plane() {
+        let (hw, item) = (devices::rdna_range(), item(8));
+        let settings = PlaneShuffleMatmulMicrokernelSettings::DEFAULT;
+        let planes = PlaneShuffleMatmulMicrokernel::candidates(&hw, &item, &settings);
+        assert_eq!(planes.count(), 0);
+    }
+
     /// `rows` rows of `f16` against a col rhs, every row held whole.
     fn item(rows: usize) -> MatmulWorkItem {
         MatmulWorkItem {

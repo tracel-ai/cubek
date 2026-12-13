@@ -242,27 +242,124 @@ mod tests {
     use cubek_std::matmul_dimensions::{KI, MI, NI};
     use cubek_std::microkernel::OperandSource;
 
+    /// An `f32` item whose rows a stage tiles, its rhs laid `rhs`, over `M`, `N` and `K`.
+    fn tiled(rhs: MatmulLayout) -> MatmulWorkItem {
+        let f32 = ElemType::Float(FloatKind::F32);
+        MatmulWorkItem {
+            elements: MatmulOperands::all(f32),
+            sum: f32,
+            layouts: MatmulOperands {
+                rhs,
+                ..MatmulOperands::all(MatmulLayout::Row)
+            },
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        }
+    }
+
+    /// The first unit the default settings yield for `item`, if any.
+    fn unit(item: &MatmulWorkItem) -> Option<UnitRegistersMatmulMicrokernel> {
+        let settings = UnitRegistersMatmulMicrokernelSettings::DEFAULT;
+        UnitRegistersMatmulMicrokernel::candidates(&devices::strix_halo(), item, &settings).next()
+    }
+
     /// A unit's block spans the dimensions its item states the product along, inside a packed
     /// input's blocks as well as over `M`, `N` and `K`.
     #[test]
     fn region_spans_the_items_dimensions() {
-        let f32 = ElemType::Float(FloatKind::F32);
         let item = MatmulWorkItem {
-            elements: MatmulOperands::all(f32),
-            sum: f32,
-            layouts: MatmulOperands::all(MatmulLayout::Row),
-            blocks: None,
-            rows: MatmulRows::Tiled,
-            destination: MatmulDestination::Buffer,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
-            reading: MatmulReading::AsStored,
-            sources: MatmulOperands::all(OperandSource::Direct),
+            ..tiled(MatmulLayout::Row)
         };
-        let settings = UnitRegistersMatmulMicrokernelSettings::DEFAULT;
-        let unit =
-            UnitRegistersMatmulMicrokernel::candidates(&devices::strix_halo(), &item, &settings)
-                .next()
-                .expect("a unit holds any tiled item");
+        let unit = unit(&item).expect("a unit holds any tiled item");
         assert_eq!(unit.region(), Space::new(&[(MI, 4), (NI, 4), (KI, 4)]));
+    }
+
+    /// Rows held whole are the block's rows from one to `MAX_WHOLE_ROWS`; outside them no block
+    /// is yielded and `admits` declines, and tiled rows are the settings' block.
+    #[test]
+    fn whole_rows_past_the_bound_yield_no_block() {
+        let whole = |rows| MatmulWorkItem {
+            rows: MatmulRows::Whole(rows),
+            ..tiled(MatmulLayout::Row)
+        };
+        let max = UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROWS;
+        for rows in [0, max + 1] {
+            assert!(unit(&whole(rows)).is_none(), "{rows} rows");
+            assert_eq!(
+                UnitRegistersMatmulMicrokernel::admits(&whole(rows)),
+                Err(UnitRegistersMatmulMicrokernel::WHOLE_ROWS_OUT_OF_RANGE)
+            );
+        }
+        let held = unit(&whole(max)).expect("a unit holds the most rows whole");
+        assert_eq!(held.block().rows.get(), max);
+        assert_eq!(UnitRegistersMatmulMicrokernel::admits(&whole(max)), Ok(()));
+        let tiled = unit(&tiled(MatmulLayout::Row)).expect("a unit holds any tiled item");
+        assert_eq!(
+            held.block().columns,
+            UnitRegistersMatmulMicrokernelSettings::DEFAULT.columns
+        );
+        assert_eq!(
+            tiled.block().rows,
+            UnitRegistersMatmulMicrokernelSettings::DEFAULT.rows
+        );
+    }
+
+    /// A col rhs is read down `K`, lined with the lhs, and the output written a value at a time;
+    /// a row rhs, or one lined along neither dimension, along `N`, lined with the output, which is
+    /// written the block's columns at a time.
+    #[test]
+    fn the_rhs_layout_picks_its_reads_and_the_outputs() {
+        let requirements = |rhs| {
+            let unit = unit(&tiled(rhs)).expect("a unit holds any tiled item");
+            let mut vectorization = Vectorization::new();
+            unit.vectorize(&(), &mut vectorization);
+            (unit.lined(), vectorization)
+        };
+        let access = |operand, elements| VectorRequirement::Access { operand, elements };
+        let together = |with| VectorRequirement::Together {
+            operand: MatmulOperand::Rhs,
+            with,
+        };
+        let (lined, col) = requirements(MatmulLayout::Col);
+        assert_eq!(lined, together(MatmulOperand::Lhs));
+        assert_eq!(
+            col,
+            expected([
+                access(MatmulOperand::Lhs, 4),
+                access(MatmulOperand::Rhs, 4),
+                access(MatmulOperand::Out, 1),
+                together(MatmulOperand::Lhs),
+            ])
+        );
+        for rhs in [MatmulLayout::Row, MatmulLayout::Strided] {
+            let (lined, row) = requirements(rhs);
+            assert_eq!(lined, together(MatmulOperand::Out), "{rhs:?}");
+            assert_eq!(
+                row,
+                expected([
+                    access(MatmulOperand::Lhs, 4),
+                    access(MatmulOperand::Rhs, 4),
+                    access(MatmulOperand::Out, 4),
+                    together(MatmulOperand::Out),
+                ]),
+                "{rhs:?}"
+            );
+        }
+    }
+
+    /// The vectorization holding exactly `requirements`.
+    fn expected(
+        requirements: [VectorRequirement<MatmulOperand>; 4],
+    ) -> Vectorization<MatmulOperand> {
+        let mut vectorization = Vectorization::new();
+        for requirement in requirements {
+            vectorization.require(requirement);
+        }
+        vectorization
     }
 }
