@@ -100,25 +100,27 @@ impl Routine for UnitAttentionRoutine {
         let (cube, leaf) = (partitioning.cube_space(), partitioning.leaf());
         let steps = cube.extent(S).div_ceil(leaf.extent(S)) as u64;
         let row_readers = (cube.extent(Q) / leaf.extent(Q)) as u64;
-        AttentionStagingCount {
-            seq_kv: leaf.extent(S),
-            ring: AttentionStagingCount::UNPIPELINED,
-            engine: cubecl::tile::launch::CopyEngine::Units,
-            fill: cubecl::tile::launch::MoveFill::AsStored,
-            runs: AttentionOperands {
-                query: item.head_dim,
-                key: leaf.extent(S),
-                value: item.val_dim,
-                out: item.val_dim,
-            },
-            readers: AttentionOperands {
-                query: steps,
-                key: row_readers,
-                value: row_readers,
-                out: 1,
-            },
-        }
-        .count(&item, &cube, estimate);
+        estimate.staging = Some(
+            AttentionStagingCount {
+                seq_kv: leaf.extent(S),
+                ring: AttentionStagingCount::UNPIPELINED,
+                engine: cubecl::tile::launch::CopyEngine::Units,
+                fill: cubecl::tile::launch::MoveFill::AsStored,
+                runs: AttentionOperands {
+                    query: item.head_dim,
+                    key: leaf.extent(S),
+                    value: item.val_dim,
+                    out: item.val_dim,
+                },
+                readers: AttentionOperands {
+                    query: steps,
+                    key: row_readers,
+                    value: row_readers,
+                    out: 1,
+                },
+            }
+            .staging(&item, &cube),
+        );
         blueprint
             .microkernel
             .estimate(&item, &cube, grid.planes(), estimate);

@@ -4,14 +4,14 @@
 
 use cubecl::prelude::*;
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkernel;
-use cubek_microkernel::split_keys_merge::{SlotBox, SlotShape};
+use cubek_microkernel::split_keys_merge::SlotBox;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 
-/// A plane merge ready to launch over `queries` queries of one head, its slots laid out as
-/// `slots` says, a plane `slots.units` wide merging each.
+/// A plane merge ready to launch over `queries` queries of one head, each merged by `merge`, a
+/// query a plane.
 #[derive(Debug, Clone, Copy)]
 pub struct PlaneMergeLaunch {
-    pub slots: SlotShape,
+    pub merge: PlaneSplitKeysMergeMicrokernel,
     pub queries: usize,
 }
 
@@ -36,14 +36,14 @@ impl PlaneMergeLaunch {
             plane_merge_kernel::launch_unchecked(
                 client,
                 CubeCount::new_3d(self.queries as u32, 1, 1),
-                CubeDim::new_1d(self.slots.units as u32),
+                CubeDim::new_1d(self.merge.units() as u32),
                 1,
                 out,
                 Some(logsumexp).into(),
                 slot_out,
                 slot_max,
                 slot_sum,
-                self.slots,
+                self.merge,
                 [sum, out_element],
             );
         }
@@ -58,19 +58,17 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
-    #[comptime] slots: SlotShape,
+    #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, CUBE_POS_X as usize, 1usize);
-    plane_split_keys_merge_microkernel::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N>(
         slot_out,
         slot_max,
         slot_sum,
         out,
         logsumexp,
         &slot_box,
-        slots.splits,
-        slots,
-        1usize,
+        comptime!(merge.splits()),
     );
 }

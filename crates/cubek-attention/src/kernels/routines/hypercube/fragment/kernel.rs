@@ -1,13 +1,12 @@
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::cube::cube_staged_attention_partial_microkernel;
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
+use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
 /// Every cube walking its run of its box with plane fragments that read its stage, over the keys
 /// its queries see, each plane leaving its partial in its slot
-/// ([`cube_staged_attention_partial_microkernel()`]), for the split-keys merge. The output is
+/// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The output is
 /// read for the shape of what its planes sum into.
 ///
 /// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
@@ -34,8 +33,8 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: HypercubeAttentionMicrokernel,
-    #[comptime] merge: HypercubeMergeShape,
+    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
@@ -59,22 +58,23 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
     let q = query.tile(&partitioning);
     let k = key
         .tile(&partitioning)
-        .within(S, 0, visible.attended as usize);
+        .within(S, 0, visible.attended() as usize);
     let v = value
         .tile(&partitioning)
-        .within(S, 0, visible.attended as usize);
+        .within(S, 0, visible.attended() as usize);
     let o = out.tile_mut(&partitioning);
     let bias = visible.step_bias::<EA>(&partitioning, &first_step);
 
+    let cubes = comptime!(merge.plane().splits());
     let steps = visible.steps(
         &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.seq_kv(),
-        merge.cubes,
+        comptime!(microkernel.cube().seq_q()),
+        comptime!(microkernel.cube().seq_kv()),
+        cubes,
     );
 
     // The query and the output span no key: their box is the first step's.
-    let _ = cube_staged_attention_partial_microkernel::<EA, EV>(
+    let _ = microkernel.runtime().attention_partial::<EA, EV>(
         &partitioning,
         &o.at(&first_step),
         &q.at(&first_step),
@@ -86,8 +86,7 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
         slot_out,
         slot_max,
         slot_sum,
-        microkernel.cube,
-        merge.slots.splits,
+        cubes,
         storage,
     );
 }

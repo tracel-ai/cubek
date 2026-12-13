@@ -4,9 +4,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::stage::Pipelining;
 use cubek_attention::kernels::{CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings};
 use cubek_microkernel::attention::CacheLines;
-use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
-};
+use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
 use cubek_microkernel::attention::plane::{PlaneFragmentAttentionMicrokernelSettings, QueryHolder};
 use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
@@ -49,7 +47,7 @@ fn a_swizzled_stage_matches_the_host() {
             .into_iter()
             .take(1)
             .map(|lead| CubeStagedAttentionRoutineSettings {
-                microkernel: CubeAttentionMicrokernelSettings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
                     layout: StageLayout::SwizzledBlocks,
                     ..lead.microkernel
                 },
@@ -74,12 +72,10 @@ fn held_queries() -> [CubeStagedAttentionRoutineSettings; 5] {
     .map(|(heads, planes, keys, ring, values)| {
         let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
         CubeStagedAttentionRoutineSettings {
-            microkernel: CubeAttentionMicrokernelSettings {
-                plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
-                        .querying(QueryHolder::Registers)
-                        .along(values),
-                ),
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
+                    .querying(QueryHolder::Registers)
+                    .along(values),
                 heads: NonZeroUsize::new(heads).unwrap(),
                 planes_along_queries: NonZeroUsize::new(planes).unwrap(),
                 pipelining: ring,
@@ -106,11 +102,9 @@ fn values_along_the_keys_beside_a_staged_query_match_the_host() {
     let forward = Forward::new(CubeStagedAttentionRoutine);
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     let along_keys = CubeStagedAttentionRoutineSettings {
-        microkernel: CubeAttentionMicrokernelSettings {
-            plane: CubeAttentionPlaneSettings::Fragment(
-                PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                    .along(CacheLines::AlongKeys),
-            ),
+        microkernel: CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                .along(CacheLines::AlongKeys),
             layout: StageLayout::PaddedRows,
             ..lead.microkernel
         },
@@ -186,7 +180,7 @@ fn pipelined_lead_settings() -> [CubeStagedAttentionRoutineSettings; 3] {
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
         CubeStagedAttentionRoutineSettings {
-            microkernel: CubeAttentionMicrokernelSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
                 pipelining,
                 ..lead.microkernel
             },

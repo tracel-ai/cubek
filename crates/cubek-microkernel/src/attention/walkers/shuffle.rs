@@ -1,5 +1,6 @@
-use super::base::PlaneShuffleAttentionMicrokernel;
-use super::step_reads::{StepReads, StepReadsExpand, StepWalk};
+use crate::attention::plane::{
+    PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand, StepWalk,
+};
 use crate::attention::{D, G, Q, S, VisibleKeys};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
@@ -60,7 +61,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let head_lines = comptime!(query.space().extent(D) / width);
         let value_lines = comptime!(val_dim / width);
         let rows = microkernel.seq_q();
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
         let per_value = value_lines.div_ceil(units_per_key);
 
@@ -106,7 +107,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     ///
     /// - `keys.per_tensor_scale()` was already passed as `key_scale` to
     ///   [`PlaneShuffleAttention::open`].
-    /// - When `!checked`, every key in `plane` is `< visible.attended`, in bounds of `keys` and
+    /// - When `!checked`, every key in `plane` is `< visible.attended()`, in bounds of `keys` and
     ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane.
     ///
     /// # Guarantees
@@ -126,9 +127,9 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let microkernel = comptime!(self.microkernel);
         let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
         let rows = microkernel.seq_q();
-        let teams = microkernel.teams;
-        let in_flight = microkernel.settings.keys_in_flight.get();
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let teams = microkernel.teams();
+        let in_flight = microkernel.keys_in_flight();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
         let per_value = value_lines.div_ceil(units_per_key);
 
@@ -140,7 +141,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let walk = StepWalk {
             team,
             lane,
-            attended: visible.attended,
+            attended: visible.attended(),
             teams,
             keys_in_flight: in_flight,
             units_per_key,
@@ -277,7 +278,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
         let head_lines = comptime!(self.head_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
 
         let lane = UNIT_POS_PLANE as usize % units_per_key;
@@ -305,8 +306,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn close(&mut self) {
         let microkernel = comptime!(self.microkernel);
         let rows = microkernel.seq_q();
-        if microkernel.teams > 1 {
-            let units_per_key = microkernel.settings.units_per_key.get();
+        if microkernel.teams() > 1 {
+            let units_per_key = microkernel.units_per_key();
             let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
             let teams = comptime!(UnitShare::Group {
                 unit_bits: (microkernel.units() - 1) & !(units_per_key - 1)
@@ -365,7 +366,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     ) {
         let microkernel = comptime!(self.microkernel);
         let value_lines = comptime!(self.value_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_value = value_lines.div_ceil(units_per_key);
 
         let unit = UNIT_POS_PLANE as usize;
@@ -398,7 +399,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn store_rows<E: Float>(&self, out: &mut Tile) {
         let microkernel = comptime!(self.microkernel);
         let value_lines = comptime!(self.value_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_value = value_lines.div_ceil(units_per_key);
 
         let unit = UNIT_POS_PLANE as usize;

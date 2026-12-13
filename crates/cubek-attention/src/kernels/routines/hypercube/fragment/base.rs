@@ -8,10 +8,10 @@ use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::hypercube::{
-    HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
+    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -31,7 +31,7 @@ pub struct HypercubeFragmentPartialAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeFragmentPartialAttentionRoutineSettings {
-    pub microkernel: HypercubeAttentionMicrokernelSettings,
+    pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
     /// distributes it whatever the keys ([`AttentionPartitioning::new`]).
     pub cubes_along_keys: NonZeroUsize,
@@ -40,7 +40,7 @@ pub struct HypercubeFragmentPartialAttentionRoutineSettings {
 impl HypercubeFragmentPartialAttentionRoutineSettings {
     /// Its microkernel's default on eight cubes a box.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeAttentionMicrokernelSettings::FRAGMENT,
+        microkernel: HypercubeStagedAttentionMicrokernelSettings::DEFAULT,
         cubes_along_keys: NonZeroUsize::new(8).unwrap(),
     };
 }
@@ -56,7 +56,7 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
 }
 
 pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
 
 /// The width its planes store their slots' lines at: one element, as the windows their sums
 /// drain through serve them.
@@ -64,20 +64,20 @@ const SLOT_WIDTH: usize = 1;
 
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeAttentionMicrokernel;
+    type Microkernel = HypercubeStagedAttentionMicrokernel;
     type Settings = HypercubeFragmentPartialAttentionRoutineSettings;
     type Blueprint = HypercubeFragmentPartialAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four and
+    /// Its microkernel's settings
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four and
     /// sixteen, then seven, ten and thirteen: counts that are no power of two, which may fill the
     /// device's last wave of boxes where a power of two leaves it mostly idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         [8, 4, 16, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeAttentionMicrokernelSettings::FRAGMENT
+                HypercubeStagedAttentionMicrokernelSettings::DEFAULT
                     .listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -91,7 +91,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     /// Nothing of its own: it only distributes the cubes, and their microkernel makes every
     /// access.
     fn vectorize(
-        microkernel: &HypercubeAttentionMicrokernel,
+        microkernel: &HypercubeStagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
@@ -114,7 +114,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         );
     }
 
-    /// The best hypercube of plane fragments at the settings, its settings' cubes on every box
+    /// The best staged hypercube at the settings, its settings' cubes on every box
     /// whatever the keys ([`AttentionPartitioning::new`]), each holding its planes along the keys
     /// and the shared memory its microkernel asks for, its stages laid out as its planes read them.
     /// Serves a cache of any length, at any device fill: neither is a call's to decline, since an
@@ -132,15 +132,16 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let item = problem.work_item();
-        let microkernel = HypercubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel =
+            HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = AttentionPartitioning::new(
             problem.space(),
-            microkernel.cube.tiling(),
-            microkernel.cube.page_steps,
+            microkernel.cube().tiling(),
+            None,
             settings.cubes_along_keys,
             QueryOrder::InOrder,
         );
-        let storage = microkernel.cube.stage_storage(&partitioning.stage());
+        let storage = microkernel.cube().stage_storage(&partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
@@ -160,18 +161,18 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     }
 }
 
-impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
-    fn merge_shape(
+    fn cubes_merge(
         &self,
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> HypercubeMergeShape {
-        blueprint.microkernel.merge_shape(
+    ) -> HypercubeSplitKeysMergeMicrokernel {
+        blueprint.microkernel.cubes_merge(
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
-            HypercubeMerge::SecondLaunch.seq_q(&blueprint.microkernel),
+            HypercubeMerge::SecondLaunch.queries(blueprint.microkernel.cube().seq_q()),
         )
     }
 
@@ -189,7 +190,7 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
         let problem = tensors.problem();
-        let shape = self.merge_shape(&problem, &blueprint);
+        let merge = self.cubes_merge(&problem, &blueprint);
         let microkernel = blueprint.microkernel;
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -223,7 +224,7 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 tensors.scale(),
                 binding.launcher.partitioning_arg(),
                 microkernel,
-                shape,
+                merge,
                 problem.visibility,
                 blueprint.shared_memory.clone(),
                 [sum, staged, probabilities],

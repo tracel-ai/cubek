@@ -3,9 +3,9 @@ use crate::kernels::{
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, SplitKeysAttention,
 };
+use core::num::NonZeroUsize;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,7 @@ pub enum HypercubeAttentionKernel {
 }
 
 /// How the slots of a box are merged into its queries of the output, by
-/// [`plane_split_keys_merge_microkernel()`](fn@cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkernel)
+/// [`PlaneSplitKeysMergeMicrokernel`](cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel)
 /// either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HypercubeMerge {
@@ -124,12 +124,16 @@ impl HypercubeMerge {
         }
     }
 
-    /// The queries one plane merging this way holds: a box's of `microkernel` for the last
-    /// arrival, one for a second launch.
-    pub fn seq_q(&self, microkernel: &HypercubeAttentionMicrokernel) -> usize {
+    /// The queries one plane merging this way holds: a box's `box_queries` for the last arrival,
+    /// one for a second launch.
+    ///
+    /// # Panics
+    ///
+    /// If `box_queries` is zero for the last arrival: a box holds a query.
+    pub fn queries(&self, box_queries: usize) -> NonZeroUsize {
         match self {
-            Self::LastArrival => microkernel.cube.seq_q(),
-            Self::SecondLaunch => 1,
+            Self::LastArrival => NonZeroUsize::new(box_queries).expect("a box holds a query"),
+            Self::SecondLaunch => NonZeroUsize::MIN,
         }
     }
 

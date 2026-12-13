@@ -386,7 +386,8 @@ mod tests {
     }
 
     /// A cube whose planes read keys where they lie walks a paged cache a page at a time only
-    /// where a page holds a whole number of its steps, more than one; a staging cube never does.
+    /// where a page holds a whole number of its steps, more than one; a staging cube stages one
+    /// step at a time.
     #[test]
     fn a_cube_walks_pages_only_where_a_page_holds_several_whole_steps() {
         use cubek_std::routine::Routine;
@@ -403,7 +404,7 @@ mod tests {
                 .expect("the decode step prepares");
             blueprint
                 .microkernel
-                .page_steps
+                .page_steps()
                 .map(core::num::NonZeroUsize::get)
         };
         let keys = CubeShuffleAttentionRoutine::prepare(&hw, &dense, shuffle)
@@ -421,7 +422,10 @@ mod tests {
         let (blueprint, _) =
             CubeStagedAttentionRoutine::prepare(&fragments, &paged(4 * keys), staged_settings)
                 .expect("the decode step prepares");
-        assert_eq!(blueprint.microkernel.page_steps, None);
+        assert_eq!(
+            blueprint.partitioning.stage().extent(S),
+            blueprint.microkernel.seq_kv()
+        );
     }
 
     /// Every routine but the two hypercube shuffles and the staged cube declines a packed cache, at

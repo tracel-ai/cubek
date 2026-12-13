@@ -7,22 +7,17 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Launcher, Partitioning, Space, StageStorage, TileTensor};
+use cubecl::tile::{Launcher, Partitioning, Space, TileTensor};
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::attention::cube::{
-    CubeAttentionPlane, cube_unstaged_attention_partial_microkernel,
-};
 use cubek_microkernel::attention::hypercube::{
-    HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
+    HypercubeUnstagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::plane::TileStepReads;
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S,
     VisibleKeys,
 };
-use cubek_microkernel::split_keys_merge::hypercube::{
-    HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
-};
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::TestInput;
@@ -34,11 +29,11 @@ use crate::launch::Lines;
 /// partials the last arrival merges, and keys one step long leave two cubes nothing to walk.
 const CUBES: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
-/// One hypercube attention microkernel ready to launch on one box of queries, `steps` of its cube's
+/// One unstaged hypercube attention microkernel ready to launch on one box of queries, `steps` of its cube's
 /// steps of keys, the keys shared by [`CUBES`] cubes, its operands bound as `lines` says.
 #[derive(Debug, Clone)]
 pub struct HypercubeAttentionLaunch {
-    pub microkernel: HypercubeAttentionMicrokernel,
+    pub microkernel: HypercubeUnstagedAttentionMicrokernel,
     pub item: AttentionWorkItem,
     pub seq: [usize; 2],
     lines: AttentionLines,
@@ -46,47 +41,26 @@ pub struct HypercubeAttentionLaunch {
 }
 
 impl HypercubeAttentionLaunch {
-    /// The hypercube attention microkernel `hw` runs at `settings`, with rows of `head_dim` in the
-    /// query and key and of `val_dim` in the value, over `steps` steps of keys.
+    /// The unstaged hypercube attention microkernel `hw` runs at `settings`, with rows of
+    /// `head_dim` in the query and key and of `val_dim` in the value, over `steps` steps of keys.
     ///
     /// # Errors
     ///
-    /// Why the device runs none: no cube microkernel at `settings`, planes of fragments, whose
-    /// slots a second launch merges, more shared memory than the device has, or cubes whose
-    /// stores do not reach one another within a launch.
+    /// Why the device runs none: no cube microkernel at `settings`, more shared memory than the
+    /// device has, or cubes whose stores do not reach one another within a launch.
     pub fn new(
         hw: &Hardware,
         elements: AttentionElements,
         dims: [usize; 2],
-        settings: &HypercubeAttentionMicrokernelSettings,
+        settings: &HypercubeUnstagedAttentionMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
-        if !hw.properties.features.device_memory_scope {
-            return Err(Decline::Unserved {
-                why: "the last arrival reads what other cubes stored within the launch",
-            });
-        }
+        HypercubeSplitKeysMergeMicrokernel::runs_on(hw)?;
         let item = elements.work_item(dims);
-        let microkernel = HypercubeAttentionMicrokernel::best(hw, &item, settings)?;
-        if let CubeAttentionPlane::Fragment(_) = microkernel.cube.plane {
-            return Err(Decline::Unserved {
-                why: "planes of fragments leave slots a second launch merges, not the last arrival",
-            });
-        }
-        let [head_dim, val_dim] = dims;
-        let stage = Space::new(&[
-            (B, 1),
-            (KV, 1),
-            (G, 1),
-            (Q, microkernel.cube.seq_q()),
-            (S, microkernel.cube.seq_kv()),
-            (D, head_dim),
-            (DV, val_dim),
-        ]);
-        let storage: StageStorage = microkernel.cube.stage_storage(&stage);
+        let microkernel = HypercubeUnstagedAttentionMicrokernel::best(hw, &item, settings)?;
         // The word a cube learns it came last in, beside its walk's.
-        let shared_memory = microkernel.shared_memory(hw, &item, &storage) + size_of::<u32>();
+        let shared_memory = microkernel.shared_memory(&item) + size_of::<u32>();
         if shared_memory > hw.shared_memory_budget() {
             return Err(Decline::Unserved {
                 why: "the cube's walk holds more shared memory than the device has",
@@ -95,8 +69,8 @@ impl HypercubeAttentionLaunch {
         Ok(Self {
             lines: AttentionLines::new(hw, lines, &item),
             seq: [
-                microkernel.cube.seq_q(),
-                microkernel.cube.region_keys() * steps,
+                microkernel.cube().seq_q(),
+                microkernel.cube().region_keys() * steps,
             ],
             microkernel,
             item,
@@ -121,9 +95,10 @@ impl HypercubeAttentionLaunch {
     }
 
     /// The merge the last arrival runs: a slot for every cube, a box of the cube's queries.
-    fn merge(&self) -> HypercubeMergeShape {
-        self.microkernel
-            .merge_shape(&self.item, CUBES, self.microkernel.cube.seq_q())
+    fn merge(&self) -> HypercubeSplitKeysMergeMicrokernel {
+        let queries =
+            NonZeroUsize::new(self.microkernel.cube().seq_q()).expect("a box holds a row");
+        self.microkernel.cubes_merge(&self.item, CUBES, queries)
     }
 }
 
@@ -155,10 +130,10 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
         let item = &self.item;
         let arrivals = TensorHandle::zeros(
             client,
-            [queries.div_ceil(self.merge().seq_q)],
+            [queries.div_ceil(self.merge().plane().queries())],
             u32::elem_type_native(),
         );
-        let served = self.microkernel.cube.served(item);
+        let served = self.microkernel.served(item);
         let zeros = |dims: &[usize], element| TensorHandle::zeros(client, dims.to_vec(), element);
         let scratch = AttentionBindings {
             query: zeros(&[1, 1, 1, queries, item.head_dim], served.elements.query).binding(),
@@ -230,8 +205,8 @@ impl HypercubeAttentionLaunch {
             (D, item.head_dim),
             (DV, item.val_dim),
         ]);
-        let tiling = microkernel.cube.tiling();
-        let walked = match microkernel.cube.page_steps {
+        let tiling = microkernel.cube().tiling();
+        let walked = match microkernel.cube().page_steps() {
             Some(steps) => tiling.walk(&[(S, steps.get())]),
             None => tiling,
         };
@@ -267,7 +242,7 @@ impl HypercubeAttentionLaunch {
         let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
         let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
         let merge = self.merge();
-        let slots = [1, 1, 1, queries, merge.slots.splits];
+        let slots = [1, 1, 1, queries, merge.plane().splits()];
         let poisoned = |dims: Vec<usize>| {
             let cells = dims.iter().product();
             TestInput::builder(client.clone(), dims)
@@ -332,8 +307,8 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: HypercubeAttentionMicrokernel,
-    #[comptime] merge: HypercubeMergeShape,
+    #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
+    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
@@ -352,42 +327,30 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &ComptimeOption::new_None(),
         visibility,
     );
+    let cubes = comptime!(merge.plane().splits());
     let steps = visible.steps(
         &first_step,
-        microkernel.cube.seq_q(),
-        microkernel.cube.region_keys(),
-        merge.cubes,
+        comptime!(microkernel.cube().seq_q()),
+        comptime!(microkernel.cube().region_keys()),
+        cubes,
     );
-    let slot_box = cube_unstaged_attention_partial_microkernel::<
-        EA,
-        E,
-        N,
-        TileStepReads<E>,
-        TileStepReads<E>,
-    >(
-        run,
-        &q.at(&first_step),
-        &key,
-        &value,
-        &visible,
-        steps,
-        EA::cast_from(scale),
-        slot_out,
-        slot_max,
-        slot_sum,
-        microkernel.cube,
-        merge.slots.splits,
-        merge.slots.val_dim,
-    );
-    hypercube_split_keys_merge_microkernel::<EA, E, N>(
-        &slot_box,
-        slot_out,
-        slot_max,
-        slot_sum,
-        out,
-        logsumexp,
-        arrivals,
-        merge.cubes,
-        merge,
+    let slot_box = microkernel
+        .runtime()
+        .attention_partial::<EA, E, N, TileStepReads<E>, TileStepReads<E>>(
+            run,
+            &q.at(&first_step),
+            &key,
+            &value,
+            &visible,
+            steps,
+            EA::cast_from(scale),
+            slot_out,
+            slot_max,
+            slot_sum,
+            cubes,
+            comptime!(merge.plane().val_dim()),
+        );
+    merge.runtime().merge::<EA, E, N>(
+        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
     );
 }

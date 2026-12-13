@@ -5,11 +5,10 @@ use crate::kernels::{
     AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
     QueryOrder,
 };
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::AttentionOperand;
 use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
+    CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -25,7 +24,7 @@ pub struct CubeShuffleAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleAttentionRoutineSettings {
-    pub microkernel: CubeAttentionMicrokernelSettings,
+    pub microkernel: CubeUnstagedAttentionMicrokernelSettings,
     /// The order the cubes take the boxes of queries in: part of the partitioning
     /// ([`AttentionPartitioning::new`]).
     pub queries: QueryOrder,
@@ -34,7 +33,7 @@ pub struct CubeShuffleAttentionRoutineSettings {
 impl CubeShuffleAttentionRoutineSettings {
     /// Four planes of the plane shuffle's default splitting one head's keys.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeAttentionMicrokernelSettings::SHUFFLE,
+        microkernel: CubeUnstagedAttentionMicrokernelSettings::DEFAULT,
         queries: QueryOrder::InOrder,
     };
 }
@@ -50,21 +49,21 @@ impl core::fmt::Display for CubeShuffleAttentionRoutineSettings {
 }
 
 pub type CubeShuffleAttentionRoutineBlueprint =
-    AttentionBlueprint<CubeAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<CubeUnstagedAttentionMicrokernel>;
 
 impl Routine for CubeShuffleAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = CubeAttentionMicrokernel;
+    type Microkernel = CubeUnstagedAttentionMicrokernel;
     type Settings = CubeShuffleAttentionRoutineSettings;
     type Blueprint = CubeShuffleAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its microkernel's settings over plane shuffles
-    /// ([`CubeAttentionMicrokernelSettings::listed`]) in query order, then its microkernel's lead
+    /// Its microkernel's settings
+    /// ([`CubeUnstagedAttentionMicrokernelSettings::listed`]) in query order, then its microkernel's lead
     /// with the boxes taken last first.
-    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        CubeAttentionMicrokernelSettings::SHUFFLE
-            .listed(hw)
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+            .listed()
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
@@ -78,7 +77,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeAttentionMicrokernel,
+        microkernel: &CubeUnstagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
@@ -113,31 +112,30 @@ impl Routine for CubeShuffleAttentionRoutine {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         let item = problem.work_item();
-        let microkernel = CubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = CubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
         let mut partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.tiling(),
-            microkernel.page_steps,
+            microkernel.page_steps(),
             AttentionPartitioning::ONE_CUBE_A_BOX,
             settings.queries,
         );
-        let storage = microkernel.stage_storage(&partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
-            shared_memory: microkernel.shared_memory(hw, &item, &storage),
+            shared_memory: microkernel.shared_memory(&item),
         };
         let (cube_count, compact) = PackedQueryGrid::cube_count(
             hw,
             problem,
             microkernel.seq_q(),
-            microkernel.heads,
+            microkernel.layout().heads,
             partitioning.as_tile().cube_count(),
         );
         if compact {
             partitioning = AttentionPartitioning::compact_packed_queries(
                 problem.space(),
                 microkernel.tiling(),
-                microkernel.page_steps,
+                microkernel.page_steps(),
                 settings.queries,
             );
         }
@@ -146,14 +144,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint {
             compact_packed_queries: compact,
-            ..AttentionBlueprint::new(
-                hw,
-                problem,
-                microkernel,
-                partitioning,
-                vectorization,
-                storage,
-            )
+            ..AttentionBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())
         };
         // The plane shuffle lines every operand alike, and the kernel binds them at one width.
         let widths = &blueprint.widths;
@@ -164,7 +155,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAttentionRoutine {
+impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttentionRoutine {
     fn dispatch(
         &self,
         tensors: &AttentionTensors,
@@ -293,7 +284,7 @@ mod tests {
                 .expect("the lead prepares on the M2");
         let keys = blueprint.microkernel.seq_kv();
         assert_eq!(
-            blueprint.microkernel.page_steps.map(|steps| steps.get()),
+            blueprint.microkernel.page_steps().map(|steps| steps.get()),
             Some(64 / keys)
         );
         assert_eq!(blueprint.partitioning.stage().extent(S), keys);

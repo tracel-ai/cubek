@@ -1,4 +1,5 @@
-use crate::split_keys_merge::{SlotBox, SlotShape};
+use super::PlaneSplitKeysMergeMicrokernel;
+use crate::split_keys_merge::SlotBox;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -31,7 +32,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_box: &SlotBox,
     active_splits: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
     #[comptime] queries: usize,
 ) {
     let plane_index = 0usize;
@@ -68,7 +69,7 @@ pub fn plane_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
 /// - Merges each row `r` in `0..slot_box.seq_q.min(queries)` with `r % plane_count == plane_index`
 ///   and writes its normalized output (and `logsumexp` when present).
 #[cube]
-pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
+pub fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -79,7 +80,7 @@ pub(crate) fn plane_strided_split_keys_merge_microkernel<EA: Float, E: Float, N:
     active_splits: usize,
     plane_index: usize,
     plane_count: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
     #[comptime] queries: usize,
 ) {
     let limit = slot_box.seq_q.min(queries);
@@ -126,7 +127,7 @@ fn merge_strided_rows_with_logsumexp<EA: Float, E: Float, N: Size>(
     plane_index: usize,
     plane_count: usize,
     limit: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
 ) {
     let mut r = plane_index;
     while r < limit {
@@ -157,7 +158,7 @@ fn merge_strided_rows<EA: Float, E: Float, N: Size>(
     plane_index: usize,
     plane_count: usize,
     limit: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
 ) {
     let mut r = plane_index;
     while r < limit {
@@ -186,7 +187,7 @@ fn merge_query_row<EA: Float, E: Float, N: Size>(
     slot_box: &SlotBox,
     active_splits: usize,
     r: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
 ) -> EA {
     let mut row = MergedSlotRow::<EA, N>::new(
         slot_out,
@@ -238,9 +239,9 @@ fn write_merged_row<EA: Float, E: Float, N: Size>(
     r: usize,
     merged: &Array<Vector<EA, N>>,
     #[comptime] width: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
 ) {
-    let SlotShape { units, val_dim, .. } = slots;
+    let PlaneSplitKeysMergeMicrokernel { units, val_dim, .. } = slots;
     let lines = val_dim / width;
     let elements = lines.div_ceil(units);
     let lane = UNIT_POS_PLANE as usize;
@@ -280,7 +281,7 @@ fn store_merged_line<EA: Float, E: Float, N: Size>(
 /// them. `out`, and `logsumexp` where the caller asks for each row's, are windowed to the group's
 /// rows. A row whose every slot saw nothing writes zeros, and the minimum value as its logsumexp.
 #[cube]
-pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
+pub fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the cube holds them: cube code passes no `&mut` where a `&` is asked.
     slot_out: &mut [Vector<EA, N>],
     slot_max: &mut [EA],
@@ -289,13 +290,14 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
     logsumexp: &ComptimeOption<Tile>,
     first_row: usize,
     split: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
     #[comptime] queries: usize,
 ) {
-    let SlotShape {
+    let PlaneSplitKeysMergeMicrokernel {
         units,
         val_dim,
         splits,
+        ..
     } = slots;
     let width = N::value();
     let lines_of_value = comptime!(val_dim / width);
@@ -349,7 +351,7 @@ pub(crate) fn plane_merge_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// `out`, and `logsumexp` where the caller asks for each row's, are windowed to the plane's rows.
 /// A row whose every slot saw nothing writes zeros, and the minimum value as its logsumexp.
 #[cube]
-pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
+pub fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
     slot_out: &mut [Vector<EA, N>],
     slot_max: &mut [EA],
@@ -359,10 +361,10 @@ pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
     first_row: usize,
     rows: usize,
     holders: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
     #[comptime] queries: usize,
 ) {
-    let SlotShape { units, val_dim, .. } = slots;
+    let PlaneSplitKeysMergeMicrokernel { units, val_dim, .. } = slots;
     let width = N::value();
     let lines_of_value = comptime!(val_dim / width);
 
@@ -414,7 +416,7 @@ pub(crate) fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// of a value, plus `l`, of `out`, its merged max and sum at that slot of `max` and `sum`. What a
 /// merge across cubes reads is one slot a cube, whatever its planes.
 #[cube]
-pub(crate) fn plane_merge_rows_partial_microkernel<EA: Float, N: Size>(
+pub fn plane_merge_rows_partial_microkernel<EA: Float, N: Size>(
     // Read only, taken as the cube holds them: cube code passes no `&mut` where a `&` is asked.
     slot_out: &mut [Vector<EA, N>],
     slot_max: &mut [EA],
@@ -427,13 +429,14 @@ pub(crate) fn plane_merge_rows_partial_microkernel<EA: Float, N: Size>(
     first_slot: usize,
     row_stride: usize,
     rows: usize,
-    #[comptime] slots: SlotShape,
+    #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
     #[comptime] queries: usize,
 ) {
-    let SlotShape {
+    let PlaneSplitKeysMergeMicrokernel {
         units,
         val_dim,
         splits,
+        ..
     } = slots;
     let width = N::value();
     let lines_of_value = comptime!(val_dim / width);
@@ -495,7 +498,7 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
     /// slot is read. A unit past the row's lines then holds its group's copy of line `lane %
     /// lines`.
     ///
-    /// The slots lie in any memory, laid out as [`SlotShape`] states: device memory where
+    /// The slots lie in any memory, laid out as [`PlaneSplitKeysMergeMicrokernel`] states: device memory where
     /// cubes meet, shared memory where a cube's planes do. Only the first `holders` of a row's
     /// slots hold parts of it, as many as cubes shared its keys; the rest are not read.
     fn new(
@@ -506,12 +509,13 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
         slot_sum: &mut [EA],
         row: usize,
         holders: usize,
-        #[comptime] shape: SlotShape,
+        #[comptime] shape: PlaneSplitKeysMergeMicrokernel,
     ) -> MergedSlotRow<EA, N> {
-        let SlotShape {
+        let PlaneSplitKeysMergeMicrokernel {
             units,
             val_dim,
             splits,
+            ..
         } = shape;
         let width = slot_out.vector_size();
         let lines = comptime!(val_dim / width);

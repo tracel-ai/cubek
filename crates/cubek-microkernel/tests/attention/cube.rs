@@ -1,20 +1,23 @@
-//! The cube attention microkernel alone: a cube's planes over one box of queries, of shuffles
-//! reading each step's keys where they lie, or of fragments contracting the stages the cube fills.
+//! The cube attention microkernels alone: a cube's planes over one box of queries, of fragments
+//! contracting the stages the cube fills, or of shuffles reading each step's keys where they lie.
 
 use crate::launch::Lines;
-use crate::launch::attention::{AttentionElements, CubeAttentionLaunch};
+use crate::launch::attention::{
+    AttentionElements, CubeStagedAttentionLaunch, CubeUnstagedAttentionLaunch,
+};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
+    CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
+    CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionSettings, DIMS};
 
-impl AttentionSettings for CubeAttentionMicrokernelSettings {
-    type Microkernel = CubeAttentionMicrokernel;
-    type Launch = CubeAttentionLaunch;
+impl AttentionSettings for CubeStagedAttentionMicrokernelSettings {
+    type Microkernel = CubeStagedAttentionMicrokernel;
+    type Launch = CubeStagedAttentionLaunch;
 
     fn launch(
         &self,
@@ -22,17 +25,42 @@ impl AttentionSettings for CubeAttentionMicrokernelSettings {
         elements: AttentionElements,
         lines: Lines,
         steps: usize,
-    ) -> Result<CubeAttentionLaunch, Decline> {
-        CubeAttentionLaunch::new(hw, elements, DIMS, self, lines, steps)
+    ) -> Result<CubeStagedAttentionLaunch, Decline> {
+        CubeStagedAttentionLaunch::new(hw, elements, DIMS, self, lines, steps)
     }
 }
 
-/// Every cube attention microkernel the test device runs, at each of its settings, over one and
-/// three steps of keys, for `f16` and `f32` inputs summed in `f32` and written as read.
+impl AttentionSettings for CubeUnstagedAttentionMicrokernelSettings {
+    type Microkernel = CubeUnstagedAttentionMicrokernel;
+    type Launch = CubeUnstagedAttentionLaunch;
+
+    fn launch(
+        &self,
+        hw: &Hardware,
+        elements: AttentionElements,
+        lines: Lines,
+        steps: usize,
+    ) -> Result<CubeUnstagedAttentionLaunch, Decline> {
+        CubeUnstagedAttentionLaunch::new(hw, elements, DIMS, self, lines, steps)
+    }
+}
+
+/// Every staged cube attention microkernel the test device runs, at each of its settings, over one
+/// and three stages of keys, for `f16` and `f32` inputs summed in `f32` and written as read.
 #[test]
-fn cube_attention_matches_the_cpu() {
-    let attention = Attention::<CubeAttentionMicrokernelSettings>::new(Hardware::from_client(
-        &cubecl::test_device().client(),
-    ));
+fn cube_staged_attention_matches_the_cpu() {
+    let attention = Attention::<CubeStagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.every_setting());
+}
+
+/// Every unstaged cube attention microkernel the test device runs, at each of its settings, over
+/// one and three steps of keys, for `f16` and `f32` inputs summed in `f32` and written as read.
+#[test]
+fn cube_unstaged_attention_matches_the_cpu() {
+    let attention = Attention::<CubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
     attention.check(attention.every_setting());
 }

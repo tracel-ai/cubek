@@ -1,5 +1,9 @@
-mod base;
-mod settings;
+mod staged;
+mod unstaged;
 
-pub use base::*;
-pub use settings::*;
+pub use staged::{
+    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
+};
+pub use unstaged::{
+    HypercubeUnstagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernelSettings,
+};

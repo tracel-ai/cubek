@@ -1,3 +1,3 @@
 mod slots;
 
-pub use slots::*;
+pub use slots::SlotBox;

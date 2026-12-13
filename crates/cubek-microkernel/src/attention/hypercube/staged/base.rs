@@ -1,0 +1,252 @@
+use crate::attention::cube::CubeStagedAttentionMicrokernel;
+use crate::attention::hypercube::HypercubeStagedAttentionMicrokernelSettings;
+use crate::attention::{
+    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, StepBias,
+};
+use crate::split_keys_merge::SlotBox;
+use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
+use core::num::NonZeroUsize;
+use cubecl::tile::launch::Vectorization;
+use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile, Walk};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubek_std::Hardware;
+use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
+
+/// A box of queries of some heads several cubes own together: every cube stages its own run of
+/// the keys for its planes with the staged cube, and leaves its queries' partial in a slot of its
+/// own, for the routine to merge into the output where it says the partials meet.
+///
+/// The keys are cut across cubes: each cube scores only its run, and the rows' running max and sum
+/// are what let the cubes' sums add. Its cubes hold one plane along their run of the keys, so each
+/// plane's rows are its cube's whole partial of them. No cube waits on another: a cube spinning on
+/// a counter another cube moves holds the device until that cube runs, which, where cubes are not
+/// preempted, as on Metal, can be never.
+///
+/// # Assumptions
+///
+/// - Every unit of a cube calls its task methods together.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HypercubeStagedAttentionMicrokernel {
+    /// What each of its cubes runs on its run of the keys.
+    #[cube(comptime)]
+    cube: CubeStagedAttentionMicrokernel,
+}
+
+#[cube]
+impl HypercubeStagedAttentionMicrokernel {
+    /// One cube's part of its box: its run of the keys walked with planes that read the cube's
+    /// stage, then each plane's partial left in its slot, the cube's of `splits`: what a cube
+    /// sharing its box with other cubes runs. Returns the box as the slots hold it. The cube meets
+    /// on `sync_cube`, its planes each on their own `sync_plane`.
+    ///
+    /// `partitioning`'s walk is the cube level's, this cube's run of the steps of keys, of which
+    /// the ring takes the first `steps`: its unmasked steps first, then the rest. `out` and
+    /// `query`, which span no key, are windowed to the box; `key`, `value` and `bias` are read at
+    /// the walk's regions, each stage of them held as `storage`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `out` spans a static `DV` dimension, and `steps` is at most `partitioning.walk().total()`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes each plane's unnormalized partial into its slot of `slot_out`, `slot_max` and
+    ///   `slot_sum`, and no other cell of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_partial<EA: Float, EV: Float>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        steps: usize,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) -> SlotBox {
+        self.cube.runtime().attention_partial::<EA, EV>(
+            partitioning,
+            out,
+            query,
+            key,
+            value,
+            bias,
+            steps,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            splits,
+            storage,
+        )
+    }
+
+    /// One cube's run of a box whose keys several cubes may walk in runs that follow each other:
+    /// the cube walks its run with planes that read its stage, then, where it is the box's only
+    /// holder, normalizes its planes' rows into the box's output, and each row's logsumexp where
+    /// the caller asks for it. Otherwise each plane leaves its partial in the box's slot `holder`,
+    /// the cube's place among the box's `holders`, and the cube counts itself in at the box's
+    /// counter of `arrivals`; the last to count merges every holder's slots into the box's output,
+    /// normalized, with the logsumexp where asked, then leaves the counter at zero. No cube waits
+    /// on another.
+    ///
+    /// The cube takes `steps` steps of `cube`'s walk from step `first`, and `run` is that run, read
+    /// for where the slots lie. `out`, `logsumexp` and `query`, which span no key, are windowed to
+    /// `cube`, the box; `key`, `value` and `bias` are read at the walk's regions, each stage of them
+    /// held as `storage`. A run of no step leaves an empty partial, which merges to nothing.
+    ///
+    /// # Assumptions
+    ///
+    /// - One cube's stores reach another within the launch where `holders` is more than one
+    ///   ([`HypercubeSplitKeysMergeMicrokernel::runs_on`]).
+    /// - `holder < holders <= splits`, `arrivals[counter]` starts at zero, `out` spans a static
+    ///   `DV` dimension, and `first + steps` is at most `cube.walk().total()`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Once all `holders` cubes complete, `out`, and `logsumexp` where it is given, hold the
+    ///   box's merged normalized rows, and `arrivals[counter]` is back at zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_shared<EA: Float, EV: Float, E: Float>(
+        &self,
+        cube: &Region,
+        first: usize,
+        steps: usize,
+        run: &Walk,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        counter: usize,
+        holder: usize,
+        holders: usize,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        self.cube.runtime().attention_shared::<EA, EV, E>(
+            cube, first, steps, run, out, logsumexp, query, key, value, bias, scale, slot_out,
+            slot_max, slot_sum, arrivals, counter, holder, holders, splits, storage,
+        )
+    }
+}
+
+impl HypercubeStagedAttentionMicrokernel {
+    /// What each of its cubes runs on its run of the keys.
+    pub fn cube(&self) -> CubeStagedAttentionMicrokernel {
+        self.cube
+    }
+
+    /// Bytes of shared memory one cube holds on `hw`, its stages held as `storage`: what its cube
+    /// walks with, then what its planes leave their slots through, in the bytes the walk's stages
+    /// free. Each cube walks its run once.
+    pub fn shared_memory(
+        &self,
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        storage: &StageStorage,
+    ) -> usize {
+        let partial = self.cube.partial_bytes(item);
+        self.cube
+            .walk_then_shared_memory(hw, item, storage, partial)
+    }
+
+    /// The merge of a box's slots over `item`'s value dim, a slot for each of the
+    /// `cubes_along_keys` sharing it, its `queries` merged by one plane, a row's work shared among
+    /// its units.
+    pub fn cubes_merge(
+        &self,
+        item: &AttentionWorkItem,
+        cubes_along_keys: NonZeroUsize,
+        queries: NonZeroUsize,
+    ) -> HypercubeSplitKeysMergeMicrokernel {
+        let units = self.cube.planes_merge(item).units();
+        HypercubeSplitKeysMergeMicrokernel::new(PlaneSplitKeysMergeMicrokernel::new(
+            units,
+            item.val_dim,
+            cubes_along_keys,
+            queries,
+        ))
+    }
+}
+
+/// Its cube.
+impl core::fmt::Display for HypercubeStagedAttentionMicrokernel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.cube.plane())
+    }
+}
+
+impl Microkernel for HypercubeStagedAttentionMicrokernel {
+    type WorkItem = AttentionWorkItem;
+    type Settings = HypercubeStagedAttentionMicrokernelSettings;
+    type Operand = AttentionOperand;
+    type CubeSpace = Space;
+
+    const DECLINE: &'static str = "the staged hypercube attention needs a staged cube the device \
+         runs, one plane along its run of the keys";
+
+    /// Its lead's list ([`HypercubeStagedAttentionMicrokernelSettings::listed`]).
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(hw)
+    }
+
+    /// Its staged cube's candidates at its cube's settings, where they hold one plane along the
+    /// keys: a staging cube's planes leave their slots through one window of the cube's queries.
+    fn candidates(
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        settings: &Self::Settings,
+    ) -> impl Iterator<Item = Self> {
+        let one_along_keys = settings.cube.planes_along_keys.get() == 1;
+        CubeStagedAttentionMicrokernel::candidates(hw, item, &settings.cube)
+            .filter(move |_| one_along_keys)
+            .map(|cube| Self { cube })
+    }
+
+    /// Its cube's: the slots and the output are written whole lines at a time.
+    fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
+        self.cube.vectorize(cube_space, vectorization);
+    }
+
+    /// Its cube's, walking a cube's run of the keys as it would walk them all; then its own: the
+    /// cube's partial of each row of its box written to its slot
+    /// ([`AttentionWorkItem::partial_stream`]). A routine that merges in the same launch counts the
+    /// merge's read.
+    fn estimate(
+        &self,
+        item: &AttentionWorkItem,
+        cube_space: &Space,
+        planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        self.cube.estimate(item, cube_space, planes, estimate);
+        if let Some(staging) = estimate.staging.as_mut() {
+            staging.writes.push(item.partial_stream(cube_space));
+        }
+    }
+}
+
+impl AttentionMicrokernel for HypercubeStagedAttentionMicrokernel {
+    /// Its cube's.
+    fn cache_order(&self) -> CacheOrder {
+        self.cube.cache_order()
+    }
+
+    /// Its cube's.
+    fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
+        self.cube.served(item)
+    }
+}

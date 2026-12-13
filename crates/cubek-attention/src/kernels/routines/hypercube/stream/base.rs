@@ -7,9 +7,8 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Space, StageStorage};
-use cubek_microkernel::attention::cube::CubeAttentionPlane;
 use cubek_microkernel::attention::hypercube::{
-    HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
+    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, S};
 use cubek_std::Hardware;
@@ -36,7 +35,7 @@ pub struct HypercubeStreamFragmentAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeStreamFragmentAttentionRoutineSettings {
-    pub microkernel: HypercubeAttentionMicrokernelSettings,
+    pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
     /// Cubes the grid holds for every worker of the device.
     pub cubes_per_worker: NonZeroUsize,
 }
@@ -46,7 +45,7 @@ impl HypercubeStreamFragmentAttentionRoutineSettings {
     /// of a worker's shared memory, so one is what a worker runs at once, and the grid is one
     /// round.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeAttentionMicrokernelSettings::FRAGMENT,
+        microkernel: HypercubeStagedAttentionMicrokernelSettings::DEFAULT,
         cubes_per_worker: NonZeroUsize::MIN,
     };
 }
@@ -62,7 +61,7 @@ impl core::fmt::Display for HypercubeStreamFragmentAttentionRoutineSettings {
 }
 
 pub type HypercubeStreamFragmentAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
 
 impl HypercubeStreamFragmentAttentionRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
@@ -106,13 +105,13 @@ impl HypercubeStreamFragmentAttentionRoutine {
 
 impl Routine for HypercubeStreamFragmentAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeAttentionMicrokernel;
+    type Microkernel = HypercubeStagedAttentionMicrokernel;
     type Settings = HypercubeStreamFragmentAttentionRoutineSettings;
     type Blueprint = HypercubeStreamFragmentAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeAttentionMicrokernelSettings::listed`]) on one cube a worker, then two.
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on one cube a worker, then two.
     /// Nothing where one cube's stores do not reach another within a launch, or where the device
     /// does not say how many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -122,7 +121,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         [1, 2]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeAttentionMicrokernelSettings::FRAGMENT
+                HypercubeStagedAttentionMicrokernelSettings::DEFAULT
                     .listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -136,7 +135,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     /// Its cubes' microkernel's, and the output an element at a time: the last arrival merges a
     /// row's slots one element a unit, as the slots are written, and writes them as it holds them.
     fn vectorize(
-        microkernel: &HypercubeAttentionMicrokernel,
+        microkernel: &HypercubeStagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
@@ -190,24 +189,17 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         }
         HypercubeMerge::LastArrival.admits(hw)?;
         let item = problem.work_item();
-        let microkernel = HypercubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        if let CubeAttentionPlane::Fragment(plane) = &microkernel.cube.plane
-            && plane.reads_keys_in_runs()
-        {
+        let microkernel =
+            HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        if microkernel.cube().plane().reads_keys_in_runs() {
             return Err(Self::SCORE_RUNS);
-        }
-        if microkernel.cube.page_steps.is_some() {
-            return Err(Decline::Unserved {
-                why: "the stream routine's runs cross from one box's keys into the next's, which \
-                      a cache of pages does not lie in",
-            });
         }
         let partitioning = AttentionPartitioning::shared(
             problem.space(),
-            microkernel.cube.tiling(),
+            microkernel.cube().tiling(),
             Self::cubes(hw, settings)?,
         );
-        let storage = microkernel.cube.stage_storage(&partitioning.stage());
+        let storage = microkernel.cube().stage_storage(&partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage)
@@ -228,7 +220,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     for HypercubeStreamFragmentAttentionRoutine
 {
     /// One launch: every cube walks its run, writing a box it holds whole into the output and
@@ -245,7 +237,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         let (key, value) = binding.cache.into_tiles()?;
         let splits = Self::splits(&problem, &blueprint.partitioning);
         let [slot_out, slot_max, slot_sum] = tensors.split_slots(splits).to_args();
-        let arrivals = tensors.box_arrivals(microkernel.cube.seq_q());
+        let arrivals = tensors.box_arrivals(microkernel.cube().seq_q());
         // Its planes keep their sums in the first, write the output in the second, read the
         // query and the keys' stage in the third and cast their probabilities to the values'
         // element in the last.

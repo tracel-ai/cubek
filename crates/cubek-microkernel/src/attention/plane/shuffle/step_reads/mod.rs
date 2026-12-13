@@ -5,6 +5,6 @@ mod base;
 mod packed;
 mod tile;
 
-pub use base::*;
-pub use packed::*;
-pub use tile::*;
+pub use base::{StepReads, StepReadsExpand, StepWalk};
+pub use packed::PackedStepReads;
+pub use tile::TileStepReads;

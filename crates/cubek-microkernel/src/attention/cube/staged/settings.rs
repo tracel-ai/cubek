@@ -1,8 +1,6 @@
 use crate::attention::CacheLines;
-use crate::attention::cube::CubeAttentionPlaneSettings;
 use crate::attention::plane::{
-    PlaneFragmentAttentionMicrokernelSettings, PlaneShuffleAttentionMicrokernelSettings,
-    QueryHolder, ScoreHolder,
+    PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
@@ -10,13 +8,12 @@ use cubecl::tile::stage::Pipelining;
 use cubek_std::microkernel::{FRAGMENTS_AHEAD, StageLayout};
 use cubek_std::{Hardware, manual_mma};
 
-/// The settings of the plane microkernel on each of its planes, the heads a cube holds and the
-/// planes each head's queries and keys are laid over, and, where its planes read a stage, how the
-/// cube holds its stages of keys and values: how many at once, where the next one waits, and how
-/// each is laid out.
+/// The settings of the plane fragments on each of its planes, the heads a cube holds and the planes
+/// each head's queries and keys are laid over, and how the cube holds its stages of keys and
+/// values: how many at once, where the next one waits, and how each is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeAttentionMicrokernelSettings {
-    pub plane: CubeAttentionPlaneSettings,
+pub struct CubeStagedAttentionMicrokernelSettings {
+    pub plane: PlaneFragmentAttentionMicrokernelSettings,
     /// Heads of the group one cube holds, which read the keys it stages.
     pub heads: NonZeroUsize,
     /// Planes along one head's queries.
@@ -31,16 +28,14 @@ pub struct CubeAttentionMicrokernelSettings {
     pub layout: StageLayout,
 }
 
-impl CubeAttentionMicrokernelSettings {
+impl CubeStagedAttentionMicrokernelSettings {
     /// The lead over plane fragments: a fragment of rows and one of keys a plane, four heads a
     /// cube, what a cube holds for a head dim of 128 in `f32` within 32 KiB of shared memory, its
     /// stages in padded rows. A row a chunk longer puts the rows a fragment reads together in
     /// other banks: on a Radeon 8060S (2048 packed queries over 65536 keys, 16/8 heads, head dim
     /// 128, `f16`, last first), the lead takes 2.41 ms in padded rows against 3.79 ms strided.
-    pub const FRAGMENT: Self = Self {
-        plane: CubeAttentionPlaneSettings::Fragment(
-            PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
-        ),
+    pub const DEFAULT: Self = Self {
+        plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
         heads: NonZeroUsize::new(4).unwrap(),
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(1).unwrap(),
@@ -48,49 +43,31 @@ impl CubeAttentionMicrokernelSettings {
         layout: StageLayout::PaddedRows,
     };
 
-    /// The lead over plane shuffles: four planes of the plane shuffle's default splitting one
-    /// head's keys, a cube's worth of planes on every box of rows, where the shuffle alone would
-    /// leave a cube one plane.
-    pub const SHUFFLE: Self = Self {
-        plane: CubeAttentionPlaneSettings::Shuffle(
-            PlaneShuffleAttentionMicrokernelSettings::DEFAULT,
-        ),
-        heads: NonZeroUsize::new(1).unwrap(),
-        planes_along_queries: NonZeroUsize::new(1).unwrap(),
-        planes_along_keys: NonZeroUsize::new(4).unwrap(),
-        pipelining: Pipelining::SINGLE,
-        layout: StageLayout::Strided,
-    };
-
-    /// The cube's settings worth trying on `hw` over planes of the kind this lead runs, the lead
-    /// first: a cube's own knobs are worth different values over each plane microkernel, so its
-    /// list is one for each. Only those whose planes lay their stages and hold their query as named
-    /// ([`laid_as_named`](Self::laid_as_named), [`held_as_named`](Self::held_as_named)).
+    /// The cube's settings worth trying on `hw`, this lead first. Only those whose planes lay their
+    /// stages and hold their query as named (`laid_as_named`, `held_as_named`).
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
-        let listed = match self.plane {
-            CubeAttentionPlaneSettings::Fragment(plane) => Self::fragments_listed(self, plane),
-            CubeAttentionPlaneSettings::Shuffle(plane) => Self::shuffles_listed(self, plane),
-        };
-        listed
+        Self::fragments_listed(self, self.plane)
             .into_iter()
             .filter(|settings| settings.laid_as_named(hw) && settings.held_as_named(hw))
             .collect()
     }
+}
 
+impl CubeStagedAttentionMicrokernelSettings {
     /// Whether a plane on `hw` lays a stage as these settings name it. A swizzled stage is read
     /// swizzled only through the manual `mma`, which hands every row its own address; a cmma
     /// fragment reads a tile off a pointer and a stride, so the tile pads its rows instead
     /// ([`StageStorage::read_by`](cubecl::tile::StageStorage::read_by)), the stage another setting
     /// names. A device without the manual `mma` lists no swizzled stage, so a race times no
     /// kernel twice.
-    pub fn laid_as_named(&self, hw: &Hardware) -> bool {
+    pub(crate) fn laid_as_named(&self, hw: &Hardware) -> bool {
         self.layout != StageLayout::SwizzledBlocks || manual_mma(hw).next().is_some()
     }
 
     /// Whether a plane on `hw` holds its query where these settings name it: in registers it is the
     /// `A` of the manual `mma`, which a device that offers none declines.
-    pub fn held_as_named(&self, hw: &Hardware) -> bool {
-        !self.plane.holds_query() || manual_mma(hw).next().is_some()
+    fn held_as_named(&self, hw: &Hardware) -> bool {
+        self.plane.query == QueryHolder::Stage || manual_mma(hw).next().is_some()
     }
 
     /// A star off `lead`: each larger box of fragments, each count of heads, two and four planes
@@ -115,10 +92,7 @@ impl CubeAttentionMicrokernelSettings {
     /// device's shared memory declines there.
     fn fragments_listed(lead: Self, plane: PlaneFragmentAttentionMicrokernelSettings) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
-        let with = move |plane| Self {
-            plane: CubeAttentionPlaneSettings::Fragment(plane),
-            ..lead
-        };
+        let with = move |plane| Self { plane, ..lead };
         let fragments = move |rows: usize, keys: usize| {
             with(PlaneFragmentAttentionMicrokernelSettings {
                 seq_q: count(rows),
@@ -137,12 +111,10 @@ impl CubeAttentionMicrokernelSettings {
         // One head a cube, so the sum of the planes' products fits beside the stages, and the
         // score read through the windows, so the planes' states merge row by row.
         let along_keys = [2, 4, 8].map(|planes| Self {
-            plane: CubeAttentionPlaneSettings::Fragment(
-                PlaneFragmentAttentionMicrokernelSettings {
-                    score: ScoreHolder::Window,
-                    ..plane
-                },
-            ),
+            plane: PlaneFragmentAttentionMicrokernelSettings {
+                score: ScoreHolder::Window,
+                ..plane
+            },
             heads: count(1),
             planes_along_keys: count(planes),
             ..lead
@@ -157,21 +129,17 @@ impl CubeAttentionMicrokernelSettings {
         ]
         .map(|layout| Self { layout, ..lead });
         let whole = Self {
-            plane: CubeAttentionPlaneSettings::Fragment(
-                PlaneFragmentAttentionMicrokernelSettings {
-                    scratch: Scratch::WholeGrid,
-                    ..plane
-                },
-            ),
+            plane: PlaneFragmentAttentionMicrokernelSettings {
+                scratch: Scratch::WholeGrid,
+                ..plane
+            },
             ..lead
         };
         let wide = [8, 16].map(|keys| Self {
-            plane: CubeAttentionPlaneSettings::Fragment(
-                PlaneFragmentAttentionMicrokernelSettings {
-                    seq_kv: count(keys),
-                    ..plane
-                },
-            ),
+            plane: PlaneFragmentAttentionMicrokernelSettings {
+                seq_kv: count(keys),
+                ..plane
+            },
             heads: count(1),
             ..lead
         });
@@ -322,12 +290,12 @@ impl CubeAttentionMicrokernelSettings {
             ..lead
         });
         let windowed_small_planes = four_small_planes.map(|small| Self {
-            plane: CubeAttentionPlaneSettings::Fragment(plane.held_in(ScoreHolder::Window)),
+            plane: plane.held_in(ScoreHolder::Window),
             ..small
         });
         let values_along_keys =
             [lead, four_small_planes[0], four_small_planes[1]].map(|listed| Self {
-                plane: CubeAttentionPlaneSettings::Fragment(plane.along(CacheLines::AlongKeys)),
+                plane: plane.along(CacheLines::AlongKeys),
                 ..listed
             });
         [lead, fragments(2, 2), fragments(2, 4)]
@@ -361,49 +329,9 @@ impl CubeAttentionMicrokernelSettings {
         }
         listed
     }
-
-    /// A star off `lead`: two and eight planes along a head's keys, eight rows a plane,
-    /// thirty-two units on a key, four keys in flight, four heads a cube, and two planes along a
-    /// head's queries.
-    fn shuffles_listed(lead: Self, plane: PlaneShuffleAttentionMicrokernelSettings) -> Vec<Self> {
-        let count = |count: usize| NonZeroUsize::new(count).unwrap();
-        let along_keys = [2, 8].map(|planes| Self {
-            planes_along_keys: count(planes),
-            ..lead
-        });
-        let with = |shuffle| Self {
-            plane: CubeAttentionPlaneSettings::Shuffle(shuffle),
-            ..lead
-        };
-        let rows = with(PlaneShuffleAttentionMicrokernelSettings {
-            seq_q: count(8),
-            ..plane
-        });
-        let units = with(PlaneShuffleAttentionMicrokernelSettings {
-            units_per_key: count(32),
-            ..plane
-        });
-        let in_flight = with(PlaneShuffleAttentionMicrokernelSettings {
-            keys_in_flight: count(4),
-            ..plane
-        });
-        let heads = Self {
-            heads: count(4),
-            ..lead
-        };
-        let split = Self {
-            planes_along_queries: count(2),
-            ..lead
-        };
-        [lead]
-            .into_iter()
-            .chain(along_keys)
-            .chain([rows, units, in_flight, heads, split])
-            .collect()
-    }
 }
 
-impl core::fmt::Display for CubeAttentionMicrokernelSettings {
+impl core::fmt::Display for CubeStagedAttentionMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,

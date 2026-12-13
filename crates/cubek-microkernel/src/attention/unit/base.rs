@@ -1,3 +1,5 @@
+mod microkernel;
+
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
 };
@@ -5,7 +7,8 @@ use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMic
 use crate::matmul::{MatmulMicrokernel, MatmulOperand, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
-use cubecl::tile::{Levels, Space};
+use cubecl::tile::{Levels, Region, Space, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -17,14 +20,19 @@ use cubek_std::microkernel::{
 /// Its two multiplications are the shared unit microkernel's: the score, `query · keyᵀ`, a block
 /// of its rows by the step's keys contracting the whole head dim, and the value,
 /// `probabilities · value`, a block of its rows by the whole value dim contracting the step's
-/// keys. It asks nothing of the hardware, so it is its settings and those two blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// keys. It asks nothing of the hardware, so it is its rows, its keys a step and those two blocks.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitAttentionMicrokernel {
-    pub settings: UnitAttentionMicrokernelSettings,
+    #[cube(comptime)]
+    seq_q: usize,
+    #[cube(comptime)]
+    seq_kv: usize,
     /// The score's block: rows by a step's keys, the whole head dim deep.
-    pub score: UnitRegistersMatmulMicrokernel,
+    #[cube(comptime)]
+    score: UnitRegistersMatmulMicrokernel,
     /// The value's block: rows by the whole value dim, a step's keys deep.
-    pub value: UnitRegistersMatmulMicrokernel,
+    #[cube(comptime)]
+    value: UnitRegistersMatmulMicrokernel,
 }
 
 /// The query rows a unit owns, and the keys one step of its walk scores.
@@ -56,7 +64,50 @@ impl core::fmt::Display for UnitAttentionMicrokernelSettings {
     }
 }
 
+#[cube]
 impl UnitAttentionMicrokernel {
+    /// One unit's rows of one head: `out = softmax(query · keyᵀ · scale + bias) · value`, summed
+    /// in `EA` over the first `steps` steps of the rows' walk through `S`, and each row's
+    /// logsumexp written where the caller asks for it. Run by one unit alone, which issues no
+    /// barrier.
+    ///
+    /// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`,
+    /// `query`, `key`, `value` and `bias` are windowed to it, the bias read at each score's own
+    /// coordinates.
+    ///
+    /// # Assumptions
+    ///
+    /// - The tiles span this microkernel's [`step_tiling`](Self::step_tiling) on every step, and
+    ///   `steps` is at most the walk's.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every cell of `out`, and of `logsumexp` where it is given, and no other.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention<EA: Float>(
+        &self,
+        rows: &Region,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &Tile,
+        steps: usize,
+        scale: EA,
+    ) {
+        microkernel::unit_attention_microkernel::<EA>(
+            rows, out, logsumexp, query, key, value, bias, steps, scale, self.score, self.value,
+        )
+    }
+}
+
+impl UnitAttentionMicrokernel {
+    /// Query rows a unit owns.
+    pub fn seq_q(&self) -> usize {
+        self.seq_q
+    }
+
     /// The levels inside one unit's rows, which a routine states the rest of the partitioning
     /// around: its [`step_tiling`](Self::step_tiling), walked through all of `S`.
     pub fn tiling(&self) -> Levels {
@@ -68,7 +119,7 @@ impl UnitAttentionMicrokernel {
     /// whole head dim, inside which both multiplications contract their blocks.
     pub fn step_tiling(&self) -> Levels {
         Levels::leaf(&[
-            (Q, self.settings.seq_q.get()),
+            (Q, self.seq_q),
             (G, 1),
             (S, self.seq_kv()),
             (D, self.head_dim()),
@@ -77,15 +128,17 @@ impl UnitAttentionMicrokernel {
         .walk_every(&[D])
     }
 
+    /// Keys one step scores.
+    pub fn seq_kv(&self) -> usize {
+        self.seq_kv
+    }
+}
+
+impl UnitAttentionMicrokernel {
     /// 32-bit registers one unit keeps the softmax's running max and sum of every row in, beside
     /// both multiplications' blocks.
     fn softmax_registers(&self, item: &AttentionWorkItem) -> u32 {
-        (2 * self.settings.seq_q.get() * item.sum.size()).div_ceil(4) as u32
-    }
-
-    /// Keys one step scores.
-    pub fn seq_kv(&self) -> usize {
-        self.settings.seq_kv.get()
+        (2 * self.seq_q * item.sum.size()).div_ceil(4) as u32
     }
 
     /// The head dim a row of the query spans: the score's depth.
@@ -112,7 +165,7 @@ impl UnitAttentionMicrokernel {
 /// Its rows and keys.
 impl core::fmt::Display for UnitAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.settings.fmt(f)
+        write!(f, "rows={} keys={}", self.seq_q, self.seq_kv)
     }
 }
 
@@ -162,7 +215,8 @@ impl Microkernel for UnitAttentionMicrokernel {
         });
         multiplications
             .map(|(score, value)| Self {
-                settings,
+                seq_q: settings.seq_q.get(),
+                seq_kv: settings.seq_kv.get(),
                 score,
                 value,
             })

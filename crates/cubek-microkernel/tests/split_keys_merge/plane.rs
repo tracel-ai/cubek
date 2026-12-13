@@ -1,11 +1,12 @@
 //! The plane split-keys merge alone: one plane a query merges the query's slots.
 
 use crate::launch::split_keys_merge::PlaneMergeLaunch;
+use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
-use cubek_microkernel::split_keys_merge::SlotShape;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestInput, Written};
 
@@ -36,11 +37,12 @@ impl ScopeChecker for PlaneMerge {
             val_dim,
         } = *case;
         let launch = PlaneMergeLaunch {
-            slots: SlotShape {
-                units: self.hw.dispatch_plane_size() as usize,
+            merge: PlaneSplitKeysMergeMicrokernel::new(
+                self.hw.dispatch_plane_size() as usize,
                 val_dim,
-                splits,
-            },
+                NonZeroUsize::new(splits).expect("a query has a slot"),
+                NonZeroUsize::MIN,
+            ),
             queries,
         };
         let slots = HostSlots::new(queries, splits, val_dim);
