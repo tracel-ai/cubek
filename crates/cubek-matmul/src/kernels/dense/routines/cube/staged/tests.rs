@@ -808,7 +808,8 @@ mod base {
     /// loads, are listed where a plane decodes it: on RDNA4 the cube staged routine and the
     /// hypercube both prepare the tall box against an NVFP4 weight at rows and columns no box
     /// divides, the hypercube's cubes staging the weight as the cube staged walk does. RDNA3's
-    /// plane holds each cell twice, so it decodes every code twice: slower, so raced, and listed.
+    /// plane holds each cell twice, so its weights lie block by block: the boxes are listed, and
+    /// dequantize the weight in their fill.
     #[test]
     fn a_packed_rhs_staged_as_stored_is_listed_where_a_plane_decodes_it() {
         use crate::kernels::{

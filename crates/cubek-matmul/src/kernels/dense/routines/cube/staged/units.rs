@@ -259,9 +259,12 @@ impl CubeStagedMatmulRoutine {
     /// count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
     /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)),
     /// then the boxes staged as stored ([`STORED`](Self::STORED)) and, on a device without a
-    /// copy engine whose planes also decode a packed rhs as their fragments load
+    /// copy engine whose planes offer to decode a packed rhs
     /// ([`PlaneFragmentMatmulMicrokernel::decoding_on`]), the widest and tall boxes
-    /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL))
+    /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL)):
+    /// their planes decode a weight laid row by row as each fragment loads, and a box dequantizes
+    /// a weight laid block by block in its fill (a device whose planes decode each code repeated
+    /// lays it so)
     /// and the decoded widest box beside them
     /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once, all with
     /// their cubes in the grid's order. Last, on a device whose units load the 8-bit
