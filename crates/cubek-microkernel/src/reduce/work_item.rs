@@ -81,22 +81,24 @@ impl ReduceWorkItem {
     }
 
     /// The widest line its carrier keeps in a unit's registers on `hw`, where the carrier bounds
-    /// it ([`ReduceCarrier::widest_line_in_register_cells`](crate::reduce::ReduceCarrier::widest_line_in_register_cells)):
-    /// the device's vector registers, as many accumulator values as each holds.
+    /// it: the device's vector registers, in bytes, over the carrier's bytes a lane.
     ///
-    /// # Assumptions
+    /// # Guarantees
     ///
-    /// - A top-k keeps at least one value (`k > 0`).
+    /// - What [`ReduceCarrier::widest_line_in_register_bytes`](crate::reduce::ReduceCarrier::widest_line_in_register_bytes)
+    ///   gives for those bytes and the accumulator's element.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// For a top-k of no value, which breaks the type's Assumption.
     pub fn widest_line(&self, hw: &Hardware) -> Option<usize> {
-        let register_cells =
-            hw.vector_registers(self.accumulator).count() * hw.register_values(self.accumulator);
+        let value_bytes = self.accumulator.size();
+        let register_bytes = hw.vector_registers(self.accumulator).count()
+            * hw.register_values(self.accumulator)
+            * value_bytes;
         self.operation
             .carrier()
-            .widest_line_in_register_cells(register_cells)
+            .widest_line_in_register_bytes(register_bytes, value_bytes)
     }
 
     /// Lanes of a line `width` lanes wide that hold one row's values: all of them along the row,
@@ -154,6 +156,7 @@ mod tests {
     use super::*;
     use crate::reduce::BATCH;
     use cubecl::ir::FloatKind;
+    use cubek_std::devices;
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
@@ -261,6 +264,74 @@ mod tests {
         assert_eq!(
             item(ReduceOperation::ArgMax, REDUCED, false).writes(),
             ReduceWrites::Indices
+        );
+    }
+
+    /// m2_pro reports no register count: sixteen of four f32 values. A top-k's values alone keep
+    /// lines four wide at sixteen slots.
+    #[test]
+    fn a_top_k_of_f32_keeps_lines_four_wide_at_sixteen_slots_on_m2_pro() {
+        let widest =
+            item(ReduceOperation::TopK { k: 16 }, REDUCED, false).widest_line(&devices::m2_pro());
+        assert_eq!(widest, Some(4));
+    }
+
+    #[test]
+    fn an_arg_top_k_of_f32_keeps_lines_two_wide_at_sixteen_slots_on_m2_pro() {
+        let widest = item(ReduceOperation::ArgTopK { k: 16 }, REDUCED, false)
+            .widest_line(&devices::m2_pro());
+        assert_eq!(widest, Some(2));
+    }
+
+    /// strix_halo's sixteen registers hold eight f16 values each: 256 bytes, over 48 a lane for
+    /// eight slots of an f16 and a `u32`.
+    #[test]
+    fn an_arg_top_k_of_f16_counts_its_indices_as_u32_on_strix_halo() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = ReduceWorkItem {
+            input: f16,
+            accumulator: f16,
+            ..item(ReduceOperation::ArgTopK { k: 8 }, REDUCED, false)
+        };
+        assert_eq!(item.widest_line(&devices::strix_halo()), Some(4));
+    }
+
+    #[test]
+    fn along_the_row_every_lane_is_the_rows() {
+        assert_eq!(
+            item(ReduceOperation::Sum, REDUCED, false).row_lanes_at_lane_count(LINE_LANE_COUNT),
+            LINE_LANE_COUNT
+        );
+    }
+
+    #[test]
+    fn across_rows_a_lane_is_its_own_rows() {
+        assert_eq!(
+            item(ReduceOperation::Sum, BATCH, false).row_lanes_at_lane_count(LINE_LANE_COUNT),
+            1
+        );
+    }
+
+    const PARTIAL_COUNT: usize = 4;
+    const LINE_LANE_COUNT: usize = 4;
+
+    /// A line of f32 values a partial, and a line in place of the indices.
+    #[test]
+    fn values_alone_stage_a_line_each_and_one_more() {
+        let line = LINE_LANE_COUNT * size_of::<f32>();
+        assert_eq!(
+            item(ReduceOperation::Sum, REDUCED, false).staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
+            PARTIAL_COUNT * line + line
+        );
+    }
+
+    #[test]
+    fn indexed_values_stage_two_lines_each() {
+        let line = LINE_LANE_COUNT * size_of::<f32>();
+        assert_eq!(
+            item(ReduceOperation::ArgMax, REDUCED, false)
+                .staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
+            2 * PARTIAL_COUNT * line
         );
     }
 }

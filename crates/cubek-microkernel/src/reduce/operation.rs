@@ -45,6 +45,10 @@ pub enum ReadMap {
 }
 
 /// What a reduction accumulates its values into.
+///
+/// # Assumptions
+///
+/// - A top-k keeps at least one value (`k > 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceCarrier {
     /// The values themselves.
@@ -82,17 +86,27 @@ impl ReduceCarrier {
         self.slots() * width * lane
     }
 
-    /// The widest line it keeps in `register_cells` cells of a unit's registers, where it bounds
-    /// the line: a top-k keeps its [`lines`](Self::lines) in every lane, so past the cells they
-    /// spill out of registers and the line narrows, down to one value.
+    /// The widest line it keeps in `register_bytes` bytes of a unit's registers, its values
+    /// `value_bytes` each, where it bounds the line: a top-k keeps its [`bytes`](Self::bytes) in
+    /// every lane, so past the registers they spill and the line narrows, down to one value.
     ///
     /// # Guarantees
     ///
+    /// - A power of two for a top-k, as the line a launch reads is.
     /// - `None` for the carriers of one slot, which keep a line at every width.
-    pub const fn widest_line_in_register_cells(self, register_cells: usize) -> Option<usize> {
+    ///
+    /// # Panics
+    ///
+    /// For a top-k of no value, which breaks the type's Assumption.
+    pub const fn widest_line_in_register_bytes(
+        self,
+        register_bytes: usize,
+        value_bytes: usize,
+    ) -> Option<usize> {
         match self {
             Self::TopK { .. } | Self::TopValues { .. } => {
-                Some(line_count_at_least_one(register_cells / self.lines()))
+                let lines = line_count_at_least_one(register_bytes / self.bytes(1, value_bytes));
+                Some(1 << lines.ilog2())
             }
             Self::Values | Self::Indexed => None,
         }
@@ -491,31 +505,48 @@ mod tests {
     /// No carrier but a top-k's bounds the line.
     #[test]
     fn a_line_is_unbounded_but_for_a_top_k() {
-        const REGISTER_CELLS: usize = 64;
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         assert_eq!(
-            ReduceCarrier::Indexed.widest_line_in_register_cells(REGISTER_CELLS),
+            ReduceCarrier::Indexed.widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             None
         );
     }
 
-    /// A top-k with indices keeps two lines a slot.
+    /// A top-k with indices keeps a `u32` beside each value.
     #[test]
-    fn a_top_k_line_spreads_the_cells_over_its_lines() {
-        const REGISTER_CELLS: usize = 64;
+    fn a_top_k_line_spreads_the_bytes_over_its_values_and_indices() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 2;
         const KEPT_COUNT: usize = 4;
         assert_eq!(
-            ReduceCarrier::TopK { k: KEPT_COUNT }.widest_line_in_register_cells(REGISTER_CELLS),
-            Some(REGISTER_CELLS / (2 * KEPT_COUNT))
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(8)
+        );
+    }
+
+    /// The bytes over the carrier's (here 5) round down to the power of two a line is.
+    #[test]
+    fn a_top_k_line_rounds_down_to_a_power_of_two() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 2;
+        const KEPT_COUNT: usize = 8;
+        assert_eq!(
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(4)
         );
     }
 
     #[test]
-    fn a_top_k_past_the_cells_reads_one_value_a_line() {
-        const REGISTER_CELLS: usize = 64;
+    fn a_top_k_past_the_registers_reads_one_value_a_line() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         const KEPT_COUNT: usize = 65;
         assert_eq!(
             ReduceCarrier::TopValues { k: KEPT_COUNT }
-                .widest_line_in_register_cells(REGISTER_CELLS),
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             Some(1)
         );
     }

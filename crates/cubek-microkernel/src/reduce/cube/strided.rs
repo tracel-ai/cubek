@@ -250,8 +250,6 @@ fn staged_partial<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::reduce::ReduceOperation;
     use crate::reduce::testing::CubeStridedMicrokernelLauncher;
 
     /// The cube's read into a carrier, rows 300 values long along the reduced dimension, four values a
@@ -265,29 +263,5 @@ mod tests {
     mod strided_across_300_long_four_wide {
         use super::*;
         every_operation!(CubeStridedMicrokernelLauncher::new(4), Across, 300, 4);
-    }
-
-    const PARTIAL_COUNT: usize = 4;
-    const LINE_LANE_COUNT: usize = 4;
-
-    /// A line of f32 values a partial, and a line in place of the indices.
-    #[test]
-    fn values_alone_stage_a_line_each_and_one_more() {
-        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let line = LINE_LANE_COUNT * size_of::<f32>();
-        assert_eq!(
-            item.staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
-            PARTIAL_COUNT * line + line
-        );
-    }
-
-    #[test]
-    fn indexed_values_stage_two_lines_each() {
-        let item = ReduceWorkItem::along_f32(ReduceOperation::ArgMax);
-        let line = LINE_LANE_COUNT * size_of::<f32>();
-        assert_eq!(
-            item.staged_bytes(PARTIAL_COUNT, LINE_LANE_COUNT),
-            2 * PARTIAL_COUNT * line
-        );
     }
 }
