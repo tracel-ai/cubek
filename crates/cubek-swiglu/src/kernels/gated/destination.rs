@@ -618,6 +618,7 @@ impl<E: Numeric, N: Size> WritesLines<E> for Unwritten<E, N> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::Nvfp4LayoutSpec;
 
     #[test]
     fn axis_layout_is_plain_when_inner_dimension_absent() {
@@ -664,6 +665,58 @@ mod tests {
                 "{element:?}"
             );
         }
+    }
+
+    /// An NVFP4 output whose buffers hold its layout, its bound stated in `bound_elem`.
+    fn nvfp4_output(bound_elem: ElemType) -> GatedNvfp4Output {
+        let client = cubecl::test_device().client();
+        let layout = Nvfp4LayoutSpec::dense_rows(8, 128);
+        GatedNvfp4Output {
+            out_words: client.empty(layout.min_words().unwrap() * 4),
+            out_words_len: layout.min_words().unwrap(),
+            out_scales: client.empty(layout.min_scale_words().unwrap() * 4),
+            out_scales_len: layout.min_scale_words().unwrap(),
+            out_global_scale: client.empty(4),
+            bound: client.empty(4),
+            bound_elem,
+            layout,
+        }
+    }
+
+    /// The sink output pairs an output with the float its bound is stated in, and the sink's
+    /// launch argument binds the bound at that float.
+    #[test]
+    fn sink_output_binds_the_bound_at_the_float_it_is_stated_in() {
+        for element in [
+            ElemType::Float(FloatKind::F32),
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::BF16),
+        ] {
+            let output = nvfp4_output(element);
+            assert_eq!(output.validate_handles(), Ok(()), "{element:?}");
+            let paired = GatedNvfp4SinkOutput::try_from(output).expect("a bound stated in a float");
+            assert_eq!(Ok(paired.bound), BoundElement::try_from(element));
+            let microkernel = CubeRegionSwigluNvfp4Microkernel::new(element);
+            let GatedSwigluSinkArgArgs::Nvfp4(arg) = nvfp4_sink_arg(paired, microkernel) else {
+                panic!("an NVFP4 sink output builds the NVFP4 sink's argument");
+            };
+            let bound_at = match &arg.bound {
+                BoundScalarArgs::F32(_) => ElemType::Float(FloatKind::F32),
+                BoundScalarArgs::F16(_) => ElemType::Float(FloatKind::F16),
+                BoundScalarArgs::Bf16(_) => ElemType::Float(FloatKind::BF16),
+            };
+            assert_eq!(bound_at, element);
+        }
+    }
+
+    /// The sink output declines a bound stated in any other element as misstated.
+    #[test]
+    fn sink_output_declines_a_bound_in_any_other_element_as_misstated() {
+        let output = nvfp4_output(ElemType::UInt(cubecl::ir::UIntKind::U32));
+        assert_eq!(
+            GatedNvfp4SinkOutput::try_from(output).err(),
+            Some(GATED_NVFP4_BUFFER_MISSTATED)
+        );
     }
 
     #[test]
