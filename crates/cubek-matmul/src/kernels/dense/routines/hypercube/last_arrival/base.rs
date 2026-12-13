@@ -757,6 +757,28 @@ mod tests {
         }
     }
 
+    /// On a device lacking every feature it reads (planes, stores reaching other cubes, atomics), it
+    /// declines with the reason its microkernel names.
+    #[test]
+    fn declines_lacking_every_feature() {
+        let problem = MatmulRoutineProblem::dense(64, 64, 512, F16);
+        let lacking = devices::lacking_every_feature(offering(devices::strix_halo()));
+        let declined = HypercubeLastArrivalMatmulRoutine::prepare(
+            &lacking,
+            &problem,
+            &HypercubeLastArrivalMatmulRoutineSettings::DEFAULT,
+        );
+        assert!(
+            matches!(
+                declined,
+                Err(Decline::Unserved {
+                    why: HypercubeStagedMatmulMicrokernel::DECLINE
+                })
+            ),
+            "{declined:?}"
+        );
+    }
+
     /// Where one cube's stores do not reach another within a launch, which is how its cubes meet,
     /// it declines with the reason its microkernel names; where the device does not say how many
     /// workers it has, with its own.

@@ -13,6 +13,14 @@ pub struct MatmulPlaneLayout {
 
 impl MatmulPlaneLayout {
     /// `along_m × along_n` planes.
+    ///
+    /// # Assumptions
+    ///
+    /// - `along_m` and `along_n` are each at least one.
+    ///
+    /// # Panics
+    ///
+    /// Where `along_m` or `along_n` is zero.
     pub const fn new(along_m: usize, along_n: usize) -> Self {
         Self {
             along_m: NonZeroUsize::new(along_m).expect("a layout holds at least one plane along m"),

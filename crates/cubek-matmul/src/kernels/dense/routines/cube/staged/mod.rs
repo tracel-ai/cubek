@@ -2,7 +2,7 @@
 //! ([`CubeStagedMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel)). The
 //! engine that fills the stages is the launch's to decide, never a routine's: the TMA engine where
 //! it lands every stage, else the one the tile picks. One routine a structure around the stages
-//! — planes set aside to fill them, a plane group MMA, a box the TMA engine stores — each
+//! (planes set aside to fill them, a plane group MMA, a box the TMA engine stores), each
 //! refusing a problem its engines cannot serve; what they share is in `base`.
 
 mod base;

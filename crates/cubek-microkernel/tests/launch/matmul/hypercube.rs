@@ -220,6 +220,15 @@ impl HypercubeStagedLaunch {
 
 /// Every cube walking its run of the box's stages, handing its sum on through the box's last
 /// arrival.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`.
+/// - `rhs`: float tile tensor bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning` at vector width `VO`, written once by each
+///   box's last arrival; must not alias `lhs`, `rhs` or `slots`.
+/// - `slots`: tile tensor of `EA` holding one part of each box for each cube sharing it.
+/// - `arrivals`: one zeroed counter for each box, which every cube sharing it adds one to.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"

@@ -32,6 +32,22 @@ fn problem_named(name: &str) -> ConvProblem {
     ConvProblem::from(&conv2d_named(name))
 }
 
+/// On a device lacking every feature it reads (planes, stores reaching other cubes, atomics), every
+/// setting it lists on the device that has them prepares or declines as unsupported.
+#[test]
+fn every_setting_prepares_or_declines_lacking_every_feature() {
+    let lacking = devices::lacking_every_feature(nvidia());
+    let problem = ConvProblem::from(&dense());
+    for settings in CubeStagedConvRoutine::settings(&nvidia()) {
+        let problem = flattened(&problem, &settings);
+        let prepared = CubeStagedConvRoutine::prepare(&lacking, &problem, &settings);
+        assert!(
+            matches!(prepared, Ok(_) | Err(Decline::Unserved { .. })),
+            "{settings}: {prepared:?}"
+        );
+    }
+}
+
 /// A few channels make a step of taps beside the channels, which both instructions serve.
 #[test]
 fn a_step_of_taps_is_served_by_either_instruction() {

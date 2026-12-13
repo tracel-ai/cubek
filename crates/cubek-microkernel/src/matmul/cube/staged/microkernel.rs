@@ -679,3 +679,88 @@ impl PlanesSum {
         opened.close();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+    use crate::matmul::{
+        MatmulBlocks, MatmulDestination, MatmulDimensions, MatmulLayout, MatmulReading, MatmulRows,
+        MatmulWorkItem,
+    };
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order;
+    use cubek_std::matmul_dimensions::{K, KI};
+    use cubek_std::microkernel::{Microkernel, OperandSource};
+
+    /// The walk contracts the dimension its planes contract, the one the host sizes its stages
+    /// by: `K` over a plain product, `KI` inside the blocks of a block-split one.
+    #[test]
+    fn the_walk_contracts_what_its_planes_contract() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let plain = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let packings = MatmulOperands {
+            rhs: Some(Packing {
+                operand: Operand::packed(K, 8, K, cubek_std::NVFP4_BLOCK, 4),
+                scheme: tile_order::nvfp4_scheme(),
+            }),
+            ..MatmulOperands::all(None)
+        };
+        let in_blocks = MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs: f16,
+                rhs: ElemType::Float(FloatKind::E2M1),
+                out: f16,
+            },
+            blocks: Some(MatmulBlocks {
+                packings,
+                m: 512,
+                n: 4096,
+                k: 4096,
+            }),
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            ..plain
+        };
+        let room = RingRoom {
+            stage_bytes: 0,
+            budget_bytes: 0,
+        };
+        for (item, contracted) in [(plain, K), (in_blocks, KI)] {
+            let cube = CubeStagedMatmulMicrokernel::best(
+                &hw,
+                &item,
+                &CubeStagedMatmulMicrokernelSettings::DEFAULT,
+            )
+            .expect("the device offers the default cube");
+            let walk = CubeStagedMatmulResolved::new(&cube, room);
+            assert_eq!(walk.contracted(), contracted);
+        }
+    }
+}

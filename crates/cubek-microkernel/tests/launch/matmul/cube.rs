@@ -117,6 +117,12 @@ impl MatmulLaunch for CubeShuffleLaunch {
 }
 
 /// The one cube's planes taking `K` in turns and meeting in one accumulator.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`, every row held whole.
+/// - `rhs`: float tile tensor laid in columns, bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -252,6 +258,12 @@ impl MatmulLaunch for CubeStagedLaunch {
 }
 
 /// The one cube walking its box's `K` a stage at a time.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`.
+/// - `rhs`: float tile tensor bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"

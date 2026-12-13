@@ -230,7 +230,7 @@ where
 
 impl CubeStagedMatmulRoutine {
     /// The region of a product of `inputs` on `hw` read as stored ([`BaseRegion`]): the least box
-    /// every load of both inputs fills whole — a row of the TMA engine's box, a word of scales —
+    /// every load of both inputs fills whole (a row of the TMA engine's box, a word of scales)
     /// under the device's largest block-scaled instruction over them. `None` on a device that
     /// offers none. An input in rows and one in [tile order](cubek_std::layout::tile_order) step
     /// alike, and a load on such a device stores in this step.

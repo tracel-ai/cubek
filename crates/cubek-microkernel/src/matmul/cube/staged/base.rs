@@ -221,6 +221,14 @@ impl CubeStagedMatmulMicrokernel {
     /// fill decodes them into the stages
     /// ([`MatmulWorkItem::decoded`]); read as stored where it stages them as they lie
     /// ([`MatmulWorkItem::as_stored`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `item` is an item it was listed for ([`candidates`](Microkernel::candidates)).
+    ///
+    /// # Panics
+    ///
+    /// Where `item` holds packed inputs it stages as they lie that cannot be read as stored.
     pub fn contracted(&self, item: &MatmulWorkItem) -> MatmulWorkItem {
         match (item.blocks, self.decoded()) {
             (None, None) => *item,
@@ -259,6 +267,14 @@ impl CubeStagedMatmulMicrokernel {
     /// The box one step of its walk through `K` stages, in the space `cube_space` its cube covers:
     /// the first level of its [`tiling_in`](Self::tiling_in) the box's roles that walks `K` (its
     /// blocks, in a block-split space), cut from that space.
+    ///
+    /// # Assumptions
+    ///
+    /// - `cube_space` is stated over the dimensions its planes contract.
+    ///
+    /// # Panics
+    ///
+    /// Where no level of its tiling walks the contraction of `cube_space`.
     pub fn stage(&self, cube_space: &MatmulCubeSpace) -> MatmulStage {
         let walked = cube_space.dimensions_kind.walked();
         let mut enclosing = cube_space.space.clone();
@@ -341,11 +357,11 @@ impl CubeStagedMatmulMicrokernel {
     /// land on their own.
     ///
     /// Whether this problem's edge cuts a tile short reads the exact `m`, which a tune key
-    /// anchors, and an output's layout is not in the key: the problem a candidate is ranked on and the
-    /// one it launches on can differ on these alone, and what the tuner ranked has to be what launches. So what resolving decides beyond
-    /// the bounce itself reads the window wherever its fragments *can* bounce: the shared memory
-    /// it holds charges that window, and planes set aside to fill a stage are refused wherever a
-    /// fragment can bounce.
+    /// anchors, and an output's layout is not in the key: the problem a candidate is ranked on
+    /// and the one it launches on can differ on these alone, and what the tuner ranked has to be
+    /// what launches. So what resolving decides beyond the bounce itself reads the window
+    /// wherever its fragments *can* bounce: the shared memory it holds charges that window, and
+    /// planes set aside to fill a stage are refused wherever a fragment can bounce.
     ///
     /// # Assumptions
     ///
@@ -2008,6 +2024,52 @@ mod tests {
             without.microkernel.room.unwrap().budget_bytes
                 - with_bytes.microkernel.room.unwrap().budget_bytes,
             STAGE_ALIGNMENT_BYTES
+        );
+    }
+
+    /// A cube whose planes merge along `K` resolves to no box the TMA engine stores: its kernel
+    /// stores such a box by its fragments, so resolving declines it rather than the kernel.
+    #[test]
+    fn resolving_declines_planes_merging_along_k_into_a_box_the_engine_stores() {
+        let hw = offering_f16();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: ElemType::Float(FloatKind::F32),
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let cube = CubeStagedMatmulMicrokernel::candidates(
+            &hw,
+            &item,
+            &CubeStagedMatmulMicrokernelSettings::SPLIT_ALONG_K,
+        )
+        .next()
+        .expect("offering_f16 offers a cube split along K")
+        .with_store(CubeStagedStore::Tma);
+        assert!(matches!(cube.drain(), CubeStagedDrain::Merged { .. }));
+        let cube_space = MatmulCubeSpace {
+            space: Space::new(&[(M, 64), (N, 64), (K, 128)]),
+            leaf: Space::new(&[(M, 16), (N, 16), (K, 16)]),
+            overhangs_output: false,
+            batched: false,
+            dimensions_kind: crate::matmul::MatmulDimensionsKind::Plain,
+        };
+        let resolved = cube.resolve(
+            &hw,
+            &item,
+            item.packings(),
+            &cube_space,
+            CubeStagedNeighbours::NONE,
+        );
+        assert_eq!(
+            resolved.unwrap_err(),
+            Decline::from(CubeStagedBoxDecline::SplitAlongK)
         );
     }
 

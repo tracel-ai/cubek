@@ -697,9 +697,24 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
 mod tests {
     use super::*;
     use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading, MatmulRows};
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::ir::{ElemType, FloatKind, IntKind};
     use cubek_std::devices;
     use cubek_std::microkernel::OperandSource;
+
+    /// The planes meet by atomics only where the device adds the sum's own element atomically in
+    /// shared memory: an `i32` sum on a device that adds only `f32` there meets in slots.
+    #[test]
+    fn the_planes_meet_by_atomics_only_where_the_sum_adds_atomically() {
+        let hw = devices::h100();
+        assert_eq!(
+            CubeMeet::of(&hw, ElemType::Float(FloatKind::F32)),
+            CubeMeet::Atomic
+        );
+        assert_eq!(
+            CubeMeet::of(&hw, ElemType::Int(IntKind::I32)),
+            CubeMeet::InSlots
+        );
+    }
 
     /// The tensor-core plane's packed settings are listed only where the device offers its
     /// decoding instruction: elsewhere they would only be tried and declined.

@@ -150,6 +150,41 @@ mod base {
         settings
     }
 
+    /// On a device lacking every feature they read (planes, stores reaching other cubes, atomics),
+    /// the cube staged routines prepare or decline as unsupported at every setting they list on
+    /// the device that has them, never failing otherwise.
+    #[test]
+    fn every_routine_prepares_or_declines_lacking_every_feature() {
+        let full = offering(devices::h100());
+        let lacking = devices::lacking_every_feature(full.clone());
+        let mut prepared = prepared_by::<CubeStagedMatmulRoutine>(
+            &lacking,
+            &problem(),
+            CubeStagedMatmulRoutine::settings(&full),
+        );
+        prepared.extend(prepared_by::<CubeStagedFillerMatmulRoutine>(
+            &lacking,
+            &problem(),
+            CubeStagedFillerMatmulRoutine::settings(&full),
+        ));
+        prepared.extend(prepared_by::<CubeStagedTmaStoredMatmulRoutine>(
+            &lacking,
+            &problem(),
+            CubeStagedTmaStoredMatmulRoutine::settings(&full),
+        ));
+        prepared.extend(prepared_by::<CubeStagedWgmmaMatmulRoutine>(
+            &lacking,
+            &problem(),
+            CubeStagedWgmmaMatmulRoutine::settings(&full),
+        ));
+        for (name, prepared) in prepared {
+            assert!(
+                matches!(prepared, Ok(_) | Err(Decline::Unserved { .. })),
+                "{name}: {prepared:?}"
+            );
+        }
+    }
+
     /// Every setting prepares on a row and a col rhs, padded stages and all, but a ring whose
     /// stages the device's shared memory cannot hold; the default always prepares. Each walks the
     /// stage its placement states.

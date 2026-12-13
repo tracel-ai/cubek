@@ -460,6 +460,23 @@ mod tests {
         MatmulRoutineProblem::dense(m, 2048, k, F16).laid(MatmulOperand::Rhs, rhs_layout)
     }
 
+    /// On a device lacking every feature it reads (planes, stores reaching other cubes, atomics),
+    /// every setting it lists on the device that has them declines as unsupported: its planes
+    /// meet in shared memory, which needs a plane width the device commits to.
+    #[test]
+    fn every_setting_declines_lacking_every_feature() {
+        let full = devices::strix_halo();
+        let lacking = devices::lacking_every_feature(full.clone());
+        let problem = projection(1, PROJECTION_KS[0], MatmulLayout::Col);
+        for settings in CubeShuffleMatmulRoutine::settings(&full) {
+            let declined = CubeShuffleMatmulRoutine::prepare(&lacking, &problem, &settings);
+            assert!(
+                matches!(declined, Err(Decline::Unserved { .. })),
+                "{settings}: {declined:?}"
+            );
+        }
+    }
+
     /// The default leads the list and no setting is listed twice.
     #[test]
     fn the_default_leads_and_no_setting_repeats() {
