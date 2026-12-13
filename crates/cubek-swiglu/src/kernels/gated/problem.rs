@@ -65,7 +65,7 @@ fn nvfp4_demand(
     extra_weight: usize,
     out_elem_bytes: usize,
 ) -> Work {
-    let out_bytes = Nvfp4Packing::nvfp4().stored_bytes_of_values(elements);
+    let out_bytes = Nvfp4Packing::nvfp4().stored_bytes_of_value_count(elements);
     let plain_out_bytes = elements * out_elem_bytes;
     Work {
         compute_ops: roles * one_role.compute_ops

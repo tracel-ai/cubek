@@ -262,7 +262,7 @@ impl CubeStagedGatedProductRoutine {
         }
         let n_half = problem.product.n;
         let packing = Nvfp4Packing::nvfp4();
-        if n_half == 0 || !n_half.is_multiple_of(packing.group_value_count) {
+        if n_half == 0 || !n_half.is_multiple_of(packing.group_value_count()) {
             return Err(GATED_NVFP4_LAYOUT_UNSERVED);
         }
         let Some((tile_k, tile_rows)) = tile else {
@@ -285,11 +285,11 @@ impl CubeStagedGatedProductRoutine {
             return Ok(());
         }
         let packing = Nvfp4Packing::nvfp4();
-        if !box_n_role.is_multiple_of(packing.group_value_count) {
+        if !box_n_role.is_multiple_of(packing.group_value_count()) {
             return Err(GATED_NVFP4_BOX_N_UNALIGNED);
         }
         let plane_width = grid.planes().width;
-        let group_lanes = packing.group_lane_count;
+        let group_lanes = packing.group_lane_count();
         if plane_width < group_lanes || !plane_width.is_multiple_of(group_lanes) {
             return Err(GATED_NVFP4_PLANE_WIDTH_UNALIGNED);
         }
@@ -438,7 +438,7 @@ fn half_sink_operand(
 
 fn output_run_bytes(sink: GatedSink, columns: usize, out_elem: ElemType) -> usize {
     match sink.is_nvfp4() {
-        true => Nvfp4Packing::nvfp4().stored_bytes_of_values(columns),
+        true => Nvfp4Packing::nvfp4().stored_bytes_of_value_count(columns),
         false => columns * out_elem.size(),
     }
 }

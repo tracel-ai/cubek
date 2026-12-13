@@ -35,47 +35,83 @@ const NVFP4: QuantScheme = QuantScheme {
 
 /// What the NVFP4 scheme fixes for a cube that gates a Region into it
 /// ([`CubeRegionSwigluNvfp4Microkernel`](super::CubeRegionSwigluNvfp4Microkernel)), each lane
-/// quantizing one `u32` word of a row's values: the largest value and block scale, the bits and
-/// the words its values and block scales take, and the lanes that hold a block and a group, the
-/// values one word of block scales covers.
+/// quantizing one `u32` word of a row's values: the largest value and block scale, the bits a
+/// block scale takes, the bytes a row's values store, the values one word of block scales covers
+/// (a group), and the lanes that quantize a block and a group.
+///
+/// # Guarantees
+///
+/// - A block spans two lanes, and its partner-lane mask is the one exchange between them.
+/// - A word of block scales holds four, so a group spans four blocks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Nvfp4Packing {
-    /// The largest magnitude a value holds.
-    pub largest_value: f32,
-    /// The largest block scale under the scale over the whole tensor.
-    pub largest_block_scale: f32,
-    /// Bits one value takes.
-    pub value_bits: usize,
-    /// Bits one block scale takes.
-    pub scale_bits: usize,
-    /// Values of a row one block scale covers.
-    pub block_value_count: usize,
-    /// Values one `u32` word packs.
-    pub word_value_count: usize,
-    /// Block scales one `u32` word packs.
-    pub word_scale_count: usize,
-    /// Values of a row one word of block scales covers: a group.
-    pub group_value_count: usize,
-    /// Lanes that quantize one group.
-    pub group_lane_count: usize,
-    /// Lanes that quantize one block, which meet to take its largest magnitude.
-    pub block_lane_count: usize,
-    /// The mask a lane's lane index is exchanged under to meet the other lane of its block.
-    pub block_partner_lane_mask: usize,
+    largest_value: f32,
+    largest_block_scale: f32,
+    value_bits: usize,
+    scale_bits: usize,
+    block_value_count: usize,
+    group_value_count: usize,
+    group_lane_count: usize,
+    block_lane_count: usize,
+    block_partner_lane_mask: usize,
 }
 
 impl Nvfp4Packing {
     /// The packing of [`QuantScheme::nvfp4`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Allocates nothing: it reads the scheme written out, where building
+    ///   [`QuantScheme::nvfp4`] collects its block size.
     pub fn nvfp4() -> Self {
         Self::from_scheme(&NVFP4)
     }
 
-    /// Bytes `value_count` values of a row take packed, with the block scales of their whole
-    /// blocks.
-    pub fn stored_bytes_of_values(&self, value_count: usize) -> usize {
-        let byte_bits = u8::BITS as usize;
-        value_count / (byte_bits / self.value_bits)
-            + value_count / self.block_value_count * (self.scale_bits / byte_bits)
+    /// The largest magnitude a value holds.
+    pub fn largest_value(&self) -> f32 {
+        self.largest_value
+    }
+
+    /// The largest block scale under the scale over the whole tensor.
+    pub fn largest_block_scale(&self) -> f32 {
+        self.largest_block_scale
+    }
+
+    /// Bits one block scale takes.
+    pub fn scale_bits(&self) -> usize {
+        self.scale_bits
+    }
+
+    /// Values of a row one word of block scales covers: a group.
+    pub fn group_value_count(&self) -> usize {
+        self.group_value_count
+    }
+
+    /// Lanes that quantize one group.
+    pub fn group_lane_count(&self) -> usize {
+        self.group_lane_count
+    }
+
+    /// Lanes that quantize one block, which meet to take its largest magnitude.
+    pub fn block_lane_count(&self) -> usize {
+        self.block_lane_count
+    }
+
+    /// The mask a lane's index is exchanged under to meet the other lane of its block.
+    pub fn block_partner_lane_mask(&self) -> usize {
+        self.block_partner_lane_mask
+    }
+
+    /// Bytes `value_count` values of a row take packed, with the block scales of their blocks.
+    /// Both counts floor: values short of a whole byte add no byte, and values short of a whole
+    /// block add no block scale.
+    pub fn stored_bytes_of_value_count(&self, value_count: usize) -> usize {
+        packed_bytes(
+            value_count,
+            self.value_bits,
+            self.block_value_count,
+            self.scale_bits,
+        )
     }
 }
 
@@ -99,8 +135,6 @@ impl Nvfp4Packing {
             value_bits: value.size_bits(),
             scale_bits: scale.size_bits(),
             block_value_count,
-            word_value_count,
-            word_scale_count,
             group_value_count,
             group_lane_count: group_value_count / word_value_count,
             block_lane_count,
@@ -109,34 +143,49 @@ impl Nvfp4Packing {
     }
 }
 
+/// Bytes `value_count` values of `value_bits` bits take packed whole bytes at a time, with a block
+/// scale of `scale_bits` bits for each whole block of `block_value_count` values; `value_bits`
+/// divides a byte and `scale_bits` is a whole number of bytes.
+fn packed_bytes(
+    value_count: usize,
+    value_bits: usize,
+    block_value_count: usize,
+    scale_bits: usize,
+) -> usize {
+    let byte_bits = u8::BITS as usize;
+    value_count / (byte_bits / value_bits)
+        + value_count / block_value_count * (scale_bits / byte_bits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubek_std::layout::tile_order;
 
     #[test]
     fn the_scheme_written_out_is_nvfp4() {
         assert_eq!(NVFP4, QuantScheme::nvfp4());
     }
 
-    /// The values the microkernel and the gated product's admission were written with.
+    /// The values the microkernel and the gated product's admission were written with, which hold
+    /// the packing's Guarantees: a block of two lanes met under the mask `1`, and a group of four
+    /// blocks.
     #[test]
     fn nvfp4_packing_keeps_the_values_it_was_written_with() {
         let packing = Nvfp4Packing::nvfp4();
-        assert_eq!(packing.largest_value, 6.0f32);
-        assert_eq!(packing.largest_block_scale, 448.0f32);
+        assert_eq!(packing.largest_value(), 6.0f32);
+        assert_eq!(packing.largest_block_scale(), 448.0f32);
         assert_eq!(
-            packing.largest_value * packing.largest_block_scale,
+            packing.largest_value() * packing.largest_block_scale(),
             2688.0f32
         );
         assert_eq!(packing.value_bits, 4usize);
-        assert_eq!(packing.scale_bits, 8usize);
+        assert_eq!(packing.scale_bits(), 8usize);
         assert_eq!(packing.block_value_count, 16usize);
-        assert_eq!(packing.word_value_count, 8usize);
-        assert_eq!(packing.word_scale_count, 4usize);
-        assert_eq!(packing.group_value_count, 64usize);
-        assert_eq!(packing.group_lane_count, 8usize);
-        assert_eq!(packing.block_lane_count, 2usize);
-        assert_eq!(packing.block_partner_lane_mask, 1usize);
+        assert_eq!(packing.group_value_count(), 64usize);
+        assert_eq!(packing.group_lane_count(), 8usize);
+        assert_eq!(packing.block_lane_count(), 2usize);
+        assert_eq!(packing.block_partner_lane_mask(), 1usize);
     }
 
     /// Half a byte a value and a byte a whole block, as the gated product counted them.
@@ -151,10 +200,22 @@ mod tests {
         ];
         for value_count in (0..=4096).chain(large) {
             assert_eq!(
-                packing.stored_bytes_of_values(value_count),
+                packing.stored_bytes_of_value_count(value_count),
                 value_count / 2 + value_count / 16,
                 "{value_count} values"
             );
         }
+    }
+
+    /// The tile order the NVFP4 output is laid out in agrees on the values a block scale covers
+    /// and on those a word of block scales covers.
+    #[test]
+    fn the_tile_order_agrees_on_the_block_and_the_scale_word() {
+        let packing = Nvfp4Packing::nvfp4();
+        assert_eq!(cubek_std::NVFP4_BLOCK, packing.block_value_count);
+        assert_eq!(
+            tile_order::NVFP4_SCALE_WORD_SPAN,
+            packing.group_value_count()
+        );
     }
 }
