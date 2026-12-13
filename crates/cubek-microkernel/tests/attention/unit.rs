@@ -7,13 +7,17 @@ use cubek_microkernel::attention::unit::{
     UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionSettings, DIMS};
 
 impl AttentionSettings for UnitAttentionMicrokernelSettings {
-    type Microkernel = UnitAttentionMicrokernel;
     type Launch = UnitAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        UnitAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,

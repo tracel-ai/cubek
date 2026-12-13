@@ -11,13 +11,17 @@ use cubek_microkernel::attention::cube::{
     CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionSettings, DIMS};
 
 impl AttentionSettings for CubeStagedAttentionMicrokernelSettings {
-    type Microkernel = CubeStagedAttentionMicrokernel;
     type Launch = CubeStagedAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        CubeStagedAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,
@@ -31,8 +35,11 @@ impl AttentionSettings for CubeStagedAttentionMicrokernelSettings {
 }
 
 impl AttentionSettings for CubeUnstagedAttentionMicrokernelSettings {
-    type Microkernel = CubeUnstagedAttentionMicrokernel;
     type Launch = CubeUnstagedAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        CubeUnstagedAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,
