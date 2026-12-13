@@ -1,5 +1,6 @@
 mod base;
 mod microkernel;
+mod plan;
 mod settings;
 
 pub use base::{PlaneShuffleBlocks, PlaneShuffleMatmulMicrokernel};

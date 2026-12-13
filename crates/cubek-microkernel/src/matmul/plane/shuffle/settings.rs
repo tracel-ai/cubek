@@ -34,6 +34,22 @@ pub struct PlaneShuffleMatmulMicrokernelSettings {
 }
 
 impl PlaneShuffleMatmulMicrokernelSettings {
+    /// The default, then one dimension off it at a time, then the blocks a star never reaches: deep
+    /// reads by units that own their columns, the row rhs's wide blocks, and the default at two
+    /// rows a unit. Sixteen columns is the accumulator's bound, not the device's: at eight rows a
+    /// wider block outgrows a unit's registers and spills, unless units split the rows.
+    pub const RACED: [Self; 9] = [
+        Self::DEFAULT,
+        Self::ONE_READ,
+        Self::TWO_COLUMNS,
+        Self::ONE_TRANSACTION,
+        Self::EIGHT_READS_ONE_TRANSACTION,
+        Self::ONE_READ_ONE_TRANSACTION,
+        Self::TWO_ROW_VECTORS,
+        Self::FOUR_ROW_VECTORS,
+        Self::TWO_ROWS_A_UNIT,
+    ];
+
     /// One column four reads deep, read by the whole plane: enough loads in flight a unit to
     /// cover a read's latency.
     pub const DEFAULT: Self = Self {
