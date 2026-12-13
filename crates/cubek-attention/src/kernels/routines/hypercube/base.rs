@@ -13,7 +13,7 @@ pub enum HypercubeMerge {
     /// do. Needs a device where one cube's stores reach another within a launch.
     LastArrival,
     /// By a second launch, the split-keys merge
-    /// ([`PlaneSplitKeysMergeRoutine`](crate::kernels::PlaneSplitKeysMergeRoutine)), one plane a
+    /// ([`PlaneSplitKeysMergeAttentionRoutine`](crate::kernels::PlaneSplitKeysMergeAttentionRoutine)), one plane a
     /// query of a head: every query is merged at once, and no cube counts itself in anywhere. The
     /// routine leaves its partials, and the prepared launches run the merge after it.
     SecondLaunch,

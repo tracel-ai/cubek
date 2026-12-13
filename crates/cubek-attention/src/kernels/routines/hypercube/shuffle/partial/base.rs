@@ -6,11 +6,11 @@ use crate::kernels::{
     AttentionRoutineProblem, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
     HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding, PartialAttentionRoutine,
+    PlaneSplitKeysMergeAttentionProblem,
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{StageStorage, TileTensorLaunch};
 use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::routine::Grid;
 
 /// The hypercube shuffle stopped at its partials: every cube leaves its run's partial in its slot,
@@ -31,11 +31,15 @@ impl HypercubeShuffleMerge for HypercubePartialShuffle {
 impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeShufflePartialAttentionRoutine
 {
-    fn merge_shape(
+    fn merge_problem(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> HypercubeMergeShape {
-        Self::slots_shape(problem, blueprint)
+    ) -> PlaneSplitKeysMergeAttentionProblem {
+        PlaneSplitKeysMergeAttentionProblem::of_partials(
+            problem,
+            Self::slots_shape(problem, blueprint).slots.splits,
+            Self::slot_width(blueprint),
+        )
     }
 
     /// The query's: the plane shuffle lines every operand alike.

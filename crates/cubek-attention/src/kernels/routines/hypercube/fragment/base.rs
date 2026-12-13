@@ -3,7 +3,8 @@ use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
     AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, QueryLayout, QueryOrder,
+    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
+    QueryLayout, QueryOrder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
@@ -167,14 +168,14 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
 impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
-    fn merge_shape(
+    fn merge_problem(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> HypercubeMergeShape {
-        blueprint.microkernel.merge_shape(
-            &problem.work_item(),
-            blueprint.partitioning.cubes_along_keys(),
-            HypercubeMerge::SecondLaunch.seq_q(&blueprint.microkernel),
+    ) -> PlaneSplitKeysMergeAttentionProblem {
+        PlaneSplitKeysMergeAttentionProblem::of_partials(
+            problem,
+            Self::slots_shape(problem, blueprint).slots.splits,
+            Self::slot_width(blueprint),
         )
     }
 
@@ -195,7 +196,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     ) -> AttentionWorkspaceSlots {
         HypercubeMerge::SecondLaunch.slots(
             problem,
-            Self::merge_shape(problem, blueprint).slots.splits,
+            Self::slots_shape(problem, blueprint).slots.splits,
             blueprint.microkernel.cube.seq_q(),
         )
     }
@@ -205,7 +206,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
     ) -> Result<AttentionPartialSlots, Decline> {
-        binder.partials(Self::merge_shape(problem, blueprint).slots.splits)
+        binder.partials(Self::slots_shape(problem, blueprint).slots.splits)
     }
 
     /// Every plane leaving its partial in its slot.
@@ -220,7 +221,7 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         let [slot_out, slot_max, slot_sum] = args.kept.to_args();
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
-        let shape = Self::merge_shape(problem, &blueprint);
+        let shape = Self::slots_shape(problem, &blueprint);
         let microkernel = blueprint.microkernel;
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -259,5 +260,20 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
                 [sum, staged, probabilities],
             );
         })
+    }
+}
+
+impl HypercubeFragmentPartialAttentionRoutine {
+    /// How the slots `blueprint` leaves for `problem` lie: a slot for each cube sharing a box, a
+    /// query a merging plane.
+    fn slots_shape(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
+    ) -> HypercubeMergeShape {
+        blueprint.microkernel.merge_shape(
+            &problem.work_item(),
+            blueprint.partitioning.cubes_along_keys(),
+            HypercubeMerge::SecondLaunch.seq_q(&blueprint.microkernel),
+        )
     }
 }

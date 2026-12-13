@@ -4,10 +4,10 @@
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionPartialSlots, AttentionRoutineProblem,
     AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceSlots,
+    PlaneSplitKeysMergeAttentionProblem,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
 use cubek_std::routine::{Grid, Routine};
 
 /// A routine around microkernel `M`, laying out shared memory as `SM`: it prepares an
@@ -76,11 +76,12 @@ pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
 pub trait PartialAttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     AttentionRoutine<M, SM, Kept = AttentionPartialSlots>
 {
-    /// How the slots `blueprint` leaves for `problem` lie, as the merge reads them.
-    fn merge_shape(
+    /// The merge of the slots `blueprint` leaves for `problem`, as the split-keys merge reads
+    /// them.
+    fn merge_problem(
         problem: &AttentionRoutineProblem,
         blueprint: &AttentionBlueprint<M, SM>,
-    ) -> HypercubeMergeShape;
+    ) -> PlaneSplitKeysMergeAttentionProblem;
 
     /// The width of the lines the slots' outputs are stored at.
     fn slot_width(blueprint: &AttentionBlueprint<M, SM>) -> usize;

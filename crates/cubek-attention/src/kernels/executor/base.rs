@@ -9,8 +9,9 @@ use crate::kernels::{
     CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
-    PartialAttentionRoutine, PlaneSplitKeysMergeRoutine, PreparedQueryRead, PreparedSplitKeys,
-    UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
+    PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead,
+    PreparedSplitKeys, UnitAttentionRoutine, UnitConvertQueryAttentionProblem,
+    UnitConvertQueryAttentionRoutine,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
@@ -427,12 +428,12 @@ impl AttentionExecutor {
                 )
             }
             AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
-                Self::estimate_split::<HypercubeShufflePartialAttentionRoutine>(
+                Self::estimate_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
                     problem, query, split,
                 )
             }
             AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
-                Self::estimate_split::<HypercubeFragmentPartialAttentionRoutine>(
+                Self::estimate_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
                     problem, query, split,
                 )
             }
@@ -592,11 +593,9 @@ impl AttentionExecutor {
         M: AttentionMicrokernel,
     {
         let partial = R::prepare(hw, problem, settings)?;
-        let merge = PlaneSplitKeysMergeRoutine.prepare(
+        let merge = PlaneSplitKeysMergeAttentionRoutine::prepare_first_served(
             hw,
-            problem,
-            R::merge_shape(problem, &partial.0),
-            R::slot_width(&partial.0),
+            &R::merge_problem(problem, &partial.0),
         )?;
         let (query, required) = Self::kept::<R, M, SM>(hw, problem, &partial.0)?;
         let split = PreparedSplitKeys { partial, merge };
@@ -653,7 +652,12 @@ impl AttentionExecutor {
     {
         let (blueprint, grid) = split.partial.clone();
         let slots = R::carve(binder, tensors.problem(), &blueprint)?;
-        let merge = PlaneSplitKeysMergeRoutine.bind(tensors, &slots, split.merge.clone());
+        let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
+            tensors,
+            &slots,
+            &R::merge_problem(tensors.problem(), &blueprint),
+            split.merge.clone(),
+        );
         let (converted, convert) = binder.query_arg(query)?;
         let partial = R::bind(
             tensors,
@@ -681,7 +685,7 @@ impl AttentionExecutor {
         estimate
     }
 
-    /// The estimate of routine `R`'s one launch for `problem`.
+    /// The estimate of routine `R`'s one launch for `problem`, after `query`, the conversion's.
     fn estimate_one<R: Routine<Problem = AttentionRoutineProblem>>(
         problem: &AttentionRoutineProblem,
         query: Option<KernelEstimate>,
@@ -694,16 +698,25 @@ impl AttentionExecutor {
         }
     }
 
-    /// The estimate of partial routine `R`'s launch for `problem`, and the merge's after it.
-    fn estimate_split<R: Routine<Problem = AttentionRoutineProblem>>(
+    /// The estimate of partial routine `R`'s launch for `problem` after `query`, the conversion's,
+    /// and the merge's after it.
+    fn estimate_split<R, M, SM>(
         problem: &AttentionRoutineProblem,
         query: Option<KernelEstimate>,
-        split: &PreparedSplitKeys<R::Blueprint>,
-    ) -> AttentionEstimate {
+        split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
+    ) -> AttentionEstimate
+    where
+        R: PartialAttentionRoutine<M, SM>,
+        M: AttentionMicrokernel,
+    {
+        let merge = R::merge_problem(problem, &split.partial.0);
         AttentionEstimate {
             query,
             attention: Self::kernel_estimate::<R>(problem, &split.partial),
-            merge: Some(PlaneSplitKeysMergeRoutine.estimate(problem, &split.merge)),
+            merge: Some(PlaneSplitKeysMergeAttentionRoutine::estimate_launch(
+                &merge,
+                &split.merge,
+            )),
         }
     }
 }

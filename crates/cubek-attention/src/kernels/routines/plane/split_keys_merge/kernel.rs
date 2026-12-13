@@ -6,8 +6,14 @@ use cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkern
 /// A plane for every query merging the query's slots into the output, and into the query's
 /// logsumexp where the launch binds one: the query is `q = x`, head `g = y % group` of key head
 /// `kv = y / group`, batch `b = z` of the cube's position.
+///
+/// - `out`: the attention's output `[b, kv, g, q, dv]`, written.
+/// - `logsumexp`: each query's logsumexp `[b, kv, g, q]`, written where bound.
+/// - `slot_out`: every slot's unnormalized output `[b, kv, g, q, splits, dv]`, read.
+/// - `slot_max`: every slot's running max `[b, kv, g, q, splits]`, read.
+/// - `slot_sum`: every slot's running sum, beside the max, read.
 #[cube(launch_unchecked)]
-pub fn plane_split_keys_merge_kernel<EA: Float, E: Float, N: Size>(
+pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,

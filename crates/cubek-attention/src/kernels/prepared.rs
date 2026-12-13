@@ -5,7 +5,7 @@ use crate::kernels::{
     AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
     CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
     HypercubeShuffleAttentionRoutineBlueprint, HypercubeStreamFragmentAttentionRoutineBlueprint,
-    PlaneSplitKeysMergeBlueprint, UnitAttentionRoutineBlueprint,
+    PlaneSplitKeysMergeAttentionBlueprint, UnitAttentionRoutineBlueprint,
     UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
     UnitConvertQueryAttentionRoutine,
 };
@@ -153,7 +153,7 @@ pub enum AttentionPreparedBlueprint {
 #[derive(Clone, Debug)]
 pub struct PreparedSplitKeys<B> {
     pub partial: (B, Grid),
-    pub merge: PlaneSplitKeysMergeBlueprint,
+    pub merge: (PlaneSplitKeysMergeAttentionBlueprint, Grid),
 }
 
 /// Each blueprint compared with its cube ([`AttentionPrepared`]'s equality).
@@ -183,14 +183,7 @@ impl PartialEq for AttentionPreparedBlueprint {
 /// Both launches compared with their cubes.
 impl<B: PartialEq> PartialEq for PreparedSplitKeys<B> {
     fn eq(&self, other: &Self) -> bool {
-        let (merge, other_merge) = (&self.merge, &other.merge);
-        alike(&self.partial, &other.partial)
-            && (merge.merge, merge.slot_width, merge.launch.cube_dim)
-                == (
-                    other_merge.merge,
-                    other_merge.slot_width,
-                    other_merge.launch.cube_dim,
-                )
+        alike(&self.partial, &other.partial) && alike(&self.merge, &other.merge)
     }
 }
 
