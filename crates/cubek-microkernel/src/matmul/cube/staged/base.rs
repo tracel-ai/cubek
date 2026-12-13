@@ -17,7 +17,6 @@ use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
-use cubecl::tile::space::ComputeScope;
 use cubecl::tile::space::Coverage;
 use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOperands};
 use cubecl::tile::{BaseRegion, Dimension, FragmentSource, Levels, Scratch, Space, StageStorage};
@@ -709,13 +708,7 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
     /// Where the settings put the planes on plane groups, that the plane group MMA's rules do not
     /// hold for this device or product; [`DECLINE`](Self::DECLINE) otherwise.
     fn decline(settings: &Self::Settings) -> &'static str {
-        match settings.plane.holder {
-            ComputeScope::MMA_PLANE_GROUP => {
-                "this setting deals tiles to plane groups, whose plane group MMA this device or \
-                 product does not take"
-            }
-            _ => Self::DECLINE,
-        }
+        settings.decline()
     }
 
     /// Every plane microkernel this device offers, at the settings' layout and requests; against
@@ -1474,16 +1467,7 @@ fn estimate_into(
     }
 }
 
-/// Set the shared-memory traffic of `estimate`'s staging, its cube walking `boxes` values of
-/// each input of `item`: the cube writes its box of every input it stages once, as its stages
-/// hold it, and each of its planes reads its own rows of the lhs and columns of the rhs, so a
-/// box of the lhs is read once for every plane along `N`, and a box of the rhs once for every
-/// plane along `M`. In a walk its units fill
-/// ([`filled_by_units`](cubek_std::microkernel::CubeStaging::filled_by_units)), a packed rhs
-/// its planes decode as they load its fragments is read at the lhs's element, the one they
-/// decode it into: every plane decodes every value it reads, which costs it at least what
-/// reading the value decoded would. A walk an engine fills reads it as its stages hold it. An
-/// input its planes read where it lies moves nothing through shared memory.
+/// As [`CubeStagedMatmulMicrokernel::count_shared`], over `plan`.
 ///
 /// # Assumptions
 ///
@@ -1548,12 +1532,12 @@ fn estimate_plain(
 /// staging whole scale blocks of `K` at a time, rows of each input contiguous along the whole
 /// of the cube's run of `K` where it is bound innermost along it, along a stage otherwise; a
 /// packed input read as stored. Each stage counts what its fill computes, and the shared
-/// memory its planes read and write ([`count_shared`](Self::count_shared)). Then its planes'
-/// microkernel on the item they contract, and what its fill holds in registers.
+/// memory its planes read and write ([`CubeStagedMatmulMicrokernel::count_shared`]). Then its
+/// planes' microkernel on the item they contract, and what its fill holds in registers.
 ///
 /// # Assumptions
 ///
-/// - As [`estimated_ring`](Self::estimated_ring)'s.
+/// - As [`CubeStagedMatmulMicrokernel::estimated_ring`]'s.
 fn estimate_in_blocks(
     plan: &CubeStagedMatmulPlan,
     item: &MatmulWorkItem,
@@ -1636,7 +1620,7 @@ fn estimate_in_blocks(
 ///
 /// # Assumptions
 ///
-/// - As [`estimated_ring`](Self::estimated_ring)'s.
+/// - As [`CubeStagedMatmulMicrokernel::estimated_ring`]'s.
 ///
 /// # Panics
 ///
@@ -1723,6 +1707,7 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
+    use cubecl::tile::space::ComputeScope;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;

@@ -82,10 +82,11 @@ impl ScopeChecker for EveryCandidate {
     }
 }
 
-/// Every cube staged candidate the test device lists at the default settings, each in its place,
-/// over three stages of `K` for `f16` inputs summed in `f32`, its operands as wide as a routine
-/// binds them. A place past those staging their inputs as they lie is passed over; one skip is
-/// reported where the device lists none.
+/// Every cube staged candidate the test device lists at the default settings past the first, which
+/// [`cube_staged_matmul_matches_the_cpu`] runs, each in its place, over three stages of `K` for
+/// `f16` inputs summed in `f32`, its operands as wide as a routine binds them. A place past those
+/// staging their inputs as they lie is passed over; one skip is reported where the device lists
+/// no second.
 #[test]
 fn every_cube_staged_candidate_matches_the_cpu() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -97,7 +98,7 @@ fn every_cube_staged_candidate_matches_the_cpu() {
     let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
     let listed =
         CubeStagedMatmulMicrokernel::candidates(&hw, &elements.work_item(), &settings).count();
-    let cases = (0..listed.max(1))
+    let cases = (1..listed.max(2))
         .map(|nth| {
             let case = MatmulCase {
                 elements,

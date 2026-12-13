@@ -1,7 +1,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::cube::CubeShuffleMatmulResolved;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 
 /// Every cube, running its run of the output with `microkernel`, its units reading each operand as
@@ -21,7 +21,7 @@ pub fn cube_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destinat
     rhs: &TileTensor<'_>,
     out: &mut O::Arg<E>,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeShuffleMatmulMicrokernel,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
     #[comptime] persistent: bool,
     #[define(EA, E)] _elements: [ElemType; 2],

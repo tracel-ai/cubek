@@ -74,12 +74,12 @@ pub type CubeShuffleMatmulRoutineBlueprint = MatmulBlueprint<CubeShuffleMatmulMi
 
 impl CubeShuffleMatmulRoutine {
     /// The settings worth racing against a packed rhs
-    /// ([`CubeShuffleMatmulMicrokernel::packed_settings`]), then the loading schedules measured fastest
+    /// ([`CubeShuffleMatmulMicrokernelSettings::packed`]), then the loading schedules measured fastest
     /// ([`LoadingSchedule::MEASURED`]): what the packed few-rows table races, and
     /// what a caller naming the routine and no setting runs against a packed rhs, in this
     /// order.
     pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
-        CubeShuffleMatmulMicrokernel::packed_settings(hw)
+        CubeShuffleMatmulMicrokernelSettings::packed(hw)
             .into_iter()
             .map(|microkernel| CubeShuffleMatmulRoutineSettings {
                 microkernel,
@@ -430,7 +430,7 @@ impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
                 binding.rhs,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                microkernel,
+                microkernel.resolved(),
                 microkernel.reads(&item),
                 persistent,
                 [sum, out],
@@ -478,6 +478,22 @@ mod tests {
                 "{settings}: {declined:?}"
             );
         }
+    }
+
+    /// A float rhs declines a setting only a packed rhs runs: software planes loading the rhs a
+    /// scale block at a time.
+    #[test]
+    fn a_float_rhs_declines_a_setting_loading_by_block() {
+        let settings = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::PACKED.by_block(),
+            cubes_per_worker: None,
+        };
+        let declined = CubeShuffleMatmulRoutine::prepare(
+            &devices::strix_halo(),
+            &projection(1, PROJECTION_KS[0], MatmulLayout::Col),
+            &settings,
+        );
+        assert_eq!(declined.err(), Some(CubeShuffleMatmulRoutine::PACKED_ONLY));
     }
 
     /// The default leads the list and no setting is listed twice.
@@ -716,6 +732,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Row counts in one bucket run one kernel: the comptime values a cube shuffle launch takes
+    /// against an NVFP4 rhs are equal at 5 rows and at 8, its planes software or tensor-core.
+    #[test]
+    fn row_counts_in_one_bucket_launch_equal_comptime_values() {
+        let hw = tensor_cores();
+        let launched = |rows, settings: &CubeShuffleMatmulRoutineSettings| {
+            let problem = nvfp4(&hw, rows, 2560, 4096);
+            let (blueprint, _) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, settings)
+                .unwrap_or_else(|error| panic!("{rows} rows at {settings}: {error:?}"));
+            let item = MatmulView::new(&problem, CubeShuffleMatmulRoutine::ROWS_KIND)
+                .expect(MatmulView::PREPARED)
+                .work_item();
+            let microkernel = blueprint.microkernel;
+            (
+                microkernel.resolved(),
+                microkernel.reads(&item),
+                blueprint.partitioning.shares_boxes(),
+                blueprint.widths.out,
+            )
+        };
+        for settings in [CubeShuffleMatmulRoutineSettings::PACKED, fragments(1, 8)] {
+            assert_eq!(launched(5, &settings), launched(8, &settings), "{settings}");
+        }
     }
 
     /// Two fragments a plane narrow to one where `n` is an odd number of eights, and the planes

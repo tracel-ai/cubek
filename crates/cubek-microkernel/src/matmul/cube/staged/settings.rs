@@ -1,10 +1,10 @@
-use crate::matmul::cube::MatmulPlaneLayout;
+use crate::matmul::cube::{CubeStagedMatmulMicrokernel, MatmulPlaneLayout};
 use crate::matmul::plane::{PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong};
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::{Pipelining, StagedOperands};
-use cubek_std::microkernel::StageLayout;
+use cubek_std::microkernel::{Microkernel, StageLayout};
 
 /// The knobs of a [`CubeStagedMatmulMicrokernel`](crate::matmul::cube::CubeStagedMatmulMicrokernel):
 /// its planes' own, how they lie over the box and along `K`, and how its stages are held.
@@ -296,6 +296,20 @@ impl CubeStagedMatmulMicrokernelSettings {
             .chain([split_lead])
             .chain(splits)
             .collect()
+    }
+
+    /// Why the cubes these settings name come back empty
+    /// ([`Microkernel::decline`](cubek_std::microkernel::Microkernel::decline)): where they put the
+    /// planes on plane groups, that the plane group MMA's rules do not hold for this device or
+    /// product; the microkernel's own reason otherwise.
+    pub(crate) fn decline(&self) -> &'static str {
+        match self.plane.holder {
+            ComputeScope::MMA_PLANE_GROUP => {
+                "this setting deals tiles to plane groups, whose plane group MMA this device or \
+                 product does not take"
+            }
+            _ => CubeStagedMatmulMicrokernel::DECLINE,
+        }
     }
 }
 

@@ -138,7 +138,7 @@ impl CubeStagedTmaDecline {
         };
         let staged = MatmulOperand::INPUTS;
         // Each operand's stage lands one cell the descriptor moves a line, as
-        // `CubeStagedFill::vectorize` binds it.
+        // `CubeStagedFill::vector_requirements` binds it.
         let landed = |operand: MatmulOperand| {
             let space = stage.operand_space(operand, orders);
             let element = item.elements.get(operand);

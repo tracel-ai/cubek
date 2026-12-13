@@ -39,9 +39,9 @@ impl HypercubeStagedMatmulResolved {
         dest: &D,
         #[comptime] storage: StageStorage,
     ) {
-        let walk = comptime!(self.cube);
+        let cube = comptime!(self.cube);
         let slot = merge.tile();
-        let sum = CubeStagedMatmulResolved::scaled_sum::<EA>(run, a, b, &slot, walk, storage);
+        let sum = cube.runtime().matmul_sum::<EA>(run, a, b, &slot, storage);
         merge.hand_on::<D>(&sum, dest);
         sync_cube();
     }

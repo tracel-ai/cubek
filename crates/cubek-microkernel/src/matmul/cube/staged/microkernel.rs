@@ -116,27 +116,30 @@ impl CubeStagedMatmulResolved {
         CubeStagedMatmulResolved::matmul_box::<EA, D>(run, a, b, dest, cube, walk, storage)
     }
 
-    /// `sum += a · b` over `run`, a run of `K` of the box `sum` covers, whose sum is already open:
-    /// every plane fills the stages a step of `K` at a time and contracts its tile out of each with
-    /// the plane microkernel, and nothing drains.
+    /// The sum of `a · b` over `run`, a run of `K` of the box `over` covers, opened over `over`
+    /// and returned rather than drained: every plane fills the stages a step of `K` at a time and
+    /// contracts its tile out of each with the plane microkernel. The inputs' outermost scales,
+    /// which the instruction cannot take, ride the sum it returns ([`Tile::factor`]).
     ///
     /// # Assumptions
     ///
-    /// - Every unit of the cube calls it with the same `run` and `storage`.
+    /// - Every unit of the cube calls it with the same `run`, `over` and `storage`.
+    /// - `a` and `b` are the inputs as bound, neither factored nor staged: it takes their
+    ///   outermost scales out and stages them as its walk holds them.
     ///
     /// # Guarantees
     ///
-    /// - The ring's stages are freed when it returns.
-    pub fn matmul_sum(
+    /// - The ring's stages are freed when it returns, and the sum is ready to drain, its
+    ///   fragments bouncing through the walk's scratch where it holds one.
+    pub fn matmul_sum<EA: Numeric>(
         &self,
         run: Walk,
-        sum: &Tile,
         a: &Tile,
         b: &Tile,
+        over: &Tile,
         #[comptime] storage: StageStorage,
-    ) {
-        let walk = self.decisions();
-        CubeStagedMatmulResolved::sum_walk(run, sum, a, b, walk, storage)
+    ) -> Tile {
+        CubeStagedMatmulResolved::scaled_sum::<EA>(run, a, b, over, self.decisions(), storage)
     }
 }
 
@@ -216,7 +219,7 @@ impl CubeStagedMatmulResolved {
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, every plane filling the stages and
-    /// contracting them ([`matmul_sum`](Self::matmul_sum)).
+    /// contracting them ([`scaled_sum`](Self::scaled_sum)).
     fn every_plane_fills<EA: Numeric>(
         run: Walk,
         a: &Tile,
@@ -231,10 +234,9 @@ impl CubeStagedMatmulResolved {
         }
     }
 
-    /// The sum of `a · b` over `run`, opened over `over` and walked with every plane filling, its
-    /// fragments ready to drain and the inputs' outermost scales riding it: the inputs factored
-    /// and staged as the walk holds them ([`as_staged`](Self::as_staged)).
-    pub(crate) fn scaled_sum<EA: Numeric>(
+    /// The body of [`matmul_sum`](Self::matmul_sum), its decisions `walk`: the inputs factored and
+    /// staged as the walk holds them ([`as_staged`](Self::as_staged)).
+    fn scaled_sum<EA: Numeric>(
         run: Walk,
         a: &Tile,
         b: &Tile,
@@ -551,7 +553,8 @@ impl CubeStagedMatmulResolved {
         }
     }
 
-    /// The body of [`matmul_sum`](Self::matmul_sum), its decisions `walk`.
+    /// `sum += a · b` over `run`, the inputs factored and staged as `walk` holds them: the stages
+    /// walked a step of `K` at a time and freed, nothing drained.
     fn sum_walk(
         run: Walk,
         sum: &Tile,

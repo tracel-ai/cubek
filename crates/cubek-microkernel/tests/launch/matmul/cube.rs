@@ -7,7 +7,7 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
+    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeShuffleMatmulResolved,
     CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolved,
     CubeStagedNeighbours,
 };
@@ -103,7 +103,7 @@ impl MatmulLaunch for CubeShuffleLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                *microkernel,
+                microkernel.resolved(),
                 microkernel.reads(
                     &self
                         .elements
@@ -133,7 +133,7 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeShuffleMatmulMicrokernel,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {

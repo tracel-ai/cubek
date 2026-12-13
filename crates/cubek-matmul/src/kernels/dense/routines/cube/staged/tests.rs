@@ -183,6 +183,20 @@ mod base {
                 "{name}: {prepared:?}"
             );
         }
+        let region = CubeStagedRegionProblem {
+            product: problem(),
+            spec: MatmulRegionSpec::default(),
+        };
+        let regions = CubeStagedRegionMatmulRoutine::settings(&full);
+        assert!(!regions.is_empty(), "the full device runs the region path");
+        for settings in regions {
+            let prepared =
+                CubeStagedRegionMatmulRoutine::prepare(&lacking, &region, &settings).map(|_| ());
+            assert!(
+                matches!(prepared, Ok(()) | Err(Decline::Unserved { .. })),
+                "{settings}: {prepared:?}"
+            );
+        }
     }
 
     /// Every setting prepares on a row and a col rhs, padded stages and all, but a ring whose
@@ -769,16 +783,16 @@ mod base {
         Hardware::new(hw.properties.clone(), &TargetProperties { mma })
     }
 
-    /// An `f16` activation of 200 rows against an NVFP4 weight of 288 columns, over 512 of `K`:
-    /// rows and columns no box divides.
-    fn against_an_nvfp4_weight() -> MatmulRoutineProblem {
+    /// An `f16` activation of `rows` rows against an NVFP4 weight of 288 columns, over 512 of
+    /// `K`: columns no box divides.
+    fn against_an_nvfp4_weight(rows: usize) -> MatmulRoutineProblem {
         let scheme = tile_order::nvfp4_scheme();
         let weight = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
             scheme,
         };
         MatmulRoutineProblem::packed(
-            200,
+            rows,
             288,
             512,
             F16,
@@ -805,7 +819,7 @@ mod base {
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 
-        let problem = against_an_nvfp4_weight();
+        let problem = against_an_nvfp4_weight(200);
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
             .into_iter()
             .chain(CubeStagedMatmulRoutine::STORED_TALL);
@@ -840,8 +854,48 @@ mod base {
         }
     }
 
-    /// The tall box's blueprint against [`against_an_nvfp4_weight`] on RDNA4, which stages the
-    /// weight as it is stored and decodes it as each fragment loads, and its estimate.
+    /// Prompt lengths inside one box run one kernel: against an NVFP4 weight only, the comptime
+    /// values a cube staged launch and a hypercube launch of the tall box take are equal at 33
+    /// rows and at 34.
+    #[test]
+    fn prompt_lengths_inside_one_box_launch_equal_comptime_values() {
+        use crate::kernels::{
+            HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
+            MatmulWorkspaceCapacity,
+        };
+        use cubecl::ir::amd::AmdWmma;
+        use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
+
+        let hw = rocm_rdna(AmdWmma::Rdna4);
+        let tall =
+            CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
+        let staged = |rows| {
+            let (blueprint, _) =
+                CubeStagedMatmulRoutine::prepare(&hw, &against_an_nvfp4_weight(rows), &tall)
+                    .expect("RDNA4 runs the tall box");
+            (blueprint.shared_memory, blueprint.widths.out)
+        };
+        assert_eq!(staged(33), staged(34));
+
+        let hypercube = HypercubeLastArrivalMatmulRoutineSettings {
+            microkernel: HypercubeStagedMatmulMicrokernelSettings {
+                cube: tall.microkernel,
+            },
+            cubes_per_worker: NonZeroUsize::new(4).unwrap(),
+        };
+        let hypercube_at = |rows| {
+            let problem =
+                against_an_nvfp4_weight(rows).with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            let (blueprint, _) =
+                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &hypercube)
+                    .expect("RDNA4's hypercube runs the tall box");
+            (blueprint.shared_memory, blueprint.widths.out)
+        };
+        assert_eq!(hypercube_at(33), hypercube_at(34));
+    }
+
+    /// The tall box's blueprint against [`against_an_nvfp4_weight`] of 200 rows on RDNA4, which
+    /// stages the weight as it is stored and decodes it as each fragment loads, and its estimate.
     fn tall_box_decoding_at_its_fragments() -> (
         MatmulRoutineProblem,
         CubeStagedMatmulRoutineBlueprint,
@@ -849,7 +903,7 @@ mod base {
     ) {
         use cubecl::ir::amd::AmdWmma;
 
-        let problem = against_an_nvfp4_weight();
+        let problem = against_an_nvfp4_weight(200);
         let tall =
             CubeStagedMatmulRoutineSettings::on_grid(CubeStagedMatmulRoutine::STORED_TALL[2]);
         let (blueprint, grid) =

@@ -1,4 +1,4 @@
-use super::microkernel::cube_shuffle_microkernel;
+use super::microkernel::CubeShuffleMatmulResolved;
 use crate::matmul::cube::MatmulCubeSpace;
 use crate::matmul::plane::{
     PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
@@ -11,9 +11,8 @@ use crate::matmul::{
 use core::num::NonZeroUsize;
 use cubecl::features::AtomicUsage;
 use cubecl::ir::{ElemType, Type};
-use cubecl::tile::launch::{Decline, ServedDestination, VectorRequirement, Vectorization};
-use cubecl::tile::{Dimension, LaneMap, Levels, Region, SoftwareMatmul, Space, Tile};
-use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::{Dimension, LaneMap, Levels, SoftwareMatmul, Space};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, blocked};
@@ -40,19 +39,15 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// Atomic adds land in no fixed order, and `f32` addition does not associate, so two launches on
 /// the same operands may differ in the last bits of a cell.
-#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleMatmulMicrokernel {
     /// What each of its planes runs on its slice of a step.
-    #[cube(comptime)]
     plane: CubeShufflePlaneDispatch,
     /// Planes sharing one run of columns, each on its own slice of every step of `K`.
-    #[cube(comptime)]
     planes_along_k: NonZeroUsize,
     /// How its planes add their partial sums into one.
-    #[cube(comptime)]
     meet: CubeMeet,
-    /// How its software planes load a packed rhs.
-    #[cube(comptime)]
+    /// How its software planes load a packed rhs, which only its label reads.
     rhs_load: CubeShuffleRhsLoad,
 }
 
@@ -74,8 +69,8 @@ enum CubeShufflePlaneDispatch {
 /// How a cube's planes add their partial sums into one accumulator in shared memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeMeet {
-    /// Every plane adds its partial atomically, in no fixed order: where the device adds an `f32`
-    /// atomically in shared memory.
+    /// Every plane adds its partial atomically, in no fixed order: where the device adds the sum's
+    /// element atomically in shared memory ([`of`](CubeMeet::of)).
     Atomic,
     /// Every plane lands its partial in a copy of the box of its own at once, the cube
     /// synchronizes once, and the output adds the copies in plane order: wherever else.
@@ -225,24 +220,16 @@ impl CubeShuffleMatmulMicrokernelSettings {
     pub fn rhs_load(&self) -> CubeShuffleRhsLoad {
         self.plane.rhs_load()
     }
-}
 
-impl CubeShuffleMatmulMicrokernelSettings {
-    /// The settings [`CubeShuffleMatmulMicrokernel`] lists
-    /// ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)).
-    fn listed() -> Vec<Self> {
-        use CubeShufflePlaneSettings::Shuffle;
-        use PlaneShuffleMatmulMicrokernelSettings as Plane;
-        vec![
-            Self::DEFAULT,
-            Self::new(Shuffle(Plane::TWO_READS), 2),
-            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
-            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
-        ]
-    }
-
-    /// As [`CubeShuffleMatmulMicrokernel::packed_settings`].
-    fn packed(hw: &Hardware) -> Vec<Self> {
+    /// The settings worth racing against a packed rhs, the lead first. The software planes: the
+    /// lead, then counts of planes along `K` from two to sixteen, at one to four reads a step. A
+    /// cube's planes split `K` for the few long columns a plane alone would leave the device idle
+    /// on, and its units take more columns and fewer rows as the rows grow.
+    ///
+    /// Then the tensor-core planes, one or two fragments a plane on four, eight and sixteen
+    /// planes. None on a device that does not offer the plane's decoding instruction: there they
+    /// would only be tried and declined.
+    pub fn packed(hw: &Hardware) -> Vec<Self> {
         use CubeShufflePlaneSettings::{Fragment, Shuffle};
         use PlaneShuffleMatmulMicrokernelSettings as Plane;
         let cube = Self::new;
@@ -272,6 +259,30 @@ impl CubeShuffleMatmulMicrokernelSettings {
             ]);
         }
         settings
+    }
+}
+
+impl CubeShuffleMatmulMicrokernelSettings {
+    /// The settings [`CubeShuffleMatmulMicrokernel`] lists
+    /// ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)).
+    fn listed() -> Vec<Self> {
+        use CubeShufflePlaneSettings::Shuffle;
+        use PlaneShuffleMatmulMicrokernelSettings as Plane;
+        vec![
+            Self::DEFAULT,
+            Self::new(Shuffle(Plane::TWO_READS), 2),
+            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
+            Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
+        ]
+    }
+
+    /// Why the cubes these settings name come back empty: their plane's reason
+    /// ([`Microkernel::decline`]).
+    fn decline(&self) -> &'static str {
+        match self.plane {
+            CubeShufflePlaneSettings::Shuffle(_) => CubeShuffleMatmulMicrokernel::DECLINE,
+            CubeShufflePlaneSettings::Fragment(_) => CubeShuffleMatmulMicrokernel::FRAGMENT_DECLINE,
+        }
     }
 }
 
@@ -321,18 +332,6 @@ impl CubeShuffleMatmulMicrokernel {
     /// What a cube of tensor-core planes declines.
     pub const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
 
-    /// The settings worth racing against a packed rhs, the lead first. The software planes: the
-    /// lead, then counts of planes along `K` from two to sixteen, at one to four reads a step. A
-    /// cube's planes split `K` for the few long columns a plane alone would leave the device idle
-    /// on, and its units take more columns and fewer rows as the rows grow.
-    ///
-    /// Then the tensor-core planes, one or two fragments a plane on four, eight and sixteen
-    /// planes. None on a device that does not offer the plane's decoding instruction: there they
-    /// would only be tried and declined.
-    pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulMicrokernelSettings> {
-        CubeShuffleMatmulMicrokernelSettings::packed(hw)
-    }
-
     /// This microkernel with its planes meeting as `meet` says: a routine whose cubes reuse their
     /// accumulator box after box meets in slots, which open afresh each box.
     pub fn with_meet(self, meet: CubeMeet) -> Self {
@@ -380,11 +379,6 @@ impl CubeShuffleMatmulMicrokernel {
         self.plane.reads(item)
     }
 
-    /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
-    pub fn split(&self) -> Dimension {
-        self.plane.split()
-    }
-
     /// Bytes of shared memory one cube holds over a box of `cells` of the output: the accumulator
     /// over its run, one sum per cell of each copy its planes meet in ([`CubeMeet::copies`]). The
     /// tile DSL sizes that buffer itself, dense over the cube's box of the output at one `sum`
@@ -394,52 +388,23 @@ impl CubeShuffleMatmulMicrokernel {
             .shared_memory(self.planes_along_k.get(), cells, item.sum)
     }
 
+    /// It as its kernel runs it: only what its device body reads, so its kernel compiles once for
+    /// every product it serves alike, whatever the rows.
+    pub fn resolved(&self) -> CubeShuffleMatmulResolved {
+        CubeShuffleMatmulResolved::new(self)
+    }
+}
+
+impl CubeShuffleMatmulMicrokernel {
+    /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
+    pub(crate) fn split(&self) -> Dimension {
+        self.plane.split()
+    }
+
     /// The software matmul its planes' sum opens as; `None` where they hold fragments, whose
     /// instruction the tile layer picks.
     pub(crate) fn software_matmul(&self) -> Option<SoftwareMatmul> {
         self.plane.software_matmul()
-    }
-}
-
-#[cube]
-impl CubeShuffleMatmulMicrokernel {
-    /// One cube's run of the output: `c = a · b` over `cube`, its planes each summing their slice
-    /// of every step in `EA`, adding their partials into one accumulator in shared memory as
-    /// they meet, and the total handed to `dest` at `cube` once the cube has synchronized, so a
-    /// half-precision cell rounds once. What `factor` takes out of the operands, nothing for
-    /// operands decoded as they are read, is applied as each plane adds its partial. The units
-    /// read each operand as `reads` says.
-    ///
-    /// # Assumptions
-    ///
-    /// - Every unit of the cube calls it with the same `cube`, and `cube` is a region of its
-    ///   [`statement`](MatmulMicrokernel::statement)'s tiling.
-    /// - Where its planes meet atomically, the device adds an `EA` atomically in shared memory.
-    /// - A cube barrier comes between this call's last read of its accumulator and the next
-    ///   write into that shared memory.
-    ///
-    /// # Guarantees
-    ///
-    /// - `dest` receives the cube's run at `cube` once, after a cube barrier.
-    pub fn matmul<EA: Numeric, D: ServedDestination>(
-        &self,
-        cube: &Region,
-        dest: &D,
-        a: &Tile,
-        b: &Tile,
-        #[comptime] reads: MatmulOperands<MatmulRead>,
-    ) {
-        cube_shuffle_microkernel::<EA, D>(cube, dest, a, b, self.decisions(), reads)
-    }
-
-    /// Its knobs, as one value known before its kernel compiles.
-    fn decisions(&self) -> comptime_type!(CubeShuffleMatmulMicrokernel) {
-        comptime!(CubeShuffleMatmulMicrokernel {
-            plane: self.plane,
-            planes_along_k: self.planes_along_k,
-            meet: self.meet,
-            rhs_load: self.rhs_load,
-        })
     }
 }
 
@@ -680,11 +645,8 @@ fn shuffle_vectors(
 /// which one of its planes admits.
 fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
     let None = item.blocks else {
-        let shuffle = PlaneShuffleMatmulMicrokernel::admits(item);
-        return match PlaneFragmentMatmulMicrokernel::admits(item) {
-            Ok(()) => Ok(()),
-            Err(_) => shuffle,
-        };
+        return PlaneFragmentMatmulMicrokernel::admits(item)
+            .or_else(|_| PlaneShuffleMatmulMicrokernel::admits(item));
     };
     MatmulCubeSpace::admits(item)?;
     PlaneShuffleMatmulMicrokernel::admits(item)?;
@@ -716,7 +678,7 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     /// wave32 plane and on a wave64 one: the default, one column one read deep across four planes;
     /// two reads deep across two, the same step of `K` in longer runs; and a transaction's worth of
     /// units beside more columns a cube, with four planes along `K` and eight. Against a packed
-    /// rhs a routine races [`packed_settings`](Self::packed_settings).
+    /// rhs a routine races [`CubeShuffleMatmulMicrokernelSettings::packed`].
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()
     }
@@ -730,10 +692,7 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
 
     /// Why a setting's cubes come back empty: its plane's reason.
     fn decline(settings: &Self::Settings) -> &'static str {
-        match settings.plane {
-            CubeShufflePlaneSettings::Shuffle(_) => Self::DECLINE,
-            CubeShufflePlaneSettings::Fragment(_) => Self::FRAGMENT_DECLINE,
-        }
+        settings.decline()
     }
 
     /// Its plane microkernel's at the settings' plane count, its planes meeting as `hw`'s cubes
@@ -839,7 +798,7 @@ mod tests {
             devices::m2_pro(),
             devices::cpu_12(),
         ] {
-            let fragments = CubeShuffleMatmulMicrokernel::packed_settings(&hw)
+            let fragments = CubeShuffleMatmulMicrokernelSettings::packed(&hw)
                 .into_iter()
                 .any(|settings| matches!(settings.plane, CubeShufflePlaneSettings::Fragment(_)));
             assert_eq!(
