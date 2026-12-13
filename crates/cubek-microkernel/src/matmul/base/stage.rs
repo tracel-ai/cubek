@@ -8,7 +8,7 @@ use cubecl::tile::{Dimension, Space, StageStorage};
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 
-use cubek_std::matmul_dimensions::S;
+use cubek_std::matmul_dimensions::{K, M, N, S, blocked};
 use cubek_std::microkernel::StagedOperand;
 use cubek_std::{Hardware, value_element};
 
@@ -96,11 +96,7 @@ impl MatmulStage {
     /// Elements of `operand` a plane reads contiguously over a cube's whole walk of the space
     /// `cube_space`, bound in the order `orders` says: the whole of `K` a cube walks for an operand
     /// bound innermost along it, whose stages continue each other's rows, and one stage's extent
-    /// otherwise.
-    ///
-    /// # Panics
-    ///
-    /// On a box missing a dimension the product names along `dimensions`.
+    /// otherwise, each across every block a block split cuts it into.
     pub fn walk_run(
         &self,
         cube_space: &Space,
@@ -108,8 +104,8 @@ impl MatmulStage {
         orders: MatmulOperands<BindingOrder>,
     ) -> usize {
         match orders.innermost(operand) {
-            MatmulDim::K => cube_space.extent(self.dimensions.k),
-            dim => self.extent(self.dimensions.of(dim)),
+            MatmulDim::K => Self::spanned(cube_space, self.dimensions.k),
+            dim => Self::spanned(&self.space, self.dimensions.of(dim)),
         }
     }
 
@@ -254,6 +250,22 @@ impl MatmulStage {
 }
 
 impl MatmulStage {
+    /// The extent of `space` along `dimension`, a product dimension or the inside of one a block
+    /// split cuts: the blocks' extent times the inside's where blocks split it, one where the space
+    /// names none of them.
+    pub(crate) fn spanned(space: &Space, dimension: Dimension) -> usize {
+        let product = [M, N, K]
+            .into_iter()
+            .find(|&product| product == dimension || blocked(product).1 == dimension);
+        let (blocks, inside) = product.map(blocked).unzip();
+        [Some(product.unwrap_or(dimension)), blocks, inside]
+            .into_iter()
+            .flatten()
+            .filter(|&dim| space.contains(dim))
+            .map(|dim| space.extent(dim))
+            .product()
+    }
+
     /// `staged` decoded on its way in from `packing`'s codes, its scales fetched into registers
     /// as stored where they can be, a word each.
     fn decoded(staged: StagedOperand, packing: Packing) -> StagedOperand {

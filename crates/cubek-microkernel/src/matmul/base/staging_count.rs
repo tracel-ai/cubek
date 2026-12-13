@@ -1,9 +1,9 @@
 use crate::matmul::{MatmulOperand, MatmulOperands, MatmulStage, MatmulWorkItem};
+use cubecl::tile::Space;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
-use cubecl::tile::{Dimension, Space};
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
 
 /// How a kernel's cubes stage their boxes through `K`, as the component that places the stage's
@@ -63,7 +63,7 @@ impl MatmulStagingCount {
         out_run: usize,
     ) -> Self {
         Self {
-            depth: spanned(stage.space(), K),
+            depth: MatmulStage::spanned(stage.space(), K),
             slot_count: ring.slot_count as u32,
             pipelining: Pipelining {
                 in_flight_stage_count: core::num::NonZeroUsize::new(ring.in_flight)
@@ -105,7 +105,7 @@ impl MatmulStagingCount {
         CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
-            operations: 2.0 * (boxes.lhs * spanned(cube_space, N) as u64) as f64,
+            operations: 2.0 * (boxes.lhs * MatmulStage::spanned(cube_space, N) as u64) as f64,
             reads,
             writes,
             stages: self.stages(cube_space),
@@ -121,7 +121,8 @@ impl MatmulStagingCount {
     /// rows of the lhs and columns of the rhs over the `K` its stages cover, and its box of the
     /// output.
     pub fn boxes(&self, cube_space: &Space) -> MatmulOperands<u64> {
-        let [rows, columns] = [M, N].map(|dimension| spanned(cube_space, dimension) as u64);
+        let [rows, columns] =
+            [M, N].map(|dimension| MatmulStage::spanned(cube_space, dimension) as u64);
         let depth = self.stages(cube_space) * self.depth as u64;
         MatmulOperands {
             lhs: rows * depth,
@@ -134,32 +135,28 @@ impl MatmulStagingCount {
 impl MatmulStagingCount {
     /// Stages one cube walks over the `K` of the space `cube_space`.
     fn stages(&self, cube_space: &Space) -> u64 {
-        spanned(cube_space, K).div_ceil(self.depth.max(1)) as u64
+        MatmulStage::spanned(cube_space, K).div_ceil(self.depth.max(1)) as u64
     }
-}
-
-/// The extent of `space` along the product's `dimension`: its own, or the blocks' times the
-/// inside's where blocks split it; one where the space names neither.
-fn spanned(space: &Space, dimension: Dimension) -> usize {
-    let (blocks, inside) = blocked(dimension);
-    [dimension, blocks, inside]
-        .into_iter()
-        .filter(|&dim| space.contains(dim))
-        .map(|dim| space.extent(dim))
-        .product()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matmul::MatmulDimensions;
+    use crate::matmul::{
+        MatmulDestination, MatmulDimensions, MatmulLayout, MatmulReading, MatmulRows,
+    };
+    use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::matmul_dimensions::{KB, KI, MB, MI, NB, NI};
+    use cubek_std::microkernel::OperandSource;
 
-    /// A space whose blocks split every dimension counts the boxes of the same space unsplit,
-    /// where reading its `M`, `N` or `K` alone would find none.
+    /// A space whose blocks split every dimension stages as the same space unsplit does: the same
+    /// boxes, runs and stages: a row lhs read in runs of the whole of `K` the cube walks and a row
+    /// rhs in runs of the stage's two blocks of `N`, where reading `M`, `N` or `K` alone would find
+    /// none, and their insides alone one block.
     #[test]
-    fn a_block_split_space_counts_the_boxes_of_its_unsplit_space() {
-        let count = |space: &Space, stage: &Space, dimensions| {
+    fn a_block_split_space_stages_as_its_unsplit_space() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let staging = |space: &Space, stage: &Space, dimensions| {
             let stage = MatmulStage::new(stage.clone(), dimensions);
             let ring = RingShape {
                 in_flight: 1,
@@ -167,19 +164,31 @@ mod tests {
                 held: false,
             };
             let orders = MatmulOperands::all(BindingOrder::Stated);
-            MatmulStagingCount::new(space, &stage, orders, ring, 1).boxes(space)
+            let item = MatmulWorkItem {
+                elements: MatmulOperands::all(f16),
+                sum: ElemType::Float(FloatKind::F32),
+                layouts: MatmulOperands::all(MatmulLayout::Row),
+                blocks: None,
+                rows: MatmulRows::Tiled,
+                destination: MatmulDestination::Buffer,
+                dimensions,
+                reading: MatmulReading::AsStored,
+                sources: MatmulOperands::all(OperandSource::Direct),
+            };
+            MatmulStagingCount::new(space, &stage, orders, ring, 1).staging(&item, space)
         };
-        let plain = count(
+        let plain = staging(
             &Space::new(&[(M, 16), (N, 64), (K, 256)]),
             &Space::new(&[(M, 16), (N, 64), (K, 32)]),
             MatmulDimensions::MNK,
         );
-        let split = count(
+        let split = staging(
             &Space::new(&[(MB, 1), (MI, 16), (NB, 2), (NI, 32), (KB, 8), (KI, 32)]),
             &Space::new(&[(MB, 1), (MI, 16), (NB, 2), (NI, 32), (KB, 1), (KI, 32)]),
             MatmulDimensions::INSIDE_BLOCKS,
         );
         assert_eq!(split, plain);
-        assert_eq!(plain.lhs, 16 * 256);
+        assert_eq!(plain.reads[0].run_bytes, 256 * f16.size());
+        assert_eq!(plain.reads[1].run_bytes, 64 * f16.size());
     }
 }
