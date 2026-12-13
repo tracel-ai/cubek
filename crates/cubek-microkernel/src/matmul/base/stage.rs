@@ -8,11 +8,16 @@ use cubecl::tile::{Dimension, Space, StageStorage};
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
 
-use cubek_std::matmul_dimensions::S;
+use cubek_std::matmul_dimensions::{K, M, N, S, blocked};
 use cubek_std::microkernel::StagedOperand;
 use cubek_std::{Hardware, value_element};
 
 /// The box one step of a walk through `K` stages of its operands: a cube's, or a plane's own.
+///
+/// # Assumptions
+///
+/// - `space` holds every dimension `dimensions` names, and so does every cube's space its
+///   functions take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulStage {
     /// The box, over the dimensions the product's dimensions lie along and those beside them.
@@ -32,11 +37,20 @@ impl MatmulStage {
         &self.space
     }
 
+    /// The box's extent along `dimension`.
+    ///
+    /// # Panics
+    ///
+    /// On a dimension the box does not hold.
     pub fn extent(&self, dimension: Dimension) -> usize {
         self.space.extent(dimension)
     }
 
     /// The part of the box `operand` stages, its dimensions in the order `orders` binds it in.
+    ///
+    /// # Panics
+    ///
+    /// On a box missing a dimension the product names along `dimensions`.
     pub fn operand_space(
         &self,
         operand: MatmulOperand,
@@ -53,6 +67,10 @@ impl MatmulStage {
 
     /// Elements of `operand` a stage holds consecutively, bound in the order `orders` says: the
     /// stage's extent along the dimension the operand is bound innermost along.
+    ///
+    /// # Panics
+    ///
+    /// On a box missing a dimension the product names along `dimensions`.
     pub fn run(&self, operand: MatmulOperand, orders: MatmulOperands<BindingOrder>) -> usize {
         self.extent(self.dimensions.of(orders.innermost(operand)))
     }
@@ -78,7 +96,11 @@ impl MatmulStage {
     /// Elements of `operand` a plane reads contiguously over a cube's whole walk of the space
     /// `cube_space`, bound in the order `orders` says: the whole of `K` a cube walks for an operand
     /// bound innermost along it, whose stages continue each other's rows, and one stage's extent
-    /// otherwise.
+    /// otherwise, each across every block a block split cuts it into.
+    ///
+    /// # Panics
+    ///
+    /// On a space missing a dimension the product names along `dimensions`.
     pub fn walk_run(
         &self,
         cube_space: &Space,
@@ -86,17 +108,17 @@ impl MatmulStage {
         orders: MatmulOperands<BindingOrder>,
     ) -> usize {
         match orders.innermost(operand) {
-            MatmulDim::K => cube_space.extent(self.dimensions.k),
-            dim => self.extent(self.dimensions.of(dim)),
+            MatmulDim::K => Self::spanned(cube_space, self.dimensions.k),
+            dim => Self::spanned(&self.space, self.dimensions.of(dim)),
         }
     }
 
-    /// The boxes of one stage of the operands `staged` names, each stored in its own element of `elements` and bound
-    /// in the order `orders` says, for a fill that reads them as `reads` say. An operand it reads
-    /// at another element is decoded on its way into the stage where `packings` says it is a
-    /// packed input, its block scales bound as words or a scale alone, which the tile DSL's
-    /// register fetch holds either way, a word each; one that is not packed (rounded to tf32, read
-    /// at another float) is converted.
+    /// The boxes of one stage of the operands `staged` names, each stored in its own element of
+    /// `elements` and bound in the order `orders` says, for a fill that reads them as `reads` say.
+    /// An operand it reads at another element is decoded on its way into the stage where `packings`
+    /// says it is a packed input, its block scales bound as words or a scale alone, which the tile
+    /// DSL's register fetch holds either way, a word each; one that is not packed (rounded to tf32,
+    /// read at another float) is converted.
     pub fn operands(
         &self,
         staged: StagedOperands,
@@ -111,14 +133,10 @@ impl MatmulStage {
                 .subspace(&operand.dims().map(|dim| self.dimensions.of(dim)));
             let innermost = self.dimensions.of(orders.innermost(operand));
             match (reads.get(operand).staged(), packings.get(operand)) {
-                (Some(_), Some(packing)) => {
-                    let staged = StagedOperand::new(elements.get(operand), space, innermost)
-                        .decoded_by_fill(packing.value_bits());
-                    match packing.scales_fetchable_as_stored() {
-                        true => staged,
-                        false => staged.without_register_fetch(),
-                    }
-                }
+                (Some(_), Some(packing)) => Self::decoded(
+                    StagedOperand::new(elements.get(operand), space, innermost),
+                    packing,
+                ),
                 (Some(_), None) => {
                     StagedOperand::new(elements.get(operand), space, innermost).converted_by_fill()
                 }
@@ -209,6 +227,10 @@ impl MatmulStage {
     /// part's extent along each dimension it names, the whole box's along one it lies beside (a
     /// block-split space's blocks of `K`), and one along a dimension the box does not hold. What
     /// one bulk copy moves of the operand a stage.
+    ///
+    /// # Panics
+    ///
+    /// On a box missing a dimension the product names along `dimensions`.
     pub fn landed_space(
         &self,
         operand: MatmulOperand,
@@ -232,6 +254,36 @@ impl MatmulStage {
 }
 
 impl MatmulStage {
+    /// The extent of `space` along `dimension`, a product dimension or the inside of one a block
+    /// split cuts: the blocks' extent times the inside's where blocks split it.
+    ///
+    /// # Panics
+    ///
+    /// On a space naming neither `dimension`, nor the blocks or the inside a split cuts it into.
+    pub(crate) fn spanned(space: &Space, dimension: Dimension) -> usize {
+        let product = [M, N, K]
+            .into_iter()
+            .find(|&product| product == dimension || blocked(product).1 == dimension);
+        let (blocks, inside) = product.map(blocked).unzip();
+        [Some(product.unwrap_or(dimension)), blocks, inside]
+            .into_iter()
+            .flatten()
+            .filter(|&dim| space.contains(dim))
+            .map(|dim| space.extent(dim))
+            .reduce(|extent, inside| extent * inside)
+            .unwrap_or_else(|| panic!("{dimension:?} is none of the space's dimensions"))
+    }
+
+    /// `staged` decoded on its way in from `packing`'s codes, its scales fetched into registers
+    /// as stored where they can be, a word each.
+    fn decoded(staged: StagedOperand, packing: Packing) -> StagedOperand {
+        let staged = staged.decoded_by_fill(packing.value_bits());
+        match packing.scales_fetchable_as_stored() {
+            true => staged,
+            false => staged.without_register_fetch(),
+        }
+    }
+
     /// The roles of a weight whose columns hold several matrices that `space` holds whole: its
     /// extent along [`S`], or one where it holds no roles.
     pub(crate) fn held_roles(space: &Space) -> usize {
@@ -311,5 +363,48 @@ mod tests {
             ..MatmulOperands::all(OperandSource::Direct)
         };
         assert_eq!(bytes(gathered), rows_of_m + rows_of_k);
+    }
+
+    /// A ring reads each operand it stages once a stage, a stretch of the stage's extent along
+    /// the dimension the operand is bound innermost along, and nothing of an operand it does not.
+    #[test]
+    fn runs_require_one_access_per_staged_operand() {
+        let MatmulDimensions { m, n, k, .. } = MatmulDimensions::MNK;
+        let stage = MatmulStage::new(
+            Space::new(&[(m, 16), (n, 32), (k, 64)]),
+            MatmulDimensions::MNK,
+        );
+        let col_rhs = MatmulOperands {
+            rhs: BindingOrder::InBufferOrder,
+            ..MatmulOperands::all(BindingOrder::Stated)
+        };
+        let access = |operand, elements| VectorRequirement::Access { operand, elements };
+        let runs = |staged| stage.runs(staged, col_rhs).collect::<Vec<_>>();
+        assert_eq!(
+            runs(StagedOperands::Both),
+            [
+                access(MatmulOperand::Lhs, 64),
+                access(MatmulOperand::Rhs, 64)
+            ]
+        );
+        assert_eq!(runs(StagedOperands::Rhs), [access(MatmulOperand::Rhs, 64)]);
+        assert_eq!(
+            stage
+                .runs(
+                    StagedOperands::Lhs,
+                    MatmulOperands::all(BindingOrder::Stated)
+                )
+                .collect::<Vec<_>>(),
+            [access(MatmulOperand::Lhs, 64)]
+        );
+        assert_eq!(
+            stage
+                .runs(
+                    StagedOperands::Rhs,
+                    MatmulOperands::all(BindingOrder::Stated)
+                )
+                .collect::<Vec<_>>(),
+            [access(MatmulOperand::Rhs, 32)]
+        );
     }
 }

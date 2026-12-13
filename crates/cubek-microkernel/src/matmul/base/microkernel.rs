@@ -65,6 +65,11 @@ impl MatmulStatement {
     /// `orders`, its units filling what it stages, decoding a packed input's block scales as
     /// fields, multiplying a whole input's scale after the sum, reading its inputs as stated and
     /// staging them as they lie.
+    ///
+    /// # Assumptions
+    ///
+    /// - `tiling` states its levels over the dimensions the microkernel's operands are read along
+    ///   in `orders`.
     pub fn new(tiling: Levels, orders: MatmulOperands<BindingOrder>) -> Self {
         Self {
             tiling,

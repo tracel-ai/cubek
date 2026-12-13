@@ -91,5 +91,5 @@ fn plane_window_writes_every_unit_block_of_a_plane() {
     let window = PlaneWindow {
         hw: Hardware::from_client(&cubecl::test_device().client()),
     };
-    window.check_some(window.every_case());
+    window.check(window.every_case());
 }

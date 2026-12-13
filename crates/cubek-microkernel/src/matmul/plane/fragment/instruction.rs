@@ -39,14 +39,6 @@ pub enum PlaneFragmentInstruction {
 }
 
 impl PlaneFragmentInstruction {
-    /// Planes in the group that issues one plane group MMA together
-    /// ([`ComputeScope::MMA_PLANE_GROUP`]).
-    fn plane_group_planes() -> usize {
-        ComputeScope::MMA_PLANE_GROUP
-            .planes()
-            .expect("a plane group spans whole planes")
-    }
-
     /// Units in each plane of the group that issues a plane group MMA: the only plane width its
     /// MMA runs at.
     pub fn plane_group_plane_units() -> usize {
@@ -123,13 +115,7 @@ impl PlaneFragmentInstruction {
     pub fn cost(self, target: &TargetProperties) -> StepCost {
         let instruction = self.tile_instruction();
         let (bounced_cell, widest_line) = match self {
-            Self::Cmma { shape } => {
-                let cell = [shape.m as usize, shape.n as usize];
-                (
-                    instruction.hides_cell_positions(target).then_some(cell),
-                    instruction.widest_line(target, cell, shape.cd_type),
-                )
-            }
+            Self::Cmma { shape } => cmma_drain(instruction, shape, target),
             Self::Mma { .. } | Self::Wgmma { .. } => (None, [1, 1]),
         };
         StepCost {
@@ -261,6 +247,31 @@ impl PlaneFragmentInstruction {
     }
 }
 
+impl PlaneFragmentInstruction {
+    /// Planes in the group that issues one plane group MMA together
+    /// ([`ComputeScope::MMA_PLANE_GROUP`]).
+    fn plane_group_planes() -> usize {
+        ComputeScope::MMA_PLANE_GROUP
+            .planes()
+            .expect("a plane group spans whole planes")
+    }
+}
+
+/// What draining a cmma fragment of `shape` through `instruction` spends on `target`: the call's
+/// cell it bounces through shared memory where the compiler hides which unit holds a cell, and the
+/// widest line its units write.
+fn cmma_drain(
+    instruction: Instruction,
+    shape: MmaConfig,
+    target: &TargetProperties,
+) -> (Option<[usize; 2]>, [usize; 2]) {
+    let cell = [shape.m as usize, shape.n as usize];
+    (
+        instruction.hides_cell_positions(target).then_some(cell),
+        instruction.widest_line(target, cell, shape.cd_type),
+    )
+}
+
 impl core::fmt::Display for PlaneFragmentInstruction {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let [(_, m), (_, n), (_, k)] = self.shape();
@@ -270,5 +281,35 @@ impl core::fmt::Display for PlaneFragmentInstruction {
             Self::Wgmma { .. } => "wgmma",
         };
         write!(f, "{name}={m}x{n}x{k}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::FloatKind;
+
+    /// Rows along `n` exchange the instruction's edges along `m` and `n`, so a plane's tile and its
+    /// stages' tiles follow: a `16 × 8` instruction is eight rows of the product by sixteen of its
+    /// columns.
+    #[test]
+    fn rows_along_n_exchange_the_instructions_edges() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let mma = PlaneFragmentInstruction::mma(MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: ElemType::Float(FloatKind::F32),
+            m: 16,
+            n: 8,
+            k: 16,
+        });
+        assert_eq!(
+            mma.shape_along(PlaneFragmentRowsAlong::M),
+            [(MatmulDim::M, 16), (MatmulDim::N, 8), (MatmulDim::K, 16)]
+        );
+        assert_eq!(
+            mma.shape_along(PlaneFragmentRowsAlong::N),
+            [(MatmulDim::M, 8), (MatmulDim::N, 16), (MatmulDim::K, 16)]
+        );
     }
 }

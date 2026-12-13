@@ -14,7 +14,7 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedStore, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind};
 use cubek_std::Hardware;
@@ -258,7 +258,7 @@ impl CubeStagedMatmulRoutine {
     /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)),
     /// then the boxes staged as stored ([`STORED`](Self::STORED)) and, on a device without a
     /// copy engine whose planes also decode a packed rhs as their fragments load
-    /// ([`PlaneFragmentMatmulMicrokernel::decodes_on`]), the widest and tall boxes
+    /// ([`PlaneFragmentMatmulMicrokernel::decoding_on`]), the widest and tall boxes
     /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL))
     /// and the decoded widest box beside them
     /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once, all with
@@ -288,7 +288,12 @@ impl CubeStagedMatmulRoutine {
         let one_step = Self::packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
-        let decodes = PlaneFragmentMatmulMicrokernel::decodes_on(hw) && !hw.unit_async_copy();
+        let decodes = match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
+            PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
+                !hw.unit_async_copy()
+            }
+            PlaneFragmentDecoding::Unoffered => false,
+        };
         let widest = Self::STORED_WIDEST
             .into_iter()
             .chain(Self::STORED_TALL)

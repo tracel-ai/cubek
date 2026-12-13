@@ -296,7 +296,7 @@ impl PlaneShuffleMatmulRoutine {
         let [rows, columns, k] = [M, N, K].map(|dimension| cube.extent(dimension) as u64);
         // Each run of columns a plane's units own reads every row of the lhs.
         let groups = columns / leaf.extent(N) as u64;
-        let k_per_stage = leaf.extent(K) * microkernel.units_along_k;
+        let k_per_stage = leaf.extent(K) * microkernel.units_along_k();
         let stream = |operand: MatmulOperand, elements: u64, run: u64| {
             let size = item.elements.get(operand).size() as u64;
             GlobalStream {
@@ -305,7 +305,7 @@ impl PlaneShuffleMatmulRoutine {
             }
         };
         // A col rhs's run is a column down all of `K`; a row rhs's, one plane's columns.
-        let rhs_run = match microkernel.orders.rhs {
+        let rhs_run = match microkernel.statement().orders.rhs {
             BindingOrder::InBufferOrder => k,
             BindingOrder::Stated => columns / grid.planes().count as u64,
         };
@@ -344,7 +344,8 @@ impl PlaneShuffleMatmulRoutine {
         // the units sharing it.
         let leaf = blueprint.partitioning.leaf();
         let (blocks, inside) = blocked(K);
-        let step_k = (leaf.extent(blocks) * leaf.extent(inside) * microkernel.units_along_k) as u64;
+        let step_k =
+            (leaf.extent(blocks) * leaf.extent(inside) * microkernel.units_along_k()) as u64;
         // The columns of a cube's box, over both dimensions `N` is split into: the planes its order
         // groups. A capped launch's cube walks several boxes, a launch apart.
         let box_columns = blueprint.partitioning.columns();
@@ -395,7 +396,7 @@ impl PlaneShuffleMatmulRoutine {
     ) -> usize {
         let runs = problem
             .n
-            .div_ceil(microkernel.columns() * microkernel.groups_along_n);
+            .div_ceil(microkernel.columns() * microkernel.groups_along_n());
         divisor_at_most(runs, settings.planes.get())
     }
 
@@ -504,7 +505,7 @@ impl PlaneShufflePackedPlacement {
         let microkernel =
             PlaneShuffleMatmulMicrokernel::best(hw, &view.work_item(), microkernel_settings)?;
         let (columns, _) = microkernel.column_cut();
-        let runs = problem.n / (microkernel.columns() * microkernel.groups_along_n);
+        let runs = problem.n / (microkernel.columns() * microkernel.groups_along_n());
         let planes = divisor_at_most(
             runs,
             planes_target
@@ -664,7 +665,7 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
                 binding.rhs,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel.software_matmul(),
+                blueprint.microkernel,
                 [sum, out],
             );
         }
@@ -765,7 +766,7 @@ mod tests {
                     (Err(Decline::Unserved { why: details }), false) => {
                         assert_eq!(
                             details,
-                            PlaneShuffleMatmulMicrokernel::DECLINE,
+                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
                             "{settings}"
                         )
                     }
@@ -832,7 +833,7 @@ mod tests {
             )
             .expect("the default prepares on a committed wave32");
             (
-                blueprint.microkernel.rows,
+                blueprint.microkernel.rows(),
                 blueprint.partitioning.cube_space().extent(M),
             )
         };
@@ -858,7 +859,7 @@ mod tests {
                     continue;
                 };
                 let microkernel = &blueprint.microkernel;
-                let run = (microkernel.columns() * microkernel.groups_along_n) as u64;
+                let run = (microkernel.columns() * microkernel.groups_along_n()) as u64;
                 let runs = 48u64.div_ceil(run);
                 let planes = blueprint.partitioning.columns() / run;
                 assert!(
@@ -893,8 +894,8 @@ mod tests {
         };
         let (wave32, wave32_grid) = prepare(devices::strix_halo());
         let (wave64, wave64_grid) = prepare(devices::cdna_wave64());
-        assert_eq!(wave32.microkernel.units_along_k, 32);
-        assert_eq!(wave64.microkernel.units_along_k, 64);
+        assert_eq!(wave32.microkernel.units_along_k(), 32);
+        assert_eq!(wave64.microkernel.units_along_k(), 64);
         assert_eq!(wave32_grid.planes().width, 32);
         assert_eq!(wave64_grid.planes().width, 64);
     }
@@ -1080,7 +1081,7 @@ mod tests {
                     (Err(Decline::Unserved { why: details }), false) => {
                         assert_eq!(
                             details,
-                            PlaneShuffleMatmulMicrokernel::DECLINE,
+                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
                             "{settings}"
                         )
                     }
@@ -1171,6 +1172,24 @@ mod tests {
             .err(),
             Some(PlaneShuffleMatmulRoutine::PERSISTENT_FLOAT)
         );
+    }
+
+    /// Every packed product whose rows round to one count held runs one kernel: the microkernel
+    /// its launch compiles holds the rows it holds, not the product's.
+    #[test]
+    fn packed_products_holding_the_same_rows_compile_one_microkernel() {
+        let hw = devices::strix_halo();
+        let settings = PlaneShuffleMatmulRoutineSettings::PACKED;
+        let microkernel = |m| {
+            let (blueprint, _) =
+                PlaneShuffleMatmulRoutine::prepare(&hw, &packed_projection(m), &settings)
+                    .expect("PACKED prepares on a committed wave32");
+            blueprint.microkernel
+        };
+        let held = microkernel(8);
+        for m in 5..8 {
+            assert_eq!(microkernel(m), held, "{m} rows");
+        }
     }
 
     /// A product of no rows, or of more than a work item holds, is declined before anything is

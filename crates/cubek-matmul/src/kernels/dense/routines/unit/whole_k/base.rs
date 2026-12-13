@@ -184,7 +184,7 @@ impl Routine for UnitWholeKMatmulRoutine {
         );
         let (cube, block) = (partitioning.cube_space().space, partitioning.leaf());
         let plane_row = block.extent(N) * Self::blocks_per_plane(partitioning);
-        let rhs_run = match blueprint.microkernel.orders.rhs {
+        let rhs_run = match blueprint.microkernel.statement().orders.rhs {
             BindingOrder::InBufferOrder => cube.extent(K),
             BindingOrder::Stated => plane_row,
         };
@@ -383,8 +383,7 @@ mod tests {
         }
     }
 
-    /// It holds from one row to its bound and declines past it, so the selector's float few-rows
-    /// bound is its own as much as the plane shuffle's.
+    /// It holds from one row to its unit's bound on rows held whole, and declines past it.
     #[test]
     fn it_holds_its_rows_and_declines_past_them() {
         let hw = devices::rdna_range();
@@ -396,9 +395,9 @@ mod tests {
                 &settings,
             )
         };
-        assert!(rows(PlaneShuffleMatmulMicrokernel::MAX_ROWS).is_ok());
+        assert!(rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT).is_ok());
         assert_eq!(
-            rows(PlaneShuffleMatmulMicrokernel::MAX_ROWS + 1).err(),
+            rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT + 1).err(),
             Some(UnitRegistersMatmulMicrokernel::WHOLE_ROWS_OUT_OF_RANGE)
         );
     }

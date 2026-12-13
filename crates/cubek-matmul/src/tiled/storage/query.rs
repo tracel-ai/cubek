@@ -10,7 +10,7 @@ use cubecl::{
     zspace::metadata::Metadata,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
+use cubek_microkernel::matmul::plane::{PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel};
 use cubek_std::{
     Hardware,
     layout::{
@@ -29,13 +29,18 @@ use crate::definition::MatmulSetupError;
 
 /// The order a packed matrix's tiles lie in on `hw` ([`TileWords`]), which its writer stores and
 /// every reader binds: row by row where a reader takes a row's run whole, the TMA engine filling
-/// a stage or a tensor-core plane decoding one ([`PlaneFragmentMatmulMicrokernel::decodes_on`]); block
-/// by block everywhere else, where software reads the tile a load at a time and a load is then a
-/// block of several rows.
+/// a stage or a tensor-core plane decoding each code of one once
+/// ([`PlaneFragmentMatmulMicrokernel::decoding_on`]); block by block everywhere else, where
+/// software reads the tile a load at a time and a load is then a block of several rows.
 pub fn tile_words(hw: &Hardware) -> TileWords {
-    match hw.bulk_tensor_copy() || PlaneFragmentMatmulMicrokernel::decodes_on(hw) {
-        true => TileWords::RowByRow,
-        false => TileWords::BlockByBlock,
+    match (
+        hw.bulk_tensor_copy(),
+        PlaneFragmentMatmulMicrokernel::decoding_on(hw),
+    ) {
+        (true, _) | (false, PlaneFragmentDecoding::EachCodeOnce) => TileWords::RowByRow,
+        (false, PlaneFragmentDecoding::EachCodeRepeated | PlaneFragmentDecoding::Unoffered) => {
+            TileWords::BlockByBlock
+        }
     }
 }
 
@@ -250,5 +255,19 @@ mod tests {
         ] {
             assert_eq!(tile_words(&software), TileWords::BlockByBlock);
         }
+    }
+
+    /// RDNA3's planes decode each code of a packed rhs repeated, so its matrices keep their tiles
+    /// block by block, as written and as the Tune Key reads them off the matrix; RDNA4's decode
+    /// each code once and lay theirs row by row.
+    #[test]
+    fn a_plane_decoding_each_code_repeated_keeps_its_tiles_block_by_block() {
+        let rdna3 = devices::rdna3();
+        assert_eq!(tile_words(&rdna3), TileWords::BlockByBlock);
+        let scheme = cubek_std::layout::tile_order::nvfp4_scheme();
+        let written = super::tile_order_on(&rdna3, &scheme, (128, 8), (512, 288))
+            .expect("NVFP4 lays a tile of whole blocks");
+        assert_eq!(written.words(), TileWords::BlockByBlock);
+        assert_eq!(tile_words(&devices::rdna4()), TileWords::RowByRow);
     }
 }

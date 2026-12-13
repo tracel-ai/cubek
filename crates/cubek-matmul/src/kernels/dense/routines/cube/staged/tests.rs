@@ -756,19 +756,20 @@ mod base {
     }
 
     /// The boxes staging a packed rhs as it is stored, its planes decoding it as each fragment
-    /// loads, are listed where a plane decodes each code once: on RDNA4, whose lane map holds each
-    /// cell of a fragment in one unit, the cube staged routine and the hypercube both prepare the
-    /// tall box against an NVFP4 weight at rows and columns no box divides, the hypercube's cubes
-    /// staging the weight as the cube staged walk does. On RDNA3, whose plane holds each cell
-    /// twice, a plane decodes no packed rhs as it loads, and none is listed.
+    /// loads, are listed where a plane decodes it: on RDNA4 the cube staged routine and the
+    /// hypercube both prepare the tall box against an NVFP4 weight at rows and columns no box
+    /// divides, the hypercube's cubes staging the weight as the cube staged walk does. RDNA3's
+    /// plane holds each cell twice, so it decodes every code twice: slower, so raced, and listed.
     #[test]
-    fn a_packed_rhs_staged_as_stored_is_listed_where_each_code_decodes_once() {
+    fn a_packed_rhs_staged_as_stored_is_listed_where_a_plane_decodes_it() {
         use crate::kernels::{
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
         };
         use cubecl::ir::amd::AmdWmma;
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
-        use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
+        use cubek_microkernel::matmul::plane::{
+            PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel,
+        };
 
         let problem = against_an_nvfp4_weight();
         let stored = CubeStagedMatmulRoutine::STORED_WIDEST
@@ -794,12 +795,13 @@ mod base {
             .expect("RDNA4's hypercube runs the tall box");
 
         let rdna3 = rocm_rdna(AmdWmma::Rdna3);
-        assert!(PlaneFragmentMatmulMicrokernel::decodes_on(&rdna4));
-        assert!(!PlaneFragmentMatmulMicrokernel::decodes_on(&rdna3));
+        let decoding = PlaneFragmentMatmulMicrokernel::decoding_on;
+        assert_eq!(decoding(&rdna4), PlaneFragmentDecoding::EachCodeOnce);
+        assert_eq!(decoding(&rdna3), PlaneFragmentDecoding::EachCodeRepeated);
         let rdna3 = CubeStagedMatmulRoutine::packed_settings(&rdna3);
         for settings in stored {
             assert!(
-                !rdna3.contains(&CubeStagedMatmulRoutineSettings::on_grid(settings)),
+                rdna3.contains(&CubeStagedMatmulRoutineSettings::on_grid(settings)),
                 "{settings}"
             );
         }

@@ -53,7 +53,7 @@ fn bounded_window_kernel<EA: Numeric, EO: Float>(
     out: &mut TileTensor<'_>,
     bias: ComptimeOption<&TileTensor<'static>>,
     partitioning: Partitioning,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
     #[comptime] bounded: Vec<Dimension>,
     #[comptime] bias_dimensions: Vec<Dimension>,
     extents: Sequence<usize>,
@@ -70,7 +70,7 @@ fn bounded_window_kernel<EA: Numeric, EO: Float>(
             &rhs,
             &out,
             &bias,
-            block,
+            microkernel,
             bounded.clone(),
             &extents,
         );
@@ -171,7 +171,9 @@ impl ScopeChecker for BoundedWindowScopeChecker {
                 bound(&out, &[B, CO], units),
                 Some(bound(&bias, &[CO], units)).into(),
                 launcher.partitioning_arg(),
-                microkernel.software_matmul().split_edge(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    microkernel.software_matmul().split_edge(),
+                ),
                 vec![B, CO],
                 vec![CO],
                 extents,

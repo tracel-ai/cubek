@@ -4,7 +4,9 @@ use cubecl::tile::launch::CopyEngine;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space, StageStorage};
 use cubek_microkernel::matmul::plane::{PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel};
-use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands, MatmulWorkItem};
+use cubek_microkernel::matmul::{
+    MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::StageLayout;
 
@@ -53,10 +55,10 @@ impl ConvTiles {
     ) -> Self {
         let step = ConvStep::new(
             problem,
-            InstructionShape::from(&plane.instruction).depth_cells,
+            InstructionShape::from(&plane.instruction()).depth_cells,
         );
         let roles = problem.roles();
-        let instruction = InstructionShape::from(&plane.instruction);
+        let instruction = InstructionShape::from(&plane.instruction());
         let run = |operand| run_cells(&roles, &instruction, &step, operand);
         let cells = |operand| settings.vectors.cells(run(operand));
         let runs = MatmulOperands {
@@ -130,7 +132,7 @@ impl ConvTiles {
                 StagedOperands::Both,
                 item,
                 storage,
-                self.plane.orders,
+                self.plane.statement().orders,
                 cubek_microkernel::matmul::MatmulOperands::AS_BOUND,
                 item.packings(),
                 |_| CopyEngine::Units,
@@ -232,7 +234,7 @@ impl ConvTiles {
 impl ConvTiles {
     /// The rows, columns and depth of the instruction the plane contracts through.
     fn instruction(&self) -> InstructionShape {
-        InstructionShape::from(&self.plane.instruction)
+        InstructionShape::from(&self.plane.instruction())
     }
 
     /// The edge of the innermost box along each dimension.
