@@ -121,6 +121,8 @@ impl Routine for CubeStagedAttentionRoutine {
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.admit_extents()?;
+        problem.admit_on(hw)?;
         let packed = match problem.cache {
             AttentionCacheLayout::Packed(PackedLayout {
                 fixup: KeyFixup::Qjl,

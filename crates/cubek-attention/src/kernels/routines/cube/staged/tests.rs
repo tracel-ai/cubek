@@ -3,6 +3,7 @@
 
 mod fragment {
     use super::super::*;
+    use crate::kernels::test_support::storing_fp8;
     use crate::kernels::{AttentionRoutineProblem, QueryOrder};
     use cubecl::tile::launch::{CopyEngine, Decline};
     use cubek_microkernel::attention::AttentionRead;
@@ -267,7 +268,7 @@ mod fragment {
         let target = TargetProperties {
             mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
         };
-        Hardware::new(hw.properties, &target)
+        storing_fp8(Hardware::new(hw.properties, &target))
     }
 
     /// Planes holding their query in registers take its stage's bytes out of the cube's shared

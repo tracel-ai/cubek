@@ -669,10 +669,11 @@ mod tests {
     use super::*;
     use crate::kernels::test_support::{cached, offering, offering_fp8, qwen};
     use crate::kernels::{
-        ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, CubeShuffleAttentionRoutineSettings,
-        CubeStagedAttentionRoutineSettings, HypercubeFragmentPartialAttentionRoutineSettings,
-        HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
-        KeyFixup, KvBitWidths, PackedLayout, UnitAttentionRoutineSettings,
+        ATTENTION_EXTENT_EMPTY, ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT,
+        CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
+        HypercubeFragmentPartialAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+        HypercubeStreamFragmentAttentionRoutineSettings, KeyFixup, KvBitWidths, PackedLayout,
+        UnitAttentionRoutineSettings,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
@@ -974,5 +975,22 @@ mod tests {
         let declined = AttentionExecutor::prepare(&hw, &PARTIAL, &qwen(1, 4096));
 
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// Every kernel, pinned, declines a problem of no sequence as unsupported, the stream routine,
+    /// whose grid is the device's and not the problem's, among them.
+    #[test]
+    fn every_kernel_declines_an_empty_problem() {
+        let hw = offering(devices::h100(), 16);
+        let empty = AttentionRoutineProblem {
+            batch_count: 0,
+            ..qwen(1, 4096).unbounded()
+        };
+
+        for kernel in AttentionKernel::ALL {
+            let declined = AttentionExecutor::lead(&hw, kernel, &empty);
+
+            assert_eq!(declined.err(), Some(ATTENTION_EXTENT_EMPTY), "{kernel}");
+        }
     }
 }

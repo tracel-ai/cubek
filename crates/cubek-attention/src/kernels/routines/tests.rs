@@ -1,7 +1,7 @@
 //! The routines' candidate lists reach every value autotune needs on each lever: the step of
 //! keys, the box of queries, the cuts of the keys across cubes and planes.
 
-use crate::kernels::test_support::{cached, offering, offering_fp8, qwen};
+use crate::kernels::test_support::{cached, offering, offering_fp8, qwen, storing_fp8};
 use crate::kernels::*;
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
@@ -165,7 +165,7 @@ fn fragment_reads(hw: &Hardware, problem: &AttentionRoutineProblem) -> BTreeSet<
 #[test]
 fn every_fp8_cache_is_read_at_a_prompt_and_at_a_decode_step() {
     let hw = offering_fp8();
-    let without = offering(devices::rtx_pro_6000(), 16);
+    let without = storing_fp8(offering(devices::rtx_pro_6000(), 16));
     let (e4m3, f16) = (format!("{E4M3:?}"), format!("{F16:?}"));
     for (key, value) in FP8_CACHES {
         let (prompt, decode) = (

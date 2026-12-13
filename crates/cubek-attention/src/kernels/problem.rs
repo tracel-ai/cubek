@@ -1,6 +1,7 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
 use crate::kernels::{AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement};
+use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
@@ -11,9 +12,16 @@ use cubek_microkernel::attention::{
     AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
     B, D, DV, G, KV, Q, S,
 };
+use cubek_std::Hardware;
 use cubek_std::routine::EstimatedProblem;
-use cubek_std::tensor::PlainTensor;
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use serde::{Deserialize, Serialize};
+
+/// What every attention routine declines of an empty problem: no sequence, head, query or feature,
+/// whose output holds nothing to write.
+pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::Unserved {
+    why: "an attention routine computes at least one sequence, head, query and feature",
+};
 
 /// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / g]ᵀ · scale) · value[b, h / g]`, `g` the
 /// `group_count`, as the host describes it, its queries along the dimension [`QueryDimension`]
@@ -104,7 +112,7 @@ impl AttentionRoutineProblem {
     /// The element every microkernel of this kind sums in, whatever it reads and writes.
     pub const SUM: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// The widest capacity [`capacity_classes`](Self::capacity_classes) lists: a multiple of
+    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a multiple of
     /// every step of keys a routine walks.
     pub const WIDEST_CAPACITY_CLASS: usize = 2048;
 
@@ -114,20 +122,20 @@ impl AttentionRoutineProblem {
     /// rather than its last step's alone.
     pub const WIDEST_STEP: usize = 256;
 
-    /// The capacities, up to `limit`, a caller compiling ahead of time runs a prefill at: every
-    /// power of two from 2 to [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS), the last
-    /// one inside `limit` standing for it.
+    /// The capacities, up to `limit_count` keys, a caller compiling ahead of time runs a prefill
+    /// at: every power of two from 2 to [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS),
+    /// the last one inside `limit_count` standing for it.
     ///
     /// A routine's launch compiles apart where the capacity is not a multiple of its step of keys,
     /// the walk's last step then bounded. Two is a multiple of no step wider than it, and the
     /// widest class of every step, so a walk over the classes compiles both launches of every
     /// setting; the powers between land the tuning key's buckets
     /// ([`AttentionKey`](crate::kernels::AttentionKey)).
-    pub fn capacity_classes(limit: usize) -> Vec<usize> {
+    pub fn capacity_classes_up_to(limit_count: usize) -> Vec<usize> {
         let mut classes = Vec::new();
         for class in std::iter::successors(Some(2usize), |class| Some(class * 2)) {
-            classes.push(class.min(limit));
-            if class >= limit || class >= Self::WIDEST_CAPACITY_CLASS {
+            classes.push(class.min(limit_count));
+            if class >= limit_count || class >= Self::WIDEST_CAPACITY_CLASS {
                 break;
             }
         }
@@ -144,6 +152,46 @@ impl AttentionRoutineProblem {
     /// too small.
     pub fn admit_workspace(&self, required: AttentionWorkspaceBytes) -> Result<(), Decline> {
         required.held_by(self.workspace)
+    }
+
+    /// Nothing, where `hw` runs every element of this problem: it computes in and stores the
+    /// query's, and stores each side of the cache's. What every routine checks as it prepares.
+    ///
+    /// # Errors
+    ///
+    /// [`ELEMENT_NOT_ON_DEVICE`].
+    pub fn admit_on(&self, hw: &Hardware) -> Result<(), Decline> {
+        let usage = |element| hw.properties.features.type_usage(element);
+        let computed =
+            usage(self.elements.query).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
+        let stored = [self.elements.key, self.elements.value]
+            .into_iter()
+            .all(|side| usage(side).contains(TypeUsage::Buffer));
+        match computed && stored {
+            true => Ok(()),
+            false => Err(ELEMENT_NOT_ON_DEVICE),
+        }
+    }
+
+    /// Nothing, where this problem has a sequence, a head, a query and a feature: what every
+    /// routine checks as it prepares, an empty output being no launch.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_EXTENT_EMPTY`].
+    pub fn admit_extents(&self) -> Result<(), Decline> {
+        let extents = [
+            self.batch_count,
+            self.kv_head_count,
+            self.group_count,
+            self.query_count,
+            self.head_dim_count,
+            self.value_dim_count,
+        ];
+        match extents.contains(&0) {
+            true => Err(ATTENTION_EXTENT_EMPTY),
+            false => Ok(()),
+        }
     }
 
     /// This problem on a workspace of any size: what the bytes a launch keeps are counted on.
@@ -190,53 +238,6 @@ impl AttentionRoutineProblem {
         ])
     }
 
-    /// A problem of dense operands of `element` throughout, their views starting where their
-    /// buffers do: what a routine's pure tests prepare against.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dense(
-        (batch, heads, kv_heads): (usize, usize, usize),
-        (queries, keys): (usize, usize),
-        (head, value): (usize, usize),
-        element: ElemType,
-    ) -> Self {
-        let aligned = |innermost: usize| ElemAlignment::new(&[1, innermost], &[innermost, 1]);
-        Self {
-            batch_count: batch,
-            kv_head_count: kv_heads,
-            group_count: heads / kv_heads,
-            query_count: queries,
-            key_count: keys,
-            head_dim_count: head,
-            value_dim_count: value,
-            visibility: AttentionVisibility::Attended,
-            elements: AttentionOperands {
-                query: element,
-                key: element,
-                value: element,
-                out: element,
-            },
-            elem_alignments: AttentionOperands {
-                query: aligned(head),
-                key: aligned(head),
-                value: aligned(value),
-                // The output's heads are adjacent, so a query head's row starts a row apart.
-                out: aligned(value),
-            },
-            start_bytes: AttentionOperands {
-                query: 0,
-                key: 0,
-                value: 0,
-                out: 0,
-            },
-            cache: AttentionCacheLayout::Sequences,
-            queries: QueryLayout::Dense {
-                dimension: QueryDimension::Positions,
-            },
-            workspace: None,
-        }
-    }
-
     /// Elements `operand` holds.
     pub fn elements_of(&self, operand: AttentionOperand) -> usize {
         let (queries, keys) = (
@@ -279,6 +280,55 @@ impl AttentionRoutineProblem {
             .dimension()
             .caller_extents(self.group_count, self.query_count);
         (self.batch_count, self.kv_head_count * group, queries)
+    }
+}
+
+#[cfg(test)]
+impl AttentionRoutineProblem {
+    /// A problem of dense operands of `element` throughout, their views starting where their
+    /// buffers do: what a routine's pure tests prepare against.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dense(
+        (batch, heads, kv_heads): (usize, usize, usize),
+        (queries, keys): (usize, usize),
+        (head, value): (usize, usize),
+        element: ElemType,
+    ) -> Self {
+        let aligned = |innermost: usize| ElemAlignment::new(&[1, innermost], &[innermost, 1]);
+        Self {
+            batch_count: batch,
+            kv_head_count: kv_heads,
+            group_count: heads / kv_heads,
+            query_count: queries,
+            key_count: keys,
+            head_dim_count: head,
+            value_dim_count: value,
+            visibility: AttentionVisibility::Attended,
+            elements: AttentionOperands {
+                query: element,
+                key: element,
+                value: element,
+                out: element,
+            },
+            elem_alignments: AttentionOperands {
+                query: aligned(head),
+                key: aligned(head),
+                value: aligned(value),
+                // The output's heads are adjacent, so a query head's row starts a row apart.
+                out: aligned(value),
+            },
+            start_bytes: AttentionOperands {
+                query: 0,
+                key: 0,
+                value: 0,
+                out: 0,
+            },
+            cache: AttentionCacheLayout::Sequences,
+            queries: QueryLayout::Dense {
+                dimension: QueryDimension::Positions,
+            },
+            workspace: None,
+        }
     }
 }
 
@@ -354,7 +404,9 @@ impl QueryDimension {
             Self::GroupHeads => (queries, 1),
         }
     }
+}
 
+impl QueryDimension {
     /// `tensor`'s heads split into a group per key head over the same buffer, the queries along
     /// this dimension: `[b, kv, g, q, x]`, or where it walks the group's heads `[b, kv, q, g, x]`,
     /// the single position and the heads trading places. `dims` names which of the tensor's four
@@ -386,27 +438,63 @@ impl QueryDimension {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::test_support::{offering, qwen};
+    use crate::kernels::test_support::{cached, offering, qwen, storing_fp8};
     use crate::kernels::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
     use cubek_microkernel::attention::{AttentionRead, S};
     use cubek_std::Hardware;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
 
+    /// An `e4m3` cache is admitted on a device that stores the element, and declined on one that
+    /// does not.
+    #[test]
+    fn an_element_the_device_does_not_store_declines() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let problem = cached(1, 4096, e4m3, e4m3);
+
+        assert_eq!(
+            problem.admit_on(&devices::m2_pro()),
+            Err(ELEMENT_NOT_ON_DEVICE)
+        );
+        assert_eq!(problem.admit_on(&storing_fp8(devices::m2_pro())), Ok(()));
+    }
+
+    /// A problem of no sequence or no query is declined; one of each is admitted.
+    #[test]
+    fn an_empty_problem_declines() {
+        let one = qwen(1, 1);
+
+        assert_eq!(one.admit_extents(), Ok(()));
+        for empty in [
+            AttentionRoutineProblem {
+                batch_count: 0,
+                ..one.clone()
+            },
+            AttentionRoutineProblem {
+                query_count: 0,
+                ..one.clone()
+            },
+        ] {
+            assert_eq!(empty.admit_extents(), Err(ATTENTION_EXTENT_EMPTY));
+        }
+    }
+
     /// Every power of two up to the widest class, the last inside the limit standing for it.
     #[test]
     fn capacity_classes_are_the_powers_of_two_to_the_widest() {
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(1 << 20),
+            AttentionRoutineProblem::capacity_classes_up_to(1 << 20),
             vec![2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
         );
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(100),
+            AttentionRoutineProblem::capacity_classes_up_to(100),
             vec![2, 4, 8, 16, 32, 64, 100]
         );
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(64),
+            AttentionRoutineProblem::capacity_classes_up_to(64),
             vec![2, 4, 8, 16, 32, 64]
         );
     }

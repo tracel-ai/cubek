@@ -1,5 +1,7 @@
 mod base;
 mod binding;
+#[cfg(test)]
+mod tests;
 
 pub use base::*;
 

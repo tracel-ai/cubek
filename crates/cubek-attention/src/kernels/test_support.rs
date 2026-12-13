@@ -7,7 +7,7 @@ use crate::kernels::{
 };
 use crate::{Attention, AttentionStrategy};
 use cubecl::client::Client;
-use cubecl::features::MmaConfig;
+use cubecl::features::{MmaConfig, TypeUsage};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
@@ -78,10 +78,19 @@ pub(crate) fn offering_fp8() -> Hardware {
         n: 8,
         k,
     };
-    devices::offering_mma(
+    storing_fp8(devices::offering_mma(
         devices::rtx_pro_6000(),
         [form(f16, 8), form(f16, 16), form(e4m3, 32)],
-    )
+    ))
+}
+
+/// `hw` storing `e4m3` values and converting them, as a device whose runtime runs FP8 does.
+pub(crate) fn storing_fp8(mut hw: Hardware) -> Hardware {
+    devices::features(&mut hw).types.elem.insert(
+        ElemType::Float(FloatKind::E4M3),
+        TypeUsage::Buffer | TypeUsage::Conversion,
+    );
+    hw
 }
 
 /// The key of [`qwen`]'s attention: `queries` positions over `keys`, no mask and no workspace.

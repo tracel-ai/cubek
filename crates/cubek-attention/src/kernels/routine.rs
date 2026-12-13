@@ -20,6 +20,9 @@ use cubek_std::routine::{Grid, Routine};
 ///
 /// # Guarantees
 ///
+/// - Every `prepare` declines an empty problem
+///   ([`AttentionRoutineProblem::admit_extents`]) and an element its device does not run
+///   ([`AttentionRoutineProblem::admit_on`]).
 /// - A `prepare` whose launch keeps anything in the workspace declines
 ///   [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) and
 ///   [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT) itself, the capacity read off
