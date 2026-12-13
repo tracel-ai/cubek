@@ -3,7 +3,8 @@ use cubecl::tile::Tile;
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One unit's run: every line of `out`, the unit's window of the output, drawn from `D` in turn
-/// off a generator seeded for the unit's position in the launch.
+/// off a generator seeded for the unit's position in the launch. A last draw that reaches past
+/// the window writes only its lines inside it.
 #[cube]
 pub fn unit_random_microkernel<D: Distribution, E: Numeric, N: Size>(
     out: &mut Tile,
@@ -14,7 +15,7 @@ pub fn unit_random_microkernel<D: Distribution, E: Numeric, N: Size>(
     let mut state = PrngState::<N>::seeded(ABSOLUTE_POS, seeds);
     let params = D::params::<E, N>(args);
     let lines_per_draw = D::LINES_PER_DRAW;
-    let draws = out.flat::<E, N>().shape() / lines_per_draw;
+    let draws = out.flat::<E, N>().shape().div_ceil(lines_per_draw);
     let mut lines = out.flat_mut::<E, N>();
     for nth in 0..draws {
         let drawn = D::draw::<E, N>(&params, &mut state, form);

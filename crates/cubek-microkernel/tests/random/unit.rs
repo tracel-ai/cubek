@@ -5,10 +5,11 @@ use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
-use crate::random::{F32, Random, RandomCase, RandomScope};
+use crate::random::{BF16, F16, F32, HostDistribution, Random, RandomCase, RandomScope};
 
 /// A unit draws every distribution value for value as the host replays it, at each of its
-/// settings, one and four values a line.
+/// settings, over an odd run whose last normal draw has one line past it, one and four values a
+/// line, in `f32` and `f16`.
 #[test]
 fn a_unit_draws_every_distribution_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -17,10 +18,34 @@ fn a_unit_draws_every_distribution_like_the_host() {
         .flat_map(|settings| {
             let scope = RandomScope::Unit {
                 settings,
-                lines: 64,
+                lines: 63,
             };
-            RandomCase::every_distribution(scope, &[1, 4], &[F32])
+            RandomCase::every_distribution(scope, &[1, 4], &[F32, F16])
         })
         .collect();
+    Random { hw }.check(cases);
+}
+
+/// A uniform draw never writes its upper bound, where the element rounds half the interval up to
+/// it: a step of one at 1024 in `f16`, at 128 in `bf16` and at 2^23 in `f32`.
+#[test]
+fn a_unit_never_writes_a_uniform_upper_bound() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = UnitRandomMicrokernel::settings(&hw)[0];
+    let cases = [
+        (F16, 1024.0, 1025.0),
+        (BF16, 128.0, 129.0),
+        (F32, 8_388_608.0, 8_388_609.0),
+    ]
+    .map(|(element, lower, upper)| RandomCase {
+        distribution: HostDistribution::Uniform { lower, upper },
+        scope: RandomScope::Unit {
+            settings,
+            lines: 63,
+        },
+        width: 4,
+        element,
+        cut_lines: 0,
+    });
     Random { hw }.check(cases);
 }

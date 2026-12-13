@@ -1,13 +1,22 @@
 use crate::random::interval::to_unit_interval_closed_open;
 use crate::random::{Distribution, DistributionArgs, PrngState, TranscendentalForm};
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 
-/// Values spread evenly over `[lower_bound, upper_bound)`, each draw rounded to the nearest value
-/// of the output's element.
+/// Values spread evenly over `[lower_bound, upper_bound)`: each draw rounded to the nearest value
+/// of the output's element, or to the largest one below `upper_bound` where it would round to it.
 ///
 /// # Assumptions
 ///
 /// - `lower_bound` is below `upper_bound`, and both are finite in the output's element.
+/// - The output's element is an integer, `bool`, `f16`, `bf16`, `tf32`, `flex32`, `f32` or `f64`:
+///   a narrower float rounds a draw clamped on the `f32` grid, which can still reach
+///   `upper_bound`.
+///
+/// # Guarantees
+///
+/// - Every value written is below `upper_bound`, and at least the output element's nearest value
+///   to `lower_bound`.
 #[derive(CubeLaunch, CubeType)]
 pub struct Uniform {
     pub lower_bound: f32,
@@ -21,6 +30,9 @@ pub struct UniformParams<N: Size> {
     pub scale: Vector<f32, N>,
     /// The interval's lower bound.
     pub offset: Vector<f32, N>,
+    /// The largest value of the output's element below the interval's upper bound, as an `f32`:
+    /// the largest value a draw writes.
+    pub largest: Vector<f32, N>,
 }
 
 #[cube]
@@ -31,6 +43,7 @@ impl Distribution for Uniform {
         UniformParams::<N> {
             scale: Vector::new(args.upper_bound - args.lower_bound),
             offset: Vector::new(args.lower_bound),
+            largest: largest_below::<E, N>(Vector::new(args.upper_bound)),
         }
     }
 
@@ -42,7 +55,7 @@ impl Distribution for Uniform {
         let unit = to_unit_interval_closed_open(state.advance());
         let uniform = fma(unit, params.scale, params.offset);
         let mut drawn = Sequence::new();
-        drawn.push(Vector::<E, N>::cast_from(uniform));
+        drawn.push(Vector::<E, N>::cast_from(uniform.min(params.largest)));
         drawn
     }
 }
@@ -52,5 +65,152 @@ impl DistributionArgs for Uniform {
 
     fn args(self) -> UniformLaunch {
         UniformLaunch::new(self.lower_bound, self.upper_bound)
+    }
+}
+
+/// The sign bit of an `f32`.
+const SIGN_BIT: u32 = 0x8000_0000;
+
+/// Mantissa bits an `f16` holds fewer of than an `f32`.
+const HALF_DROPPED_BITS: u32 = 13;
+
+/// The smallest normal `f16`, 2^-14, at and below which its values step by its subnormal step.
+const HALF_SMALLEST_NORMAL: f32 = 6.103_515_6e-5;
+
+/// The step between subnormal `f16`s, 2^-24.
+const HALF_SUBNORMAL_STEP: f32 = 5.960_464_5e-8;
+
+/// How the values of an element lie, as far as the value below one goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ValueGrid {
+    /// Whole numbers.
+    Integers,
+    /// Floats as wide in exponent as an `f32` and `dropped_bits` narrower in mantissa. An `f64`
+    /// draw lies on the `f32` grid it is computed on.
+    Floats { dropped_bits: u32 },
+    /// `f16`: ten mantissa bits and a narrower exponent, subnormal at and below 2^-14.
+    Halves,
+}
+
+impl ValueGrid {
+    /// The grid `element`'s values lie on.
+    fn of(element: ElemType) -> Self {
+        match element {
+            ElemType::Float(FloatKind::F16) => Self::Halves,
+            ElemType::Float(FloatKind::BF16) => Self::Floats { dropped_bits: 16 },
+            ElemType::Float(FloatKind::TF32) => Self::Floats {
+                dropped_bits: HALF_DROPPED_BITS,
+            },
+            ElemType::Float(_) | ElemType::Complex(_) => Self::Floats { dropped_bits: 0 },
+            ElemType::Index | ElemType::Int(_) | ElemType::UInt(_) | ElemType::Bool => {
+                Self::Integers
+            }
+        }
+    }
+}
+
+/// The largest value of `E` below `upper`, as an `f32`: `E`'s nearest value where that lies below
+/// it, the one before that otherwise.
+#[cube(harness)]
+fn largest_below<E: Numeric, N: Size>(upper: Vector<f32, N>) -> Vector<f32, N> {
+    let nearest = Vector::<f32, N>::cast_from(Vector::<E, N>::cast_from(upper));
+    let element = elem_type_of::<E>();
+    let before = match comptime!(ValueGrid::of(element)) {
+        ValueGrid::Integers => nearest - Vector::new(1.0f32),
+        ValueGrid::Floats { dropped_bits } => float_before(nearest, dropped_bits),
+        ValueGrid::Halves => half_before(nearest),
+    };
+    select_many(nearest.less_than(&upper), nearest, before)
+}
+
+/// The float before `value` on a grid as wide in exponent as an `f32` and `dropped_bits`
+/// narrower in mantissa: one step toward zero above zero, one away from it below, and the grid's
+/// smallest negative value at zero.
+#[cube]
+fn float_before<N: Size>(value: Vector<f32, N>, #[comptime] dropped_bits: u32) -> Vector<f32, N> {
+    let bits = Vector::<u32, N>::reinterpret(value);
+    let step = Vector::new(comptime!(1u32 << dropped_bits));
+    let zero = Vector::new(0.0f32);
+    let below_zero = Vector::new(comptime!(SIGN_BIT | (1u32 << dropped_bits)));
+    let negative = select_many(value.less_than(&zero), bits + step, below_zero);
+    Vector::<f32, N>::reinterpret(select_many(
+        value.greater_than(&zero),
+        bits - step,
+        negative,
+    ))
+}
+
+/// The `f16` before `value`: on the grid of its ten mantissa bits where `value` is normal, one
+/// subnormal step before it at and below the smallest normal.
+#[cube]
+fn half_before<N: Size>(value: Vector<f32, N>) -> Vector<f32, N> {
+    let normal = float_before(value, HALF_DROPPED_BITS);
+    let subnormal = value - Vector::new(HALF_SUBNORMAL_STEP);
+    let smallest_normal = Vector::new(HALF_SMALLEST_NORMAL);
+    select_many(
+        value.abs().greater_than(&smallest_normal),
+        normal,
+        subnormal,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::TestRuntime;
+    use cubecl::features::TypeUsage;
+    use cubek_test_utils::{TestOutcome, ValidationResult};
+
+    /// An `f16` bound it holds steps to the `f16` before it, one it rounds up to steps below, and
+    /// one it rounds down to is that value, across zero and the subnormals.
+    #[test]
+    fn the_largest_f16_below_a_bound_is_the_one_before_it() {
+        let largest =
+            largest_below::harness::<TestRuntime, half::f16, Const<4>>(&[1.0, 0.3, 0.0, -1.0]);
+        assert_eq!(
+            largest,
+            [0.999_511_7, 0.299_804_7, -HALF_SUBNORMAL_STEP, -1.000_976_6]
+        );
+    }
+
+    /// Below the smallest normal `f16`, values step by the subnormal step.
+    #[test]
+    fn the_largest_f16_below_a_subnormal_bound_is_a_subnormal_step_down() {
+        let largest = largest_below::harness::<TestRuntime, half::f16, Const<2>>(&[
+            HALF_SMALLEST_NORMAL,
+            -HALF_SMALLEST_NORMAL,
+        ]);
+        let below = [
+            HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
+            -HALF_SMALLEST_NORMAL - HALF_SUBNORMAL_STEP,
+        ];
+        assert_eq!(largest, below);
+    }
+
+    #[test]
+    fn the_largest_f32_below_a_bound_is_the_one_before_it() {
+        let largest = largest_below::harness::<TestRuntime, f32, Const<2>>(&[101.0, -2.0]);
+        assert_eq!(largest, [101.0f32.next_down(), (-2.0f32).next_down()]);
+    }
+
+    #[test]
+    fn the_largest_integer_below_a_bound_is_the_one_before_it() {
+        let largest = largest_below::harness::<TestRuntime, i32, Const<4>>(&[5.0, 4.5, -0.5, -1.5]);
+        assert_eq!(largest, [4.0, 4.0, -1.0, -2.0]);
+    }
+
+    #[test]
+    fn the_largest_bf16_below_a_bound_is_the_one_before_it() {
+        let client = cubecl::test_device().client();
+        let usage = client
+            .properties()
+            .features
+            .type_usage(ElemType::Float(FloatKind::BF16));
+        if !usage.contains(TypeUsage::Conversion) {
+            let why = "the device converts no bf16".to_string();
+            return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
+        }
+        let largest = largest_below::harness::<TestRuntime, half::bf16, Const<2>>(&[1.0, -1.0]);
+        assert_eq!(largest, [0.996_093_75, -1.007_812_5]);
     }
 }

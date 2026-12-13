@@ -58,7 +58,7 @@ impl HostDistribution {
             Self::Uniform { lower, upper } => {
                 let unit = HostGenerator::closed_open(generator.advance());
                 let uniform = unit.mul_add(upper - lower, lower);
-                vec![rounded(element, uniform)]
+                vec![rounded(element, uniform.min(largest_below(element, upper)))]
             }
             Self::Bernoulli { probability } => {
                 let uniform = HostGenerator::closed_open(generator.advance());
@@ -84,6 +84,35 @@ fn rounded(element: ElemType, value: f32) -> f32 {
         F16 => half::f16::from_f32(value).to_f32(),
         BF16 => half::bf16::from_f32(value).to_f32(),
         _ => value,
+    }
+}
+
+/// The largest value of `element` below `upper`: its nearest value, stepped down a value at a
+/// time while it is not below.
+fn largest_below(element: ElemType, upper: f32) -> f32 {
+    // Sign and magnitude in 16 bits: a step toward zero above it, away below, the smallest
+    // negative value at zero.
+    let before = |bits: u16| match (bits & 0x7fff, bits & 0x8000) {
+        (0, _) => 0x8001,
+        (_, 0) => bits - 1,
+        _ => bits + 1,
+    };
+    match element {
+        F16 => {
+            let mut value = half::f16::from_f32(upper);
+            while value.to_f32() >= upper {
+                value = half::f16::from_bits(before(value.to_bits()));
+            }
+            value.to_f32()
+        }
+        BF16 => {
+            let mut value = half::bf16::from_f32(upper);
+            while value.to_f32() >= upper {
+                value = half::bf16::from_bits(before(value.to_bits()));
+            }
+            value.to_f32()
+        }
+        _ => upper.next_down(),
     }
 }
 
