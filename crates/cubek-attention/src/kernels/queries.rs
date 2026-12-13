@@ -194,14 +194,11 @@ pub(crate) mod tests {
                 .map(|i| (((i * 7919 + seed * 104_729) % 97) as f32 - 48.) / 64.)
                 .collect()
         };
-        let scoring = AttentionScoring::standard(
-            AttentionVisibility::new(
-                true,
-                case.window.and_then(NonZeroUsize::new),
-                QueryPlacement::Last,
-            ),
-            HEAD_DIM,
-        );
+        let scoring = AttentionScoring::standard(AttentionVisibility::new(
+            true,
+            case.window.and_then(NonZeroUsize::new),
+            QueryPlacement::Last,
+        ));
         let sequences = case.queries.len();
         let per_key = KV_HEAD_COUNT * KEY_COUNT * HEAD_DIM;
         let per_query = HEAD_COUNT * HEAD_DIM;
@@ -216,10 +213,10 @@ pub(crate) mod tests {
         let cache = |key: &[f32], value: &[f32], count: usize| {
             if !case.paged {
                 let shape = [count, KV_HEAD_COUNT, KEY_COUNT, HEAD_DIM];
-                return KvSource::new(AttentionCache::Float {
-                    key: tensor(&shape, f16, key.to_vec()),
-                    value: tensor(&shape, f16, value.to_vec()),
-                });
+                return KvSource::new(AttentionCache::float(
+                    tensor(&shape, f16, key.to_vec()),
+                    tensor(&shape, f16, value.to_vec()),
+                ));
             }
             let per_sequence = KEY_COUNT / PAGE_KEY_COUNT;
             let pooled = |values: &[f32]| -> Vec<f32> {
@@ -244,10 +241,10 @@ pub(crate) mod tests {
                 HEAD_DIM,
             ];
             let table: Vec<f32> = (0..count * per_sequence).map(|page| page as f32).collect();
-            KvSource::new(AttentionCache::Float {
-                key: tensor(&shape, f16, pooled(key)),
-                value: tensor(&shape, f16, pooled(value)),
-            })
+            KvSource::new(AttentionCache::float(
+                tensor(&shape, f16, pooled(key)),
+                tensor(&shape, f16, pooled(value)),
+            ))
             .paged(tensor(&[count, per_sequence], u32, table))
         };
         let lengths = |lengths: &[usize]| {
@@ -371,16 +368,14 @@ pub(crate) mod tests {
             .map(|b| (1 + b % PAGE_KEY_COUNT) as f32)
             .collect();
         let cache = || {
-            KvSource::new(AttentionCache::Float {
-                key: tensor(&pool, f16, keys.clone()),
-                value: tensor(&pool, f16, cached_values.clone()),
-            })
+            KvSource::new(AttentionCache::float(
+                tensor(&pool, f16, keys.clone()),
+                tensor(&pool, f16, cached_values.clone()),
+            ))
             .paged(tensor(&[SEQUENCE_COUNT, 1], u32, table.clone()))
         };
-        let scoring = AttentionScoring::standard(
-            AttentionVisibility::new(true, None, QueryPlacement::Last),
-            HEAD_DIM,
-        );
+        let scoring =
+            AttentionScoring::standard(AttentionVisibility::new(true, None, QueryPlacement::Last));
         let ends: Vec<f32> = (1..=SEQUENCE_COUNT).map(|end| end as f32).collect();
         let packed = || AttentionQueries::Packed {
             query: tensor(
@@ -457,11 +452,11 @@ pub(crate) mod tests {
                     query: random(&client, &[1, HEAD_COUNT, queries, HEAD_DIM], 1),
                     lengths: PlainTensor::from_u32s(&client, &[1], &[length]),
                 };
-                let kv = KvSource::new(AttentionCache::Float {
-                    key: random(&client, &cache_shape, 2),
-                    value: random(&client, &cache_shape, 3),
-                });
-                let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+                let kv = KvSource::new(AttentionCache::float(
+                    random(&client, &cache_shape, 2),
+                    random(&client, &cache_shape, 3),
+                ));
+                let scoring = AttentionScoring::standard(visibility);
                 written(&client, launch, queries, kv, scoring)
             },
         );
@@ -485,16 +480,16 @@ pub(crate) mod tests {
                 query: random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
                 lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
             };
-            let kv = KvSource::new(AttentionCache::Float {
-                key: random(&client, &pool_shape, 2),
-                value: random(&client, &pool_shape, 3),
-            })
+            let kv = KvSource::new(AttentionCache::float(
+                random(&client, &pool_shape, 2),
+                random(&client, &pool_shape, 3),
+            ))
             .paged(PlainTensor::from_u32s(
                 &client,
                 &[1, POOL_PAGE_COUNT],
                 &table,
             ));
-            let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+            let scoring = AttentionScoring::standard(visibility);
             written(&client, launch, queries, kv, scoring)
         });
     }
@@ -546,17 +541,19 @@ pub(crate) mod tests {
         let kv = KvSource::new(AttentionCache::Float {
             key: random(&client, &pool_shape, 2),
             value: random(&client, &pool_shape, 3),
+            scales: CacheScales::default(),
+            blocks: Some(KeyBlocks {
+                table: PlainTensor::from_u32s(&client, &[1, blocks.len()], blocks),
+                position_count: NonZeroUsize::new(LISTED_BLOCK_KEY_COUNT)
+                    .expect("a block holds keys"),
+            }),
         })
-        .paged(PlainTensor::from_u32s(&client, &[1, pages.len()], pages))
-        .indexed(
-            PlainTensor::from_u32s(&client, &[1, blocks.len()], blocks),
-            NonZeroUsize::new(LISTED_BLOCK_KEY_COUNT).expect("a block holds keys"),
-        );
+        .paged(PlainTensor::from_u32s(&client, &[1, pages.len()], pages));
         let queries = AttentionQueries::Dense {
             query: random(&client, &[1, HEAD_COUNT, 1, HEAD_DIM], 1),
             lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, HEAD_DIM);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         written(&client, launch, queries, kv, scoring)
     }
 
@@ -588,11 +585,11 @@ pub(crate) mod tests {
                 longest: RUNS[0] as usize,
                 lengths: PlainTensor::from_u32s(&client, &[1], &[KEY_COUNT as u32]),
             };
-            let kv = KvSource::new(AttentionCache::Float {
-                key: random(&client, &cache_shape, 2),
-                value: random(&client, &cache_shape, 3),
-            });
-            let scoring = AttentionScoring::standard(visibility, HEAD_DIM);
+            let kv = KvSource::new(AttentionCache::float(
+                random(&client, &cache_shape, 2),
+                random(&client, &cache_shape, 3),
+            ));
+            let scoring = AttentionScoring::standard(visibility);
             written(&client, launch, queries, kv, scoring)
         });
     }

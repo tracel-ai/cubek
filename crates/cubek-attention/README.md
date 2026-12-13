@@ -20,13 +20,14 @@ Sequence `b` attends its first `lengths[b]` keys, and its `q_b` queries are the 
 they sit at positions `lengths[b] - q_b .. lengths[b]`, causal from there. A caller holding the
 cached length `c_b` passes `c_b + q_b`.
 
-**Keys and values** (`KvSource`), three choices that combine:
+**Keys and values** (`KvSource`), choices that combine:
 
 | Choice | Field | Options |
 |---|---|---|
-| What is stored | `cache` | float keys and values, or a packed cache (codes, norms, codebooks) |
+| What is stored | `cache` | float keys and values (`AttentionCache::Float`), or a packed cache (codes, norms, codebooks) |
+| What a float side is multiplied by | `AttentionCache::Float::scales` | nothing, or one `f32` over all its keys or all its values |
+| Which positions a sequence reads | `AttentionCache::Float::blocks` | every attended one, or blocks of `size` consecutive positions, a `u32` list `[b, n]` of block numbers: sequence `b`'s keys are its listed blocks laid end to end, and its length counts them |
 | Where a position lies | `pages` | each sequence's own positions `[b, kv, s, ·]`, or pools of pages `[pages, kv, page_size, ·]` named by a `u32` table `[b, pages_per_sequence]` |
-| Which positions a sequence reads | `blocks` | every attended one, or blocks of `size` consecutive positions, a `u32` list `[b, n]` of block numbers: sequence `b`'s keys are its listed blocks laid end to end, and its length counts them |
 
 A source only says how a tile of positions `[p, p + T)` of sequence `b` and key head `h` is
 loaded. The attention's answer doesn't depend on where pages break or which list is read, so neither
@@ -43,7 +44,6 @@ is an axis of the attention's space.
 | `Dense` | packed | either | none | read by the staged cube (round-only keys) and the hypercube shuffles |
 | `Packed` | float | either | none | read by the cube routines; the unit and hypercube routines decline (`PACKED_QUERIES_UNREAD`) |
 | `Packed` | packed | either | none | read by the staged cube, round-only keys only (`STAGED_FIXUP_UNREAD`) |
-| any | packed | any | a list | declined: `INDEXED_KEYS_UNREAD` |
 
 A packed cache in pages is read where it lies: its words, its norms and the keys' residual lengths
 are each a pool `[pages, kv, page_size, ·]` placed by the one table. The norms are paged by the

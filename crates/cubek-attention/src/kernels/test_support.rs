@@ -98,7 +98,7 @@ pub(crate) fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
         keys,
         1,
         visibility,
-        ScoreScale::standard(128),
+        ScoreScale::Standard,
         None,
         false,
         QueryLayout::Dense {

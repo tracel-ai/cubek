@@ -6,7 +6,7 @@ use crate::kernels::conversion::distinct_elements;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionQueries,
     AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
-    QueryDimension, QueryLayout, SCALED_PACKED_UNREAD,
+    QueryDimension, QueryLayout,
 };
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
@@ -78,6 +78,19 @@ pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::Unserved {
           element",
 };
 
+/// How an attention's admitted queries lie.
+#[derive(Clone, Debug)]
+enum AdmittedQueries {
+    /// `[b, h, q, d]`, every sequence its own queries.
+    Dense,
+    /// Every sequence's queries end to end: their `u32` cumulative counts `ends`, `[b]`, and the
+    /// most queries any sequence has, which the launch covers.
+    EndToEnd {
+        ends: PlainTensor,
+        longest_count: usize,
+    },
+}
+
 /// The tensors of one attention on one client: the query, the cache it reads, each sequence's
 /// attended length, the caller's output, and what the caller attaches beside them.
 ///
@@ -95,9 +108,8 @@ pub struct AttentionTensors {
     /// The `u32` attended length of each sequence, `[b]`: on the device, so a captured launch
     /// replays as the cache grows.
     lengths: PlainTensor,
-    /// Where every sequence's queries lie end to end: their `u32` cumulative counts `[b]`, and the
-    /// most queries any sequence has, which the launch covers.
-    query_runs: Option<(PlainTensor, usize)>,
+    /// How the queries lie: dense, or end to end.
+    queries: AdmittedQueries,
     /// The output as the kernel writes it, `[b, kv, g, q, dv]` over the caller's buffer.
     out_view: PlainTensor,
     scoring: AttentionScoring,
@@ -121,7 +133,7 @@ impl core::fmt::Debug for AttentionTensors {
             .field("query", &self.query)
             .field("kv", &self.kv)
             .field("lengths", &self.lengths)
-            .field("query_runs", &self.query_runs)
+            .field("queries", &self.queries)
             .field("out_view", &self.out_view)
             .field("scoring", &self.scoring)
             .field("logsumexp", &self.logsumexp)
@@ -161,8 +173,8 @@ impl AttentionTensors {
     /// # Errors
     ///
     /// [`ATTENTION_ELEMENT_UNVERIFIED`], [`PACKED_WIDTH_UNREAD`] and [`ATTENTION_GROUP_UNEVEN`]:
-    /// what the routines decline whatever the device; [`SCALED_PACKED_UNREAD`] and what
-    /// [`KvSource::read_as_block_pages`] declines: sources no routine reads;
+    /// what the routines decline whatever the device; what [`KvSource::read_as_block_pages`]
+    /// declines: sources no routine reads;
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run; and
     /// [`ATTENTION_QUERIES_UNREAD`], [`ATTENTION_QUERIES_UNCOUNTED`],
     /// [`ATTENTION_LENGTHS_UNREAD`], [`CACHE_SEQUENCES_DISAGREE`] and
@@ -174,8 +186,8 @@ impl AttentionTensors {
         scoring: AttentionScoring,
         out: PlainTensor,
     ) -> Result<Self, Decline> {
-        let (query, lengths, query_runs) = match queries {
-            AttentionQueries::Dense { query, lengths } => (query, lengths, None),
+        let (query, lengths, admitted) = match queries {
+            AttentionQueries::Dense { query, lengths } => (query, lengths, AdmittedQueries::Dense),
             AttentionQueries::Packed {
                 query,
                 ends,
@@ -184,7 +196,10 @@ impl AttentionTensors {
             } => (
                 Self::end_to_end(query, &ends)?,
                 lengths,
-                Some((ends, longest)),
+                AdmittedQueries::EndToEnd {
+                    ends,
+                    longest_count: longest,
+                },
             ),
         };
         if query.shape().rank() != 4 {
@@ -195,18 +210,19 @@ impl AttentionTensors {
         }
         let pools = kv.block_pools(scoring.visibility)?;
         match &kv.cache {
-            AttentionCache::Float { key, value } => Self::admit_float(client, &query, key, value)?,
-            AttentionCache::Packed(_) if kv.scales.any() => return Err(SCALED_PACKED_UNREAD),
+            AttentionCache::Float { key, value, .. } => {
+                Self::admit_float(client, &query, key, value)?
+            }
             AttentionCache::Packed(cache) => Self::admit_packed(client, &query, cache)?,
         }
         let sequences = query.shape()[0];
         kv.admit_sequences(sequences)?;
         let lengths = Self::one_per_sequence(lengths, sequences)?;
         let group = Self::group(&query, kv.num_kv_heads())?;
-        Self::admit_out(&query, &out, kv.val_dim(), query_runs.is_some())?;
+        Self::admit_out(&query, &out, kv.val_dim(), &admitted)?;
         let kv = kv.into_block_pages(client, pools);
         Ok(Self::assemble(
-            client, query, group, kv, lengths, scoring, query_runs, out,
+            client, query, group, kv, lengths, scoring, admitted, out,
         ))
     }
 
@@ -229,7 +245,7 @@ impl AttentionTensors {
         out: PlainTensor,
     ) -> Result<Self, Decline> {
         let queries = AttentionQueries::Dense { query, lengths };
-        let kv = KvSource::new(AttentionCache::Float { key, value });
+        let kv = KvSource::new(AttentionCache::float(key, value));
         Self::attention(client, queries, kv, scoring, out)
     }
 
@@ -254,7 +270,7 @@ impl AttentionTensors {
         out: PlainTensor,
     ) -> Result<Self, Decline> {
         let queries = AttentionQueries::Dense { query, lengths };
-        let kv = KvSource::new(AttentionCache::Float { key, value }).paged(pages);
+        let kv = KvSource::new(AttentionCache::float(key, value)).paged(pages);
         Self::attention(client, queries, kv, scoring, out)
     }
 
@@ -330,7 +346,7 @@ impl AttentionTensors {
     ///
     /// [`ATTENTION_MASK_UNREAD`].
     pub fn with_mask(mut self, mask: PlainTensor) -> Result<Self, Decline> {
-        if self.query_runs.is_some() {
+        if let AdmittedQueries::EndToEnd { .. } = self.queries {
             return Err(ATTENTION_MASK_UNREAD);
         }
         let (batch, heads, queries) = self.problem.caller_dims();
@@ -352,7 +368,9 @@ impl AttentionTensors {
     /// [`ATTENTION_LOGSUMEXP_UNWRITTEN`]. A packed cache is read for inference: no backward pass
     /// reads its logsumexp.
     pub fn with_logsumexp(mut self, logsumexp: PlainTensor) -> Result<Self, Decline> {
-        if self.query_runs.is_some() || matches!(self.kv.cache, AttentionCache::Packed(_)) {
+        if let (AdmittedQueries::EndToEnd { .. }, _) | (_, AttentionCache::Packed(_)) =
+            (&self.queries, &self.kv.cache)
+        {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         let (batch, heads, queries) = self.problem.caller_dims();
@@ -447,12 +465,12 @@ impl AttentionTensors {
         query: &PlainTensor,
         out: &PlainTensor,
         value: usize,
-        end_to_end: bool,
+        admitted: &AdmittedQueries,
     ) -> Result<(), Decline> {
         let [batch, heads, queries, _] = query.shape().dims::<4>();
-        let shape: &[usize] = match end_to_end {
-            true => &[queries, heads, value],
-            false => &[batch, queries, heads, value],
+        let shape: &[usize] = match admitted {
+            AdmittedQueries::EndToEnd { .. } => &[queries, heads, value],
+            AdmittedQueries::Dense => &[batch, queries, heads, value],
         };
         if out.shape().as_slice() != shape || out.elem() != query.elem() {
             return Err(ATTENTION_OUTPUT_UNWRITTEN);
@@ -527,7 +545,7 @@ impl AttentionTensors {
 
     /// The tensors of an attention of `query`, `group` heads a key head, over `kv`, written into
     /// `out`: the query and the output viewed along the query dimension, and the problem they
-    /// state. Where `query_runs` says every sequence's queries lie end to end, the output does too,
+    /// state. Where `admitted` says every sequence's queries lie end to end, the output does too,
     /// `[Σ q_b, h, dv]`, viewed once a sequence as the query is, and the queries are read along
     /// their positions.
     #[allow(clippy::too_many_arguments)]
@@ -538,19 +556,20 @@ impl AttentionTensors {
         kv: KvSource,
         lengths: PlainTensor,
         scoring: AttentionScoring,
-        query_runs: Option<(PlainTensor, usize)>,
+        admitted: AdmittedQueries,
         out: PlainTensor,
     ) -> Self {
         let [batch, heads, queries, _] = query.shape().dims::<4>();
         let value = kv.val_dim();
-        let (layout, out_plain) = match &query_runs {
-            None => (
+        let (layout, out_plain, longest) = match &admitted {
+            AdmittedQueries::Dense => (
                 QueryLayout::Dense {
                     dimension: QueryDimension::new(queries, scoring.visibility),
                 },
                 out,
+                queries,
             ),
-            Some(_) => {
+            AdmittedQueries::EndToEnd { longest_count, .. } => {
                 let strides = &out.binding().strides;
                 let out_plain = out.viewed(Metadata::new(
                     [batch, queries, heads, value],
@@ -561,16 +580,13 @@ impl AttentionTensors {
                         total_count: queries,
                     },
                     out_plain,
+                    *longest_count,
                 )
             }
         };
         let dimension = layout.dimension();
         let query = dimension.view(&query, group, [0, 1, 2, 3]);
         let out_view = dimension.view(&out_plain, group, [0, 2, 1, 3]);
-        let longest = match &query_runs {
-            Some((_, longest)) => *longest,
-            None => queries,
-        };
         let problem = Self::stated_problem(
             &query,
             &kv,
@@ -585,7 +601,7 @@ impl AttentionTensors {
             out_view,
             kv,
             lengths,
-            query_runs,
+            queries: admitted,
             scoring,
             logsumexp: None,
             mask: None,
@@ -614,7 +630,7 @@ impl AttentionTensors {
         let query_elem = query.elem();
         let (key_alignment, value_alignment, key_start, value_start, key_elem, value_elem) =
             match &kv.cache {
-                AttentionCache::Float { key, value } => (
+                AttentionCache::Float { key, value, .. } => (
                     key.elem_alignment(),
                     value.elem_alignment(),
                     start(key),
@@ -806,7 +822,7 @@ mod tests {
             query: tensor(&[1, 4, 3, 8], f32),
             lengths: tensor(&[1], u32),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         attention_into(&client, queries, kv, scoring).err()
     }
 
@@ -886,11 +902,11 @@ mod tests {
             query: zeros(query, f32),
             lengths,
         };
-        let kv = KvSource::new(AttentionCache::Float {
-            key: zeros(&[1, 2, 4, 8], f32),
-            value: zeros(value, f32),
-        });
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let kv = KvSource::new(AttentionCache::float(
+            zeros(&[1, 2, 4, 8], f32),
+            zeros(value, f32),
+        ));
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
@@ -967,11 +983,11 @@ mod tests {
             longest: 1,
             lengths: one_length(),
         };
-        let kv = KvSource::new(AttentionCache::Float {
-            key: zeros(&[2, 2, 4, 8], f32),
-            value: zeros(&[2, 2, 4, 8], f32),
-        });
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let kv = KvSource::new(AttentionCache::float(
+            zeros(&[2, 2, 4, 8], f32),
+            zeros(&[2, 2, 4, 8], f32),
+        ));
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
@@ -1037,7 +1053,7 @@ mod tests {
                 zeros(&VALUE, f32),
                 zeros(&VALUE, f32),
                 one_length(),
-                AttentionScoring::standard(AttentionVisibility::Attended, 8),
+                AttentionScoring::standard(AttentionVisibility::Attended),
                 out,
             )
             .err();
@@ -1066,16 +1082,17 @@ mod tests {
         let kv = KvSource::new(AttentionCache::Float {
             key: zeros(&[1, 2, 4, 8], f32),
             value: zeros(&VALUE, f32),
-        })
-        .scaled(CacheScales {
-            key: Some(zeros(&[2], f32)),
-            value: None,
+            scales: CacheScales {
+                key: Some(zeros(&[2], f32)),
+                value: None,
+            },
+            blocks: None,
         });
         let queries = AttentionQueries::Dense {
             query: zeros(&QUERY, f32),
             lengths: one_length(),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
 
         let declined = attention_into(&client, queries, kv, scoring).err();
 
@@ -1120,7 +1137,7 @@ mod tests {
             query: zeros(&QUERY, f32::elem_type_native()),
             lengths: one_length(),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
     }
 
@@ -1130,10 +1147,10 @@ mod tests {
 
     fn float_kv() -> KvSource {
         let f32 = f32::elem_type_native();
-        KvSource::new(AttentionCache::Float {
-            key: zeros(&VALUE, f32),
-            value: zeros(&VALUE, f32),
-        })
+        KvSource::new(AttentionCache::float(
+            zeros(&VALUE, f32),
+            zeros(&VALUE, f32),
+        ))
     }
 
     #[test]
@@ -1191,7 +1208,7 @@ mod tests {
             lengths: one_length(),
         };
         let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 16);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
 
         let declined = attention_into(&client, queries, kv, scoring).err();
 
@@ -1233,7 +1250,7 @@ mod tests {
             query,
             lengths: one_length(),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         // An output of as many values, viewed over one: the queries decline before it is read.
         let out = zeros(&[1], f32::elem_type_native())
             .viewed(Metadata::new([1, 1 << 27, 4, 8], [0, 0, 0, 0]));
@@ -1260,8 +1277,16 @@ mod tests {
 
     #[test]
     fn a_block_table_of_other_sequences_declines() {
-        let blocks = zeros(&[2, 1], u32::elem_type_native());
-        let kv = float_kv().indexed(blocks, NonZeroUsize::MIN);
+        let f32 = f32::elem_type_native();
+        let kv = KvSource::new(AttentionCache::Float {
+            key: zeros(&VALUE, f32),
+            value: zeros(&VALUE, f32),
+            scales: CacheScales::default(),
+            blocks: Some(KeyBlocks {
+                table: zeros(&[2, 1], u32::elem_type_native()),
+                position_count: NonZeroUsize::MIN,
+            }),
+        });
 
         assert_eq!(attend_over(kv).err(), Some(PAGE_TABLE_UNREAD));
     }
@@ -1277,8 +1302,12 @@ mod tests {
         let kv = KvSource::new(AttentionCache::Float {
             key: repeated(),
             value: repeated(),
-        })
-        .indexed(zeros(&[1, 1], u32::elem_type_native()), NonZeroUsize::MIN);
+            scales: CacheScales::default(),
+            blocks: Some(KeyBlocks {
+                table: zeros(&[1, 1], u32::elem_type_native()),
+                position_count: NonZeroUsize::MIN,
+            }),
+        });
 
         assert_eq!(attend_over(kv).err(), Some(KEY_BLOCKS_UNPLACED));
     }
@@ -1293,13 +1322,17 @@ mod tests {
         let kv = KvSource::new(AttentionCache::Float {
             key: zeros(&[1, 2, 32, 8], f32),
             value: zeros(&[1, 2, 32, 8], f32),
-        })
-        .indexed(PlainTensor::from_u32s(&client, &[1, 3], &[5, 0, 6]), block);
+            scales: CacheScales::default(),
+            blocks: Some(KeyBlocks {
+                table: PlainTensor::from_u32s(&client, &[1, 3], &[5, 0, 6]),
+                position_count: block,
+            }),
+        });
         let queries = AttentionQueries::Dense {
             query: zeros(&[1, 4, 1, 8], f32),
             lengths: PlainTensor::from_u32s(&client, &[1], &[12]),
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         let (tensors, _) = attention_into(&client, queries, kv, scoring)
             .expect("listed blocks within a page, attended whole");
 

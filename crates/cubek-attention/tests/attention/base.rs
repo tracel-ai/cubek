@@ -489,7 +489,12 @@ impl AttentionCase {
             },
             None => CacheScales::default(),
         };
-        let source = KvSource::new(AttentionCache::Float { key, value }).scaled(scales);
+        let source = KvSource::new(AttentionCache::Float {
+            key,
+            value,
+            scales,
+            blocks: None,
+        });
         let source = match self.page_size {
             Some(page_size) => {
                 let per_sequence = self.seq_kv.div_ceil(page_size.get());

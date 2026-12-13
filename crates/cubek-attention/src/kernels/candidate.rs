@@ -140,7 +140,7 @@ mod tests {
             seq,
             1,
             visibility,
-            ScoreScale::standard(128),
+            ScoreScale::Standard,
             None,
             false,
             QueryLayout::Dense {

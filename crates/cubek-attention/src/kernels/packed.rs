@@ -422,7 +422,7 @@ mod tests {
                 },
                 Self::RoundOnlyDecode | Self::QjlDecode => AttentionVisibility::Attended,
             };
-            AttentionScoring::standard(visibility, COORDS_COUNT)
+            AttentionScoring::standard(visibility)
         }
 
         /// Every query's coordinates, row after row of `[Σ q_b, h, d]`, rounded to `f16`.
@@ -614,7 +614,7 @@ mod tests {
             let fixup = packed(&self.key_words, &self.errs, &self.sign_codebook);
             let values = packed(&self.value_words, &self.value_norms, &self.value_codebook);
             let host = HostAttention {
-                scale: kind.scoring().scale.value() as f64,
+                scale: kind.scoring().scale.value_for_head_dim(COORDS_COUNT) as f64,
             };
             let (heads, line) = (KV_HEADS_COUNT * GROUP_HEADS_COUNT, kind.line_coords());
             let queries = kind.query_values();

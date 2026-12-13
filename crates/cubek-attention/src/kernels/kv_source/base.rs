@@ -16,11 +16,6 @@ use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::attention::{B, S};
 use cubek_std::tensor::PlainTensor;
 
-/// What an attention routine declines where a packed cache is read through an index list.
-pub const INDEXED_KEYS_UNREAD: Decline = Decline::Unserved {
-    why: "the packed attention reads every attended key of a packed cache, not an index list",
-};
-
 /// What an attention routine declines where the keys read through an index list are hidden from
 /// a query by their position: a listed key's position is its slot in the list, not the cache's.
 pub const INDEXED_VISIBILITY_UNREAD: Decline = Decline::Unserved {
@@ -39,12 +34,6 @@ pub const KEY_BLOCK_SPLITS_A_PAGE: Decline = Decline::Unserved {
 pub const KEY_BLOCKS_UNPLACED: Decline = Decline::Unserved {
     why: "listed blocks of keys lie in a buffer of at least one page or sequence, its positions \
           apart",
-};
-
-/// What an attention routine declines where a packed cache is stated under per-tensor scales: its
-/// keys and values are read under the norms it stores.
-pub const SCALED_PACKED_UNREAD: Decline = Decline::Unserved {
-    why: "a packed cache is read under the norms it stores, not under per-tensor scales",
 };
 
 /// What an attention declines before preparing anything: float keys and values that are no
@@ -75,15 +64,12 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
 
 /// The keys and values an attention reads, and where each sequence's positions lie in them.
 ///
-/// Four choices, of which the entry declines the combinations no routine reads
+/// Two choices, of which the entry declines the combinations no routine reads
 /// ([`AttentionTensors::attention`](crate::kernels::AttentionTensors::attention)):
-/// - what is stored, the [`cache`](Self::cache): float keys and values, or a packed cache;
-/// - what each side of a float cache is multiplied by, the [`scales`](Self::scales): nothing, or
-///   one scale over all its keys or all its values;
+/// - what is stored, the [`cache`](Self::cache): float keys and values, under their scales and
+///   read through the blocks a list names where it says, or a packed cache;
 /// - where a position lies, the [`pages`](Self::pages): along each sequence's own positions, or in
-///   pools of pages a table names;
-/// - which positions a sequence reads, the [`blocks`](Self::blocks): every attended one, or the
-///   blocks of consecutive positions its list names.
+///   pools of pages a table names.
 ///
 /// A source only says how a tile of positions `[p, p + T)` of sequence `b` and key head `h` is
 /// loaded: the attention gives the same answer wherever the pages break, so neither the pages nor
@@ -96,11 +82,6 @@ pub struct KvSource {
     /// of pages, `[pages, kv, page_size, ·]`, a packed cache's words, norms and residual lengths
     /// alike. `None` where the buffers are `[b, kv, s, ·]`.
     pub pages: Option<PlainTensor>,
-    /// The blocks each sequence reads, in order. `None` where a sequence reads every position its
-    /// length attends.
-    pub blocks: Option<KeyBlocks>,
-    /// The scale each side of a float cache is stored under.
-    pub scales: CacheScales,
 }
 
 /// The one scale each side of a float cache is stored under, over the whole tensor: the keys the
@@ -115,13 +96,6 @@ pub struct CacheScales {
     /// The one-element `f32` tensor every value is multiplied by. `None` where the values are read
     /// as stored.
     pub value: Option<PlainTensor>,
-}
-
-impl CacheScales {
-    /// Whether either side is stored under a scale.
-    pub fn any(&self) -> bool {
-        self.key.is_some() || self.value.is_some()
-    }
 }
 
 /// The blocks of consecutive positions each sequence reads, in order: its keys are the blocks' keys
@@ -142,24 +116,35 @@ pub struct KeyBlocks {
     reason = "one per launch, kept by value as the launch's other operands are; both arms are tensors"
 )]
 pub enum AttentionCache {
-    /// Float keys `[·, kv, s, d]` and values `[·, kv, s, dv]`.
+    /// Float keys `[·, kv, s, d]` and values `[·, kv, s, dv]`, each side stored under its scale
+    /// of `scales`, each sequence reading the blocks `blocks` lists in order, or, where `None`,
+    /// every position its length attends.
     Float {
         key: PlainTensor,
         value: PlainTensor,
+        scales: CacheScales,
+        blocks: Option<KeyBlocks>,
     },
     /// A packed cache, decoded as it is read.
     Packed(PackedAttentionCache),
 }
 
+impl AttentionCache {
+    /// Float keys and values read as stored, every attended position of them.
+    pub fn float(key: PlainTensor, value: PlainTensor) -> Self {
+        Self::Float {
+            key,
+            value,
+            scales: CacheScales::default(),
+            blocks: None,
+        }
+    }
+}
+
 impl KvSource {
     /// `cache`, laid out `[b, kv, s, ·]`, every attended position read.
     pub fn new(cache: AttentionCache) -> Self {
-        Self {
-            cache,
-            pages: None,
-            blocks: None,
-            scales: CacheScales::default(),
-        }
+        Self { cache, pages: None }
     }
 
     /// The same source, its buffers pools of pages named by `pages` ([`pages`](Self::pages)).
@@ -168,24 +153,6 @@ impl KvSource {
             pages: Some(pages),
             ..self
         }
-    }
-
-    /// The same source, each sequence reading the blocks of `size` positions `table` lists
-    /// ([`blocks`](Self::blocks)).
-    pub fn indexed(self, table: PlainTensor, size: NonZeroUsize) -> Self {
-        Self {
-            blocks: Some(KeyBlocks {
-                table,
-                position_count: size,
-            }),
-            ..self
-        }
-    }
-
-    /// The same source, each side of its float cache stored under its scale of `scales`
-    /// ([`scales`](Self::scales)).
-    pub fn scaled(self, scales: CacheScales) -> Self {
-        Self { scales, ..self }
     }
 
     /// This source read as pools of pages of one block each, where it lists blocks, `visibility`
@@ -204,8 +171,7 @@ impl KvSource {
     ///
     /// # Errors
     ///
-    /// [`INDEXED_KEYS_UNREAD`] over a packed cache, [`INDEXED_VISIBILITY_UNREAD`] at any visibility
-    /// but [`AttentionVisibility::Attended`], [`KEY_BLOCK_SPLITS_A_PAGE`] where a block
+    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::Attended`], [`KEY_BLOCK_SPLITS_A_PAGE`] where a block
     /// straddles a page or the key and value buffers place their blocks apart,
     /// [`KEY_BLOCKS_UNPLACED`] where a buffer leaves a block no place of its own, and
     /// [`CACHE_SHAPES_DISAGREE`], [`PACKED_CACHE_UNREAD`], [`PACKED_WIDTH_UNREAD`],
@@ -232,11 +198,14 @@ impl KvSource {
         visibility: AttentionVisibility,
     ) -> Result<Option<BlockPools>, Decline> {
         self.admit()?;
-        let Some(blocks) = &self.blocks else {
+        let AttentionCache::Float {
+            key,
+            value,
+            blocks: Some(blocks),
+            ..
+        } = &self.cache
+        else {
             return Ok(None);
-        };
-        let AttentionCache::Float { key, value } = &self.cache else {
-            return Err(INDEXED_KEYS_UNREAD);
         };
         if visibility != AttentionVisibility::Attended {
             return Err(INDEXED_VISIBILITY_UNREAD);
@@ -265,6 +234,9 @@ impl KvSource {
         let Some(pools) = pools else {
             return self;
         };
+        let AttentionCache::Float { scales, .. } = self.cache else {
+            return self;
+        };
         let pages = self.pages.unwrap_or_else(|| {
             let sequences = pools.key.page_count;
             let pages: Vec<u32> = (0..sequences as u32).collect();
@@ -275,9 +247,9 @@ impl KvSource {
             cache: AttentionCache::Float {
                 key: pools.key.view,
                 value: pools.value.view,
+                scales,
+                blocks: None,
             },
-            blocks: None,
-            scales: self.scales,
         }
     }
 
@@ -288,30 +260,36 @@ impl KvSource {
     /// As [`read_as_block_pages`](Self::read_as_block_pages), but for the listed blocks.
     fn admit(&self) -> Result<(), Decline> {
         match &self.cache {
-            AttentionCache::Float { key, value } => Self::admit_float(key, value)?,
+            AttentionCache::Float {
+                key, value, scales, ..
+            } => Self::admit_float(key, value, scales)?,
             AttentionCache::Packed(cache) => cache.admit()?,
         }
-        if let Some(pages) = &self.pages {
-            self.admit_pages(pages)?;
+        match &self.pages {
+            Some(pages) => self.admit_pages(pages),
+            None => Ok(()),
         }
-        for scale in [&self.scales.key, &self.scales.value].into_iter().flatten() {
+    }
+
+    /// Whether `key` and `value` agree on all but their last dim, each scale of `scales` one `f32`.
+    ///
+    /// # Errors
+    ///
+    /// [`CACHE_SHAPES_DISAGREE`] and [`CACHE_SCALE_UNREAD`].
+    fn admit_float(
+        key: &PlainTensor,
+        value: &PlainTensor,
+        scales: &CacheScales,
+    ) -> Result<(), Decline> {
+        let (key, value) = (key.shape(), value.shape());
+        if key.rank() != 4 || value.rank() != 4 || key[..3] != value[..3] {
+            return Err(CACHE_SHAPES_DISAGREE);
+        }
+        for scale in [&scales.key, &scales.value].into_iter().flatten() {
             if scale.elem() != ElemType::Float(FloatKind::F32) || scale.shape().num_elements() != 1
             {
                 return Err(CACHE_SCALE_UNREAD);
             }
-        }
-        Ok(())
-    }
-
-    /// Whether `key` and `value` agree on all but their last dim.
-    ///
-    /// # Errors
-    ///
-    /// [`CACHE_SHAPES_DISAGREE`].
-    fn admit_float(key: &PlainTensor, value: &PlainTensor) -> Result<(), Decline> {
-        let (key, value) = (key.shape(), value.shape());
-        if key.rank() != 4 || value.rank() != 4 || key[..3] != value[..3] {
-            return Err(CACHE_SHAPES_DISAGREE);
         }
         Ok(())
     }
@@ -368,6 +346,15 @@ impl KvSource {
         match &self.pages {
             Some(pages) => pages.shape()[1] * positions,
             None => positions,
+        }
+    }
+
+    /// Coordinates of a key as the scores read it: a packed cache's are its codes' head dim, which
+    /// a query widened by the QJL fix-up doubles.
+    pub(crate) fn key_dim(&self) -> usize {
+        match &self.cache {
+            AttentionCache::Float { key, .. } => key.shape()[3],
+            AttentionCache::Packed(cache) => cache.coords(),
         }
     }
 
@@ -511,10 +498,9 @@ mod tests {
     use cubek_std::tensor::PlainTensor;
     use cubek_test_utils::{HostData, TestInput, ValidationResult};
 
-    /// A packed cache under per-tensor scales, and blocks of keys listed over a packed cache, at a
-    /// causal visibility or straddling a page, are each declined by the one entry, before any
-    /// routine is launched; the same queries and keys read contiguously, as listed blocks, or
-    /// under per-tensor scales, and a packed cache in pages, are admitted.
+    /// Blocks of keys listed at a causal visibility or straddling a page are each declined by the
+    /// one entry, before any routine is launched; the same queries and keys read contiguously, as
+    /// listed blocks, or under per-tensor scales, and a packed cache in pages, are admitted.
     #[test]
     fn the_entry_declines_what_no_routine_reads() {
         let client: Client = cubecl::test_device().client();
@@ -532,13 +518,23 @@ mod tests {
             query: tensor(&[1, 4, 3, 8], f32),
             lengths: lengths(),
         };
-        let float = || {
+        let cache = |scales, blocks| {
             KvSource::new(AttentionCache::Float {
                 key: tensor(&[1, 2, 16, 8], f32),
                 value: tensor(&[1, 2, 16, 8], f32),
+                scales,
+                blocks,
             })
         };
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, 8);
+        let float = || cache(CacheScales::default(), None);
+        let listed = |size| {
+            let blocks = KeyBlocks {
+                table: tensor(&[1, 2], u32),
+                position_count: NonZeroUsize::new(size).unwrap(),
+            };
+            cache(CacheScales::default(), Some(blocks))
+        };
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         let attention = |queries, kv| {
             attention_into(&client, queries, kv, scoring)
                 .map(|_| ())
@@ -546,30 +542,15 @@ mod tests {
         };
 
         assert_eq!(attention(dense(), float()), None);
-        let block = |size| NonZeroUsize::new(size).unwrap();
+        assert_eq!(attention(dense(), listed(4)), None);
+        assert_eq!(attention(dense(), listed(3)), Some(KEY_BLOCK_SPLITS_A_PAGE));
+        let causal = AttentionScoring::standard(AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        });
         assert_eq!(
-            attention(dense(), float().indexed(tensor(&[1, 2], u32), block(4))),
-            None
-        );
-        assert_eq!(
-            attention(dense(), float().indexed(tensor(&[1, 2], u32), block(3))),
-            Some(KEY_BLOCK_SPLITS_A_PAGE)
-        );
-        let causal = AttentionScoring::standard(
-            AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
-            },
-            8,
-        );
-        assert_eq!(
-            attention_into(
-                &client,
-                dense(),
-                float().indexed(tensor(&[1, 2], u32), block(4)),
-                causal
-            )
-            .map(|_| ())
-            .err(),
+            attention_into(&client, dense(), listed(4), causal)
+                .map(|_| ())
+                .err(),
             Some(INDEXED_VISIBILITY_UNREAD)
         );
         let operand = || PackedAttentionOperand {
@@ -582,22 +563,14 @@ mod tests {
             value_bits: 4,
         };
         let packed = PackedAttentionCache::new(operand(), operand(), bits, None);
-        let scales = || CacheScales {
+        let scales = CacheScales {
             key: Some(tensor(&[1], f32)),
             value: Some(tensor(&[1], f32)),
         };
-        assert_eq!(attention(dense(), float().scaled(scales())), None);
-        let scaled_packed = KvSource::new(AttentionCache::Packed(packed.clone())).scaled(scales());
-        assert_eq!(
-            attention(dense(), scaled_packed),
-            Some(SCALED_PACKED_UNREAD)
-        );
+        assert_eq!(attention(dense(), cache(scales, None)), None);
         let paged_packed =
-            KvSource::new(AttentionCache::Packed(packed.clone())).paged(tensor(&[1, 2], u32));
+            KvSource::new(AttentionCache::Packed(packed)).paged(tensor(&[1, 2], u32));
         assert_eq!(attention(dense(), paged_packed), None);
-        let listed_packed =
-            KvSource::new(AttentionCache::Packed(packed)).indexed(tensor(&[1, 2], u32), block(4));
-        assert_eq!(attention(dense(), listed_packed), Some(INDEXED_KEYS_UNREAD));
     }
 
     /// Attention over listed blocks of keys reads what attention over the same keys gathered into a
@@ -673,8 +646,19 @@ mod tests {
             query: laid(&[SEQUENCES, KV * GROUP, 1, DIM], &|at| query.get_f32(at)),
             lengths: lengths(),
         };
-        let float = |key, value| KvSource::new(AttentionCache::Float { key, value });
-        let scoring = AttentionScoring::standard(AttentionVisibility::Attended, DIM);
+        let float = |key, value| KvSource::new(AttentionCache::float(key, value));
+        let listed_float = |key, value| {
+            KvSource::new(AttentionCache::Float {
+                key,
+                value,
+                scales: CacheScales::default(),
+                blocks: Some(KeyBlocks {
+                    table: listed(),
+                    position_count: block,
+                }),
+            })
+        };
+        let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
         let mut served = Vec::new();
         for kernel in AttentionKernel::ALL {
             let strategy = AttentionStrategy::Specific(kernel);
@@ -683,10 +667,9 @@ mod tests {
                 continue;
             };
             let listed_sources = [
-                float(contiguous(&key), contiguous(&value)).indexed(listed(), block),
-                float(pool(&key), pool(&value))
-                    .paged(u32s(&[SEQUENCES, SEQ / PAGE], PAGES.as_flattened()))
-                    .indexed(listed(), block),
+                listed_float(contiguous(&key), contiguous(&value)),
+                listed_float(pool(&key), pool(&value))
+                    .paged(u32s(&[SEQUENCES, SEQ / PAGE], PAGES.as_flattened())),
             ];
             for source in listed_sources {
                 let actual = run(source).unwrap_or_else(|decline| {

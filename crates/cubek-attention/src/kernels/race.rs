@@ -84,7 +84,7 @@ mod tests {
     fn scoring() -> AttentionScoring {
         AttentionScoring {
             visibility: AttentionVisibility::Attended,
-            scale: ScoreScale::standard(64),
+            scale: ScoreScale::Standard,
         }
     }
 

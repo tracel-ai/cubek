@@ -1,12 +1,12 @@
 //! How a launch binds the tensors of an attention, and carves its views out of the workspace
 //! ([`AttentionBinder`]).
 
-use super::AttentionTensors;
+use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::conversion::{convert, converted_view};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionWorkspace, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
-    PreparedQueryRead, QueryLayout, page_table,
+    CacheScales, PreparedQueryRead, QueryLayout, page_table,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
@@ -99,9 +99,13 @@ impl<'a> AttentionBinder<'a> {
     }
 
     /// The scale each dot product takes before the softmax: a launch argument, no part of the
-    /// problem a routine plans.
+    /// problem a routine plans. The standard scale is read off the keys' head dim, not the query's,
+    /// which the QJL fix-up widens.
     pub fn scale(&self) -> f32 {
-        self.tensors.scoring.scale.value()
+        self.tensors
+            .scoring
+            .scale
+            .value_for_head_dim(self.tensors.kv.key_dim())
     }
 
     /// The output, `[b, kv, g, q, dv]` at its own strides, bound as a plain tensor: what a kernel
@@ -123,7 +127,7 @@ impl<'a> AttentionBinder<'a> {
     /// widths, the keys in the order its microkernel reads them, and the query, the keys and the
     /// values read at the element its microkernel serves them in
     /// ([`AttentionMicrokernel::served`]), each side of a float cache under its per-tensor scale
-    /// ([`KvSource::scales`]). A packed cache binds no tile: its kernel decodes it as it reads it
+    /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it
     /// ([`AttentionCacheBinding::Packed`]).
     ///
     /// The query is read as `query` says: where it lies, or converted into the workspace.
@@ -198,8 +202,8 @@ impl<'a> AttentionBinder<'a> {
             };
         // Where the queries lie end to end, the query and the output each read the run of their
         // sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
-        let runs = |bound: TileTensorLaunch| match &self.tensors.query_runs {
-            Some((ends, _)) => bound
+        let runs = |bound: TileTensorLaunch| match &self.tensors.queries {
+            AdmittedQueries::EndToEnd { ends, .. } => bound
                 .indexed(
                     TileTensorLaunch::new(
                         ends.binding().clone().into_tensor_arg(),
@@ -210,7 +214,7 @@ impl<'a> AttentionBinder<'a> {
                     Indexing::Run(Q),
                 )
                 .or_broken(ADMITTED_PLAN_RUNS),
-            None => Ok(bound),
+            AdmittedQueries::Dense => Ok(bound),
         };
         // A side of a float cache bound under the launcher as its microkernel plans its moves.
         let read_side = |tensor: &PlainTensor,
@@ -224,9 +228,9 @@ impl<'a> AttentionBinder<'a> {
                 .arg())
         };
         let cache = match &self.tensors.kv.cache {
-            AttentionCache::Float { key, value } => {
-                self.bind_float_cache(key, value, blueprint, &read_side)?
-            }
+            AttentionCache::Float {
+                key, value, scales, ..
+            } => self.bind_float_cache(key, value, scales, blueprint, &read_side)?,
             AttentionCache::Packed(cache) => AttentionCacheBinding::Packed(
                 cache.bind(&launcher, self.tensors.kv.pages.as_ref())?,
             ),
@@ -290,11 +294,12 @@ impl<'a> AttentionBinder<'a> {
             logsumexp,
             mask,
             lengths: self.tensors.lengths.binding().clone().into_tensor_arg(),
-            query_ends: self
-                .tensors
-                .query_runs
-                .as_ref()
-                .map(|(ends, _)| ends.binding().clone().into_tensor_arg()),
+            query_ends: match &self.tensors.queries {
+                AdmittedQueries::EndToEnd { ends, .. } => {
+                    Some(ends.binding().clone().into_tensor_arg())
+                }
+                AdmittedQueries::Dense => None,
+            },
             query_count: self.query_count() as u32,
         })
     }
@@ -428,6 +433,7 @@ impl AttentionBinder<'_> {
         &self,
         key: &PlainTensor,
         value: &PlainTensor,
+        scales: &CacheScales,
         blueprint: &AttentionBlueprint<M, SM>,
         read_side: &impl Fn(
             &PlainTensor,
@@ -474,7 +480,7 @@ impl AttentionBinder<'_> {
                 None => Ok(arg),
             }
         };
-        let (widths, scales) = (&blueprint.widths, &self.tensors.kv.scales);
+        let widths = &blueprint.widths;
         let key = bind(
             key,
             &[B, KV, S, D],

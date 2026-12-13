@@ -236,7 +236,7 @@ mod tests {
     /// The scoring of `queries` positions of one sequence: causal past one.
     fn scoring(queries: usize) -> AttentionScoring {
         let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
-        AttentionScoring::standard(visibility, HEADS.2)
+        AttentionScoring::standard(visibility)
     }
 
     /// The problem the tensors of `queries` positions of one sequence state over a cache of

@@ -10,41 +10,40 @@ pub struct AttentionScoring {
 }
 
 impl AttentionScoring {
-    /// `visibility` at the standard scale of a head of `head_dim` features, `1 / sqrt(head_dim)`.
-    pub fn standard(visibility: AttentionVisibility, head_dim: usize) -> Self {
+    /// `visibility` at the standard scale, `1 / sqrt(head_dim)`.
+    pub fn standard(visibility: AttentionVisibility) -> Self {
         Self {
             visibility,
-            scale: ScoreScale::standard(head_dim),
+            scale: ScoreScale::Standard,
         }
     }
 }
 
 /// The scale an attention's scores take before the softmax: the standard `1 / sqrt(head_dim)`
-/// or a custom scale.
+/// or a custom scale. Two custom scales are equal where their bits are.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum ScoreScale {
-    /// `1 / sqrt(head_dim)`.
-    Standard(f32),
+    /// `1 / sqrt(head_dim)`, read off the head the scores are taken over.
+    Standard,
     /// A custom scale set by the model.
     Custom(f32),
 }
 
 impl ScoreScale {
-    /// The standard scale of a head of `head_dim` features, `1 / sqrt(head_dim)`.
-    pub fn standard(head_dim: usize) -> Self {
-        Self::Standard(1.0 / (head_dim as f32).sqrt())
-    }
-
-    /// The scale, standard or custom.
-    pub fn value(self) -> f32 {
+    /// The scale of scores taken over heads of `head_dim` features.
+    pub fn value_for_head_dim(self, head_dim: usize) -> f32 {
         match self {
-            Self::Standard(scale) | Self::Custom(scale) => scale,
+            Self::Standard => 1.0 / (head_dim as f32).sqrt(),
+            Self::Custom(scale) => scale,
         }
     }
 
-    /// Which of the two the scale is, and its bits: what equality and hashing compare.
-    fn identity(self) -> (core::mem::Discriminant<Self>, u32) {
-        (core::mem::discriminant(&self), self.value().to_bits())
+    /// The bits of a custom scale, none for the standard one: what equality and hashing compare.
+    fn identity(self) -> Option<u32> {
+        match self {
+            Self::Standard => None,
+            Self::Custom(scale) => Some(scale.to_bits()),
+        }
     }
 }
 
