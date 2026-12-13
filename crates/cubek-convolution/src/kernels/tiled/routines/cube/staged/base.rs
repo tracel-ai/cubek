@@ -8,7 +8,7 @@ use crate::kernels::tiled::{
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
-    CubeStagedMatmulResolved, CubeStagedNeighbours,
+    CubeStagedNeighbours,
 };
 use cubek_microkernel::matmul::{
     MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
@@ -65,14 +65,14 @@ impl Routine for CubeStagedConvRoutine {
             slot_count: microkernel.estimated_ring(&item, &stage).slot_count as u32,
             engine: microkernel.stage_engine(&item, &stage),
             fill: microkernel.contraction_fill(&item, &stage),
-            ..partitioning.staging(&problem.elements, microkernel.pipelining)
+            ..partitioning.staging(&problem.elements, microkernel.pipelining())
         });
         blueprint
             .microkernel
             .count_shared(&item, partitioning.boxes(), estimate);
         blueprint
             .microkernel
-            .plane
+            .plane()
             .estimate(&item, &(), grid.planes(), estimate);
     }
 
@@ -105,13 +105,17 @@ impl Routine for CubeStagedConvRoutine {
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();
-        let mut microkernel = CubeStagedMatmulMicrokernel::new(
-            &settings.microkernel,
+        // The stages in flight are the partitioning's to settle, within what the settings ask.
+        let pipelined = settings
+            .microkernel
+            .pipelined(partitioning.pipelining(settings.microkernel.pipelining));
+        let microkernel = CubeStagedMatmulMicrokernel::new(
+            &pipelined,
             plane,
             CubeStagedDepth::Steps,
             MatmulOperands::AS_BOUND,
-        );
-        microkernel.fill = CubeStagedFill::on(hw);
+        )
+        .with_fill(CubeStagedFill::on(hw));
         let bounces = microkernel.bounces_masked_output();
         let item = problem.work_item();
         let staging = match (bounces, microkernel.output_write(item.layouts.out)) {
@@ -125,7 +129,6 @@ impl Routine for CubeStagedConvRoutine {
             storage: Some(partitioning.storage()),
             neighbours: CubeStagedNeighbours::NONE,
         };
-        microkernel.pipelining = partitioning.pipelining(settings.microkernel.pipelining);
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);
@@ -145,7 +148,7 @@ impl Routine for CubeStagedConvRoutine {
         let blueprint = CubeStagedConvBlueprint {
             microkernel: resolved.microkernel,
             placement,
-            contracted: roles.dimensions().k,
+            walk: resolved.walk,
         };
         Ok((blueprint, grid))
     }
@@ -163,10 +166,7 @@ impl ConvRoutine for CubeStagedConvRoutine {
     /// Every cube staging for its planes, which read the stage.
     fn dispatch(launch: ConvLaunch<CubeStagedConvBlueprint>) {
         let (binding, blueprint) = launch.into_parts();
-        let walk = CubeStagedMatmulResolved {
-            contracted: blueprint.contracted,
-            ..blueprint.microkernel.walk()
-        };
+        let walk = blueprint.walk;
         let placement = &blueprint.placement;
         let ConvBinding {
             launcher,

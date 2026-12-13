@@ -6,8 +6,11 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::{Pipelining, StagedOperands};
 use cubek_std::microkernel::StageLayout;
 
+/// The knobs of a [`CubeStagedMatmulMicrokernel`](crate::matmul::cube::CubeStagedMatmulMicrokernel):
+/// its planes' own, how they lie over the box and along `K`, and how its stages are held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedMatmulMicrokernelSettings {
+    /// What each plane holds of the box.
     pub plane: PlaneFragmentMatmulMicrokernelSettings,
     /// How its planes are laid out over the box, `rows` along `m`, `columns` along `n`.
     pub planes: MatmulPlaneLayout,
@@ -58,11 +61,6 @@ impl CubeStagedMatmulMicrokernelSettings {
     /// memory. A block-scaled instruction's stage holds the stored words in the same tiles: a row
     /// of its tile is the instruction's `k` of words, read eight rows at a time as a 16-bit
     /// instruction's are.
-    ///
-    /// Measured against padding under the manual `mma`: an L4's shared loads go from conflicted to
-    /// conflict-free at a level time; gfx1151's bank conflicts fall to zero, 8 to 20% faster on
-    /// four of six boxes, the others within noise (a stage 64 deep along a col rhs's `K` up to
-    /// about 10% slower).
     pub const SWIZZLED: StageLayout = StageLayout::SwizzledBlocks;
 
     /// One tile a cube, four planes splitting its `K`: what a problem with too few output tiles to
@@ -152,9 +150,8 @@ impl CubeStagedMatmulMicrokernelSettings {
         }
     }
 
-    /// Eight by one steps on each of one by two planes, one stage at a time: on the M2, eight by
-    /// two instructions a plane in tile order, the float staged routine's fastest box on the
-    /// Qwen3-4B projections at a prompt's rows, whose planes contract the same stages these hold.
+    /// Eight by one steps on each of one by two planes, one stage at a time, four steps a stage:
+    /// a tall box whose planes hold eight instructions along `m` in tile order.
     pub const PACKED: Self = Self::in_steps((8, 1), (1, 2), Pipelining::SINGLE).stage_steps(4);
 
     /// These settings with their planes' instruction laying its rows along `rows_along`.
@@ -217,12 +214,6 @@ impl CubeStagedMatmulMicrokernelSettings {
             plane: self.plane.held_by(holder),
             ..self
         }
-    }
-
-    /// Whether these settings hold the same box of the output as `other`: the same plane grid on
-    /// the same layout of planes, whatever their stages.
-    pub fn same_box(&self, other: &Self) -> bool {
-        (self.plane, self.planes) == (other.plane, other.planes)
     }
 }
 

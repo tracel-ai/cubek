@@ -1,4 +1,6 @@
-use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedTmaBinding};
+use super::base::{
+    self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
+};
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
     CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
@@ -8,7 +10,7 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::StagedOperands;
-use cubecl::tile::{Launcher, Scratch, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, Scratch, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
     CubeStagedStore, MatmulPlaneLayout,
@@ -499,7 +501,9 @@ impl Routine for CubeStagedMatmulRoutine {
     }
 }
 
-impl MatmulRoutine<CubeStagedMatmulMicrokernel, StageStorage> for CubeStagedMatmulRoutine {
+impl MatmulRoutine<CubeStagedMatmulMicrokernel, CubeStagedMatmulRoutineWalk>
+    for CubeStagedMatmulRoutine
+{
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 

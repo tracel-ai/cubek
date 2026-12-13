@@ -2,12 +2,13 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineSettings, MatmulSinkLaunch,
-    MatmulTensors, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeStagedMatmulRoutineWalk, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk, MatmulRoutine,
+    MatmulRoutineSettings, MatmulSinkLaunch, MatmulTensors, PlaneShuffleMatmulRoutine,
+    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
+use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
-use cubecl::tile::{Geometry, StageStorage};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernel;
@@ -28,14 +29,20 @@ enum SinkInner {
     PlaneShuffle(Box<MatmulSinkLaunch<PlaneShuffleMatmulRoutine, PlaneShuffleMatmulMicrokernel>>),
     CubeShuffle(Box<MatmulSinkLaunch<CubeShuffleMatmulRoutine, CubeShuffleMatmulMicrokernel>>),
     CubeStaged(
-        Box<MatmulSinkLaunch<CubeStagedMatmulRoutine, CubeStagedMatmulMicrokernel, StageStorage>>,
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedMatmulRoutine,
+                CubeStagedMatmulMicrokernel,
+                CubeStagedMatmulRoutineWalk,
+            >,
+        >,
     ),
     CubeStagedFiller(
         Box<
             MatmulSinkLaunch<
                 CubeStagedFillerMatmulRoutine,
                 CubeStagedMatmulMicrokernel,
-                StageStorage,
+                CubeStagedMatmulRoutineWalk,
             >,
         >,
     ),
@@ -44,7 +51,7 @@ enum SinkInner {
             MatmulSinkLaunch<
                 CubeStagedTmaStoredMatmulRoutine,
                 CubeStagedMatmulMicrokernel,
-                StageStorage,
+                CubeStagedMatmulRoutineWalk,
             >,
         >,
     ),
@@ -53,7 +60,7 @@ enum SinkInner {
             MatmulSinkLaunch<
                 CubeStagedWgmmaMatmulRoutine,
                 CubeStagedMatmulMicrokernel,
-                StageStorage,
+                CubeStagedMatmulRoutineWalk,
             >,
         >,
     ),
@@ -62,7 +69,7 @@ enum SinkInner {
             MatmulSinkLaunch<
                 HypercubeLastArrivalMatmulRoutine,
                 HypercubeStagedMatmulMicrokernel,
-                StageStorage,
+                HypercubeLastArrivalMatmulRoutineWalk,
             >,
         >,
     ),

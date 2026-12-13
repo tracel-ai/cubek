@@ -12,9 +12,7 @@ pub use base::{
 };
 pub use cube_write::MatmulCubeWrite;
 pub use fill::{CubeStagedFill, CubeStagedFillingDecline, CubeStagedTmaDecline};
-pub use microkernel::{
-    CubeStagedMatmulResolved, cube_staged_microkernel, cube_staged_sum_microkernel,
-};
+pub use microkernel::CubeStagedMatmulResolved;
 pub use plane_layout::MatmulPlaneLayout;
 pub use settings::CubeStagedMatmulMicrokernelSettings;
 pub use store::{CubeStagedBoxDecline, CubeStagedStore, CubeStagedTmaStoreDecline};

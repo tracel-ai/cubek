@@ -1,7 +1,6 @@
-use super::base::CubeStagedDrain;
+use super::base::{CubeStagedDrain, CubeStagedMatmulMicrokernel};
 use crate::matmul::cube::CubeStagedStore;
-use crate::matmul::plane::PlaneStep;
-use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_fragment_microkernel};
+use crate::matmul::plane::{PlaneFragmentMatmulMicrokernel, PlaneFragmentRowsAlong, PlaneStep};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{
@@ -15,54 +14,139 @@ use cubecl::tile::stage::{
 use cubecl::tile::{
     Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
 };
-use cubecl::{self as cubecl, cube, prelude::*};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
-/// The comptime decisions a cube's walk reads, kept apart from the microkernel's layout and output
-/// so the walk runs from these alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A cube microkernel as its kernel runs it: the decisions resolving it against its box settled,
+/// its ring's room counted ([`CubeStagedMatmulResolution`](super::CubeStagedMatmulResolution)).
+/// Each plane runs the plane microkernel it holds on its tile of every stage.
+///
+/// # Assumptions
+///
+/// - Its room counts each slot at no fewer bytes than its stages declare and gives the ring no
+///   more shared memory than the cube leaves it beside what it holds while the stages are live,
+///   as resolving counted it.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedMatmulResolved {
-    pub drain: CubeStagedDrain,
-    pub filling_planes: usize,
+    /// What each plane runs on its tile of a stage.
+    #[cube(comptime)]
+    plane: PlaneFragmentMatmulMicrokernel,
+    #[cube(comptime)]
+    drain: CubeStagedDrain,
+    #[cube(comptime)]
+    filling_planes: usize,
     /// Stages in flight while its planes contract one, that one included.
-    pub pipelining: Pipelining,
-    pub scratch: Scratch,
+    #[cube(comptime)]
+    pipelining: Pipelining,
+    #[cube(comptime)]
+    scratch: Scratch,
     /// The inputs its stages hold, the other read where it lies.
-    pub staged: StagedOperands,
-    pub store: CubeStagedStore,
+    #[cube(comptime)]
+    staged: StagedOperands,
+    #[cube(comptime)]
+    store: CubeStagedStore,
     /// How the planes read each operand: as bound, or dequantized at the element they contract,
     /// which a stage the fill decodes holds too.
-    pub reads: MatmulOperands<MatmulRead>,
-    /// The dimension its planes' instruction lays its rows along, which the sum is opened for.
-    pub rows_along: PlaneFragmentRowsAlong,
-    /// The dimension the contraction sums its inputs along, which their stages are laid out by.
-    pub contracted: Dimension,
+    #[cube(comptime)]
+    reads: MatmulOperands<MatmulRead>,
     /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
-    /// in it ([`CubeStagedMatmulMicrokernel::room`](super::CubeStagedMatmulMicrokernel::room)).
-    pub room: RingRoom,
+    /// in it.
+    #[cube(comptime)]
+    room: RingRoom,
 }
 
 impl CubeStagedMatmulResolved {
-    /// The side of the product its stages do not hold, read where it lies.
+    /// How its planes reach its output once the walk ends.
+    pub fn drain(&self) -> CubeStagedDrain {
+        self.drain
+    }
+}
+
+#[cube]
+impl CubeStagedMatmulResolved {
+    /// One cube's box of the output, `c = a · b` over `run`, its run of `K`: the cube stages the
+    /// operands its walk does a step of `K` at a time and every plane contracts its tile out of
+    /// each stage with the plane microkernel. `storage` is how the stages hold their cells. The
+    /// operands' scales ride `a` and `b`, the stages keeping words of block scales beside the
+    /// values; the ones above such words, which the instruction cannot take, leave for the sum and
+    /// are applied once, as it is written ([`Tile::factor`]).
     ///
-    /// # Panics
+    /// The cube's result is handed to `dest` at `cube` wherever it ends: each plane's fragments
+    /// ([`CubeStagedStore::Fragments`]); a box in shared memory laid as the output's, which the
+    /// planes drain into and the whole cube, filling planes too, hands over, a storing
+    /// destination bulk-storing it ([`CubeStagedStore::Tma`]), the box taking the ring's bytes
+    /// beside planes set aside to fill; or, splitting `K`, a slot in shared memory for each
+    /// plane, which it replaces with its partial, the cube adding the slots as it hands the sum
+    /// over once it has synchronized ([`CubeStagedDrain::Merged`]), opened once the walk has
+    /// freed the ring, in its bytes.
     ///
-    /// Where its stages hold both inputs.
-    pub fn unstaged_side(&self) -> Side {
-        match self.staged {
-            StagedOperands::Lhs => Side::Rhs,
-            StagedOperands::Rhs => Side::Lhs,
-            StagedOperands::Both => {
-                panic!(
-                    "CubeStagedMatmulResolved: a walk staging both inputs reads none where it lies"
-                )
-            }
-        }
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it with the same `run`, `cube` and `storage`.
+    /// - A cube barrier comes between this call's last read of the shared memory it opens after
+    ///   the walk (the slots its planes merge in, the windows its fragments bounce through, the box
+    ///   the TMA engine stores) and the next write into that memory, such as the next box's first
+    ///   stage fill.
+    /// - Under [`CubeStagedDrain::Merged`], every unit lies in exactly one plane of `run`'s
+    ///   stage, and the planes' coordinates along the split dimension are distinct and in
+    ///   `0..planes`.
+    ///
+    /// # Guarantees
+    ///
+    /// - `dest` receives the cube's box at `cube` once, every unit of the cube taking part.
+    pub fn matmul<EA: Numeric, D: ServedDestination>(
+        &self,
+        run: Walk,
+        a: &Tile,
+        b: &Tile,
+        dest: &D,
+        cube: &Region,
+        #[comptime] storage: StageStorage,
+    ) {
+        let walk = comptime!(CubeStagedMatmulResolved {
+            plane: self.plane,
+            drain: self.drain,
+            filling_planes: self.filling_planes,
+            pipelining: self.pipelining,
+            scratch: self.scratch,
+            staged: self.staged,
+            store: self.store,
+            reads: self.reads,
+            room: self.room,
+        });
+        CubeStagedMatmulResolved::matmul_box::<EA, D>(run, a, b, dest, cube, walk, storage)
     }
 
-    /// The element the fill decodes its packed inputs into, which their stages hold: `None` where
-    /// it stages every input as it lies.
-    pub fn decoded(&self) -> Option<ElemType> {
-        self.reads.lhs.staged().or(self.reads.rhs.staged())
+    /// `sum += a · b` over `run`, a run of `K` of the box `sum` covers, whose sum is already open:
+    /// every plane fills the stages a step of `K` at a time and contracts its tile out of each with
+    /// the plane microkernel, and nothing drains.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it with the same `run` and `storage`.
+    ///
+    /// # Guarantees
+    ///
+    /// - The ring's stages are freed when it returns.
+    pub fn matmul_sum(
+        &self,
+        run: Walk,
+        sum: &Tile,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] storage: StageStorage,
+    ) {
+        let walk = comptime!(CubeStagedMatmulResolved {
+            plane: self.plane,
+            drain: self.drain,
+            filling_planes: self.filling_planes,
+            pipelining: self.pipelining,
+            scratch: self.scratch,
+            staged: self.staged,
+            store: self.store,
+            reads: self.reads,
+            room: self.room,
+        });
+        CubeStagedMatmulResolved::sum_walk(run, sum, a, b, walk, storage)
     }
 }
 
@@ -71,13 +155,13 @@ impl CubeStagedMatmulResolved {
     /// A zeroed sum over `over`'s box, its planes reading `a` and `b` as `walk` says: opened on
     /// the factor the instruction's rows lie along first, which fills its `A`, in the instruction
     /// the tile layer picks for them.
-    pub fn open_sum<EA: Numeric>(
+    pub(crate) fn open_sum<EA: Numeric>(
         over: &Tile,
         a: &Tile,
         b: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) -> Tile {
-        let mut sum = match walk.rows_along {
+        let mut sum = match comptime!(walk.plane.grid().rows_along) {
             PlaneFragmentRowsAlong::M => over.accumulator::<EA>(a, b, Semiring::SumProd),
             PlaneFragmentRowsAlong::N => over.accumulator::<EA>(b, a, Semiring::SumProd),
         };
@@ -100,7 +184,7 @@ impl CubeStagedMatmulResolved {
     /// `sum`, walked, bouncing its fragments through the scratch `walk` holds as it drains. The
     /// scratch is opened once the walk has freed its stages, past a cube barrier, so it takes
     /// their bytes rather than its own.
-    pub fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
+    pub(crate) fn drain_sum(sum: Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
         if walk.scratch != Scratch::None {
             sync_cube();
         }
@@ -127,7 +211,7 @@ impl CubeStagedMatmulResolved {
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, every plane filling the stages and
-    /// contracting them ([`cube_staged_sum_microkernel`]).
+    /// contracting them ([`matmul_sum`](Self::matmul_sum)).
     fn every_plane_fills<EA: Numeric>(
         run: Walk,
         a: &Tile,
@@ -141,7 +225,7 @@ impl CubeStagedMatmulResolved {
         let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
-        cube_staged_sum_microkernel(run, &sum, &a, &b, walk, storage);
+        Self::sum_walk(run, &sum, &a, &b, walk, storage);
 
         PlanesSum {
             sum: Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale),
@@ -179,7 +263,7 @@ impl CubeStagedMatmulResolved {
             &a,
             &b,
             walk.staged,
-            walk.contracted,
+            walk.contracted(),
             storage,
             walk.pipelining,
             comptime!(Some(walk.room)),
@@ -341,8 +425,9 @@ impl CubeStagedMatmulResolved {
         b_stage: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
+        let microkernel = comptime!(walk.plane);
         for plane in stage {
-            plane_fragment_microkernel(
+            microkernel.runtime().matmul(
                 &plane,
                 &sum_stage.at(&plane),
                 &a_stage.at(&plane),
@@ -353,101 +438,108 @@ impl CubeStagedMatmulResolved {
             );
         }
     }
-}
 
-/// One cube's box of the output, `c = a · b` over `run`, its run of `K`: the cube stages the
-/// operands its walk does a step of `K` at a time and every plane contracts its tile out of each stage with the
-/// plane microkernel. `storage` is how the stages hold their cells. The operands' scales ride `a`
-/// and `b`, the stages keeping words of block scales beside the values; the ones above such words,
-/// which the instruction cannot take, leave for the sum and are applied once, as it is written
-/// ([`Tile::factor`]).
-///
-/// The cube's result is handed to `dest` at `cube` wherever it ends: each plane's fragments
-/// ([`CubeStagedStore::Fragments`]); a box in shared memory laid as the output's, which the
-/// planes drain into and the whole cube, filling planes too, hands over, a storing destination
-/// bulk-storing it ([`CubeStagedStore::Tma`]), the box taking the ring's bytes beside planes set
-/// aside to fill; or, splitting `K`, a slot in shared memory for each plane, which it replaces
-/// with its partial, the cube adding the slots as it hands the sum over once it has synchronized
-/// ([`CubeStagedDrain::Merged`]), opened once the walk has freed the ring, in its bytes.
-///
-/// # Assumptions
-///
-/// - `walk.room` counts each slot at no fewer bytes than its stages declare and gives the ring no
-///   more shared memory than the cube leaves it beside what it holds while the stages are live.
-///
-/// Under [`CubeStagedDrain::Merged`]:
-/// - no plane is set aside to fill (`walk.filling_planes` is 0), and the store is
-///   [`CubeStagedStore::Fragments`];
-/// - every unit lies in exactly one plane of `run`'s stage, and the planes' coordinates along the
-///   split dimension are distinct and in `0..planes`;
-/// - a cube barrier comes between this call's last read of its slots and the next write into
-///   their shared memory, such as the next box's first stage fill.
-#[cube]
-pub fn cube_staged_microkernel<EA: Numeric, D: ServedDestination>(
-    run: Walk,
-    a: &Tile,
-    b: &Tile,
-    dest: &D,
-    cube: &Region,
-    #[comptime] walk: CubeStagedMatmulResolved,
-    #[comptime] storage: StageStorage,
-) {
-    let c = dest.tile().at(cube);
+    /// The body of [`matmul`](Self::matmul), its decisions `walk`.
+    fn matmul_box<EA: Numeric, D: ServedDestination>(
+        run: Walk,
+        a: &Tile,
+        b: &Tile,
+        dest: &D,
+        cube: &Region,
+        #[comptime] walk: CubeStagedMatmulResolved,
+        #[comptime] storage: StageStorage,
+    ) {
+        let c = dest.tile().at(cube);
 
-    match (walk.drain, walk.store) {
-        (CubeStagedDrain::EachPlane, CubeStagedStore::Fragments) => {
-            CubeStagedMatmulResolved::sum_planes::<EA>(run, a, b, &c, walk, storage)
-                .consumed_by::<D>(dest, cube);
+        match (walk.drain, walk.store) {
+            (CubeStagedDrain::EachPlane, CubeStagedStore::Fragments) => {
+                Self::sum_planes::<EA>(run, a, b, &c, walk, storage).consumed_by::<D>(dest, cube);
+            }
+            (CubeStagedDrain::EachPlane, CubeStagedStore::Tma) => {
+                Self::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage);
+            }
+            (CubeStagedDrain::Merged { along, planes }, CubeStagedStore::Fragments) => {
+                Self::merge_planes::<EA, D>(run, a, b, dest, cube, along, planes, walk, storage);
+            }
+            (CubeStagedDrain::Merged { .. }, CubeStagedStore::Tma) => {
+                comptime!(panic!(
+                    "a resolved cube merging its planes along K stores by its fragments"
+                ));
+            }
         }
-        (CubeStagedDrain::EachPlane, CubeStagedStore::Tma) => {
-            CubeStagedMatmulResolved::store_by_tma::<EA, D>(run, a, b, dest, cube, walk, storage);
-        }
-        (CubeStagedDrain::Merged { along, planes }, CubeStagedStore::Fragments) => {
-            CubeStagedMatmulResolved::merge_planes::<EA, D>(
-                run, a, b, dest, cube, along, planes, walk, storage,
-            );
-        }
-        (CubeStagedDrain::Merged { .. }, CubeStagedStore::Tma) => {
-            comptime!(panic!(
-                "planes merging along K are never stored by the TMA engine"
-            ));
-        }
+    }
+
+    /// The body of [`matmul_sum`](Self::matmul_sum), its decisions `walk`.
+    fn sum_walk(
+        run: Walk,
+        sum: &Tile,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+        #[comptime] storage: StageStorage,
+    ) {
+        let mut stages = Stages::smem_factors(
+            &run,
+            a,
+            b,
+            walk.staged,
+            walk.contracted(),
+            storage,
+            walk.pipelining,
+            comptime!(Some(walk.room)),
+            walk.decoded(),
+        );
+
+        let contractor = CubeStagedStepContractor::new(sum, walk);
+        stages.walk_steps::<CubeStagedStepContractor>(run, contractor);
+
+        stages.free();
     }
 }
 
-/// `sum += a · b` over `run`, a run of `K` of the box `over`, whose sum is already open: every
-/// plane fills the stages a step of `K` at a time and contracts its tile out of each with the plane
-/// microkernel, and nothing drains.
-///
-/// # Assumptions
-///
-/// - `walk.room` counts each slot at no fewer bytes than its stages declare and gives the ring no
-///   more shared memory than the cube leaves it beside what it holds while the stages are live.
-#[cube]
-pub fn cube_staged_sum_microkernel(
-    run: Walk,
-    sum: &Tile,
-    a: &Tile,
-    b: &Tile,
-    #[comptime] walk: CubeStagedMatmulResolved,
-    #[comptime] storage: StageStorage,
-) {
-    let mut stages = Stages::smem_factors(
-        &run,
-        a,
-        b,
-        walk.staged,
-        walk.contracted,
-        storage,
-        walk.pipelining,
-        comptime!(Some(walk.room)),
-        walk.decoded(),
-    );
+impl CubeStagedMatmulResolved {
+    /// `microkernel`, resolved, its ring laid out in `room`.
+    pub(crate) fn new(microkernel: &CubeStagedMatmulMicrokernel, room: RingRoom) -> Self {
+        Self {
+            plane: *microkernel.plane(),
+            drain: microkernel.drain(),
+            filling_planes: microkernel.fill().filling_planes,
+            pipelining: microkernel.pipelining(),
+            scratch: microkernel.scratch(),
+            staged: microkernel.staged(),
+            store: microkernel.store(),
+            reads: microkernel.reads(),
+            room,
+        }
+    }
 
-    let contractor = CubeStagedStepContractor::new(sum, walk);
-    stages.walk_steps::<CubeStagedStepContractor>(run, contractor);
+    /// The dimension the contraction sums its inputs along, which their stages are laid out by:
+    /// its planes' `K`.
+    fn contracted(&self) -> Dimension {
+        self.plane.dimensions().k
+    }
 
-    stages.free();
+    /// The side of the product its stages do not hold, read where it lies.
+    ///
+    /// # Panics
+    ///
+    /// Where its stages hold both inputs: the walk contracts each stage whole there, and asks for
+    /// no unstaged side.
+    fn unstaged_side(&self) -> Side {
+        match self.staged {
+            StagedOperands::Lhs => Side::Rhs,
+            StagedOperands::Rhs => Side::Lhs,
+            StagedOperands::Both => {
+                panic!("a walk staging both inputs contracts each stage whole")
+            }
+        }
+    }
+
+    /// The element the fill decodes its packed inputs into, which their stages hold: `None` where
+    /// it stages every input as it lies.
+    fn decoded(&self) -> Option<ElemType> {
+        self.reads.lhs.staged().or(self.reads.rhs.staged())
+    }
 }
 
 /// What a cube's planes contract of each stage of the walk ([`StepContractor`]): the stage

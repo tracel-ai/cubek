@@ -4,8 +4,6 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
-use cubecl::features::AtomicUsage;
-use cubecl::ir::{ElemType, Type};
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -126,8 +124,8 @@ impl CubeShuffleMatmulRoutine {
         let (cube, leaf) = (&partitioning.cube_space().space, partitioning.leaf());
         let [rows, columns, k] = [M, N, K].map(|dimension| cube.extent(dimension) as u64);
         let groups = columns / leaf.extent(N) as u64;
-        let planes_along_k = microkernel.planes_along_k.get() as u64;
-        let k_per_stage = microkernel.plane.step_depth(&leaf) as u64 * planes_along_k;
+        let planes_along_k = microkernel.planes_along_k().get() as u64;
+        let k_per_stage = microkernel.step_depth(&leaf) as u64 * planes_along_k;
         let stream = |operand: MatmulOperand, elements: u64, run: u64| {
             let size = item.elements.get(operand).size() as u64;
             GlobalStream {
@@ -151,7 +149,7 @@ impl CubeShuffleMatmulRoutine {
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
             fill: cubecl::tile::launch::MoveFill::AsStored,
-            drain_atomics: match microkernel.meet {
+            drain_atomics: match microkernel.meet() {
                 CubeMeet::Atomic => planes_along_k * rows * columns,
                 CubeMeet::InSlots => 0,
             },
@@ -176,15 +174,15 @@ impl CubeShuffleMatmulRoutine {
         let (item, microkernel) = (view.work_item(), &blueprint.microkernel);
         let [rows, k] = [view.rows(), problem.k].map(|extent| extent as u64);
         let leaf = blueprint.partitioning.leaf();
-        let planes = microkernel.planes_along_k.get() as u64;
-        let step_k = microkernel.plane.step_depth(&leaf) as u64 * planes;
+        let planes = microkernel.planes_along_k().get() as u64;
+        let step_k = microkernel.step_depth(&leaf) as u64 * planes;
         let cubes = grid.cubes().expect("a static grid").max(1);
         // A cube's columns, averaged over the launch: a capped launch's cube walks a run of boxes,
         // `walks` of them, one after the other, each down the whole of `K`.
         let columns = (problem.n as u64).div_ceil(cubes);
         let box_columns = blueprint.partitioning.columns().max(1);
         let walks = (problem.n as u64).div_ceil(box_columns).div_ceil(cubes);
-        let groups = columns.div_ceil(microkernel.plane.columns() as u64);
+        let groups = columns.div_ceil(microkernel.columns() as u64);
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
         let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;
@@ -211,7 +209,7 @@ impl CubeShuffleMatmulRoutine {
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
             engine: cubecl::tile::launch::CopyEngine::Units,
             fill: cubecl::tile::launch::MoveFill::AsStored,
-            drain_atomics: match microkernel.meet {
+            drain_atomics: match microkernel.meet() {
                 CubeMeet::Atomic => planes * rows * columns,
                 CubeMeet::InSlots => 0,
             },
@@ -231,16 +229,7 @@ impl CubeShuffleMatmulRoutine {
         }
         let view = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?;
         let item = view.work_item();
-        let mut microkernel = CubeShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
-        if matches!(problem.sum(), ElemType::Int(_))
-            && microkernel.meet == CubeMeet::Atomic
-            && !hw
-                .properties
-                .shared_atomic_type_usage(Type::atomic(problem.sum()))
-                .contains(AtomicUsage::Add)
-        {
-            microkernel.meet = CubeMeet::InSlots;
-        }
+        let microkernel = CubeShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = view.partitioning(
             microkernel.statement().tiling,
             &[M, N],
@@ -252,7 +241,7 @@ impl CubeShuffleMatmulRoutine {
         let blueprint =
             MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
         let cube = CubeResources {
-            plane_width: microkernel.plane.plane_width() as u32,
+            plane_width: microkernel.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, blueprint.partitioning.cells()),
         };
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
@@ -277,21 +266,24 @@ impl CubeShuffleMatmulRoutine {
         let view = MatmulView::new(problem, CubeShuffleMatmulRoutine::ROWS_KIND)?;
         view.check_reads(hw)?;
         let item = view.work_item();
-        let mut microkernel = match read {
+        let microkernel = match read {
             Cow::Borrowed(_) => planning,
             Cow::Owned(_) => CubeShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?,
         };
-        let columns = microkernel.plane.column_dimension();
+        // A persistent cube reuses its accumulator box after box, which only the slots, opened
+        // and synchronized afresh each box, do.
+        let microkernel = match settings.cubes_per_worker {
+            Some(_) => microkernel.with_meet(CubeMeet::InSlots),
+            None => microkernel,
+        };
+        let columns = microkernel.column_dimension();
         let partitioning = match (settings.cubes_per_worker, hw.workers()) {
             (Some(_), _) if !view.distributed_batch_dimensions().is_empty() => {
                 return Err(Self::CAPPED_BATCHED);
             }
             (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (Some(per), Some(workers)) => {
-                // A cube reuses its accumulator box after box, which only the slots, opened and
-                // synchronized afresh each box, do.
-                microkernel.meet = CubeMeet::InSlots;
-                let boxes = problem.n.div_ceil(microkernel.plane.columns()).max(1);
+                let boxes = problem.n.div_ceil(microkernel.columns()).max(1);
                 let cubes = (per.get() * workers as usize).min(boxes);
                 view.persistent_partitioning(
                     microkernel.statement().tiling,
@@ -307,7 +299,7 @@ impl CubeShuffleMatmulRoutine {
             ),
         };
         let cube = CubeResources {
-            plane_width: microkernel.plane.plane_width() as u32,
+            plane_width: microkernel.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
         };
         let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
@@ -435,11 +427,8 @@ impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
                 binding.rhs,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                microkernel.plane.software_matmul(),
-                microkernel.meet,
-                microkernel.split(),
-                microkernel.planes_along_k.get(),
-                microkernel.plane.reads(&item),
+                microkernel,
+                microkernel.reads(&item),
                 persistent,
                 [sum, out],
             );
@@ -527,7 +516,7 @@ mod tests {
         )
         .expect("the default prepares on a committed wave32 with shared atomics");
         let (microkernel, partitioning) = (blueprint.microkernel, &blueprint.partitioning);
-        let planes_along_k = microkernel.planes_along_k.get();
+        let planes_along_k = microkernel.planes_along_k().get();
         assert_eq!(grid.planes().count, planes_along_k);
         assert_eq!(grid.planes().width, 32);
         let cube = partitioning.cube_space().space;
@@ -717,7 +706,7 @@ mod tests {
         let (blueprint, _) =
             CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, 8, 8 * 3, 512), &fragments(2, 16))
                 .expect("a narrow rhs prepares");
-        assert_eq!(blueprint.microkernel.plane.columns(), 8);
-        assert_eq!(blueprint.microkernel.planes_along_k.get(), 4);
+        assert_eq!(blueprint.microkernel.columns(), 8);
+        assert_eq!(blueprint.microkernel.planes_along_k().get(), 4);
     }
 }

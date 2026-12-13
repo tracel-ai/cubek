@@ -116,7 +116,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
         shapes,
         |microkernel| [settings(microkernel)],
         |microkernel, setting, problem| match prepare(problem, setting) {
-            Ok((blueprint, grid)) => Some((blueprint.microkernel.plane, grid)),
+            Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
             Err(decline) if decline.is_broken() => {
                 debug_assert!(
                     !decline.is_broken(),
@@ -144,7 +144,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
                 )
                 .ok()?;
                 let (blueprint, grid) = placement.prepare(hw).ok()?;
-                Some((blueprint.microkernel.plane, grid))
+                Some((*blueprint.microkernel.plane(), grid))
             }
             Err(_) => None,
         },
@@ -184,7 +184,7 @@ pub(crate) fn block_scaled_hypercube_settings(
                 .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
             HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
                 .ok()
-                .map(|(blueprint, grid)| (blueprint.microkernel.cube.plane, grid))
+                .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))
         },
     )
 }

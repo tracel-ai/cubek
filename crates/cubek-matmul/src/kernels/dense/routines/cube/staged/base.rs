@@ -23,9 +23,9 @@ use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
-    CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedNeighbours,
-    CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace,
-    MatmulCubeWrite,
+    CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedMatmulResolved,
+    CubeStagedNeighbours, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
@@ -34,7 +34,7 @@ use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use std::borrow::Cow;
@@ -48,7 +48,17 @@ pub const MATMUL_DECODED_LINE_NARROWER_THAN_WORD: Decline = Decline::Unserved {
 /// The cube routines' blueprint: how a stage its microkernel walks holds its cells is the one
 /// layout of shared memory that depends on the problem; the rest is the microkernel's.
 pub type CubeStagedMatmulRoutineBlueprint =
-    MatmulBlueprint<CubeStagedMatmulMicrokernel, StageStorage>;
+    MatmulBlueprint<CubeStagedMatmulMicrokernel, CubeStagedMatmulRoutineWalk>;
+
+/// What a cube staged kernel walks, as its microkernel's resolution settled it
+/// ([`CubeStagedMatmulResolution`](cubek_microkernel::matmul::cube::CubeStagedMatmulResolution)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CubeStagedMatmulRoutineWalk {
+    /// The walk each cube runs.
+    pub walk: CubeStagedMatmulResolved,
+    /// How a stage the walk holds lays its cells out.
+    pub storage: StageStorage,
+}
 
 /// What the TMA engine moves for a cube staged kernel, bound beside its operands: nothing where
 /// its units or the copy engine fill the stages and its fragments store the box.
@@ -173,17 +183,17 @@ impl<'a> CubeStagedPlacement<'a> {
         if microkernel.decoded().is_some() {
             view.check_reads(hw)?;
         }
-        if microkernel.plane.instruction().block_scaled() {
+        if microkernel.plane().instruction().block_scaled() {
             CubeStagedMatmulRoutine::check_block_scaled_step(
                 hw,
                 &item.packings(),
-                &microkernel.plane,
+                &microkernel.plane(),
             )?;
         }
         let contracted = microkernel.contracted(&item);
         // The planes cut the roles before the cubes are placed in them.
         if let Some(decline) =
-            CubeStagedBoxDecline::of_planes(microkernel.planes, problem.roles.count())
+            CubeStagedBoxDecline::of_planes(microkernel.planes(), problem.roles.count())
         {
             return Err(decline.into());
         }
@@ -267,14 +277,7 @@ impl<'a> CubeStagedPlacement<'a> {
         let landed = fill.engine == CopyEngine::Tma;
         CubeStagedMatmulMicrokernel::candidates(hw, item, settings)
             .filter(|candidate| !landed || item.blocks.is_some() || candidate.decoded().is_none())
-            .find_map(|candidate| {
-                CubeStagedMatmulMicrokernel {
-                    fill,
-                    store,
-                    ..candidate
-                }
-                .summed(hw, item)
-            })
+            .find_map(|candidate| candidate.with_fill(fill).with_store(store).summed(hw, item))
             .ok_or(Decline::Unserved {
                 why: CubeStagedMatmulMicrokernel::decline(settings),
             })
@@ -357,11 +360,18 @@ impl<'a> CubeStagedPlacement<'a> {
                 .saturating_add(extra_shared_memory_bytes),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        if problem.has_slab_row_scales() && microkernel.pipelining.stage_count() > 1 {
+        if problem.has_slab_row_scales() && microkernel.pipelining().stage_count() > 1 {
             return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
         }
         let blueprint = match item.blocks {
-            None => float_blueprint(hw, problem, microkernel, partitioning, storage),
+            None => float_blueprint(
+                hw,
+                problem,
+                microkernel,
+                partitioning,
+                resolved.walk,
+                storage,
+            ),
             Some(_) => blueprint_in_blocks(
                 hw,
                 problem,
@@ -369,7 +379,10 @@ impl<'a> CubeStagedPlacement<'a> {
                 microkernel,
                 partitioning,
                 block_scales,
-                storage,
+                CubeStagedMatmulRoutineWalk {
+                    walk: resolved.walk,
+                    storage,
+                },
             ),
         };
         Ok((blueprint, grid))
@@ -386,7 +399,7 @@ pub(crate) fn check_tma_fill(
     microkernel: &CubeStagedMatmulMicrokernel,
 ) -> Result<(), Decline> {
     CopyEngine::Tma.runs_on(&hw.properties)?;
-    let orders = microkernel.plane.statement().orders;
+    let orders = microkernel.plane().statement().orders;
     let laid = problem
         .inputs
         .rhs
@@ -442,7 +455,7 @@ fn tile_engine(
     microkernel: &CubeStagedMatmulMicrokernel,
     operand: MatmulOperand,
 ) -> CopyEngine {
-    let orders = microkernel.plane.statement().orders;
+    let orders = microkernel.plane().statement().orders;
     let element = contracted.elements.get(operand);
     let bits = element.size_bits().max(1);
     let buffers = problem.buffers(orders);
@@ -492,15 +505,15 @@ fn check_tma_store(
     cube_space: &MatmulCubeSpace,
     microkernel: &CubeStagedMatmulMicrokernel,
 ) -> Result<(), Decline> {
-    let orders = microkernel.plane.statement().orders;
+    let orders = microkernel.plane().statement().orders;
     if let Some(decline) = CubeStagedTmaStoreDecline::new(
         hw,
         contracted,
         &problem.buffers(orders),
         cube_space,
         MatmulCubeWrite::Replace,
-        microkernel.planes,
-        microkernel.planes_along_k,
+        microkernel.planes(),
+        microkernel.planes_along_k(),
     ) {
         return Err(decline.into());
     }
@@ -519,8 +532,8 @@ fn check_box(
     match CubeStagedBoxDecline::new(
         cube_space,
         MatmulCubeWrite::Replace,
-        microkernel.planes,
-        microkernel.planes_along_k,
+        microkernel.planes(),
+        microkernel.planes_along_k(),
     ) {
         Some(decline) => Err(decline.into()),
         None => Ok(()),
@@ -546,15 +559,14 @@ pub(crate) fn vectorize(
 ) {
     assert_eq!(
         partitioning.as_tile().fillers() as usize,
-        microkernel.fill.filling_planes,
+        microkernel.fill().filling_planes,
         "a cube is launched over its launch tiling, beside the planes its fill sets aside"
     );
     microkernel.vectorize(&partitioning.cube_space(), vectorization);
 }
 
 /// What every cube staged routine's estimate is: nothing of its own, since it only distributes the
-/// cubes and its microkernel walks the whole of every cube's box. Over a block-split space, its
-/// own staging and its planes' work (`estimate_in_blocks`).
+/// cubes and its microkernel walks the whole of every cube's box.
 pub(crate) fn estimate(
     problem: &MatmulRoutineProblem,
     blueprint: &CubeStagedMatmulRoutineBlueprint,
@@ -564,23 +576,12 @@ pub(crate) fn estimate(
     let item = MatmulView::new(problem, CubeStagedMatmulRoutine::ROWS_KIND)
         .expect(MatmulView::PREPARED)
         .work_item();
-    match item.blocks {
-        None => blueprint.microkernel.estimate(
-            &item,
-            &blueprint.partitioning.cube_space(),
-            grid.planes(),
-            estimate,
-        ),
-        Some(_) => estimate_in_blocks(
-            problem,
-            &item,
-            &blueprint.microkernel,
-            &blueprint.partitioning,
-            problem.k,
-            grid,
-            estimate,
-        ),
-    }
+    blueprint.microkernel.estimate(
+        &item,
+        &blueprint.partitioning.cube_space(),
+        grid.planes(),
+        estimate,
+    );
 }
 
 /// What the TMA engine moves for every cube staged routine, bound under `launcher`: the tensor
@@ -597,7 +598,7 @@ pub(crate) fn bind_extras<Out: MatmulOutput>(
     blueprint: &CubeStagedMatmulRoutineBlueprint,
 ) -> Result<CubeStagedTmaBinding, Decline> {
     let inputs = bind_tma_inputs(tensors, launcher, blueprint)?;
-    let output = match blueprint.microkernel.store {
+    let output = match blueprint.microkernel.store() {
         CubeStagedStore::Fragments => None,
         CubeStagedStore::Tma => Some(tensors.tma_output(&blueprint.partitioning.stage())?),
     };
@@ -620,7 +621,7 @@ pub(crate) fn bind_tma_inputs<Out: MatmulLanding>(
         launcher,
         &blueprint.microkernel,
         &blueprint.partitioning,
-        &blueprint.shared_memory,
+        &blueprint.shared_memory.storage,
         blueprint.widths,
     )
 }
@@ -641,7 +642,7 @@ pub(crate) fn bind_tma_inputs_for<Out: MatmulLanding>(
     widths: MatmulOperands<usize>,
 ) -> Result<Option<(TileTensorLaunch, TileTensorLaunch)>, Decline> {
     let stage = partitioning.stage();
-    let inputs = match microkernel.fill.engine {
+    let inputs = match microkernel.fill().engine {
         CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => None,
         // A packed product's inputs through descriptors over its block-split space.
         CopyEngine::Tma if tensors.work_item().blocks.is_some() => {
@@ -657,7 +658,7 @@ pub(crate) fn bind_tma_inputs_for<Out: MatmulLanding>(
             )?)
         }
         CopyEngine::Tma => {
-            Some(tensors.tma_operands(&stage, storage, microkernel.plane.statement().orders)?)
+            Some(tensors.tma_operands(&stage, storage, microkernel.plane().statement().orders)?)
         }
     };
     Ok(inputs)
@@ -736,94 +737,11 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
             binding.rhs,
             D::arg(binding.out),
             binding.launcher.partitioning_arg(),
-            blueprint.microkernel.walk(),
-            blueprint.shared_memory,
+            blueprint.shared_memory.walk,
+            blueprint.shared_memory.storage,
             elements,
         );
     }
-}
-
-/// A staged cube's estimate over a block-split space, `microkernel` walking `k` of the contraction
-/// over its box of `partitioning`: the whole of `K` for a cube staged routine, its run for one
-/// whose cubes share a box. Each cube reads its box's rows of the lhs and its columns of the rhs
-/// over that `k`, a packed input its words and a float one its values, a stage's depth of `K` at a
-/// time, and writes its box of the output once; its stages hold each input as its fill writes
-/// them, a packed one decoded where it decodes it ([`CubeStagedMatmulMicrokernel::count_shared`]). Then
-/// its planes, for the work, on the item they contract: the packed inputs decoded where its
-/// stages decode them, read as stored where it stages them as they lie.
-pub(crate) fn estimate_in_blocks(
-    problem: &MatmulRoutineProblem,
-    item: &MatmulWorkItem,
-    microkernel: &CubeStagedMatmulMicrokernel,
-    partitioning: &MatmulPartitioning,
-    k: usize,
-    grid: &Grid,
-    estimate: &mut KernelEstimate,
-) {
-    let contracted = microkernel.contracted(item);
-    let cube = partitioning.cube_space().space;
-    let (rows, columns) = (
-        partitioning.rows() as usize,
-        partitioning.columns() as usize,
-    );
-    let stage = partitioning.stage();
-    let ring = microkernel.estimated_ring(item, &stage);
-    let stage_depth: usize = [KB, KI]
-        .into_iter()
-        .filter(|&dimension| stage.space().contains(dimension))
-        .map(|dimension| stage.extent(dimension))
-        .product();
-    let size = |operand: MatmulOperand| item.elements.get(operand).size();
-    let orders = microkernel.plane.statement().orders;
-    // Elements an operand's reads run contiguously over the cube's walk: the whole of `K` where
-    // it is bound innermost along `K`, since its stages continue each other's rows, one stage's
-    // extent otherwise.
-    let run = |operand: MatmulOperand| match operand.innermost(orders.get(operand)) {
-        MatmulDim::K => k,
-        _ => stage.walk_run(&cube, operand, orders),
-    };
-    let input = |operand: MatmulOperand, extent: usize| match problem.inputs.get(operand).packing()
-    {
-        Some(packing) => GlobalStream {
-            bytes: packing.bytes(extent * k) as u64,
-            run_bytes: packing.bytes(run(operand)),
-        },
-        None => GlobalStream {
-            bytes: (extent * k * size(operand)) as u64,
-            run_bytes: run(operand) * size(operand),
-        },
-    };
-    estimate.staging = Some(CubeStaging {
-        shared_reads: 0,
-        shared_writes: 0,
-        operations: 2.0 * (rows * columns * k) as f64,
-        reads: vec![
-            input(MatmulOperand::Lhs, rows),
-            input(MatmulOperand::Rhs, columns),
-        ],
-        writes: vec![GlobalStream {
-            bytes: (rows * columns * size(MatmulOperand::Out)) as u64,
-            run_bytes: columns * size(MatmulOperand::Out),
-        }],
-        // The stage spans every plane along `K`'s blocks already.
-        stages: k.div_ceil(stage_depth) as u64,
-        slot_count: ring.slot_count as u32,
-        drain_atomics: 0,
-        pipelining: microkernel.pipelining,
-        engine: microkernel.stage_engine(item, &stage),
-        fill: microkernel.contraction_fill(item, &stage),
-    });
-    let boxes = MatmulOperands {
-        lhs: (rows * k) as u64,
-        rhs: (columns * k) as u64,
-        out: (rows * columns) as u64,
-    };
-    microkernel.count_shared(item, boxes, estimate);
-    let planes = grid.planes();
-    microkernel
-        .plane
-        .estimate(&contracted, &(), planes, estimate);
-    microkernel.count_fill(item, &stage, planes, estimate);
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its
@@ -833,6 +751,7 @@ fn float_blueprint(
     problem: &MatmulRoutineProblem,
     microkernel: CubeStagedMatmulMicrokernel,
     partitioning: MatmulPartitioning,
+    walk: CubeStagedMatmulResolved,
     storage: StageStorage,
 ) -> CubeStagedMatmulRoutineBlueprint {
     let mut vectorization = Vectorization::new();
@@ -843,7 +762,7 @@ fn float_blueprint(
         microkernel,
         partitioning,
         vectorization,
-        storage,
+        CubeStagedMatmulRoutineWalk { walk, storage },
     )
 }
 
@@ -858,11 +777,11 @@ pub(crate) fn check_decoded_widths(
 ) -> Result<(), Decline> {
     let contracted = microkernel.contracted(item);
     for operand in MatmulOperand::INPUTS {
-        if microkernel.reads.get(operand).staged().is_some()
+        if microkernel.reads().get(operand).staged().is_some()
             && let Some(packing) = problem.inputs.get(operand).packing()
         {
             let width = decoded_width(
-                microkernel.plane.leaf_extent(MatmulDim::K),
+                microkernel.plane().leaf_extent(MatmulDim::K),
                 storage,
                 contracted.elements.get(operand),
             );
@@ -883,7 +802,7 @@ fn blueprint_in_blocks(
     microkernel: CubeStagedMatmulMicrokernel,
     partitioning: MatmulPartitioning,
     block_scales: MatmulOperands<BlockScales>,
-    storage: StageStorage,
+    walk: CubeStagedMatmulRoutineWalk,
 ) -> CubeStagedMatmulRoutineBlueprint {
     let widths = widths_in_blocks(
         hw,
@@ -891,7 +810,7 @@ fn blueprint_in_blocks(
         item,
         &microkernel,
         &partitioning,
-        &storage,
+        &walk.storage,
         |_| {},
     );
     MatmulBlueprint {
@@ -899,7 +818,7 @@ fn blueprint_in_blocks(
         block_scales,
         microkernel,
         partitioning,
-        shared_memory: storage,
+        shared_memory: walk,
     }
 }
 
@@ -926,9 +845,9 @@ pub(crate) fn widths_in_blocks(
         .blocks
         .expect("a product over a block-split space has blocks");
     let contracted = microkernel.contracted(item);
-    let width = |operand: MatmulOperand| match microkernel.reads.get(operand).staged() {
+    let width = |operand: MatmulOperand| match microkernel.reads().get(operand).staged() {
         Some(_) => decoded_width(
-            microkernel.plane.leaf_extent(MatmulDim::K),
+            microkernel.plane().leaf_extent(MatmulDim::K),
             storage,
             contracted.elements.get(operand),
         ),
@@ -941,7 +860,7 @@ pub(crate) fn widths_in_blocks(
                 Some(packing) => match packing.operand.tile_order() {
                     Some(_) => packing.operand.read_values().min(widest),
                     None => microkernel
-                        .plane
+                        .plane()
                         .decoding_run(hw)
                         .map_or(widest, |run| widest.min(run)),
                 },
@@ -971,10 +890,10 @@ fn out_width_in_blocks(
     let operand = MatmulOperand::Out;
     let [_, (inside, inside_extent)] = blocks.dimensions(N);
     let mut vectorization = Vectorization::new();
-    microkernel.store.vectorize(&mut vectorization);
+    microkernel.store().vectorize(&mut vectorization);
     vectorization.require(VectorRequirement::Access {
         operand,
-        elements: microkernel.plane.leaf_extent(MatmulDim::N),
+        elements: microkernel.plane().leaf_extent(MatmulDim::N),
     });
     vectorization.require(VectorRequirement::Access {
         operand,
@@ -982,7 +901,7 @@ fn out_width_in_blocks(
     });
     vectorization.require(
         microkernel
-            .plane
+            .plane()
             .cost()
             .line_requirement(operand, MatrixLayout::RowMajor),
     );

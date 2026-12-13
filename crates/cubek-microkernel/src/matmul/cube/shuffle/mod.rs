@@ -2,7 +2,6 @@ mod base;
 mod microkernel;
 
 pub use base::{
-    CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeShufflePlane,
+    CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
     CubeShufflePlaneSettings,
 };
-pub use microkernel::cube_shuffle_microkernel;

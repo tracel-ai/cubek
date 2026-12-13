@@ -1,17 +1,19 @@
+use super::microkernel::HypercubeStagedMatmulResolved;
 use crate::matmul::cube::{
-    CubeStagedDrain, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
-    MatmulCubeSpace, MatmulPlaneLayout,
+    CubeStagedDrain, CubeStagedFill, CubeStagedMatmulMicrokernel,
+    CubeStagedMatmulMicrokernelSettings, CubeStagedNeighbours, MatmulCubeSpace, MatmulPlaneLayout,
 };
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use crate::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
-    MatmulWorkItem,
+    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
+    MatmulStatement, MatmulWorkItem,
 };
-use cubecl::tile::Scratch;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::Pipelining;
+use cubecl::tile::{Scratch, StageStorage};
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{M, N};
+use cubek_std::layout::stored::Packing;
+use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI};
 use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout};
 
 /// A box of the output several cubes own together: each cube runs a [`CubeStagedMatmulMicrokernel`]
@@ -21,16 +23,110 @@ use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkern
 /// routine's too, so one microkernel serves every way a hypercube's cubes share their boxes.
 ///
 /// Its settings, with the cube's settings replaced by the cube microkernel the hardware settled;
-/// the cubes sharing a box are the routine's.
+/// the cubes sharing a box are the routine's. Resolved against the box a routine places it in
+/// ([`resolve`](Self::resolve)), it gives the walk its kernel runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeStagedMatmulMicrokernel {
     /// What each of its cubes runs.
-    pub cube: CubeStagedMatmulMicrokernel,
+    cube: CubeStagedMatmulMicrokernel,
 }
 
+/// The knobs of a [`HypercubeStagedMatmulMicrokernel`]: its cubes'.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeStagedMatmulMicrokernelSettings {
+    /// What each cube runs.
     pub cube: CubeStagedMatmulMicrokernelSettings,
+}
+
+/// A hypercube microkernel resolved against its box ([`HypercubeStagedMatmulMicrokernel::resolve`]),
+/// and what resolving its cubes decided ([`CubeStagedMatmulResolution`](crate::matmul::cube::CubeStagedMatmulResolution)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HypercubeStagedMatmulResolution {
+    /// The microkernel, its cubes' room counted: what a routine estimates.
+    pub microkernel: HypercubeStagedMatmulMicrokernel,
+    /// What its kernel runs.
+    pub walk: HypercubeStagedMatmulResolved,
+    pub storage: StageStorage,
+    pub plane_width: u32,
+    pub shared_memory_bytes: usize,
+}
+
+impl HypercubeStagedMatmulResolution {
+    /// [`HypercubeStagedMatmulMicrokernel::resolve`]'s resolution: its cubes resolved, each in the
+    /// box its own tiling places in `cube_space`, beside `neighbours`.
+    fn new(
+        microkernel: HypercubeStagedMatmulMicrokernel,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
+        cube_space: &MatmulCubeSpace,
+        neighbours: CubeStagedNeighbours,
+    ) -> Result<Self, Decline> {
+        let cube = microkernel
+            .cube
+            .resolve(hw, item, packings, cube_space, neighbours)?;
+        Ok(Self {
+            microkernel: HypercubeStagedMatmulMicrokernel {
+                cube: cube.microkernel,
+            },
+            walk: HypercubeStagedMatmulResolved::new(cube.walk),
+            storage: cube.storage,
+            plane_width: cube.plane_width,
+            shared_memory_bytes: cube.shared_memory_bytes,
+        })
+    }
+}
+
+impl HypercubeStagedMatmulMicrokernel {
+    /// What each of its cubes runs.
+    pub fn cube(&self) -> &CubeStagedMatmulMicrokernel {
+        &self.cube
+    }
+
+    /// This microkernel with its cubes' stages filled as `fill` says: the routine's structure.
+    ///
+    /// # Assumptions
+    ///
+    /// - `fill` sets no plane aside: each cube walks its run into one sum its planes hold.
+    pub fn with_fill(self, fill: CubeStagedFill) -> Self {
+        Self {
+            cube: self.cube.with_fill(fill),
+        }
+    }
+
+    /// This microkernel with its cubes' sum opened as `hw` runs it for `item`
+    /// ([`CubeStagedMatmulMicrokernel::summed`]): `None` where it declines to open it.
+    pub fn summed(self, hw: &Hardware, item: &MatmulWorkItem) -> Option<Self> {
+        Some(Self {
+            cube: self.cube.summed(hw, item)?,
+        })
+    }
+
+    /// This microkernel as `hw` runs it for `item`, its cubes each handed the box `cube_space`,
+    /// beside `neighbours`: its cubes resolved ([`CubeStagedMatmulMicrokernel::resolve`]), and
+    /// the walk its kernel runs.
+    ///
+    /// # Assumptions
+    ///
+    /// - As [`CubeStagedMatmulMicrokernel::resolve`]'s.
+    ///
+    /// # Guarantees
+    ///
+    /// - As [`CubeStagedMatmulMicrokernel::resolve`]'s, for each cube.
+    ///
+    /// # Errors
+    ///
+    /// As [`CubeStagedMatmulMicrokernel::resolve`].
+    pub fn resolve(
+        self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        packings: MatmulOperands<Option<Packing>>,
+        cube_space: &MatmulCubeSpace,
+        neighbours: CubeStagedNeighbours,
+    ) -> Result<HypercubeStagedMatmulResolution, Decline> {
+        HypercubeStagedMatmulResolution::new(self, hw, item, packings, cube_space, neighbours)
+    }
 }
 
 impl HypercubeStagedMatmulMicrokernelSettings {
@@ -64,6 +160,9 @@ impl HypercubeStagedMatmulMicrokernelSettings {
         PlaneFragmentMatmulMicrokernelSettings::grid(4, 4, 2),
         (4, 1),
     );
+
+    /// The default's grid four steps deep on two by two planes.
+    pub(crate) const DEEPEST: Self = Self::deep(4, (2, 2));
 
     /// `plane` on each of `planes` (along `m` by along `n`), the cube's other settings
     /// its default's.
@@ -157,7 +256,7 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
         .into_iter()
         .chain(deep)
         .chain([
-            Self::Settings::deep(4, (2, 2)).rows_in_order(),
+            Self::Settings::DEEPEST.rows_in_order(),
             Self::Settings::DEEP_ALONG_M.rows_in_order(),
             Self::Settings::CUBE_BOX.pipelined(Pipelining::DOUBLE),
             Self::Settings::CUBE_BOX_DEEP,
@@ -181,9 +280,7 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
     ) -> impl Iterator<Item = Self> {
         let meets = hw.properties.features.device_memory_scope;
         CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube)
-            .filter(move |cube| {
-                meets && cube.drain() == CubeStagedDrain::EachPlane && cube.fill.filling_planes == 0
-            })
+            .filter(move |cube| meets && cube.drain() == CubeStagedDrain::EachPlane)
             .map(|cube| Self { cube })
     }
 
@@ -217,7 +314,16 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
     ) {
         self.cube.estimate(item, cube_space, planes, estimate);
         let cube = &cube_space.space;
-        self.count_carry(item, (cube.extent(M) * cube.extent(N)) as u64, estimate);
+        let along = |dimensions: [_; 3]| -> usize {
+            dimensions
+                .into_iter()
+                .map(|dimension| cube.along(dimension))
+                .product()
+        };
+        // Matmul's own dimensions, or the block-split ones: a space holds one set, the other
+        // counting one along each.
+        let cells = along([M, MB, MI]) * along([N, NB, NI]);
+        self.count_carry(item, cells as u64, estimate);
     }
 }
 
@@ -231,14 +337,18 @@ impl HypercubeStagedMatmulMicrokernel {
     ///
     /// Appends one read and one write, after every stream already staged; leaves an `estimate`
     /// with no staging unchanged.
-    pub fn count_carry(&self, item: &MatmulWorkItem, cells: u64, estimate: &mut KernelEstimate) {
+    fn count_carry(&self, item: &MatmulWorkItem, cells: u64, estimate: &mut KernelEstimate) {
         let Some(staging) = estimate.staging.as_mut() else {
             return;
         };
         let size = item.sum.size();
         let carry = GlobalStream {
             bytes: cells * size as u64,
-            run_bytes: self.cube.plane.tile_extent(self.cube.plane.dimensions().n) * size,
+            run_bytes: self
+                .cube
+                .plane()
+                .tile_extent(self.cube.plane().dimensions().n)
+                * size,
         };
         staging.reads.push(carry);
         staging.writes.push(carry);
