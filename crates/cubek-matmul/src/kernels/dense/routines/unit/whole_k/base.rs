@@ -206,7 +206,7 @@ impl Routine for UnitWholeKMatmulRoutine {
             },
             drain_atomics: 0,
         };
-        staging.count(&item, &cube, estimate);
+        estimate.staging = Some(staging.staging(&item, &cube));
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);

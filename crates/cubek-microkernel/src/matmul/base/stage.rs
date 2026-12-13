@@ -2,7 +2,7 @@ use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead, MatmulWorkItem,
 };
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement};
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Space, StageStorage};
 use cubek_std::layout::BindingOrder;
@@ -15,9 +15,10 @@ use cubek_std::{Hardware, value_element};
 /// The box one step of a walk through `K` stages of its operands: a cube's, or a plane's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulStage {
-    space: Space,
+    /// The box, over the dimensions the product's dimensions lie along and those beside them.
+    pub space: Space,
     /// The dimensions the product's dimensions lie along in `space`.
-    dimensions: MatmulDimensions,
+    pub dimensions: MatmulDimensions,
 }
 
 impl MatmulStage {
@@ -56,21 +57,22 @@ impl MatmulStage {
         self.extent(self.dimensions.of(orders.innermost(operand)))
     }
 
-    /// Require of `vectorization` the reads a ring makes of the tiles of the operands it stages,
-    /// `staged`, a stage at a time, bound in the order `orders` says: stretches of the stage's extent along each one's
-    /// contiguous dimension.
-    pub fn require_runs(
+    /// The reads a ring makes of the tiles of the operands it stages, `staged`, a stage at a
+    /// time, bound in the order `orders` says.
+    ///
+    /// # Guarantees
+    ///
+    /// - One access per staged operand, a stretch of the stage's extent along the operand's
+    ///   contiguous dimension.
+    pub fn runs(
         &self,
         staged: StagedOperands,
         orders: MatmulOperands<BindingOrder>,
-        vectorization: &mut Vectorization<MatmulOperand>,
-    ) {
-        for operand in MatmulOperand::staged(staged) {
-            vectorization.require(VectorRequirement::Access {
-                operand,
-                elements: self.run(operand, orders),
-            });
-        }
+    ) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> + '_ {
+        MatmulOperand::staged(staged).map(move |operand| VectorRequirement::Access {
+            operand,
+            elements: self.run(operand, orders),
+        })
     }
 
     /// Elements of `operand` a plane reads contiguously over a cube's whole walk of the space
@@ -176,7 +178,7 @@ impl MatmulStage {
     /// and one where it has none or the stage holds no roles.
     pub fn roles_of(&self, operand: MatmulOperand) -> usize {
         match operand.dims().contains(&MatmulDim::N) {
-            true => held_roles(&self.space),
+            true => Self::held_roles(&self.space),
             false => 1,
         }
     }
@@ -198,7 +200,9 @@ impl MatmulStage {
     /// Cells of the output the box holds: its extent along every dimension of the output, the
     /// roles of a weight whose columns hold two matrices ([`S`]) among them.
     pub fn output_cells(&self) -> usize {
-        self.extent(self.dimensions.m) * held_roles(&self.space) * self.extent(self.dimensions.n)
+        self.extent(self.dimensions.m)
+            * Self::held_roles(&self.space)
+            * self.extent(self.dimensions.n)
     }
 
     /// The box `operand`'s stage lands over `dimensions`, bound in the order `orders` says: its
@@ -227,12 +231,14 @@ impl MatmulStage {
     }
 }
 
-/// The roles of a weight whose columns hold several matrices that `space` holds whole: its extent
-/// along [`S`], or one where it holds no roles.
-pub fn held_roles(space: &Space) -> usize {
-    match space.contains(S) {
-        true => space.extent(S),
-        false => 1,
+impl MatmulStage {
+    /// The roles of a weight whose columns hold several matrices that `space` holds whole: its
+    /// extent along [`S`], or one where it holds no roles.
+    pub(crate) fn held_roles(space: &Space) -> usize {
+        match space.contains(S) {
+            true => space.extent(S),
+            false => 1,
+        }
     }
 }
 

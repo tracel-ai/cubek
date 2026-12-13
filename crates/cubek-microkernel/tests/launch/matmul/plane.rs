@@ -66,7 +66,9 @@ impl PlaneFragmentLaunch {
         let plane_width = microkernel.instruction.units(hw)?;
         // The launch stages the plane's operands itself, as a cube staged fill would.
         let mut vectorization = Vectorization::new();
-        stage.require_runs(StagedOperands::Both, microkernel.orders, &mut vectorization);
+        for requirement in stage.runs(StagedOperands::Both, microkernel.orders) {
+            vectorization.require(requirement);
+        }
         microkernel.vectorize(&(), &mut vectorization);
         let storage = microkernel.stage_storage(
             CubeStagedMatmulMicrokernelSettings::SWIZZLED,

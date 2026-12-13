@@ -971,8 +971,10 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         cube_space: &MatmulCubeSpace,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        self.stage(cube_space)
-            .require_runs(self.staged, self.plane.orders, vectorization);
+        let stage = self.stage(cube_space);
+        for requirement in stage.runs(self.staged, self.plane.statement().orders) {
+            vectorization.require(requirement);
+        }
         self.fill.vectorize(vectorization);
         self.store.vectorize(vectorization);
         let innermost = self.plane.orders.innermost(MatmulOperand::Out);
@@ -1032,7 +1034,7 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         // An input read where it lies is read by every plane that contracts it.
         staging.readers.lhs = self.readers(MatmulOperand::Lhs, staging.readers.lhs);
         staging.readers.rhs = self.readers(MatmulOperand::Rhs, staging.readers.rhs);
-        staging.count(item, &cube_space.space, estimate);
+        estimate.staging = Some(staging.staging(item, &cube_space.space));
         self.count_shared(item, staging.boxes(&cube_space.space), estimate);
         self.plane.estimate(item, &(), planes, estimate);
         self.count_fill(item, stage, planes, estimate);

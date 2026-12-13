@@ -4,13 +4,13 @@ use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
 use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
+use cubek_std::microkernel::{CubeStaging, GlobalStream};
 
 /// How a kernel's cubes stage their boxes through `K`, as the component that places the stage's
 /// reads states it: a staged cube for its ring, a routine for its own planes' or units' steps.
 ///
-/// The value that component builds in its `estimate`; [`count`](Self::count) sets the estimate's
-/// staging from it, written once for every one of them.
+/// The value that component builds in its `estimate`; [`staging`](Self::staging) is the estimate's
+/// staging it counts, written once for every one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatmulStagingCount {
     /// Elements of `K` one stage covers.
@@ -73,12 +73,12 @@ impl MatmulStagingCount {
         }
     }
 
-    /// Set `estimate`'s staging to what one cube staging the space `cube_space` this way
-    /// moves and computes for `item`: it reads its box's rows of the lhs and columns of the rhs
-    /// over the `K` its stages cover, as many times over as each has readers, and passes over its
-    /// box of the output as many times as the output has readers. A box the problem's edge cuts
-    /// short is still read, computed and written whole, since that is what its cube spends.
-    pub fn count(&self, item: &MatmulWorkItem, cube_space: &Space, estimate: &mut KernelEstimate) {
+    /// What one cube staging the space `cube_space` this way moves and computes for `item`: it
+    /// reads its box's rows of the lhs and columns of the rhs over the `K` its stages cover, as
+    /// many times over as each has readers, and passes over its box of the output as many times
+    /// as the output has readers. A box the problem's edge cuts short is still read, computed and
+    /// written whole, since that is what its cube spends.
+    pub fn staging(&self, item: &MatmulWorkItem, cube_space: &Space) -> CubeStaging {
         let boxes = self.boxes(cube_space);
         let stream = |operand: MatmulOperand| {
             let size = item.elements.get(operand).size();
@@ -89,7 +89,7 @@ impl MatmulStagingCount {
         };
         let reads = vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)];
         let writes = vec![stream(MatmulOperand::Out)];
-        estimate.staging = Some(CubeStaging {
+        CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
             operations: 2.0 * (boxes.lhs * cube_space.extent(N) as u64) as f64,
@@ -101,7 +101,7 @@ impl MatmulStagingCount {
             pipelining: self.pipelining,
             engine: self.engine,
             fill: self.fill,
-        });
+        }
     }
 
     /// Values of each operand one cube walks over the space `cube_space`, each read once: its box's
