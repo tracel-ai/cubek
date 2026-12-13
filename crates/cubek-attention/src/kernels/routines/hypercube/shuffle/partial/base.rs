@@ -20,7 +20,7 @@ use cubek_std::routine::Grid;
 pub type HypercubeShufflePartialAttentionRoutine =
     HypercubeShuffleAttentionRoutine<PartialHypercubeShuffleMerge>;
 
-/// The settings of [`HypercubeShufflePartialAttentionRoutine`].
+/// The settings of the hypercube shuffle that leaves its partials to the split-keys merge.
 pub type HypercubeShufflePartialAttentionRoutineSettings = HypercubeShuffleAttentionRoutineSettings;
 
 /// What [`HypercubeShufflePartialAttentionRoutine`] compiles.

@@ -88,6 +88,10 @@ pub const ATTENTION_OUTPUT_OVERLAPS: Decline = Decline::Unserved {
 
 /// How an attention's admitted queries lie.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per call, kept by value beside the call's other tensors"
+)]
 enum AdmittedQueries {
     /// `[b, h, q, d]`, every sequence its own queries.
     Dense,

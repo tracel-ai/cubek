@@ -230,7 +230,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Its cubes' microkernel walks each cube's run of the keys and counts each cube's partial
@@ -246,15 +246,14 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         let cube_space = blueprint.partitioning.cube_space();
         blueprint
             .microkernel
-            .estimate(&item, &cube_space, grid.planes(), estimate);
+            .estimate(&item, cube_space, grid.planes(), estimate);
         if M::MERGE == HypercubeMerge::LastArrival
             && let Some(staging) = estimate.staging.as_mut()
         {
             staging
                 .reads
                 .push(HypercubeAttentionMicrokernel::partial_stream(
-                    &item,
-                    &cube_space,
+                    &item, cube_space,
                 ));
         }
     }
@@ -285,7 +284,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             settings.cubes_along_keys,
             QueryOrder::InOrder,
         );
-        let storage = microkernel.cube.stage_storage(&partitioning.stage());
+        let storage = microkernel.cube.stage_storage(partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage)

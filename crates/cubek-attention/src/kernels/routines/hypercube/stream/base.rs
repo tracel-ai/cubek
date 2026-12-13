@@ -149,7 +149,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         vectorization.require(VectorRequirement::Elementwise {
             operand: AttentionOperand::Out,
         });
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Its cubes' microkernel's, over one cube's run as if it were one box's keys: a run reads as
@@ -211,7 +211,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             microkernel.cube.tiling(),
             Self::cubes(hw, settings)?,
         );
-        let storage = microkernel.cube.stage_storage(&partitioning.stage());
+        let storage = microkernel.cube.stage_storage(partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage)

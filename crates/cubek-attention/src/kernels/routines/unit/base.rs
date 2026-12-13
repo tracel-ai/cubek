@@ -81,7 +81,7 @@ impl Routine for UnitAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Its units' steps: each unit reads its rows of the query once a step, and every key and
@@ -115,10 +115,10 @@ impl Routine for UnitAttentionRoutine {
                 out: 1,
             },
         }
-        .count(&item, &cube, estimate);
+        .count(&item, cube, estimate);
         blueprint
             .microkernel
-            .estimate(&item, &cube, grid.planes(), estimate);
+            .estimate(&item, cube, grid.planes(), estimate);
     }
 
     /// The units cooperate on nothing, so a cube groups its settings' planes, each as wide as the

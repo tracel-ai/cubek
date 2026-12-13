@@ -77,7 +77,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Nothing of its own: the cube microkernel places the staging and its planes the work.
@@ -89,7 +89,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     ) {
         blueprint.microkernel.estimate(
             &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
+            blueprint.partitioning.cube_space(),
             grid.planes(),
             estimate,
         );

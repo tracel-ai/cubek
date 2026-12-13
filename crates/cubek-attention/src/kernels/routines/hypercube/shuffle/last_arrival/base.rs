@@ -21,7 +21,7 @@ use cubek_std::routine::Grid;
 pub type HypercubeLastArrivalShuffleAttentionRoutine =
     HypercubeShuffleAttentionRoutine<LastArrivalHypercubeShuffleMerge>;
 
-/// The settings of [`HypercubeLastArrivalShuffleAttentionRoutine`].
+/// The settings of the hypercube shuffle whose last cube to arrive at a box merges it.
 pub type HypercubeLastArrivalShuffleAttentionRoutineSettings =
     HypercubeShuffleAttentionRoutineSettings;
 

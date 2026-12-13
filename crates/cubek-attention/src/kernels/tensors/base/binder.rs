@@ -127,8 +127,7 @@ impl<'a> AttentionBinder<'a> {
     /// widths, the keys in the order its microkernel reads them, and the query, the keys and the
     /// values read at the element its microkernel serves them in
     /// ([`AttentionMicrokernel::served`]), each side of a float cache under its per-tensor scale
-    /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it
-    /// ([`AttentionCacheBinding::Packed`]).
+    /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it.
     ///
     /// The query is read as `query` says: where it lies, or converted into the workspace.
     ///
