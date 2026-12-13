@@ -1,9 +1,32 @@
 # CubeCL Attention Kernels Engine
 
+## Running an attention
+
+`Attention::new(strategy).execute(&tensors)` runs one call's `AttentionTensors`. The strategy
+(`AttentionStrategy`) is `Heuristic`, the kernels in rule order, falling back only on an
+unsupported decline and ending on the unit routine over a float cache; `Specific(kernel)`, one
+kernel at its lead; or `Configured(settings)`, one kernel at one setting. A caller that measures
+the kernels races the `AttentionCandidate`s of a call, keyed by `AttentionKey`, and runs the
+measured setting as a configured strategy. The kernels are compiled by the `tiled` feature, on by
+default.
+
+`execute` allocates nothing. The caller owns every buffer:
+
+- the output, `[b, q, h, dv]` (`[Σ q_b, h, dv]` under packed queries), written at its strides;
+- where attached (`with_logsumexp`), each query's logsumexp, `[b, h, q]` at any strides;
+- the workspace (`AttentionWorkspace`, attached with `with_workspace`), sized by
+  `Attention::workspace_bytes`: the partials and arrival counters of the kernels that split the
+  keys across cubes, and a query converted ahead of a kernel reading another element. A kernel
+  that keeps anything there declines (`ATTENTION_WORKSPACE_ABSENT`) where none is attached. Its
+  counters are zero again after every launch that returns `Ok`, so one workspace serves call
+  after call.
+
 ## What an attention is given
 
-Every attention goes through one entry, `AttentionTensors::attention(client, queries, kv, scoring)`.
-`AttentionTensors::new`, `paged` and `packed` are that call on one kind of source.
+Every attention goes through one entry,
+`AttentionTensors::attention(client, queries, kv, scoring, out)`. `AttentionTensors::new`,
+`paged` and `packed` are that call on one kind of source. `with_lengths`, `with_mask`,
+`with_logsumexp` and `with_workspace` attach the rest.
 
 **Queries** (`AttentionQueries`), one of:
 

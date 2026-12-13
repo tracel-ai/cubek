@@ -17,19 +17,27 @@ workspace = true
 default = ["std", "tiled", "cubecl/default"]
 std = ["cubecl/std"]
 
-# The tiled attention's kernels, on the attention microkernels.
-tiled = ["cubecl/tile", "dep:cubek-microkernel"]
+# The tiled attention's kernels, on the attention microkernels: without it the crate holds none.
+tiled = [
+    "cubecl/tile",
+    "dep:cubek-microkernel",
+    "dep:cubek-std",
+    "dep:cubecl-common",
+    "dep:bytemuck",
+    "dep:half",
+    "dep:serde",
+]
 
 [dependencies]
 cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
-cubek-std = { workspace = true }
+cubek-std = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["stdlib"] }
-cubecl-common = { workspace = true }
+cubecl-common = { workspace = true, optional = true }
 
-bytemuck = { workspace = true }
-half = { workspace = true, features = ["bytemuck"] }
-serde = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+half = { workspace = true, optional = true, features = ["bytemuck"] }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 cubek-test-utils = { workspace = true }

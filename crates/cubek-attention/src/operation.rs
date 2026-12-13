@@ -24,11 +24,15 @@ use cubek_std::Hardware;
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let tensors = AttentionTensors::attention(&client, queries, kv, scoring, out)?;
+/// ```no_run
+/// # use cubecl::client::Client;
+/// # use cubecl::tile::launch::Decline;
+/// # use cubek_attention::{Attention, AttentionStrategy, AttentionTensors, AttentionWorkspace};
+/// # fn run(client: &Client, tensors: AttentionTensors) -> Result<(), Decline> {
 /// let attention = Attention::new(AttentionStrategy::Heuristic);
-/// let workspace = AttentionWorkspace::allocate(&client, attention.workspace_bytes(&tensors));
-/// attention.execute(&tensors.with_workspace(workspace))?;
+/// let workspace = AttentionWorkspace::allocate(client, attention.workspace_bytes(&tensors));
+/// attention.execute(&tensors.with_workspace(workspace))
+/// # }
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attention {

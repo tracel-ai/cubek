@@ -111,8 +111,22 @@ enum AdmittedQueries {
 /// Every operand is read where it lies, by its strides: the query's heads are viewed as a group per
 /// key head, `[b, kv, g, q, d]`, and the output, `[b, q, h, dv]` at the caller's strides, is
 /// written through the same view. At a single position the group's heads lie along the query
-/// dimension instead ([`QueryDimension`]). Nothing is copied. The problem the tensors state is
-/// read off them once, at admission ([`problem`](Self::problem)).
+/// dimension instead ([`QueryDimension`]). The problem the tensors state is read off them once,
+/// at admission ([`problem`](Self::problem)).
+///
+/// # Guarantees
+///
+/// - Nothing is copied: every operand is read where it lies, and the output and the logsumexp are
+///   written at the caller's strides.
+/// - Where every entry of a page or block table names a page or block there is, and the ends of
+///   queries lying end to end never decrease and end at their count, a launch writes the
+///   attention the operands state, an attended length past the keys a sequence holds attending
+///   as a length of the keys there are.
+/// - Whatever the lengths, the entries and the ends hold, no launch reads or writes past an
+///   operand's buffer: an entry past the pool reads its last page, a listed block past its
+///   sequence's pages lies in their last page, an end past the queries' count is read as the
+///   count, and a start past its end as an empty run.
+/// - A decline comes before anything is allocated or launched.
 #[derive(Clone)]
 pub struct AttentionTensors {
     client: Client,
@@ -177,15 +191,6 @@ impl AttentionTensors {
     /// No run of queries lying end to end is longer than `longest`.
     ///
     /// # Guarantees
-    ///
-    /// Where every entry of a page or block table names a page or block there is, and the ends of
-    /// queries lying end to end never decrease and end at their count, a launch writes the
-    /// attention the operands state, an attended length past the keys a sequence holds attending as
-    /// a length of the keys there are. Whatever the lengths, the entries and the ends hold, no
-    /// launch reads or writes past an operand's buffer: an entry past the pool reads its last page,
-    /// a listed block past its sequence's pages lies in their last page, an end past the queries'
-    /// count is read as the count, and a start past its end as an empty run. A decline comes before
-    /// anything is allocated or launched.
     ///
     /// An element the device does not run is declined by every routine, as it prepares
     /// ([`AttentionRoutineProblem::admit_on`]).
