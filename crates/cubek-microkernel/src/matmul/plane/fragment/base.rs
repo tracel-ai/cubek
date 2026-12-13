@@ -34,6 +34,11 @@ use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
 /// window of `K` its steps deep, so each unit reads its run of `K` in whole loads and the rhs
 /// decodes into the lhs's element as each fragment loads (the tile DSL's lane runs); the
 /// fragments share the lhs the plane loads (`step_levels`).
+///
+/// # Guarantees
+///
+/// - Its values are private and resolved together by the constructor that built it, so no caller
+///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentMatmulMicrokernel {
     /// What its fragments contract through.
@@ -113,6 +118,11 @@ impl PlaneFragmentMatmulMicrokernel {
     ///
     /// - `plane` is the plane's region of the stage, and `sum`, `a` and `b` are windowed to it.
     /// - `sum` was opened on an instruction this plane's tile was sized for.
+    ///
+    /// # Guarantees
+    ///
+    /// - `sum` holds what it held plus `a · b` over the plane's region of the stage; `a` and `b`
+    ///   are only read.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul(
         &self,
@@ -220,7 +230,12 @@ impl PlaneFragmentMatmulMicrokernel {
     /// Steps the device allows a plane ([`ProductStep::sizes`]), the one that contracts the most,
     /// the squarest among those that contract as much. A float plane's settings count their tile's
     /// shape in it: `8 × 8 × 8` on an M2, `16 × 16 × 16` for `f16` on NVIDIA and `16 × 16 × 8` for
-    /// its tf32. `None` where the device offers none.
+    /// its tf32.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the device offers no matrix instruction for the three elements at a plane
+    ///   width it commits to.
     pub fn matrix_unit(
         hw: &Hardware,
         lhs: ElemType,
@@ -231,10 +246,14 @@ impl PlaneFragmentMatmulMicrokernel {
     }
 
     /// A plane holding `step`'s tile of `item`, `m × n × k` in elements along the caller's
-    /// dimensions ([`PlaneUnit::Elements`]), its sum drained into an output
-    /// ([`Instruction::for_accumulator`]), `step` stating the sources its kernel opens the sum on.
-    /// `None` where the tile picks neither the fragment API nor the crate's own transport over
-    /// plain values.
+    /// dimensions, its sum drained into an output ([`Instruction::for_accumulator`]), `step`
+    /// stating the sources its kernel opens the sum on.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks neither the fragment API nor the crate's own transport over
+    ///   plain values; otherwise a plane whose tile is `step`'s, counted in elements, on the
+    ///   instruction the tile picked.
     pub fn draining(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -258,6 +277,10 @@ impl PlaneFragmentMatmulMicrokernel {
     /// [`draining`](Self::draining), its sum's rows scaled between its products, as an online
     /// softmax's output is ([`Instruction::for_rescaled_accumulator`]): held in the crate's own
     /// transport where it offers the fragment API's call, it bounces nothing through a scratch.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks no instruction that rescales its rows.
     pub fn rescaling(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -275,6 +298,11 @@ impl PlaneFragmentMatmulMicrokernel {
     /// [`draining`](Self::draining), its sum kept where it lies for the next product to read as
     /// its `A` ([`Instruction::for_stage_accumulator`]): never drained, it spends nothing a drain
     /// does.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks no instruction that keeps its sum; otherwise its cost bounces
+    ///   no cell.
     pub fn keeping(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -299,6 +327,11 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// [`keeping`](Self::keeping), its lhs held in registers across the products
     /// ([`Instruction::for_held_factor_accumulator`]).
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks no instruction that holds its lhs; otherwise its cost bounces
+    ///   no cell.
     pub fn keeping_held_lhs(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -510,10 +543,6 @@ impl PlaneFragmentMatmulMicrokernel {
     /// rhs's fragments decode under scale blocks a whole number of them long, NVFP4's sixteen
     /// values or MXFP4's thirty-two.
     const DECODED_BLOCK: usize = 16;
-
-    /// Why a grid dealt to plane groups serves nothing on a device: the rules the plane group MMA
-    /// runs under ([`wgmma`](Self::wgmma)).
-    const PLANE_GROUP_DECLINE: &'static str = "the plane group MMA needs a device offering its form for the product's elements and a bulk tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the grid's columns span, and stages whose rows are one swizzle span";
 
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of
     /// sixteen-value blocks along `K`, read along `K` alone, is declined with.
@@ -1419,12 +1448,9 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
          whole scale blocks and reads and close K";
 
     /// [`DECLINE`](Self::DECLINE), and for a grid dealt to plane groups what the plane group MMA
-    /// runs under ([`wgmma`](Self::wgmma)).
+    /// runs under.
     fn decline(settings: &Self::Settings) -> &'static str {
-        match settings.holder == ComputeScope::MMA_PLANE_GROUP {
-            true => Self::PLANE_GROUP_DECLINE,
-            false => Self::DECLINE,
-        }
+        settings.decline()
     }
 
     /// The default grid, then one deeper and larger, and two smaller ones, which hold fewer

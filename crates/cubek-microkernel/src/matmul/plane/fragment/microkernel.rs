@@ -14,6 +14,21 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// takes at its first coordinate: where a stage holds two products over one region, as attention's
 /// score and value, each walks its own dimensions and holds the other's. Each leaf reads its window
 /// of each operand as `reads` says, its fragments loaded as `fragments` says.
+///
+/// # Assumptions
+///
+/// - `held`, where set, leaves exactly one dimension the product contracts, and `reads` matches
+///   how `a` and `b` are bound.
+/// - `sum` was opened on the instruction the plane's tile was sized for.
+///
+/// # Guarantees
+///
+/// - `sum` holds what it held plus `a · b` over `plane`.
+///
+/// # Panics
+///
+/// - At expansion, where `held` is set, both operands are read at runtime offsets and it leaves no
+///   contracted dimension or more than one.
 #[cube]
 pub fn plane_fragment_microkernel(
     plane: &Region,

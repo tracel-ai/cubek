@@ -1,8 +1,10 @@
+use crate::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use crate::matmul::{MatmulDimensions, MatmulLayout, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::Space;
 use cubecl::tile::layout::{Run, VectorTile};
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 
 /// One unit's step, `columns × depth`, and how the plane's units share `K`.
 ///
@@ -163,6 +165,26 @@ impl PlaneShuffleMatmulMicrokernelSettings {
         })
     }
 }
+
+impl PlaneShuffleMatmulMicrokernelSettings {
+    /// Why these settings serve nothing on a device: settings reading in stored tiles or by block
+    /// read a packed rhs alone, and every setting needs what the shuffle's `DECLINE` names.
+    pub(crate) fn decline(&self) -> &'static str {
+        match (self.by_block, self.k_split) {
+            (true, _) | (false, PlaneShuffleKSplit::Run(Run::StoredTile)) => {
+                PACKED_SETTINGS_DECLINE
+            }
+            (
+                false,
+                PlaneShuffleKSplit::WholePlane
+                | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
+            ) => PlaneShuffleMatmulMicrokernel::DECLINE,
+        }
+    }
+}
+
+/// Why settings reading in stored tiles or by block serve nothing on a device.
+const PACKED_SETTINGS_DECLINE: &str = "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n";
 
 impl core::fmt::Display for PlaneShuffleMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

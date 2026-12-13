@@ -1,5 +1,7 @@
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::space::ComputeScope;
+use cubek_std::microkernel::Microkernel;
 
 /// The shape of the tile a plane holds along `m` and `n`, and how deep along `K` it walks per
 /// stage, in units: steps of the device's matrix unit for the product's elements, its largest
@@ -104,6 +106,21 @@ impl PlaneFragmentMatmulMicrokernelSettings {
         Self { rows_along, ..self }
     }
 }
+
+impl PlaneFragmentMatmulMicrokernelSettings {
+    /// Why this grid serves nothing on a device: a grid dealt to plane groups needs what the plane
+    /// group MMA runs under, any other what the fragment's `DECLINE` names.
+    pub(crate) fn decline(&self) -> &'static str {
+        if self.holder == ComputeScope::MMA_PLANE_GROUP {
+            PLANE_GROUP_DECLINE
+        } else {
+            PlaneFragmentMatmulMicrokernel::DECLINE
+        }
+    }
+}
+
+/// Why a grid dealt to plane groups serves nothing on a device.
+const PLANE_GROUP_DECLINE: &str = "the plane group MMA needs a device offering its form for the product's elements and a bulk tensor copy, planes as wide as a plane group's, a col rhs, one step along m, a form the grid's columns span, and stages whose rows are one swizzle span";
 
 impl core::fmt::Display for PlaneFragmentMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

@@ -23,6 +23,11 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// It reads the rhs along the dimension its buffer runs: a col rhs down `K`, a line of it merged
 /// with a line of the lhs into each cell, and a row rhs, or one lined along neither dimension,
 /// along `N`, lined with the output's cells.
+///
+/// # Guarantees
+///
+/// - Its values are private and resolved together by the constructor that built it, so no caller
+///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitRegistersMatmulMicrokernel {
     /// The block it owns: the settings' rows, or every row of a work item that holds them whole.
@@ -46,6 +51,11 @@ impl UnitRegistersMatmulMicrokernel {
     /// - `sum` is the unit's register accumulator of its block, which the caller opens, walks
     ///   through `K` and drains.
     /// - `step` is one step of that walk, inside the regions `sum`, `a` and `b` cover.
+    ///
+    /// # Guarantees
+    ///
+    /// - The unit's block of `sum` holds what it held plus `a · b` over `step`; `a` and `b` are
+    ///   only read.
     pub fn matmul(&self, step: &Region, sum: &Tile, a: &Tile, b: &Tile) {
         unit_registers_microkernel(step, sum, a, b)
     }
@@ -116,6 +126,11 @@ impl UnitRegistersMatmulMicrokernel {
     }
 
     /// The region of its block along the caller's dimensions: what its registers compute at once.
+    ///
+    /// # Guarantees
+    ///
+    /// - It spans the dimensions its levels are stated along, `m` by `n` by `k`, at the block's
+    ///   rows, columns and depth.
     pub fn region(&self) -> Space {
         let [rows, columns, depth] = self.extents();
         let MatmulDimensions { m, n, k } = self.dimensions;

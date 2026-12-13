@@ -40,6 +40,11 @@ const WORD_BYTES: usize = core::mem::size_of::<u32>();
 /// over them sits above the units; where they do not, each unit takes a contiguous run of `K`. A
 /// unit's columns are whole reads of the rhs, or whole words of scales where the scales group
 /// `N`.
+///
+/// # Guarantees
+///
+/// - Its values are private and resolved together by the constructor that built it, so no caller
+///   sets one out of step with the others; one `candidates` yields serves the item it was built for.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleMatmulMicrokernel {
     /// Rows of the lhs one unit holds, each against every column it reads: every row of the
@@ -104,6 +109,11 @@ impl PlaneShuffleMatmulMicrokernel {
     /// - `sum` is the plane's register accumulator of its units' blocks, which the caller opens,
     ///   walks through `K` and drains, the drain summing the units' partials across the plane.
     /// - `step` is one step of that walk, inside the regions `sum`, `a` and `b` cover.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each unit's block of `sum` holds what it held plus the unit's share of `a · b` over
+    ///   `step`; `a` and `b` are only read.
     pub fn matmul(
         &self,
         step: &Region,
@@ -234,10 +244,6 @@ impl PlaneShuffleMatmulMicrokernel {
 }
 
 impl PlaneShuffleMatmulMicrokernel {
-    /// Why settings reading in stored tiles or by block serve nothing on a device: they read a
-    /// packed rhs alone, and against one need what [`DECLINE`](Microkernel::DECLINE) names.
-    const PACKED_SETTINGS_DECLINE: &'static str = "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, a split of K its scale words close and unit columns that close n";
-
     /// What an rhs lined along neither of its dimensions is declined with.
     pub(crate) const STRIDED_RHS: Decline = Decline::Unserved {
         why: "the plane shuffle reads an rhs lined along `K` or `N`",
@@ -544,16 +550,7 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     /// [`DECLINE`](Self::DECLINE), and for settings reading in stored tiles or by block that
     /// they read a packed rhs alone.
     fn decline(settings: &Self::Settings) -> &'static str {
-        match (settings.by_block, settings.k_split) {
-            (true, _) | (false, PlaneShuffleKSplit::Run(Run::StoredTile)) => {
-                Self::PACKED_SETTINGS_DECLINE
-            }
-            (
-                false,
-                PlaneShuffleKSplit::WholePlane
-                | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
-            ) => Self::DECLINE,
-        }
+        settings.decline()
     }
 
     /// The default, then one dimension off it at a time, then the blocks a star never reaches: deep
