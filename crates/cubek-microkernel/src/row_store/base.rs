@@ -121,7 +121,7 @@ impl RowStore {
             block,
             scales_per_word,
         };
-        match width.is_multiple_of(store.cube_run_step(width)) {
+        match width.is_multiple_of(store.cube_run_step_of_row(width)) {
             true => Ok(store),
             false => Err(PACKED_STORE_UNSERVED),
         }
@@ -199,7 +199,7 @@ impl RowStore {
     /// # Guarantees
     ///
     /// - At least one where `row` is.
-    pub fn cube_run_step(&self, row: usize) -> usize {
+    pub fn cube_run_step_of_row(&self, row: usize) -> usize {
         match self {
             Self::Plain => 1,
             Self::Scaled => row,
@@ -523,16 +523,16 @@ mod tests {
             scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         assert_eq!(packed.owner_run_step(), 32);
-        assert_eq!(packed.cube_run_step(2560), 128);
+        assert_eq!(packed.cube_run_step_of_row(2560), 128);
         assert_eq!(RowStore::Plain.owner_run_step(), 1);
-        assert_eq!(RowStore::Plain.cube_run_step(2560), 1);
+        assert_eq!(RowStore::Plain.cube_run_step_of_row(2560), 1);
     }
 
     /// A scaled store's cube run is its whole row, under the row's one scale, and its owners split
     /// the row anywhere.
     #[test]
     fn a_scaled_store_encodes_whole_rows() {
-        assert_eq!(RowStore::Scaled.cube_run_step(256), 256);
+        assert_eq!(RowStore::Scaled.cube_run_step_of_row(256), 256);
         assert_eq!(RowStore::Scaled.owner_run_step(), 1);
     }
 

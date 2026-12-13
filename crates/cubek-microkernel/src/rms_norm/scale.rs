@@ -20,6 +20,13 @@ impl RmsNormScale {
 
     /// The factor of a row whose squares sum to `sum`.
     pub fn of_square_sum(&self, sum: f32) -> f32 {
-        1.0f32 / (sum / self.dim + self.epsilon).sqrt()
+        inverse_root_mean(sum, self.dim, self.epsilon)
     }
+}
+
+/// `1 / sqrt(sum / dim + epsilon)`: the inverse root of the mean of `dim` squares summing to
+/// `sum`, `epsilon` added under the root.
+#[cube]
+fn inverse_root_mean(sum: f32, dim: f32, epsilon: f32) -> f32 {
+    1.0f32 / (sum / dim + epsilon).sqrt()
 }

@@ -57,21 +57,6 @@ impl PlaneRmsNormMicrokernel {
     }
 }
 
-impl PlaneRmsNormMicrokernel {
-    /// The plane microkernel of `lanes` lanes over `run` elements of a row of `dim`.
-    pub(crate) fn over_run(lanes: usize, run: usize, dim: usize) -> Self {
-        Self { lanes, run, dim }
-    }
-
-    /// How a lane's share of the run lies.
-    fn share(&self) -> RunShare {
-        RunShare {
-            elements: self.run,
-            units: self.lanes,
-        }
-    }
-}
-
 #[cube]
 impl PlaneRmsNormMicrokernel {
     /// `out = input / sqrt(mean(input²) + epsilon) · weight` over the plane's run, `input` and
@@ -136,6 +121,21 @@ impl PlaneRmsNormMicrokernel {
         epsilon: f32,
     ) {
         plane_rms_norm_write::<E, N>(row, weight, out, sum, epsilon, self.dim)
+    }
+}
+
+impl PlaneRmsNormMicrokernel {
+    /// The plane microkernel of `lanes` lanes over `run` elements of a row of `dim`.
+    pub(crate) fn over_run(lanes: usize, run: usize, dim: usize) -> Self {
+        Self { lanes, run, dim }
+    }
+
+    /// How a lane's share of the run lies.
+    fn share(&self) -> RunShare {
+        RunShare {
+            elements: self.run,
+            units: self.lanes,
+        }
     }
 }
 

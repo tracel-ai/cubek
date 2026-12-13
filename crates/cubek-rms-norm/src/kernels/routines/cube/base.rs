@@ -186,6 +186,18 @@ mod tests {
         assert_eq!(planes(128, 4), (1, 128));
     }
 
+    /// A row of no elements prepares every setting rather than panicking: its microkernel plans
+    /// it as one line.
+    #[test]
+    fn a_row_of_no_elements_prepares() {
+        let hw = devices::strix_halo();
+        let problem = RmsNormRoutineProblem::dense(1, 0, F16);
+        for settings in CubeRmsNormRoutine::settings(&hw) {
+            let prepared = CubeRmsNormRoutine::prepare(&hw, &problem, &settings);
+            assert!(prepared.is_ok(), "{settings}: {prepared:?}");
+        }
+    }
+
     /// It declines where its plane microkernel does: a device committing to no width.
     #[test]
     fn it_runs_where_its_plane_does() {

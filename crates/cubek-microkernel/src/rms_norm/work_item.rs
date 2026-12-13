@@ -7,7 +7,7 @@ use cubecl::ir::ElemType;
 ///
 /// # Assumptions
 ///
-/// - `dim` and `lane_count` are at least one, and `lane_count` divides `dim`.
+/// - `lane_count` is at least one and divides `dim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmsNormWorkItem {
     pub element: ElemType,
@@ -25,8 +25,8 @@ impl RmsNormWorkItem {
     ///
     /// # Guarantees
     ///
-    /// - At least one, and whole lines of the row.
+    /// - Whole lines of the row, and at least one: a row of no elements is planned as one line.
     pub fn lines(&self) -> usize {
-        RunShare::lines_of(self.dim, self.lane_count)
+        RunShare::lines_of(self.dim, self.lane_count).max(1)
     }
 }

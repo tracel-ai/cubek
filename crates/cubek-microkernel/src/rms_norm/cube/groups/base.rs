@@ -79,7 +79,7 @@ impl GroupSum {
 
     /// Bytes of shared memory one group of `units` units sums its partials in: one `f32` slot a
     /// plane or a unit, or none.
-    pub fn bytes(&self, units: usize) -> usize {
+    pub fn bytes_for_units(&self, units: usize) -> usize {
         let slots = match self {
             Self::Alone | Self::Shuffles => 0,
             Self::Planes { lanes } => units / lanes,
@@ -105,17 +105,7 @@ impl CubeGroupsRmsNormMicrokernel {
     ///
     /// - What the kernel allocates for one group, an encoded stage aside.
     pub fn shared_memory(&self) -> usize {
-        self.sum.bytes(self.units)
-    }
-}
-
-impl CubeGroupsRmsNormMicrokernel {
-    /// How a unit's share of the row lies.
-    fn share(&self) -> RunShare {
-        RunShare {
-            elements: self.dim,
-            units: self.units,
-        }
+        self.sum.bytes_for_units(self.units)
     }
 }
 
@@ -162,6 +152,16 @@ impl CubeGroupsRmsNormMicrokernel {
             groups,
             stage,
         )
+    }
+}
+
+impl CubeGroupsRmsNormMicrokernel {
+    /// How a unit's share of the row lies.
+    fn share(&self) -> RunShare {
+        RunShare {
+            elements: self.dim,
+            units: self.units,
+        }
     }
 }
 
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(GroupSum::of(&m2, 1), GroupSum::Alone);
         assert_eq!(GroupSum::of(&m2, lanes / 2), GroupSum::Shuffles);
         assert_eq!(GroupSum::of(&m2, lanes), GroupSum::Shuffles);
-        assert_eq!(GroupSum::Shuffles.bytes(lanes), 0);
+        assert_eq!(GroupSum::Shuffles.bytes_for_units(lanes), 0);
     }
 
     /// A group of whole planes sums through one `f32` slot a plane.
@@ -261,7 +261,7 @@ mod tests {
         let m2 = devices::m2_pro();
         let lanes = m2.plane_dim().unwrap() as usize;
         assert_eq!(GroupSum::of(&m2, 8 * lanes), GroupSum::Planes { lanes });
-        assert_eq!(GroupSum::Planes { lanes }.bytes(8 * lanes), 32);
+        assert_eq!(GroupSum::Planes { lanes }.bytes_for_units(8 * lanes), 32);
     }
 
     /// A group halves through one `f32` slot a unit where the device commits to no plane width.
@@ -270,7 +270,7 @@ mod tests {
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
             assert_eq!(GroupSum::of(&hw, 64), GroupSum::Halving);
         }
-        assert_eq!(GroupSum::Halving.bytes(64), 256);
+        assert_eq!(GroupSum::Halving.bytes_for_units(64), 256);
     }
 
     /// A row longer than a cube's units hold within their unrolled walk's bound takes every unit

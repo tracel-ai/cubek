@@ -133,7 +133,7 @@ impl Microkernel for CubeSwigluMicrokernel {
         let max_units = hw.properties.hardware.max_units_per_cube as usize;
         let units = RunShare::units_within(settings.units.get().min(max_units));
         let lines = settings.lines.get().min(RunShare::MAX_UNROLLED_LINES);
-        let cube_step = item.store.cube_run_step(item.dim);
+        let cube_step = item.store.cube_run_step_of_row(item.dim);
         let divisor = (1..=(units * lines).min(row_lines))
             .rev()
             .find(|&run| row_lines.is_multiple_of(run) && (run * width).is_multiple_of(cube_step))
@@ -256,6 +256,9 @@ mod tests {
         let settings = CubeSwigluMicrokernelSettings::SPREAD;
         let cube = CubeSwigluMicrokernel::best(&devices::strix_halo(), &item, &settings).unwrap();
         assert_eq!(cube.run(), 8192);
-        assert!(cube.run().is_multiple_of(store.cube_run_step(item.dim)));
+        assert!(
+            cube.run()
+                .is_multiple_of(store.cube_run_step_of_row(item.dim))
+        );
     }
 }

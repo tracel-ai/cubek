@@ -1,4 +1,8 @@
+#[cfg(feature = "rms-norm")]
+use cubecl::ir::ElemType;
 use cubecl::{self as cubecl, cube, prelude::*};
+#[cfg(feature = "rms-norm")]
+use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// How an owner's units share the run of a row they hold: `elements` of the tile, in lines of the
 /// width the tile binds at, each of `units` units taking every `units`-th line, so consecutive
@@ -21,8 +25,7 @@ impl RunShare {
     /// to run, and the share is walked in a loop.
     pub const MAX_UNROLLED_LINES: usize = 16;
 
-    /// Lines of `elements` at `lane_count` elements a line, the last one partial where the width
-    /// does not divide them.
+    /// Lines of `elements` at `lane_count` elements a line.
     pub fn lines_of(elements: usize, lane_count: usize) -> usize {
         elements.div_ceil(lane_count)
     }
@@ -48,6 +51,18 @@ impl RunShare {
     /// [`MAX_UNROLLED_LINES`](Self::MAX_UNROLLED_LINES).
     pub fn unrolled_at_width(&self, lane_count: usize) -> bool {
         self.per_unit_at_width(lane_count) <= Self::MAX_UNROLLED_LINES
+    }
+
+    /// What one unit holds when it keeps its whole share in registers beside a partial, its lines
+    /// `lane_count` elements of `element` wide: a lower bound counting what it keeps live and not
+    /// what the compiler adds, squared with the device's vector arithmetic.
+    #[cfg(feature = "rms-norm")]
+    pub fn held_work_at_width(&self, lane_count: usize, element: ElemType) -> UnitWork {
+        let bytes = self.per_unit_at_width(lane_count) * lane_count * element.size();
+        UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
+        }
     }
 }
 

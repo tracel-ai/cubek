@@ -24,9 +24,13 @@ impl CubeRmsNormMicrokernelSettings {
 
     /// `planes` planes a row.
     ///
+    /// # Assumptions
+    ///
+    /// - `planes` is at least one.
+    ///
     /// # Panics
     ///
-    /// Where `planes` is zero.
+    /// Where `planes` is zero, against its Assumption.
     const fn with_planes(planes: usize) -> Self {
         Self {
             plane: PlaneRmsNormMicrokernelSettings,

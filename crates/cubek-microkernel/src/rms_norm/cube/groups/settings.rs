@@ -24,9 +24,13 @@ impl CubeGroupsRmsNormMicrokernelSettings {
 
     /// Groups of `units` units.
     ///
+    /// # Assumptions
+    ///
+    /// - `units` is at least one.
+    ///
     /// # Panics
     ///
-    /// On no units.
+    /// Where `units` is zero, against its Assumption.
     pub const fn with_units(units: usize) -> Self {
         Self {
             units: NonZeroUsize::new(units).unwrap(),

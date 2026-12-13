@@ -271,6 +271,19 @@ mod tests {
         assert_eq!(microkernel(5003, F32), (5003, 256, 1));
     }
 
+    /// A half of no elements is split into no runs, so every setting declines it as a grid of no
+    /// cubes rather than panicking: its microkernel plans it as one line.
+    #[test]
+    fn a_row_of_no_elements_launches_no_cubes() {
+        for hw in [devices::strix_halo(), devices::cpu_12()] {
+            let problem = SwigluRoutineProblem::dense(1, 0, F16);
+            for settings in CubeSwigluRoutine::settings(&hw) {
+                let declined = CubeSwigluRoutine::prepare(&hw, &problem, &settings).err();
+                assert_eq!(declined, Some(Decline::NoCubes), "{settings}");
+            }
+        }
+    }
+
     /// Rows past the cubes a grid's `x` spawns ride more groups a cube, whatever the setting
     /// targets: wgpu's `x` holds 65535 cubes, CUDA's `2³¹ - 1`.
     #[test]
@@ -337,11 +350,11 @@ mod tests {
         assert_eq!(blueprint.width, 4);
     }
 
-    /// Under a packed store a run is whole words of block scales, and a cube holds no more groups
-    /// than its stage fits in the device's budget: a decode step's row stages in runs, and a
-    /// prompt's rows take fewer groups a cube than the setting targets.
+    /// Under a packed store a cube holds no more groups than its stage fits in the device's
+    /// budget: a decode step's row stages in runs, and a prompt's rows take fewer groups a cube
+    /// than the setting targets.
     #[test]
-    fn a_packed_store_runs_whole_words_of_scales_within_its_stage() {
+    fn a_packed_store_takes_the_groups_its_stage_fits() {
         use cubek_microkernel::row_store::RowStore;
         let store = RowStore::Packed {
             block: NonZeroUsize::new(32).unwrap(),
@@ -355,13 +368,6 @@ mod tests {
             ] {
                 let (blueprint, grid) = CubeSwigluRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
-                assert!(
-                    blueprint
-                        .microkernel
-                        .run()
-                        .is_multiple_of(store.cube_run_step(problem.dim)),
-                    "{settings}"
-                );
                 let stage =
                     grid.planes().count * blueprint.microkernel.run() * problem.element.size();
                 assert!(
