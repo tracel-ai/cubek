@@ -5,7 +5,11 @@ use crate::kernels::{
     AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
 };
 #[cfg(doc)]
-use crate::kernels::{CACHE_SEQUENCES_DISAGREE, QueryDimension};
+use crate::kernels::{
+    CACHE_SCALE_UNREAD, CACHE_SEQUENCES_DISAGREE, CACHE_SHAPES_DISAGREE, INDEXED_VISIBILITY_UNREAD,
+    KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, PACKED_CACHE_UNREAD, PAGE_TABLE_UNREAD,
+    QueryDimension,
+};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::launch::Decline;
@@ -153,7 +157,8 @@ impl AttentionTensors {
     /// into `out`, `[b, q, h, dv]` at any strides, `dv` the values' head dim, or `[Σ q_b, h, dv]`
     /// where the queries lie end to end. Every way of stating an attention comes through here: [`new`](Self::new), [`paged`](Self::paged) and
     /// [`packed`](Self::packed) are this call on one kind of source. A source listing blocks of
-    /// keys is read as pages of one block each ([`KvSource::read_as_block_pages`]).
+    /// keys is read as pools of pages of one block each, its lists composed with its pages on the
+    /// device once every check has passed.
     ///
     /// Where the keys carry a QJL fix-up, the query is followed along its head dim by its
     /// projection, `d` twice the cache's head dim: the keys' lines run as far, their second half
@@ -180,8 +185,10 @@ impl AttentionTensors {
     /// # Errors
     ///
     /// [`ATTENTION_ELEMENT_UNVERIFIED`], [`PACKED_WIDTH_UNREAD`] and [`ATTENTION_GROUP_UNEVEN`]:
-    /// what the routines decline whatever the device; what [`KvSource::read_as_block_pages`]
-    /// declines: sources no routine reads; and [`ATTENTION_QUERIES_UNREAD`],
+    /// what the routines decline whatever the device; [`INDEXED_VISIBILITY_UNREAD`],
+    /// [`KEY_BLOCK_SPLITS_A_PAGE`], [`KEY_BLOCKS_UNPLACED`], [`CACHE_SHAPES_DISAGREE`],
+    /// [`CACHE_SCALE_UNREAD`], [`PACKED_CACHE_UNREAD`] and [`PAGE_TABLE_UNREAD`]: sources no
+    /// routine reads; and [`ATTENTION_QUERIES_UNREAD`],
     /// [`ATTENTION_QUERIES_UNCOUNTED`], [`ATTENTION_LENGTHS_UNREAD`],
     /// [`CACHE_SEQUENCES_DISAGREE`], [`ATTENTION_OUTPUT_UNWRITTEN`] and
     /// [`ATTENTION_OUTPUT_OVERLAPS`]: operands that state no attention.

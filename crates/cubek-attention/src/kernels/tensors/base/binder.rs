@@ -6,7 +6,7 @@ use crate::kernels::conversion::{convert, converted_view};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionWorkspace, AttentionWorkspaceBytes, AttentionWorkspaceSlots,
-    CacheScales, PreparedQueryRead, QueryLayout, page_table,
+    CacheScales, PreparedQueryRead, QueryLayout,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
@@ -231,9 +231,9 @@ impl<'a> AttentionBinder<'a> {
             AttentionCache::Float {
                 key, value, scales, ..
             } => self.bind_float_cache(key, value, scales, blueprint, &read_side)?,
-            AttentionCache::Packed(cache) => AttentionCacheBinding::Packed(
-                cache.bind(&launcher, self.tensors.kv.pages.as_ref())?,
-            ),
+            AttentionCache::Packed(cache) => {
+                AttentionCacheBinding::Packed(cache.bind(&launcher, &self.tensors.kv)?)
+            }
         };
         let out = runs(
             arg(
@@ -424,7 +424,7 @@ impl AttentionBinder<'_> {
     /// The float `key` and `value` bound as `blueprint` states them, each side read by `read_side`
     /// over the dimensions its buffer steps, or with its keys innermost where its microkernel reads
     /// it so, under its per-tensor scale where it has one, and through the page table where the
-    /// cache lies in pages ([`page_table`]).
+    /// cache lies in pages ([`KvSource::to_page_table`](crate::kernels::KvSource::to_page_table)).
     ///
     /// # Errors
     ///
@@ -473,9 +473,9 @@ impl AttentionBinder<'_> {
                 Some(scale) => arg.scales(per_tensor(scale, head)),
                 None => arg,
             };
-            match &self.tensors.kv.pages {
-                Some(pages) => arg
-                    .indexed_covering(page_table(pages), Indexing::Coordinate(B))
+            match self.tensors.kv.to_page_table() {
+                Some(table) => arg
+                    .indexed_covering(table, Indexing::Coordinate(B))
                     .or_broken(ADMITTED_PLAN_RUNS),
                 None => Ok(arg),
             }

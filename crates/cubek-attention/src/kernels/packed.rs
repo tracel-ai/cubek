@@ -1,7 +1,7 @@
 //! A packed cache as the attention reads it: each operand's codebook indices packed into words,
 //! its per-vector norms and the codebook, and the keys' QJL fix-up where there is one.
 
-use crate::kernels::{PACKED_WIDTH_UNREAD, page_table};
+use crate::kernels::{KvSource, PACKED_WIDTH_UNREAD};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::Decline;
@@ -210,11 +210,13 @@ impl PackedAttentionCache {
     pub(crate) fn bind(
         &self,
         launcher: &Launcher,
-        pages: Option<&PlainTensor>,
+        source: &KvSource,
     ) -> Result<PackedCacheBinding, Decline> {
         Ok(PackedCacheBinding {
-            key: self.key.bind(launcher, self.bits.key_bits, D, pages)?,
-            value: self.value.bind(launcher, self.bits.value_bits, DV, pages)?,
+            key: self.key.bind(launcher, self.bits.key_bits, D, source)?,
+            value: self
+                .value
+                .bind(launcher, self.bits.value_bits, DV, source)?,
             fixup: self
                 .fixup
                 .as_ref()
@@ -224,7 +226,7 @@ impl PackedAttentionCache {
                         norms: fixup.errs.clone(),
                         codebook: fixup.sign_codebook.clone(),
                     };
-                    fixup.bind(launcher, self.bits.key_bits, D, pages)
+                    fixup.bind(launcher, self.bits.key_bits, D, source)
                 })
                 .transpose()?,
         })
@@ -251,7 +253,7 @@ impl PackedAttentionOperand {
         launcher: &Launcher,
         bits: u32,
         head: Dimension,
-        pages: Option<&PlainTensor>,
+        source: &KvSource,
     ) -> Result<TileTensorLaunch, Decline> {
         let dimensions = [B, KV, S, head];
         // A norm per vector, `[b, kv, s, 1]`, scales the vector along `[b, kv, s]`.
@@ -266,7 +268,7 @@ impl PackedAttentionOperand {
             .build()
             .or_broken(CHECKED_BY_ATTENTION)?
             .arg();
-        let norms = paged(norms, pages)?;
+        let norms = paged(norms, source)?;
         let codebook = TileTensorLaunch::new(
             self.codebook.binding().clone().into_tensor_arg(),
             TABLE,
@@ -297,18 +299,16 @@ impl PackedAttentionOperand {
             .codebook(codebook)
             .or_broken(CHECKED_BY_ATTENTION)?
             .scales(norms);
-        paged(words, pages)
+        paged(words, source)
     }
 }
 
-/// `operand`, a buffer over `[B, KV, S, ·]`, read through [`page_table`] where there is one.
-fn paged(
-    operand: TileTensorLaunch,
-    pages: Option<&PlainTensor>,
-) -> Result<TileTensorLaunch, Decline> {
-    match pages {
-        Some(pages) => operand
-            .indexed_covering(page_table(pages), Indexing::Coordinate(B))
+/// `operand`, a buffer over `[B, KV, S, ·]`, read through `source`'s page table where there is
+/// one ([`KvSource::to_page_table`]).
+fn paged(operand: TileTensorLaunch, source: &KvSource) -> Result<TileTensorLaunch, Decline> {
+    match source.to_page_table() {
+        Some(table) => operand
+            .indexed_covering(table, Indexing::Coordinate(B))
             .or_broken(CHECKED_BY_ATTENTION),
         None => Ok(operand),
     }

@@ -1,18 +1,12 @@
 //! Where an attention reads its keys and values from.
 
-use super::kernel::block_pages_kernel;
-use crate::kernels::{AttentionCacheLayout, AttentionVisibility, PackedAttentionCache};
+use crate::kernels::{AttentionCacheLayout, PackedAttentionCache};
 #[cfg(doc)]
 use crate::kernels::{PACKED_CACHE_UNREAD, PACKED_WIDTH_UNREAD};
 use core::num::NonZeroUsize;
-use cubecl::calculate_cube_count_elemwise;
-use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
-use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{TileSpec, TileTensorLaunch};
-use cubecl::zspace::Shape;
-use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::attention::{B, S};
 use cubek_std::tensor::PlainTensor;
 
@@ -154,111 +148,17 @@ impl KvSource {
             ..self
         }
     }
-
-    /// This source read as pools of pages of one block each, where it lists blocks, `visibility`
-    /// the one the attention reading it scores at: each buffer viewed as blocks of its own
-    /// positions, and a table naming each sequence's listed blocks in order, composed with the
-    /// cache's page table where the cache lies in pages. A cache laid out as sequences is each
-    /// sequence's one page. The key head of a block is a stride of the view, so every query of a
-    /// group reads the keys of its head, and a block's positions are read as they lie, contiguous
-    /// within it. A source that lists no blocks is as it is.
-    ///
-    /// # Guarantees
-    ///
-    /// Whatever the tables hold, the composed table names no block past the view: a listed block
-    /// past its sequence's pages lies in their last page, and a page past the pool is its last
-    /// page. A decline comes before anything is allocated or launched.
-    ///
-    /// # Errors
-    ///
-    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::Attended`], [`KEY_BLOCK_SPLITS_A_PAGE`] where a block
-    /// straddles a page or the key and value buffers place their blocks apart,
-    /// [`KEY_BLOCKS_UNPLACED`] where a buffer leaves a block no place of its own, and
-    /// [`CACHE_SHAPES_DISAGREE`], [`PACKED_CACHE_UNREAD`], [`PACKED_WIDTH_UNREAD`],
-    /// [`PAGE_TABLE_UNREAD`] and [`CACHE_SCALE_UNREAD`] for buffers no source holds.
-    pub fn read_as_block_pages(
-        self,
-        client: &Client,
-        visibility: AttentionVisibility,
-    ) -> Result<Self, Decline> {
-        let pools = self.block_pools(visibility)?;
-        Ok(self.into_block_pages(client, pools))
-    }
 }
 
 impl KvSource {
-    /// The pools of one block each this source's buffers are viewed as, where it lists blocks:
-    /// every check [`read_as_block_pages`](Self::read_as_block_pages) makes, nothing allocated.
+    /// Whether the source's buffers are as it says they lie, whatever the query and the blocks it
+    /// lists.
     ///
     /// # Errors
     ///
-    /// As [`read_as_block_pages`](Self::read_as_block_pages).
-    pub(crate) fn block_pools(
-        &self,
-        visibility: AttentionVisibility,
-    ) -> Result<Option<BlockPools>, Decline> {
-        self.admit()?;
-        let AttentionCache::Float {
-            key,
-            value,
-            blocks: Some(blocks),
-            ..
-        } = &self.cache
-        else {
-            return Ok(None);
-        };
-        if visibility != AttentionVisibility::Attended {
-            return Err(INDEXED_VISIBILITY_UNREAD);
-        }
-        let sequences = self
-            .pages
-            .as_ref()
-            .map_or(key.shape()[0], |pages| pages.shape()[0]);
-        admit_table(&blocks.table, sequences)?;
-        let key_pool = BlockPool::of(key, blocks.position_count)?;
-        let value_pool = BlockPool::of(value, blocks.position_count)?;
-        let placed = |pool: &BlockPool| (pool.page_step_block_count, pool.page_block_count);
-        if placed(&key_pool) != placed(&value_pool) {
-            return Err(KEY_BLOCK_SPLITS_A_PAGE);
-        }
-        Ok(Some(BlockPools {
-            key: key_pool,
-            value: value_pool,
-            table: blocks.table.clone(),
-        }))
-    }
-
-    /// This source read through `pools`, its [`block_pools`](Self::block_pools): as it is where
-    /// there are none.
-    pub(crate) fn into_block_pages(self, client: &Client, pools: Option<BlockPools>) -> Self {
-        let Some(pools) = pools else {
-            return self;
-        };
-        let AttentionCache::Float { scales, .. } = self.cache else {
-            return self;
-        };
-        let pages = self.pages.unwrap_or_else(|| {
-            let sequences = pools.key.page_count;
-            let pages: Vec<u32> = (0..sequences as u32).collect();
-            PlainTensor::from_u32s(client, &[sequences, 1], &pages)
-        });
-        Self {
-            pages: Some(pools.key.table(client, &pools.table, &pages)),
-            cache: AttentionCache::Float {
-                key: pools.key.view,
-                value: pools.value.view,
-                scales,
-                blocks: None,
-            },
-        }
-    }
-
-    /// Whether the source's buffers are as it says they lie, whatever the query.
-    ///
-    /// # Errors
-    ///
-    /// As [`read_as_block_pages`](Self::read_as_block_pages), but for the listed blocks.
-    fn admit(&self) -> Result<(), Decline> {
+    /// [`CACHE_SHAPES_DISAGREE`], [`CACHE_SCALE_UNREAD`], [`PACKED_CACHE_UNREAD`],
+    /// [`PACKED_WIDTH_UNREAD`] and [`PAGE_TABLE_UNREAD`].
+    pub(crate) fn admit(&self) -> Result<(), Decline> {
         match &self.cache {
             AttentionCache::Float {
                 key, value, scales, ..
@@ -305,7 +205,7 @@ impl KvSource {
         if pool == 0 || page_size == 0 || pages.shape().rank() != 2 {
             return Err(PAGE_TABLE_UNREAD);
         }
-        admit_table(pages, pages.shape()[0])
+        Self::admit_table(pages, pages.shape()[0])
     }
 
     /// Whether the source holds one row a sequence of `sequences`: of its buffers, or of the table
@@ -316,10 +216,38 @@ impl KvSource {
     /// [`PAGE_TABLE_UNREAD`] and [`CACHE_SEQUENCES_DISAGREE`].
     pub(crate) fn admit_sequences(&self, sequences: usize) -> Result<(), Decline> {
         match &self.pages {
-            Some(pages) => admit_table(pages, sequences),
+            Some(pages) => Self::admit_table(pages, sequences),
             None if self.rows()[0] == sequences => Ok(()),
             None => Err(CACHE_SEQUENCES_DISAGREE),
         }
+    }
+
+    /// Whether `table` is `u32` of rank two, a non-empty row for each of `sequences`.
+    ///
+    /// # Errors
+    ///
+    /// [`PAGE_TABLE_UNREAD`].
+    pub(crate) fn admit_table(table: &PlainTensor, sequences: usize) -> Result<(), Decline> {
+        let shape = table.shape();
+        let rows = shape.rank() == 2 && shape[0] == sequences && shape[1] > 0;
+        match rows && table.elem() == ElemType::UInt(UIntKind::U32) {
+            true => Ok(()),
+            false => Err(PAGE_TABLE_UNREAD),
+        }
+    }
+
+    /// The page table ([`pages`](Self::pages)) bound for a launch, where the cache lies in pages:
+    /// keyed by the batch and the keys' positions, it covers the launch, its rows the batch and
+    /// its columns the keys.
+    pub(crate) fn to_page_table(&self) -> Option<TileTensorLaunch> {
+        self.pages.as_ref().map(|pages| {
+            TileTensorLaunch::new(
+                pages.binding().clone().into_tensor_arg(),
+                ElemType::UInt(UIntKind::U32),
+                1,
+                TileSpec::direct(&[B, S]),
+            )
+        })
     }
 
     /// What the cache's buffers hold, `[sequences or pages, positions]`.
@@ -377,112 +305,6 @@ impl KvSource {
                 page_size: key.shape()[2],
             },
         }
-    }
-}
-
-/// Whether `table` is `u32` of rank two, a non-empty row for each of `sequences`.
-///
-/// # Errors
-///
-/// [`PAGE_TABLE_UNREAD`].
-fn admit_table(table: &PlainTensor, sequences: usize) -> Result<(), Decline> {
-    let shape = table.shape();
-    let rows = shape.rank() == 2 && shape[0] == sequences && shape[1] > 0;
-    if !rows || table.elem() != ElemType::UInt(UIntKind::U32) {
-        return Err(PAGE_TABLE_UNREAD);
-    }
-    Ok(())
-}
-
-/// The page table `pages` ([`KvSource::pages`]) bound for a launch: keyed by the batch and the
-/// keys' positions, it covers the launch, its rows the batch and its columns the keys.
-pub(crate) fn page_table(pages: &PlainTensor) -> TileTensorLaunch {
-    TileTensorLaunch::new(
-        pages.binding().clone().into_tensor_arg(),
-        ElemType::UInt(UIntKind::U32),
-        1,
-        TileSpec::direct(&[B, S]),
-    )
-}
-
-/// A source's key and value buffers each viewed as a pool of pages of one block each
-/// ([`KvSource::block_pools`]), with the listed blocks they read.
-pub(crate) struct BlockPools {
-    pub key: BlockPool,
-    pub value: BlockPool,
-    /// The `u32` blocks `[b, n]` each sequence reads ([`KeyBlocks::table`]).
-    pub table: PlainTensor,
-}
-
-/// One buffer of a cache viewed as a pool of pages of one block each: `[blocks, kv, size, ·]`,
-/// its first dim stepping a block of positions of the cache's first key head, its key heads a
-/// stride on, so a block and a key head name the block's positions of that head.
-pub(crate) struct BlockPool {
-    pub view: PlainTensor,
-    /// Blocks a page of the cache holds.
-    pub page_block_count: usize,
-    /// Blocks the view steps from the start of one page of the cache to the next.
-    pub page_step_block_count: usize,
-    /// Pages, or sequences, the buffer holds.
-    pub page_count: usize,
-}
-
-impl BlockPool {
-    /// `buffer`, `[pages, kv, page_size, ·]`, viewed as blocks of `size` positions: as many as the
-    /// listed blocks can reach, every block of every page's first key head.
-    ///
-    /// # Errors
-    ///
-    /// [`KEY_BLOCKS_UNPLACED`] where there is no page or the positions lie at stride zero, and
-    /// [`KEY_BLOCK_SPLITS_A_PAGE`] where `size` does not tile a page or a page's stride is not a
-    /// whole number of blocks.
-    fn of(buffer: &PlainTensor, size: NonZeroUsize) -> Result<Self, Decline> {
-        let (shape, strides) = (buffer.shape(), &buffer.binding().strides);
-        let size = size.get();
-        let block_stride = size * strides[2];
-        if shape[0] == 0 || block_stride == 0 {
-            return Err(KEY_BLOCKS_UNPLACED);
-        }
-        if !shape[2].is_multiple_of(size) || !strides[0].is_multiple_of(block_stride) {
-            return Err(KEY_BLOCK_SPLITS_A_PAGE);
-        }
-        let page_block_count = shape[2] / size;
-        let page_step_block_count = strides[0] / block_stride;
-        let blocks = (shape[0] - 1) * page_step_block_count + page_block_count;
-        let view = buffer.viewed(Metadata::new(
-            Shape::from(vec![blocks, shape[1], size, shape[3]]),
-            vec![block_stride, strides[1], strides[2], strides[3]],
-        ));
-        Ok(Self {
-            view,
-            page_block_count,
-            page_step_block_count,
-            page_count: shape[0],
-        })
-    }
-
-    /// The `u32` table `[b, n]` naming in this view each sequence's listed blocks, `blocks`
-    /// (`[b, n]`), where `pages` (`[b, pages_per_sequence]`) names each sequence's pages of the
-    /// cache.
-    fn table(&self, client: &Client, blocks: &PlainTensor, pages: &PlainTensor) -> PlainTensor {
-        let shape = blocks.shape();
-        let (_, table) =
-            PlainTensor::empty_contiguous(client, shape.clone(), ElemType::UInt(UIntKind::U32));
-        let units = shape[0] * shape[1];
-        let cube_dim = CubeDim::new(client, units);
-        block_pages_kernel::launch(
-            client,
-            calculate_cube_count_elemwise(client, units, cube_dim),
-            cube_dim,
-            blocks.binding().clone().into_tensor_arg(),
-            pages.binding().clone().into_tensor_arg(),
-            table.binding().clone().into_tensor_arg(),
-            shape[1] as u32,
-            self.page_block_count as u32,
-            self.page_step_block_count as u32,
-            self.page_count as u32 - 1,
-        );
-        table
     }
 }
 

@@ -55,7 +55,7 @@ output is placed by its entry of `ends` (the tile DSL's `Indexing::Run` along th
 the batch) at the sequence's own cube level, and the cube level below cuts that run in boxes. The
 grid covers `sequences × longest`: a cube past a sequence's run attends no key.
 
-A listed source is read as an ordinary paged one (`KvSource::read_as_block_pages`): each buffer is
-viewed as a pool of pages of one block, the key head a stride of the view, and a small kernel
-composes the list with the cache's page table (a cache laid out as sequences is each sequence's one
+A listed source is read as an ordinary paged one, once admission has checked everything else: each
+buffer is viewed as a pool of pages of one block, the key head a stride of the view, and the
+block-pages routine composes the list with the cache's page table (a cache laid out as sequences is each sequence's one
 page). The routines then read the blocks through the page table, each block's positions contiguous.

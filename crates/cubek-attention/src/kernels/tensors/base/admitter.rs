@@ -6,7 +6,7 @@ use crate::kernels::{
     ATTENTION_ELEMENT_UNVERIFIED, ATTENTION_GROUP_UNEVEN, ATTENTION_LENGTHS_UNREAD,
     ATTENTION_OUTPUT_OVERLAPS, ATTENTION_OUTPUT_UNWRITTEN, ATTENTION_QUERIES_UNCOUNTED,
     ATTENTION_QUERIES_UNREAD, AttentionCache, AttentionQueries, AttentionRoutineProblem,
-    AttentionScoring, KvSource, PackedAttentionCache, QueryDimension, QueryLayout,
+    AttentionScoring, BlockPageReader, KvSource, PackedAttentionCache, QueryDimension, QueryLayout,
 };
 use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
@@ -65,7 +65,7 @@ impl AttentionAdmitter {
         if u32::try_from(distinct_elements(&query)).is_err() {
             return Err(ATTENTION_QUERIES_UNCOUNTED);
         }
-        let pools = kv.block_pools(scoring.visibility)?;
+        kv.admit()?;
         match &kv.cache {
             AttentionCache::Float { key, value, .. } => Self::admit_float(&query, key, value)?,
             AttentionCache::Packed(cache) => Self::admit_packed(&query, cache)?,
@@ -76,7 +76,7 @@ impl AttentionAdmitter {
         let group = Self::group(&query, kv.num_kv_heads())?;
         Self::admit_out(&query, &out, kv.val_dim(), &admitted)?;
         Self::admit_unaliased(&out)?;
-        let kv = kv.into_block_pages(&self.client, pools);
+        let kv = BlockPageReader::new(&self.client).read(kv, scoring.visibility)?;
         Ok(self.assemble(query, group, kv, lengths, scoring, admitted, out))
     }
 
