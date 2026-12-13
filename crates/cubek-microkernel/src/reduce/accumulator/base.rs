@@ -15,7 +15,7 @@ pub trait Accumulable<Acc: Numeric, N: Size>:
     /// # Assumptions
     ///
     /// - Each lane of `indices` is above that lane's in every earlier call on `acc`, as a unit's
-    ///   reads along a row are.
+    ///   reads along a row are, or is `u32::MAX` where the lane reads the identity past the row.
     ///
     /// # Guarantees
     ///

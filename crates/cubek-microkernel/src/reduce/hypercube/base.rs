@@ -47,6 +47,10 @@ impl HypercubeLastArrivalReduceMicrokernel {
     ///   launch count themselves in at it, each once, each with its own `part` below `parts`.
     /// - No other row's cubes write the slots of `partials` and `partial_indices` this row's
     ///   cubes store their partials in.
+    /// - `values` is the row's length; past it, `input` reads the edge monoid's identity.
+    /// - Its shared memory at the launch's width
+    ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
+    ///   device's budget.
     ///
     /// # Guarantees
     ///

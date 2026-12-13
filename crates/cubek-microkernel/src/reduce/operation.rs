@@ -211,10 +211,15 @@ impl ReduceOperation {
     ///
     /// - `row` holds a value where the operation keeps one of them: a max, a min, their
     ///   magnitudes and their indices.
+    /// - `row` holds at most `2^24` values, so every index it writes is exact as an `f32`.
+    ///
+    /// # Guarantees
+    ///
+    /// - A top-k's cells are the `k` largest values, or their indices, in falling order.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// Where its first Assumption is broken.
     pub fn reference_cells(self, row: &[f32]) -> Vec<f32> {
         match self {
             Self::Sum => vec![row.iter().sum()],

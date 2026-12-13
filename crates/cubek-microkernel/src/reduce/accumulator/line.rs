@@ -52,8 +52,8 @@ fn lane_indices<N: Size>(
         true => consecutive_indices_of_line::<N>(line_index),
         false => Vector::new(line_index as u32),
     };
-    // Hot path: a row holds fewer than `u32::MAX` values, which the routines decline past, so the
-    // cast keeps every position; no check runs here.
+    // Unchecked on this hot path: an index carrier's row holds fewer than `u32::MAX` values (the
+    // work item's Assumption), so the casts keep every position; other carriers drop the indices.
     let within = positions.less_than(&Vector::new(values as u32));
     select_many(within, positions, Vector::new(u32::MAX))
 }

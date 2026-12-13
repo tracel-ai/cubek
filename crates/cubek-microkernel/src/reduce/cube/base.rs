@@ -120,6 +120,9 @@ impl CubeStagedReduceMicrokernel {
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - Each plane of the cube that runs it is [`lanes`](CubeStagedReduceMicrokernel::lanes)
     ///   wide, the width the device commits to, and that width is a power of two.
+    /// - Its shared memory at the launch's width
+    ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
+    ///   device's budget.
     ///
     /// # Panics
     ///

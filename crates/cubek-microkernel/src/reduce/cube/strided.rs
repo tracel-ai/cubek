@@ -61,7 +61,11 @@ impl CubeStridedReduceMicrokernel {
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
-    /// - Each plane of the cube that runs it is its `lanes` wide, its `planes` planes in all.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to.
+    /// - Its shared memory at the launch's width
+    ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
+    ///   device's budget.
     ///
     /// # Guarantees
     ///

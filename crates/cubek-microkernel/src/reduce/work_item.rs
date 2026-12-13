@@ -12,6 +12,8 @@ use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 /// # Assumptions
 ///
 /// - A top-k keeps at least one value (`k > 0`).
+/// - Where its carrier keeps indices, a row holds fewer than `u32::MAX` values, so each position
+///   fits a `u32` below the empty slot's index.
 /// - The indices are written beside the values (`with_indices`) only where the operation's carrier
 ///   keeps them ([`ReduceCarrier::carries_indices`](crate::reduce::ReduceCarrier::carries_indices)):
 ///   a microkernel writes the indices its carrier keeps.
