@@ -128,7 +128,7 @@ fn unit_direct_reduce_microkernel<
 ) {
     let monoid = item.operation.monoid();
     let width = N::value();
-    let row_lanes = comptime!(item.row_lanes(width));
+    let row_lanes = comptime!(item.row_lanes_at_lane_count(width));
 
     let lines = input.flat::<In, N>();
     let count = lines.shape();

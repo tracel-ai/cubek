@@ -65,7 +65,7 @@ fn unit_carrier_write_microkernel<
 ) {
     let width = N::value();
     let lines = comptime!(UnitLinesWriteMicrokernel::new(item));
-    match comptime!(item.row_lanes(width) > 1) {
+    match comptime!(item.row_lanes_at_lane_count(width) > 1) {
         true => lines.runtime().write::<Out, Idx, Acc, N, Const<1>, C>(
             C::one_row(acc, item.operation.monoid()),
             out,

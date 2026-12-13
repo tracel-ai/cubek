@@ -1,3 +1,4 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::read::UnitStridedReduceMicrokernel;
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher};
 use crate::reduce::write::UnitLinesWriteMicrokernel;
@@ -62,8 +63,8 @@ fn unit_strided_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let mut row_out = o.at(&unit);
         let row = x.at(&unit);
         let first = 0usize;
-        let width = N::value();
-        let values = row.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
+        let lines = row.flat::<In, N>().shape();
+        let values = row_value_count::<N>(lines, item);
         let read = microkernel
             .runtime()
             .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first, values);

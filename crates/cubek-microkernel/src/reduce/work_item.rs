@@ -101,7 +101,7 @@ impl ReduceWorkItem {
 
     /// Lanes of a line `width` lanes wide that hold one row's values: all of them along the row,
     /// one across rows, each lane its own row's.
-    pub fn row_lanes(&self, width: usize) -> usize {
+    pub fn row_lanes_at_lane_count(&self, width: usize) -> usize {
         match self.lines_along == REDUCED {
             true => width,
             false => 1,

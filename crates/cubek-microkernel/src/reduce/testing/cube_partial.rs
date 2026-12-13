@@ -1,3 +1,4 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::cube::{CubePartialReduceMicrokernel, CubeStridedReduceMicrokernel};
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
 use crate::reduce::{BATCH, ReduceCarrierFamily, ReduceWorkItem};
@@ -68,8 +69,8 @@ fn cube_partial_reduce_kernel<In: Numeric, Acc: Numeric, N: Size>(
         let mut partials = o.at(&cube);
         let first = 0usize;
         let window = x.at(&cube);
-        let width = N::value();
-        let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
+        let lines = window.flat::<In, N>().shape();
+        let values = row_value_count::<N>(lines, item);
         microkernel.runtime().reduce::<In, Acc, N, Vector<Acc, N>>(
             &window,
             &mut partials,

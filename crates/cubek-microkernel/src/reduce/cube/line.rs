@@ -1,3 +1,4 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::cube::CubeStridedReduceMicrokernel;
 use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
@@ -91,8 +92,8 @@ fn cube_line_reduce_microkernel<
     #[comptime] planes: usize,
 ) {
     let window = input.at(cube);
-    let width = N::value();
-    let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
+    let lines = window.flat::<In, N>().shape();
+    let values = row_value_count::<N>(lines, item);
     let read = comptime!(CubeStridedReduceMicrokernel::new(item, lanes, planes))
         .runtime()
         .reduce::<In, Acc, N, C>(&window, 0, values);

@@ -67,7 +67,7 @@ fn unit_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumu
     let lines = input.flat::<In, N>();
     let count = lines.shape();
     let width = N::value();
-    let row_lanes = comptime!(item.row_lanes(width));
+    let row_lanes = comptime!(item.row_lanes_at_lane_count(width));
     let mut acc = C::identity(item.operation.monoid());
     let full_steps = count / stride;
     for step in 0..full_steps {

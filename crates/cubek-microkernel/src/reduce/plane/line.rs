@@ -1,3 +1,4 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::read::UnitStridedReduceMicrokernel;
 use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
@@ -81,8 +82,8 @@ fn plane_line_reduce_microkernel<
     #[comptime] lanes: usize,
 ) {
     let window = input.at(plane);
-    let width = N::value();
-    let values = window.flat::<In, N>().shape() * comptime!(item.row_lanes(width));
+    let lines = window.flat::<In, N>().shape();
+    let values = row_value_count::<N>(lines, item);
     let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes))
         .runtime()
         .reduce::<In, Acc, N, C>(&window, UNIT_POS_PLANE as usize, 0, values);

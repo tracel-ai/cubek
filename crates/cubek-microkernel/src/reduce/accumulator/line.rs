@@ -58,6 +58,13 @@ fn lane_indices<N: Size>(
     select_many(within, positions, Vector::new(u32::MAX))
 }
 
+/// The values of a row `item` reads as `lines` lines `N` lanes wide.
+#[cube(harness)]
+pub fn row_value_count<N: Size>(lines: usize, #[comptime] item: ReduceWorkItem) -> usize {
+    let width = N::value();
+    lines * comptime!(item.row_lanes_at_lane_count(width))
+}
+
 /// The indices of the `N` consecutive values of the line read `line_index` lines into a row.
 #[cube]
 fn consecutive_indices_of_line<N: Size>(line_index: usize) -> Vector<u32, N> {
@@ -146,6 +153,29 @@ mod tests {
     fn a_lane_past_the_row_takes_the_identitys_index() {
         let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 10, REDUCED);
         assert_eq!(indices, [8, 9, u32::MAX, u32::MAX]);
+    }
+
+    /// Three lines along a row, four lanes of it a line.
+    #[test]
+    fn lines_along_a_row_hold_their_lanes_values() {
+        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
+        assert_eq!(
+            row_value_count::harness::<TestRuntime, Const<4>>(3, item),
+            12
+        );
+    }
+
+    /// Three lines across rows: a value of each row a line.
+    #[test]
+    fn lines_across_rows_hold_a_value_each() {
+        let item = ReduceWorkItem {
+            lines_along: BATCH,
+            ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+        };
+        assert_eq!(
+            row_value_count::harness::<TestRuntime, Const<4>>(3, item),
+            3
+        );
     }
 
     /// The fourth line where each lane is its own row's, the rows three values long.

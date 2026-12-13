@@ -69,6 +69,14 @@ const ONLY_SUMS: Decline = Decline::Unserved {
     why: "the atomic hypercube only sums",
 };
 
+/// Whether `operation` is the sum the cubes' atomic adds compute.
+fn summed(operation: ReduceOperation) -> Result<(), Decline> {
+    match operation {
+        ReduceOperation::Sum => Ok(()),
+        _ => Err(ONLY_SUMS),
+    }
+}
+
 impl Microkernel for HypercubeAtomicReduceMicrokernel {
     type WorkItem = ReduceWorkItem;
     type Settings = CubeStagedReduceMicrokernelSettings;
@@ -95,10 +103,7 @@ impl Microkernel for HypercubeAtomicReduceMicrokernel {
     }
 
     fn admits(item: &ReduceWorkItem) -> Result<(), Decline> {
-        match item.operation {
-            ReduceOperation::Sum => Ok(()),
-            _ => Err(ONLY_SUMS),
-        }
+        summed(item.operation)
     }
 
     /// The hypercube of the cube's best where `item` is a sum, the cube's own Decline coming through
