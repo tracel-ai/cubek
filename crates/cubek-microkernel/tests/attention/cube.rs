@@ -71,3 +71,23 @@ fn cube_unstaged_attention_matches_the_cpu() {
     );
     attention.check(attention.every_setting());
 }
+
+/// The staged cube attention microkernel at its first setting with each seen score summed with a
+/// distance bias, causal with the queries last.
+#[test]
+fn cube_staged_attention_adds_a_distance_bias() {
+    let attention = Attention::<CubeStagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_distance_bias(|_| true));
+}
+
+/// The unstaged cube attention microkernel at its first setting with each seen score summed with a
+/// distance bias, causal with the queries last.
+#[test]
+fn cube_unstaged_attention_adds_a_distance_bias() {
+    let attention = Attention::<CubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_distance_bias(|_| true));
+}

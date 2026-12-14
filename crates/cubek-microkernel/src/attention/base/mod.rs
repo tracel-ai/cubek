@@ -1,4 +1,5 @@
 mod dimensions;
+mod distance_bias;
 mod microkernel;
 mod operand;
 mod staging_count;

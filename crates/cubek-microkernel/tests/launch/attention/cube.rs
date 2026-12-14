@@ -98,6 +98,7 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -157,6 +158,11 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
+        // A table of distances over the queries, read a cell a score.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
+            .transpose()?;
+        let distance_bias = distance_bias.map(|table| table.arg()).into();
         let logsumexp = logsumexp.map(|logsumexp| logsumexp.arg()).into();
         let no_mask = Option::<TileTensorLaunch>::None.into();
         // SAFETY: every operand is bound through the launcher at the problem's own extents, the
@@ -174,6 +180,7 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
                 out.arg(),
                 logsumexp,
                 no_mask,
+                distance_bias,
                 lengths,
                 queries as u32,
                 keys as u32,
@@ -250,6 +257,7 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -309,6 +317,11 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
+        // A table of distances over the queries, read a cell a score.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
+            .transpose()?;
+        let distance_bias = distance_bias.map(|table| table.arg()).into();
         let logsumexp = logsumexp.map(|logsumexp| logsumexp.arg()).into();
         let no_mask = Option::<TileTensorLaunch>::None.into();
         // SAFETY: every operand is bound through the launcher at the problem's own extents, the
@@ -328,6 +341,7 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
                 out.arg(),
                 logsumexp,
                 no_mask,
+                distance_bias,
                 lengths,
                 queries as u32,
                 keys as u32,
@@ -352,6 +366,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -363,6 +378,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
     let value = value.tile(&partitioning);
@@ -378,6 +394,12 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 keys,
                 &mask,
                 visibility,
+            )
+            .with_distance_bias(
+                &distance_bias,
+                &ComptimeOption::new_None(),
+                &cube,
+                queries,
             );
             let k = key.within(S, 0, visible.attended() as usize);
             let v = value.within(S, 0, visible.attended() as usize);
@@ -408,6 +430,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -419,6 +442,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     let q = query.tile(&partitioning);
     let k = TileStepReads::<E>::from_tile(&key.tile(&partitioning));
     let v = TileStepReads::<E>::from_tile(&value.tile(&partitioning));
@@ -434,6 +458,12 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                 keys,
                 &mask,
                 visibility,
+            )
+            .with_distance_bias(
+                &distance_bias,
+                &ComptimeOption::new_None(),
+                &cube,
+                queries,
             );
             let steps = visible.steps(
                 &cube,
