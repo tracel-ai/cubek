@@ -26,6 +26,7 @@ mod problem;
 mod race;
 mod routine;
 mod routines;
+mod score_tables;
 mod scoring;
 mod settings;
 mod tensors;
@@ -66,6 +67,7 @@ pub(crate) use prepared::{AttentionPreparedBlueprint, PreparedQueryRead, Prepare
 pub(crate) use preparer::*;
 pub(crate) use routine::*;
 pub(crate) use routines::*;
+pub(crate) use score_tables::*;
 pub(crate) use workspace::AttentionSlotsShape;
 
 pub use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};

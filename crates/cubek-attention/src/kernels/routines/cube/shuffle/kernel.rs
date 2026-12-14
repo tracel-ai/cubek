@@ -1,4 +1,5 @@
 use crate::kernels::routines::cube::packed::PackedTileRoute;
+use crate::kernels::{ScoreTables, ScoreTiles};
 use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernel;
@@ -30,8 +31,7 @@ pub fn cube_shuffle_attention_kernel<
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
-    mask: ComptimeOption<&TileTensor<'static>>,
-    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -45,8 +45,7 @@ pub fn cube_shuffle_attention_kernel<
     #[comptime] compact: bool,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
-    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let k = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
@@ -64,8 +63,7 @@ pub fn cube_shuffle_attention_kernel<
             &v,
             &o,
             &lse,
-            &mask,
-            &distance_bias,
+            &tables,
             len,
             &query_ends,
             queries,
@@ -86,8 +84,7 @@ pub fn cube_shuffle_attention_kernel<
                     &v,
                     &o,
                     &lse,
-                    &mask,
-                    &distance_bias,
+                    &tables,
                     len,
                     &query_ends,
                     queries,
@@ -111,8 +108,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
-    distance_bias: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -139,8 +135,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
             v,
             o,
             lse,
-            mask,
-            distance_bias,
+            tables,
             len,
             query_ends,
             queries,
@@ -162,8 +157,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
-    distance_bias: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -183,8 +177,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
                     v,
                     o,
                     lse,
-                    mask,
-                    distance_bias,
+                    tables,
                     len,
                     query_ends,
                     queries,
@@ -209,8 +202,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
-    distance_bias: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -221,8 +213,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
 ) {
-    let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility)
-        .with_distance_bias(distance_bias);
+    let visible = tables.visible_keys(len, query_ends, cube, queries, keys, visibility);
     #[comptime]
     if check_box_in_bounds {
         run_cube_shuffle_if_in_bounds::<EA, EQ, EK, EV, EO, N>(

@@ -1,3 +1,4 @@
+use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
@@ -36,8 +37,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
-    mask: ComptimeOption<&TileTensor<'static>>,
-    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -49,8 +49,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     #[comptime] storage: StageStorage,
     #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
-    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -82,16 +81,14 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         let (from, steps) = portion.nth_steps(i);
         let (first, holders) = portion.nth_holders(i);
 
-        let visible = VisibleKeys::new(
+        let visible = tables.visible_keys(
             len,
             &ComptimeOption::new_None(),
             &cube,
             queries,
             keys,
-            &mask,
             visibility,
-        )
-        .with_distance_bias(&distance_bias);
+        );
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.step_bias::<EA>(
