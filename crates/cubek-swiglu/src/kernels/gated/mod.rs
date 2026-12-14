@@ -17,10 +17,7 @@ mod problem;
 mod routine;
 
 pub use call::*;
-pub(crate) use destination::{
-    BoundElement, GatedNvfp4SinkOutput, GatedSwigluDestination, GatedSwigluOperand,
-    GatedSwigluSinkOperand,
-};
+pub(crate) use destination::{GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand};
 pub use key::*;
 pub use nvfp4::*;
 pub use problem::*;

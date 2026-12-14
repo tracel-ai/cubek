@@ -1,6 +1,9 @@
 //! One gated product as its launches read it ([`GatedProductCall`]).
 
-use crate::kernels::{GatedNvfp4Output, GatedProductKey, GatedProductProblem, GatedSink};
+use crate::kernels::{
+    GateActivation, GatedEpilogue, GatedOutputFormat, GatedProductKey, GatedProductProblem,
+    GatedQuantizedOutput, GatedSink,
+};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::std::tensor::TensorHandle;
@@ -31,7 +34,7 @@ pub const GATED_AMAX_MISSTATED: Decline = Decline::Broken {
 };
 
 /// Where a gated product writes its output: either a float `half` buffer (optionally recording
-/// its maximum magnitude in `amax`), or packed NVFP4 buffers quantized in registers.
+/// its maximum magnitude in `amax`), or buffers quantized under a scheme in registers.
 #[expect(
     clippy::large_enum_variant,
     reason = "stack-local launch call argument; boxing would add a heap allocation per launch"
@@ -43,9 +46,9 @@ pub enum GatedOutput {
         half: TensorHandle,
         amax: Option<TensorHandle>,
     },
-    /// Packed NVFP4 words, `ue4m3` block-scale words, and `f32` per-tensor scale derived from a
-    /// calibration bound.
-    Nvfp4(GatedNvfp4Output),
+    /// Packed words, block-scale words and a scale over the whole tensor derived from a
+    /// calibration bound, quantized under a scheme.
+    Quantized(GatedQuantizedOutput),
 }
 
 /// One gated product as a launch reads it: the activation (`lhs`) and paired gate/up weight
@@ -56,8 +59,8 @@ pub enum GatedOutput {
 /// - Under [`GatedOutput::Half`], when `amax` is `Some`, it names a 4-byte aligned `f32` or `u32`
 ///   buffer holding at least one usable 32-bit word, initialized to the bit-pattern of a
 ///   non-negative `f32` (typically `0` for `0.0f32`), and disjoint from `half`.
-/// - Under [`GatedOutput::Nvfp4`], `out_words`, `out_scales`, `out_global_scale`, and `bound` are
-///   pairwise disjoint device buffers.
+/// - Under [`GatedOutput::Quantized`], `out_words`, `out_scales`, `out_global_scale`, and `bound`
+///   are pairwise disjoint device buffers.
 /// - Callers that race multiple settings on the same `GatedProductCall` reset `amax` between runs
 ///   if they read it afterwards, because each launch atomically raises `amax[0]`.
 #[derive(Clone)]
@@ -71,12 +74,20 @@ pub struct GatedProductCall {
 }
 
 impl GatedProductCall {
-    /// What sink mode this call asks for.
-    pub fn sink(&self) -> GatedSink {
+    /// The sink this call drains into, read off whether it records `amax`, the kind of its
+    /// output and, for a quantized one, its scheme and its layout's order.
+    ///
+    /// # Errors
+    ///
+    /// [`GATED_SCHEME_UNSERVED`](crate::kernels::GATED_SCHEME_UNSERVED) where the output is
+    /// quantized under a scheme other than NVFP4.
+    pub fn sink(&self) -> Result<GatedSink, Decline> {
         match &self.output {
-            GatedOutput::Half { amax: Some(_), .. } => GatedSink::SwigluAmax,
-            GatedOutput::Half { amax: None, .. } => GatedSink::Swiglu,
-            GatedOutput::Nvfp4(nvfp4) => nvfp4.layout.sink(),
+            GatedOutput::Half { amax, .. } => GatedSink::of_silu_gate(amax.is_some(), None),
+            GatedOutput::Quantized(quantized) => GatedSink::of_silu_gate(
+                false,
+                Some((&quantized.scheme, quantized.layout.to_quantized_layout())),
+            ),
         }
     }
 
@@ -96,12 +107,19 @@ impl GatedProductCall {
     pub fn output_shape(&self) -> [usize; 2] {
         match &self.output {
             GatedOutput::Half { half, .. } => [half.shape()[0], half.shape()[1]],
-            GatedOutput::Nvfp4(nvfp4) => [nvfp4.layout.rows(), nvfp4.layout.n_half()],
+            GatedOutput::Quantized(quantized) => {
+                [quantized.layout.rows(), quantized.layout.n_half()]
+            }
         }
     }
 
     /// The key a caller measures the gated product under.
-    pub fn key(&self) -> GatedProductKey {
+    ///
+    /// # Errors
+    ///
+    /// As [`sink`](Self::sink).
+    pub fn key(&self) -> Result<GatedProductKey, Decline> {
+        let sink = self.sink()?;
         let lhs_meta = self.lhs.logical_meta([M, K]);
         let rhs_meta = self.rhs.logical_meta([K, N]);
         let (half_align, half_start_bytes) = match &self.output {
@@ -113,7 +131,7 @@ impl GatedProductCall {
                 );
                 (Some(align), half.start_bytes())
             }
-            GatedOutput::Nvfp4(_) => (None, 0),
+            GatedOutput::Quantized(_) => (None, 0),
         };
         let product = MatmulKey::from_metadata(
             self.out,
@@ -137,10 +155,7 @@ impl GatedProductCall {
             false,
             None,
         );
-        GatedProductKey {
-            product,
-            sink: self.sink(),
-        }
+        Ok(GatedProductKey { product, sink })
     }
 
     /// The tensors a launch binds: the product's inputs, each cube's Region of it handed to the
@@ -148,14 +163,16 @@ impl GatedProductCall {
     ///
     /// # Errors
     ///
-    /// [`GATED_CALL_MISSTATED`] where the call's output element is incompatible with its output;
-    /// [`GATED_AMAX_MISSTATED`] where `amax` is invalid; as [`MatmulTensors::for_region`] or
+    /// As [`sink`](Self::sink), before anything else; [`GATED_CALL_MISSTATED`] where the call's
+    /// output element is incompatible with its output; [`GATED_AMAX_MISSTATED`] where `amax` is
+    /// invalid; for a quantized output, as
+    /// [`Nvfp4LayoutSpec::validate`](crate::kernels::Nvfp4LayoutSpec::validate) and
+    /// [`GatedQuantizedOutput::validate_handles`], and [`GATED_HALF_MISSHAPEN`] where its layout's
+    /// shape is not the product's; as [`MatmulTensors::for_region`] or
     /// [`MatmulTensors::for_region_unbound`].
     pub fn tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
-        match &self.output {
-            GatedOutput::Half { half, amax } => self.half_tensors(half, amax.as_ref()),
-            GatedOutput::Nvfp4(nvfp4) => self.nvfp4_tensors(nvfp4),
-        }
+        self.sink()?;
+        self.served_tensors()
     }
 
     /// The problem the call states, which every setting prepares against.
@@ -165,20 +182,37 @@ impl GatedProductCall {
     /// As [`tensors`](Self::tensors).
     pub fn problem(&self) -> Result<GatedProductProblem, Decline> {
         let product = self.tensors()?.problem();
-        let (half_alignment, half_start_bytes) = match &self.output {
-            GatedOutput::Half { half, .. } => Self::half_alignment(half),
-            GatedOutput::Nvfp4(_) => (ElemAlignment::dense_rows(1), 0),
+        let (amax, output) = match &self.output {
+            GatedOutput::Half { half, amax } => (amax.is_some(), Self::to_float_format(half)),
+            GatedOutput::Quantized(quantized) => (
+                false,
+                GatedOutputFormat::Quantized {
+                    scheme: quantized.scheme,
+                    layout: quantized.layout.to_quantized_layout(),
+                },
+            ),
         };
         Ok(GatedProductProblem {
             product,
-            half_alignment,
-            half_start_bytes,
-            sink: self.sink(),
+            epilogue: GatedEpilogue {
+                activation: GateActivation::Silu,
+                amax,
+                output,
+            },
         })
     }
 }
 
 impl GatedProductCall {
+    /// [`tensors`](Self::tensors) of a call whose [`sink`](Self::sink) its caller found served:
+    /// it reads the quantized output's scheme no more.
+    pub(crate) fn served_tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
+        match &self.output {
+            GatedOutput::Half { half, amax } => self.half_tensors(half, amax.as_ref()),
+            GatedOutput::Quantized(quantized) => self.quantized_tensors(quantized),
+        }
+    }
+
     fn half_tensors(
         &self,
         half: &TensorHandle,
@@ -200,12 +234,12 @@ impl GatedProductCall {
         )
     }
 
-    fn nvfp4_tensors(
+    fn quantized_tensors(
         &self,
-        nvfp4: &GatedNvfp4Output,
+        quantized: &GatedQuantizedOutput,
     ) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
-        nvfp4.layout.validate()?;
-        nvfp4.validate_handles()?;
+        quantized.layout.validate()?;
+        quantized.validate_handles()?;
         let valid_out = matches!(
             self.out,
             ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
@@ -221,15 +255,18 @@ impl GatedProductCall {
             self.out,
         )?;
         let [rows, columns] = tensors.out().shape;
-        if nvfp4.layout.rows() != rows || nvfp4.layout.n_half() != columns {
+        if quantized.layout.rows() != rows || quantized.layout.n_half() != columns {
             return Err(GATED_HALF_MISSHAPEN);
         }
         Ok(tensors)
     }
 
-    fn half_alignment(half: &TensorHandle) -> (ElemAlignment, u64) {
+    fn to_float_format(half: &TensorHandle) -> GatedOutputFormat {
         let half = PlainTensor::from_handle(half.clone());
-        (half.elem_alignment(), half.start_bytes())
+        GatedOutputFormat::Float {
+            alignment: half.elem_alignment(),
+            start_bytes: half.start_bytes(),
+        }
     }
 
     fn validate_amax_handle(amax: &TensorHandle) -> Result<(), Decline> {
@@ -241,7 +278,7 @@ impl GatedProductCall {
         let word_bytes = core::mem::size_of::<u32>() as u64;
         if !valid_dtype
             || elements == 0
-            || !GatedNvfp4Output::handle_fits(&amax.handle, word_bytes, word_bytes)
+            || !GatedQuantizedOutput::handle_fits(&amax.handle, word_bytes, word_bytes)
         {
             return Err(GATED_AMAX_MISSTATED);
         }
@@ -252,7 +289,15 @@ impl GatedProductCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{
+        BoundElement, GATED_NVFP4_LAYOUT_UNSERVED, GATED_SCHEME_UNSERVED, Nvfp4LayoutSpec,
+    };
+    use cubecl::ir::IntKind;
+    use cubecl::quant::scheme::QuantScheme;
     use cubecl::zspace::{Shape, Strides};
+    use cubek_std::layout::tile_order;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
 
     fn handle_with(
         bytes: usize,
@@ -346,5 +391,166 @@ mod tests {
         let err = GatedProductCall::validate_amax_handle(&misaligned)
             .expect_err("2-byte offset should decline");
         assert_eq!(err, GATED_AMAX_MISSTATED);
+    }
+
+    /// A row-major `[rows, columns]` `f16` matrix on the test device.
+    fn matrix([rows, columns]: [usize; 2]) -> TensorHandle {
+        let client = cubecl::test_device().client();
+        let handle = client.empty(rows * columns * F16.size());
+        TensorHandle::new(
+            handle,
+            Shape::from([rows, columns]),
+            Strides::from([columns, 1]),
+            F16,
+        )
+    }
+
+    /// A call of a plain `[64, 256]` activation against a plain `[256, 512]` weight that writes
+    /// `output`: its sink and its key read no weight's tile order.
+    fn call_writing(output: GatedOutput) -> GatedProductCall {
+        let client = cubecl::test_device().client();
+        let plain = |shape| StoredTensor::plain(PlainTensor::from_handle(matrix(shape)));
+        GatedProductCall {
+            hw: Hardware::from_client(&client),
+            client,
+            lhs: plain([64, 256]),
+            rhs: plain([256, 512]),
+            out: F16,
+            output,
+        }
+    }
+
+    /// A `[64, 256]` half, recording `amax` in a word of its own where asked.
+    fn half_output(amax: bool) -> GatedOutput {
+        let word = || {
+            let f32 = ElemType::Float(FloatKind::F32);
+            handle_with(4, Shape::from([1]), f32, None, None)
+        };
+        GatedOutput::Half {
+            half: matrix([64, 256]),
+            amax: amax.then(word),
+        }
+    }
+
+    /// An output quantized under `scheme` and laid out as `layout`, whose buffers hold the layout
+    /// and whose bound is an `f32`.
+    fn quantized_output(scheme: QuantScheme, layout: Nvfp4LayoutSpec) -> GatedOutput {
+        let client = cubecl::test_device().client();
+        let words = layout.min_words().expect("the layout counts its words");
+        let scales = layout
+            .min_scale_words()
+            .expect("the layout counts its scales");
+        GatedOutput::Quantized(GatedQuantizedOutput {
+            scheme,
+            out_words: client.empty(words * 4),
+            out_words_len: words,
+            out_scales: client.empty(scales * 4),
+            out_scales_len: scales,
+            out_global_scale: client.empty(4),
+            bound: client.empty(4),
+            bound_elem: BoundElement::F32,
+            layout,
+        })
+    }
+
+    /// The `[64, 256]` output in tiles of 128 columns by 16 rows, its strips packed.
+    fn tile_order_layout() -> Nvfp4LayoutSpec {
+        Nvfp4LayoutSpec::TileOrder {
+            rows: 64,
+            n_half: 256,
+            tile_k: 128,
+            tile_rows: 16,
+            strip_words: 2 * 16 * 16,
+            strip_scale_words: 2 * 16 * 2,
+        }
+    }
+
+    /// Each output a call can write, with the sink it drains into.
+    fn outputs_and_sinks() -> [(GatedOutput, GatedSink); 4] {
+        let nvfp4 = QuantScheme::nvfp4();
+        [
+            (half_output(false), GatedSink::Swiglu),
+            (half_output(true), GatedSink::SwigluAmax),
+            (
+                quantized_output(nvfp4, Nvfp4LayoutSpec::dense_rows(64, 256)),
+                GatedSink::SwigluNvfp4Rows,
+            ),
+            (
+                quantized_output(nvfp4, tile_order_layout()),
+                GatedSink::SwigluNvfp4TileOrder {
+                    tile_k: 128,
+                    tile_rows: 16,
+                },
+            ),
+        ]
+    }
+
+    /// The output of the Rows layout, quantized under the tile order's row scheme: the same bytes
+    /// in `u32` words, under another scheme than NVFP4.
+    fn output_under_another_scheme() -> GatedOutput {
+        quantized_output(
+            tile_order::nvfp4_row_scheme(),
+            Nvfp4LayoutSpec::dense_rows(64, 256),
+        )
+    }
+
+    /// A float output's sink names whether it records `amax`, and an NVFP4 output's its layout.
+    #[test]
+    fn the_sink_names_amax_and_the_quantized_layout() {
+        for (output, sink) in outputs_and_sinks() {
+            assert_eq!(call_writing(output).sink(), Ok(sink));
+        }
+    }
+
+    #[test]
+    fn a_call_quantized_under_another_scheme_has_no_sink() {
+        let call = call_writing(output_under_another_scheme());
+        assert_eq!(call.sink(), Err(GATED_SCHEME_UNSERVED));
+    }
+
+    #[test]
+    fn the_key_names_the_sink() {
+        for (output, sink) in outputs_and_sinks() {
+            let key = call_writing(output).key().expect("a served call has a key");
+            assert_eq!(key.sink, sink);
+        }
+    }
+
+    #[test]
+    fn a_call_quantized_under_another_scheme_has_no_key() {
+        let call = call_writing(output_under_another_scheme());
+        assert_eq!(call.key(), Err(GATED_SCHEME_UNSERVED));
+    }
+
+    /// The tensors decline a call quantized under another scheme before they check its layout,
+    /// its buffers or its output element: under NVFP4, the same call declines its layout.
+    #[test]
+    fn the_tensors_decline_another_scheme_before_any_nvfp4_check() {
+        let misstated = |scheme| {
+            let layout = Nvfp4LayoutSpec::dense_rows(64, 96);
+            let GatedOutput::Quantized(mut output) = quantized_output(scheme, layout) else {
+                unreachable!("quantized_output builds a quantized output");
+            };
+            output.out_words_len = 0;
+            GatedProductCall {
+                out: ElemType::Int(IntKind::I32),
+                ..call_writing(GatedOutput::Quantized(output))
+            }
+        };
+        let declines = [tile_order::nvfp4_row_scheme(), QuantScheme::nvfp4()]
+            .map(|scheme| misstated(scheme).tensors().err());
+        assert_eq!(
+            declines,
+            [
+                Some(GATED_SCHEME_UNSERVED),
+                Some(GATED_NVFP4_LAYOUT_UNSERVED)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_problem_of_a_call_quantized_under_another_scheme_is_declined() {
+        let call = call_writing(output_under_another_scheme());
+        assert_eq!(call.problem(), Err(GATED_SCHEME_UNSERVED));
     }
 }

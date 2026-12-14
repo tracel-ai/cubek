@@ -1,7 +1,8 @@
 //! NVFP4 layout and output descriptors for fused gated SwiGLU + NVFP4 quantization.
 
-use crate::kernels::{BoundElement, GatedSink};
-use cubecl::ir::ElemType;
+use crate::kernels::GatedQuantizedLayout;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::quant::scheme::QuantScheme;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::swiglu::cube::{
@@ -132,13 +133,14 @@ impl Nvfp4LayoutSpec {
         }
     }
 
-    /// The sink tag distinguishing this layout in [`GatedProductKey`](crate::kernels::GatedProductKey).
-    pub fn sink(self) -> GatedSink {
+    /// The order this layout lays the words and block scales in, which tells two gated products
+    /// apart in their key ([`GatedProductKey`](crate::kernels::GatedProductKey)).
+    pub fn to_quantized_layout(self) -> GatedQuantizedLayout {
         match self {
-            Self::Rows { .. } => GatedSink::SwigluNvfp4Rows,
+            Self::Rows { .. } => GatedQuantizedLayout::Rows,
             Self::TileOrder {
                 tile_k, tile_rows, ..
-            } => GatedSink::SwigluNvfp4TileOrder { tile_k, tile_rows },
+            } => GatedQuantizedLayout::TileOrder { tile_k, tile_rows },
         }
     }
 
@@ -288,31 +290,69 @@ impl Nvfp4LayoutSpec {
     }
 }
 
-/// Output buffers and calibration bound for a fused gated SwiGLU + NVFP4 launch.
+/// The float element an NVFP4 sink's calibration bound holds, which picks the
+/// [`BoundScalar`](cubek_microkernel::swiglu::cube::BoundScalar) its launch binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundElement {
+    F32,
+    F16,
+    Bf16,
+}
+
+impl TryFrom<ElemType> for BoundElement {
+    type Error = Decline;
+
+    /// # Errors
+    ///
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] for an element other than `f32`, `f16` and `bf16`.
+    fn try_from(element: ElemType) -> Result<Self, Decline> {
+        match element {
+            ElemType::Float(FloatKind::F32) => Ok(Self::F32),
+            ElemType::Float(FloatKind::F16) => Ok(Self::F16),
+            ElemType::Float(FloatKind::BF16) => Ok(Self::Bf16),
+            _ => Err(GATED_NVFP4_BUFFER_MISSTATED),
+        }
+    }
+}
+
+impl From<BoundElement> for ElemType {
+    fn from(element: BoundElement) -> Self {
+        match element {
+            BoundElement::F32 => ElemType::Float(FloatKind::F32),
+            BoundElement::F16 => ElemType::Float(FloatKind::F16),
+            BoundElement::Bf16 => ElemType::Float(FloatKind::BF16),
+        }
+    }
+}
+
+/// A gated product's output, quantized in registers under `scheme`: its packed words, its
+/// block-scale words and its scale over the whole tensor, derived from a calibration bound, laid
+/// out as `layout`.
 #[derive(Clone)]
-pub struct GatedNvfp4Output {
+pub struct GatedQuantizedOutput {
+    /// The scheme the output is quantized under, which only NVFP4 serves.
+    pub scheme: QuantScheme,
     pub out_words: Handle,
     pub out_words_len: usize,
     pub out_scales: Handle,
     pub out_scales_len: usize,
     pub out_global_scale: Handle,
     pub bound: Handle,
-    pub bound_elem: ElemType,
+    /// The float `bound` holds one element of, which the launch binds it at.
+    pub bound_elem: BoundElement,
     pub layout: Nvfp4LayoutSpec,
 }
 
-impl GatedNvfp4Output {
+impl GatedQuantizedOutput {
     /// Validates alignment and usable byte capacity of all four GPU handles against `self.layout`
     /// and `self.bound_elem` before constructing unchecked raw buffer launch arguments.
     ///
     /// # Errors
     ///
-    /// [`GATED_NVFP4_BUFFER_MISSTATED`] if any buffer is misaligned, undersized, or uses an
-    /// unsupported `bound_elem`.
+    /// [`GATED_NVFP4_BUFFER_MISSTATED`] if any buffer is misaligned or undersized.
     pub fn validate_handles(&self) -> Result<(), Decline> {
         let word_bytes = core::mem::size_of::<u32>() as u64;
-        let bound = BoundElement::try_from(self.bound_elem)?;
-        let bound_bytes = ElemType::from(bound).size() as u64;
+        let bound_bytes = ElemType::from(self.bound_elem).size() as u64;
         let min_words = self
             .layout
             .min_words()
@@ -340,7 +380,7 @@ impl GatedNvfp4Output {
     }
 }
 
-impl GatedNvfp4Output {
+impl GatedQuantizedOutput {
     /// Whether `handle` is aligned to `align_bytes` and has at least `min_bytes` usable bytes.
     pub(crate) fn handle_fits(handle: &Handle, min_bytes: u64, align_bytes: u64) -> bool {
         let offset_start = handle.offset_start.unwrap_or(0);
@@ -356,7 +396,6 @@ impl GatedNvfp4Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::FloatKind;
 
     fn valid_tile_order() -> Nvfp4LayoutSpec {
         Nvfp4LayoutSpec::TileOrder {
@@ -375,7 +414,7 @@ mod tests {
         assert_eq!(layout.validate(), Ok(()));
         assert_eq!(layout.min_words(), Some(16 * 16));
         assert_eq!(layout.min_scale_words(), Some(16 * 2));
-        assert_eq!(layout.sink(), GatedSink::SwigluNvfp4Rows);
+        assert_eq!(layout.to_quantized_layout(), GatedQuantizedLayout::Rows);
     }
 
     #[test]
@@ -426,6 +465,13 @@ mod tests {
         assert_eq!(valid.validate(), Ok(()));
         assert_eq!(valid.min_words(), Some(512));
         assert_eq!(valid.min_scale_words(), Some(64));
+        assert_eq!(
+            valid.to_quantized_layout(),
+            GatedQuantizedLayout::TileOrder {
+                tile_k: 128,
+                tile_rows: 8
+            }
+        );
     }
 
     #[test]
@@ -472,17 +518,45 @@ mod tests {
         assert_eq!(short_scales.validate(), Err(GATED_NVFP4_LAYOUT_UNSERVED));
     }
 
-    fn dummy_output() -> GatedNvfp4Output {
+    #[test]
+    fn bound_element_reads_the_floats_a_bound_holds() {
+        for (element, bound) in [
+            (ElemType::Float(FloatKind::F32), BoundElement::F32),
+            (ElemType::Float(FloatKind::F16), BoundElement::F16),
+            (ElemType::Float(FloatKind::BF16), BoundElement::Bf16),
+        ] {
+            assert_eq!(BoundElement::try_from(element), Ok(bound));
+            assert_eq!(ElemType::from(bound), element);
+        }
+    }
+
+    #[test]
+    fn bound_element_declines_any_other_element_as_misstated() {
+        for element in [
+            ElemType::Float(FloatKind::F64),
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::UInt(cubecl::ir::UIntKind::U32),
+        ] {
+            assert_eq!(
+                BoundElement::try_from(element),
+                Err(GATED_NVFP4_BUFFER_MISSTATED),
+                "{element:?}"
+            );
+        }
+    }
+
+    fn dummy_output() -> GatedQuantizedOutput {
         let client = cubecl::test_device().client();
         let layout = Nvfp4LayoutSpec::dense_rows(8, 128);
-        GatedNvfp4Output {
+        GatedQuantizedOutput {
+            scheme: QuantScheme::nvfp4(),
             out_words: client.empty(layout.min_words().unwrap() * 4),
             out_words_len: layout.min_words().unwrap(),
             out_scales: client.empty(layout.min_scale_words().unwrap() * 4),
             out_scales_len: layout.min_scale_words().unwrap(),
             out_global_scale: client.empty(4),
             bound: client.empty(4),
-            bound_elem: ElemType::Float(FloatKind::F32),
+            bound_elem: BoundElement::F32,
             layout,
         }
     }
@@ -518,13 +592,19 @@ mod tests {
         );
     }
 
+    /// The bound's buffer holds one element of the float it is stated in: two bytes hold an
+    /// `f16` or a `bf16`, and not an `f32`.
     #[test]
-    fn validate_handles_rejects_non_float_bound_elem() {
-        let mut bad_bound = dummy_output();
-        bad_bound.bound_elem = ElemType::UInt(cubecl::ir::UIntKind::U32);
-        assert_eq!(
-            bad_bound.validate_handles(),
-            Err(GATED_NVFP4_BUFFER_MISSTATED)
-        );
+    fn validate_handles_sizes_the_bound_by_its_element() {
+        let client = cubecl::test_device().client();
+        let accepted = [BoundElement::F32, BoundElement::F16, BoundElement::Bf16].map(|bound| {
+            let output = GatedQuantizedOutput {
+                bound: client.empty(2),
+                bound_elem: bound,
+                ..dummy_output()
+            };
+            output.validate_handles().is_ok()
+        });
+        assert_eq!(accepted, [false, true, true]);
     }
 }
