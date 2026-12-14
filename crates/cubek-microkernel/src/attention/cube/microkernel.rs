@@ -1,8 +1,8 @@
 use super::base::CubeAttentionMicrokernel;
 use super::plane::CubeAttentionPlane;
 use crate::attention::plane::{
-    PlaneFragmentAttention, PlaneFragmentAttentionExpand, PlaneShuffleAttention,
-    PlaneShuffleAttentionExpand, StepReads, StepReadsExpand, query_for_planes,
+    FragmentPartialScratch, PlaneFragmentAttention, PlaneShuffleAttention, StepReads,
+    StepReadsExpand, query_for_planes,
 };
 use crate::attention::{B, DV, G, KV, Q, S, StepBias, VisibleKeys};
 use crate::split_keys_merge::plane::{
@@ -69,67 +69,6 @@ impl StepRun {
             region_key_count,
             turn_count: 1usize,
         }
-    }
-}
-
-/// A cube's planes, fragments or shuffles, as the cube leaves their rows in slots once the walk
-/// ends.
-#[cube]
-trait CubeSlotPlanes<EA: Float, N: Size>: CubeType {
-    /// `plane`'s own rows of the region of `walk`'s first step left undivided in slots, the first
-    /// `rows` of them: row `r`'s running max, running sum and output at slot `first_slot + r ·
-    /// row_stride` of `slot_max`, `slot_sum` and `slot_out`, laid out as
-    /// [`SlotShape`](crate::split_keys_merge::SlotShape) states. A plane meets no other here:
-    /// planes that split the same rows' keys are merged from their slots by the level above.
-    #[allow(clippy::too_many_arguments)]
-    fn store_partial(
-        &mut self,
-        walk: &Walk,
-        plane: &Region,
-        slot_out: &mut [Vector<EA, N>],
-        slot_max: &mut [EA],
-        slot_sum: &mut [EA],
-        first_slot: usize,
-        row_stride: usize,
-        rows: usize,
-    );
-}
-
-#[cube]
-impl<EA: Float, EV: Float> CubeSlotPlanes<EA, Const<1>> for PlaneFragmentAttention<EA, EV> {
-    fn store_partial(
-        &mut self,
-        walk: &Walk,
-        plane: &Region,
-        slot_out: &mut [Vector<EA, Const<1>>],
-        slot_max: &mut [EA],
-        slot_sum: &mut [EA],
-        first_slot: usize,
-        row_stride: usize,
-        rows: usize,
-    ) {
-        self.store_partial(
-            walk, plane, slot_out, slot_max, slot_sum, first_slot, row_stride, rows,
-        );
-    }
-}
-
-#[cube]
-impl<EA: Float, N: Size> CubeSlotPlanes<EA, N> for PlaneShuffleAttention<EA, N> {
-    fn store_partial(
-        &mut self,
-        walk: &Walk,
-        plane: &Region,
-        slot_out: &mut [Vector<EA, N>],
-        slot_max: &mut [EA],
-        slot_sum: &mut [EA],
-        first_slot: usize,
-        row_stride: usize,
-        rows: usize,
-    ) {
-        self.store_partial(
-            walk, plane, slot_out, slot_max, slot_sum, first_slot, row_stride, rows,
-        );
     }
 }
 
@@ -243,7 +182,7 @@ pub fn cube_unstaged_attention_microkernel<
     } else {
         let shape = microkernel.merge_shape(value_dim);
         let (mut slot_out, mut slot_max, mut slot_sum) =
-            CubeAttentionMicrokernel::split_planes_in_slots::<EA, N, PlaneShuffleAttention<EA, N>>(
+            CubeAttentionMicrokernel::split_planes_in_slots::<EA, N>(
                 &mut planes,
                 &cube.walk(),
                 microkernel,
@@ -316,7 +255,7 @@ pub fn cube_unstaged_attention_partial_microkernel<
     // The cube's run starts at its step, or page, of the first `splits`: the cubes take them in
     // turns.
     let cube_slot = run.region(0).origin(S) / microkernel.region_keys();
-    CubeAttentionMicrokernel::store_plane_partials::<EA, N, PlaneShuffleAttention<EA, N>>(
+    CubeAttentionMicrokernel::store_shuffle_plane_partials::<EA, N>(
         &mut planes,
         &run,
         cube_slot,
@@ -391,7 +330,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 
     // The cube's run starts at its step of the first `splits`, the cubes taking them in turns:
     // that step is its slot.
-    CubeAttentionMicrokernel::store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    CubeAttentionMicrokernel::store_fragment_plane_partials::<EA, EV>(
         &mut planes,
         &run,
         first,
@@ -400,7 +339,6 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         slot_sum,
         microkernel,
         splits,
-        comptime!(out.space().extent(DV)),
     )
 }
 
@@ -633,7 +571,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
 ) {
-    CubeAttentionMicrokernel::store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    CubeAttentionMicrokernel::store_fragment_plane_partials::<EA, EV>(
         planes,
         run,
         holder,
@@ -642,7 +580,6 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
         slot_sum,
         microkernel,
         splits,
-        value_dim,
     );
 
     // The partial lands at device scope before the cube counts itself in.
@@ -1106,13 +1043,118 @@ impl CubeAttentionMicrokernel {
         entry
     }
 
-    /// Every plane of a cube leaving its queries' partial in the cube's slot, `cube_slot` of
-    /// `splits`: planes splitting the same queries' keys merge into it
-    /// ([`CubeSlotPlanes::store_partial`]). Returns the box as the slots hold it, `run`'s first
-    /// step's. The slots lie as [`SlotBox`] states.
+    /// Every fragment plane of a cube leaving its queries' partial in the cube's slot, `cube_slot`
+    /// of `splits`, draining in turns through one cube-owned single-plane scratch so shared memory
+    /// stays independent of the cube's head and query plane counts.
     #[allow(clippy::too_many_arguments)]
-    fn store_plane_partials<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
-        planes: &mut P,
+    fn store_fragment_plane_partials<EA: Float, EV: Float>(
+        planes: &mut PlaneFragmentAttention<EA, EV>,
+        run: &Walk,
+        cube_slot: usize,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        #[comptime] cube: Self,
+        #[comptime] splits: usize,
+    ) -> SlotBox {
+        let first = run.region(0);
+        let slot_box = SlotBox::new::<EA>(
+            slot_max,
+            first.origin(B),
+            first.origin(KV),
+            first.origin(G),
+            first.origin(Q),
+            cube.seq_q(),
+        );
+
+        let queries = cube.plane.seq_q();
+        let layout = cube.layout();
+        let row_groups = comptime!(layout.row_groups());
+        let out_scratch = planes.sum_at(&first.walk().region(0)).smem_box();
+        let max_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
+        let sum_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
+
+        #[unroll]
+        for turn in 0..row_groups {
+            for plane in run.planes() {
+                let scratch = FragmentPartialScratch {
+                    out: out_scratch.clone(),
+                    max: max_scratch.at(&plane),
+                    sum: sum_scratch.at(&plane),
+                };
+                Self::store_fragment_plane_turn::<EA, EV>(
+                    planes,
+                    &plane,
+                    &scratch,
+                    slot_out,
+                    slot_max,
+                    slot_sum,
+                    cube_slot,
+                    turn,
+                    layout.planes_along_queries,
+                    queries,
+                    splits,
+                );
+            }
+            Self::sync_partial_window(row_groups);
+        }
+
+        slot_box
+    }
+
+    /// Drain `plane`'s partial through `scratch` when `plane`'s row group matches `turn`.
+    #[allow(clippy::too_many_arguments)]
+    fn store_fragment_plane_turn<EA: Float, EV: Float>(
+        planes: &mut PlaneFragmentAttention<EA, EV>,
+        plane: &Region,
+        scratch: &FragmentPartialScratch,
+        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        cube_slot: usize,
+        #[comptime] turn: usize,
+        #[comptime] planes_along_queries: usize,
+        #[comptime] queries: usize,
+        #[comptime] splits: usize,
+    ) {
+        let group = plane.coord(G) * planes_along_queries + plane.coord(Q);
+        if group == turn {
+            let plane_box = SlotBox::new::<EA>(
+                slot_max,
+                plane.origin(B),
+                plane.origin(KV),
+                plane.origin(G),
+                plane.origin(Q),
+                queries,
+            );
+
+            planes.store_partial(
+                plane,
+                scratch,
+                slot_out,
+                slot_max,
+                slot_sum,
+                plane_box.first_row * splits + cube_slot,
+                splits,
+                plane_box.seq_q,
+            );
+        }
+    }
+
+    /// Synchronize the cube between partial-drain turns when more than one row group shares the
+    /// single-plane scratch window.
+    fn sync_partial_window(#[comptime] row_groups: usize) {
+        if comptime!(row_groups > 1) {
+            sync_cube();
+        }
+    }
+
+    /// Every shuffle plane of a cube leaving its queries' partial in the cube's slot, `cube_slot`
+    /// of `splits`: planes splitting the same queries' keys merge into it first. Returns the box as
+    /// the slots hold it, `run`'s first step's. The slots lie as [`SlotBox`] states.
+    #[allow(clippy::too_many_arguments)]
+    fn store_shuffle_plane_partials<EA: Float, N: Size>(
+        planes: &mut PlaneShuffleAttention<EA, N>,
         run: &Walk,
         cube_slot: usize,
         slot_out: &mut Tensor<Vector<EA, N>>,
@@ -1159,7 +1201,7 @@ impl CubeAttentionMicrokernel {
         } else {
             let shape = cube.merge_shape(value);
             let (mut shared_out, mut shared_max, mut shared_sum) =
-                Self::split_planes_in_slots::<EA, N, P>(planes, run, cube, shape);
+                Self::split_planes_in_slots::<EA, N>(planes, run, cube, shape);
 
             let layout = cube.layout();
             for plane in run.planes() {
@@ -1194,17 +1236,17 @@ impl CubeAttentionMicrokernel {
         slot_box
     }
 
-    /// Every plane's own rows of `walk` left undivided in slots of shared memory, laid out as
-    /// `shape` states, its planes laid out as the cube microkernel lays them: the slots of a group
-    /// of planes holding the same rows side by side, one for each plane splitting their keys
-    /// ([`CubeSlotPlanes::store_partial`]). Returns the slots, once every plane's partial has
-    /// landed, for the planes to merge. A meeting of the cube.
+    /// Every shuffle plane's own rows of `walk` left undivided in slots of shared memory, laid out
+    /// as `shape` states, its planes laid out as the cube microkernel lays them: the slots of a
+    /// group of planes holding the same rows side by side, one for each plane splitting their keys.
+    /// Returns the slots, once every plane's partial has landed, for the planes to merge. A meeting
+    /// of the cube.
     #[allow(
         clippy::type_complexity,
         reason = "the slots' output, maxima and sums, as every reader of slots takes them"
     )]
-    fn split_planes_in_slots<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
-        planes: &mut P,
+    fn split_planes_in_slots<EA: Float, N: Size>(
+        planes: &mut PlaneShuffleAttention<EA, N>,
         walk: &Walk,
         #[comptime] microkernel: Self,
         #[comptime] shape: SlotShape,

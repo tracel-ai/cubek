@@ -4,7 +4,11 @@
 use cubek_attention::kernels::HypercubeStreamFragmentAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR};
+use crate::attention::{
+    AttentionCase, Forward, PROMPT_HEAD_DIM_256, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8,
+    PROMPTS_WIDE_PER_TENSOR,
+};
+use cubecl::ir::FloatKind;
 
 /// The routine's lead on every prompt case.
 #[test]
@@ -35,4 +39,25 @@ fn every_hypercube_stream_setting_reads_every_fp8_cache() {
 fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// Multi-head small-q verification (`seq_q = 7`, `group = 6`, `head_dim = 256`, `f16` and `e4m3`
+/// KV) exercises turn-serialized single-plane fragment partial drains in the shared stream launch.
+#[test]
+fn multi_head_hypercube_stream_matches_the_host_at_head_dim_256() {
+    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let verify_f16 = AttentionCase {
+        seq_q: 7,
+        seq_kv: 300,
+        ..PROMPT_HEAD_DIM_256
+    };
+    let verify_fp8 = AttentionCase {
+        keys: FloatKind::E4M3,
+        values: FloatKind::E4M3,
+        ..verify_f16
+    };
+    let multi_head = forward.settings().into_iter().filter(|settings| {
+        settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+    });
+    forward.check(forward.at(multi_head, &[verify_f16, verify_fp8]));
 }

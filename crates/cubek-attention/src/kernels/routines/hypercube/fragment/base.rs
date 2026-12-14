@@ -70,11 +70,12 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four and
-    /// sixteen, then seven, ten and thirteen: counts that are no power of two, which may fill the
-    /// device's last wave of boxes where a power of two leaves it mostly idle.
+    /// ([`HypercubeAttentionMicrokernelSettings::listed`]) on eight, four, sixteen, thirty-two and
+    /// sixty-four cubes a box, then seven, ten and thirteen: higher counts saturate large devices
+    /// when a multi-head box collapses a GQA group into one box, and non-power-of-two counts fill
+    /// the last wave where a power of two leaves workers idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        [8, 4, 16, 7, 10, 13]
+        [8, 4, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeAttentionMicrokernelSettings::FRAGMENT

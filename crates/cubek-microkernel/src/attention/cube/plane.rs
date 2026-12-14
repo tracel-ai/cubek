@@ -197,14 +197,16 @@ impl CubeAttentionPlane {
     /// Bytes of shared memory a cube laid out as `layout` holds for its planes to leave their rows
     /// in slots.
     ///
-    /// Fragments drain through a window of every row of the cube's box over the value dim, and two
-    /// of one cell a row, their softmax state's max and sum. A shuffle's rows leave their slots
+    /// Fragments drain in turns through one single-plane window over the value dim plus per-row
+    /// scratch cells for each row group's softmax max and sum. A shuffle's rows leave their slots
     /// from its units' registers, after its planes that split the same rows' keys meet
     /// ([`merge_bytes`](Self::merge_bytes)).
     pub fn partial_bytes(&self, item: &AttentionWorkItem, layout: CubePlaneLayout) -> usize {
-        let rows = layout.row_groups() * self.seq_q();
         match self {
-            Self::Fragment(_) => rows * (item.val_dim + 2) * item.sum.size(),
+            Self::Fragment(_) => {
+                (self.seq_q() * item.val_dim + 2 * layout.row_groups() * self.seq_q())
+                    * item.sum.size()
+            }
             Self::Shuffle(_) => self.merge_bytes(item, layout),
         }
     }

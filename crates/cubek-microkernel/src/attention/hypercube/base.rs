@@ -134,14 +134,20 @@ impl HypercubeAttentionMicrokernel {
     }
 }
 
-/// Its plane, the planes along the keys of a cube where there are several, and the steps a page
-/// holds where the cube walks pages.
+/// Its plane, any multi-head or multi-plane cube counts, and the steps a page holds where it walks
+/// pages.
 impl core::fmt::Display for HypercubeAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.cube.plane)?;
-        let planes = self.cube.layout().planes_along_keys;
-        if planes > 1 {
-            write!(f, " planes_along_keys={planes}")?;
+        let layout = self.cube.layout();
+        for (name, count) in [
+            ("heads", layout.heads),
+            ("planes_along_queries", layout.planes_along_queries),
+            ("planes_along_keys", layout.planes_along_keys),
+        ] {
+            if count > 1 {
+                write!(f, " {name}={count}")?;
+            }
         }
         if let Some(steps) = self.cube.page_steps {
             write!(f, " page_steps={steps}")?;

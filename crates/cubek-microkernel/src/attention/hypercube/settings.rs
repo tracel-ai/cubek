@@ -1,7 +1,8 @@
+use crate::attention::CacheLines;
 use crate::attention::cube::{CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings};
 use crate::attention::plane::{
     PlaneFragmentAttentionMicrokernelSettings, PlaneShuffleAttentionMicrokernelSettings,
-    ScoreHolder,
+    QueryHolder, ScoreHolder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::stage::Pipelining;
@@ -52,8 +53,9 @@ impl HypercubeAttentionMicrokernelSettings {
 
     /// The hypercube's settings worth trying on `hw` over planes of the kind this lead runs: its
     /// knobs are worth different values over each plane microkernel, so its list is one for each.
-    /// Only the stage layouts its cubes' planes lay as named
-    /// ([`CubeAttentionMicrokernelSettings::laid_as_named`]).
+    /// Only the stage layouts and query holders its cubes' planes run as named
+    /// ([`CubeAttentionMicrokernelSettings::laid_as_named`],
+    /// [`CubeAttentionMicrokernelSettings::held_as_named`]).
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
         let listed = match self.cube.plane {
             CubeAttentionPlaneSettings::Fragment(_) => Self::fragments_listed(self),
@@ -61,7 +63,7 @@ impl HypercubeAttentionMicrokernelSettings {
         };
         listed
             .into_iter()
-            .filter(|settings| settings.cube.laid_as_named(hw))
+            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
             .collect()
     }
 
@@ -164,13 +166,87 @@ impl HypercubeAttentionMicrokernelSettings {
                 ..cube
             },
         };
+        // Small-stage multi-head boxes in padded rows: fit 64 KiB and 32 KiB shared memory at
+        // wide head dims and run on devices without manual MMA.
+        let padded_multi_head =
+            [(1, 1, 2, 1), (1, 1, 4, 1)].map(|(rows, keys, heads, planes)| Self {
+                cube: CubeAttentionMicrokernelSettings {
+                    plane: CubeAttentionPlaneSettings::Fragment(
+                        PlaneFragmentAttentionMicrokernelSettings::fragments(rows, keys),
+                    ),
+                    heads: count(heads),
+                    planes_along_queries: count(planes),
+                    layout: StageLayout::PaddedRows,
+                    ..cube
+                },
+            });
+        // Multi-head boxes holding their query in registers: zero query shared memory so every
+        // head of a GQA group shares one staged KV read within 64 KiB shared memory even at a
+        // head dim of 256.
+        let held_query = [
+            (
+                1,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                2,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                8,
+                1,
+                Pipelining::SINGLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+        ]
+        .map(|(keys, heads, planes, pipelining, values, layout)| Self {
+            cube: CubeAttentionMicrokernelSettings {
+                plane: CubeAttentionPlaneSettings::Fragment(
+                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
+                        .querying(QueryHolder::Registers)
+                        .along(values),
+                ),
+                heads: count(heads),
+                planes_along_queries: count(planes),
+                pipelining,
+                layout,
+                ..cube
+            },
+        });
         [lead]
             .into_iter()
             .chain(swizzled)
             .chain([split])
             .chain(copied)
             .chain([wide])
-            .collect()
+            .chain(padded_multi_head)
+            .chain(held_query)
+            .fold(Vec::new(), Self::listed_once)
+    }
+
+    fn listed_once(mut listed: Vec<Self>, settings: Self) -> Vec<Self> {
+        if !listed.contains(&settings) {
+            listed.push(settings);
+        }
+        listed
     }
 }
 
