@@ -395,8 +395,8 @@ impl AttentionTensors {
     ///
     /// # Assumptions
     ///
-    /// No backward pass reads the logsumexp of a biased attention: it recomputes the
-    /// probabilities without the bias, so its gradients would be wrong.
+    /// Every backward pass reads the logsumexp of an unbiased attention: it recomputes the
+    /// probabilities without a bias.
     ///
     /// # Guarantees
     ///

@@ -46,7 +46,7 @@ const BASE: Case = Case {
 };
 
 /// Positions a distance bias reaches back over in the cases that have one: fewer than the longest
-/// sequence's queries, so its last rows read past the table.
+/// sequence's queries, so some of its distances run past the extent.
 const DISTANCE_EXTENT: usize = 9;
 
 /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
