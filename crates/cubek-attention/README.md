@@ -26,7 +26,7 @@ default.
 Every attention goes through one entry,
 `AttentionTensors::attention(client, queries, kv, scoring, out)`. `AttentionTensors::new`,
 `paged` and `packed` are that call on one kind of source. `with_lengths`, `with_mask`,
-`with_distance_bias`, `with_logsumexp` and `with_workspace` attach the rest.
+`with_distance_bias`, `with_sinks`, `with_logsumexp` and `with_workspace` attach the rest.
 
 **Queries** (`AttentionQueries`), one of:
 
@@ -65,6 +65,13 @@ without one only a single position of dense queries, the last, takes a bias
 (`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`). Listed keys have no position and take none
 (`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`). The logsumexp holds the bias and no backward pass
 takes it, so a backward pass that reads it computes wrong gradients.
+
+**Sinks** (`with_sinks`): one `f32` logit a query with no value, `[b, h, q]`, or `[Σ q_b, h]`
+under packed queries, read where it lies, so one logit a head is a view at stride zero. Each row's
+softmax takes it in once, where its keys are whole: a query writes the softmax over its seen keys
+and its logit, the logit's value zero, and a query that sees no key writes zeros. Every routine,
+cache and query layout takes them, listed keys included. The logsumexp counts the sink, so a query
+that sees no key holds it, and a backward pass leaves the sink's own gradient to its caller.
 
 ## What the routines read
 
