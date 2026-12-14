@@ -1,17 +1,17 @@
-use crate::attention::Q;
 use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder};
 use crate::attention::walkers::{
     PlaneFragmentAttention, StageScore, StagedCache, query_for_planes,
 };
+use crate::attention::{Q, StepRange};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One plane's rows: the plane stages its query once and its keys and values a stage at a time,
 /// the keys without the scale the softmax takes out of them ([`StagedCache`]), holding as many
-/// stages in flight as `pipelining` says, runs the plane fragment microkernel on each of the
-/// first `steps` stages, drains its rows into `out` normalized under the values' scale, and
-/// writes each row's logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
+/// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of
+/// `steps`, drains its rows into `out` normalized under the values' scale, and writes each row's
+/// logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
 /// are windowed to `rows`; `planes` is how many planes along the queries share the cube, which a
 /// score read through windows is placed under.
 #[cube]
@@ -23,13 +23,13 @@ pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
 ) {
-    let walk = rows.walk().range(0, steps);
+    let walk = rows.walk().range(steps.first_step, steps.step_count);
     let decoded = comptime!(Some(microkernel.decoded_stage()));
     let staged = query_for_planes(query, &walk, microkernel, StageStorage::STRIDED);
     if microkernel.query_holder() == QueryHolder::Stage {

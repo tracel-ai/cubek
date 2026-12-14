@@ -1,4 +1,4 @@
-use crate::attention::{DV, S};
+use crate::attention::{DV, S, StepRange};
 use crate::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubecl::tile::ops::softmax::OnlineSoftmax;
 use cubecl::tile::{Region, Semiring, Tile};
@@ -17,7 +17,7 @@ pub fn unit_attention_microkernel<EA: Float>(
     key: &Tile,
     value: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] score_product: UnitRegistersMatmulMicrokernel,
     #[comptime] value_product: UnitRegistersMatmulMicrokernel,
@@ -29,7 +29,7 @@ pub fn unit_attention_microkernel<EA: Float>(
 
     let mut softmax = OnlineSoftmax::<EA>::along(bias, S);
 
-    for step in rows.walk().range(0, steps) {
+    for step in rows.walk().range(steps.first_step, steps.step_count) {
         unit_attention_step::<EA>(
             &step,
             &mut sum.at(&step),

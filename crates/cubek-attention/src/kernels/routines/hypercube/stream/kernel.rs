@@ -11,10 +11,11 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// ([`HypercubeStagedAttentionMicrokernel::attention_shared`]). Each row's logsumexp is written where the
 /// launch binds one.
 ///
-/// The line holds every box's attended steps, as many as the longest sequence's: the steps a box's
-/// rows do not see, past a shorter sequence's keys or under a causal mask, are walked by no one,
-/// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
-/// touches no box and leaves at once.
+/// The line holds every box's visible steps, each box's share capped by the maximum visible key
+/// steps under the visibility ([`VisibleKeys::max_key_steps`]) across the longest sequence: the
+/// steps a box's rows do not see, past a shorter sequence's keys or outside a causal or sliding
+/// window, are walked by no one, so every run but the last holds the same steps whatever the keys.
+/// A cube whose run is empty touches no box and leaves at once.
 ///
 /// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`,
 ///   `keys`, `scale`: as `unit_attention_kernel`'s.
@@ -66,7 +67,12 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
 
     for b in 0..len.shape(0) {
         let attended = VisibleKeys::attended_length(len, b, keys) as usize;
-        longest = longest.max(attended.div_ceil(keys_per_step));
+        longest = longest.max(VisibleKeys::max_key_steps(
+            attended,
+            microkernel.cube().seq_q(),
+            keys_per_step,
+            visibility,
+        ));
     }
 
     let portion = partitioning.walk().portion_of(longest);
@@ -88,22 +94,21 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         .with_distance_bias(&distance_bias);
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
-        let bias = visible.step_bias::<EA>(&partitioning, &cube);
+        let bias = visible.step_bias::<EA>(
+            &partitioning,
+            &cube,
+            microkernel.cube().seq_q(),
+            keys_per_step,
+        );
 
-        // The run's steps of the box its rows see: none past them is walked.
-        let seen = visible.steps(&cube, microkernel.cube().seq_q(), keys_per_step, 1usize);
+        // The run's steps of the box its rows see: none outside the window is walked.
+        let taken = visible
+            .key_steps(&cube, microkernel.cube().seq_q(), keys_per_step)
+            .slice(from, steps);
 
-        let mut taken = 0usize;
-        if seen > from {
-            taken = steps.min(seen - from);
-        }
-
-        let run = cube.walk().range(from, taken);
         microkernel.runtime().attention_shared::<EA, EV, E>(
             &cube,
-            from,
             taken,
-            &run,
             &o.at(&cube),
             &lse.clone().map(|lse| lse.at(&cube)),
             &q.at(&cube),

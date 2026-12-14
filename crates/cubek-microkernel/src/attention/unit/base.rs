@@ -3,6 +3,7 @@ mod microkernel;
 use crate::attention::unit::UnitAttentionMicrokernelSettings;
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, D, DV, G, Q, S,
+    StepRange,
 };
 use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use crate::matmul::{MatmulMicrokernel, MatmulWorkItem};
@@ -35,9 +36,8 @@ pub struct UnitAttentionMicrokernel {
 #[cube]
 impl UnitAttentionMicrokernel {
     /// One unit's rows of one head: `out = softmax(query · keyᵀ · scale + bias) · value`, summed
-    /// in `EA` over the first `steps` steps of the rows' walk through `S`, and each row's
-    /// logsumexp written where the caller asks for it. Run by one unit alone, which issues no
-    /// barrier.
+    /// in `EA` over `steps` of the rows' walk through `S`, and each row's logsumexp written where
+    /// the caller asks for it. Run by one unit alone, which issues no barrier.
     ///
     /// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`,
     /// `query`, `key`, `value` and `bias` are windowed to it, the bias read at each score's own
@@ -46,13 +46,13 @@ impl UnitAttentionMicrokernel {
     /// # Assumptions
     ///
     /// - The tiles span one step of this microkernel's [`tiling`](Self::tiling) on every step,
-    ///   and `steps` is at most the walk's.
+    ///   and `steps.first_step + steps.step_count <= rows.walk().total()`.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
-    ///   over the keys of the first `steps` steps, normalized, and its row of `logsumexp`, where it
-    ///   is given, the log-sum-exp of those scores.
+    ///   over the keys of `steps`, normalized, and its row of `logsumexp`, where it is given, the
+    ///   log-sum-exp of those scores.
     /// - Writes every cell of `out`, and of `logsumexp` where it is given, and no other.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float>(
@@ -64,7 +64,7 @@ impl UnitAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &Tile,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
     ) {
         microkernel::unit_attention_microkernel::<EA>(

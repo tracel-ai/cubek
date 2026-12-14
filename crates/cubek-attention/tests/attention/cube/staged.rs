@@ -12,9 +12,11 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR,
+    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
+    PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
+    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -238,8 +240,8 @@ fn causal_short_prefix_staged_walk_matches_the_host() {
     forward.check(forward.at(pipelined_lead_settings(), &[case]));
 }
 
-/// Windowed attention runs a single pipelined masked walk with no unmasked prefix across all
-/// pipeline depths.
+/// Windowed attention runs leading and trailing boundary steps around its pipelined unmasked
+/// interior across all pipeline depths, on both dense and paged long caches.
 #[test]
 fn windowed_staged_walk_matches_the_host() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
@@ -252,7 +254,12 @@ fn windowed_staged_walk_matches_the_host() {
         },
         ..PROMPT
     };
-    forward.check(forward.at(pipelined_lead_settings(), &[case]));
+    forward.check(forward.at(pipelined_lead_settings(), &[case, PROMPT_WINDOWED_LONG]));
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG,
+        PROMPT_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_FIRST_LONG,
+    ]));
 }
 
 /// Explicit per-cell masked attention runs a single pipelined masked walk with no unmasked prefix
@@ -274,6 +281,8 @@ fn masked_staged_walk_matches_the_host() {
 fn the_cube_staged_routine_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
 }
 
 /// The cube staged routine's lead under a distance bias over a paged cache, `f16` and `e4m3`.

@@ -1,5 +1,5 @@
 use crate::attention::plane::ScoreHolder;
-use crate::attention::{D, DV, G, Q, S};
+use crate::attention::{D, DV, G, Q, S, StepRange};
 use crate::attention_backward::base::{
     HeldProduct, ProductBinder, ScoreFragments, ScoreHolding, ScoreWindows,
 };
@@ -69,9 +69,9 @@ pub struct PlaneKeyGradientMicrokernel {
 #[cube]
 impl PlaneKeyGradientMicrokernel {
     /// One plane's keys of one key head, the scores held keys first, the probabilities read back
-    /// from each query's `logsumexp`. Each head of the group walks its steps of queries from
-    /// `first_step` on: the queries before it see none of the plane's keys. Run by one plane,
-    /// whose units all call it together, and which reads every input tile.
+    /// from each query's `logsumexp`. Each head of the group walks `steps` of its queries: queries
+    /// outside `steps` see none of the plane's keys. Run by one plane, whose units all call it
+    /// together, and which reads every input tile.
     ///
     /// The plane stages its keys and values once, as its own copies, and each head's queries and
     /// output gradient a stage at a time, as many stages in flight as `pipelining` says. Its
@@ -85,7 +85,8 @@ impl PlaneKeyGradientMicrokernel {
     ///   its planes, and every tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a query past the edge
     ///   reads zero and is masked there.
-    /// - `first_step` is the first step of queries that sees any of the plane's keys.
+    /// - `keys.walk().total() > 0` and
+    ///   `steps.first_step + steps.step_count <= keys.walk().region(0).walk().total()`.
     ///
     /// # Guarantees
     ///
@@ -106,7 +107,7 @@ impl PlaneKeyGradientMicrokernel {
         logsumexp: &Tile,
         delta: &Tile,
         bias: &Tile,
-        first_step: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
         #[comptime] planes: usize,
@@ -122,7 +123,7 @@ impl PlaneKeyGradientMicrokernel {
             logsumexp,
             delta,
             bias,
-            first_step,
+            steps,
             scale,
             comptime!(PlaneKeyGradientMicrokernel {
                 score: self.score,

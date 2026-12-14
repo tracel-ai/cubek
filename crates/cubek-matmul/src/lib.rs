@@ -4,6 +4,7 @@
 //! For external autotuners and fused consumers (with the `tiled` feature), the crate also exposes
 //! [`MatmulKey`], [`MatmulRace`], [`MatmulCandidate`], [`MatmulPrepared`], [`MatmulSink`],
 //! [`MatmulRegion`], [`MatmulRegionPrepared`], [`MatmulWorkspace`], [`MatmulTensors`],
+//! [`MatmulOutputBuffer`], [`kernels::MatmulRoutine`], [`kernels::MatmulSinkLaunch`],
 //! [`PlainTensor`], [`StoredTensor`], [`EncodedRows`], [`TiledRows`], and [`Relayout`].
 //!
 //! # Examples
@@ -72,10 +73,10 @@ pub use kernels::{
     MatmulBatching, MatmulCandidate, MatmulIndexKey, MatmulIndexTable, MatmulKey,
     MatmulOutputBuffer, MatmulPrepared, MatmulRace, MatmulReading, MatmulRegion,
     MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared, MatmulRegionSpec,
-    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulTensors, MatmulWorkspace,
-    MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey, OperandKind, OperandLayout,
-    PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings, RowGroups,
-    StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
+    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    MatmulWorkspace, MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey, OperandKind,
+    OperandLayout, PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    RowGroups, StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
     UnitWholeKMatmulRoutineSettings,
 };
 #[cfg(feature = "tiled")]

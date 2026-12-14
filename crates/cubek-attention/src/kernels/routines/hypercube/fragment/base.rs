@@ -73,11 +73,12 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four
-    /// and sixteen, then seven, ten and thirteen: counts that are no power of two, which may fill
-    /// the device's last wave of boxes where a power of two leaves it mostly idle.
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, sixteen,
+    /// thirty-two and sixty-four cubes a box, then seven, ten and thirteen: higher counts saturate
+    /// large devices when a multi-head box collapses a GQA group into one box, and
+    /// non-power-of-two counts fill the last wave where a power of two leaves workers idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        [8, 4, 16, 7, 10, 13]
+        [8, 4, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -282,9 +283,11 @@ mod tests {
     use super::*;
     use crate::kernels::ATTENTION_WORKSPACE_ABSENT;
     use crate::kernels::test_support::{
-        FP8_CACHES, cached, featureless, offering, offering_fp8, qwen, storing_fp8,
+        FP8_CACHES, cached, featureless, fp8_verify_head_dim_256, manual_mma_64k_lds, offering,
+        offering_fp8, qwen, storing_fp8,
     };
     use cubecl::ir::{ElemType, FloatKind};
+    use cubek_microkernel::attention::G;
     use cubek_std::devices;
     use std::collections::BTreeSet;
 
@@ -423,5 +426,52 @@ mod tests {
         );
 
         assert_eq!(declined.err(), Some(HYPERCUBE_ONE_CUBE));
+    }
+
+    /// A 64-cube fragment candidate shares all six GQA heads at head dim 256 within 64 KiB of
+    /// shared memory on manual-MMA hardware.
+    #[test]
+    fn six_head_64_cube_candidate_fits_in_64k_manual_mma_shared_memory() {
+        let hw = manual_mma_64k_lds();
+        let problem = fp8_verify_head_dim_256().unbounded();
+        let fits = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                settings.cubes_along_keys.get() == 64
+                    && HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings)
+                        .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
+            });
+        assert!(fits);
+    }
+
+    /// A four-head fragment candidate at head dim 256 fits within 64 KiB of shared memory on
+    /// CMMA-only hardware.
+    #[test]
+    fn four_head_candidate_fits_in_64k_cmma_shared_memory() {
+        let hw = storing_fp8(offering(devices::strix_halo(), 16));
+        let problem = fp8_verify_head_dim_256().unbounded();
+        let fits = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings)
+                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 4)
+            });
+        assert!(fits);
+    }
+
+    /// Preparing the routine declines when the hardware lacks plane and matrix-instruction
+    /// features.
+    #[test]
+    fn declines_on_hardware_without_fragment_features() {
+        let hw = devices::wgpu_no_subgroups();
+        let problem = qwen(16, 512).unbounded();
+        assert!(
+            HypercubeFragmentPartialAttentionRoutine::prepare(
+                &hw,
+                &problem,
+                &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

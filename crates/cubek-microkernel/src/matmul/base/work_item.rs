@@ -299,7 +299,7 @@ impl MatmulWorkItem {
                 }),
             blocks: None,
             rows: MatmulRows::Tiled,
-            destination: MatmulDestination::Buffer,
+            destination: self.destination,
             dimensions: MatmulDimensions::INSIDE_BLOCKS,
             reading: self.reading,
             sources: self.sources,

@@ -305,8 +305,13 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
 ) {
     let k = key.within(S, 0, visible.attended() as usize);
     let v = value.within(S, 0, visible.attended() as usize);
-    let bias = visible.step_bias::<EA>(partitioning, cube);
-    let steps = visible.steps(cube, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
+    let bias = visible.step_bias::<EA>(
+        partitioning,
+        cube,
+        microkernel.seq_q(),
+        microkernel.seq_kv(),
+    );
+    let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.seq_kv());
 
     microkernel.runtime().attention::<EA, EV>(
         cube,

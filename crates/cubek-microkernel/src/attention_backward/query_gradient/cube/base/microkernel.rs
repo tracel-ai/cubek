@@ -1,5 +1,5 @@
 use super::CubeQueryGradientMicrokernel;
-use crate::attention::{G, Q, S};
+use crate::attention::{G, Q, S, StepRange};
 use crate::attention_backward::base::{ScoreWindows, drain_scaled};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Region, Stages, Tile};
@@ -18,7 +18,7 @@ pub fn cube_query_gradient<EA: Float, ES: Float>(
     out_gradient: &Tile,
     logsumexp: &Tile,
     bias: &Tile,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: CubeQueryGradientMicrokernel,
     #[comptime] pipelining: Pipelining,
@@ -28,7 +28,7 @@ pub fn cube_query_gradient<EA: Float, ES: Float>(
         delta.dot::<EA>(&out_gradient.at(&plane), &out.at(&plane));
     }
 
-    let walk = cube.walk().range(0, steps);
+    let walk = cube.walk().range(steps.first_step, steps.step_count);
 
     // The query and the output's gradient span no key: staged once for every plane, before the
     // walk.

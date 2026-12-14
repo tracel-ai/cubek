@@ -1,7 +1,7 @@
 use crate::attention::plane::{
     PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand, StepWalk,
 };
-use crate::attention::{D, G, Q, S, VisibleKeys};
+use crate::attention::{D, G, KeySpan, Q, S, StepRange, VisibleKeys};
 use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
@@ -529,37 +529,75 @@ fn step_weight<EA: Float>(
     }
 }
 
-/// Walk `steps` pages of `walk`, cutting each page's keys and values once.
+/// Whether every key in `[region.origin(S), region.origin(S) + len)` lies inside `seen_by_all`
+/// and `visible` admits unmasked steps of `step_width` keys.
+///
+/// Assumes `region` spans `S`, `step_width > 0`, `len > 0`, and
+/// `region.origin(S) + len <= usize::MAX`.
+#[cube]
+fn is_region_unmasked(
+    visible: &VisibleKeys,
+    seen_by_all: &KeySpan,
+    region: &Region,
+    len: usize,
+    #[comptime] step_width: usize,
+) -> bool {
+    let has_unmasked = visible.has_unmasked_step_of_key_count(step_width);
+    if comptime!(has_unmasked) {
+        seen_by_all.contains_range(region.origin(S), len)
+    } else {
+        false.runtime()
+    }
+}
+
+/// In-page step range covering keys of `page` inside `visible_keys`.
+///
+/// Assumes `page` spans `S`, `keys > 0`, and `page_len + (keys - 1) <= usize::MAX`.
+#[cube]
+fn page_visible_steps(
+    visible_keys: &KeySpan,
+    page: &Region,
+    page_len: usize,
+    #[comptime] keys: usize,
+) -> StepRange {
+    visible_keys
+        .relative_to(page.origin(S), page_len)
+        .steps_of_position_count(keys)
+}
+
+/// Walk every page of `walk`, cutting each page's keys and values once.
 #[cube]
 pub fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     walk: &Walk,
-    steps: usize,
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    seen_by_all: usize,
+    seen_by_all: &KeySpan,
     #[comptime] rows: usize,
     #[comptime] keys: usize,
+    #[comptime] page_keys: usize,
 ) {
-    for p in 0..steps.min(walk.total()) {
+    let visible_keys = visible.visible_keys(&walk.region(0), rows);
+    for p in 0..walk.total() {
         let page = walk.region(p);
-        let (page_keys, page_values) = (key.at(&page), value.at(&page));
+        let (page_keys_tile, page_values) = (key.at(&page), value.at(&page));
         step_page::<EA, N, K, L>(
             planes,
             &page,
-            &page_keys,
+            &page_keys_tile,
             &page_values,
             visible,
+            &visible_keys,
             seen_by_all,
-            rows,
             keys,
+            page_keys,
         );
     }
 }
 
 /// Walk all visible steps inside `page`, skipping per-key bounds and visibility checks when the
-/// entire page lies below `seen_by_all`.
+/// entire page lies within `seen_by_all`.
 #[cube]
 fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
@@ -567,21 +605,25 @@ fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     page_keys: &K,
     page_values: &L,
     visible: &VisibleKeys,
-    seen_by_all: usize,
-    #[comptime] rows: usize,
+    visible_keys: &KeySpan,
+    seen_by_all: &KeySpan,
     #[comptime] keys: usize,
+    #[comptime] page_key_count: usize,
 ) {
     let in_page = page.walk();
     let page_len = in_page.total() * keys;
 
-    if page.origin(S) + page_len <= seen_by_all {
+    if is_region_unmasked(visible, seen_by_all, page, page_len, page_key_count) {
         step_in_page::<EA, N, K, L>(
             planes,
             &in_page,
             page_keys,
             page_values,
             visible,
-            in_page.total(),
+            StepRange {
+                first_step: 0usize.runtime(),
+                step_count: in_page.total(),
+            },
             false,
         );
     } else {
@@ -591,13 +633,13 @@ fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
             page_keys,
             page_values,
             visible,
-            visible.steps(page, rows, keys, 1usize).min(in_page.total()),
+            page_visible_steps(visible_keys, page, page_len, keys),
             true,
         );
     }
 }
 
-/// Execute `count` steps of `in_page` with `checked` bounds/visibility handling.
+/// Execute `steps` of `in_page` with `checked` bounds/visibility handling.
 #[cube]
 fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
@@ -605,10 +647,10 @@ fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     page_keys: &K,
     page_values: &L,
     visible: &VisibleKeys,
-    count: usize,
+    steps: StepRange,
     #[comptime] checked: bool,
 ) {
-    for i in 0..count {
+    for i in steps.first_step..steps.first_step + steps.step_count {
         step_region::<EA, N, K, L>(
             planes,
             &in_page.region(i),
@@ -620,21 +662,20 @@ fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     }
 }
 
-/// `steps` of `walk` run by `planes`, each cut with the page table entry read during the step
+/// Every step of `walk` run by `planes`, each cut with the page table entry read during the step
 /// before it, so the table load overlaps that step's compute. Keys and values read one page
 /// table, so the key's entry serves both.
 #[cube]
 pub fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     walk: &Walk,
-    steps: usize,
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    seen_by_all: usize,
+    seen_by_all: &KeySpan,
     #[comptime] step_keys: usize,
 ) {
-    let count = steps.min(walk.total());
+    let count = walk.total();
     if count > 0 {
         walk_reading_ahead_nonempty::<EA, N, K, L>(
             planes,
@@ -658,10 +699,10 @@ fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    seen_by_all: usize,
+    seen_by_all: &KeySpan,
     #[comptime] step_keys: usize,
 ) {
-    let last = walk.total() - 1;
+    let last = count - 1;
     let mut entry = plane_page_entry::<N, K>(walk, key, 0);
 
     for i in 0..count {
@@ -681,7 +722,7 @@ fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads
     }
 }
 
-/// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie below
+/// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie within
 /// `seen_by_all`.
 #[cube]
 fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -690,10 +731,10 @@ fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     keys: &K,
     values: &L,
     visible: &VisibleKeys,
-    seen_by_all: usize,
+    seen_by_all: &KeySpan,
     #[comptime] step_keys: usize,
 ) {
-    if step.origin(S) + step_keys <= seen_by_all {
+    if is_region_unmasked(visible, seen_by_all, step, step_keys, step_keys) {
         step_region::<EA, N, K, L>(planes, step, keys, values, visible, false);
     } else {
         step_region::<EA, N, K, L>(planes, step, keys, values, visible, true);

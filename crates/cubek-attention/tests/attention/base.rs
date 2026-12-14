@@ -145,6 +145,19 @@ pub(crate) const PROMPT_HEAD_DIM_256: AttentionCase = AttentionCase {
     ..PROMPT_WIDE
 };
 
+/// A small-query verification step at head dim 256 over six query heads sharing one key head.
+pub const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
+    seq_q: 7,
+    ..PROMPT_HEAD_DIM_256
+};
+
+/// [`VERIFY_HEAD_DIM_256`] over an `e4m3` cache.
+pub const VERIFY_HEAD_DIM_256_FP8: AttentionCase = AttentionCase {
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    ..VERIFY_HEAD_DIM_256
+};
+
 /// A decode step at a model's head dim: one position of the wide prompt's heads.
 pub(crate) const DECODE_WIDE: AttentionCase = AttentionCase {
     seq_q: 1,
@@ -241,6 +254,73 @@ pub(crate) const DECODE_WINDOWED: AttentionCase = AttentionCase {
         },
     },
     ..DECODE
+};
+
+/// A single position over 517 keys seeing the last 137: non-zero start step, interior unmasked
+/// steps and boundary steps on both ends.
+pub(crate) const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Recent {
+        window: match NonZeroUsize::new(137) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+    },
+    ..DECODE_WIDE
+};
+
+/// [`DECODE_WINDOWED_LONG`] over a paged cache of 64-key pages: exercises interior unmasked pages
+/// and leading/trailing in-page step clipping.
+pub(crate) const DECODE_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+    page_size: NonZeroUsize::new(64),
+    ..DECODE_WINDOWED_LONG
+};
+
+/// A single position over 517 keys seeing only the last 5: only one interleaved cube is active,
+/// sitting at a non-zero cube turn that remaps to slot `0`.
+pub(crate) const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Recent {
+        window: match NonZeroUsize::new(5) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+    },
+    ..DECODE_WIDE
+};
+
+/// A causal windowed prompt over 517 keys with window 137 placed last: every box starts past key 0
+/// with leading masked, interior unmasked, and trailing masked steps.
+pub(crate) const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Windowed {
+        window: match NonZeroUsize::new(137) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        queries: QueryPlacement::Last,
+    },
+    ..PROMPT_WIDE
+};
+
+/// [`PROMPT_WINDOWED_LONG`] over a paged cache of 64-key pages.
+pub(crate) const PROMPT_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+    page_size: NonZeroUsize::new(64),
+    ..PROMPT_WINDOWED_LONG
+};
+
+/// A causal windowed prompt over 517 keys with window 29 placed first: later query boxes start
+/// past key 0 while early boxes start at 0.
+pub(crate) const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Windowed {
+        window: match NonZeroUsize::new(29) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        queries: QueryPlacement::First,
+    },
+    ..PROMPT_WIDE
 };
 
 /// The prompt with its queries placed first among the keys: query `i` sees the keys up to `i`.
@@ -395,6 +475,48 @@ pub(crate) const DECODES_WIDE_PAGED_DISTANCE: [AttentionCase; 2] = paged_caches(
     }),
     ..DECODE_WIDE
 });
+
+/// A table of a hundred distances, which ends inside [`PROMPT_WINDOWED_LONG`]'s window.
+const HUNDRED_DISTANCES: DistanceTable = DistanceTable {
+    extent: 100,
+    ..NINE_DISTANCES
+};
+
+/// The long windowed prompts under a distance bias, over sequences and pages: a walk that starts
+/// past key 0 still counts each distance from the query.
+pub(crate) const PROMPTS_WINDOWED_LONG_DISTANCE: [AttentionCase; 3] = [
+    AttentionCase {
+        distance_bias: Some(HUNDRED_DISTANCES),
+        ..PROMPT_WINDOWED_LONG
+    },
+    AttentionCase {
+        distance_bias: Some(HUNDRED_DISTANCES),
+        ..PROMPT_WINDOWED_LONG_PAGED
+    },
+    AttentionCase {
+        distance_bias: Some(NINE_DISTANCES),
+        ..PROMPT_WINDOWED_FIRST_LONG
+    },
+];
+
+/// The long windowed decode steps under a distance bias, over sequences and pages.
+pub(crate) const DECODES_WINDOWED_LONG_DISTANCE: [AttentionCase; 2] = [
+    AttentionCase {
+        distance_bias: Some(HUNDRED_DISTANCES),
+        ..DECODE_WINDOWED_LONG
+    },
+    AttentionCase {
+        distance_bias: Some(HUNDRED_DISTANCES),
+        ..DECODE_WINDOWED_LONG_PAGED
+    },
+];
+
+/// [`VERIFY_HEAD_DIM_256`] under a distance bias: heads that share a key head each read their own
+/// row of the table.
+pub(crate) const VERIFY_HEAD_DIM_256_DISTANCE: AttentionCase = AttentionCase {
+    distance_bias: Some(HUNDRED_DISTANCES),
+    ..VERIFY_HEAD_DIM_256
+};
 
 /// Every prompt case a routine of many positions is checked on.
 pub(crate) const PROMPTS: [AttentionCase; 4] = [
@@ -951,10 +1073,12 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 23] = [
+    let every_case: [(&str, &[AttentionCase]); 34] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
+        ("VERIFY_HEAD_DIM_256", &[VERIFY_HEAD_DIM_256]),
+        ("VERIFY_HEAD_DIM_256_FP8", &[VERIFY_HEAD_DIM_256_FP8]),
         ("DECODE_WIDE", &[DECODE_WIDE]),
         ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
         ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
@@ -965,6 +1089,12 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPTS_HEAD_DIM_256_PAGED", &PROMPTS_HEAD_DIM_256_PAGED),
         ("DECODE", &[DECODE]),
         ("DECODE_WINDOWED", &[DECODE_WINDOWED]),
+        ("DECODE_WINDOWED_LONG", &[DECODE_WINDOWED_LONG]),
+        ("DECODE_WINDOWED_LONG_PAGED", &[DECODE_WINDOWED_LONG_PAGED]),
+        ("DECODE_WINDOWED_TINY_LONG", &[DECODE_WINDOWED_TINY_LONG]),
+        ("PROMPT_WINDOWED_LONG", &[PROMPT_WINDOWED_LONG]),
+        ("PROMPT_WINDOWED_LONG_PAGED", &[PROMPT_WINDOWED_LONG_PAGED]),
+        ("PROMPT_WINDOWED_FIRST_LONG", &[PROMPT_WINDOWED_FIRST_LONG]),
         ("PROMPT_PLACED_FIRST", &[PROMPT_PLACED_FIRST]),
         ("PROMPT_MASKED", &[PROMPT_MASKED]),
         ("PROMPT_MASKED_PLACED_FIRST", &[PROMPT_MASKED_PLACED_FIRST]),
@@ -975,6 +1105,18 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("DECODES_DISTANCE", &DECODES_DISTANCE),
         ("PROMPTS_WIDE_PAGED_DISTANCE", &PROMPTS_WIDE_PAGED_DISTANCE),
         ("DECODES_WIDE_PAGED_DISTANCE", &DECODES_WIDE_PAGED_DISTANCE),
+        (
+            "PROMPTS_WINDOWED_LONG_DISTANCE",
+            &PROMPTS_WINDOWED_LONG_DISTANCE,
+        ),
+        (
+            "DECODES_WINDOWED_LONG_DISTANCE",
+            &DECODES_WINDOWED_LONG_DISTANCE,
+        ),
+        (
+            "VERIFY_HEAD_DIM_256_DISTANCE",
+            &[VERIFY_HEAD_DIM_256_DISTANCE],
+        ),
     ];
     for (name, cases) in every_case {
         for (index, case) in cases.iter().enumerate() {
