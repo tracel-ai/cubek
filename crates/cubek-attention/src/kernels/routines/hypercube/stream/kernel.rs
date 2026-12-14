@@ -12,10 +12,11 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// ([`cube_staged_attention_shared_microkernel()`]). Each row's logsumexp is written where the
 /// launch binds one.
 ///
-/// The line holds every box's attended steps, as many as the longest sequence's: the steps a box's
-/// rows do not see, past a shorter sequence's keys or under a causal mask, are walked by no one,
-/// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
-/// touches no box and leaves at once.
+/// The line holds every box's visible steps, each box's share capped by the maximum visible key
+/// steps under the visibility ([`VisibleKeys::max_key_steps`]) across the longest sequence: the
+/// steps a box's rows do not see, past a shorter sequence's keys or outside a causal or sliding
+/// window, are walked by no one, so every run but the last holds the same steps whatever the keys.
+/// A cube whose run is empty touches no box and leaves at once.
 ///
 /// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
@@ -103,11 +104,9 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             .key_steps(&cube, microkernel.cube.seq_q(), keys_per_step)
             .slice(from, steps);
 
-        let run = cube.walk().range(taken.first_step, taken.step_count);
         cube_staged_attention_shared_microkernel::<EA, EV, E>(
             &cube,
             taken,
-            &run,
             &o.at(&cube),
             &lse.clone().map(|lse| lse.at(&cube)),
             &q.at(&cube),

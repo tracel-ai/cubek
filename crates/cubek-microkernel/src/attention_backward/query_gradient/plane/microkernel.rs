@@ -8,9 +8,9 @@ use cubecl::tile::{Level, Region, Semiring, Space, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One plane's queries of one head: `delta = Σ_dv out_gradient · out`, then
-/// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over the
-/// first `steps` steps of the queries' walk through `S`, summed in `EA`, the probabilities read
-/// back from each query's `logsumexp`.
+/// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over
+/// `steps` of the queries' walk through `S`, summed in `EA`, the probabilities read back from each
+/// query's `logsumexp`.
 ///
 /// The plane stages its query and the output's gradient once, as its own copies, and its keys and
 /// values a stage at a time, as many stages in flight as `pipelining` says. Its scores, its gradient
@@ -18,6 +18,17 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// `sync_plane`. Every tile is windowed to `queries`; `planes` is how many planes along the
 /// queries share the cube, which its own grids are placed under. The dot product is written
 /// before the walk, for the keys' walk to read.
+///
+/// # Assumptions
+///
+/// All units in the plane execute uniformly, `planes > 0`,
+/// `steps.first_step + steps.step_count <= queries.walk().total()`, and every tile is windowed to
+/// `queries`.
+///
+/// # Guarantees
+///
+/// Writes the plane's output-gradient dot product into `delta` and its accumulated query gradient
+/// into `query_gradient`.
 #[cube]
 pub fn plane_fragment_query_gradient_microkernel<EA: Float, ES: Float>(
     queries: &Region,

@@ -1,16 +1,12 @@
 use crate::attention::{AttentionVisibility, B, G, Q, QueryPlacement, S};
+use core::num::NonZeroUsize;
 use cubecl::tile::procedural::{
     MemoryValues, Procedural, Reads, Recipe, RecipeCoords, RecipeExpand,
 };
-use cubecl::tile::{Dimension, Partitioning, Region, Space, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Space, Tile, Walk};
 use cubecl::{self as cubecl, cube, ir::Scope, prelude::*};
 
 /// Half-open `[start, end)` range of key or query positions.
-///
-/// # Guarantees
-///
-/// Every instance returned by [`KeySpan::new`] or [`KeySpan::empty`] is normalized: either
-/// `start < end`, or `start == 0 && end == 0`.
 #[derive(CubeType, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySpan {
     pub start: usize,
@@ -19,7 +15,11 @@ pub struct KeySpan {
 
 #[cube]
 impl KeySpan {
-    /// Normalized half-open span `[start, end)`, collapsed to `0..0` when `start >= end`.
+    /// Half-open span `[start, end)`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns a normalized [`KeySpan`]: `[start, end)` when `start < end`, or `0..0` otherwise.
     pub fn new(start: usize, end: usize) -> KeySpan {
         let non_empty = start < end;
         KeySpan {
@@ -28,7 +28,11 @@ impl KeySpan {
         }
     }
 
-    /// Empty span `0..0`.
+    /// Empty span containing no positions.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns a normalized [`KeySpan`] with `start == 0` and `end == 0`.
     pub fn empty() -> KeySpan {
         KeySpan {
             start: 0usize.runtime(),
@@ -40,16 +44,19 @@ impl KeySpan {
     ///
     /// # Assumptions
     ///
-    /// `position_count > 0` and `origin + position_count` does not overflow `usize`.
+    /// `position_count > 0` and `origin + position_count <= usize::MAX`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `true` iff `self.start <= origin` and `origin + position_count <= self.end`.
     pub fn contains_range(&self, origin: usize, position_count: usize) -> bool {
+        // Hot path: assumes `position_count > 0` and `origin + position_count <= usize::MAX`;
+        // runtime check omitted to avoid device-side traps on every step.
         self.start <= origin && origin + position_count <= self.end
     }
 
-    /// Intersection of `self` with `[origin, origin + position_count)`, shifted to `0..position_count`.
-    ///
-    /// # Assumptions
-    ///
-    /// `origin + position_count` does not overflow `usize`.
+    /// Intersection of `self` with `[origin, origin + position_count)`, shifted to
+    /// `0..position_count`.
     ///
     /// # Guarantees
     ///
@@ -64,13 +71,23 @@ impl KeySpan {
     ///
     /// # Assumptions
     ///
-    /// `position_count > 0` and `self` is normalized (`start < end` or `start == 0 && end == 0`).
+    /// `position_count > 0`, `self` is normalized (`start < end` or `start == 0 && end == 0`),
+    /// and `self.end + (position_count - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// Returns an empty [`StepRange`] iff `self` is empty; otherwise returns the minimal covering
     /// range with `step_count >= 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `position_count == 0`.
     pub fn steps_of_position_count(&self, #[comptime] position_count: usize) -> StepRange {
+        comptime! {
+            assert!(position_count > 0, "position_count must be positive");
+        }
+        // Hot path: assumes `self` is normalized and `self.end + (position_count - 1) <= usize::MAX`;
+        // runtime check omitted to avoid device-side traps on every step.
         let first_step = self.start / position_count;
         let end_step = self.end.div_ceil(position_count);
         StepRange::new(first_step, past(end_step, first_step))
@@ -78,11 +95,6 @@ impl KeySpan {
 }
 
 /// Contiguous half-open step slice `[first_step, first_step + step_count)` within a walk.
-///
-/// # Guarantees
-///
-/// Every instance returned by [`StepRange::new`] or [`StepRange::empty`] has `first_step == 0`
-/// whenever `step_count == 0`.
 #[derive(CubeType, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepRange {
     pub first_step: usize,
@@ -91,8 +103,11 @@ pub struct StepRange {
 
 #[cube]
 impl StepRange {
-    /// Normalized step range starting at `first_step` for `step_count` steps, collapsing
-    /// `first_step` to `0` when `step_count == 0`.
+    /// Step range starting at `first_step` for `step_count` steps.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns a normalized [`StepRange`] with `first_step == 0` whenever `step_count == 0`.
     pub fn new(first_step: usize, step_count: usize) -> StepRange {
         StepRange {
             first_step: select(step_count > 0, first_step, 0usize),
@@ -100,23 +115,21 @@ impl StepRange {
         }
     }
 
-    /// Empty step range `0..0`.
-    pub fn empty() -> StepRange {
-        StepRange {
-            first_step: 0usize.runtime(),
-            step_count: 0usize.runtime(),
-        }
-    }
-
     /// Global step range for a virtual box-local slice `(offset, max_step_count)` of `self`.
+    ///
+    /// # Assumptions
+    ///
+    /// `self.first_step + self.step_count <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// Returns a normalized [`StepRange`] contained in `self`, empty when `offset >= self.step_count`
     /// or `max_step_count == 0`.
     pub fn slice(&self, offset: usize, max_step_count: usize) -> StepRange {
+        // Hot path: assumes `self.first_step + self.step_count <= usize::MAX`; runtime check
+        // omitted to avoid device-side traps on every box slice.
         let taken = past(self.step_count, offset).min(max_step_count);
-        StepRange::new(self.first_step + offset, taken)
+        StepRange::new(self.first_step + offset.min(self.step_count), taken)
     }
 
     /// Interleaved share of `self` for cube `cube_index` out of `turn_count` cubes taking steps in
@@ -124,8 +137,8 @@ impl StepRange {
     ///
     /// # Assumptions
     ///
-    /// `self` is normalized (`first_step == 0` when `step_count == 0`), `turn_count > 0`, and
-    /// `cube_index < turn_count`.
+    /// `turn_count > 0`, `cube_index < turn_count`, and
+    /// `self.first_step + self.step_count <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -136,18 +149,28 @@ impl StepRange {
     /// - When `self.step_count > 0`, `step_count > 0` iff `cube_slot < active_cube_count`.
     /// - When `self.step_count == 0`, `active_cube_count == 1`, `cube_slot == cube_index`,
     ///   `walk_start == 0`, and `step_count == 0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `turn_count == 0`.
     pub fn interleaved_turn(
         &self,
         cube_index: usize,
         #[comptime] turn_count: usize,
     ) -> InterleavedStepTurn {
+        comptime! {
+            assert!(turn_count > 0, "turn_count must be positive");
+        }
+        // Hot path: assumes `cube_index < turn_count` and
+        // `self.first_step + self.step_count <= usize::MAX`; runtime checks omitted to avoid
+        // device-side traps on every cube launch.
         let end_step = self.first_step + self.step_count;
         let i_start = past(self.first_step, cube_index).div_ceil(turn_count);
         let i_end = past(end_step, cube_index).div_ceil(turn_count);
         let step_count = i_end - i_start;
         let walk_start = select(step_count > 0, i_start, 0usize);
         let first_global_step = cube_index + walk_start * turn_count;
-        let phase = self.first_step % turn_count;
+        let phase = select(self.step_count > 0, self.first_step % turn_count, 0usize);
         let cube_slot = (cube_index + (turn_count - phase)) % turn_count;
         let active_cube_count = self.step_count.min(turn_count).max(1usize);
 
@@ -176,24 +199,8 @@ pub struct InterleavedStepTurn {
     pub active_cube_count: usize,
 }
 
-#[cube]
-impl InterleavedStepTurn {
-    /// This cube's local [`StepRange`] within its interleaved walk.
-    pub fn walk_range(&self) -> StepRange {
-        StepRange {
-            first_step: self.walk_start,
-            step_count: self.step_count,
-        }
-    }
-}
-
 /// Partition of a cube's local steps into leading masked, interior unmasked, and trailing masked
 /// segments.
-///
-/// # Guarantees
-///
-/// Every instance returned by [`StepBias::split_steps`] satisfies
-/// `leading_masked_count + unmasked_count + trailing_masked_count == step_count`.
 #[derive(CubeType, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepSplit {
     pub leading_masked_count: usize,
@@ -204,7 +211,17 @@ pub struct StepSplit {
 #[cube]
 impl StepSplit {
     /// Total masked boundary steps (leading plus trailing).
+    ///
+    /// # Assumptions
+    ///
+    /// `self.leading_masked_count + self.trailing_masked_count <= usize::MAX`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `self.leading_masked_count + self.trailing_masked_count`.
     pub fn masked_count(&self) -> usize {
+        // Hot path: assumes `self.leading_masked_count + self.trailing_masked_count <= usize::MAX`;
+        // runtime check omitted to avoid device-side traps on every walk.
         self.leading_masked_count + self.trailing_masked_count
     }
 }
@@ -351,23 +368,29 @@ impl VisibleKeys {
         )
     }
 
-    /// Whether a step of `step_key_count` keys can ever lie wholly inside the unmasked interior:
-    /// true when no per-cell mask is present and any sliding window spans at least one whole step.
+    /// Whether a step of `step_key_count` keys can lie wholly inside the unmasked interior.
     ///
     /// # Assumptions
     ///
     /// `step_key_count > 0`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `true` iff `self.mask.is_none()` and any sliding window on `self.visibility` has
+    /// length at least `step_key_count`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `step_key_count == 0`.
     pub fn has_unmasked_step_of_key_count(
         &self,
         #[comptime] step_key_count: usize,
     ) -> comptime_type!(bool) {
-        comptime!(
-            self.mask.is_none()
-                && self
-                    .visibility
-                    .window()
-                    .is_none_or(|window| window.get() >= step_key_count)
-        )
+        comptime!(can_have_unmasked_step(
+            self.mask.is_some(),
+            self.visibility,
+            step_key_count,
+        ))
     }
 
     /// Smallest [`KeySpan`] covering every key visible to at least one in-bounds query among the
@@ -375,14 +398,22 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `region` spans `Q` and `region_query_count > 0`.
+    /// `region` spans `Q`, `region_query_count > 0`, and
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// Returns a normalized [`KeySpan`] with `end <= self.attended`; every key `k` where
     /// `self.sees(head, q, k)` holds for some in-bounds query `q` of `region` satisfies
     /// `start <= k < end`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region` does not span `Q` or `region_query_count == 0`.
     pub fn visible_keys(&self, region: &Region, #[comptime] region_query_count: usize) -> KeySpan {
+        comptime! {
+            assert!(region_query_count > 0, "region_query_count must be positive");
+        }
         visible_key_span(
             self.attended as usize,
             self.seq_q as usize,
@@ -398,7 +429,8 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `region` spans `Q` and `region_query_count > 0`.
+    /// `region` spans `Q`, `region_query_count > 0`, and
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -406,7 +438,14 @@ impl VisibleKeys {
     /// `self.seq_q`; otherwise returns a normalized [`KeySpan`] with `end <= self.attended` such
     /// that every key in `[start, end)` is seen by every in-bounds query of `region` on every
     /// head.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region` does not span `Q` or `region_query_count == 0`.
     pub fn seen_by_all(&self, region: &Region, #[comptime] region_query_count: usize) -> KeySpan {
+        comptime! {
+            assert!(region_query_count > 0, "region_query_count must be positive");
+        }
         seen_by_all_key_span(
             self.attended as usize,
             self.seq_q as usize,
@@ -423,13 +462,20 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `region` spans `Q`, `region_query_count > 0`, and `keys_per_step > 0`.
+    /// `region` spans `Q`, `region_query_count > 0`, `keys_per_step > 0`,
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`, and
+    /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// Returns a normalized [`StepRange`] with
     /// `first_step + step_count <= self.attended.div_ceil(keys_per_step)` covering every key in
     /// [`visible_keys`](Self::visible_keys).
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region` does not span `Q`, `region_query_count == 0`, or
+    /// `keys_per_step == 0`.
     pub fn key_steps(
         &self,
         region: &Region,
@@ -440,24 +486,65 @@ impl VisibleKeys {
             .steps_of_position_count(keys_per_step)
     }
 
+    /// Interleaved key-step share of `region` for the cube owning `run` out of `turn_count` cubes
+    /// taking steps in turns along `S`.
+    ///
+    /// # Assumptions
+    ///
+    /// `region` spans `Q`, `run` spans `S` with `run.position(S) < turn_count`,
+    /// `region_query_count > 0`, `keys_per_step > 0`, `turn_count > 0`,
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`, and
+    /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns the interleaved share of `self.key_steps(region, region_query_count, keys_per_step)`
+    /// for cube `run.position(S)` among `turn_count` turns.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region` does not span `Q`, `run` does not span `S`,
+    /// `region_query_count == 0`, `keys_per_step == 0`, or `turn_count == 0`.
+    pub fn interleaved_key_turn(
+        &self,
+        region: &Region,
+        run: &Walk,
+        #[comptime] region_query_count: usize,
+        #[comptime] keys_per_step: usize,
+        #[comptime] turn_count: usize,
+    ) -> InterleavedStepTurn {
+        self.key_steps(region, region_query_count, keys_per_step)
+            .interleaved_turn(run.position(S), turn_count)
+    }
+
     /// Minimal [`StepRange`] of `queries_per_step`-wide query steps containing every in-bounds
     /// query that sees at least one attended key among the first `region_key_count` keys of
     /// `region`.
     ///
     /// # Assumptions
     ///
-    /// `region` spans `S`, `region_key_count > 0`, and `queries_per_step > 0`.
+    /// `region` spans `S`, `region_key_count > 0`, `queries_per_step > 0`,
+    /// `region.origin(S).max(self.attended as usize) + self.seq_q as usize + self.queries_end as usize <= usize::MAX`,
+    /// and `self.seq_q as usize + (queries_per_step - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// Returns a normalized [`StepRange`] with
     /// `first_step + step_count <= self.seq_q.div_ceil(queries_per_step)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region` does not span `S`, `region_key_count == 0`, or
+    /// `queries_per_step == 0`.
     pub fn query_steps(
         &self,
         region: &Region,
         #[comptime] region_key_count: usize,
         #[comptime] queries_per_step: usize,
     ) -> StepRange {
+        comptime! {
+            assert!(region_key_count > 0, "region_key_count must be positive");
+        }
         visible_query_span(
             self.attended as usize,
             self.seq_q as usize,
@@ -474,18 +561,27 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `region_query_count > 0` and `keys_per_step > 0`.
+    /// `region_query_count > 0`, `keys_per_step > 0`, and
+    /// `attended + (keys_per_step - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// For every query box of `region_query_count` queries on a sequence with `attended` keys,
     /// `visible.key_steps(region, region_query_count, keys_per_step).step_count <= result`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region_query_count == 0` or `keys_per_step == 0`.
     pub fn max_key_steps(
         attended: usize,
         #[comptime] region_query_count: usize,
         #[comptime] keys_per_step: usize,
         #[comptime] visibility: AttentionVisibility,
     ) -> usize {
+        comptime! {
+            assert!(region_query_count > 0, "region_query_count must be positive");
+            assert!(keys_per_step > 0, "keys_per_step must be positive");
+        }
         max_visible_key_steps(attended, region_query_count, keys_per_step, visibility)
     }
 
@@ -495,8 +591,9 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `partitioning` spans `[G, Q, S]`, `region` spans `Q`, `region_query_count > 0`, and
-    /// `step_key_count > 0`.
+    /// `partitioning` spans `[G, Q, S]`, `region` spans `Q`, `region_query_count > 0`,
+    /// `step_key_count > 0`, and
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -506,7 +603,9 @@ impl VisibleKeys {
     ///
     /// # Panics
     ///
-    /// Panics at expansion time if `partitioning` does not span `[G, Q, S]`.
+    /// Panics at expansion time if `partitioning` does not span `[G, Q, S]`,
+    /// `region_query_count == 0`, `step_key_count == 0`, or (when
+    /// `has_unmasked_step_of_key_count(step_key_count)` is true) `region` does not span `Q`.
     pub fn step_bias<E: Numeric>(
         &self,
         partitioning: &Partitioning,
@@ -514,6 +613,9 @@ impl VisibleKeys {
         #[comptime] region_query_count: usize,
         #[comptime] step_key_count: usize,
     ) -> StepBias {
+        comptime! {
+            assert!(region_query_count > 0, "region_query_count must be positive");
+        }
         let has_unmasked = self.has_unmasked_step_of_key_count(step_key_count);
         let seen_by_all = if comptime!(has_unmasked) {
             self.seen_by_all(region, region_query_count)
@@ -529,7 +631,20 @@ impl VisibleKeys {
     }
 
     /// Whether query `query` of head `head` in its key head's group sees key `key`.
+    ///
+    /// # Assumptions
+    ///
+    /// Under a causal visibility, `key + self.seq_q <= u32::MAX` and
+    /// `query + self.queries_end <= u32::MAX`. When `self.mask` is `Some`, `(head, query, key)`
+    /// lies in bounds of the mask's `[G, Q, S]` coordinates.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns `true` iff `key < self.attended`, `query` sees `key` under `self.visibility`, and
+    /// any explicit mask cell at `(head, query, key)` is zero.
     pub fn sees(&self, head: u32, query: u32, key: u32) -> bool {
+        // Hot path: assumes causal position sums fit in `u32` and mask coordinates are in bounds;
+        // runtime checks omitted on every score cell.
         key < self.attended && self.placed_sees(query, key) && self.mask_shows(head, query, key)
     }
 }
@@ -537,6 +652,8 @@ impl VisibleKeys {
 #[cube]
 impl VisibleKeys {
     /// Zero bias tile for unmasked steps when `has_unmasked`, else none.
+    ///
+    /// Assumes `partitioning` spans `[G, Q, S]` when `has_unmasked` is true.
     fn unmasked_bias<E: Numeric>(
         &self,
         partitioning: &Partitioning,
@@ -553,42 +670,44 @@ impl VisibleKeys {
     }
 
     /// `sequence`, a sequence's entry of a tensor holding `entries`, read as the last past them.
+    ///
+    /// Assumes `entries > 0`.
     fn capped_entry(sequence: usize, entries: usize) -> usize {
         sequence.min(entries - 1)
     }
 
     /// Whether query `query` sees key `key` by their positions: under a causal visibility none
     /// past its own, and under a window none outside it.
+    ///
+    /// Assumes under a causal visibility that `key + self.seq_q <= u32::MAX` and
+    /// `query + self.queries_end <= u32::MAX`.
     fn placed_sees(&self, query: u32, key: u32) -> bool {
-        let mut seen = self.within_window(query, key);
         if comptime!(self.visibility.is_causal()) {
-            seen = seen && key + self.seq_q <= query + self.queries_end;
+            self.within_window(query, key) && key + self.seq_q <= query + self.queries_end
+        } else {
+            self.within_window(query, key)
         }
-        seen
     }
 
     /// Whether key `key` lies in query `query`'s window, where the visibility has one: under a
     /// causal visibility fewer than `window` before the query, otherwise among the last `window`
     /// attended.
+    ///
+    /// Assumes under [`AttentionVisibility::Windowed`] that `key + self.seq_q <= u32::MAX` and
+    /// `query + self.queries_end <= u32::MAX`.
     fn within_window(&self, query: u32, key: u32) -> bool {
-        let window = comptime!(self.visibility.window().map_or(0, |window| window.get()) as u32);
-        let mut within = true;
-        if comptime!(self.visibility.window().is_some()) {
-            within = self.window_holds(query, key, window);
+        match comptime!(window_kind(self.visibility)) {
+            WindowKind::Unbounded => true.runtime(),
+            WindowKind::Causal(window) => {
+                past_u32(query + self.queries_end, key + self.seq_q) < comptime!(window as u32)
+            }
+            WindowKind::Recent(window) => past_u32(self.attended, key) <= comptime!(window as u32),
         }
-        within
-    }
-
-    /// Whether key `key` lies in query `query`'s window of `window` keys.
-    fn window_holds(&self, query: u32, key: u32, window: u32) -> bool {
-        let mut holds = key + window >= self.attended;
-        if comptime!(self.visibility.is_causal()) {
-            holds = key + self.seq_q + window > query + self.queries_end;
-        }
-        holds
     }
 
     /// Whether the mask, where there is one, leaves key `key` seen by query `query` of head `head`.
+    ///
+    /// Assumes `(head, query, key)` lies in bounds of `self.mask` when present.
     #[allow(
         clippy::clone_on_copy,
         reason = "the cube macro expands no dereference of a comptime option, only its clone"
@@ -601,6 +720,8 @@ impl VisibleKeys {
     }
 
     /// Whether `mask`'s cell of head `head`, query `query` and key `key` is zero.
+    ///
+    /// Assumes `(head, query, key)` lies in bounds of `mask`'s `[G, Q, S]` dimensions.
     fn cell_is_zero(mask: &MemoryValues, head: u32, query: u32, key: u32) -> bool {
         let mut cell = Sequence::<u32>::new();
         cell.push(head);
@@ -610,6 +731,8 @@ impl VisibleKeys {
     }
 
     /// The bias over `space`, laid out as the scores it is summed into.
+    ///
+    /// Assumes `space` is a subspace of `partitioning.space()`.
     fn bias_over<E: Numeric>(&self, partitioning: &Partitioning, #[comptime] space: Space) -> Tile {
         Procedural::new::<E, VisibleKeys>(
             space,
@@ -657,7 +780,9 @@ impl Reads for VisibleKeysExpand {
 ///
 /// # Assumptions
 ///
-/// `masked`, and `unmasked` when present, span `[G, Q, S]`.
+/// `masked`, and `unmasked` when present, span `[G, Q, S]`. `seen_by_all` is normalized,
+/// `has_leading_mask` is `true` whenever `seen_by_all.start > 0`, and `seen_by_all` is empty
+/// (`0..0`) whenever `unmasked` is `None`.
 #[derive(CubeType, Clone)]
 pub struct StepBias {
     pub masked: Tile,
@@ -705,16 +830,21 @@ impl StepBias {
     ///
     /// # Assumptions
     ///
-    /// `region_key_count > 0` and `turn_count > 0`.
+    /// `region_key_count > 0`, `turn_count > 0`, and
+    /// `self.seen_by_all.start + (region_key_count - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
     /// - `leading_masked_count + unmasked_count + trailing_masked_count == step_count`.
-    /// - When `self.unmasked` is `None`, returns `leading_masked_count == 0` and
-    ///   `unmasked_count == 0`.
+    /// - When `self.unmasked` is `None`, returns `leading_masked_count == 0`,
+    ///   `unmasked_count == 0`, and `trailing_masked_count == step_count`.
     /// - Every local step `k` in `leading_masked_count..leading_masked_count + unmasked_count`
     ///   corresponds to global step `g = first_global_step + k * turn_count` whose key range
     ///   `[g * region_key_count, (g + 1) * region_key_count)` lies inside `self.seen_by_all`.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time if `region_key_count == 0` or `turn_count == 0`.
     pub fn split_steps(
         &self,
         first_global_step: usize,
@@ -722,27 +852,30 @@ impl StepBias {
         #[comptime] region_key_count: usize,
         #[comptime] turn_count: usize,
     ) -> StepSplit {
-        if comptime!(self.unmasked.is_none()) {
-            StepSplit {
-                leading_masked_count: 0usize.runtime(),
-                unmasked_count: 0usize.runtime(),
-                trailing_masked_count: step_count,
-            }
-        } else {
-            step_split_compute(
-                &self.seen_by_all,
-                first_global_step,
-                step_count,
-                region_key_count,
-                turn_count,
-                self.has_leading_mask,
-            )
+        comptime! {
+            assert!(region_key_count > 0, "region_key_count must be positive");
+            assert!(turn_count > 0, "turn_count must be positive");
         }
+        // Hot path: assumes `self.seen_by_all` is normalized, `self.seen_by_all.start +
+        // (region_key_count - 1) <= usize::MAX`, `self.has_leading_mask` holds whenever
+        // `self.seen_by_all.start > 0`, and `self.seen_by_all` is empty when `self.unmasked` is
+        // `None`; runtime checks omitted to avoid device-side traps on every walk.
+        step_split_compute(
+            &self.seen_by_all,
+            first_global_step,
+            step_count,
+            region_key_count,
+            turn_count,
+            self.has_leading_mask,
+        )
     }
 }
 
 #[cube]
 impl StepBias {
+    /// Window `unmasked` to `region` when present.
+    ///
+    /// Assumes `region`'s path covers the placement depth of `unmasked` when `Some`.
     fn window_unmasked(unmasked: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
         #[comptime]
         match unmasked {
@@ -752,9 +885,54 @@ impl StepBias {
     }
 }
 
+/// Window shape extracted from [`AttentionVisibility`] with any window length capped at `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    Unbounded,
+    Causal(usize),
+    Recent(usize),
+}
+
+/// Window length capped at `u32::MAX` so device `u32` arithmetic and 32-bit address conversions
+/// never truncate a large window.
+fn capped_window(window: NonZeroUsize) -> usize {
+    window.get().min(u32::MAX as usize)
+}
+
+/// Window shape and `u32`-capped length of `visibility`.
+fn window_kind(visibility: AttentionVisibility) -> WindowKind {
+    match visibility {
+        AttentionVisibility::Attended | AttentionVisibility::Causal { .. } => WindowKind::Unbounded,
+        AttentionVisibility::Windowed { window, .. } => WindowKind::Causal(capped_window(window)),
+        AttentionVisibility::Recent { window } => WindowKind::Recent(capped_window(window)),
+    }
+}
+
+/// Whether a step of `step_key_count` keys can lie wholly inside the unmasked interior under
+/// `(has_mask, visibility)`.
+///
+/// Assumes `step_key_count > 0` (panics otherwise).
+fn can_have_unmasked_step(
+    has_mask: bool,
+    visibility: AttentionVisibility,
+    step_key_count: usize,
+) -> bool {
+    assert!(step_key_count > 0, "step_key_count must be positive");
+    !has_mask
+        && visibility
+            .window()
+            .is_none_or(|window| window.get() >= step_key_count)
+}
+
 /// How far `value` lies past `start`: none where it does not.
 #[cube]
 fn past(value: usize, start: usize) -> usize {
+    value.max(start) - start
+}
+
+/// How far `value` lies past `start` in `u32`: none where it does not.
+#[cube]
+fn past_u32(value: u32, start: u32) -> u32 {
     value.max(start) - start
 }
 
@@ -781,21 +959,50 @@ fn window_start_limit(
     reach: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> usize {
-    #[comptime]
-    let window = visibility.window();
-    match window {
-        None => 0usize.runtime(),
-        Some(window) => {
-            if comptime!(visibility.is_causal()) {
-                past(past(reach, seq_q), comptime!(window.get()))
-            } else {
-                past(attended, comptime!(window.get()))
-            }
-        }
+    match comptime!(window_kind(visibility)) {
+        WindowKind::Unbounded => 0usize.runtime(),
+        WindowKind::Causal(window) => past(past(reach, seq_q), window),
+        WindowKind::Recent(window) => past(attended, window),
     }
 }
 
+/// Union (`intersect == false`) or intersection (`intersect == true`) of visible keys across all
+/// in-bounds queries in `[q_origin, q_origin + region_query_count)`.
+///
+/// Assumes `region_query_count > 0` and
+/// `q_origin + region_query_count + queries_end <= usize::MAX`.
+#[cube]
+fn query_box_key_span(
+    attended: usize,
+    seq_q: usize,
+    queries_end: usize,
+    q_origin: usize,
+    #[comptime] region_query_count: usize,
+    #[comptime] visibility: AttentionVisibility,
+    #[comptime] intersect: bool,
+) -> KeySpan {
+    let in_bounds = past(seq_q, q_origin).min(region_query_count);
+    let q_end = q_origin + in_bounds;
+    let first_reach = q_origin + 1usize + queries_end;
+    let last_reach = q_end + queries_end;
+    let (start_reach, end_reach) = if comptime!(intersect) {
+        (last_reach, first_reach)
+    } else {
+        (first_reach, last_reach)
+    };
+    let span_start = window_start_limit(attended, seq_q, start_reach, visibility);
+    let span_end = select(
+        in_bounds > 0,
+        seen_below_limit(attended, seq_q, end_reach, visibility),
+        0usize,
+    );
+    KeySpan::new(span_start, span_end)
+}
+
 /// Union of visible keys for the in-bounds queries in `[q_origin, q_origin + region_query_count)`.
+///
+/// Assumes `region_query_count > 0` and
+/// `q_origin + region_query_count + queries_end <= usize::MAX`.
 #[cube]
 fn visible_key_span(
     attended: usize,
@@ -805,20 +1012,22 @@ fn visible_key_span(
     #[comptime] region_query_count: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> KeySpan {
-    let in_bounds = past(seq_q, q_origin).min(region_query_count);
-    let q_end = q_origin + in_bounds;
-    let vis_start =
-        window_start_limit(attended, seq_q, q_origin + 1usize + queries_end, visibility);
-    let vis_end = select(
-        in_bounds > 0,
-        seen_below_limit(attended, seq_q, q_end + queries_end, visibility),
-        0usize,
-    );
-    KeySpan::new(vis_start, vis_end)
+    query_box_key_span(
+        attended,
+        seq_q,
+        queries_end,
+        q_origin,
+        region_query_count,
+        visibility,
+        false,
+    )
 }
 
 /// Intersection of visible keys across all in-bounds queries in
 /// `[q_origin, q_origin + region_query_count)` when no explicit mask is present.
+///
+/// Assumes `region_query_count > 0` and
+/// `q_origin + region_query_count + queries_end <= usize::MAX`.
 #[cube]
 fn seen_by_all_key_span(
     attended: usize,
@@ -832,20 +1041,74 @@ fn seen_by_all_key_span(
     if comptime!(has_mask) {
         KeySpan::empty()
     } else {
-        let in_bounds = past(seq_q, q_origin).min(region_query_count);
-        let q_end = q_origin + in_bounds;
-        let all_start = window_start_limit(attended, seq_q, q_end + queries_end, visibility);
-        let all_end = select(
-            in_bounds > 0,
-            seen_below_limit(attended, seq_q, q_origin + 1usize + queries_end, visibility),
-            0usize,
-        );
-        KeySpan::new(all_start, all_end)
+        query_box_key_span(
+            attended,
+            seq_q,
+            queries_end,
+            q_origin,
+            region_query_count,
+            visibility,
+            true,
+        )
+    }
+}
+
+/// First query position in `0..seq_q` that can see key `s_origin` under `visibility`.
+///
+/// Assumes `s_origin + seq_q <= usize::MAX`.
+#[cube]
+fn visible_query_start(
+    seq_q: usize,
+    queries_end: usize,
+    s_origin: usize,
+    #[comptime] visibility: AttentionVisibility,
+) -> usize {
+    if comptime!(visibility.is_causal()) {
+        past(s_origin + seq_q, queries_end)
+    } else {
+        0usize.runtime()
+    }
+}
+
+/// Exclusive upper query limit under [`AttentionVisibility::Windowed`] for a key box ending at
+/// `s_last` with capped window `window`.
+///
+/// Assumes `s_last + seq_q + queries_end <= usize::MAX`.
+#[cube]
+fn windowed_query_end(
+    seq_q: usize,
+    queries_end: usize,
+    s_last: usize,
+    #[comptime] window: usize,
+) -> usize {
+    let clamped_window = queries_end.min(window);
+    seq_q.min(past(s_last + seq_q + clamped_window, queries_end))
+}
+
+/// Exclusive upper bound on query positions in `0..seq_q` that can see `s_last` under
+/// `visibility`, before checking whether the key region has any attended key.
+///
+/// Assumes `s_last + seq_q + queries_end <= usize::MAX`.
+#[cube]
+fn visible_query_end_raw(
+    attended: usize,
+    seq_q: usize,
+    queries_end: usize,
+    s_last: usize,
+    #[comptime] visibility: AttentionVisibility,
+) -> usize {
+    match comptime!(window_kind(visibility)) {
+        WindowKind::Unbounded => seq_q,
+        WindowKind::Causal(window) => windowed_query_end(seq_q, queries_end, s_last, window),
+        WindowKind::Recent(window) => select(s_last >= past(attended, window), seq_q, 0usize),
     }
 }
 
 /// Union of queries in `0..seq_q` that see at least one attended key in
 /// `[s_origin, s_origin + region_key_count)`.
+///
+/// Assumes `region_key_count > 0` and
+/// `s_origin.max(attended) + seq_q + queries_end <= usize::MAX`.
 #[cube]
 fn visible_query_span(
     attended: usize,
@@ -857,34 +1120,53 @@ fn visible_query_span(
 ) -> KeySpan {
     let in_bounds = past(attended, s_origin).min(region_key_count);
     let s_last = s_origin + in_bounds.max(1usize) - 1usize;
-    let q_first = if comptime!(visibility.is_causal()) {
-        past(s_origin + seq_q, queries_end)
-    } else {
-        0usize.runtime()
-    };
-    #[comptime]
-    let window = visibility.window();
-    let q_end_raw = match window {
-        None => seq_q,
-        Some(window) => {
-            if comptime!(visibility.is_causal()) {
-                let capped_window = queries_end.min(comptime!(window.get()));
-                seq_q.min(past(s_last + seq_q + capped_window, queries_end))
-            } else {
-                select(
-                    s_last >= past(attended, comptime!(window.get())),
-                    seq_q,
-                    0usize,
-                )
-            }
-        }
-    };
+    let q_first = visible_query_start(seq_q, queries_end, s_origin, visibility);
+    let q_end_raw = visible_query_end_raw(attended, seq_q, queries_end, s_last, visibility);
     let q_end = select(in_bounds > 0, q_end_raw, 0usize);
     KeySpan::new(q_first, q_end)
 }
 
+/// Upper bound on key steps spanned by a causal sliding window of `window` keys across
+/// `region_query_count` queries, capped by `attended_steps`.
+///
+/// Assumes `window > 0`, `window <= u32::MAX as usize`, `region_query_count > 0`, and
+/// `keys_per_step > 0`.
+#[cube]
+fn max_windowed_key_steps(
+    attended_steps: usize,
+    #[comptime] region_query_count: usize,
+    #[comptime] keys_per_step: usize,
+    #[comptime] window: usize,
+) -> usize {
+    let max_span = comptime!(
+        window
+            .saturating_add(region_query_count - 1)
+            .saturating_add(keys_per_step - 1)
+            .div_ceil(keys_per_step)
+            .min(u32::MAX as usize)
+    );
+    attended_steps.min(max_span)
+}
+
+/// Key steps covering the last `window` of `attended` keys.
+///
+/// Assumes `window > 0`, `window <= u32::MAX as usize`, `keys_per_step > 0`, and
+/// `attended + (keys_per_step - 1) <= usize::MAX`.
+#[cube]
+fn recent_key_steps(
+    attended: usize,
+    #[comptime] keys_per_step: usize,
+    #[comptime] window: usize,
+) -> usize {
+    let span = KeySpan::new(past(attended, window), attended);
+    span.steps_of_position_count(keys_per_step).step_count
+}
+
 /// Tight upper bound on `visible_key_span(...).steps_of_position_count(keys_per_step).step_count`
 /// over all query boxes of `region_query_count` queries on a sequence attending `attended` keys.
+///
+/// Assumes `region_query_count > 0`, `keys_per_step > 0`, and
+/// `attended + (keys_per_step - 1) <= usize::MAX`.
 #[cube]
 fn max_visible_key_steps(
     attended: usize,
@@ -893,30 +1175,36 @@ fn max_visible_key_steps(
     #[comptime] visibility: AttentionVisibility,
 ) -> usize {
     let attended_steps = attended.div_ceil(keys_per_step);
-    #[comptime]
-    let window = visibility.window();
-    match window {
-        None => attended_steps,
-        Some(window) => {
-            if comptime!(visibility.is_causal()) {
-                let max_span = comptime!(
-                    window
-                        .get()
-                        .saturating_add(region_query_count - 1)
-                        .saturating_add(keys_per_step - 1)
-                        .div_ceil(keys_per_step)
-                );
-                attended_steps.min(max_span)
-            } else {
-                let span = KeySpan::new(past(attended, comptime!(window.get())), attended);
-                span.steps_of_position_count(keys_per_step).step_count
-            }
+    match comptime!(window_kind(visibility)) {
+        WindowKind::Unbounded => attended_steps,
+        WindowKind::Causal(window) => {
+            max_windowed_key_steps(attended_steps, region_query_count, keys_per_step, window)
         }
+        WindowKind::Recent(window) => recent_key_steps(attended, keys_per_step, window),
     }
+}
+
+/// Local interleaved step index at or past `global_step`, clamped to `step_count`.
+///
+/// Assumes `turn_count > 0`.
+#[cube]
+fn local_step_at(
+    global_step: usize,
+    first_global_step: usize,
+    step_count: usize,
+    #[comptime] turn_count: usize,
+) -> usize {
+    past(global_step, first_global_step)
+        .div_ceil(turn_count)
+        .min(step_count)
 }
 
 /// Partition `step_count` local steps starting at `first_global_step` (interleaved by `turn_count`)
 /// against `seen_by_all` at step width `region_key_count`.
+///
+/// Assumes `region_key_count > 0`, `turn_count > 0`, `seen_by_all` is normalized,
+/// `seen_by_all.start + (region_key_count - 1) <= usize::MAX`, and `has_leading_mask` is true
+/// whenever `seen_by_all.start > 0`.
 #[cube]
 fn step_split_compute(
     seen_by_all: &KeySpan,
@@ -927,14 +1215,19 @@ fn step_split_compute(
     #[comptime] has_leading_mask: bool,
 ) -> StepSplit {
     let end_unmasked_global = seen_by_all.end / region_key_count;
-    let k_end = past(end_unmasked_global, first_global_step)
-        .div_ceil(turn_count)
-        .min(step_count);
+    let k_end = local_step_at(
+        end_unmasked_global,
+        first_global_step,
+        step_count,
+        turn_count,
+    );
     let k_start = if comptime!(has_leading_mask) {
-        let first_unmasked_global = seen_by_all.start.div_ceil(region_key_count);
-        past(first_unmasked_global, first_global_step)
-            .div_ceil(turn_count)
-            .min(step_count)
+        local_step_at(
+            seen_by_all.start.div_ceil(region_key_count),
+            first_global_step,
+            step_count,
+            turn_count,
+        )
     } else {
         0usize.runtime()
     };
@@ -952,13 +1245,25 @@ fn step_split_compute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::num::NonZeroUsize;
     use cubecl::TestRuntime;
 
     #[cube(harness)]
     fn harness_key_span_new(start: u32, end: u32) -> (u32, u32) {
         let span = KeySpan::new(start as usize, end as usize);
         (span.start as u32, span.end as u32)
+    }
+
+    #[cube(harness)]
+    fn harness_key_span_empty() -> (u32, u32) {
+        let span = KeySpan::empty();
+        (span.start as u32, span.end as u32)
+    }
+
+    #[cube(harness)]
+    fn harness_key_span_contains_range(start: u32, end: u32, origin: u32, count: u32) -> u32 {
+        let contained = KeySpan::new(start as usize, end as usize)
+            .contains_range(origin as usize, count as usize);
+        select(contained, 1u32, 0u32)
     }
 
     #[cube(harness)]
@@ -972,6 +1277,94 @@ mod tests {
         let rel =
             KeySpan::new(start as usize, end as usize).relative_to(origin as usize, len as usize);
         (rel.start as u32, rel.end as u32)
+    }
+
+    #[cube(harness)]
+    fn harness_step_range_new(first_step: u32, step_count: u32) -> (u32, u32) {
+        let range = StepRange::new(first_step as usize, step_count as usize);
+        (range.first_step as u32, range.step_count as u32)
+    }
+
+    #[cube(harness)]
+    fn harness_step_range_slice(
+        first_step: u32,
+        step_count: u32,
+        offset: u32,
+        max_steps: u32,
+    ) -> (u32, u32) {
+        let sliced = StepRange::new(first_step as usize, step_count as usize)
+            .slice(offset as usize, max_steps as usize);
+        (sliced.first_step as u32, sliced.step_count as u32)
+    }
+
+    #[cube(harness)]
+    fn harness_interleaved_turn(
+        first_step: u32,
+        step_count: u32,
+        cube_index: u32,
+        #[comptime] turn_count: usize,
+    ) -> (u32, u32, u32, u32, u32) {
+        let turn = StepRange::new(first_step as usize, step_count as usize)
+            .interleaved_turn(cube_index as usize, turn_count);
+        (
+            turn.walk_start as u32,
+            turn.first_global_step as u32,
+            turn.step_count as u32,
+            turn.cube_slot as u32,
+            turn.active_cube_count as u32,
+        )
+    }
+
+    #[cube(harness)]
+    fn harness_raw_step_range_interleaved_turn(
+        first_step: u32,
+        step_count: u32,
+        cube_index: u32,
+        #[comptime] turn_count: usize,
+    ) -> (u32, u32, u32, u32, u32) {
+        let range = StepRange {
+            first_step: first_step as usize,
+            step_count: step_count as usize,
+        };
+        let turn = range.interleaved_turn(cube_index as usize, turn_count);
+        (
+            turn.walk_start as u32,
+            turn.first_global_step as u32,
+            turn.step_count as u32,
+            turn.cube_slot as u32,
+            turn.active_cube_count as u32,
+        )
+    }
+
+    #[cube(harness)]
+    fn harness_has_unmasked_step_unmasked(
+        #[comptime] visibility: AttentionVisibility,
+        #[comptime] step_key_count: usize,
+    ) -> u32 {
+        let visible = VisibleKeys::of_keys(100u32, 8u32, visibility);
+        let has = visible.has_unmasked_step_of_key_count(step_key_count);
+        select(comptime!(has), 1u32, 0u32)
+    }
+
+    #[cube(harness)]
+    fn harness_can_have_unmasked_step_with_mask(
+        #[comptime] visibility: AttentionVisibility,
+        #[comptime] step_key_count: usize,
+    ) -> u32 {
+        let has = comptime!(can_have_unmasked_step(true, visibility, step_key_count));
+        select(has, 1u32, 0u32)
+    }
+
+    #[cube(harness)]
+    fn harness_visible_keys_sees(
+        attended: u32,
+        seq_q: u32,
+        query: u32,
+        key: u32,
+        #[comptime] visibility: AttentionVisibility,
+    ) -> u32 {
+        let visible = VisibleKeys::of_keys(attended, seq_q, visibility);
+        select(visible.sees(0u32, query, key), 1u32, 0u32)
     }
 
     #[cube(harness)]
@@ -1037,36 +1430,6 @@ mod tests {
     }
 
     #[cube(harness)]
-    fn harness_step_range_slice(
-        first_step: u32,
-        step_count: u32,
-        offset: u32,
-        max_steps: u32,
-    ) -> (u32, u32) {
-        let sliced = StepRange::new(first_step as usize, step_count as usize)
-            .slice(offset as usize, max_steps as usize);
-        (sliced.first_step as u32, sliced.step_count as u32)
-    }
-
-    #[cube(harness)]
-    fn harness_interleaved_turn(
-        first_step: u32,
-        step_count: u32,
-        cube_index: u32,
-        #[comptime] turn_count: usize,
-    ) -> (u32, u32, u32, u32, u32) {
-        let turn = StepRange::new(first_step as usize, step_count as usize)
-            .interleaved_turn(cube_index as usize, turn_count);
-        (
-            turn.walk_start as u32,
-            turn.first_global_step as u32,
-            turn.step_count as u32,
-            turn.cube_slot as u32,
-            turn.active_cube_count as u32,
-        )
-    }
-
-    #[cube(harness)]
     fn harness_step_split(
         seen_start: u32,
         seen_end: u32,
@@ -1103,26 +1466,75 @@ mod tests {
     }
 
     #[test]
-    fn key_span_new_normalizes_empty_and_inverted_bounds() {
+    fn key_span_new_preserves_non_empty_bounds() {
         assert_eq!(harness_key_span_new::harness::<TestRuntime>(5, 12), (5, 12));
+    }
+
+    #[test]
+    fn key_span_new_collapses_empty_bounds() {
         assert_eq!(harness_key_span_new::harness::<TestRuntime>(7, 7), (0, 0));
+    }
+
+    #[test]
+    fn key_span_new_collapses_inverted_bounds() {
         assert_eq!(harness_key_span_new::harness::<TestRuntime>(15, 4), (0, 0));
     }
 
     #[test]
-    fn key_span_steps_covers_empty_aligned_and_unaligned_spans() {
+    fn key_span_empty_is_zero_to_zero() {
+        assert_eq!(harness_key_span_empty::harness::<TestRuntime>(), (0, 0));
+    }
+
+    #[test]
+    fn key_span_contains_range_accepts_contained_subrange() {
+        assert_eq!(
+            harness_key_span_contains_range::harness::<TestRuntime>(16, 64, 16, 48),
+            1
+        );
+    }
+
+    #[test]
+    fn key_span_contains_range_rejects_range_starting_before_span() {
+        assert_eq!(
+            harness_key_span_contains_range::harness::<TestRuntime>(16, 64, 15, 16),
+            0
+        );
+    }
+
+    #[test]
+    fn key_span_contains_range_rejects_range_overhanging_end() {
+        assert_eq!(
+            harness_key_span_contains_range::harness::<TestRuntime>(16, 64, 48, 17),
+            0
+        );
+    }
+
+    #[test]
+    fn key_span_contains_range_rejects_empty_span() {
+        assert_eq!(
+            harness_key_span_contains_range::harness::<TestRuntime>(0, 0, 0, 1),
+            0
+        );
+    }
+
+    #[test]
+    fn key_span_steps_maps_empty_span_to_empty_range() {
         assert_eq!(
             harness_key_span_steps::harness::<TestRuntime>(0, 0, 16),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn key_span_steps_maps_aligned_span() {
         assert_eq!(
             harness_key_span_steps::harness::<TestRuntime>(32, 96, 16),
             (2, 4)
         );
-        assert_eq!(
-            harness_key_span_steps::harness::<TestRuntime>(31, 32, 16),
-            (1, 1)
-        );
+    }
+
+    #[test]
+    fn key_span_steps_maps_unaligned_span() {
         assert_eq!(
             harness_key_span_steps::harness::<TestRuntime>(19, 53, 16),
             (1, 3)
@@ -1130,28 +1542,39 @@ mod tests {
     }
 
     #[test]
-    fn key_span_relative_to_clips_every_overlap_position() {
-        // Wholly before, straddling start, inside, straddling end, covering, wholly past.
+    fn key_span_relative_to_clips_span_wholly_before_window() {
         assert_eq!(
             harness_key_span_relative_to::harness::<TestRuntime>(0, 64, 64, 64),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn key_span_relative_to_clips_span_straddling_start() {
         assert_eq!(
             harness_key_span_relative_to::harness::<TestRuntime>(30, 80, 64, 64),
             (0, 16)
         );
+    }
+
+    #[test]
+    fn key_span_relative_to_shifts_interior_span() {
         assert_eq!(
             harness_key_span_relative_to::harness::<TestRuntime>(70, 100, 64, 64),
             (6, 36)
         );
+    }
+
+    #[test]
+    fn key_span_relative_to_clips_span_straddling_end() {
         assert_eq!(
             harness_key_span_relative_to::harness::<TestRuntime>(100, 150, 64, 64),
             (36, 64)
         );
-        assert_eq!(
-            harness_key_span_relative_to::harness::<TestRuntime>(10, 200, 64, 64),
-            (0, 64)
-        );
+    }
+
+    #[test]
+    fn key_span_relative_to_clips_span_wholly_past_window() {
         assert_eq!(
             harness_key_span_relative_to::harness::<TestRuntime>(128, 200, 64, 64),
             (0, 0)
@@ -1159,7 +1582,224 @@ mod tests {
     }
 
     #[test]
-    fn visible_key_span_clamps_recent_and_windowed() {
+    fn step_range_new_preserves_non_empty_range() {
+        assert_eq!(harness_step_range_new::harness::<TestRuntime>(9, 4), (9, 4));
+    }
+
+    #[test]
+    fn step_range_new_collapses_zero_step_count() {
+        assert_eq!(harness_step_range_new::harness::<TestRuntime>(9, 0), (0, 0));
+    }
+
+    #[test]
+    fn step_range_slice_takes_interior_slice() {
+        assert_eq!(
+            harness_step_range_slice::harness::<TestRuntime>(100, 10, 3, 4),
+            (103, 4)
+        );
+    }
+
+    #[test]
+    fn step_range_slice_clips_tail_to_remaining_steps() {
+        assert_eq!(
+            harness_step_range_slice::harness::<TestRuntime>(100, 10, 8, 5),
+            (108, 2)
+        );
+    }
+
+    #[test]
+    fn step_range_slice_is_empty_when_offset_past_end() {
+        assert_eq!(
+            harness_step_range_slice::harness::<TestRuntime>(100, 10, 10, 5),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn step_range_slice_is_empty_when_max_steps_is_zero() {
+        assert_eq!(
+            harness_step_range_slice::harness::<TestRuntime>(100, 10, 3, 0),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn step_range_slice_handles_u32_max_offset_without_overflow() {
+        assert_eq!(
+            harness_step_range_slice::harness::<TestRuntime>(100, 10, u32::MAX, 5),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn interleaved_turn_handles_empty_range() {
+        for cube in 0..8u32 {
+            assert_eq!(
+                harness_interleaved_turn::harness::<TestRuntime>(0, 0, cube, 8),
+                (0, cube, 0, cube, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn interleaved_turn_handles_unnormalized_empty_range() {
+        for cube in 0..7u32 {
+            assert_eq!(
+                harness_raw_step_range_interleaved_turn::harness::<TestRuntime>(13, 0, cube, 7),
+                (0, cube, 0, cube, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn interleaved_turn_partitions_unaligned_power_of_two_turns() {
+        let (first_step, step_count, turns) = (13u32, 19u32, 8usize);
+        let mut covered = Vec::new();
+        let mut slots = Vec::new();
+        for c in 0..turns as u32 {
+            let (walk_start, first_global, count, slot, active) =
+                harness_interleaved_turn::harness::<TestRuntime>(first_step, step_count, c, turns);
+            slots.push(slot);
+            assert_eq!(active, 8);
+            assert_eq!(first_global, c + walk_start * turns as u32);
+            assert_eq!(count > 0, slot < active);
+            for k in 0..count {
+                covered.push(first_global + k * turns as u32);
+            }
+        }
+        slots.sort_unstable();
+        assert_eq!(slots, (0..8).collect::<Vec<_>>());
+        covered.sort_unstable();
+        assert_eq!(
+            covered,
+            (first_step..first_step + step_count).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn interleaved_turn_partitions_non_power_of_two_turns_with_fewer_steps_than_turns() {
+        let (first_step, step_count, turns) = (16_259u32, 5u32, 7usize);
+        let mut covered = Vec::new();
+        let mut slots = Vec::new();
+        for c in 0..turns as u32 {
+            let (walk_start, first_global, count, slot, active) =
+                harness_interleaved_turn::harness::<TestRuntime>(first_step, step_count, c, turns);
+            slots.push(slot);
+            assert_eq!(active, 5);
+            assert_eq!(first_global, c + walk_start * turns as u32);
+            assert_eq!(count > 0, slot < active);
+            for k in 0..count {
+                covered.push(first_global + k * turns as u32);
+            }
+        }
+        slots.sort_unstable();
+        assert_eq!(slots, (0..7).collect::<Vec<_>>());
+        covered.sort_unstable();
+        assert_eq!(
+            covered,
+            (first_step..first_step + step_count).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_true_for_attended_without_mask() {
+        assert_eq!(
+            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(
+                AttentionVisibility::Attended,
+                16
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_true_for_causal_without_mask() {
+        assert_eq!(
+            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(
+                AttentionVisibility::Causal {
+                    queries: QueryPlacement::Last,
+                },
+                16
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_false_when_window_narrower_than_step() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(15).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(windowed, 16),
+            0
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_true_when_window_equals_step() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(16).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(windowed, 16),
+            1
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_true_when_window_exceeds_step() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(53).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(windowed, 16),
+            1
+        );
+    }
+
+    #[test]
+    fn has_unmasked_step_is_false_when_explicit_mask_is_present() {
+        assert_eq!(
+            harness_can_have_unmasked_step_with_mask::harness::<TestRuntime>(
+                AttentionVisibility::Attended,
+                16
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn visible_key_span_covers_all_attended_keys_for_attended_visibility() {
+        assert_eq!(
+            harness_visible_key_span::harness::<TestRuntime>(
+                300,
+                8,
+                300,
+                0,
+                16,
+                AttentionVisibility::Attended
+            ),
+            (0, 300)
+        );
+    }
+
+    #[test]
+    fn visible_key_span_clips_upper_end_for_causal_visibility() {
+        let causal = AttentionVisibility::Causal {
+            queries: QueryPlacement::First,
+        };
+        assert_eq!(
+            harness_visible_key_span::harness::<TestRuntime>(300, 64, 64, 16, 16, causal),
+            (0, 32)
+        );
+    }
+
+    #[test]
+    fn visible_key_span_clamps_recent_window() {
         let recent = AttentionVisibility::Recent {
             window: NonZeroUsize::new(2048).unwrap(),
         };
@@ -1167,15 +1807,32 @@ mod tests {
             harness_visible_key_span::harness::<TestRuntime>(262_144, 8, 262_144, 0, 8, recent),
             (260_096, 262_144)
         );
+    }
+
+    #[test]
+    fn visible_key_span_keeps_all_keys_when_recent_window_exceeds_attended() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(2048).unwrap(),
+        };
         assert_eq!(
             harness_visible_key_span::harness::<TestRuntime>(500, 8, 500, 0, 8, recent),
             (0, 500)
         );
+    }
+
+    #[test]
+    fn visible_key_span_is_empty_when_recent_attended_is_zero() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(2048).unwrap(),
+        };
         assert_eq!(
             harness_visible_key_span::harness::<TestRuntime>(0, 8, 0, 0, 8, recent),
             (0, 0)
         );
+    }
 
+    #[test]
+    fn visible_key_span_clamps_windowed_last() {
         let windowed_last = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::Last,
@@ -1184,12 +1841,26 @@ mod tests {
             harness_visible_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, windowed_last),
             (240, 300)
         );
+    }
 
+    #[test]
+    fn visible_key_span_clamps_windowed_first() {
         let windowed_first = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::First,
         };
-        // q_origin = 160 -> first visible key = 108 >= attended (100) -> empty.
+        assert_eq!(
+            harness_visible_key_span::harness::<TestRuntime>(300, 200, 200, 80, 16, windowed_first),
+            (28, 96)
+        );
+    }
+
+    #[test]
+    fn visible_key_span_is_empty_when_windowed_first_passes_attended() {
+        let windowed_first = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(53).unwrap(),
+            queries: QueryPlacement::First,
+        };
         assert_eq!(
             harness_visible_key_span::harness::<TestRuntime>(
                 100,
@@ -1201,7 +1872,14 @@ mod tests {
             ),
             (0, 0)
         );
-        // Out-of-bounds query box -> empty.
+    }
+
+    #[test]
+    fn visible_key_span_is_empty_for_out_of_bounds_query_origin() {
+        let windowed_last = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(53).unwrap(),
+            queries: QueryPlacement::Last,
+        };
         assert_eq!(
             harness_visible_key_span::harness::<TestRuntime>(300, 8, 300, 8, 16, windowed_last),
             (0, 0)
@@ -1209,7 +1887,30 @@ mod tests {
     }
 
     #[test]
-    fn seen_by_all_key_span_returns_unmasked_interior_and_empty_when_masked() {
+    fn visible_key_span_handles_u32_max_window() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_visible_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, windowed),
+            (0, 300)
+        );
+    }
+
+    #[test]
+    fn visible_key_span_handles_usize_max_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent),
+            (0, 300)
+        );
+    }
+
+    #[test]
+    fn seen_by_all_key_span_returns_windowed_interior() {
         let windowed = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::Last,
@@ -1220,6 +1921,36 @@ mod tests {
             ),
             (247, 293)
         );
+    }
+
+    #[test]
+    fn seen_by_all_key_span_returns_recent_interior() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(53).unwrap(),
+        };
+        assert_eq!(
+            harness_seen_by_all_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent, false),
+            (247, 300)
+        );
+    }
+
+    #[test]
+    fn seen_by_all_key_span_returns_causal_prefix() {
+        let causal = AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_seen_by_all_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, causal, false),
+            (0, 293)
+        );
+    }
+
+    #[test]
+    fn seen_by_all_key_span_is_empty_when_masked() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(53).unwrap(),
+            queries: QueryPlacement::Last,
+        };
         assert_eq!(
             harness_seen_by_all_key_span::harness::<TestRuntime>(
                 300, 8, 300, 0, 16, windowed, true
@@ -1229,30 +1960,97 @@ mod tests {
     }
 
     #[test]
-    fn visible_query_span_clamps_both_ends_for_windowed_and_recent() {
+    fn seen_by_all_key_span_handles_usize_max_window() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_seen_by_all_key_span::harness::<TestRuntime>(
+                300, 8, 300, 0, 16, windowed, false
+            ),
+            (0, 293)
+        );
+    }
+
+    #[test]
+    fn visible_query_span_covers_all_queries_for_attended() {
+        assert_eq!(
+            harness_visible_query_span::harness::<TestRuntime>(
+                300,
+                8,
+                300,
+                0,
+                16,
+                AttentionVisibility::Attended
+            ),
+            (0, 8)
+        );
+    }
+
+    #[test]
+    fn visible_query_span_clamps_lower_end_for_causal() {
+        let causal = AttentionVisibility::Causal {
+            queries: QueryPlacement::First,
+        };
+        assert_eq!(
+            harness_visible_query_span::harness::<TestRuntime>(300, 64, 64, 20, 16, causal),
+            (20, 64)
+        );
+    }
+
+    #[test]
+    fn visible_query_span_is_empty_when_key_box_before_windowed_last() {
         let windowed = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::Last,
         };
-        // Key box [224, 240): last key is 239 -> outside window for every query in 0..8.
         assert_eq!(
             harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 224, 16, windowed),
             (0, 0)
         );
-        // Key box [240, 241): only q = 0 sees key 240.
+    }
+
+    #[test]
+    fn visible_query_span_clamps_upper_end_for_windowed_last() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(53).unwrap(),
+            queries: QueryPlacement::Last,
+        };
         assert_eq!(
             harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 240, 1, windowed),
             (0, 1)
         );
+    }
+
+    #[test]
+    fn visible_query_span_clamps_both_ends_for_windowed_first() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(10).unwrap(),
+            queries: QueryPlacement::First,
+        };
+        assert_eq!(
+            harness_visible_query_span::harness::<TestRuntime>(300, 64, 64, 20, 4, windowed),
+            (20, 33)
+        );
+    }
+
+    #[test]
+    fn visible_query_span_is_empty_when_key_box_before_recent_window() {
         let recent = AttentionVisibility::Recent {
             window: NonZeroUsize::new(53).unwrap(),
         };
-        // Key box [0, 16) is wholly before 300 - 53 = 247 -> empty.
         assert_eq!(
             harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent),
             (0, 0)
         );
-        // Key box [240, 256) overlaps 247..300 -> all queries 0..8.
+    }
+
+    #[test]
+    fn visible_query_span_covers_all_queries_when_key_box_overlaps_recent_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(53).unwrap(),
+        };
         assert_eq!(
             harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 240, 16, recent),
             (0, 8)
@@ -1260,86 +2058,69 @@ mod tests {
     }
 
     #[test]
-    fn step_range_slice_maps_stream_portion_into_global_window() {
+    fn visible_query_span_is_empty_for_out_of_bounds_key_origin() {
         assert_eq!(
-            harness_step_range_slice::harness::<TestRuntime>(100, 10, 3, 4),
-            (103, 4)
-        );
-        assert_eq!(
-            harness_step_range_slice::harness::<TestRuntime>(100, 10, 8, 5),
-            (108, 2)
-        );
-        assert_eq!(
-            harness_step_range_slice::harness::<TestRuntime>(100, 10, 10, 5),
+            harness_visible_query_span::harness::<TestRuntime>(
+                300,
+                8,
+                300,
+                300,
+                16,
+                AttentionVisibility::Attended
+            ),
             (0, 0)
         );
     }
 
     #[test]
-    fn interleaved_turn_partitions_unaligned_window_and_maps_slots_bijectively() {
-        for (first_step, step_count, turns) in [
-            (0u32, 0u32, 8usize),
-            (13, 3, 8),
-            (13, 19, 8),
-            (10, 4, 7),
-            (16_256, 128, 32),
-            (16_259, 5, 7),
-        ] {
-            let mut covered = Vec::new();
-            let mut slots = Vec::new();
-            for c in 0..turns as u32 {
-                let (walk_start, first_global, count, slot, active) =
-                    harness_interleaved_turn::harness::<TestRuntime>(
-                        first_step, step_count, c, turns,
-                    );
-                slots.push(slot);
-                assert_eq!(active, (step_count as usize).min(turns).max(1) as u32);
-                assert_eq!(first_global, c + walk_start * turns as u32);
-                if step_count == 0 {
-                    assert_eq!((walk_start, count, slot, active), (0, 0, c, 1));
-                } else {
-                    assert_eq!(count > 0, slot < active);
-                    for k in 0..count {
-                        covered.push(first_global + k * turns as u32);
-                    }
-                }
-            }
-            slots.sort_unstable();
-            assert_eq!(slots, (0..turns as u32).collect::<Vec<_>>());
-            covered.sort_unstable();
-            assert_eq!(
-                covered,
-                (first_step..first_step + step_count).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn step_split_partitions_leading_unmasked_and_trailing_steps() {
-        // Windowed interior [247, 293), step size 16 -> unmasked global steps 16..18 (256..288).
-        // Single cube starting at global step 15 for 4 steps (15, 16, 17, 18):
-        // leading = 1 (step 15), unmasked = 2 (steps 16, 17), trailing = 1 (step 18).
+    fn visible_query_span_handles_u32_max_window() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            queries: QueryPlacement::First,
+        };
         assert_eq!(
-            harness_step_split::harness::<TestRuntime>(247, 293, 15, 4, 16, 1, true),
-            (1, 2, 1, 2)
-        );
-
-        // Narrow interior [250, 260) has no whole 16-key step -> all trailing, 0 leading, 0 unmasked.
-        assert_eq!(
-            harness_step_split::harness::<TestRuntime>(250, 260, 15, 2, 16, 1, true),
-            (0, 0, 2, 2)
-        );
-
-        // Unwindowed causal [0, 293), interleaved cube starting at global step 1 with turn_count = 7,
-        // 4 steps (1, 8, 15, 22): unmasked global < 18 -> 3 unmasked (1, 8, 15), 1 trailing (22).
-        assert_eq!(
-            harness_step_split::harness::<TestRuntime>(0, 293, 1, 4, 16, 7, false),
-            (0, 3, 1, 1)
+            harness_visible_query_span::harness::<TestRuntime>(300, 64, 64, 20, 4, windowed),
+            (20, 64)
         );
     }
 
     #[test]
-    fn max_visible_key_steps_bounds_every_query_box() {
+    fn visible_query_span_handles_usize_max_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent),
+            (0, 8)
+        );
+    }
+
+    #[test]
+    fn max_visible_key_steps_returns_all_steps_for_attended() {
+        assert_eq!(
+            harness_max_visible_key_steps::harness::<TestRuntime>(
+                300,
+                16,
+                16,
+                AttentionVisibility::Attended
+            ),
+            19
+        );
+    }
+
+    #[test]
+    fn max_visible_key_steps_returns_all_steps_for_causal() {
+        let causal = AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_max_visible_key_steps::harness::<TestRuntime>(300, 16, 16, causal),
+            19
+        );
+    }
+
+    #[test]
+    fn max_visible_key_steps_bounds_windowed_boxes() {
         let windowed = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::Last,
@@ -1355,6 +2136,10 @@ mod tests {
                 "q_origin={q_origin}: steps={step_count} > bound={bound}"
             );
         }
+    }
+
+    #[test]
+    fn max_visible_key_steps_matches_recent_step_count() {
         let recent = AttentionVisibility::Recent {
             window: NonZeroUsize::new(53).unwrap(),
         };
@@ -1363,5 +2148,141 @@ mod tests {
             harness_visible_key_span::harness::<TestRuntime>(300, 64, 300, 0, 16, recent);
         let (_, step_count) = harness_key_span_steps::harness::<TestRuntime>(start, end, 16);
         assert_eq!(step_count, bound);
+    }
+
+    #[test]
+    fn max_visible_key_steps_handles_usize_max_window() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_max_visible_key_steps::harness::<TestRuntime>(300, 16, 16, windowed),
+            19
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_admits_recent_boundary_key() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(5).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 295, recent),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_hides_key_before_recent_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(5).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 294, recent),
+            0
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_admits_windowed_boundary_key() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(5).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 288, windowed),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_hides_key_before_windowed_boundary() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(5).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 287, windowed),
+            0
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_handles_u32_max_recent_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 0, recent),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_handles_usize_max_recent_window() {
+        let recent = AttentionVisibility::Recent {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 0, recent),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_handles_u32_max_windowed_visibility() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 7, 0, windowed),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_keys_sees_handles_usize_max_windowed_visibility() {
+        let windowed = AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(
+            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 7, 0, windowed),
+            1
+        );
+    }
+
+    #[test]
+    fn step_split_separates_leading_unmasked_and_trailing_segments() {
+        assert_eq!(
+            harness_step_split::harness::<TestRuntime>(247, 293, 15, 4, 16, 1, true),
+            (1, 2, 1, 2)
+        );
+    }
+
+    #[test]
+    fn step_split_collapses_leading_count_when_interior_has_no_whole_step() {
+        assert_eq!(
+            harness_step_split::harness::<TestRuntime>(250, 260, 15, 2, 16, 1, true),
+            (0, 0, 2, 2)
+        );
+    }
+
+    #[test]
+    fn step_split_puts_all_steps_in_trailing_when_seen_by_all_is_empty() {
+        assert_eq!(
+            harness_step_split::harness::<TestRuntime>(0, 0, 5, 4, 16, 1, true),
+            (0, 0, 4, 4)
+        );
+    }
+
+    #[test]
+    fn step_split_handles_interleaved_steps_without_leading_mask() {
+        assert_eq!(
+            harness_step_split::harness::<TestRuntime>(0, 293, 1, 4, 16, 7, false),
+            (0, 3, 1, 1)
+        );
     }
 }

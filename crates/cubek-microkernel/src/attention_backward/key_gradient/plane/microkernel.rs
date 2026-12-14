@@ -10,14 +10,25 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One plane's keys of one key head: `value_gradient = Σ_{g, q} probabilities · out_gradient` and
 /// `key_gradient = scale · Σ_{g, q} probabilities ⊙ (value · out_gradientᵀ − delta) · query`, the
 /// scores held keys first, summed in `EA`, the probabilities read back from each query's
-/// `logsumexp`. Each head of the group walks its steps of queries from `first_step` on: the
-/// queries before it see none of the plane's keys.
+/// `logsumexp`. Each head of the group walks `steps` of its queries: queries outside `steps` see
+/// none of the plane's keys.
 ///
 /// The plane stages its keys and values once, as its own copies, and each head's queries and
 /// output gradient a stage at a time, as many stages in flight as `pipelining` says. Its
 /// scores, its gradient against the probabilities and either cast to `ES` lie in windows of its
 /// own, met on `sync_plane`. Every tile is windowed to `keys`; `planes` is how many planes along
 /// the keys share the cube, which its own grids are placed under.
+///
+/// # Assumptions
+///
+/// All units in the plane execute uniformly, `planes > 0`, `keys.walk().total() > 0`,
+/// `steps.first_step + steps.step_count <= keys.walk().region(0).walk().total()`, and every tile
+/// is windowed to `keys`.
+///
+/// # Guarantees
+///
+/// Writes the plane's accumulated key and value gradients into `key_gradient` and
+/// `value_gradient`.
 #[cube]
 pub fn plane_fragment_key_gradient_microkernel<EA: Float, ES: Float>(
     keys: &Region,

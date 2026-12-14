@@ -352,13 +352,13 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &ComptimeOption::new_None(),
         visibility,
     );
-    let turn = visible
-        .key_steps(
-            &first_step,
-            microkernel.cube.seq_q(),
-            microkernel.cube.region_keys(),
-        )
-        .interleaved_turn(run.position(S), merge.cubes);
+    let turn = visible.interleaved_key_turn(
+        &first_step,
+        &run,
+        microkernel.cube.seq_q(),
+        microkernel.cube.region_keys(),
+        merge.cubes,
+    );
     if turn.cube_slot >= turn.active_cube_count {
         terminate!();
     }

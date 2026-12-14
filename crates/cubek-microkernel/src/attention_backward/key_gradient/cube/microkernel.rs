@@ -10,14 +10,26 @@ use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One cube's keys of one key head: each plane's keys' and values' gradients, over every head of
-/// the group, each head walking its steps of queries from `first_step` on, each plane taking every
-/// stage with the plane microkernel's step. Where a `query_gradient` share is given, each plane
-/// then adds its part of each stage's query gradient, the planes meeting in shared memory so the
-/// cube adds into the sum once a stage ([`QueryGradientShare`]).
+/// the group, each head walking `steps` of its queries, each plane taking every stage with the
+/// plane microkernel's step. Where a `query_gradient` share is given, each plane then adds its
+/// part of each stage's query gradient, the planes meeting in shared memory so the cube adds into
+/// the sum once a stage ([`QueryGradientShare`]).
 ///
 /// The cube stages its keys and values once, and each head's queries and output gradient a stage
-/// at a time for all its planes, as many stages in flight as `pipelining` says, met on `sync_cube`. Every
-/// tile is windowed to `cube`.
+/// at a time for all its planes, as many stages in flight as `pipelining` says, met on
+/// `sync_cube`. Every tile is windowed to `cube`.
+///
+/// # Assumptions
+///
+/// All units in the cube execute uniformly, `cube.walk().total() > 0`,
+/// `steps.first_step + steps.step_count <= cube.walk().region(0).walk().total()`, and every tile
+/// is windowed to `cube`.
+///
+/// # Guarantees
+///
+/// Writes every plane's accumulated key and value gradients into `key_gradient` and
+/// `value_gradient` and, when `query_gradient` is `Some`, adds each stage's query gradient
+/// contribution into it.
 #[cube]
 pub fn cube_staged_key_gradient_microkernel<EA: Float, ES: Float>(
     cube: &Region,

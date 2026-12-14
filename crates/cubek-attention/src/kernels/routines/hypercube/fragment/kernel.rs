@@ -71,13 +71,13 @@ pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
         microkernel.cube.seq_kv(),
     );
 
-    let turn = visible
-        .key_steps(
-            &first_step,
-            microkernel.cube.seq_q(),
-            microkernel.cube.seq_kv(),
-        )
-        .interleaved_turn(run.position(S), merge.cubes);
+    let turn = visible.interleaved_key_turn(
+        &first_step,
+        &run,
+        microkernel.cube.seq_q(),
+        microkernel.cube.seq_kv(),
+        merge.cubes,
+    );
 
     // The query and the output span no key: their box is the first step's.
     let _ = cube_staged_attention_partial_microkernel::<EA, EV>(

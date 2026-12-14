@@ -7,12 +7,23 @@ use cubecl::tile::{Region, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One cube's queries of some heads: each plane's dot products of the output with its gradient,
-/// then its queries' gradient over the first `steps` steps of the cube's walk through `S`, each
-/// plane taking every stage with the plane microkernel's step.
+/// then its queries' gradient over `steps` of the cube's walk through `S`, each plane taking every
+/// stage with the plane microkernel's step.
 ///
 /// The cube stages its box of the query and of the output's gradient once, and the keys and values
 /// a stage at a time for all its planes, as many stages in flight as `pipelining` says, met on
 /// `sync_cube`. Every tile is windowed to `cube`.
+///
+/// # Assumptions
+///
+/// All units in the cube execute uniformly,
+/// `steps.first_step + steps.step_count <= cube.walk().total()`, and every tile is windowed to
+/// `cube`.
+///
+/// # Guarantees
+///
+/// Writes each plane's output-gradient dot product into `delta` and its accumulated query gradient
+/// into `query_gradient`.
 #[cube]
 pub fn cube_staged_query_gradient_microkernel<EA: Float, ES: Float>(
     cube: &Region,

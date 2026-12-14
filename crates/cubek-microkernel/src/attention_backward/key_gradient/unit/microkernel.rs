@@ -9,12 +9,21 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// `value_gradient = Σ_{g, q} probabilities · out_gradient` and
 /// `key_gradient = scale · Σ_{g, q} probabilities ⊙ (value · out_gradientᵀ − delta) · query`, the
 /// scores held keys first, summed in `EA`, the probabilities read back from each query's
-/// `logsumexp`. Each head of the group walks its steps of queries from `first_step` on: the
-/// queries before it see none of the unit's keys.
+/// `logsumexp`. Each head of the group walks `steps` of its queries: queries outside `steps` see
+/// none of the unit's keys.
 ///
 /// `keys` is the region the unit owns, its walk the heads of the group and theirs the steps of
 /// queries; every tile is already windowed to it. The bias is where the masking lies, read at each
 /// score's own coordinates.
+///
+/// # Assumptions
+///
+/// For every head of `keys.walk()`, `steps.first_step + steps.step_count <= head.walk().total()`,
+/// and every tile is windowed to `keys`.
+///
+/// # Guarantees
+///
+/// Writes the unit's accumulated key and value gradients into `key_gradient` and `value_gradient`.
 #[cube]
 pub fn unit_key_gradient_microkernel<EA: Float>(
     keys: &Region,

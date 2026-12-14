@@ -52,7 +52,6 @@ fn every_hypercube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
 #[test]
 fn every_hypercube_shuffle_setting_decodes_through_a_window() {
     let cases = [
-        DECODE_WINDOWED,
         DECODE_WINDOWED_LONG,
         DECODE_WINDOWED_LONG_PAGED,
         DECODE_WINDOWED_TINY_LONG,

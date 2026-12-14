@@ -6,13 +6,23 @@ use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One unit's queries of one head: `delta = Σ_dv out_gradient · out`, then
-/// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over the
-/// first `steps` steps of the queries' walk through `S`, summed in `EA`, the probabilities read
-/// back from each query's `logsumexp`.
+/// `query_gradient = scale · Σ_s probabilities ⊙ (out_gradient · valueᵀ − delta) · key` over
+/// `steps` of the queries' walk through `S`, summed in `EA`, the probabilities read back from each
+/// query's `logsumexp`.
 ///
 /// `queries` is the region the unit owns, its walk the steps of keys; every tile is already
 /// windowed to it. The bias is where the masking lies, read at each score's own coordinates. The
 /// dot product is written before the walk, for the keys' walk to read.
+///
+/// # Assumptions
+///
+/// `steps.first_step + steps.step_count <= queries.walk().total()` and every tile is windowed to
+/// `queries`.
+///
+/// # Guarantees
+///
+/// Writes the unit's output-gradient dot product into `delta` and its accumulated query gradient
+/// into `query_gradient`.
 #[cube]
 pub fn unit_query_gradient_microkernel<EA: Float>(
     queries: &Region,

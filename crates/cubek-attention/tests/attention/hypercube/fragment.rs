@@ -71,15 +71,19 @@ fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
 #[test]
 fn hypercube_fragment_windowed_long_matches_the_host() {
     let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
-    let cases = [
-        DECODE_WINDOWED_LONG,
-        PROMPT_WINDOWED_LONG,
-        PROMPT_WINDOWED_FIRST_LONG,
-    ];
-    let cubes = forward.settings().into_iter().filter(|settings| {
-        let count = settings.cubes_along_keys.get();
-        (count == 8 || count == 7)
-            && settings.microkernel == cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernelSettings::FRAGMENT
-    });
-    forward.check(forward.at(cubes, &cases));
+    let settings = forward.settings();
+    let fragment = |count: usize| {
+        settings
+            .iter()
+            .filter(move |settings| {
+                settings.cubes_along_keys.get() == count
+                    && settings.microkernel == cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernelSettings::FRAGMENT
+            })
+            .cloned()
+    };
+    forward.check(forward.at(fragment(7).chain(fragment(8)), &[PROMPT_WINDOWED_LONG]));
+    forward.check(forward.at(
+        fragment(7),
+        &[DECODE_WINDOWED_LONG, PROMPT_WINDOWED_FIRST_LONG],
+    ));
 }

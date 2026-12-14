@@ -251,16 +251,12 @@ fn windowed_staged_walk_matches_the_host() {
         },
         ..PROMPT
     };
-    forward.check(forward.at(
-        pipelined_lead_settings(),
-        &[
-            case,
-            DECODE_WINDOWED_LONG,
-            PROMPT_WINDOWED_LONG,
-            PROMPT_WINDOWED_LONG_PAGED,
-            PROMPT_WINDOWED_FIRST_LONG,
-        ],
-    ));
+    forward.check(forward.at(pipelined_lead_settings(), &[case, PROMPT_WINDOWED_LONG]));
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG,
+        PROMPT_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_FIRST_LONG,
+    ]));
 }
 
 /// Explicit per-cell masked attention runs a single pipelined masked walk with no unmasked prefix

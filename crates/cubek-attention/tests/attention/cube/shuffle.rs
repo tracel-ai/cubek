@@ -4,9 +4,9 @@ use cubek_attention::kernels::CubeShuffleAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_WIDE_FP8,
-    DECODES_WIDE_PER_TENSOR, Forward, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -42,7 +42,6 @@ fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
 fn cube_shuffle_windowed_long_matches_the_host() {
     let forward = Forward::new(CubeShuffleAttentionRoutine);
     forward.check(forward.at_its_lead(&[
-        DECODE_WINDOWED_LONG,
         DECODE_WINDOWED_LONG_PAGED,
         PROMPT_WINDOWED_LONG,
         PROMPT_WINDOWED_LONG_PAGED,

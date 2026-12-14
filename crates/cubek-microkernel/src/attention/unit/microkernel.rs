@@ -6,7 +6,7 @@ use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// One unit's rows of one head: `out = softmax(query · keyᵀ · scale + bias) · value`, summed in
-/// `EA` over the first `steps` steps of the rows' walk through `S`.
+/// `EA` over `steps` of the rows' walk through `S`.
 ///
 /// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`, `query`,
 /// `key`, `value` and `bias` are already windowed to it. The bias is where the masking lies, read
@@ -15,8 +15,19 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// caller asks for it.
 ///
 /// The scale each side shares whole is factored out of it ([`Tile::factor`]) and applied once: the
-/// keys' to every score the softmax reads, the values' to the output as it drains. The probabilities are contracted with the values from the score's
-/// registers, which read the values as they lie.
+/// keys' to every score the softmax reads, the values' to the output as it drains. The
+/// probabilities are contracted with the values from the score's registers, which read the values
+/// as they lie.
+///
+/// # Assumptions
+///
+/// `steps.first_step + steps.step_count <= rows.walk().total()` and every tile is windowed to
+/// `rows`.
+///
+/// # Guarantees
+///
+/// Writes the unit's normalized output rows into `out` and, when `logsumexp` is `Some`, each row's
+/// logsumexp into `logsumexp`.
 #[cube]
 pub fn unit_attention_microkernel<EA: Float>(
     rows: &Region,

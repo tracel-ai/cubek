@@ -527,11 +527,22 @@ pub(crate) fn query_for_planes(
 
 /// One plane's rows: the plane stages its query once and its keys and values a stage at a time,
 /// the keys without the scale the softmax takes out of them ([`StagedCache`]), holding as many
-/// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of its first `steps`
-/// steps, drains its rows into `out` normalized under the values' scale, and writes each row's
-/// logsumexp where the caller asks for it. `out`, `logsumexp`, `query`, `key`, `value` and `bias`
-/// are windowed to `rows`; `planes` is how many planes along the queries share the cube, which a
-/// score read through windows is placed under.
+/// stages in flight as `pipelining` says, runs the plane fragment microkernel on every stage of
+/// `steps` of `rows`'s walk through `S`, drains its rows into `out` normalized under the values'
+/// scale, and writes each row's logsumexp where the caller asks for it. `out`, `logsumexp`,
+/// `query`, `key`, `value` and `bias` are windowed to `rows`; `planes` is how many planes along
+/// the queries share the cube, which a score read through windows is placed under.
+///
+/// # Assumptions
+///
+/// All units in the plane execute uniformly, `planes > 0`,
+/// `steps.first_step + steps.step_count <= rows.walk().total()`, and every tile is windowed to
+/// `rows`.
+///
+/// # Guarantees
+///
+/// Writes the plane's normalized output rows into `out` and, when `logsumexp` is `Some`, each
+/// row's logsumexp into `logsumexp`.
 #[cube]
 pub fn plane_fragment_attention_microkernel<EA: Float, EV: Float>(
     rows: &Region,
