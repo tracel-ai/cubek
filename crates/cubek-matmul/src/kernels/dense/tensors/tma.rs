@@ -1,7 +1,7 @@
 //! TMA descriptor binding for [`MatmulTensors`] operands and output boxes.
 
 use super::base::{MatmulTensors, blocks, plain, read, rows, table_batches};
-use super::bind;
+use super::bind::MatmulBinder;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{MatmulLanding, MatmulOutput};
 use core::marker::PhantomData;
@@ -191,7 +191,7 @@ pub fn tma_packed_operands<Out: MatmulLanding>(
     scales: BlockScales,
     planned: Option<MatmulBlocks>,
 ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
-    let [lhs_read, rhs_read] = bind::planned_reads(tensors, planned);
+    let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, planned);
     let StoredRead::Blocks(rhs_planned) = rhs_read else {
         return Breakable::broken(TMA_FILLS_A_PACKED_RHS);
     };

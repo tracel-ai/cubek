@@ -4,10 +4,9 @@ use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedMatmulRoutineWalk, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk, MatmulRoutine,
-    MatmulRoutineSettings, MatmulSinkLaunch, MatmulTensors, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulRoutineSettings, MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
-use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
@@ -79,7 +78,7 @@ impl MatmulSink {
     /// Prepares `settings` on `hw` for a caller-bound sink over `tensors`.
     pub(crate) fn prepare(
         hw: &Hardware,
-        tensors: MatmulTensors<Geometry>,
+        tensors: MatmulTensors<MatmulSinkOutput>,
         settings: MatmulRoutineSettings,
     ) -> Result<Self, Decline> {
         let rows_kind = crate::kernels::prepared::MatmulSettingLauncher::rows_kind(settings);
@@ -172,7 +171,7 @@ impl SinkLaunch for MatmulSink {
 
 fn prepare_sink<R, Mk, SM>(
     hw: &Hardware,
-    tensors: MatmulTensors<Geometry>,
+    tensors: MatmulTensors<MatmulSinkOutput>,
     settings: &R::Settings,
 ) -> Result<MatmulSinkLaunch<R, Mk, SM>, Decline>
 where

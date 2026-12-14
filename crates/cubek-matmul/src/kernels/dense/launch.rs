@@ -1,6 +1,5 @@
 use crate::kernels::MatmulBinding;
 use crate::kernels::tensor::{PlainTensor, StoredTensor};
-use core::marker::PhantomData;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
@@ -11,12 +10,12 @@ use cubek_std::Hardware;
 
 use crate::kernels::{
     MATMUL_TENSORS_READ_FOR_OTHER_ROWS, MatmulBlueprint, MatmulIndexTable, MatmulOutput,
-    MatmulRoutineProblem, MatmulTensors,
+    MatmulRoutineProblem, MatmulSinkLaunch, MatmulTensors,
 };
 use cubecl::tile::{
-    Geometry, Launcher, TileTensorLaunch,
+    Launcher, TileTensorLaunch,
     kind::Write,
-    launch::{Buffered, DestinationLaunch, SinkLaunch, Unbound},
+    launch::{Buffered, DestinationLaunch},
 };
 use cubek_std::routine::{Grid, Routine};
 
@@ -30,15 +29,17 @@ const ALLOCATED: &str = "a launch allocating its output hands it back";
 ///
 /// # Assumptions
 ///
-/// [`bind_extras`](Self::bind_extras) is handed tensors a launch holding its rows as
-/// [`ROWS_KIND`](Self::ROWS_KIND) says reads ([`MatmulTensors::is_read_for`]), and
-/// [`dispatch`](Self::dispatch) the binding [`MatmulTensors::bind`] and the extras
-/// [`bind_extras`](Self::bind_extras) returned for the same tensors, blueprint and grid.
+/// - Every method taking `hw` and `client` is handed `hw` describing `client`'s device, with all
+///   operand tensors living on `client`.
+/// - [`bind_extras`](Self::bind_extras) is handed tensors a launch holding its rows as
+///   [`ROWS_KIND`](Self::ROWS_KIND) says reads ([`MatmulTensors::is_read_for`]).
+/// - [`dispatch`](Self::dispatch) is handed the binding [`MatmulTensors::bind`] and the extras
+///   [`bind_extras`](Self::bind_extras) returned for the same tensors, blueprint and grid.
 ///
 /// # Guarantees
 ///
-/// [`dispatch`](Self::dispatch) launches whatever it is handed: every refusal of a launch is met
-/// while binding, before its kernel launches.
+/// - [`dispatch`](Self::dispatch) launches whatever it is handed: every refusal of a launch is
+///   met while binding, before its kernel launches.
 pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     Routine<Problem = MatmulRoutineProblem, Microkernel = M, Blueprint = MatmulBlueprint<M, SM>>
 {
@@ -111,7 +112,12 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
         Ok(tensors.into_out().expect(ALLOCATED))
     }
 
-    /// `lhs · rhs` on `client`'s device, prepared for `hw` at `settings` for a caller-bound sink.
+    /// `lhs · rhs` prepared at `settings` for a caller-bound sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if [`MatmulTensors::sink`], [`Routine::prepare`], or
+    /// [`MatmulSinkLaunch::new`] declines the launch.
     fn sink_launch_on(
         hw: &Hardware,
         client: &Client,
@@ -123,6 +129,29 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
         Self: Sized,
     {
         let tensors = MatmulTensors::sink(client, lhs, rhs, Self::ROWS_KIND)?;
+        let (blueprint, grid) = Self::prepare(hw, &tensors.problem(), settings)?;
+        MatmulSinkLaunch::new(tensors, blueprint, grid)
+    }
+
+    /// [`sink_launch_on`](Self::sink_launch_on) whose sink writes in `out` rather than the
+    /// element inferred from the inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if [`MatmulTensors::sink_written_in`], [`Routine::prepare`], or
+    /// [`MatmulSinkLaunch::new`] declines the launch.
+    fn sink_launch_written_in_on(
+        hw: &Hardware,
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+        settings: &Self::Settings,
+    ) -> Result<MatmulSinkLaunch<Self, M, SM>, Decline>
+    where
+        Self: Sized,
+    {
+        let tensors = MatmulTensors::sink_written_in(client, lhs, rhs, out, Self::ROWS_KIND)?;
         let (blueprint, grid) = Self::prepare(hw, &tensors.problem(), settings)?;
         MatmulSinkLaunch::new(tensors, blueprint, grid)
     }
@@ -185,86 +214,12 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     }
 }
 
-/// A product prepared for a sink the caller builds afterwards.
-pub struct MatmulSinkLaunch<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM = ()> {
-    tensors: MatmulTensors<Geometry>,
-    blueprint: MatmulBlueprint<M, SM>,
-    grid: Grid,
-    binding: MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>,
-    extras: R::Extras,
-    _routine: PhantomData<R>,
-}
-
-impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, SM> {
-    /// `tensors`' product on routine `R`, launched as `blueprint` and `grid` state it, its
-    /// operands bound now.
-    ///
-    /// # Errors
-    ///
-    /// [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`], and as [`MatmulTensors::bind`] and
-    /// [`MatmulRoutine::bind_extras`].
-    pub fn new(
-        tensors: MatmulTensors<Geometry>,
-        blueprint: MatmulBlueprint<M, SM>,
-        grid: Grid,
-    ) -> Result<Self, Decline> {
-        if !tensors.is_read_for(R::ROWS_KIND) {
-            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
-        }
-        let binding = tensors.bind(&blueprint, &grid)?;
-        let extras = R::bind_extras(&tensors, &binding.launcher, &blueprint)?;
-        Ok(Self {
-            tensors,
-            blueprint,
-            grid,
-            binding,
-            extras,
-            _routine: PhantomData,
-        })
-    }
-}
-
-impl<R, M, SM> core::fmt::Debug for MatmulSinkLaunch<R, M, SM>
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel + core::fmt::Debug,
-    SM: core::fmt::Debug,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MatmulSinkLaunch")
-            .field("tensors", &self.tensors)
-            .field("blueprint", &self.blueprint)
-            .field("grid", &self.grid)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> SinkLaunch for MatmulSinkLaunch<R, M, SM> {
-    fn width(&self) -> usize {
-        self.blueprint.widths.out
-    }
-
-    fn elements(&self) -> usize {
-        self.tensors.out().shape().iter().product()
-    }
-
-    fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
-        let binding = self.binding.map_out(sink);
-        R::dispatch::<O, _>(
-            &self.tensors,
-            binding,
-            self.extras,
-            self.blueprint,
-            self.grid,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::UnitRegistersMatmulRoutine;
+    use crate::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
     use cubecl::ir::FloatKind;
+    use cubecl::tile::launch::SinkLaunch;
     use cubek_test_utils::client;
 
     fn zeros(shape: &[usize]) -> StoredTensor {
@@ -300,29 +255,71 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_read_for_other_rows_declines() {
+    fn sink_launch_written_in_on_prepares_sink() {
         let (client, hw) = (client(), Hardware::from_client(&client()));
-        let tiled = MatmulTensors::new(
+        let f32 = ElemType::Float(FloatKind::F32);
+        let out_elem = [
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::BF16),
+            f32,
+        ]
+        .into_iter()
+        .find(|&elem| PlainTensor::elem_runs_on(&client, elem))
+        .expect("at least f32 runs on the test device");
+
+        let sink = UnitRegistersMatmulRoutine::sink_launch_written_in_on(
+            &hw,
             &client,
             zeros(&[4, 8]),
             zeros(&[8, 16]),
-            MatmulRowsKind::Tiled,
+            out_elem,
+            &UnitRegistersMatmulRoutineSettings::DEFAULT,
         )
-        .expect("dense float operands");
-        let (blueprint, grid) =
-            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tiled.problem())
-                .expect("the unit routine serves a small product");
-        let sink = MatmulTensors::sink(
+        .expect("unit registers routine prepares a sink with explicit output element");
+
+        assert_eq!(sink.elements(), 4 * 16);
+    }
+
+    #[test]
+    fn sink_launch_written_in_on_declines_unverified_output_element() {
+        let (client, hw) = (client(), Hardware::from_client(&client()));
+        let declined = UnitRegistersMatmulRoutine::sink_launch_written_in_on(
+            &hw,
             &client,
             zeros(&[4, 8]),
             zeros(&[8, 16]),
-            MatmulRowsKind::Whole,
+            ElemType::Float(FloatKind::F64),
+            &UnitRegistersMatmulRoutineSettings::DEFAULT,
         )
-        .expect("dense float operands");
+        .err();
 
-        let declined =
-            MatmulSinkLaunch::<UnitRegistersMatmulRoutine, _>::new(sink, blueprint, grid).err();
+        assert_eq!(declined, Some(crate::kernels::MATMUL_OUTPUT_UNREAD));
+    }
 
-        assert_eq!(declined, Some(MATMUL_TENSORS_READ_FOR_OTHER_ROWS));
+    #[test]
+    fn sink_launch_written_in_on_declines_when_prepare_declines() {
+        use crate::kernels::{
+            CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings,
+        };
+        use cubecl::tile::space::CubeOrder;
+        use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+
+        let (client, hw) = (client(), Hardware::from_client(&client()));
+        let settings = CubeStagedTmaStoredMatmulRoutineSettings {
+            microkernel: CubeStagedMatmulMicrokernelSettings::DEFAULT,
+            filling_planes: 0,
+            cube_order: CubeOrder::RowMajor,
+        };
+        let declined = CubeStagedTmaStoredMatmulRoutine::sink_launch_written_in_on(
+            &hw,
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            ElemType::Float(FloatKind::F32),
+            &settings,
+        )
+        .err();
+
+        assert!(matches!(declined, Some(Decline::Unserved { .. })));
     }
 }

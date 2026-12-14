@@ -308,4 +308,59 @@ mod tests {
 
         assert_eq!(decline, Some(CubeStagedTmaStoreDecline::Sink));
     }
+
+    #[test]
+    fn tma_store_declines_packed_decoded_sink() {
+        use crate::matmul::MatmulBlocks;
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order;
+
+        let hw = cubek_std::devices::h100();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let nvfp4 = Packing {
+            operand: Operand::packed(K, 8, K, cubek_std::NVFP4_BLOCK, 4),
+            scheme: tile_order::nvfp4_scheme(),
+        };
+        let item = MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs: f16,
+                rhs: f32,
+                out: f16,
+            },
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: Some(MatmulBlocks {
+                packings: MatmulOperands {
+                    lhs: None,
+                    rhs: Some(nvfp4),
+                    out: None,
+                },
+                m: 128,
+                n: 64,
+                k: 256,
+            }),
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Sink,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let buffers = MatmulBuffers {
+            alignments: MatmulOperands::all(ElemAlignment::dense_rows(64)),
+            start_bytes: MatmulOperands::all(0),
+            stored_tiles: MatmulOperands::all(None),
+        };
+        let decline = CubeStagedTmaStoreDecline::new(
+            &hw,
+            &item.decoded(),
+            &buffers,
+            &cube_space(1),
+            MatmulCubeWrite::Replace,
+            MatmulPlaneLayout::new(2, 2),
+            NonZeroUsize::MIN,
+        );
+
+        assert_eq!(decline, Some(CubeStagedTmaStoreDecline::Sink));
+    }
 }

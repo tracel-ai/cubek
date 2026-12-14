@@ -7,10 +7,9 @@ use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulTensors, PlaneShuffleMatmulRoutine, TensorDequantizer,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
+    TensorDequantizer, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
-use cubecl::tile::Geometry;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
@@ -198,26 +197,33 @@ impl MatmulCandidate {
     /// Returns [`Decline`] if this candidate's [`CandidateGroup`] does not admit the operands'
     /// kind or if the underlying routine declines or fails descriptor binding.
     pub fn launch(&self, tensors: &MatmulTensors) -> Result<(), Decline> {
-        let is_packed =
-            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
-        self.group.admits(is_packed)?;
+        self.group.admits(tensors.is_packed())?;
         MatmulSettingLauncher::launch(&self.hw, tensors, self.settings)
     }
 
     /// Prepares this candidate for a caller-bound sink over `tensors`.
     ///
+    /// # Assumptions
+    ///
+    /// - `tensors` lives on a client matching this candidate's [`Hardware`].
+    ///
     /// # Errors
     ///
     /// As [`launch`](Self::launch).
-    pub fn prepare_sink(&self, tensors: MatmulTensors<Geometry>) -> Result<MatmulSink, Decline> {
-        let is_packed =
-            tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
-        self.group.admits(is_packed)?;
+    pub fn prepare_sink(
+        &self,
+        tensors: MatmulTensors<MatmulSinkOutput>,
+    ) -> Result<MatmulSink, Decline> {
+        self.group.admits(tensors.is_packed())?;
         MatmulSink::prepare(&self.hw, tensors, self.settings)
     }
 
     /// Decodes a packed `lhs` first and launches this packed candidate against the remaining
     /// packed `rhs`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `tensors` lives on a client matching this candidate's [`Hardware`].
     ///
     /// # Guarantees
     ///
@@ -391,25 +397,25 @@ impl MatmulCandidate {
                 true => CandidateGroup::Either,
                 false => CandidateGroup::Float,
             };
-            if !out.iter().any(|c| c.settings == settings) {
-                out.push(Self {
-                    hw: hw.clone(),
-                    settings,
-                    group,
-                });
-            }
+            push_unique(&mut out, hw, settings, group);
         }
         for settings in packed {
-            if !out.iter().any(|c| c.settings == settings) {
-                out.push(Self {
-                    hw: hw.clone(),
-                    settings,
-                    group: CandidateGroup::Packed,
-                });
-            }
+            push_unique(&mut out, hw, settings, CandidateGroup::Packed);
         }
         out
     }
+}
+
+fn push_unique(
+    out: &mut Vec<MatmulCandidate>,
+    hw: &Hardware,
+    settings: MatmulRoutineSettings,
+    group: CandidateGroup,
+) {
+    if out.iter().any(|candidate| candidate.settings == settings) {
+        return;
+    }
+    out.push(MatmulCandidate::from_settings(hw.clone(), settings, group));
 }
 
 #[cfg(test)]
@@ -510,5 +516,73 @@ mod tests {
             assert!(prepared.cube_block().n_count > 0);
             assert!(prepared.cube_block().k_count > 0);
         }
+    }
+
+    #[test]
+    fn prepare_sink_declines_mismatched_candidate_group() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubek_microkernel::matmul::MatmulRowsKind;
+        use cubek_std::tensor::PlainTensor;
+        use cubek_test_utils::client;
+
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        let candidate = MatmulCandidate::from_settings(
+            hw,
+            MatmulRoutineSettings::UnitRegisters(
+                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
+            ),
+            CandidateGroup::Packed,
+        );
+        let lhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client,
+            vec![4, 8],
+            F32,
+        )));
+        let rhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client,
+            vec![8, 16],
+            F32,
+        )));
+        let sink = MatmulTensors::sink(&client, lhs, rhs, MatmulRowsKind::Tiled)
+            .expect("dense float sink tensors");
+
+        assert!(candidate.prepare_sink(sink).is_err());
+    }
+
+    #[test]
+    fn prepare_sink_prepares_matching_candidate() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::launch::SinkLaunch;
+        use cubek_microkernel::matmul::MatmulRowsKind;
+        use cubek_std::tensor::PlainTensor;
+        use cubek_test_utils::client;
+
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        let candidate = MatmulCandidate::from_settings(
+            hw,
+            MatmulRoutineSettings::UnitRegisters(
+                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
+            ),
+            CandidateGroup::Float,
+        );
+        let lhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client,
+            vec![4, 8],
+            F32,
+        )));
+        let rhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client,
+            vec![8, 16],
+            F32,
+        )));
+        let sink = MatmulTensors::sink(&client, lhs, rhs, MatmulRowsKind::Tiled)
+            .expect("dense float sink tensors");
+
+        let prepared = candidate
+            .prepare_sink(sink)
+            .expect("matching float candidate prepares sink");
+        assert_eq!(prepared.elements(), 4 * 16);
     }
 }

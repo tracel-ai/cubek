@@ -1,6 +1,5 @@
 use crate::kernels::MatmulRoutineProblem;
-use crate::kernels::MatmulTensors;
-use crate::kernels::tensor::{PlainTensor, StoredTensor};
+use crate::kernels::tensor::PlainTensor;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Unbound;
@@ -14,8 +13,8 @@ use cubek_std::layout::ColumnRoles;
 /// row whole.
 #[derive(Debug, Clone)]
 pub struct MatmulOutputBuffer {
-    pub(super) tensor: Option<TensorHandle>,
-    pub(super) bound: PlainTensor,
+    tensor: Option<TensorHandle>,
+    bound: PlainTensor,
 }
 
 impl MatmulOutputBuffer {
@@ -30,6 +29,24 @@ impl MatmulOutputBuffer {
     }
 }
 
+impl MatmulOutputBuffer {
+    pub(crate) fn new(tensor: Option<TensorHandle>, bound: PlainTensor) -> Self {
+        Self { tensor, bound }
+    }
+
+    pub(crate) fn into_tensor(self) -> Option<TensorHandle> {
+        self.tensor
+    }
+
+    pub(crate) fn tensor_cloned(&self) -> Option<TensorHandle> {
+        self.tensor.clone()
+    }
+
+    pub(crate) fn set_tensor(&mut self, tensor: Option<TensorHandle>) {
+        self.tensor = tensor;
+    }
+}
+
 /// Where a product lands, as the problem it states reads it: a buffer, a sink, or a destination
 /// taking whole Regions ([`MatmulRegionOutput`]). A routine's dispatch writes only into an output
 /// ([`MatmulOutput`]).
@@ -38,10 +55,29 @@ pub trait MatmulLanding {
     const DESTINATION: MatmulDestination;
 
     /// The product of `lhs` and `rhs` landing here.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and the output target share a logical rank of at least two, with the
+    ///   output target's leading extents holding the broadcast batch dimensions of `lhs` and
+    ///   `rhs`.
+    /// - When [`roles`](Self::roles) holds multiple roles, those roles divide `rhs`'s columns.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`Self::DESTINATION`], `elements.out` to
+    ///   [`element`](Self::element), `roles` to [`roles`](Self::roles), and `start_bytes.out` to
+    ///   [`start_bytes`](Self::start_bytes).
+    ///
+    /// # Panics
+    ///
+    /// An implementation may panic if `lhs`, `rhs`, or the output target has logical rank `< 2`,
+    /// has fewer dimensions than `lhs`, or has columns not divisible by [`roles`](Self::roles)
+    /// (violating the rank or role-divisibility assumptions).
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem;
 
-    /// The element the product of `lhs` and `rhs` is written in.
-    fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType;
+    /// The element the product is written in.
+    fn element(&self) -> ElemType;
 
     /// The roles the weight's columns hold, as the product landing here reads them.
     fn roles(&self) -> ColumnRoles;
@@ -74,7 +110,7 @@ impl MatmulLanding for MatmulOutputBuffer {
         MatmulRoutineProblem::new(lhs, rhs, &self.bound)
     }
 
-    fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
+    fn element(&self) -> ElemType {
         self.bound.elem()
     }
 
@@ -91,21 +127,37 @@ impl MatmulLanding for MatmulOutputBuffer {
     }
 }
 
-impl MatmulOutput for Geometry {
+/// Where a product lands when a caller binds its own sink destination.
+#[derive(Debug, Clone)]
+pub struct MatmulSinkOutput {
+    /// Row-major output extents and strides over the product's rows and columns.
+    pub geometry: Geometry,
+    /// Element type in which the sink writes the product.
+    pub elem: ElemType,
+}
+
+impl MatmulSinkOutput {
+    /// Logical output extents, with leading batch dimensions merged when rows are held whole.
+    pub fn shape(&self) -> &[usize] {
+        self.geometry.shape()
+    }
+}
+
+impl MatmulOutput for MatmulSinkOutput {
     fn addressed(&self) -> Option<&PlainTensor> {
         None
     }
 }
 
-impl MatmulLanding for Geometry {
+impl MatmulLanding for MatmulSinkOutput {
     const DESTINATION: MatmulDestination = MatmulDestination::Sink;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        MatmulRoutineProblem::sink(lhs, rhs, self)
+        MatmulRoutineProblem::sink_written_in(lhs, rhs, &self.geometry, self.elem)
     }
 
-    fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-        MatmulTensors::packed_output(lhs, rhs)
+    fn element(&self) -> ElemType {
+        self.elem
     }
 
     fn roles(&self) -> ColumnRoles {
@@ -152,7 +204,7 @@ impl MatmulLanding for MatmulRegionOutput {
         .in_roles(self.roles)
     }
 
-    fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
+    fn element(&self) -> ElemType {
         self.elem
     }
 

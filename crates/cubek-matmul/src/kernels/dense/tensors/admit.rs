@@ -2,7 +2,7 @@
 
 use super::base::{
     MATMUL_BATCHES_DO_NOT_BROADCAST, MATMUL_COLUMN_FIRST_TILES, MATMUL_CONTRACTIONS_DISAGREE,
-    MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP, MATMUL_OUTPUT_UNREAD,
+    MATMUL_ELEMENT_UNVERIFIED, MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP, MATMUL_OUTPUT_UNREAD,
     MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_REGION_OUTPUT_MISSHAPEN,
     MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT, MATMUL_STACK_NOT_THE_TABLES,
     MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER, MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED,
@@ -17,6 +17,7 @@ use crate::kernels::{
     GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulIndex,
     MatmulIndexTable, MatmulInputs, MatmulOutputBuffer, MatmulRegionOutput, MatmulRoutineProblem,
+    MatmulSinkOutput,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
@@ -28,46 +29,243 @@ use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{ColumnRoles, contiguous};
 use cubek_std::matmul_dimensions::{K, M, N};
 
-pub fn new(
-    client: &Client,
-    lhs: StoredTensor,
-    rhs: StoredTensor,
-    rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors, Decline> {
-    match (lhs, rhs) {
-        (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
-            let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
-            float(client, lhs, rhs, rows_kind)
+/// Admits and validates matmul operand tensors for [`MatmulTensors`] constructors.
+///
+/// # Assumptions
+///
+/// - All tensors passed to any method taking `client` live on `client`'s device.
+pub struct MatmulAdmitter;
+
+impl MatmulAdmitter {
+    pub fn admit_new(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        match (lhs.read(), rhs.read()) {
+            (StoredRead::Float, StoredRead::Float) => {
+                float(client, lhs.into_values(), rhs.into_values(), rows_kind)
+            }
+            _ => packed_default(client, lhs, rhs),
         }
-        (lhs, rhs) => {
-            let out = packed_output(&lhs, &rhs);
-            packed(client, lhs, rhs, out)
+    }
+
+    pub fn admit_written_in(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+    ) -> Result<MatmulTensors, Decline> {
+        packed(client, lhs, rhs, out)
+    }
+
+    pub fn admit_writing_into(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: PlainTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        match (lhs.read(), rhs.read()) {
+            (StoredRead::Float, StoredRead::Float) => {
+                float_into(client, lhs.into_values(), rhs.into_values(), out, rows_kind)
+            }
+            _ => packed_into(client, lhs, rhs, out),
+        }
+    }
+
+    pub fn admit_indexed(
+        client: &Client,
+        lhs: PlainTensor,
+        rhs: StoredTensor,
+        table: MatmulIndexTable,
+        out: PlainTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors, Decline> {
+        if table.entries().elem() != ElemType::UInt(UIntKind::U32) || table.entries().is_tiled() {
+            return Err(MATMUL_TABLE_NOT_U32);
+        }
+        admit_grouped_rows(&lhs, &table)?;
+        match rhs.read() {
+            StoredRead::Float => {
+                indexed_float(client, lhs, rhs.into_values(), table, out, rows_kind)
+            }
+            StoredRead::ScalesAlong(_) => Err(MATMUL_SCALED_BESIDE_FLOAT),
+            StoredRead::Blocks(_) => indexed_packed(client, lhs, rhs, table, out),
+        }
+    }
+
+    pub fn admit_beside_packed(
+        client: &Client,
+        tensor: PlainTensor,
+        dimensions: [Dimension; 2],
+        k: usize,
+    ) -> Result<PlainTensor, Decline> {
+        if !MatmulInputs::FLOATS.contains(&tensor.elem()) {
+            return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+        }
+        if !tensor.runs_on(client) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
+        }
+        if !contracts(tensor.shape().as_slice(), dimensions, k) {
+            return Err(MATMUL_CONTRACTIONS_DISAGREE);
+        }
+        Ok(tensor.make_contiguous(client))
+    }
+
+    pub fn admit_sink(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+        sink_with_elem(client, lhs, rhs, None, rows_kind)
+    }
+
+    pub fn admit_sink_written_in(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+        sink_with_elem(client, lhs, rhs, Some(out), rows_kind)
+    }
+
+    pub fn admit_sink_into_rows_kind(
+        tensors: MatmulTensors<MatmulSinkOutput>,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+        if tensors.is_read_for(rows_kind) {
+            return Ok(tensors);
+        }
+        let mut rebuilt = Self::admit_sink_written_in(
+            &tensors.client,
+            tensors.lhs,
+            tensors.rhs,
+            tensors.out.elem,
+            rows_kind,
+        )?;
+        rebuilt.reading = tensors.reading;
+        rebuilt.workspace = tensors.workspace;
+        Ok(rebuilt)
+    }
+
+    pub fn admit_for_region(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+        half: PlainTensor,
+    ) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
+        let (lhs, rhs, [rows, columns]) = region_inputs(client, lhs, rhs, roles)?;
+        if half.is_tiled()
+            || !half.is_nonoverlapping()
+            || half.shape().as_slice() != [rows, columns]
+            || !MatmulInputs::VERIFIED.contains(&half.elem())
+        {
+            return Err(MATMUL_REGION_OUTPUT_MISSHAPEN);
+        }
+        if !half.runs_on(client) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
+        }
+        let elem = half.elem();
+        Ok(MatmulTensors {
+            client: client.clone(),
+            lhs,
+            rhs,
+            out: MatmulRegionOutput {
+                half: Some(half),
+                shape: [rows, columns],
+                elem,
+                roles,
+            },
+            rows_kind: MatmulRowsKind::Whole,
+            table: None,
+            reading: MatmulReading::AsStored,
+            workspace: None,
+            stated: StatedProblem::default(),
+        })
+    }
+
+    /// # Assumptions
+    ///
+    /// - `elem` is supported on `client`'s device.
+    pub fn admit_for_region_unbound(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        roles: ColumnRoles,
+        elem: ElemType,
+    ) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
+        let (lhs, rhs, shape) = region_inputs(client, lhs, rhs, roles)?;
+        Ok(MatmulTensors {
+            client: client.clone(),
+            lhs,
+            rhs,
+            out: MatmulRegionOutput {
+                half: None,
+                shape,
+                elem,
+                roles,
+            },
+            rows_kind: MatmulRowsKind::Whole,
+            table: None,
+            reading: MatmulReading::AsStored,
+            workspace: None,
+            stated: StatedProblem::default(),
+        })
+    }
+
+    /// # Assumptions
+    ///
+    /// - `rhs` has logical rank `>= 1` when `index` is [`MatmulIndex::Slab`].
+    pub fn matrix_of(rhs: &PlainTensor, index: MatmulIndex) -> PlainTensor {
+        match index {
+            MatmulIndex::Slab { .. } => strip_slab_axis(rhs),
+            MatmulIndex::RunOfK => rhs.clone(),
+        }
+    }
+
+    /// Total rows of `lhs` with leading batch dims merged, preserving exact product even when
+    /// `k == 0`.
+    pub fn rows_of(lhs: &StoredTensor) -> usize {
+        match lhs.read().sums_values() {
+            true => merged_rows(lhs.values()),
+            false => lhs.extent([M, K], M),
         }
     }
 }
 
-pub fn written_in(
+fn strip_slab_axis(rhs: &PlainTensor) -> PlainTensor {
+    let mut slab = rhs.meta();
+    slab.remove(0);
+    rhs.viewed(slab)
+}
+
+fn merged_rows(tensor: &PlainTensor) -> usize {
+    let shape = tensor.shape();
+    let rank = shape.rank();
+    shape.as_slice()[..rank.saturating_sub(1)].iter().product()
+}
+
+fn packed_default(
     client: &Client,
     lhs: StoredTensor,
     rhs: StoredTensor,
-    out: ElemType,
 ) -> Result<MatmulTensors, Decline> {
+    let out = packed_output(&lhs, &rhs);
     packed(client, lhs, rhs, out)
 }
 
-pub fn writing_into(
+fn float_into(
     client: &Client,
-    lhs: StoredTensor,
-    rhs: StoredTensor,
+    lhs: PlainTensor,
+    rhs: PlainTensor,
     out: PlainTensor,
     rows_kind: MatmulRowsKind,
 ) -> Result<MatmulTensors, Decline> {
-    let (lhs, rhs) = match (lhs, rhs) {
-        (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
-            (lhs.into_values(), rhs.into_values())
-        }
-        (lhs, rhs) => return packed_into(client, lhs, rhs, out),
-    };
     let out_shape = Operands::out_shape(&lhs, &rhs, rows_kind)?;
     // Check `out.is_tiled()` BEFORE restriding lone axes so tiled outputs are never stripped.
     if out.is_tiled()
@@ -93,10 +291,7 @@ pub fn writing_into(
         client: client.clone(),
         lhs: StoredTensor::plain(operands.lhs),
         rhs: StoredTensor::plain(operands.rhs),
-        out: MatmulOutputBuffer {
-            tensor: None,
-            bound,
-        },
+        out: MatmulOutputBuffer::new(None, bound),
         rows_kind,
         table: None,
         reading: MatmulReading::AsStored,
@@ -105,55 +300,22 @@ pub fn writing_into(
     })
 }
 
-pub fn indexed(
-    client: &Client,
-    lhs: PlainTensor,
-    rhs: StoredTensor,
-    table: MatmulIndexTable,
-    out: PlainTensor,
-    rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors, Decline> {
-    if table.entries().elem() != ElemType::UInt(UIntKind::U32) || table.entries().is_tiled() {
-        return Err(MATMUL_TABLE_NOT_U32);
-    }
-    admit_grouped_rows(&lhs, &table)?;
-    match rhs.read() {
-        StoredRead::Float => indexed_float(client, lhs, rhs.into_values(), table, out, rows_kind),
-        StoredRead::ScalesAlong(_) => Err(MATMUL_SCALED_BESIDE_FLOAT),
-        StoredRead::Blocks(_) => indexed_packed(client, lhs, rhs, table, out),
-    }
-}
-
-pub fn beside_packed(
-    client: &Client,
-    tensor: PlainTensor,
-    dimensions: [Dimension; 2],
-    k: usize,
-) -> Result<PlainTensor, Decline> {
-    if !MatmulInputs::FLOATS.contains(&tensor.elem()) {
-        return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
-    }
-    if !tensor.runs_on(client) {
-        return Err(ELEMENT_NOT_ON_DEVICE);
-    }
-    if !contracts(tensor.shape().as_slice(), dimensions, k) {
-        return Err(MATMUL_CONTRACTIONS_DISAGREE);
-    }
-    Ok(tensor.make_contiguous(client))
-}
-
-pub fn sink(
+fn sink_with_elem(
     client: &Client,
     lhs: StoredTensor,
     rhs: StoredTensor,
+    elem: Option<ElemType>,
     rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors<Geometry>, Decline> {
-    match (lhs, rhs) {
-        (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
-            let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
-            sink_float(client, lhs, rhs, rows_kind)
-        }
-        (lhs, rhs) => sink_packed(client, lhs, rhs),
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+    match (lhs.read(), rhs.read()) {
+        (StoredRead::Float, StoredRead::Float) => sink_float(
+            client,
+            lhs.into_values(),
+            rhs.into_values(),
+            elem,
+            rows_kind,
+        ),
+        _ => sink_packed(client, lhs, rhs, elem),
     }
 }
 
@@ -171,108 +333,21 @@ fn region_inputs(
         return Err(MATMUL_REGION_ROLES_UNLAID);
     }
     let (lhs, rhs, _k) = stored_inputs(client, lhs, rhs)?;
-    let rows = rows_of(&lhs);
+    let rows = MatmulAdmitter::rows_of(&lhs);
     let columns = roles
         .role_width(rhs.extent([K, N], N))
         .ok_or(MATMUL_REGION_ROLES_UNLAID)?;
     Ok((lhs, rhs, [rows, columns]))
 }
 
-pub fn for_region(
-    client: &Client,
-    lhs: StoredTensor,
-    rhs: StoredTensor,
-    roles: ColumnRoles,
-    half: PlainTensor,
-) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
-    let (lhs, rhs, [rows, columns]) = region_inputs(client, lhs, rhs, roles)?;
-    if half.is_tiled()
-        || !half.is_nonoverlapping()
-        || half.shape().as_slice() != [rows, columns]
-        || !MatmulInputs::VERIFIED.contains(&half.elem())
-    {
-        return Err(MATMUL_REGION_OUTPUT_MISSHAPEN);
-    }
-    if !half.runs_on(client) {
-        return Err(ELEMENT_NOT_ON_DEVICE);
-    }
-    let elem = half.elem();
-    Ok(MatmulTensors {
-        client: client.clone(),
-        lhs,
-        rhs,
-        out: MatmulRegionOutput {
-            half: Some(half),
-            shape: [rows, columns],
-            elem,
-            roles,
-        },
-        rows_kind: MatmulRowsKind::Whole,
-        table: None,
-        reading: MatmulReading::AsStored,
-        workspace: None,
-        stated: StatedProblem::default(),
-    })
-}
-
-pub fn for_region_unbound(
-    client: &Client,
-    lhs: StoredTensor,
-    rhs: StoredTensor,
-    roles: ColumnRoles,
-    elem: ElemType,
-) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
-    let (lhs, rhs, shape) = region_inputs(client, lhs, rhs, roles)?;
-    Ok(MatmulTensors {
-        client: client.clone(),
-        lhs,
-        rhs,
-        out: MatmulRegionOutput {
-            half: None,
-            shape,
-            elem,
-            roles,
-        },
-        rows_kind: MatmulRowsKind::Whole,
-        table: None,
-        reading: MatmulReading::AsStored,
-        workspace: None,
-        stated: StatedProblem::default(),
-    })
-}
-
-pub fn matrix_of(rhs: &PlainTensor, index: MatmulIndex) -> PlainTensor {
-    match index {
-        MatmulIndex::Slab { .. } => {
-            let mut slab = rhs.meta();
-            slab.remove(0);
-            rhs.viewed(slab)
-        }
-        MatmulIndex::RunOfK => rhs.clone(),
-    }
-}
-
-/// Total rows of `lhs` with leading batch dims merged, preserving exact product even when
-/// `k == 0`.
-pub fn rows_of(lhs: &StoredTensor) -> usize {
-    match lhs.read().sums_values() {
-        true => {
-            let shape = lhs.values().shape();
-            let rank = shape.rank();
-            shape.as_slice()[..rank.saturating_sub(1)].iter().product()
-        }
-        false => lhs.extent([M, K], M),
-    }
-}
-
-pub fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
+fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
     [lhs, rhs]
         .into_iter()
         .find(|input| input.read() == StoredRead::Float)
         .map_or(MatmulRoutineProblem::PACKED, |input| input.values().elem())
 }
 
-pub fn stored_inputs(
+fn stored_inputs(
     client: &Client,
     lhs: StoredTensor,
     rhs: StoredTensor,
@@ -293,10 +368,32 @@ fn sink_float(
     client: &Client,
     lhs: PlainTensor,
     rhs: PlainTensor,
+    elem: Option<ElemType>,
     rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors<Geometry>, Decline> {
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+    if let Some(out) = elem
+        && !MatmulInputs::VERIFIED.contains(&out)
+    {
+        return Err(MATMUL_OUTPUT_UNREAD);
+    }
+    Operands::out_shape(&lhs, &rhs, rows_kind)?;
+    if lhs.elem() != rhs.elem() || !MatmulInputs::VERIFIED.contains(&lhs.elem()) {
+        return Err(MATMUL_ELEMENT_UNVERIFIED);
+    }
+    if let Some(out) = elem
+        && matches!(lhs.elem(), ElemType::Int(_)) != matches!(out, ElemType::Int(_))
+    {
+        return Err(MATMUL_OUTPUT_UNREAD);
+    }
+    if let Some(out) = elem
+        && !PlainTensor::elem_runs_on(client, out)
+    {
+        return Err(ELEMENT_NOT_ON_DEVICE);
+    }
     let operands = Operands::read(client, lhs, rhs, rows_kind)?;
-    let out = Geometry::row_major(&operands.sink_shape());
+    let geometry = Geometry::row_major(&operands.sink_shape());
+    let elem = elem.unwrap_or_else(|| operands.lhs.elem());
+    let out = MatmulSinkOutput { geometry, elem };
     Ok(MatmulTensors {
         client: client.clone(),
         lhs: StoredTensor::plain(operands.lhs),
@@ -314,9 +411,21 @@ fn sink_packed(
     client: &Client,
     lhs: StoredTensor,
     rhs: StoredTensor,
-) -> Result<MatmulTensors<Geometry>, Decline> {
+    elem: Option<ElemType>,
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+    let elem = elem.unwrap_or_else(|| packed_output(&lhs, &rhs));
+    if !MatmulInputs::FLOATS.contains(&elem) {
+        return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+    }
+    if rhs.packing().is_none() && lhs.packing().is_none() {
+        return Err(MATMUL_SCALED_BESIDE_FLOAT);
+    }
+    if !PlainTensor::elem_runs_on(client, elem) {
+        return Err(ELEMENT_NOT_ON_DEVICE);
+    }
     let (lhs, rhs, _k) = stored_inputs(client, lhs, rhs)?;
-    let out = Geometry::row_major(&[rows_of(&lhs), rhs.extent([K, N], N)]);
+    let geometry = Geometry::row_major(&[MatmulAdmitter::rows_of(&lhs), rhs.extent([K, N], N)]);
+    let out = MatmulSinkOutput { geometry, elem };
     Ok(MatmulTensors {
         client: client.clone(),
         lhs,
@@ -377,7 +486,7 @@ fn indexed_float(
     if lhs.is_tiled_column_first() || rhs.is_tiled_column_first() {
         return Err(MATMUL_COLUMN_FIRST_TILES);
     }
-    let matrix_shape = matrix_of(&rhs, table.index()).shape();
+    let matrix_shape = MatmulAdmitter::matrix_of(&rhs, table.index()).shape();
     let out = indexed_output(client, &lhs, matrix_shape[0], matrix_shape[1], &table, out)?;
     let (lhs, rhs) = MatmulInputs::new(client, lhs, rhs)?
         .addressable(client)
@@ -409,7 +518,7 @@ fn indexed_packed(
         return Err(MATMUL_STACK_NOT_THE_TABLES);
     }
     let k = rhs.matrix_extent(K);
-    let lhs = beside_packed(client, lhs, [M, K], k)?;
+    let lhs = MatmulAdmitter::admit_beside_packed(client, lhs, [M, K], k)?;
     let out = indexed_output(client, &lhs, k, rhs.matrix_extent(N), &table, out)?;
     Ok(MatmulTensors {
         client: client.clone(),
@@ -440,22 +549,7 @@ fn indexed_output(
     let out_shape = match table.index().grouped_lhs() {
         Some(GroupedLhs::Gathered) => gathered_output_shape(shape.as_slice(), &out, n)?,
         Some(GroupedLhs::Runs) => flat_output_shape(shape.as_slice(), n)?,
-        None => {
-            let table_batches = table.entries().shape();
-            let lhs_batches = &shape.as_slice()[..rank - 2];
-            if lhs_batches.len() > table_batches.len() {
-                return Err(MATMUL_BATCHES_DO_NOT_BROADCAST);
-            }
-            // Right-aligned check: each lhs batch dim must equal the corresponding table batch
-            // dim or be 1 (broadcast to the table's batch grid).
-            let pad = table_batches.len() - lhs_batches.len();
-            for (&l, &t) in lhs_batches.iter().zip(&table_batches.as_slice()[pad..]) {
-                if l != t && l != 1 {
-                    return Err(MATMUL_BATCHES_DO_NOT_BROADCAST);
-                }
-            }
-            [table_batches.as_slice(), &[shape[rank - 2], n]].concat()
-        }
+        None => broadcast_indexed_shape(shape.as_slice(), table, n)?,
     };
     if out.is_tiled()
         || !out.is_nonoverlapping()
@@ -467,10 +561,29 @@ fn indexed_output(
     if !out.runs_on(client) {
         return Err(ELEMENT_NOT_ON_DEVICE);
     }
-    Ok(MatmulOutputBuffer {
-        tensor: None,
-        bound: out,
-    })
+    Ok(MatmulOutputBuffer::new(None, out))
+}
+
+fn broadcast_indexed_shape(
+    shape: &[usize],
+    table: &MatmulIndexTable,
+    n: usize,
+) -> Result<Vec<usize>, Decline> {
+    let rank = shape.len();
+    let table_batches = table.entries().shape();
+    let lhs_batches = &shape[..rank - 2];
+    if lhs_batches.len() > table_batches.len() {
+        return Err(MATMUL_BATCHES_DO_NOT_BROADCAST);
+    }
+    // Right-aligned check: each lhs batch dim must equal the corresponding table batch
+    // dim or be 1 (broadcast to the table's batch grid).
+    let pad = table_batches.len() - lhs_batches.len();
+    for (&l, &t) in lhs_batches.iter().zip(&table_batches.as_slice()[pad..]) {
+        if l != t && l != 1 {
+            return Err(MATMUL_BATCHES_DO_NOT_BROADCAST);
+        }
+    }
+    Ok([table_batches.as_slice(), &[shape[rank - 2], n]].concat())
 }
 
 fn flat_output_shape(shape: &[usize], n: usize) -> Result<Vec<usize>, Decline> {
@@ -513,7 +626,8 @@ fn stored_beside_packed(
 ) -> Result<StoredTensor, Decline> {
     match operand.read() {
         StoredRead::Float => {
-            beside_packed(client, operand.into_values(), dimensions, k).map(StoredTensor::plain)
+            MatmulAdmitter::admit_beside_packed(client, operand.into_values(), dimensions, k)
+                .map(StoredTensor::plain)
         }
         StoredRead::ScalesAlong(_) => scaled_beside_packed(client, operand, dimensions, k, block),
         StoredRead::Blocks(_) => Ok(operand),
@@ -559,10 +673,7 @@ fn float(
         client: client.clone(),
         lhs: StoredTensor::plain(operands.lhs),
         rhs: StoredTensor::plain(operands.rhs),
-        out: MatmulOutputBuffer {
-            tensor: Some(tensor),
-            bound,
-        },
+        out: MatmulOutputBuffer::new(Some(tensor), bound),
         rows_kind,
         table: None,
         reading: MatmulReading::AsStored,
@@ -589,10 +700,7 @@ fn packed(
         client: client.clone(),
         lhs,
         rhs,
-        out: MatmulOutputBuffer {
-            tensor: Some(tensor),
-            bound,
-        },
+        out: MatmulOutputBuffer::new(Some(tensor), bound),
         rows_kind: MatmulRowsKind::Whole,
         table: None,
         reading: MatmulReading::AsStored,
@@ -623,10 +731,7 @@ fn packed_into(
         client: client.clone(),
         lhs,
         rhs,
-        out: MatmulOutputBuffer {
-            tensor: None,
-            bound: out,
-        },
+        out: MatmulOutputBuffer::new(None, out),
         rows_kind: MatmulRowsKind::Whole,
         table: None,
         reading: MatmulReading::AsStored,
@@ -651,10 +756,10 @@ fn beside_packed_inputs(
 
 /// The operands as a launch holding rows one way binds them, and the output it allocates.
 struct Operands {
-    lhs: PlainTensor,
-    rhs: PlainTensor,
-    out_shape: Vec<usize>,
-    rows_kind: MatmulRowsKind,
+    pub lhs: PlainTensor,
+    pub rhs: PlainTensor,
+    pub out_shape: Vec<usize>,
+    pub rows_kind: MatmulRowsKind,
 }
 
 impl Operands {
@@ -817,5 +922,246 @@ impl Operands {
             .into_iter()
             .chain([lhs_shape[rank - 2], rhs_shape[rank - 1]])
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{FloatKind, IntKind, UIntKind};
+    use cubecl::std::tensor::TensorHandle;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme;
+    use cubek_test_utils::client;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const F64: ElemType = ElemType::Float(FloatKind::F64);
+    const I32: ElemType = ElemType::Int(IntKind::I32);
+    const U32: ElemType = ElemType::UInt(UIntKind::U32);
+
+    fn zeros(client: &Client, shape: &[usize], elem: ElemType) -> PlainTensor {
+        PlainTensor::from_handle(TensorHandle::zeros(client, shape.to_vec(), elem))
+    }
+
+    fn nvfp4_operand(client: &Client, across: Dimension, rows: usize, k: usize) -> StoredTensor {
+        let scheme = nvfp4_row_scheme();
+        let words = zeros(client, &[rows, k / scheme.num_quants()], U32);
+        let block_scales = zeros(client, &[rows, k / 16 / 4], U32);
+        StoredTensor::new(
+            words,
+            block_scales,
+            Some(zeros(client, &[1, 1], U32)),
+            scheme,
+            K,
+            None,
+            [(across, rows), (K, k)],
+        )
+    }
+
+    fn supported_float_override(client: &Client) -> Option<ElemType> {
+        [F16, BF16]
+            .into_iter()
+            .find(|&elem| PlainTensor::elem_runs_on(client, elem))
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_float() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let sink = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_packed() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let sink = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            out_elem,
+            MatmulRowsKind::Whole,
+        )
+        .expect("supported float output element is admitted for packed inputs");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_declines_unverified_output_element() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            F64,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_written_in_declines_unsupported_device_element() {
+        let client = client();
+        let Some(unsupported) = MatmulInputs::FLOATS
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
+            return;
+        };
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            unsupported,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(ELEMENT_NOT_ON_DEVICE));
+    }
+
+    #[test]
+    fn admit_sink_written_in_declines_unsupported_device_element_for_packed() {
+        let client = client();
+        let Some(unsupported) = MatmulInputs::FLOATS
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
+            return;
+        };
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            unsupported,
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(ELEMENT_NOT_ON_DEVICE));
+    }
+
+    #[test]
+    fn sink_written_in_declines_integer_output_for_packed_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            I32,
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED));
+    }
+
+    #[test]
+    fn sink_written_in_declines_cross_family_output_for_float_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            I32,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_written_in_declines_cross_family_output_for_integer_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], I32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], I32)),
+            BF16,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_into_rows_kind_preserves_output_element() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let tiled = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let whole = MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Whole)
+            .expect("converting rows kind preserves explicit output element");
+
+        assert_eq!(whole.rows_kind(), MatmulRowsKind::Whole);
+        assert_eq!(whole.out().elem, out_elem);
+        assert_eq!(whole.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_into_rows_kind_keeps_compatible_tensors() {
+        let client = client();
+        let out_elem = supported_float_override(&client).unwrap_or(F32);
+        let tiled = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let kept = MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Tiled)
+            .expect("compatible rows kind returns tensors unchanged");
+
+        assert_eq!(kept.rows_kind(), MatmulRowsKind::Tiled);
+        assert_eq!(kept.out().elem, out_elem);
+    }
+
+    #[test]
+    fn admit_sink_into_rows_kind_declines_batched_rhs_for_whole_rows() {
+        let client = client();
+        let tiled = MatmulAdmitter::admit_sink(
+            &client,
+            StoredTensor::plain(zeros(&client, &[2, 4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[2, 8, 16], F32)),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("batched tiled sink is admitted");
+
+        let declined =
+            MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Whole).err();
+
+        assert_eq!(declined, Some(MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH));
     }
 }
