@@ -964,6 +964,67 @@ mod tests {
         }
     }
 
+    /// The NVFP4 Rows blueprint the RTX PRO 6000 prepares first for 64 rows of 256 columns a
+    /// role, with its problem and its grid.
+    fn nvfp4_rows_prepared() -> (
+        GatedProductProblem,
+        CubeStagedGatedProductRoutineBlueprint,
+        Grid,
+    ) {
+        let hw = rtx_pro_6000_for_amax();
+        let problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
+        let (blueprint, grid) = CubeStagedGatedProductRoutine::settings(&hw)
+            .into_iter()
+            .find_map(|s| CubeStagedGatedProductRoutine::prepare(&hw, &problem, &s).ok())
+            .expect("RTX PRO 6000 admits NVFP4 Rows");
+        (problem, blueprint, grid)
+    }
+
+    /// The estimate writes each row of a cube's box once, its run the box's columns as NVFP4
+    /// stores them: half a byte a value and a block scale a byte.
+    #[test]
+    fn the_estimate_writes_a_quantized_output_as_its_scheme_stores_it() {
+        let (problem, blueprint, grid) = nvfp4_rows_prepared();
+        let mut estimate = KernelEstimate::from(&grid);
+        CubeStagedGatedProductRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+        let columns = blueprint.product.cube_box_col_count();
+        let run_bytes = columns / 2 + columns / 16;
+        let rows = blueprint.product.cube_box_row_count() as u64;
+        let staging = estimate.staging.expect("the matmul stages its operands");
+        assert_eq!(
+            staging.writes,
+            vec![GlobalStream {
+                bytes: rows * run_bytes as u64,
+                run_bytes,
+            }]
+        );
+    }
+
+    /// Under a scheme no setting serves, the estimate leaves the matmul's as it is: nothing here
+    /// counts what that scheme stores.
+    #[test]
+    fn the_estimate_under_a_scheme_no_setting_serves_is_the_matmul_estimate() {
+        let (problem, blueprint, grid) = nvfp4_rows_prepared();
+        let unserved = GatedProductProblem {
+            epilogue: another_scheme(),
+            ..problem
+        };
+        let mut estimate = KernelEstimate::from(&grid);
+        CubeStagedGatedProductRoutine::estimate(&unserved, &blueprint, &grid, &mut estimate);
+        let region_problem = CubeStagedRegionProblem {
+            product: unserved.product.clone(),
+            spec: CubeStagedGatedProductRoutine::region_spec(&unserved),
+        };
+        let mut matmul = KernelEstimate::from(&grid);
+        <CubeStagedRegionMatmulRoutine as Routine>::estimate(
+            &region_problem,
+            blueprint.product.blueprint(),
+            &grid,
+            &mut matmul,
+        );
+        assert_eq!(estimate, matmul);
+    }
+
     /// A quantized output binds no half and states the narrowest width, which is the width the
     /// call stated as a dense row of one element.
     #[test]
