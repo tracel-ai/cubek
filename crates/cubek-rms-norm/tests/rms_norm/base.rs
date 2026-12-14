@@ -15,15 +15,15 @@ use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 use half::f16;
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// The `ε` every case adds to the mean of squares.
-pub(crate) const EPSILON: f32 = 1e-6;
+pub const EPSILON: f32 = 1e-6;
 
 /// Which declines a routine may answer a case with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Declines {
+pub enum Declines {
     /// None: the family's floor, which a decline would leave with nothing to fall back on.
     Never,
     /// Its microkernel's own, where the device runs none at the case.
@@ -62,7 +62,7 @@ impl Rows {
     }
 
     /// Every case a routine is held to.
-    pub(crate) fn awkward() -> [Self; 9] {
+    pub fn awkward() -> [Self; 9] {
         [
             // Decode steps: the model's row, and a head norm's rows.
             Self::new(1, 2560),
@@ -133,7 +133,7 @@ impl Rows {
 
 /// A routine at one of its settings, on one case, in one element.
 #[derive(Clone)]
-pub(crate) struct RmsNormCase<R: RmsNormRoutine<M>, M: Microkernel> {
+pub struct RmsNormCase<R: RmsNormRoutine<M>, M: Microkernel> {
     candidate: RmsNormRoutineCandidate<R>,
     element: ElemType,
     rows: Rows,
@@ -153,14 +153,14 @@ impl<R: RmsNormRoutine<M>, M: Microkernel> core::fmt::Debug for RmsNormCase<R, M
 }
 
 /// An RMS-norm routine against the reference, refusing only as `declines` allows.
-pub(crate) struct RmsNorm<R, M> {
+pub struct RmsNorm<R, M> {
     routine: R,
     declines: Declines,
     microkernel: core::marker::PhantomData<M>,
 }
 
 impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
-    pub(crate) fn new(routine: R, declines: Declines) -> Self {
+    pub fn new(routine: R, declines: Declines) -> Self {
         Self {
             routine,
             declines,
@@ -169,7 +169,7 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 
     /// Every setting the routine lists on the test device, in `f32` and `f16`, on every case.
-    pub(crate) fn every_case(&self) -> Vec<RmsNormCase<R, M>> {
+    pub fn every_case(&self) -> Vec<RmsNormCase<R, M>> {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         RmsNormRoutineCandidate::list(self.routine, &hw)
             .into_iter()

@@ -2,11 +2,11 @@
 
 use core::num::NonZeroUsize;
 use cubecl::tile::stage::Pipelining;
-use cubek_attention::kernels::{CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings};
-use cubek_microkernel::attention::CacheLines;
-use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernelSettings, CubeAttentionPlaneSettings,
+use cubek_attention::{
+    AttentionKernel, AttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
 };
+use cubek_microkernel::attention::CacheLines;
+use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
 use cubek_microkernel::attention::plane::{PlaneFragmentAttentionMicrokernelSettings, QueryHolder};
 use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
@@ -22,18 +22,21 @@ use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 /// The cube staged routine's lead on every prompt case.
 #[test]
 fn the_cube_staged_routine_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS));
 }
 
 /// Planes that split the same rows' keys merge their state before they write it.
 #[test]
 fn planes_splitting_the_keys_match_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let split = forward
         .settings()
         .into_iter()
-        .filter(|settings| settings.microkernel.planes_along_keys.get() > 1)
+        .filter(|settings| {
+            matches!(settings, AttentionRoutineSettings::CubeStaged(settings)
+                if settings.microkernel.planes_along_keys.get() > 1)
+        })
         .take(1);
     forward.check(forward.at(split, &[PROMPT]));
 }
@@ -43,19 +46,22 @@ fn planes_splitting_the_keys_match_the_host() {
 /// this checks against the host.
 #[test]
 fn a_swizzled_stage_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
-    let swizzled =
-        forward
-            .settings()
-            .into_iter()
-            .take(1)
-            .map(|lead| CubeStagedAttentionRoutineSettings {
-                microkernel: CubeAttentionMicrokernelSettings {
-                    layout: StageLayout::SwizzledBlocks,
-                    ..lead.microkernel
-                },
-                ..lead
-            });
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let swizzled = forward
+        .settings()
+        .into_iter()
+        .take(1)
+        .filter_map(|lead| match lead {
+            AttentionRoutineSettings::CubeStaged(lead) => Some(lead),
+            _ => None,
+        })
+        .map(|lead| CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                layout: StageLayout::SwizzledBlocks,
+                ..lead.microkernel
+            },
+            ..lead
+        });
     forward.check(forward.at(swizzled, &[PROMPT_WIDE]));
 }
 
@@ -75,12 +81,10 @@ fn held_queries() -> [CubeStagedAttentionRoutineSettings; 5] {
     .map(|(heads, planes, keys, ring, values)| {
         let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
         CubeStagedAttentionRoutineSettings {
-            microkernel: CubeAttentionMicrokernelSettings {
-                plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
-                        .querying(QueryHolder::Registers)
-                        .along(values),
-                ),
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
+                    .querying(QueryHolder::Registers)
+                    .along(values),
                 heads: NonZeroUsize::new(heads).unwrap(),
                 planes_along_queries: NonZeroUsize::new(planes).unwrap(),
                 pipelining: ring,
@@ -96,7 +100,7 @@ fn held_queries() -> [CubeStagedAttentionRoutineSettings; 5] {
 /// casts them as they load beside `e4m3` keys, the probabilities cast to `e4m3` values' own.
 #[test]
 fn a_query_held_in_registers_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at(held_queries(), &[PROMPT_WIDE, PROMPT_HEAD_DIM_256]));
     forward.check(forward.at(held_queries(), &PROMPTS_WIDE_FP8));
 }
@@ -104,14 +108,12 @@ fn a_query_held_in_registers_matches_the_host() {
 /// Values staged along the keys beside a query staged with them.
 #[test]
 fn values_along_the_keys_beside_a_staged_query_match_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     let along_keys = CubeStagedAttentionRoutineSettings {
-        microkernel: CubeAttentionMicrokernelSettings {
-            plane: CubeAttentionPlaneSettings::Fragment(
-                PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                    .along(CacheLines::AlongKeys),
-            ),
+        microkernel: CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                .along(CacheLines::AlongKeys),
             layout: StageLayout::PaddedRows,
             ..lead.microkernel
         },
@@ -125,7 +127,7 @@ fn values_along_the_keys_beside_a_staged_query_match_the_host() {
 /// names, each side in the lines it is staged along.
 #[test]
 fn a_query_held_in_registers_reads_a_paged_cache() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at(held_queries(), &PROMPTS_WIDE_PAGED));
     forward.check(forward.at(held_queries(), &PROMPTS_HEAD_DIM_256_PAGED));
 }
@@ -133,7 +135,7 @@ fn a_query_held_in_registers_reads_a_paged_cache() {
 /// The cube staged routine's lead over a cache in pages.
 #[test]
 fn the_cube_staged_routine_reads_a_paged_cache() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED));
 }
 
@@ -142,7 +144,7 @@ fn the_cube_staged_routine_reads_a_paged_cache() {
 /// hold declines.
 #[test]
 fn every_cube_staged_setting_matches_the_host_at_a_head_dim_of_256() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&[PROMPT_HEAD_DIM_256]));
 }
 
@@ -151,7 +153,7 @@ fn every_cube_staged_setting_matches_the_host_at_a_head_dim_of_256() {
 /// each a different kernel.
 #[test]
 fn every_cube_staged_setting_matches_the_host_at_a_head_dim_of_128() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&[PROMPT_WIDE]));
 }
 
@@ -160,7 +162,7 @@ fn every_cube_staged_setting_matches_the_host_at_a_head_dim_of_128() {
 /// beside the probabilities cast to `e4m3`, or widened to the query's element by their stage.
 #[test]
 fn every_cube_staged_setting_reads_every_fp8_cache() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_FP8));
 }
 
@@ -169,7 +171,7 @@ fn every_cube_staged_setting_reads_every_fp8_cache() {
 /// `e4m3` beside the values, would round to zero while the softmax's sum still counts them.
 #[test]
 fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&[PROMPT_SUNK_FP8]));
 }
 
@@ -178,7 +180,7 @@ fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
 /// and the output drains under the values'.
 #[test]
 fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
 }
 
@@ -187,7 +189,7 @@ fn pipelined_lead_settings() -> [CubeStagedAttentionRoutineSettings; 3] {
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE].map(|pipelining| {
         CubeStagedAttentionRoutineSettings {
-            microkernel: CubeAttentionMicrokernelSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
                 pipelining,
                 ..lead.microkernel
             },
@@ -200,7 +202,7 @@ fn pipelined_lead_settings() -> [CubeStagedAttentionRoutineSettings; 3] {
 /// unmasked walk with a zero-stage tail across all pipeline depths.
 #[test]
 fn full_exact_staged_walk_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let case = AttentionCase {
         seq_q: 32,
         seq_kv: 64,
@@ -214,7 +216,7 @@ fn full_exact_staged_walk_matches_the_host() {
 /// pipelined unmasked prefix to the single-stage bounds-checked tail across all pipeline depths.
 #[test]
 fn full_ragged_staged_walk_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let case = AttentionCase {
         seq_q: 21,
         seq_kv: 73,
@@ -228,7 +230,7 @@ fn full_ragged_staged_walk_matches_the_host() {
 /// directly across all pipeline depths.
 #[test]
 fn causal_short_prefix_staged_walk_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let case = AttentionCase {
         seq_q: 37,
         seq_kv: 37,
@@ -241,7 +243,7 @@ fn causal_short_prefix_staged_walk_matches_the_host() {
 /// interior across all pipeline depths, on both dense and paged long caches.
 #[test]
 fn windowed_staged_walk_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let case = AttentionCase {
         seq_q: 37,
         seq_kv: 97,
@@ -263,7 +265,7 @@ fn windowed_staged_walk_matches_the_host() {
 /// across all pipeline depths.
 #[test]
 fn masked_staged_walk_matches_the_host() {
-    let forward = Forward::new(CubeStagedAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeStaged);
     let case = AttentionCase {
         seq_q: 37,
         seq_kv: 97,

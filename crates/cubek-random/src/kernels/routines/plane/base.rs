@@ -15,16 +15,25 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlaneRandomRoutine;
 
-/// How many planes a cube holds.
+/// Values a lane writes by default: enough draws to hide the generator's latency.
+const DEFAULT_VALUES_PER_LANE: usize = 128;
+
+/// How many planes a cube holds, and how many values each lane writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRandomRoutineSettings {
     pub microkernel: PlaneRandomMicrokernelSettings,
     pub planes: usize,
+    /// Values one lane writes over its plane's run, rounded up to whole draws.
+    pub values_per_lane: usize,
 }
 
 impl core::fmt::Display for PlaneRandomRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} planes={}", self.microkernel, self.planes)
+        write!(
+            f,
+            "{} planes={} values-per-lane={}",
+            self.microkernel, self.planes, self.values_per_lane
+        )
     }
 }
 
@@ -46,7 +55,7 @@ impl Routine for PlaneRandomRoutine {
 
     /// Eight planes a cube by default, then four and sixteen, of those a cube of the device
     /// holds; the fullest cube it holds where it holds none of them, as a CPU runtime of few
-    /// cores, where a plane is one unit.
+    /// cores, where a plane is one unit. 128 values a lane.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let fit = hw.full_cube_planes();
         let held: Vec<usize> = [8, 4, 16]
@@ -62,6 +71,7 @@ impl Routine for PlaneRandomRoutine {
                     .map(move |&planes| PlaneRandomRoutineSettings {
                         microkernel,
                         planes,
+                        values_per_lane: DEFAULT_VALUES_PER_LANE,
                     })
             })
             .collect()
@@ -81,14 +91,23 @@ impl Routine for PlaneRandomRoutine {
         problem: &RandomRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.served()?;
         let microkernel = PlaneRandomMicrokernel::best(hw, &(), &settings.microkernel)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let width = problem.width(hw.vector_ceiling(problem.element), vectorization);
         let lanes = hw.dispatch_plane_size() as usize;
+        let lines_per_draw = problem.lines_per_draw;
+        let steps = settings
+            .values_per_lane
+            .div_ceil(width * lines_per_draw)
+            .max(1);
         let partitioning = Partitioning::new(
             problem.space(),
-            Levels::leaf(&[(VALUES, lanes * microkernel.values_per_lane)])
+            Levels::leaf(&[(VALUES, width)])
+                .units(&[(VALUES, lanes)])
+                .walk(&[(VALUES, lines_per_draw)])
+                .walk(&[(VALUES, steps)])
                 .launch_planes(
                     &[VALUES],
                     PlaneOrder::new(&[(VALUES, settings.planes)], CubeOrder::RowMajor),
@@ -121,9 +140,9 @@ impl Routine for PlaneRandomRoutine {
 }
 
 impl RandomRoutine for PlaneRandomRoutine {
-    fn bind(
+    fn bind<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         blueprint: &PlaneRandomRoutineBlueprint,
         grid: &Grid,
     ) -> Result<RandomBinding, Decline> {
@@ -132,7 +151,7 @@ impl RandomRoutine for PlaneRandomRoutine {
 
     fn dispatch<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         binding: RandomBinding,
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
@@ -147,7 +166,6 @@ impl RandomRoutine for PlaneRandomRoutine {
                 tensor.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                blueprint.width,
                 binding.output.arg(),
                 binding.launcher.partitioning_arg(),
                 args,
@@ -156,5 +174,34 @@ impl RandomRoutine for PlaneRandomRoutine {
                 tensor.problem().element,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+    use cubek_std::devices;
+
+    /// A problem whose distribution writes no value of its element declines first, naming why.
+    #[test]
+    fn an_unserved_element_declines() {
+        let hw = devices::m2_pro();
+        let problem = RandomRoutineProblem {
+            values: 64,
+            element: ElemType::Float(FloatKind::E4M3),
+            lines_per_draw: 1,
+            unserved: Some("a uniform draw writes no e4m3"),
+            alignment: ElemAlignment::dense_rows(64),
+        };
+        let settings = PlaneRandomRoutine::settings(&hw)[0];
+        let declined = PlaneRandomRoutine::prepare(&hw, &problem, &settings);
+        assert_eq!(
+            declined.err(),
+            Some(Decline::Unserved {
+                why: "a uniform draw writes no e4m3"
+            })
+        );
     }
 }

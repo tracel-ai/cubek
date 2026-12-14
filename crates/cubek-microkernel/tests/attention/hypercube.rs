@@ -1,22 +1,29 @@
-//! The hypercube attention microkernel alone: cubes sharing one box of queries' keys, each walking
-//! its run into its slot, the last of them to arrive merging the slots.
+//! The hypercube attention microkernels alone: cubes sharing one box of queries' keys, each walking
+//! its run into its slot, the slots merged by the last of them to arrive or by a second launch.
 
 use crate::launch::Lines;
-use crate::launch::attention::{AttentionElements, HypercubeAttentionLaunch};
+use crate::launch::attention::{
+    AttentionElements, HypercubeAttentionLaunch, HypercubeStagedAttentionLaunch,
+    HypercubeStagedTask,
+};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionVisibility;
-use cubek_microkernel::attention::cube::CubeAttentionPlaneSettings;
 use cubek_microkernel::attention::hypercube::{
-    HypercubeAttentionMicrokernel, HypercubeAttentionMicrokernelSettings,
+    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
+    HypercubeUnstagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionCase, AttentionSettings, DIMS};
 
-impl AttentionSettings for HypercubeAttentionMicrokernelSettings {
-    type Microkernel = HypercubeAttentionMicrokernel;
+impl AttentionSettings for HypercubeUnstagedAttentionMicrokernelSettings {
     type Launch = HypercubeAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        HypercubeUnstagedAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,
@@ -29,26 +36,87 @@ impl AttentionSettings for HypercubeAttentionMicrokernelSettings {
     }
 }
 
-/// Every hypercube attention microkernel of plane shuffles the test device runs, at each of its
+/// Every unstaged hypercube attention microkernel the test device runs, at each of its
 /// settings, its keys shared by three cubes: one step long, where two cubes walk nothing; three,
 /// one step each; and four and five, where the runs differ in length. For `f16` and `f32` inputs
 /// summed in `f32` and written as read, every key attended; and over three and five steps under
 /// each visibility that hides keys, where a cube's whole run may lie past what its queries see.
-/// Planes of fragments leave slots a second launch merges, not the last arrival this tests.
 #[test]
 fn hypercube_attention_matches_the_cpu() {
-    let attention = Attention::<HypercubeAttentionMicrokernelSettings>::new(Hardware::from_client(
+    let attention = Attention::<HypercubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    let cases: Vec<_> = attention
+        .every_setting()
+        .into_iter()
+        .flat_map(|case| {
+            let steps: &[usize] = match (case.visibility, case.steps) {
+                (AttentionVisibility::Attended, 1) => &[1, 3, 4, 5],
+                (AttentionVisibility::Attended, _) => &[],
+                _ => &[3, 5],
+            };
+            steps
+                .iter()
+                .map(move |&steps| AttentionCase { steps, ..case })
+        })
+        .collect();
+    attention.check(cases);
+}
+
+/// A staged hypercube's settings and the task it runs at them.
+#[derive(Debug, Clone, Copy)]
+struct HypercubeStagedCase {
+    settings: HypercubeStagedAttentionMicrokernelSettings,
+    task: HypercubeStagedTask,
+}
+
+impl AttentionSettings for HypercubeStagedCase {
+    type Launch = HypercubeStagedAttentionLaunch;
+
+    /// Every setting the device lists, running each task.
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        HypercubeStagedAttentionMicrokernel::settings(hw)
+            .into_iter()
+            .flat_map(|settings| {
+                [HypercubeStagedTask::Partial, HypercubeStagedTask::Shared]
+                    .map(|task| Self { settings, task })
+            })
+            .collect()
+    }
+
+    fn launch(
+        &self,
+        hw: &Hardware,
+        elements: AttentionElements,
+        lines: Lines,
+        steps: usize,
+    ) -> Result<HypercubeStagedAttentionLaunch, Decline> {
+        HypercubeStagedAttentionLaunch::new(
+            hw,
+            elements,
+            DIMS,
+            &self.settings,
+            self.task,
+            lines,
+            steps,
+        )
+    }
+}
+
+/// Every staged hypercube attention microkernel the test device runs, at each of its settings and
+/// through each task, its keys shared by three holders: one step long, where two walk nothing;
+/// three, one step each; and four and five, where the runs differ in length. For `f16` and `f32`
+/// inputs summed in `f32` and written as read, every key attended; and over three and five steps
+/// under each visibility that hides keys, where a holder's whole run may lie past what its queries
+/// see.
+#[test]
+fn hypercube_staged_attention_matches_the_cpu() {
+    let attention = Attention::<HypercubeStagedCase>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
     let cases: Vec<_> = attention
         .every_setting()
         .into_iter()
-        .filter(|case| {
-            matches!(
-                case.settings.cube.plane,
-                CubeAttentionPlaneSettings::Shuffle(_)
-            )
-        })
         .flat_map(|case| {
             let steps: &[usize] = match (case.visibility, case.steps) {
                 (AttentionVisibility::Attended, 1) => &[1, 3, 4, 5],

@@ -13,7 +13,6 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
 use crate::matmul::{F16, F32};
@@ -162,7 +161,9 @@ impl HostAttention {
 
 /// An attention microkernel's settings, and the launch alone they pick on a device.
 pub(crate) trait AttentionSettings: Debug + Copy {
-    type Microkernel: Microkernel<Settings = Self>;
+    /// Every setting the device lists.
+    fn listed(hw: &Hardware) -> Vec<Self>;
+
     type Launch: AttentionLaunch;
 
     /// # Errors
@@ -207,7 +208,7 @@ impl<S: AttentionSettings> Attention<S> {
     /// as a routine binds them, every key attended; then, at each setting, `f32` over three steps
     /// under each visibility that hides keys ([`HIDING`]).
     pub(crate) fn every_setting(&self) -> Vec<AttentionCase<S>> {
-        S::Microkernel::settings(&self.hw)
+        S::listed(&self.hw)
             .into_iter()
             .flat_map(|settings| {
                 let attended = [F16, F32].into_iter().flat_map(move |input| {

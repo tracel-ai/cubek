@@ -10,9 +10,6 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileSpec, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, KV, Q, S, VisibleKeys};
-use cubek_microkernel::attention_backward::key_gradient::cube::{
-    QueryGradientShare, cube_staged_key_gradient_microkernel,
-};
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
 };
@@ -142,6 +139,18 @@ impl AttentionBackwardLaunch for HypercubeKeyGradientLaunch {
 
 /// The one cube's keys: their gradient and their values' over every query, and its share of the
 /// queries' gradient added into `query_gradient`.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `query_gradient` `[b, kv, g, q, d]`: an `f32` sum the cube adds into.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -178,15 +187,11 @@ fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for cube in &partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        let share = ComptimeOption::new_Some(QueryGradientShare {
-            sum: d_q.at(&cube),
-            product: microkernel.query_gradient,
-        });
-        cube_staged_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),
-            &share,
+            &d_q.at(&cube),
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
@@ -196,7 +201,6 @@ fn hypercube_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             steps,
             EA::cast_from(scale),
-            microkernel.cube,
             ring,
         );
     }

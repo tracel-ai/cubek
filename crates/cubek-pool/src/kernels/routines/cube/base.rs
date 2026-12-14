@@ -4,8 +4,8 @@ use crate::kernels::space;
 use crate::kernels::{PoolBinding, PoolRoutine, PoolRoutineProblem, PoolTensors};
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::pool::PoolOperand;
 use cubek_microkernel::pool::cube::{CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings};
+use cubek_microkernel::pool::{PoolCubeSpace, PoolOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -80,15 +80,16 @@ impl Routine for CubeMaxPoolRoutine {
             .collect()
     }
 
-    /// Its blocks hand the microkernel a unit's channel run: the operands' lines divide it.
+    /// Its own code reads nothing: every access is its microkernel's, over a unit's channel run.
     fn vectorize(
         microkernel: &CubeMaxPoolMicrokernel,
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<PoolOperand>,
     ) {
-        let channels = partitioning.leaf().extent(space::CHANNEL);
-        PoolOperand::require_along_channels(channels, vectorization);
-        microkernel.vectorize(&(), vectorization);
+        let cube_space = PoolCubeSpace {
+            channel_count: partitioning.leaf().extent(space::CHANNEL),
+        };
+        microkernel.vectorize(&cube_space, vectorization);
     }
 
     fn prepare(
@@ -127,9 +128,12 @@ impl Routine for CubeMaxPoolRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = PoolCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &(),
+            &cube_space,
             grid.planes(),
             estimate,
         );
@@ -151,7 +155,13 @@ impl PoolRoutine for CubeMaxPoolRoutine {
         )
     }
 
-    fn dispatch(&self, tensors: &PoolTensors, binding: PoolBinding, grid: Grid) {
+    fn dispatch(
+        &self,
+        tensors: &PoolTensors,
+        binding: PoolBinding,
+        blueprint: CubeMaxPoolRoutineBlueprint,
+        grid: Grid,
+    ) {
         let problem = tensors.problem();
         cube_max_pool_kernel::launch(
             tensors.client(),
@@ -160,6 +170,7 @@ impl PoolRoutine for CubeMaxPoolRoutine {
             binding.input.arg(),
             binding.output.arg(),
             binding.launcher.partitioning_arg(),
+            blueprint.microkernel,
             problem.element,
         );
     }

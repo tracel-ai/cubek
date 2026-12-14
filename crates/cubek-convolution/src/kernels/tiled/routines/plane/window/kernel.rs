@@ -1,7 +1,7 @@
 use crate::kernels::tiled::{bias_tile, plane_bias_add_inside, wait_for_plane};
-use cubecl::tile::{Dimension, Partitioning, Region, SoftwareMatmul, Tile, TileTensor};
+use cubecl::tile::{Dimension, Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::plane::plane_window_microkernel;
+use cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel;
 
 /// Every plane of the launch, each of its units contracting its block of the output against the
 /// gathered input and the rhs, read straight from global memory. The block is written as a memory
@@ -28,7 +28,7 @@ pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
     out: &mut TileTensor<'_>,
     bias: ComptimeOption<&TileTensor<'static>>,
     partitioning: Partitioning,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
     #[comptime] bounded: Vec<Dimension>,
     #[comptime] bias_dimensions: Vec<Dimension>,
     extents: Sequence<usize>,
@@ -46,7 +46,7 @@ pub fn plane_window_conv_kernel<EA: Numeric, EL: Numeric, EO: Float>(
             &rhs,
             &out,
             &bias,
-            block,
+            microkernel,
             bounded.clone(),
             &extents,
         );
@@ -67,7 +67,7 @@ pub fn plane_bounded_window_microkernel<EO: Float>(
     rhs: &Tile,
     out: &Tile,
     bias: &ComptimeOption<Tile>,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
     #[comptime] bounded: Vec<Dimension>,
     extents: &Sequence<usize>,
 ) {
@@ -78,7 +78,7 @@ pub fn plane_bounded_window_microkernel<EO: Float>(
         inside = inside && plane.origin(dimension) < *extents.index(i);
     }
     if inside {
-        plane_window_microkernel(plane.clone(), input, rhs, out, block);
+        microkernel.runtime().matmul(plane, input, rhs, out);
     }
     wait_for_plane(comptime!(bias.is_some()));
     plane_bias_add_inside::<EO>(bias, out, plane, inside);

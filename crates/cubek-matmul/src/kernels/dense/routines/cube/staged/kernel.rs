@@ -1,7 +1,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::cube::{CubeStagedWalk, cube_staged_microkernel};
+use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
 
 /// Every cube running its box, walked as `walk` says. Each operand's values are a buffer the cube's
 /// units fill the stages from, or a tensor map the TMA engine fills them from; `O` is how the
@@ -42,7 +42,7 @@ pub fn cube_staged_matmul_kernel<
     rhs: &TileTensor<'_>,
     out: &mut O::Arg<E>,
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
 ) {
@@ -52,13 +52,12 @@ pub fn cube_staged_matmul_kernel<
 
     for cube in &partitioning {
         let b = b.at(&cube);
-        cube_staged_microkernel::<EA, O::Served<E>>(
+        walk.runtime().matmul::<EA, O::Served<E>>(
             cube.walk_within(&b),
             &a.at(&cube),
             &b,
             &dest,
             &cube,
-            walk,
             storage.clone(),
         );
     }

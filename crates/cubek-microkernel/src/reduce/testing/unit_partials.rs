@@ -8,7 +8,7 @@ use cubek_std::Hardware;
 
 /// Each unit takes every line of its row as a partial of values alone.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitPartialsMicrokernelLauncher;
+pub struct UnitPartialsMicrokernelLauncher;
 
 impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {
@@ -22,7 +22,7 @@ impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
             unit_partials_reduce_kernel,
             sizes: [],
             [launch.rows.value_count],
-            UnitPartialsReduceMicrokernel::new(launch.rows.item, launch.rows.row_lanes()),
+            UnitPartialsReduceMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }
@@ -33,12 +33,13 @@ impl MicrokernelLauncher for UnitPartialsMicrokernelLauncher {
 /// Its operands' leaves:
 /// - `input`: the partials of each row, laid along or across the reduced dimension.
 /// - `out`: the unit partials's cells, one a row.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn unit_partials_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
     input: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] values: usize,
+    values: usize,
     #[comptime] microkernel: UnitPartialsReduceMicrokernel,
     #[define(In, Acc, Out)] _elements: [ElemType; 3],
 ) {

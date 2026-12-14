@@ -1,8 +1,10 @@
 use super::CubeShuffleMatmulRoutineSettings;
 use core::num::NonZeroUsize;
 use cubecl::tile::layout::Run;
-use cubek_microkernel::matmul::cube::{CubeShuffleMicrokernelSettings, CubeShufflePlaneSettings};
-use cubek_microkernel::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMicrokernelSettings};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernelSettings, CubeShufflePlaneSettings,
+};
+use cubek_microkernel::matmul::plane::{PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings};
 
 /// How the cube shuffle schedules the loading of a packed rhs whose `K` its planes split: who
 /// reads which of the data, and when, at each level of the machine, finest first.
@@ -69,7 +71,7 @@ impl LoadingSchedule {
         ..Self::SPLIT_K
     };
 
-    /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit — one
+    /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit: one
     /// resident wave of 32-plane cubes on RDNA3/3.5 WGPs, avoiding a second wave's launch tail
     /// while keeping lock-free [`CubeMeet::InSlots`] reduction for epilogue fusion. Measured at
     /// 105–114% of raw word read across Qwen3-8B NVFP4 tile-order `o`, `qkv`, and `down` on a
@@ -133,15 +135,15 @@ impl LoadingSchedule {
 
     /// The routine settings that run this schedule.
     pub const fn settings(self) -> CubeShuffleMatmulRoutineSettings {
-        let plane = PlaneShuffleMicrokernelSettings {
+        let plane = PlaneShuffleMatmulMicrokernelSettings {
             k_split: self.units_along_k,
-            ..PlaneShuffleMicrokernelSettings::stepping(self.columns.get(), None)
+            by_block: self.by_block,
+            ..PlaneShuffleMatmulMicrokernelSettings::stepping(self.columns.get(), None)
         };
         CubeShuffleMatmulRoutineSettings {
-            microkernel: CubeShuffleMicrokernelSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings {
                 plane: CubeShufflePlaneSettings::Shuffle(plane),
                 planes_along_k: self.planes,
-                by_block: self.by_block,
             },
             cubes_per_worker: self.cubes_per_worker,
         }

@@ -1,5 +1,8 @@
 mod base;
 mod microkernel;
 
-pub use base::*;
-pub use microkernel::*;
+pub use base::{
+    HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
+    HypercubeStagedMatmulResolution,
+};
+pub use microkernel::HypercubeStagedMatmulResolved;

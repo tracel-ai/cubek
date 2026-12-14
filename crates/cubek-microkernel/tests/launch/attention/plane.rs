@@ -8,7 +8,6 @@ use cubecl::tile::{Launcher, Partitioning, Space, Tile, TileTensor, TileTensorLa
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::plane::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings,
-    plane_fragment_attention_microkernel,
 };
 use cubek_microkernel::attention::{
     AttentionMicrokernel, AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S,
@@ -167,7 +166,7 @@ impl AttentionLaunch for PlaneFragmentAttentionLaunch {
 }
 
 /// The one plane running its queries through stages of its own over every key
-/// ([`plane_fragment_attention_microkernel`]).
+/// ([`PlaneFragmentAttentionMicrokernel::attention`]).
 #[cube(launch_unchecked)]
 fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -203,12 +202,12 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &mask,
             visibility,
         );
-        let k = key.within(S, 0, visible.attended as usize);
-        let v = value.within(S, 0, visible.attended as usize);
+        let k = key.within(S, 0, visible.attended() as usize);
+        let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);
         let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
 
-        plane_fragment_attention_microkernel::<EA, ES>(
+        microkernel.runtime().attention::<EA, ES>(
             &plane,
             &o.at(&plane),
             &lse.clone().map(|lse| lse.at(&plane)),
@@ -218,7 +217,6 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
             1usize,
         );

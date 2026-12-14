@@ -7,10 +7,11 @@
 //! This module holds the routine problem, tensors, blueprint, `launch` (the routine trait), the
 //! candidate that launches a routine at a setting, holding the launches it prepared
 //! ([`SwigluRoutineCandidate`]), and `routines`, one routine per scope of microkernel. The
-//! microkernels, and what they read — the axes, operands, work item and partitioning — are
-//! [`cubek_microkernel::swiglu`]'s. The work item is a run of one row, which a group of a cube's
-//! units deals between them; nothing meets, so the routine asks nothing of the hardware and is the
-//! floor of a caller that measures the routines.
+//! partitioning that places a routine's runs is [`SwigluPartitioning`]. The microkernels, and
+//! what they read (the axes, operands and work item), are [`cubek_microkernel::swiglu`]'s. The
+//! work item is a run of one row, which a group of a cube's units deals between them; nothing
+//! meets, so the routine asks nothing of the hardware and is the floor of a caller that measures
+//! the routines.
 //!
 //! The fused rows are one operand, `[r, h, d]`: the gate at `h = 0` and the up at `h = 1`, a
 //! half `d` elements apart, so the up half is reached by a stride of the one binding, never by a
@@ -30,6 +31,7 @@ mod candidate;
 mod gated;
 mod key;
 mod launch;
+mod partitioning;
 mod problem;
 mod routine_prepared;
 mod routines;
@@ -41,6 +43,7 @@ pub use candidate::*;
 pub use gated::*;
 pub use key::*;
 pub use launch::*;
+pub use partitioning::SwigluPartitioning;
 pub use problem::*;
 pub use routine_prepared::*;
 pub use routines::*;

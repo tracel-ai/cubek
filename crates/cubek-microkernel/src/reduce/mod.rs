@@ -21,16 +21,16 @@ pub mod cube;
 pub mod hypercube;
 mod operand;
 mod operation;
-mod partial_indices;
 pub mod plane;
 pub mod read;
 pub mod unit;
 mod work_item;
 pub mod write;
 
-pub use accumulator::*;
-pub(crate) use columns::*;
-pub use operand::*;
-pub use operation::*;
-pub(crate) use partial_indices::*;
-pub use work_item::*;
+pub use accumulator::{
+    Accumulable, IndexedReduceCarrierFamily, ReduceCarrierFamily, TopKReduceCarrierFamily,
+    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+};
+pub use operand::{BATCH, PARTIALS, REDUCED, ReduceOperand, SLOTS};
+pub use operation::{ReadMap, ReduceCarrier, ReduceOperation, ReduceWrites};
+pub use work_item::ReduceWorkItem;

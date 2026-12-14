@@ -633,7 +633,7 @@ fn stored_strips(columns: &[(usize, usize)]) -> Option<(ColumnRoles, Fragments)>
     let roles = ColumnRoles::of_fragments(columns)?;
     let stored = match (roles, columns) {
         (ColumnRoles::Pairs, [(_, role), (strips, _), finer @ ..]) => {
-            core::iter::once((2 * strips, *role))
+            core::iter::once((roles.count() * strips, *role))
                 .chain(finer.iter().copied())
                 .collect()
         }

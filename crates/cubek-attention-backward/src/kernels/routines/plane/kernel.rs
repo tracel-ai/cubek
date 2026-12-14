@@ -3,16 +3,24 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
-use cubek_microkernel::attention_backward::delta::plane::plane_delta_microkernel;
-use cubek_microkernel::attention_backward::key_gradient::plane::{
-    PlaneKeyGradientMicrokernel, plane_fragment_key_gradient_microkernel,
-};
-use cubek_microkernel::attention_backward::query_gradient::plane::{
-    PlaneQueryGradientMicrokernel, plane_fragment_query_gradient_microkernel,
-};
+use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 
 /// Every plane of the launch running its queries through stages of its own: their dot product of
 /// the output with its gradient, and their gradient, over the keys they see.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the routine's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -48,7 +56,7 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
     for plane in &partitioning {
         let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
 
-        plane_fragment_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &plane,
             &d_q.at(&plane),
             &delta.at(&plane),
@@ -61,7 +69,6 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
             planes,
         );
@@ -70,6 +77,17 @@ pub fn plane_fragment_query_gradient_kernel<EA: Float, ES: Float>(
 
 /// Every plane of the launch running its keys through stages of its own: their gradient and
 /// their values', over every query of the group's heads that sees them.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the routine's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -107,7 +125,7 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
 
     for plane in &partitioning {
         let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
-        plane_fragment_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &plane,
             &d_k.at(&plane),
             &d_v.at(&plane),
@@ -120,7 +138,6 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&plane),
             steps,
             EA::cast_from(scale),
-            microkernel,
             pipelining,
             planes,
         );
@@ -128,6 +145,12 @@ pub fn plane_fragment_key_gradient_kernel<EA: Float, ES: Float>(
 }
 
 /// Every plane of the launch writing its queries' dot product of the output with its gradient.
+///
+/// # Operands
+///
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `partitioning`: the routine's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 pub fn plane_delta_kernel<EA: Float>(
     out: &TileTensor<'_>,
@@ -140,6 +163,11 @@ pub fn plane_delta_kernel<EA: Float>(
     let delta = delta.tile_mut(&partitioning);
 
     for plane in &partitioning {
-        plane_delta_microkernel::<EA>(&plane, &delta.at(&plane), &d_o.at(&plane), &o.at(&plane));
+        PlaneDeltaMicrokernel::delta::<EA>(
+            &plane,
+            &delta.at(&plane),
+            &d_o.at(&plane),
+            &o.at(&plane),
+        );
     }
 }

@@ -2,11 +2,16 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::rms_norm::RmsNormScale;
-use cubek_microkernel::rms_norm::cube::{CubeRmsNormMicrokernel, cube_rms_norm_microkernel};
+use cubek_microkernel::rms_norm::cube::CubeRmsNormMicrokernel;
 use cubek_microkernel::row_store::CubeStage;
 
 /// Every cube, running its row, written out as `stage` says.
+///
+/// - `input`: the rows, `[b, r, d]`, read once.
+/// - `weight`: the scale each column takes, `[d]` broadcast over the rows, or `[r, d]`.
+/// - `out`: the normalized rows, `[b, r, d]`, written once, plain or packed.
+/// - `epsilon`: what the mean square is offset by before its root.
+/// - `partitioning`: the launch's cubes and the row each owns.
 #[cube(launch_unchecked)]
 pub fn cube_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     input: &TileTensor<'_>,
@@ -22,15 +27,13 @@ pub fn cube_rms_norm_kernel<E: Float, N: Size, O: Destination>(
     let w = weight.tile(&partitioning);
     let dest = O::serve::<E, N>(out, &partitioning);
     let o = dest.tile();
-    let scale = RmsNormScale::new(epsilon, microkernel.plane.dim);
     for cube in &partitioning {
-        cube_rms_norm_microkernel::<E, N>(
+        microkernel.runtime().rms_norm::<E>(
             &cube,
             &x.at(&cube),
             &w.at(&cube),
             &o.at(&cube),
-            &scale,
-            microkernel,
+            epsilon,
             stage.clone(),
         );
     }

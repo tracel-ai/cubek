@@ -1,5 +1,6 @@
-use crate::reduce::read::{UnitStridedReduceMicrokernel, unit_strided_reduce_microkernel};
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::accumulator::row_value_count;
+use crate::reduce::read::UnitStridedReduceMicrokernel;
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Region, Tile};
@@ -19,6 +20,7 @@ pub struct PlaneLineReduceMicrokernel {
 }
 
 impl PlaneLineReduceMicrokernel {
+    /// The read of `item`'s rows by a plane of `lanes` units.
     pub fn new(item: ReduceWorkItem, lanes: usize) -> Self {
         Self { item, lanes }
     }
@@ -27,18 +29,26 @@ impl PlaneLineReduceMicrokernel {
 #[cube]
 impl PlaneLineReduceMicrokernel {
     /// As [`PlaneShuffleReduceMicrokernel::reduce`](crate::reduce::plane::PlaneShuffleReduceMicrokernel::reduce),
-    /// one line of rows wide (`plane_line_reduce_microkernel`).
+    /// one line of rows wide.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The plane that runs it is as wide as the lanes it was built with ([`new`](Self::new)),
+    ///   the width the device commits to.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - The plane's units meet across it in its instructions: it issues no barrier.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn reduce<
         In: Numeric,
         Acc: Numeric,
@@ -54,14 +64,7 @@ impl PlaneLineReduceMicrokernel {
         indices: &ComptimeOption<Tile>,
     ) {
         plane_line_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            plane,
-            input,
-            out,
-            indices,
-            comptime!(PlaneLineReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes
-            }),
+            plane, input, out, indices, self.item, self.lanes,
         )
     }
 }
@@ -70,7 +73,7 @@ impl PlaneLineReduceMicrokernel {
 /// consecutive lines, the lanes meet across the plane
 /// ([`Carrier::across`](cubecl::tile::Carrier::across)) and the first lane writes the total.
 #[cube]
-pub(crate) fn plane_line_reduce_microkernel<
+fn plane_line_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -82,25 +85,26 @@ pub(crate) fn plane_line_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: PlaneLineReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
 ) {
-    let item = microkernel.item;
-    let read = unit_strided_reduce_microkernel::<In, Acc, N, C>(
-        &input.at(plane),
-        UNIT_POS_PLANE as usize,
-        0,
-        comptime!(UnitStridedReduceMicrokernel::new(item, microkernel.lanes)),
-    );
+    let window = input.at(plane);
+    let lines = window.flat::<In, N>().shape();
+    let values = row_value_count::<N>(lines, item);
+    let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(&window, UNIT_POS_PLANE as usize, 0, values);
     let total = C::across(read.carrier, UnitShare::Plane, item.operation.monoid());
-    unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
-        plane,
-        total,
-        out,
-        indices,
-        read.value_count,
-        UNIT_POS_PLANE == 0,
-        comptime!(UnitRegionWriteMicrokernel::new(item, read.row_lane_count)),
-    );
+    comptime!(UnitRegionWriteMicrokernel::from_item(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(
+            plane,
+            total,
+            out,
+            indices,
+            read.value_count,
+            UNIT_POS_PLANE == 0,
+        );
 }
 
 #[cfg(test)]

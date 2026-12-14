@@ -238,19 +238,29 @@ impl StepSplit {
 #[derive(CubeType, Clone)]
 pub struct VisibleKeys {
     /// Keys attended, a prefix of the buffers': none past it is read.
-    pub attended: u32,
-    pub seq_q: u32,
+    attended: u32,
+    seq_q: u32,
     /// The key position just past the last query: the attended keys' end where the queries are
     /// their last positions, `seq_q` where they are the first.
-    pub queries_end: u32,
+    queries_end: u32,
     /// The mask cut to the owner's sequence and key head: a key whose cell is not zero is hidden.
-    pub mask: ComptimeOption<MemoryValues>,
+    mask: ComptimeOption<MemoryValues>,
     #[cube(comptime)]
-    pub visibility: AttentionVisibility,
+    visibility: AttentionVisibility,
 }
 
 #[cube]
 impl VisibleKeys {
+    /// Keys attended, a prefix of the buffers' keys: none past it is read.
+    pub fn attended(&self) -> u32 {
+        self.attended
+    }
+
+    /// Queries of the owner's sequence.
+    pub fn seq_q(&self) -> u32 {
+        self.seq_q
+    }
+
     /// What the queries of `owner`'s sequence and key head see: its sequence's attended length
     /// ([`attended_length`](VisibleKeys::attended_length)); `queries` of them, or, where every
     /// sequence's queries lie end to end, the count of its run of `query_ends`, their cumulative
@@ -287,10 +297,11 @@ impl VisibleKeys {
             .clone()
             .map::<u32, _>(|ends| {
                 let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
-                let end = ends[run].min(queries);
+                let stride = ends.stride(0);
+                let end = ends[run * stride].min(queries);
                 let mut start = 0u32;
                 if run > 0 {
-                    start = ends[run - 1].min(end);
+                    start = ends[(run - 1) * stride].min(end);
                 }
                 end - start
             })

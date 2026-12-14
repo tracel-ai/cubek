@@ -146,7 +146,7 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::Conv2dProblem;
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
-    use crate::launch::SpatialWindow;
+    use crate::launch::{EndPadding, SpatialWindow};
     use cubecl::ir::FloatKind;
     use cubek_std::devices::topology;
 
@@ -332,6 +332,7 @@ mod tests {
                     stride: 1,
                     padding: 1,
                     dilation: 1,
+                    end: EndPadding::AsBeginning,
                 },
             }],
             bias: ConvBias::Absent,

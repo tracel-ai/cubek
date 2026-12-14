@@ -471,6 +471,7 @@ impl ConvRoles {
 mod tests {
     use super::*;
     use crate::kernels::tiled::G;
+    use crate::launch::EndPadding;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
     use std::collections::HashSet;
 
@@ -483,6 +484,7 @@ mod tests {
                 stride,
                 padding: 1,
                 dilation: 1,
+                end: EndPadding::AsBeginning,
             })
             .collect()
     }

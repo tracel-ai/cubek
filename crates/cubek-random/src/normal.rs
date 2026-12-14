@@ -2,7 +2,7 @@ use crate::base::random;
 use crate::kernels::RandomStrategy;
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::random::Normal;
+use cubek_microkernel::random::{Normal, NormalArgsLaunch};
 
 /// `out` filled with values of mean `mean` and standard deviation `std`, drawn off `seed`.
 ///
@@ -43,5 +43,6 @@ pub(crate) fn random_normal_with_strategy(
     strategy: RandomStrategy,
     seed: u64,
 ) -> Result<(), Decline> {
-    random(client, Normal { mean, std }, out, dtype, strategy, seed)
+    let args = NormalArgsLaunch::new(mean, std);
+    random::<Normal>(client, args, out, dtype, strategy, seed)
 }

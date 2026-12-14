@@ -1,8 +1,10 @@
+use crate::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use crate::matmul::{MatmulDimensions, MatmulLayout, MatmulWorkItem};
 use core::num::NonZeroUsize;
 use cubecl::tile::Space;
 use cubecl::tile::layout::{Run, VectorTile};
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 
 /// One unit's step, `columns × depth`, and how the plane's units share `K`.
 ///
@@ -10,7 +12,7 @@ use cubek_std::Hardware;
 /// at every element size and on every device: a read along the axis the rhs runs is a vector
 /// as wide as the device reads its element, and a read across it is one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneShuffleMicrokernelSettings {
+pub struct PlaneShuffleMatmulMicrokernelSettings {
     /// The output's columns one unit reads a step: vectors of them for a row rhs, and one
     /// column for a col rhs, which declines more.
     pub columns: NonZeroUsize,
@@ -31,7 +33,23 @@ pub struct PlaneShuffleMicrokernelSettings {
     pub by_block: bool,
 }
 
-impl PlaneShuffleMicrokernelSettings {
+impl PlaneShuffleMatmulMicrokernelSettings {
+    /// The default, then one dimension off it at a time, then the blocks a star never reaches: deep
+    /// reads by units that own their columns, the row rhs's wide blocks, and the default at two
+    /// rows a unit. Sixteen columns is the accumulator's bound, not the device's: at eight rows a
+    /// wider block outgrows a unit's registers and spills, unless units split the rows.
+    pub const RACED: [Self; 9] = [
+        Self::DEFAULT,
+        Self::ONE_READ,
+        Self::TWO_COLUMNS,
+        Self::ONE_TRANSACTION,
+        Self::EIGHT_READS_ONE_TRANSACTION,
+        Self::ONE_READ_ONE_TRANSACTION,
+        Self::TWO_ROW_VECTORS,
+        Self::FOUR_ROW_VECTORS,
+        Self::TWO_ROWS_A_UNIT,
+    ];
+
     /// One column four reads deep, read by the whole plane: enough loads in flight a unit to
     /// cover a read's latency.
     pub const DEFAULT: Self = Self {
@@ -164,7 +182,31 @@ impl PlaneShuffleMicrokernelSettings {
     }
 }
 
-impl core::fmt::Display for PlaneShuffleMicrokernelSettings {
+impl PlaneShuffleMatmulMicrokernelSettings {
+    /// Why these settings serve nothing on a device: settings reading in stored tiles or by block
+    /// read a packed rhs alone, and every setting needs what the shuffle's `DECLINE` names.
+    pub(crate) fn decline(&self) -> &'static str {
+        match (self.by_block, self.k_split) {
+            (true, _) | (false, PlaneShuffleKSplit::Run(Run::StoredTile)) => {
+                PACKED_SETTINGS_DECLINE
+            }
+            (
+                false,
+                PlaneShuffleKSplit::WholePlane
+                | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
+            ) => PlaneShuffleMatmulMicrokernel::DECLINE,
+        }
+    }
+}
+
+/// Why settings reading in stored tiles or by block serve nothing on a device.
+const PACKED_SETTINGS_DECLINE: &str = concat!(
+    "the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane ",
+    "width the device commits to, settings one read deep, stored tiles holding more than one read ",
+    "down K, a split of K its scale words close and unit columns that close n",
+);
+
+impl core::fmt::Display for PlaneShuffleMatmulMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -220,7 +262,9 @@ impl PlaneShuffleKSplit {
             .find(|units| plane_width.is_multiple_of(*units))
             .unwrap_or(1)
     }
+}
 
+impl PlaneShuffleKSplit {
     /// Steps down `K` one `run` of `item`'s float rhs holds, a step `depth` reads deep, over the
     /// window a plane `plane_width` units wide reads: one where the rhs runs across `K`.
     fn steps_down_k(
@@ -262,5 +306,22 @@ impl core::fmt::Display for PlaneShuffleKSplit {
             Self::Run(Run::Transaction) => "one-transaction",
             Self::Run(Run::StoredTile) => "one-tile",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings reading in stored tiles or by block are declined for what reading a packed rhs
+    /// alone needs; every other setting for what the shuffle needs.
+    #[test]
+    fn packed_only_settings_name_their_own_decline() {
+        let settings = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None);
+        assert_eq!(settings.by_block().decline(), PACKED_SETTINGS_DECLINE);
+        assert_eq!(settings.one_tile().decline(), PACKED_SETTINGS_DECLINE);
+        for float in [settings, settings.one_transaction()] {
+            assert_eq!(float.decline(), PlaneShuffleMatmulMicrokernel::DECLINE);
+        }
     }
 }

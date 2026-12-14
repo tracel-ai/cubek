@@ -8,10 +8,10 @@ mod top_k;
 mod top_values;
 mod values;
 
-pub use base::*;
-pub use family::*;
-pub use indexed::*;
-pub(crate) use line::*;
-pub use top_k::*;
-pub use top_values::*;
-pub use values::*;
+pub use base::Accumulable;
+pub use family::ReduceCarrierFamily;
+pub use indexed::IndexedReduceCarrierFamily;
+pub use line::{accumulate_read, row_value_count};
+pub use top_k::TopKReduceCarrierFamily;
+pub use top_values::TopValuesReduceCarrierFamily;
+pub use values::ValuesReduceCarrierFamily;

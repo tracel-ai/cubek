@@ -10,11 +10,9 @@ use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{AttentionVisibility, B, G, KV, Q, S, VisibleKeys};
 use cubek_microkernel::attention_backward::key_gradient::cube::{
     CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
-    cube_staged_key_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::query_gradient::cube::{
     CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
-    cube_staged_query_gradient_microkernel,
 };
 use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
@@ -225,6 +223,18 @@ impl AttentionBackwardLaunch for CubeKeyGradientLaunch {
 }
 
 /// The one cube's queries: their dot products, then their gradient over every key.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `logsumexp` `[b, kv, g, q]`: each query's logsumexp the forward left, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn cube_query_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -256,7 +266,7 @@ fn cube_query_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.bias::<EA>(&partitioning);
     for cube in &partitioning {
         let steps = visible.key_steps(&cube, microkernel.seq_q(), microkernel.seq_kv());
-        cube_staged_query_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().query_gradient::<EA, ES>(
             &cube,
             &d_q.at(&cube),
             &delta.at(&cube),
@@ -269,13 +279,23 @@ fn cube_query_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
         );
     }
 }
 
 /// The one cube's keys: their gradient and their values' over every query.
+///
+/// # Operands
+///
+/// - `query` `[b, kv, g, q, d]`, `key` `[b, kv, s, d]`, `value` `[b, kv, s, dv]`: the forward's
+///   operands, read.
+/// - `out_gradient` `[b, kv, g, q, dv]`: the output's gradient, read.
+/// - `logsumexp`, `delta` `[b, kv, g, q]`: each query's logsumexp and dot product, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `queries`, `keys`: the problem's extents along `Q` and `S`, which the visibility reads.
+/// - `scale`: the scale the forward multiplied the scores by.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn cube_key_gradient_kernel<EA: Float, ES: Float>(
     query: &TileTensor<'_>,
@@ -308,14 +328,12 @@ fn cube_key_gradient_kernel<EA: Float, ES: Float>(
     );
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
-    let no_share = ComptimeOption::new_None();
     for cube in &partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        cube_staged_key_gradient_microkernel::<EA, ES>(
+        microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),
-            &no_share,
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
@@ -325,7 +343,6 @@ fn cube_key_gradient_kernel<EA: Float, ES: Float>(
             &bias.at(&cube),
             steps,
             EA::cast_from(scale),
-            microkernel,
             ring,
         );
     }

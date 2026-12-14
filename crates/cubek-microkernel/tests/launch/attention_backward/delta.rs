@@ -9,7 +9,7 @@ use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::{B, DV, G, KV, Q};
 use cubek_microkernel::attention_backward::AttentionBackwardWorkItem;
 use cubek_microkernel::attention_backward::delta::plane::{
-    PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings, plane_delta_microkernel,
+    PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
@@ -43,7 +43,7 @@ impl PlaneDeltaLaunch {
 
     /// The queries one plane holds.
     pub fn queries(&self) -> usize {
-        self.microkernel.settings.seq_q.get()
+        self.microkernel.seq_q()
     }
 
     /// `delta` `[1, 1, 1, queries]` in the sum's element, from `out` and `out_gradient`
@@ -69,7 +69,7 @@ impl PlaneDeltaLaunch {
         let partitioning = Partitioning::new(
             space.clone(),
             self.microkernel
-                .tiling()
+                .tiling(&self.item)
                 .launch_planes(
                     &[Q, G, B, KV],
                     PlaneOrder::new(&[(Q, 1)], CubeOrder::RowMajor),
@@ -104,6 +104,12 @@ impl PlaneDeltaLaunch {
 }
 
 /// The one plane writing its queries' dot products of the output with its gradient.
+///
+/// # Operands
+///
+/// - `out`, `out_gradient` `[b, kv, g, q, dv]`: the forward's output and its gradient, read.
+/// - `delta` `[b, kv, g, q]`: each query's `Σ_dv out_gradient · out`, written.
+/// - `partitioning`: the test's partitioning of the problem's space.
 #[cube(launch_unchecked)]
 fn plane_delta_kernel<EA: Float>(
     out: &TileTensor<'_>,
@@ -115,6 +121,11 @@ fn plane_delta_kernel<EA: Float>(
     let (o, d_o) = (out.tile(&partitioning), out_gradient.tile(&partitioning));
     let delta = delta.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_delta_microkernel::<EA>(&plane, &delta.at(&plane), &d_o.at(&plane), &o.at(&plane));
+        PlaneDeltaMicrokernel::delta::<EA>(
+            &plane,
+            &delta.at(&plane),
+            &d_o.at(&plane),
+            &o.at(&plane),
+        );
     }
 }

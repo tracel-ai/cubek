@@ -4,8 +4,8 @@
 //! The RMS norm and the SwiGLU gate are the producers. Both write a row a line at a time from the
 //! registers of the units that own it ([`OwnerLines`]), and a cube's owners write through one
 //! [`CubeStore`]: straight into the output, or into a stage of the cube's box that the cube encodes
-//! into the encoded output once every owner has written ([`Encoded`]). So a producer has no
-//! encoding twin: the same walk writes any of them, and what the output is decides which.
+//! into the encoded output once every owner has written ([`EncodedDestination`]). So a producer
+//! has no encoding twin: the same walk writes any of them, and what the output is decides which.
 //!
 //! A plain store writes its rows wherever its output's binding lays them: in rows, or in the
 //! storage tiles a product reads its operand from, the tiling riding the binding, so nothing is
@@ -13,6 +13,14 @@
 
 mod base;
 mod cube_store;
+mod encoded_destination;
+mod owner_lines;
+mod run_share;
 
-pub use base::*;
-pub use cube_store::*;
+pub use base::{CubeStage, OwnerMemory, PACKED_STORE_UNSERVED, ROWS, RowStore, WIDTH};
+pub use cube_store::CubeStore;
+pub use encoded_destination::EncodedDestination;
+pub use owner_lines::OwnerLines;
+pub use run_share::RunShare;
+#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
+pub(crate) use run_share::run_holds_line;

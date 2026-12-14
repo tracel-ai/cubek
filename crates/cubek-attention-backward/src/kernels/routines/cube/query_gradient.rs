@@ -84,7 +84,7 @@ impl CubeStagedQueryGradientRoutine {
     ) -> KernelEstimate {
         let microkernel = &walk.microkernel;
         let planes = microkernel.plane_count();
-        let windows = planes * microkernel.plane.walk_bytes(&problem.work_item());
+        let windows = microkernel.walk_bytes(&problem.work_item());
         let count = WalkCount::query_walk(
             problem,
             &walk.partitioning,

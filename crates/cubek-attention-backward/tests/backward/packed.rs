@@ -7,13 +7,13 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
-use cubek_attention::kernels::{
-    AttentionLaunch, AttentionScoring, AttentionTensors, CubeStagedAttentionRoutine,
-    DirectAttention, KvBitWidths, PackedAttentionCache, PackedAttentionOperand, ScoreScale,
+use cubek_attention::{
+    Attention, AttentionCandidate, AttentionKernel, AttentionScoring, AttentionStrategy,
+    AttentionTensors, AttentionWorkspace, KvBitWidths, PackedAttentionCache,
+    PackedAttentionOperand, ScoreScale,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_std::routine::Routine;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, PackedVectors, TestInput, TestOutcome, ValidationResult,
@@ -172,18 +172,25 @@ fn check_packed(case: Case) {
                     .map(|d| q.get_f32(&[b, h, i, d]) as f64)
                     .collect();
                 let seen: Vec<usize> = (0..seq_kv).filter(|&j| case.sees(b, h, i, j)).collect();
-                out.extend(host.attend(
-                    &query,
-                    &seen,
-                    |j, d| decoded_keys.decoded(key_row(j), d),
-                    |j, c| decoded_values.decoded(key_row(j), c),
-                    val_dim,
-                ));
+                out.extend(
+                    host.attend(
+                        &query,
+                        &seen,
+                        |j, d| decoded_keys.decoded(key_row(j), d),
+                        |j, c| decoded_values.decoded(key_row(j), c),
+                        val_dim,
+                    )
+                    .out,
+                );
             }
         }
     }
 
-    for settings in CubeStagedAttentionRoutine::settings(&hw) {
+    let staged = AttentionCandidate::list(&hw)
+        .into_iter()
+        .map(|candidate| *candidate.settings())
+        .filter(|settings| settings.kernel() == AttentionKernel::CubeStaged);
+    for settings in staged {
         let lengths = TestInput::builder(client.clone(), Shape::new([1]))
             .dtype(u32::elem_type_native())
             .custom(vec![seq_kv as f32])
@@ -192,10 +199,15 @@ fn check_packed(case: Case) {
             keys.operand(&client, &case),
             values.operand(&client, &case),
             KvBitWidths {
-                key: BITS,
-                value: BITS,
+                key_bits: BITS,
+                value_bits: BITS,
             },
             None,
+        );
+        let (result, out_buffer) = PlainTensor::empty_contiguous(
+            &client,
+            [batch, seq_q, heads, val_dim].into(),
+            query.dtype,
         );
         let tensors = AttentionTensors::packed(
             &client,
@@ -206,10 +218,13 @@ fn check_packed(case: Case) {
                 visibility: case.visibility,
                 scale: ScoreScale::Custom(case.scale() as f32),
             },
+            out_buffer,
         )
         .expect("the case's tensors are verified");
-        match DirectAttention(CubeStagedAttentionRoutine).launch_on(&hw, tensors, &settings) {
-            Ok(result) => {
+        let attention = Attention::new(AttentionStrategy::Configured(settings));
+        let workspace = AttentionWorkspace::allocate(&client, attention.workspace_bytes(&tensors));
+        match attention.execute(&tensors.with_workspace(workspace)) {
+            Ok(()) => {
                 // The output comes back `[b, q, h, dv]`, the host's `[b, h, q, dv]`.
                 let actual = HostData::from_tensor_handle(&client, result, HostDataType::F32);
                 for (at, &want) in out.iter().enumerate() {

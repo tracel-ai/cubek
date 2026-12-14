@@ -231,7 +231,7 @@ impl ConvTensors {
                 out,
                 bias: None,
             },
-            window: window.to_vec(),
+            window: window.iter().map(|window| window.canonical()).collect(),
             dtypes,
         };
         if let Some(declined) = tensors.problem().window_mismatch() {

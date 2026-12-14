@@ -1,6 +1,6 @@
 //! The cube shuffle routine: a cube's planes of shuffles reading each step's keys where they lie.
 
-use cubek_attention::kernels::CubeShuffleAttentionRoutine;
+use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
@@ -12,7 +12,7 @@ use crate::attention::{
 /// The cube shuffle routine's lead on every prompt and decode case.
 #[test]
 fn the_cube_shuffle_routine_matches_the_host() {
-    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
     let cases = [PROMPTS.as_slice(), DECODES.as_slice()].concat();
     forward.check(forward.at_its_lead(&cases));
 }
@@ -22,7 +22,7 @@ fn the_cube_shuffle_routine_matches_the_host() {
 /// over `e4m3` values takes.
 #[test]
 fn every_cube_shuffle_setting_reads_every_fp8_cache() {
-    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_every_setting(&DECODES_WIDE_FP8));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_FP8));
 }
@@ -32,7 +32,7 @@ fn every_cube_shuffle_setting_reads_every_fp8_cache() {
 /// keys' on every score and the values' on every weight.
 #[test]
 fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
-    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_every_setting(&DECODES_WIDE_PER_TENSOR));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PER_TENSOR));
 }
@@ -40,7 +40,7 @@ fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
 /// The cube shuffle routine over long sliding-window cases, both unpaged and paged.
 #[test]
 fn cube_shuffle_windowed_long_matches_the_host() {
-    let forward = Forward::new(CubeShuffleAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_its_lead(&[
         DECODE_WINDOWED_LONG_PAGED,
         PROMPT_WINDOWED_LONG,

@@ -1,7 +1,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, unit_registers_microkernel};
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 
 /// Every plane of the launch, each of its units running its run of the output. `O` is how the
 /// output is reached: a buffer, or a sink.
@@ -18,7 +18,7 @@ pub fn unit_whole_k_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destinat
     rhs: &TileTensor<'_>,
     out: &mut O::Arg<E>,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitRegistersMicrokernel,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
@@ -38,7 +38,7 @@ pub fn unit_whole_k_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destinat
 
             sum.zero();
             for step in &unit {
-                unit_registers_microkernel(&step, &sum, &a, &b);
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
             }
 
             sum.consumed_by::<O::Served<E>>(&dest, &unit);

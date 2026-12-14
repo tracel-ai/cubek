@@ -2,9 +2,9 @@
 //! shared memory, gated into either a float half (optionally recording `amax`) or packed NVFP4
 //! buffers directly in registers ([`GatedSwigluDestination`]).
 
-use crate::kernels::GatedNvfp4Output;
+use crate::kernels::{BoundElement, GatedQuantizedOutput};
 use core::marker::PhantomData;
-use cubecl::ir::{ElemType, ExpandValue, FloatKind, VectorSize};
+use cubecl::ir::{ExpandValue, VectorSize};
 use cubecl::std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, WriteOnly, WritesLines,
 };
@@ -19,7 +19,7 @@ use cubecl::tile::{
 };
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube, prelude::*, unexpanded};
 use cubek_microkernel::swiglu::cube::{
-    BoundScalar, BoundScalarArgs, CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    BoundScalar, BoundScalarArgs, CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
     Nvfp4OutputLayout, SwigluBoxBounds,
 };
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI, S};
@@ -77,7 +77,7 @@ pub struct GatedNvfp4SinkArg {
     pub bound: BoundScalar,
     pub layout: Nvfp4OutputLayout,
     #[cube(comptime)]
-    pub microkernel: CubeRegionSwigluNvfp4Microkernel,
+    pub microkernel: CubeRegionNvfp4SwigluMicrokernel,
 }
 
 /// Output sink selected at launch time for [`GatedSwigluDestination`].
@@ -398,8 +398,8 @@ pub enum GatedSwigluSinkOperand {
         microkernel: CubeRegionSwigluMicrokernel,
     },
     Nvfp4 {
-        output: GatedNvfp4Output,
-        microkernel: CubeRegionSwigluNvfp4Microkernel,
+        output: GatedQuantizedOutput,
+        microkernel: CubeRegionNvfp4SwigluMicrokernel,
     },
 }
 
@@ -435,9 +435,9 @@ impl DestinationLaunch for GatedSwigluDestination {
                 microkernel,
             )),
             GatedSwigluSinkOperand::Nvfp4 {
-                output: nvfp4,
+                output,
                 microkernel,
-            } => nvfp4_sink_arg(nvfp4, microkernel),
+            } => nvfp4_sink_arg(output, microkernel),
         };
         GatedSwigluArgLaunch::new(
             sink,
@@ -463,24 +463,25 @@ impl DestinationLaunch for GatedSwigluDestination {
     }
 }
 
-/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedNvfp4Output`].
+/// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedQuantizedOutput`].
 fn nvfp4_sink_arg(
-    nvfp4: GatedNvfp4Output,
-    microkernel: CubeRegionSwigluNvfp4Microkernel,
+    nvfp4: GatedQuantizedOutput,
+    microkernel: CubeRegionNvfp4SwigluMicrokernel,
 ) -> GatedSwigluSinkArgArgs {
-    // SAFETY: `GatedProductCall::nvfp4_tensors` ran `validate_handles()`, verifying alignment and
-    // usable byte capacity for `bound`, `out_words`, `out_scales`, and `out_global_scale`.
+    // SAFETY: the launch's `GatedProductCall::served_tensors` ran `validate_handles()`, verifying
+    // alignment and usable byte capacity for `bound`, `out_words`, `out_scales`, and
+    // `out_global_scale`, the bound's for one element of `bound_elem`. `bound_elem` is also the
+    // one field matched here to bind it, so the one element bound lies within those bytes.
     let bound = match nvfp4.bound_elem {
-        ElemType::Float(FloatKind::F32) => {
+        BoundElement::F32 => {
             BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        ElemType::Float(FloatKind::F16) => {
+        BoundElement::F16 => {
             BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        ElemType::Float(FloatKind::BF16) => {
+        BoundElement::Bf16 => {
             BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(nvfp4.bound, 1) })
         }
-        other => panic!("GatedSwigluDestination: unsupported bound element {other:?}"),
     };
     GatedSwigluSinkArgArgs::Nvfp4(GatedNvfp4SinkArgLaunch::new(
         unsafe { BufferArg::from_raw_parts(nvfp4.out_words, nvfp4.out_words_len) },
@@ -553,6 +554,8 @@ impl<E: Numeric, N: Size> WritesLines<E> for Unwritten<E, N> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::Nvfp4LayoutSpec;
+    use cubecl::ir::ElemType;
 
     #[test]
     fn axis_layout_is_plain_when_inner_dimension_absent() {
@@ -572,6 +575,42 @@ mod tests {
             AxisLayout::from_space(&space, NB, NI),
             AxisLayout::Split(128)
         );
+    }
+
+    /// An NVFP4 output whose buffers hold its layout, its bound stated in `bound_elem`.
+    fn nvfp4_output(bound_elem: BoundElement) -> GatedQuantizedOutput {
+        let client = cubecl::test_device().client();
+        let layout = Nvfp4LayoutSpec::dense_rows(8, 128);
+        GatedQuantizedOutput {
+            scheme: cubecl::quant::scheme::QuantScheme::nvfp4(),
+            out_words: client.empty(layout.min_words().unwrap() * 4),
+            out_words_len: layout.min_words().unwrap(),
+            out_scales: client.empty(layout.min_scale_words().unwrap() * 4),
+            out_scales_len: layout.min_scale_words().unwrap(),
+            out_global_scale: client.empty(4),
+            bound: client.empty(4),
+            bound_elem,
+            layout,
+        }
+    }
+
+    /// The sink's launch argument binds the bound at the float the output states it in.
+    #[test]
+    fn sink_arg_binds_the_bound_at_the_float_it_is_stated_in() {
+        for bound in [BoundElement::F32, BoundElement::F16, BoundElement::Bf16] {
+            let output = nvfp4_output(bound);
+            assert_eq!(output.validate_handles(), Ok(()), "{bound:?}");
+            let microkernel = CubeRegionNvfp4SwigluMicrokernel::new(ElemType::from(bound));
+            let GatedSwigluSinkArgArgs::Nvfp4(arg) = nvfp4_sink_arg(output, microkernel) else {
+                panic!("an NVFP4 output builds the NVFP4 sink's argument");
+            };
+            let bound_at = match &arg.bound {
+                BoundScalarArgs::F32(_) => BoundElement::F32,
+                BoundScalarArgs::F16(_) => BoundElement::F16,
+                BoundScalarArgs::Bf16(_) => BoundElement::Bf16,
+            };
+            assert_eq!(bound_at, bound);
+        }
     }
 
     #[test]

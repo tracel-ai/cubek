@@ -132,7 +132,7 @@ mod plane_shuffle {
                     }
                     let (blueprint, _) =
                         prepared.unwrap_or_else(|error| panic!("{name} at {settings}: {error:?}"));
-                    let read = problem.read_as(blueprint.microkernel.planned_space());
+                    let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
@@ -168,7 +168,7 @@ mod cube_shuffle {
                         continue;
                     };
                     prepared += 1;
-                    let read = problem.read_as(blueprint.microkernel.planned_space());
+                    let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                     let partitioning = &blueprint.partitioning;
                     for space in [partitioning.leaf(), partitioning.cube_space().space] {
                         assert!(
@@ -208,7 +208,7 @@ mod cube_staged {
     use cubecl::tile::StageStorage;
     use cubecl::tile::launch::Decline;
     use cubecl::tile::stage::RowChunks;
-    use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
+    use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
     use cubek_microkernel::matmul::{MatmulDim, MatmulMicrokernel};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
@@ -239,7 +239,7 @@ mod cube_staged {
                     Ok((blueprint, _)) => blueprint,
                     Err(Decline::SharedMemoryPastDevice { .. }) => continue,
                     Err(error) if name.ends_with("along n") => {
-                        assert_eq!(error, CubeStagedMicrokernel::UNGROUPED_K, "{name}");
+                        assert_eq!(error, CubeStagedMatmulMicrokernel::UNGROUPED_K, "{name}");
                         continue;
                     }
                     Err(error) => panic!("{name} at {settings}: {error:?}"),
@@ -247,8 +247,8 @@ mod cube_staged {
                 if name.starts_with("nvfp4 tile order") {
                     tile_order_prepared += 1;
                 }
-                let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane.instruction.shape();
-                let read = problem.read_as(blueprint.microkernel.planned_space());
+                let [(_, m), (_, n), (_, k)] = blueprint.microkernel.plane().instruction().shape();
+                let read = problem.read_as(blueprint.microkernel.statement().planned_space);
                 let region = BaseRegion::new(
                     &vector_region(&hw, &read),
                     Space::new(&[(M, m), (N, n), (K, k)]),
@@ -297,13 +297,13 @@ mod cube_staged {
                     continue;
                 };
                 // A stage holding the rhs as it is stored decodes nothing into it.
-                if blueprint.microkernel.decoded_stage().is_none() {
+                if blueprint.microkernel.statement().decoded_stage.is_none() {
                     continue;
                 }
-                let StageStorage::Tiled { chunks, .. } = blueprint.shared_memory else {
+                let StageStorage::Tiled { chunks, .. } = blueprint.shared_memory.storage else {
                     panic!("{settings}: a matrix instruction's stage is tiled");
                 };
-                let step = blueprint.microkernel.plane.leaf_extent(MatmulDim::K);
+                let step = blueprint.microkernel.plane().leaf_extent(MatmulDim::K);
                 let rhs = blueprint.widths.rhs;
                 match chunks {
                     RowChunks::Swizzled => {
@@ -562,7 +562,7 @@ mod hypercube_last_arrival {
                         "{name} at {settings}: {cube_space:?}"
                     );
                     assert_eq!(
-                        blueprint.microkernel.cube.stage(&cube_space),
+                        blueprint.microkernel.cube().stage(&cube_space),
                         partitioning.stage(),
                         "{name} at {settings}"
                     );
@@ -626,7 +626,7 @@ mod hypercube_last_arrival {
                             .expect(MatmulView::PREPARED)
                             .work_item();
                     let sum = item.sum.size();
-                    let plane = &blueprint.microkernel.cube.plane;
+                    let plane = &blueprint.microkernel.cube().plane();
                     let carry = GlobalStream {
                         bytes: (blueprint.partitioning.cells() * sum) as u64,
                         run_bytes: plane.tile_extent(item.dimensions.n) * sum,

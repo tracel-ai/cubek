@@ -1,7 +1,8 @@
 //! What every attention routine computes: `out = softmax(scale · q · kᵀ) · v` over the keys each
-//! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`.
-//! The cases are chosen to be awkward: no step of queries or keys divides them, the queries sit
-//! among the keys last or first, and a mask differs from head to head.
+//! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`,
+//! each into a caller's buffer whose axes lie in memory in another order. The cases are chosen to
+//! be awkward: no step of queries or keys divides them, the queries sit among the keys last or
+//! first, and a mask differs from head to head.
 
 use core::f64::consts::LN_2;
 use core::fmt::Debug;
@@ -9,18 +10,20 @@ use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
+use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubecl::zspace::{Shape, shape};
-use cubek_attention::kernels::{
-    AttentionCache, AttentionLaunch, AttentionQueries, AttentionScoring, AttentionTensors,
-    CacheScales, DirectAttention, KvSource, ScoreScale, SplitKeysAttention,
+use cubecl::zspace::{Shape, Strides, shape};
+use cubek_attention::{
+    Attention, AttentionCache, AttentionCandidate, AttentionKernel, AttentionQueries,
+    AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
+    AttentionWorkspace, CacheScales, KvSource, ScoreScale,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_std::routine::Routine;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
-    Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
+    Distribution, HostAttention, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput,
+    TestOutcome, ValidationResult, Written,
 };
 use half::f16;
 use std::collections::HashMap;
@@ -213,7 +216,7 @@ pub(crate) const DECODE_WINDOWED: AttentionCase = AttentionCase {
 
 /// A single position over 517 keys seeing the last 137: non-zero start step, interior unmasked
 /// steps and boundary steps on both ends.
-pub const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
+pub(crate) const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
     visibility: AttentionVisibility::Recent {
         window: match NonZeroUsize::new(137) {
@@ -226,14 +229,14 @@ pub const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
 
 /// [`DECODE_WINDOWED_LONG`] over a paged cache of 64-key pages: exercises interior unmasked pages
 /// and leading/trailing in-page step clipping.
-pub const DECODE_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+pub(crate) const DECODE_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
     page_size: NonZeroUsize::new(64),
     ..DECODE_WINDOWED_LONG
 };
 
 /// A single position over 517 keys seeing only the last 5: only one interleaved cube is active,
 /// sitting at a non-zero cube turn that remaps to slot `0`.
-pub const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
+pub(crate) const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
     visibility: AttentionVisibility::Recent {
         window: match NonZeroUsize::new(5) {
@@ -246,7 +249,7 @@ pub const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
 
 /// A causal windowed prompt over 517 keys with window 137 placed last: every box starts past key 0
 /// with leading masked, interior unmasked, and trailing masked steps.
-pub const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
+pub(crate) const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
     visibility: AttentionVisibility::Windowed {
         window: match NonZeroUsize::new(137) {
@@ -259,14 +262,14 @@ pub const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
 };
 
 /// [`PROMPT_WINDOWED_LONG`] over a paged cache of 64-key pages.
-pub const PROMPT_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+pub(crate) const PROMPT_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
     page_size: NonZeroUsize::new(64),
     ..PROMPT_WINDOWED_LONG
 };
 
 /// A causal windowed prompt over 517 keys with window 29 placed first: later query boxes start
 /// past key 0 while early boxes start at 0.
-pub const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
+pub(crate) const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
     visibility: AttentionVisibility::Windowed {
         window: match NonZeroUsize::new(29) {
@@ -467,50 +470,29 @@ impl AttentionCase {
             value: 1.0,
         });
         let (key_scale, value_scale) = (key_scale as f64, value_scale as f64);
+        let host = HostAttention { scale };
         let mut out = vec![0f32; batch * seq_q * heads * val_dim];
         let mut logsumexp = vec![0f32; batch * heads * seq_q];
         for b in 0..batch {
             for h in 0..heads {
                 let kv = h / group;
+                let key = |j, d| k[((b * kv_heads + kv) * seq_kv + j) * head_dim + d] as f64;
+                let value = |j, c| v[((b * kv_heads + kv) * seq_kv + j) * val_dim + c] as f64;
                 for i in 0..seq_q {
-                    let query = &q[((b * heads + h) * seq_q + i) * head_dim..][..head_dim];
-                    let scores: Vec<Option<f64>> = (0..seq_kv)
-                        .map(|j| {
-                            self.sees(b, h, i, j).then(|| {
-                                let key =
-                                    &k[((b * kv_heads + kv) * seq_kv + j) * head_dim..][..head_dim];
-                                query
-                                    .iter()
-                                    .zip(key)
-                                    .map(|(x, y)| *x as f64 * *y as f64 * key_scale)
-                                    .sum::<f64>()
-                                    * scale
-                            })
-                        })
-                        .collect();
-                    let max = scores
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .reduce(f64::max)
-                        .unwrap_or(f64::NEG_INFINITY);
-                    let total: f64 = scores.iter().flatten().map(|s| (s - max).exp()).sum();
-                    logsumexp[(b * heads + h) * seq_q + i] = (max + total.ln()) as f32;
-                    for c in 0..val_dim {
-                        let value: f64 = scores
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(j, s)| s.map(|s| (j, s)))
-                            .map(|(j, s)| {
-                                (s - max).exp()
-                                    * v[((b * kv_heads + kv) * seq_kv + j) * val_dim + c] as f64
-                                    * value_scale
-                            })
-                            .sum();
-                        out[((b * seq_q + i) * heads + h) * val_dim + c] = match total > 0.0 {
-                            true => (value / total) as f32,
-                            false => 0.0,
-                        };
+                    let at = ((b * heads + h) * seq_q + i) * head_dim;
+                    let query: Vec<f64> = q[at..at + head_dim].iter().map(|&x| x as f64).collect();
+                    let seen: Vec<usize> = (0..seq_kv).filter(|&j| self.sees(b, h, i, j)).collect();
+                    let attended = host.attend(
+                        &query,
+                        &seen,
+                        |j, d| key(j, d) * key_scale,
+                        |j, c| value(j, c) * value_scale,
+                        val_dim,
+                    );
+                    logsumexp[(b * heads + h) * seq_q + i] = attended.logsumexp as f32;
+                    let row = ((b * seq_q + i) * heads + h) * val_dim;
+                    for (cell, attended) in out[row..row + val_dim].iter_mut().zip(attended.out) {
+                        *cell = attended as f32;
                     }
                 }
             }
@@ -521,9 +503,10 @@ impl AttentionCase {
         ]
     }
 
-    /// The case's tensors on `client`, asking for each query's logsumexp, its cache under its
-    /// scales and the scores under its mask where it has them, the mask stored as `u32` cells.
-    fn tensors(&self, client: &Client) -> AttentionTensors {
+    /// The case's tensors on `client`, writing each query's logsumexp, its cache under its scales
+    /// and the scores under its mask where it has them, the mask stored as `u32` cells; and the
+    /// output and logsumexp they write into.
+    fn tensors(&self, client: &Client) -> (AttentionTensors, TensorHandle, TensorHandle) {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
@@ -554,7 +537,12 @@ impl AttentionCase {
             },
             None => CacheScales::default(),
         };
-        let source = KvSource::new(AttentionCache::Float { key, value }).scaled(scales);
+        let source = KvSource::new(AttentionCache::Float {
+            key,
+            value,
+            scales,
+            blocks: None,
+        });
         let source = match self.page_size {
             Some(page_size) => {
                 let per_sequence = self.seq_kv.div_ceil(page_size.get());
@@ -570,6 +558,18 @@ impl AttentionCase {
             }
             None => source,
         };
+        let (out_handle, out) = laid_out(
+            client,
+            [self.batch, self.seq_q, self.heads, self.val_dim],
+            [0, 2, 1, 3],
+            f16::elem_type_native(),
+        );
+        let (logsumexp_handle, logsumexp) = laid_out(
+            client,
+            [self.batch, self.heads, self.seq_q],
+            [0, 2, 1],
+            f32::elem_type_native(),
+        );
         let tensors = AttentionTensors::attention(
             client,
             AttentionQueries::Dense { query, lengths },
@@ -578,11 +578,12 @@ impl AttentionCase {
                 visibility: self.visibility,
                 scale: ScoreScale::Custom(self.scale() as f32),
             },
+            out,
         )
         .expect("the case's tensors are verified")
-        .with_logsumexp()
+        .with_logsumexp(logsumexp)
         .expect("a float cache's attention writes its logsumexp");
-        match self.hidden {
+        let tensors = match self.hidden {
             Some(hidden) => {
                 let (batch, heads, queries, keys) =
                     (self.batch, self.heads, self.seq_q, self.seq_kv);
@@ -605,116 +606,166 @@ impl AttentionCase {
                     .expect("the mask is a cell a score")
             }
             None => tensors,
-        }
+        };
+        (tensors, out_handle, logsumexp_handle)
     }
 }
 
-/// A routine at one of its settings on one case.
+/// An empty buffer shaped `shape` whose axes lie in memory in `order`, outermost first: a
+/// permutation of the axes that leaves `shape` non-contiguous, so a kernel writing it as if it
+/// were contiguous fails.
+fn laid_out<const N: usize>(
+    client: &Client,
+    shape: [usize; N],
+    order: [usize; N],
+    element: ElemType,
+) -> (TensorHandle, PlainTensor) {
+    let mut strides = [0; N];
+    let mut stride = 1;
+    for &axis in order.iter().rev() {
+        strides[axis] = stride;
+        stride *= shape[axis];
+    }
+    let memory = client.empty(stride * element.size());
+    let handle = TensorHandle::new(memory, Shape::new(shape), Strides::new(&strides), element);
+    (handle.clone(), PlainTensor::from_handle(handle))
+}
+
+/// A kernel run as a strategy says on one case.
 #[derive(Clone)]
-pub(crate) struct ForwardCase<S> {
-    pub settings: S,
+pub(crate) struct ForwardCase {
+    pub strategy: AttentionStrategy,
     pub case: AttentionCase,
 }
 
-impl<S: core::fmt::Display> Debug for ForwardCase<S> {
+impl Debug for ForwardCase {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} {:?}", self.settings, self.case)
-    }
-}
-
-/// The settings of the routine `L` launches at.
-type SettingsOf<L> = <<L as AttentionLaunch>::Routine as Routine>::Settings;
-
-/// An attention against the host's forward.
-pub(crate) struct Forward<L> {
-    launched: L,
-    hw: Hardware,
-}
-
-impl<R> Forward<DirectAttention<R>> {
-    /// `routine`, which writes the attention, launched alone.
-    pub(crate) fn new(routine: R) -> Self {
-        Self::of(DirectAttention(routine))
-    }
-}
-
-impl<R> Forward<SplitKeysAttention<R>> {
-    /// The partial routine `partial`, then the split-keys merge.
-    pub(crate) fn split_keys(partial: R) -> Self {
-        Self::of(SplitKeysAttention { partial })
-    }
-}
-
-impl<L> Forward<L> {
-    fn of(launched: L) -> Self {
-        Self {
-            launched,
-            hw: Hardware::from_client(&cubecl::test_device().client()),
+        match self.strategy {
+            AttentionStrategy::Specific(kernel) => write!(f, "{kernel}@lead {:?}", self.case),
+            AttentionStrategy::Configured(settings) => write!(f, "{settings} {:?}", self.case),
+            AttentionStrategy::Heuristic => write!(f, "heuristic {:?}", self.case),
         }
     }
 }
 
-impl<L: AttentionLaunch> Forward<L> {
-    /// The routine's lead, the first setting it lists on the test device, on each of `cases`;
-    /// none where the device lists none.
-    pub(crate) fn at_its_lead(&self, cases: &[AttentionCase]) -> Vec<ForwardCase<SettingsOf<L>>> {
-        self.at(L::Routine::settings(&self.hw).into_iter().take(1), cases)
+/// An attention kernel against the host's forward.
+pub(crate) struct Forward {
+    kernel: AttentionKernel,
+    hw: Hardware,
+    /// The launches each case runs, one after another on one workspace, each into tensors of its
+    /// own.
+    launch_count: usize,
+}
+
+impl Forward {
+    /// `kernel`, against the host.
+    pub(crate) fn new(kernel: AttentionKernel) -> Self {
+        Self::on_one_workspace(kernel, 1)
     }
 
-    /// Every setting the routine lists on the test device, on each of `cases`.
-    pub(crate) fn at_every_setting(
-        &self,
-        cases: &[AttentionCase],
-    ) -> Vec<ForwardCase<SettingsOf<L>>> {
-        self.at(L::Routine::settings(&self.hw), cases)
+    /// `kernel`, launched `launch_count` times on each case on one workspace, every launch
+    /// against the host: a launch that leaves its workspace other than it found it fails the
+    /// next.
+    pub(crate) fn on_one_workspace(kernel: AttentionKernel, launch_count: usize) -> Self {
+        Self {
+            kernel,
+            hw: Hardware::from_client(&cubecl::test_device().client()),
+            launch_count,
+        }
+    }
+
+    /// The kernel at its lead on each of `cases`.
+    pub(crate) fn at_its_lead(&self, cases: &[AttentionCase]) -> Vec<ForwardCase> {
+        let strategy = AttentionStrategy::Specific(self.kernel);
+        cases
+            .iter()
+            .map(|&case| ForwardCase { strategy, case })
+            .collect()
+    }
+
+    /// Every setting the kernel lists on the test device, on each of `cases`.
+    pub(crate) fn at_every_setting(&self, cases: &[AttentionCase]) -> Vec<ForwardCase> {
+        self.at(self.settings(), cases)
     }
 
     /// Each of `settings` on each of `cases`.
     pub(crate) fn at(
         &self,
-        settings: impl IntoIterator<Item = SettingsOf<L>>,
+        settings: impl IntoIterator<Item = impl Into<AttentionRoutineSettings>>,
         cases: &[AttentionCase],
-    ) -> Vec<ForwardCase<SettingsOf<L>>> {
+    ) -> Vec<ForwardCase> {
         settings
             .into_iter()
             .flat_map(|settings| {
-                cases.iter().map(move |&case| ForwardCase {
-                    settings: settings.clone(),
-                    case,
-                })
+                let strategy = AttentionStrategy::Configured(settings.into());
+                cases
+                    .iter()
+                    .map(move |&case| ForwardCase { strategy, case })
             })
             .collect()
     }
 
-    /// The settings the routine lists on the test device.
-    pub(crate) fn settings(&self) -> Vec<SettingsOf<L>> {
-        L::Routine::settings(&self.hw)
+    /// The settings the kernel lists on the test device, its lead first.
+    pub(crate) fn settings(&self) -> Vec<AttentionRoutineSettings> {
+        AttentionCandidate::list(&self.hw)
+            .into_iter()
+            .map(|candidate| *candidate.settings())
+            .filter(|settings| settings.kernel() == self.kernel)
+            .collect()
     }
 }
 
-impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
-    type Case = ForwardCase<SettingsOf<L>>;
+impl ScopeChecker for Forward {
+    type Case = ForwardCase;
+
+    /// Each case's outcome, and one skip where there is no case: the device lists no setting of
+    /// the kernel, or none of the ones a test asks for.
+    #[track_caller]
+    fn check(&self, cases: impl IntoIterator<Item = Self::Case>) {
+        let client = cubecl::test_device().client();
+        let mut cases = cases.into_iter().peekable();
+        if cases.peek().is_none() {
+            let why = format!("the device lists no setting of {} to check", self.kernel);
+            TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
+        }
+        for case in cases {
+            self.outcome(&client, &case).enforce();
+        }
+    }
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        let tensors = case.case.tensors(client);
-        let logsumexp = tensors.logsumexp().expect("asked for");
-        let out = self.launched.launch_on(&self.hw, tensors, &case.settings)?;
-        Ok(vec![
-            Written {
-                name: "out",
-                tensor: out,
-                host: HostDataType::F32,
-            },
-            Written {
-                name: "logsumexp",
-                tensor: logsumexp,
-                host: HostDataType::F32,
-            },
-        ])
+        let attention = Attention::new(case.strategy);
+        let launches: Vec<_> = (0..self.launch_count)
+            .map(|_| case.case.tensors(client))
+            .collect();
+        let bytes = attention.workspace_bytes(&launches[0].0);
+        let workspace = AttentionWorkspace::allocate(client, bytes);
+        let mut written = Vec::with_capacity(2 * self.launch_count);
+        for (index, (tensors, out, logsumexp)) in launches.into_iter().enumerate() {
+            attention.execute(&tensors.with_workspace(workspace.clone()))?;
+            let names = match index {
+                0 => ["out", "logsumexp"],
+                _ => ["out, launched again", "logsumexp, launched again"],
+            };
+            written.extend(
+                [out, logsumexp]
+                    .into_iter()
+                    .zip(names)
+                    .map(|(tensor, name)| Written {
+                        name,
+                        tensor,
+                        host: HostDataType::F32,
+                    }),
+            );
+        }
+        Ok(written)
     }
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
-        case.case.reference().into()
+        let reference = case.case.reference();
+        (0..self.launch_count)
+            .flat_map(|_| reference.clone())
+            .collect()
     }
 
     /// `f16` inputs, and a softmax the device's `exp` takes. Over `e4m3` values the probabilities

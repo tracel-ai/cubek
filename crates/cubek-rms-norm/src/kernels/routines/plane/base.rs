@@ -1,7 +1,7 @@
 use super::kernel::plane_rms_norm_kernel;
 use crate::kernels::{
-    RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
-    RmsNormTensors,
+    RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormPartitioning, RmsNormRoutine,
+    RmsNormRoutineProblem, RmsNormTensors,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Levels;
@@ -12,18 +12,25 @@ use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{D, R, RmsNormOperand, RmsNormPartitioning};
-use cubek_microkernel::row_store::{ENCODED_STORE_NEEDS_A_CUBE, RowStore};
+use cubek_microkernel::rms_norm::{D, R, RmsNormOperand};
+use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+
+/// What the plane routine declines a store that encodes its rows with: the cube is where a stage
+/// of the rows is encoded, and its owners meet in no cube.
+pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
+    why: "a store that encodes its rows encodes a cube's stage once its owners have written it, \
+          and this routine walks the launch's planes, which no cube holds",
+};
 
 /// The norm with every row owned by a plane of the launch, which groups its planes in cubes of
 /// several, consecutive rows a cube. Each plane reads its row once and sums its lanes' partials
 /// in one instruction, so no unit waits on another outside its plane, and which cube holds a
 /// plane matters to the launch alone.
 ///
-/// It runs where the device commits to a plane width and the row fits the plane's registers.
+/// It runs where the device commits to a plane width.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneRmsNormRoutine;
 
@@ -94,13 +101,14 @@ impl Routine for PlaneRmsNormRoutine {
             rows,
             run: problem.dim,
         }));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// The plane is launched as wide as the device commits to, its lanes summing across exactly
-    /// that many; a row the bound width leaves too many lines a lane for its registers declines.
+    /// that many, each walking its share of the row, however long.
     fn prepare(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,
@@ -109,23 +117,22 @@ impl Routine for PlaneRmsNormRoutine {
         if problem.store != RowStore::Plain {
             return Err(ENCODED_STORE_NEEDS_A_CUBE);
         }
-        let microkernel =
-            PlaneRmsNormMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel = PlaneRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = RmsNormPartitioning::over_planes(
             problem.space(),
             Levels::leaf(&[(R, 1), (D, problem.dim)]),
             PlaneOrder::new(&[(R, settings.planes.get())], CubeOrder::RowMajor),
         );
         let cube = CubeResources {
-            plane_width: microkernel.lanes as u32,
+            plane_width: microkernel.lanes() as u32,
             shared_memory: 0,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-                .planned_at(microkernel.width)?;
+            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }
@@ -196,18 +203,32 @@ mod tests {
         }
     }
 
-    /// A row longer than a plane's registers hold is the cube's, and the plane declines it.
+    /// A row longer than a plane's lanes hold within their unrolled walk still prepares: each
+    /// lane walks its longer share in a loop.
     #[test]
-    fn a_long_row_outgrows_the_plane() {
+    fn a_long_row_prepares_on_the_plane() {
         let hw = devices::strix_halo();
         let long = RmsNormRoutineProblem::dense(1, 8192, F16);
         let prepared =
             PlaneRmsNormRoutine::prepare(&hw, &long, &PlaneRmsNormRoutineSettings::DEFAULT);
-        assert!(prepared.is_err(), "{prepared:?}");
-        let model = RmsNormRoutineProblem::dense(1, 2560, F16);
-        assert!(
-            PlaneRmsNormRoutine::prepare(&hw, &model, &PlaneRmsNormRoutineSettings::DEFAULT)
-                .is_ok()
-        );
+        assert!(prepared.is_ok(), "{prepared:?}");
+    }
+
+    /// A store that encodes its rows needs a cube to encode its stage, so the plane declines it,
+    /// even on a device its plane runs on.
+    #[test]
+    fn an_encoding_store_needs_a_cube() {
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let problem = RmsNormRoutineProblem::dense(1, 2560, F16).stored(store);
+        let declined = PlaneRmsNormRoutine::prepare(
+            &devices::strix_halo(),
+            &problem,
+            &PlaneRmsNormRoutineSettings::DEFAULT,
+        )
+        .err();
+        assert_eq!(declined, Some(ENCODED_STORE_NEEDS_A_CUBE));
     }
 }

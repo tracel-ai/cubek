@@ -104,10 +104,8 @@ impl PoolSpace {
 /// What one unit of `partitioning` is handed: its leaf's output positions, each its channel run.
 pub fn work_item(partitioning: &Partitioning) -> PoolWorkItem {
     let leaf = partitioning.leaf();
-    let channels = leaf.extent(CHANNEL);
     PoolWorkItem {
-        channels,
-        outputs: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * channels,
+        output_count: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * leaf.extent(CHANNEL),
     }
 }
 

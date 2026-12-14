@@ -7,7 +7,7 @@ use cubecl::tile::space::{ComputeScope, UnitCube};
 use cubecl::tile::{Launcher, Partitioning, Space, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::attention::unit::{
-    UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings, unit_attention_microkernel,
+    UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
 };
 use cubek_microkernel::attention::{
     AttentionVisibility, AttentionWorkItem, B, D, DV, G, KV, Q, S, VisibleKeys,
@@ -47,10 +47,7 @@ impl UnitAttentionLaunch {
         let microkernel = UnitAttentionMicrokernel::best(hw, &item, settings)?;
         Ok(Self {
             lines: AttentionLines::new(hw, lines, &item),
-            seq: [
-                microkernel.settings.seq_q.get(),
-                microkernel.seq_kv() * steps,
-            ],
+            seq: [microkernel.seq_q(), microkernel.seq_kv() * steps],
             microkernel,
             item,
         })
@@ -189,15 +186,11 @@ fn unit_attention_kernel<EA: Float>(
             &mask,
             visibility,
         );
-        let k = key.within(S, 0, visible.attended as usize);
-        let v = value.within(S, 0, visible.attended as usize);
+        let k = key.within(S, 0, visible.attended() as usize);
+        let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);
-        let steps = visible.key_steps(
-            &unit,
-            microkernel.settings.seq_q.get(),
-            microkernel.seq_kv(),
-        );
-        unit_attention_microkernel::<EA>(
+        let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
+        microkernel.runtime().attention::<EA>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
@@ -207,7 +200,6 @@ fn unit_attention_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

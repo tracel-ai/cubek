@@ -20,6 +20,7 @@ use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulStoredTile};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -56,23 +57,25 @@ const K_EXTENT: usize = 5120;
 const N_EXTENT: usize = 4096;
 
 /// The rows a decode step and a prompt stream.
-const ROWS: [usize; 2] = [1, 512];
+pub const ROWS: [usize; 2] = [1, 512];
 
 /// How an input is stored: float elements, or codes under a scheme.
 #[derive(Clone, Copy)]
-enum Format {
+pub enum Format {
     Float(ElemType),
     Codes(&'static str, QuantValue, u8, ScaleDtype, bool),
 }
 
 impl Format {
-    fn name(self) -> String {
+    pub fn to_name(self) -> String {
         match self {
             Format::Float(element) => format!("{element}"),
             Format::Codes(name, ..) => name.to_string(),
         }
     }
+}
 
+impl Format {
     /// Its scheme over an input packed along `K`, `lhs` `[m, k]` or rhs `[k, n]`.
     fn scheme(self, input: MatmulOperand) -> Option<QuantScheme> {
         let Format::Codes(_, value, block, scale, global) = self else {
@@ -104,7 +107,7 @@ fn code_formats() -> [Format; 5] {
 
 /// Every pairing of an activation and a weight: a float activation against a weight of its own
 /// element or in any code format, and an activation in any code format against a weight in any.
-fn pairings() -> Vec<(Format, Format)> {
+pub fn pairings() -> Vec<(Format, Format)> {
     let mut pairs = Vec::new();
     for element in [F16, BF16] {
         let float = Format::Float(element);
@@ -133,7 +136,7 @@ fn sixteen_bit(m: u32, n: u32, k: u32) -> impl Iterator<Item = MmaConfig> {
 /// Blackwell workstation GPU with the block-scaled instruction, a Hopper datacenter GPU, an RDNA4
 /// GPU under ROCm, an AMD GPU under Vulkan, whose plane width the driver picks between 32 and 64,
 /// and a Mac's `8 × 8 × 8` simdgroup matrix.
-fn machines() -> Vec<(&'static str, Hardware)> {
+pub fn machines() -> Vec<(&'static str, Hardware)> {
     let nvidia = |hw| {
         devices::offering_mma(
             devices::offering_cmma(hw, sixteen_bit(16, 16, 16)),
@@ -171,14 +174,16 @@ fn rocm_rdna4() -> Hardware {
     )
 }
 
-/// `rows` rows of `activation` against a `K_EXTENT × N_EXTENT` weight in `weight`, the weight
-/// stored as a load on `hw` stores it: in the device's tile order where it has a tile for the
-/// weight's scheme, in rows otherwise. The second value says which.
-fn product(
+/// `rows` rows of `activation` against a `k × n` weight in `weight`, the weight stored as a load on
+/// `hw` stores it: in the device's tile order where it has a tile for the weight's scheme, in rows
+/// otherwise. The second value says which.
+pub fn product(
     hw: &Hardware,
     rows: usize,
     activation: Format,
     weight: Format,
+    k: usize,
+    n: usize,
 ) -> (MatmulRoutineProblem, &'static str) {
     let element = match activation {
         Format::Float(element) => element,
@@ -199,7 +204,7 @@ fn product(
             element,
         )?;
         let (tile_k, tile_n) = (tile.extent(K), tile.extent(N));
-        let order = tile_order_on(hw, &rhs.scheme, (tile_k, tile_n), (K_EXTENT, N_EXTENT))?;
+        let order = tile_order_on(hw, &rhs.scheme, (tile_k, tile_n), (k, n))?;
         let operand =
             rhs.operand
                 .in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))?;
@@ -212,11 +217,11 @@ fn product(
         ))
     });
     let problem = match (lhs, rhs) {
-        (None, None) => MatmulRoutineProblem::dense(rows, N_EXTENT, K_EXTENT, element),
+        (None, None) => MatmulRoutineProblem::dense(rows, n, k, element),
         _ => MatmulRoutineProblem::packed(
             rows,
-            N_EXTENT,
-            K_EXTENT,
+            n,
+            k,
             element,
             MatmulOperands {
                 lhs,
@@ -249,33 +254,49 @@ struct Served {
     refusals: Vec<String>,
 }
 
-/// `R` at every setting of `lists`, each counted once, on `problem`.
-fn served<R>(
-    hw: &Hardware,
-    problem: &MatmulRoutineProblem,
+/// One setting of a routine on one device, prepared on any product.
+pub type Preparer<'a> = Box<dyn Fn(&MatmulRoutineProblem) -> Result<(), Decline> + 'a>;
+
+/// `R` at every setting of `lists`, each once, in the order the lists first give it, with its
+/// name.
+fn settings_of<'a, R>(
+    hw: &'a Hardware,
     lists: impl IntoIterator<Item = Vec<R::Settings>>,
-) -> Served
+) -> Vec<(String, Preparer<'a>)>
 where
-    R: Routine<Problem = MatmulRoutineProblem>,
-    R::Settings: PartialEq,
+    R: Routine<Problem = MatmulRoutineProblem> + 'a,
+    R::Settings: PartialEq + 'a,
 {
     let mut settings: Vec<R::Settings> = Vec::new();
     for setting in lists.into_iter().flatten() {
-        if !settings.contains(&setting) {
-            settings.push(setting);
-        }
+        push_if_absent(&mut settings, setting);
     }
+    settings
+        .into_iter()
+        .map(|setting| -> (String, Preparer<'a>) {
+            (
+                setting.to_string(),
+                Box::new(move |problem| R::prepare(hw, problem, &setting).map(|_| ())),
+            )
+        })
+        .collect()
+}
+
+/// Pushes `item` onto `items` unless `items` already holds it.
+fn push_if_absent<T: PartialEq>(items: &mut Vec<T>, item: T) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
+}
+
+/// What a routine at `settings` made of `problem`.
+fn served(problem: &MatmulRoutineProblem, settings: &[(String, Preparer<'_>)]) -> Served {
     let mut prepared = 0;
     let mut refusals = Vec::new();
-    for setting in &settings {
-        match R::prepare(hw, problem, setting) {
-            Ok(_) => prepared += 1,
-            Err(refusal) => {
-                let refusal = refusal.to_string();
-                if !refusals.contains(&refusal) {
-                    refusals.push(refusal);
-                }
-            }
+    for (_, prepare) in settings {
+        match prepare(problem) {
+            Ok(()) => prepared += 1,
+            Err(refusal) => push_if_absent(&mut refusals, refusal.to_string()),
         }
     }
     refusals.sort();
@@ -286,28 +307,29 @@ where
     }
 }
 
-/// Every routine on `problem`, named by its prefix, at the settings of every list the autotunes
-/// race it at: its own, and against a packed input the lists for packed inputs too.
-fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static str, Served)> {
-    let any_packed = problem.packings() != MatmulOperands::all(None);
+/// Every routine, named by its prefix, at the settings of every list the autotunes race it at:
+/// its own, and against a product with a packed input (`any_packed`) the lists for packed inputs
+/// too.
+pub fn every_routine(
+    hw: &Hardware,
+    any_packed: bool,
+) -> Vec<(&'static str, Vec<(String, Preparer<'_>)>)> {
     vec![
         (
             "unit-registers",
-            served::<UnitRegistersMatmulRoutine>(
+            settings_of::<UnitRegistersMatmulRoutine>(
                 hw,
-                problem,
                 [UnitRegistersMatmulRoutine::settings(hw)],
             ),
         ),
         (
             "unit-whole-k",
-            served::<UnitWholeKMatmulRoutine>(hw, problem, [UnitWholeKMatmulRoutine::settings(hw)]),
+            settings_of::<UnitWholeKMatmulRoutine>(hw, [UnitWholeKMatmulRoutine::settings(hw)]),
         ),
         (
             "plane-shuffle",
-            served::<PlaneShuffleMatmulRoutine>(
+            settings_of::<PlaneShuffleMatmulRoutine>(
                 hw,
-                problem,
                 [
                     PlaneShuffleMatmulRoutine::settings(hw),
                     packed(any_packed, PlaneShuffleMatmulRoutine::packed_settings(hw)),
@@ -316,17 +338,15 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
         ),
         (
             "plane-dequantize",
-            served::<PlaneDequantizeMatmulRoutine>(
+            settings_of::<PlaneDequantizeMatmulRoutine>(
                 hw,
-                problem,
                 [PlaneDequantizeMatmulRoutine::settings(hw)],
             ),
         ),
         (
             "cube-shuffle",
-            served::<CubeShuffleMatmulRoutine>(
+            settings_of::<CubeShuffleMatmulRoutine>(
                 hw,
-                problem,
                 [
                     CubeShuffleMatmulRoutine::settings(hw),
                     packed(any_packed, CubeShuffleMatmulRoutine::packed_settings(hw)),
@@ -335,9 +355,8 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
         ),
         (
             "cube-staged",
-            served::<CubeStagedMatmulRoutine>(
+            settings_of::<CubeStagedMatmulRoutine>(
                 hw,
-                problem,
                 [
                     CubeStagedMatmulRoutine::settings(hw),
                     packed(any_packed, CubeStagedMatmulRoutine::packed_settings(hw)),
@@ -354,9 +373,8 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
         ),
         (
             "cube-staged-filler",
-            served::<CubeStagedFillerMatmulRoutine>(
+            settings_of::<CubeStagedFillerMatmulRoutine>(
                 hw,
-                problem,
                 [
                     CubeStagedFillerMatmulRoutine::settings(hw),
                     packed(
@@ -368,9 +386,8 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
         ),
         (
             "cube-staged-tma-stored",
-            served::<CubeStagedTmaStoredMatmulRoutine>(
+            settings_of::<CubeStagedTmaStoredMatmulRoutine>(
                 hw,
-                problem,
                 [
                     CubeStagedTmaStoredMatmulRoutine::settings(hw),
                     packed(
@@ -382,17 +399,15 @@ fn every_routine(hw: &Hardware, problem: &MatmulRoutineProblem) -> Vec<(&'static
         ),
         (
             "cube-staged-wgmma",
-            served::<CubeStagedWgmmaMatmulRoutine>(
+            settings_of::<CubeStagedWgmmaMatmulRoutine>(
                 hw,
-                problem,
                 [CubeStagedWgmmaMatmulRoutine::settings(hw)],
             ),
         ),
         (
             "hypercube-last-arrival",
-            served::<HypercubeLastArrivalMatmulRoutine>(
+            settings_of::<HypercubeLastArrivalMatmulRoutine>(
                 hw,
-                problem,
                 [
                     HypercubeLastArrivalMatmulRoutine::settings(hw),
                     packed(
@@ -422,15 +437,24 @@ fn packed<T>(any_packed: bool, list: Vec<T>) -> Vec<T> {
 fn render_all() -> String {
     let mut out = String::new();
     for (device, hw) in machines() {
+        let [float_routines, packed_routines] =
+            [false, true].map(|any_packed| every_routine(&hw, any_packed));
         for rows in ROWS {
             for (activation, weight) in pairings() {
-                let (problem, layout) = product(&hw, rows, activation, weight);
+                let (problem, layout) = product(&hw, rows, activation, weight, K_EXTENT, N_EXTENT);
                 out.push_str(&format!(
                     "# {device} · {rows} rows · {} × {} ({layout})\n",
-                    activation.name(),
-                    weight.name()
+                    activation.to_name(),
+                    weight.to_name()
                 ));
-                let routines = every_routine(&hw, &problem);
+                let lists = match problem.packings() != MatmulOperands::all(None) {
+                    true => &packed_routines,
+                    false => &float_routines,
+                };
+                let routines: Vec<(&str, Served)> = lists
+                    .iter()
+                    .map(|(name, settings)| (*name, served(&problem, settings)))
+                    .collect();
                 let serving: Vec<String> = routines
                     .iter()
                     .filter(|(_, served)| served.prepared > 0)
