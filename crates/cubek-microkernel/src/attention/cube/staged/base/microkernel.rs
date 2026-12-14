@@ -300,7 +300,7 @@ fn boundary_step_index(
     k: usize,
     #[comptime] has_leading_mask: bool,
 ) -> usize {
-    if comptime!(has_leading_mask) {
+    if has_leading_mask {
         select(
             k < split.leading_masked_count,
             walk_start + k,

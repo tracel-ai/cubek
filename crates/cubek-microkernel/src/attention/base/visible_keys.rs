@@ -671,7 +671,7 @@ impl VisibleKeys {
         partitioning: &Partitioning,
         #[comptime] has_unmasked: bool,
     ) -> ComptimeOption<Tile> {
-        if comptime!(has_unmasked) {
+        if has_unmasked {
             ComptimeOption::new_Some(
                 Procedural::zero::<E>(comptime!(partitioning.space().subspace(&[G, Q, S])))
                     .tile_in::<E>(partitioning),
@@ -959,7 +959,7 @@ fn seen_below_limit(
     reach: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> usize {
-    if comptime!(visibility.is_causal()) {
+    if visibility.is_causal() {
         attended.min(past(reach, seq_q))
     } else {
         attended
@@ -1002,7 +1002,7 @@ fn query_box_key_span(
     let q_end = q_origin + in_bounds;
     let first_reach = q_origin + 1usize + queries_end;
     let last_reach = q_end + queries_end;
-    let (start_reach, end_reach) = if comptime!(intersect) {
+    let (start_reach, end_reach) = if intersect {
         (last_reach, first_reach)
     } else {
         (first_reach, last_reach)
@@ -1055,7 +1055,7 @@ fn seen_by_all_key_span(
     #[comptime] visibility: AttentionVisibility,
     #[comptime] has_mask: bool,
 ) -> KeySpan {
-    if comptime!(has_mask) {
+    if has_mask {
         KeySpan::empty()
     } else {
         query_box_key_span(
@@ -1080,7 +1080,7 @@ fn visible_query_start(
     s_origin: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> usize {
-    if comptime!(visibility.is_causal()) {
+    if visibility.is_causal() {
         past(s_origin + seq_q, queries_end)
     } else {
         0usize.runtime()
@@ -1245,7 +1245,7 @@ fn step_split_compute(
         step_count,
         turn_count,
     );
-    let k_start = if comptime!(has_leading_mask) {
+    let k_start = if has_leading_mask {
         local_step_at(
             seen_by_all.start.div_ceil(region_key_count),
             first_global_step,
