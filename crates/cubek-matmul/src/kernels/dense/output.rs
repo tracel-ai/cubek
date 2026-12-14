@@ -1,6 +1,5 @@
 use crate::kernels::MatmulRoutineProblem;
-use crate::kernels::MatmulTensors;
-use crate::kernels::tensor::{PlainTensor, StoredTensor};
+use crate::kernels::tensor::PlainTensor;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Unbound;
@@ -14,8 +13,8 @@ use cubek_std::layout::ColumnRoles;
 /// row whole.
 #[derive(Debug, Clone)]
 pub struct MatmulOutputBuffer {
-    pub(super) tensor: Option<TensorHandle>,
-    pub(super) bound: PlainTensor,
+    tensor: Option<TensorHandle>,
+    bound: PlainTensor,
 }
 
 impl MatmulOutputBuffer {
@@ -30,6 +29,28 @@ impl MatmulOutputBuffer {
     }
 }
 
+impl MatmulOutputBuffer {
+    pub(crate) fn new(tensor: Option<TensorHandle>, bound: PlainTensor) -> Self {
+        Self { tensor, bound }
+    }
+
+    pub(crate) fn into_tensor(self) -> Option<TensorHandle> {
+        self.tensor
+    }
+
+    pub(crate) fn bound(&self) -> &PlainTensor {
+        &self.bound
+    }
+
+    pub(crate) fn tensor_cloned(&self) -> Option<TensorHandle> {
+        self.tensor.clone()
+    }
+
+    pub(crate) fn set_tensor(&mut self, tensor: Option<TensorHandle>) {
+        self.tensor = tensor;
+    }
+}
+
 /// Where a product lands, as the problem it states reads it: a buffer, a sink, or a destination
 /// taking whole Regions ([`MatmulRegionOutput`]). A routine's dispatch writes only into an output
 /// ([`MatmulOutput`]).
@@ -40,8 +61,8 @@ pub trait MatmulLanding {
     /// The product of `lhs` and `rhs` landing here.
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem;
 
-    /// The element the product of `lhs` and `rhs` is written in.
-    fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType;
+    /// The element the product is written in.
+    fn element(&self) -> ElemType;
 
     /// The roles the weight's columns hold, as the product landing here reads them.
     fn roles(&self) -> ColumnRoles;
@@ -74,7 +95,7 @@ impl MatmulLanding for MatmulOutputBuffer {
         MatmulRoutineProblem::new(lhs, rhs, &self.bound)
     }
 
-    fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
+    fn element(&self) -> ElemType {
         self.bound.elem()
     }
 
@@ -91,45 +112,20 @@ impl MatmulLanding for MatmulOutputBuffer {
     }
 }
 
-/// Where a product lands when a caller binds its own sink destination: the output geometry, and
-/// an optional explicit output element overriding the default inferred from the inputs (so two
-/// packed inputs can write directly into `bf16` or `f16` rather than defaulting to `f32`).
+/// Where a product lands when a caller binds its own sink destination: its row-major output
+/// geometry and the resolved element type in which the sink writes the product.
 #[derive(Debug, Clone)]
 pub struct MatmulSinkOutput {
-    pub(super) geometry: Geometry,
-    pub(super) elem: Option<ElemType>,
+    /// Row-major output extents and strides over the product's rows and columns.
+    pub geometry: Geometry,
+    /// Element type in which the sink writes the product.
+    pub elem: ElemType,
 }
 
 impl MatmulSinkOutput {
-    /// A sink over `geometry` whose output element is inferred from the inputs.
-    pub fn new(geometry: Geometry) -> Self {
-        Self {
-            geometry,
-            elem: None,
-        }
-    }
-
-    /// A sink over `geometry` whose output is written in `elem`.
-    pub fn written_in(geometry: Geometry, elem: ElemType) -> Self {
-        Self {
-            geometry,
-            elem: Some(elem),
-        }
-    }
-
-    /// The output geometry.
-    pub fn geometry(&self) -> &Geometry {
-        &self.geometry
-    }
-
-    /// The output shape.
+    /// Logical output extents, with leading batch dimensions merged when rows are held whole.
     pub fn shape(&self) -> &[usize] {
         self.geometry.shape()
-    }
-
-    /// The explicit output element, or `None` when inferred from the inputs.
-    pub fn elem(&self) -> Option<ElemType> {
-        self.elem
     }
 }
 
@@ -143,15 +139,11 @@ impl MatmulLanding for MatmulSinkOutput {
     const DESTINATION: MatmulDestination = MatmulDestination::Sink;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        match self.elem {
-            Some(elem) => MatmulRoutineProblem::sink_written_in(lhs, rhs, &self.geometry, elem),
-            None => MatmulRoutineProblem::sink(lhs, rhs, &self.geometry),
-        }
+        MatmulRoutineProblem::sink_written_in(lhs, rhs, &self.geometry, self.elem)
     }
 
-    fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
+    fn element(&self) -> ElemType {
         self.elem
-            .unwrap_or_else(|| MatmulTensors::packed_output(lhs, rhs))
     }
 
     fn roles(&self) -> ColumnRoles {
@@ -198,7 +190,7 @@ impl MatmulLanding for MatmulRegionOutput {
         .in_roles(self.roles)
     }
 
-    fn element(&self, _lhs: &StoredTensor, _rhs: &StoredTensor) -> ElemType {
+    fn element(&self) -> ElemType {
         self.elem
     }
 

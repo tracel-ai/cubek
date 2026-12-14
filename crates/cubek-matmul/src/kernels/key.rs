@@ -1002,6 +1002,11 @@ impl MatmulKey {
                 rhs: self.elements.rhs,
                 out: self.elements.out,
             },
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(self.elements.lhs),
+                rhs: StoredInput::plain(self.elements.rhs),
+                out: StoredInput::plain(self.elements.out),
+            },
             stored_tiles: MatmulOperands {
                 lhs: self.lhs.float_stored_tile(),
                 rhs: self.rhs.float_stored_tile(),
@@ -1052,8 +1057,13 @@ impl MatmulKey {
                 None => scaled.unwrap_or(fallback),
             }
         };
-        let input = |scaled: Option<ElemType>, stated: StoredInput| {
-            scaled.map_or(stated, StoredInput::plain)
+        let input = |packing: Option<Packing>,
+                     scaled: Option<ElemType>,
+                     fallback: ElemType,
+                     stated: StoredInput| match (packing, scaled) {
+            (Some(_), _) => stated,
+            (None, Some(elem)) => StoredInput::plain(elem),
+            (None, None) => StoredInput::plain(fallback),
         };
         let lay = |problem: MatmulRoutineProblem, op: MatmulOperand, key: OperandKey| match (
             packings.get(op),
@@ -1091,8 +1101,18 @@ impl MatmulKey {
                 out: self.elements.out,
             },
             inputs: MatmulOperands {
-                lhs: input(scaled.lhs, packed.inputs.lhs),
-                rhs: input(scaled.rhs, packed.inputs.rhs),
+                lhs: input(
+                    packings.lhs,
+                    scaled.lhs,
+                    self.elements.lhs,
+                    packed.inputs.lhs,
+                ),
+                rhs: input(
+                    packings.rhs,
+                    scaled.rhs,
+                    self.elements.rhs,
+                    packed.inputs.rhs,
+                ),
                 out: packed.inputs.out,
             },
             elem_alignments: alignments,
@@ -1496,5 +1516,71 @@ mod tests {
             unit.prepare(&indexed).is_none(),
             "unindexed UnitRegisters must decline an indexed MatmulKey"
         );
+    }
+
+    #[test]
+    fn to_float_problem_preserves_input_element_bytes_when_output_differs() {
+        let lhs = Metadata::new([32, 64], [64, 1]);
+        let rhs = Metadata::new([64, 32], [32, 1]);
+        let key = MatmulKey::from_metadata(
+            F32,
+            OperandMetadata {
+                meta: &lhs,
+                kind: OperandKind::Float,
+                elem: F16,
+                start_bytes: 0,
+            },
+            OperandMetadata {
+                meta: &rhs,
+                kind: OperandKind::Float,
+                elem: F16,
+                start_bytes: 0,
+            },
+            OperandLayout::Along(N),
+            None,
+            0,
+            MatmulDestination::Sink,
+            MatmulReading::AsStored,
+            false,
+            None,
+        );
+        let problem = key.to_float_problem();
+        assert_eq!(problem.inputs.lhs, StoredInput::plain(F16));
+        assert_eq!(problem.inputs.rhs, StoredInput::plain(F16));
+        assert_eq!(problem.inputs.out, StoredInput::plain(F32));
+    }
+
+    #[test]
+    fn to_packed_problem_preserves_float_input_element_bytes_when_output_differs() {
+        let lhs = Metadata::new([64, 256], [256, 1]);
+        let rhs = Metadata::new([256, 64], [1, 32]);
+        let scheme = tile_order::nvfp4_scheme();
+        let key = MatmulKey::from_metadata(
+            F32,
+            OperandMetadata {
+                meta: &lhs,
+                kind: OperandKind::Float,
+                elem: F16,
+                start_bytes: 0,
+            },
+            OperandMetadata {
+                meta: &rhs,
+                kind: OperandKind::Quantized(scheme),
+                elem: F16,
+                start_bytes: 0,
+            },
+            OperandLayout::Along(N),
+            None,
+            0,
+            MatmulDestination::Sink,
+            MatmulReading::AsStored,
+            false,
+            None,
+        );
+        let problem = key
+            .to_problem(&devices::rtx_pro_6000())
+            .expect("packed key converts to problem");
+        assert_eq!(problem.inputs.lhs, StoredInput::plain(F16));
+        assert_eq!(problem.inputs.out, StoredInput::plain(F32));
     }
 }

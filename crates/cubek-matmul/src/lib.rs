@@ -4,6 +4,7 @@
 //! For external autotuners and fused consumers (with the `tiled` feature), the crate also exposes
 //! [`MatmulKey`], [`MatmulRace`], [`MatmulCandidate`], [`MatmulPrepared`], [`MatmulSink`],
 //! [`MatmulRegion`], [`MatmulRegionPrepared`], [`MatmulWorkspace`], [`MatmulTensors`],
+//! [`MatmulOutputBuffer`], [`kernels::MatmulRoutine`], [`kernels::MatmulSinkLaunch`],
 //! [`PlainTensor`], [`StoredTensor`], [`EncodedRows`], [`TiledRows`], and [`Relayout`].
 //!
 //! # Examples

@@ -1,6 +1,8 @@
 //! Core [`MatmulTensors`] struct, decline constants, and shared accessors.
 
-use super::{admit, bind, problem, tma};
+use super::admit::MatmulAdmitter;
+use super::bind::MatmulBinder;
+use super::{problem, tma};
 use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspace};
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
@@ -157,7 +159,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         rhs: StoredTensor,
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
-        admit::new(client, lhs, rhs, rows_kind)
+        MatmulAdmitter::admit_new(client, lhs, rhs, rows_kind)
     }
 
     /// [`new`](Self::new) into an output of `out`: what a product whose lhs is packed, and
@@ -168,7 +170,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         rhs: StoredTensor,
         out: ElemType,
     ) -> Result<Self, Decline> {
-        admit::written_in(client, lhs, rhs, out)
+        MatmulAdmitter::admit_written_in(client, lhs, rhs, out)
     }
 
     /// The product of `lhs` and `rhs`, both on `client`'s device, written into `out`.
@@ -179,7 +181,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         out: PlainTensor,
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
-        admit::writing_into(client, lhs, rhs, out, rows_kind)
+        MatmulAdmitter::admit_writing_into(client, lhs, rhs, out, rows_kind)
     }
 
     /// The float `lhs` against `rhs`, every batch reading its entry of `table`, written into
@@ -192,7 +194,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         out: PlainTensor,
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
-        admit::indexed(client, lhs, rhs, table, out, rows_kind)
+        MatmulAdmitter::admit_indexed(client, lhs, rhs, table, out, rows_kind)
     }
 
     /// `tensor`, a float operand over `dimensions`, as a product beside a packed input reads it.
@@ -202,7 +204,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         dimensions: [Dimension; 2],
         k: usize,
     ) -> Result<PlainTensor, Decline> {
-        admit::beside_packed(client, tensor, dimensions, k)
+        MatmulAdmitter::admit_beside_packed(client, tensor, dimensions, k)
     }
 
     /// The three operands bound as `blueprint` states them, on `grid`: under its partitioning, at
@@ -212,109 +214,13 @@ impl MatmulTensors<MatmulOutputBuffer> {
         blueprint: &MatmulBlueprint<Mk, SM>,
         grid: &Grid,
     ) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        bind::bind_buffer(self, blueprint, grid)
+        MatmulBinder::bind_buffer(self, blueprint, grid)
     }
 
     /// The output as a launch wrote it where the launch allocated it; `None` where the caller
     /// handed its own ([`writing_into`](Self::writing_into)).
     pub fn into_out(self) -> Option<TensorHandle> {
-        self.out.tensor
-    }
-}
-
-impl MatmulTensors<MatmulOutputBuffer> {
-    pub(crate) fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-        admit::packed_output(lhs, rhs)
-    }
-
-    /// Returns a view of these tensors read for `rows_kind`, borrowing `self` when already
-    /// compatible and re-validating with the same `reading` and `workspace` otherwise.
-    pub(crate) fn as_rows_kind(&self, rows_kind: MatmulRowsKind) -> Result<Cow<'_, Self>, Decline> {
-        if self.is_read_for(rows_kind) {
-            return Ok(Cow::Borrowed(self));
-        }
-        let mut rebuilt = match &self.table {
-            Some(table) => Self::indexed(
-                &self.client,
-                self.lhs.values().clone(),
-                self.rhs.clone(),
-                table.clone(),
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-            None => Self::writing_into(
-                &self.client,
-                self.lhs.clone(),
-                self.rhs.clone(),
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-        };
-        rebuilt.out.tensor = self.out.tensor.clone();
-        rebuilt.reading = self.reading;
-        rebuilt.workspace = self.workspace.clone();
-        Ok(Cow::Owned(rebuilt))
-    }
-
-    /// Replaces `lhs` with `new_lhs`, preserving `rhs`, output, `table`, `reading`, and
-    /// `workspace`, re-validated for `rows_kind`.
-    pub(crate) fn with_lhs(
-        &self,
-        new_lhs: StoredTensor,
-        rows_kind: MatmulRowsKind,
-    ) -> Result<Self, Decline> {
-        let mut rebuilt = match &self.table {
-            Some(table) => Self::indexed(
-                &self.client,
-                new_lhs.values().clone(),
-                self.rhs.clone(),
-                table.clone(),
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-            None => Self::writing_into(
-                &self.client,
-                new_lhs,
-                self.rhs.clone(),
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-        };
-        rebuilt.out.tensor = self.out.tensor.clone();
-        rebuilt.reading = self.reading;
-        rebuilt.workspace = self.workspace.clone();
-        Ok(rebuilt)
-    }
-
-    /// Replaces both `lhs` and `rhs`, preserving output, `table`, `reading`, and `workspace`,
-    /// re-validated for `rows_kind`.
-    pub(crate) fn with_inputs(
-        &self,
-        new_lhs: StoredTensor,
-        new_rhs: StoredTensor,
-        rows_kind: MatmulRowsKind,
-    ) -> Result<Self, Decline> {
-        let mut rebuilt = match &self.table {
-            Some(table) => Self::indexed(
-                &self.client,
-                new_lhs.values().clone(),
-                new_rhs,
-                table.clone(),
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-            None => Self::writing_into(
-                &self.client,
-                new_lhs,
-                new_rhs,
-                self.out.bound.clone(),
-                rows_kind,
-            )?,
-        };
-        rebuilt.out.tensor = self.out.tensor.clone();
-        rebuilt.reading = self.reading;
-        rebuilt.workspace = self.workspace.clone();
-        Ok(rebuilt)
+        self.out.into_tensor()
     }
 }
 
@@ -326,7 +232,7 @@ impl MatmulTensors<MatmulSinkOutput> {
         rhs: StoredTensor,
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
-        admit::sink(client, lhs, rhs, rows_kind)
+        MatmulAdmitter::admit_sink(client, lhs, rhs, rows_kind)
     }
 
     /// [`sink`](Self::sink) whose output is written in `out` rather than inferred from the inputs
@@ -338,7 +244,7 @@ impl MatmulTensors<MatmulSinkOutput> {
         out: ElemType,
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
-        admit::sink_written_in(client, lhs, rhs, out, rows_kind)
+        MatmulAdmitter::admit_sink_written_in(client, lhs, rhs, out, rows_kind)
     }
 
     /// The three operands bound as `blueprint` states them, on `grid`, the output derived over the
@@ -348,24 +254,7 @@ impl MatmulTensors<MatmulSinkOutput> {
         blueprint: &MatmulBlueprint<Mk, SM>,
         grid: &Grid,
     ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        bind::bind_sink(self, blueprint, grid)
-    }
-}
-
-impl MatmulTensors<MatmulSinkOutput> {
-    /// Returns these sink tensors read for `rows_kind`, returning `self` unchanged when already
-    /// compatible.
-    pub(crate) fn into_rows_kind(self, rows_kind: MatmulRowsKind) -> Result<Self, Decline> {
-        if self.is_read_for(rows_kind) {
-            return Ok(self);
-        }
-        let mut rebuilt = match self.out.elem() {
-            Some(out) => Self::sink_written_in(&self.client, self.lhs, self.rhs, out, rows_kind)?,
-            None => Self::sink(&self.client, self.lhs, self.rhs, rows_kind)?,
-        };
-        rebuilt.reading = self.reading;
-        rebuilt.workspace = self.workspace;
-        Ok(rebuilt)
+        MatmulBinder::bind_sink(self, blueprint, grid)
     }
 }
 
@@ -379,7 +268,7 @@ impl MatmulTensors<MatmulRegionOutput> {
         roles: ColumnRoles,
         half: PlainTensor,
     ) -> Result<Self, Decline> {
-        admit::for_region(client, lhs, rhs, roles, half)
+        MatmulAdmitter::admit_for_region(client, lhs, rhs, roles, half)
     }
 
     /// Like [`for_region`](Self::for_region), without binding an intermediate float `half` buffer:
@@ -392,19 +281,7 @@ impl MatmulTensors<MatmulRegionOutput> {
         roles: ColumnRoles,
         elem: ElemType,
     ) -> Result<Self, Decline> {
-        admit::for_region_unbound(client, lhs, rhs, roles, elem)
-    }
-}
-
-impl MatmulTensors<MatmulRegionOutput> {
-    /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
-    /// launcher its inputs bind under.
-    pub(crate) fn bind_region<Mk: MatmulMicrokernel, SM>(
-        &self,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
-    ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
-        bind::bind_region(self, blueprint, grid)
+        MatmulAdmitter::admit_for_region_unbound(client, lhs, rhs, roles, elem)
     }
 }
 
@@ -435,8 +312,7 @@ impl<Out> MatmulTensors<Out> {
 
     /// Whether the tensors were read for a launch holding its rows as `rows_kind` says.
     pub fn is_read_for(&self, rows_kind: MatmulRowsKind) -> bool {
-        let packed = self.lhs.read() != StoredRead::Float || self.rhs.read() != StoredRead::Float;
-        packed || self.rows_kind == rows_kind
+        is_read_for(&self.lhs, &self.rhs, self.rows_kind, rows_kind)
     }
 
     /// The lhs, as the launch reads it.
@@ -485,6 +361,125 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
     }
 }
 
+impl MatmulTensors<MatmulOutputBuffer> {
+    /// Returns a view of these tensors read for `rows_kind`, borrowing `self` when already
+    /// compatible and re-validating with the same `reading` and `workspace` otherwise.
+    pub(crate) fn as_rows_kind(&self, rows_kind: MatmulRowsKind) -> Result<Cow<'_, Self>, Decline> {
+        if self.is_read_for(rows_kind) {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                self.lhs.values().clone(),
+                self.rhs.clone(),
+                table.clone(),
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                self.lhs.clone(),
+                self.rhs.clone(),
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.set_tensor(self.out.tensor_cloned());
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(Cow::Owned(rebuilt))
+    }
+
+    /// Replaces `lhs` with `new_lhs`, preserving `rhs`, output, `table`, `reading`, and
+    /// `workspace`, re-validated for `rows_kind`.
+    pub(crate) fn with_lhs(
+        &self,
+        new_lhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                new_lhs.values().clone(),
+                self.rhs.clone(),
+                table.clone(),
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                new_lhs,
+                self.rhs.clone(),
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.set_tensor(self.out.tensor_cloned());
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(rebuilt)
+    }
+
+    /// Replaces both `lhs` and `rhs`, preserving output, `table`, `reading`, and `workspace`,
+    /// re-validated for `rows_kind`.
+    pub(crate) fn with_inputs(
+        &self,
+        new_lhs: StoredTensor,
+        new_rhs: StoredTensor,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        let mut rebuilt = match &self.table {
+            Some(table) => Self::indexed(
+                &self.client,
+                new_lhs.values().clone(),
+                new_rhs,
+                table.clone(),
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+            None => Self::writing_into(
+                &self.client,
+                new_lhs,
+                new_rhs,
+                self.out.bound().clone(),
+                rows_kind,
+            )?,
+        };
+        rebuilt.out.set_tensor(self.out.tensor_cloned());
+        rebuilt.reading = self.reading;
+        rebuilt.workspace = self.workspace.clone();
+        Ok(rebuilt)
+    }
+}
+
+impl MatmulTensors<MatmulSinkOutput> {
+    /// Returns these sink tensors read for `rows_kind`, returning `self` unchanged when already
+    /// compatible.
+    pub(crate) fn into_rows_kind(self, rows_kind: MatmulRowsKind) -> Result<Self, Decline> {
+        MatmulAdmitter::admit_sink_into_rows_kind(self, rows_kind)
+    }
+}
+
+impl MatmulTensors<MatmulRegionOutput> {
+    /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
+    /// launcher its inputs bind under.
+    pub(crate) fn bind_region<Mk: MatmulMicrokernel, SM>(
+        &self,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        grid: &Grid,
+    ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
+        MatmulBinder::bind_region(self, blueprint, grid)
+    }
+}
+
+impl<Out> MatmulTensors<Out> {
+    /// Whether either operand is stored packed or under scales rather than as plain floats.
+    pub(crate) fn is_packed(&self) -> bool {
+        has_packed_input(&self.lhs, &self.rhs)
+    }
+}
+
 impl<Out: MatmulOutput> MatmulTensors<Out> {
     /// The output's tensor map, its descriptor moving `stage`'s box of the output, dense.
     pub(crate) fn tma_output(&self, stage: &MatmulStage) -> Result<TileTensorLaunch, Decline> {
@@ -503,7 +498,7 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
     where
         Out: MatmulOutput,
     {
-        bind::bind_last_arrival(self, blueprint, launcher)
+        MatmulBinder::bind_last_arrival(self, blueprint, launcher)
     }
 
     /// The lhs's and the rhs's tensor maps for float inputs.
@@ -532,6 +527,19 @@ impl<Out: MatmulLanding> MatmulTensors<Out> {
             self, launcher, stage, storage, orders, widths, scales, planned,
         )
     }
+}
+
+fn has_packed_input(lhs: &StoredTensor, rhs: &StoredTensor) -> bool {
+    lhs.read() != StoredRead::Float || rhs.read() != StoredRead::Float
+}
+
+fn is_read_for(
+    lhs: &StoredTensor,
+    rhs: &StoredTensor,
+    current: MatmulRowsKind,
+    target: MatmulRowsKind,
+) -> bool {
+    has_packed_input(lhs, rhs) || current == target
 }
 
 pub fn plain<Out>(tensors: &MatmulTensors<Out>) -> [&PlainTensor; 2] {
@@ -580,4 +588,197 @@ pub struct MatmulLastArrivalBinding {
     pub slots: Bound,
     /// An arrival counter a box, holding zero.
     pub arrivals: BufferArg,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::MatmulInputs;
+    use crate::kernels::tensor::ELEMENT_NOT_ON_DEVICE;
+    use cubecl::ir::{FloatKind, IntKind, UIntKind};
+    use cubek_std::layout::tile_order::nvfp4_row_scheme;
+    use cubek_std::matmul_dimensions::{K, M, N};
+    use cubek_test_utils::client;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const F64: ElemType = ElemType::Float(FloatKind::F64);
+    const I32: ElemType = ElemType::Int(IntKind::I32);
+    const U32: ElemType = ElemType::UInt(UIntKind::U32);
+
+    fn zeros(client: &Client, shape: &[usize], elem: ElemType) -> PlainTensor {
+        PlainTensor::from_handle(TensorHandle::zeros(client, shape.to_vec(), elem))
+    }
+
+    fn nvfp4_operand(client: &Client, across: Dimension, rows: usize, k: usize) -> StoredTensor {
+        let scheme = nvfp4_row_scheme();
+        let words = zeros(client, &[rows, k / scheme.num_quants()], U32);
+        let block_scales = zeros(client, &[rows, k / 16 / 4], U32);
+        StoredTensor::new(
+            words,
+            block_scales,
+            Some(zeros(client, &[1, 1], U32)),
+            scheme,
+            K,
+            None,
+            [(across, rows), (K, k)],
+        )
+    }
+
+    fn supported_float_override(client: &Client) -> ElemType {
+        [F16, BF16, F32]
+            .into_iter()
+            .find(|&elem| PlainTensor::elem_runs_on(client, elem))
+            .expect("at least f32 runs on the test device")
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_float() {
+        let client = client();
+        let out_elem = supported_float_override(&client);
+        let sink = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_packed() {
+        let client = client();
+        let out_elem = supported_float_override(&client);
+        let sink = MatmulTensors::sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            out_elem,
+            MatmulRowsKind::Whole,
+        )
+        .expect("supported float output element is admitted for packed inputs");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_declines_unverified_output_element() {
+        let client = client();
+        let declined = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            F64,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_written_in_declines_unsupported_device_element() {
+        let client = client();
+        let Some(unsupported) = MatmulInputs::VERIFIED
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
+            return;
+        };
+        let declined = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            unsupported,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(ELEMENT_NOT_ON_DEVICE));
+    }
+
+    #[test]
+    fn sink_written_in_declines_integer_output_for_packed_inputs() {
+        let client = client();
+        if !PlainTensor::elem_runs_on(&client, I32) {
+            return;
+        }
+        let declined = MatmulTensors::sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            I32,
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED));
+    }
+
+    #[test]
+    fn sink_written_in_declines_cross_family_output_for_float_inputs() {
+        let client = client();
+        if !PlainTensor::elem_runs_on(&client, I32) {
+            return;
+        }
+        let declined = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            I32,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_into_rows_kind_preserves_output_element() {
+        let client = client();
+        let out_elem = supported_float_override(&client);
+        let tiled = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let whole = tiled
+            .into_rows_kind(MatmulRowsKind::Whole)
+            .expect("converting rows kind preserves explicit output element");
+
+        assert_eq!(whole.rows_kind(), MatmulRowsKind::Whole);
+        assert_eq!(whole.out().elem, out_elem);
+        assert_eq!(whole.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_into_rows_kind_keeps_compatible_tensors() {
+        let client = client();
+        let out_elem = supported_float_override(&client);
+        let tiled = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let kept = tiled
+            .into_rows_kind(MatmulRowsKind::Tiled)
+            .expect("compatible rows kind returns tensors unchanged");
+
+        assert_eq!(kept.rows_kind(), MatmulRowsKind::Tiled);
+        assert_eq!(kept.out().elem, out_elem);
+    }
 }

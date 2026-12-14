@@ -1967,4 +1967,40 @@ mod tests {
         assert_eq!(unit_staging.shared_writes, engine_staging.shared_writes);
         assert!(unit_staging.shared_reads > engine_staging.shared_reads);
     }
+
+    #[test]
+    fn a_packed_decoded_sink_drains_every_fragment_through_a_scratch() {
+        use cubek_std::matmul_dimensions::{KB, KI, MI, NI};
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = offering_f16();
+        let item = MatmulWorkItem {
+            destination: MatmulDestination::Sink,
+            ..decoding_nvfp4(None, f16, f32)
+        };
+        let cube =
+            CubeStagedMicrokernel::candidates(&hw, &item, &CubeStagedMicrokernelSettings::DEFAULT)
+                .find(|candidate| candidate.decoded().is_some())
+                .expect("offering_f16 offers a decoding staged candidate");
+        let contracted = cube.contracted(&item);
+        assert_eq!(contracted.destination, MatmulDestination::Sink);
+        let cube_space = MatmulCubeSpace {
+            space: Space::new(&[(MI, 64), (NI, 64), (KB, 8), (KI, 16)]),
+            leaf: Space::new(&[(MI, 16), (NI, 16), (KI, 16)]),
+            overhangs_output: false,
+            batched: false,
+            dimensions_kind: crate::matmul::MatmulDimensionsKind::BlockSplit,
+        };
+        let resolved = cube
+            .resolve(
+                &hw,
+                &contracted,
+                item.packings(),
+                &cube_space,
+                CubeStagedNeighbours::NONE,
+            )
+            .expect("cleanly tiled decoded packed sink resolves");
+        assert_eq!(resolved.microkernel.scratch, Scratch::OneTile);
+    }
 }

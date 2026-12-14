@@ -273,15 +273,6 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// The element its packed inputs are decoded in: the float input's, the output's where both
-    /// are packed.
-    fn decoded_element(&self) -> ElemType {
-        [MatmulOperand::Lhs, MatmulOperand::Rhs]
-            .into_iter()
-            .find(|&input| self.inputs.get(input).packing().is_none())
-            .map_or(self.elements.out, |input| self.elements.get(input))
-    }
-
     /// Checks every operand is float: what a routine whose kernel reads no packed operand
     /// declines first.
     ///
@@ -371,8 +362,22 @@ impl MatmulRoutineProblem {
         })
     }
 
-    /// The product of `lhs` and `rhs` written into `out`, which share a rank of at least two
-    /// and broadcast their batch dims.
+    /// The product of `lhs` and `rhs` written into `out`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `out` share a logical rank of at least two, with `out`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Buffer`], `start_bytes` to each operand's
+    ///   buffer offset, and `inputs` to plain inputs at each operand's element type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `out` has logical rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
     pub fn new(lhs: &PlainTensor, rhs: &PlainTensor, out: &PlainTensor) -> Self {
         Self::with_output(
             lhs,
@@ -403,13 +408,43 @@ impl MatmulRoutineProblem {
         Self { n, roles, ..self }
     }
 
-    /// The product of `lhs` and `rhs` handed to a sink whose lines are counted over `layout`, each
-    /// of the output's extents with its stride, in the operands' element.
+    /// The product of `lhs` and `rhs` handed to a sink counted over `layout` in `lhs`'s element.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `layout` share a logical rank of at least two, with `layout`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Sink`], `elements.out` and `inputs.out` to
+    ///   `lhs`'s element, and `start_bytes.out` to `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `layout` has rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
     pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry) -> Self {
         Self::sink_written_in(lhs, rhs, layout, lhs.elem())
     }
 
-    /// [`sink`](Self::sink) whose output is written in `element`.
+    /// The product of `lhs` and `rhs` handed to a sink counted over `layout` and written in
+    /// `element`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs`, `rhs`, and `layout` share a logical rank of at least two, with `layout`'s leading
+    ///   extents holding the broadcast batch dimensions of `lhs` and `rhs`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`MatmulDestination::Sink`], `elements.out` and `inputs.out` to
+    ///   `element`, and `start_bytes.out` to `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs`, `rhs`, or `layout` has rank `< 2` or fewer dimensions than `lhs`
+    /// (violating the rank assumption).
     pub fn sink_written_in(
         lhs: &PlainTensor,
         rhs: &PlainTensor,
@@ -427,115 +462,6 @@ impl MatmulRoutineProblem {
                 destination: MatmulDestination::Sink,
             },
         )
-    }
-
-    /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
-    /// memory for a destination writing its own output of `shape`, with no intermediate float
-    /// buffer.
-    /// Like [`region`](Self::region), for a region destination that writes its own output buffers
-    /// directly without binding an intermediate float `half` buffer.
-    ///
-    /// # Assumptions
-    ///
-    /// - `lhs` and `rhs` have the same rank `>= 2` with broadcast-compatible leading batch dims.
-    ///
-    /// # Guarantees
-    ///
-    /// - Returns a problem over the broadcast batch dims and `shape`, with contiguous output
-    ///   strides and `start_bytes.out == 0`.
-    ///
-    /// # Panics
-    ///
-    /// - If `lhs` or `rhs` has rank `< 2` or differing ranks.
-    pub(crate) fn region_unbound(
-        lhs: &PlainTensor,
-        rhs: &PlainTensor,
-        shape: [usize; 2],
-        element: ElemType,
-    ) -> Self {
-        let rank = lhs.shape().num_dims();
-        assert!(
-            rank >= 2 && rhs.shape().num_dims() == rank,
-            "region_unbound requires matching operand ranks >= 2"
-        );
-        let mut out_shape = Vec::with_capacity(rank);
-        for (&l, &r) in lhs.shape().as_slice()[..rank - 2]
-            .iter()
-            .zip(&rhs.shape().as_slice()[..rank - 2])
-        {
-            out_shape.push(l.max(r));
-        }
-        out_shape.extend_from_slice(&shape);
-        let mut strides = vec![1usize; rank];
-        for axis in (0..rank.saturating_sub(1)).rev() {
-            strides[axis] = strides[axis + 1] * out_shape[axis + 1];
-        }
-        Self::with_output(
-            lhs,
-            rhs,
-            OutputLayout {
-                shape: &out_shape,
-                strides: &strides,
-                element,
-                start_bytes: 0,
-                destination: MatmulDestination::Buffer,
-            },
-        )
-    }
-
-    fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
-        let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
-        let rank = lhs_shape.num_dims();
-        let held = |shape: &[usize]| shape[..rank - 2].iter().product();
-        let start = |tensor: &PlainTensor| tensor.start_bytes();
-        let layouts = MatmulOperands {
-            lhs: MatmulLayout::new(&lhs.meta(), MatmulOperand::Lhs),
-            rhs: MatmulLayout::new(&rhs.meta(), MatmulOperand::Rhs),
-            out: MatmulLayout::new(&Metadata::new(out.shape, out.strides), MatmulOperand::Out),
-        };
-        Self {
-            batches: out.shape[..rank - 2].to_vec(),
-            stated_rows: lhs_shape[rank - 2],
-            n: rhs_shape[rank - 1],
-            k: lhs_shape[rank - 1],
-            elements: MatmulOperands {
-                lhs: lhs.elem(),
-                rhs: rhs.elem(),
-                out: out.element,
-            },
-            batches_held: MatmulOperands {
-                lhs: held(lhs_shape.as_slice()),
-                rhs: held(rhs_shape.as_slice()),
-                out: held(out.shape),
-            },
-            elem_alignments: MatmulOperands {
-                lhs: lhs.elem_alignment(),
-                rhs: rhs.elem_alignment(),
-                out: ElemAlignment::new(out.shape, out.strides),
-            },
-            start_bytes: MatmulOperands {
-                lhs: start(lhs),
-                rhs: start(rhs),
-                out: out.start_bytes,
-            },
-            layouts,
-            buffer_alignments: MatmulOperands {
-                lhs: lhs.buffer_alignment(layouts.lhs),
-                rhs: rhs.buffer_alignment(layouts.rhs),
-                out: layouts.out.buffer_alignment(out.shape, out.strides),
-            },
-            stored_tiles: MatmulOperands::all(None),
-            destination: out.destination,
-            inputs: MatmulOperands {
-                lhs: StoredInput::plain(lhs.elem()),
-                rhs: StoredInput::plain(rhs.elem()),
-                out: StoredInput::plain(out.element),
-            },
-            index: None,
-            roles: ColumnRoles::Single,
-            reading: MatmulReading::AsStored,
-            workspace: None,
-        }
     }
 
     /// One unbatched product of dense operands of `element` throughout, every one in rows: the
@@ -595,9 +521,18 @@ impl MatmulRoutineProblem {
     /// are dense rows a launch allocates; the slab is read where the view starts, aligned as a slab
     /// of the stack is so a line never reads across two, and in tiles to the tile it is stored in.
     ///
+    /// # Assumptions
+    ///
+    /// - `slabs` has logical rank `3` (`[slabs, k, n]`).
+    ///
+    /// # Guarantees
+    ///
+    /// - Preserves `slabs`'s element type, layout, alignments, and `start_bytes` on `rhs` while
+    ///   modelling `lhs` and `out` as dense row-major buffers in `element`.
+    ///
     /// # Panics
     ///
-    /// On a view of another rank than three.
+    /// Panics if `slabs` does not have logical rank `3` (violating the rank assumption).
     pub fn slab(rows: usize, element: ElemType, slabs: &PlainTensor) -> Self {
         let rhs_layout = MatmulLayout::new(&slabs.meta(), MatmulOperand::Rhs);
         let [_, k, n] = <[usize; 3]>::try_from(slabs.shape().to_vec())
@@ -924,6 +859,124 @@ impl MatmulRoutineProblem {
 }
 
 impl MatmulRoutineProblem {
+    /// The product of `lhs` and `rhs` whose cubes drain whole Regions of `element` into shared
+    /// memory for a destination writing its own output of `shape`, with no intermediate float
+    /// buffer.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs` and `rhs` share a logical rank of at least two, with broadcast-compatible leading
+    ///   batch dimensions.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a problem over the broadcast batch dimensions and `shape`, with contiguous output
+    ///   strides and `start_bytes.out == 0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lhs` or `rhs` has logical rank `< 2` or differing ranks (violating the rank
+    /// assumption).
+    pub(crate) fn region_unbound(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        shape: [usize; 2],
+        element: ElemType,
+    ) -> Self {
+        let rank = lhs.shape().num_dims();
+        assert!(
+            rank >= 2 && rhs.shape().num_dims() == rank,
+            "region_unbound requires matching operand ranks >= 2"
+        );
+        let mut out_shape = Vec::with_capacity(rank);
+        for (&l, &r) in lhs.shape().as_slice()[..rank - 2]
+            .iter()
+            .zip(&rhs.shape().as_slice()[..rank - 2])
+        {
+            out_shape.push(l.max(r));
+        }
+        out_shape.extend_from_slice(&shape);
+        let mut strides = vec![1usize; rank];
+        for axis in (0..rank.saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * out_shape[axis + 1];
+        }
+        Self::with_output(
+            lhs,
+            rhs,
+            OutputLayout {
+                shape: &out_shape,
+                strides: &strides,
+                element,
+                start_bytes: 0,
+                destination: MatmulDestination::Buffer,
+            },
+        )
+    }
+
+    /// The element its packed inputs are decoded in: the float input's, the output's where both
+    /// are packed.
+    fn decoded_element(&self) -> ElemType {
+        [MatmulOperand::Lhs, MatmulOperand::Rhs]
+            .into_iter()
+            .find(|&input| self.inputs.get(input).packing().is_none())
+            .map_or(self.elements.out, |input| self.elements.get(input))
+    }
+
+    fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {
+        let (lhs_shape, rhs_shape) = (lhs.shape(), rhs.shape());
+        let rank = lhs_shape.num_dims();
+        let held = |shape: &[usize]| shape[..rank - 2].iter().product();
+        let start = |tensor: &PlainTensor| tensor.start_bytes();
+        let layouts = MatmulOperands {
+            lhs: MatmulLayout::new(&lhs.meta(), MatmulOperand::Lhs),
+            rhs: MatmulLayout::new(&rhs.meta(), MatmulOperand::Rhs),
+            out: MatmulLayout::new(&Metadata::new(out.shape, out.strides), MatmulOperand::Out),
+        };
+        Self {
+            batches: out.shape[..rank - 2].to_vec(),
+            stated_rows: lhs_shape[rank - 2],
+            n: rhs_shape[rank - 1],
+            k: lhs_shape[rank - 1],
+            elements: MatmulOperands {
+                lhs: lhs.elem(),
+                rhs: rhs.elem(),
+                out: out.element,
+            },
+            batches_held: MatmulOperands {
+                lhs: held(lhs_shape.as_slice()),
+                rhs: held(rhs_shape.as_slice()),
+                out: held(out.shape),
+            },
+            elem_alignments: MatmulOperands {
+                lhs: lhs.elem_alignment(),
+                rhs: rhs.elem_alignment(),
+                out: ElemAlignment::new(out.shape, out.strides),
+            },
+            start_bytes: MatmulOperands {
+                lhs: start(lhs),
+                rhs: start(rhs),
+                out: out.start_bytes,
+            },
+            layouts,
+            buffer_alignments: MatmulOperands {
+                lhs: lhs.buffer_alignment(layouts.lhs),
+                rhs: rhs.buffer_alignment(layouts.rhs),
+                out: layouts.out.buffer_alignment(out.shape, out.strides),
+            },
+            stored_tiles: MatmulOperands::all(None),
+            destination: out.destination,
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(lhs.elem()),
+                rhs: StoredInput::plain(rhs.elem()),
+                out: StoredInput::plain(out.element),
+            },
+            index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            workspace: None,
+        }
+    }
+
     fn operand_block_scales(
         &self,
         which: MatmulOperand,
@@ -946,11 +999,11 @@ impl MatmulRoutineProblem {
 /// What a problem reads of its output: the layout over the product's dimensions, the element, where
 /// its view starts, and where it goes.
 struct OutputLayout<'a> {
-    shape: &'a [usize],
-    strides: &'a [usize],
-    element: ElemType,
-    start_bytes: u64,
-    destination: MatmulDestination,
+    pub shape: &'a [usize],
+    pub strides: &'a [usize],
+    pub element: ElemType,
+    pub start_bytes: u64,
+    pub destination: MatmulDestination,
 }
 
 impl EstimatedProblem for MatmulRoutineProblem {
@@ -1301,5 +1354,25 @@ mod tests {
             MatmulLayout::lines([K, N], [4096, 4096], [4096, 1]),
             Some((N, 4096))
         );
+    }
+
+    #[test]
+    fn sink_written_in_sets_output_element_and_sink_destination() {
+        use cubecl::std::tensor::TensorHandle;
+        use cubek_test_utils::client;
+
+        let client = client();
+        let f32 = ElemType::Float(FloatKind::F32);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let lhs = PlainTensor::from_handle(TensorHandle::zeros(&client, vec![4, 8], f32));
+        let rhs = PlainTensor::from_handle(TensorHandle::zeros(&client, vec![8, 16], f32));
+        let layout = Geometry::row_major(&[4, 16]);
+
+        let problem = MatmulRoutineProblem::sink_written_in(&lhs, &rhs, &layout, bf16);
+
+        assert_eq!(problem.elements.out, bf16);
+        assert_eq!(problem.inputs.out, StoredInput::plain(bf16));
+        assert_eq!(problem.destination, MatmulDestination::Sink);
+        assert_eq!(problem.start_bytes.out, 0);
     }
 }
