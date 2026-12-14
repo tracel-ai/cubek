@@ -14,7 +14,6 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::space::UnitCube;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubecl::zspace::Tiling;
@@ -22,7 +21,7 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
+use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
 
 /// What the conversion declines of a query whose elements a `u32` does not count.
@@ -76,7 +75,7 @@ impl EstimatedProblem for UnitConvertQueryAttentionProblem {
 /// The conversion routine's knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitConvertQueryAttentionRoutineSettings {
-    /// Units a cube holds.
+    /// Units a cube targets, capped at what the device spawns.
     pub units: NonZeroUsize,
 }
 
@@ -142,20 +141,12 @@ impl Routine for UnitConvertQueryAttentionRoutine {
             return Err(CONVERTED_QUERY_UNCOUNTED);
         }
         problem.workspace_bytes().held_by(problem.workspace)?;
-        let plane_width = hw.dispatch_plane_size();
-        let cube = UnitCube {
-            plane_unit_count: plane_width as usize,
-            plane_count: settings.units.get().div_ceil(plane_width as usize),
-        };
+        let (cube, resources) = super::super::cube::capped_unit_cube(hw, settings.units);
         let levels = Levels::leaf(&[(ELEMENT, 1)])
             .launch_units(&[ELEMENT], cube)
             .build();
         let space = Space::new(&[(ELEMENT, problem.element_count)]);
         let partitioning = Partitioning::new(space, levels);
-        let resources = CubeResources {
-            plane_width,
-            shared_memory: 0,
-        };
         let cubes = partitioning.cube_count_for(&hw.properties.hardware);
         let grid = Grid::with_cube_count(hw, &partitioning, resources, cubes)?;
         Ok((UnitConvertQueryAttentionBlueprint { partitioning }, grid))
@@ -336,6 +327,24 @@ mod tests {
         let settings = UnitConvertQueryAttentionRoutineSettings::DEFAULT;
 
         assert!(UnitConvertQueryAttentionRoutine::prepare(&hw, &problem, &settings).is_ok());
+    }
+
+    /// A device whose cubes hold fewer units than the setting targets caps the cube instead of
+    /// declining.
+    #[test]
+    fn prepares_on_a_small_cube_device() {
+        let hw = devices::cpu_12();
+        let problem = UnitConvertQueryAttentionProblem {
+            element_count: 3 * 5 * 7,
+            stored: ElemType::Float(FloatKind::F32),
+            served: ElemType::Float(FloatKind::F16),
+            workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
+        };
+        let settings = UnitConvertQueryAttentionRoutineSettings::DEFAULT;
+        let (_, grid) = UnitConvertQueryAttentionRoutine::prepare(&hw, &problem, &settings)
+            .expect("the cube should cap to the device");
+
+        assert_eq!(grid.launch.cube_dim.num_elems(), 12);
     }
 
     /// A query converts only into a workspace that holds it: one a byte short declines.
