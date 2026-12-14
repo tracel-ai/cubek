@@ -52,7 +52,8 @@ pub enum MatmulReading {
 pub struct MatmulBlocks {
     pub packings: MatmulOperands<Option<Packing>>,
     /// Rows of the lhs, all of them: a microkernel that does not stage holds every one, so the
-    /// rhs is read once; one that stages cuts them into boxes.
+    /// rhs is read once; one that stages cuts them into boxes. A plane's own space holds the rows
+    /// it holds instead ([`over_rows`](Self::over_rows)).
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -103,6 +104,13 @@ impl MatmulBlocks {
         Some(Self { packings, ..*self })
     }
 
+    /// This space over `rows` rows of the lhs, its reads unchanged: what a plane that holds `rows`
+    /// plans on and is compiled with, so every product whose rows it holds runs one kernel. The
+    /// product's own rows stay its routine's to bind.
+    pub fn over_rows(&self, rows: usize) -> Self {
+        Self { m: rows, ..*self }
+    }
+
     /// This space with every packed input read a scale block at a time ([`Packing::by_block`]):
     /// what a microkernel whose units load one block of one row with its scale plans on. `None`
     /// where an input reads no block whole.
@@ -114,15 +122,6 @@ impl MatmulBlocks {
             }
         }
         Some(Self { packings, ..*self })
-    }
-
-    /// The dimension an input's matrix lies across: its rows' dimension, `M` for the lhs and `N`
-    /// for the rhs.
-    fn across(input: MatmulOperand) -> Dimension {
-        match input {
-            MatmulOperand::Lhs => M,
-            _ => N,
-        }
     }
 
     /// What one read of `operand` and of its scales brings: a float one's a value, no scales.
@@ -140,6 +139,14 @@ impl MatmulBlocks {
     /// The two dimensions `dimension` becomes: the blocks the scales of the operand grouping it
     /// make of it, and the position inside one. A dimension no scale groups is one block over the
     /// whole of it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` is `M`, `N` or `K`.
+    ///
+    /// # Panics
+    ///
+    /// On any other dimension.
     pub fn dimensions(&self, dimension: Dimension) -> [(Dimension, usize); 2] {
         let extent = self.extent(dimension);
         let grouping = MatmulOperand::INPUTS
@@ -151,7 +158,15 @@ impl MatmulBlocks {
             .dimensions(dimension, extent)
     }
 
-    /// What `dimension`, one of the product's, measures.
+    /// What `dimension` measures.
+    ///
+    /// # Assumptions
+    ///
+    /// - `dimension` is `M`, `N` or `K`.
+    ///
+    /// # Panics
+    ///
+    /// On any other dimension.
     pub fn extent(&self, dimension: Dimension) -> usize {
         match dimension {
             M => self.m,
@@ -165,6 +180,14 @@ impl MatmulBlocks {
     /// block-split space: the same bytes, one dim for each dimension, `(dimension, extent,
     /// stride)`, coarsest first. A dim's blocks are left out where there is one, the tensor
     /// constant along them; its inside always stays, so the tensor is a matrix.
+    ///
+    /// # Assumptions
+    ///
+    /// - `rows` and `columns` are each `M`, `N` or `K`.
+    ///
+    /// # Panics
+    ///
+    /// On any other dimension.
     pub fn restated_dims(
         &self,
         rows: Dimension,
@@ -180,6 +203,17 @@ impl MatmulBlocks {
             dims.push((inside, inside_count, dim_step));
         }
         dims
+    }
+}
+
+impl MatmulBlocks {
+    /// The dimension an input's matrix lies across: its rows' dimension, `M` for the lhs and `N`
+    /// for the rhs.
+    fn across(input: MatmulOperand) -> Dimension {
+        match input {
+            MatmulOperand::Lhs => M,
+            _ => N,
+        }
     }
 }
 
@@ -219,9 +253,7 @@ impl MatmulWorkItem {
     /// The element this item's packed inputs are decoded into to be contracted: a float input's,
     /// the output's where both are packed.
     pub fn decoded_element(&self) -> ElemType {
-        let packings = self
-            .blocks
-            .map_or(MatmulOperands::all(None), |blocks| blocks.packings);
+        let packings = self.packings();
         MatmulOperand::INPUTS
             .into_iter()
             .find(|&input| packings.get(input).is_none())
@@ -232,9 +264,7 @@ impl MatmulWorkItem {
     /// dequantized at [`decoded_element`](Self::decoded_element), a float one as bound.
     pub fn decoding_reads(&self) -> MatmulOperands<MatmulRead> {
         let element = self.decoded_element();
-        let packings = self
-            .blocks
-            .map_or(MatmulOperands::all(None), |blocks| blocks.packings);
+        let packings = self.packings();
         packings.map(|_, packing| match packing {
             Some(_) => MatmulRead::Dequantized(element),
             None => MatmulRead::AsBound,

@@ -8,35 +8,43 @@
 //! launches; the kernels are their family's crate's (`cubek-matmul`'s, `cubek-attention`'s,
 //! `cubek-reduce`'s, `cubek-rms-norm`'s and `cubek-swiglu`'s `kernels`).
 //!
-//! A reduction's microkernels, by the part of the row each takes: a unit's
-//! ([`UnitDirectReduceMicrokernel`](reduce::unit::UnitDirectReduceMicrokernel)), a plane's
-//! ([`PlaneShuffleReduceMicrokernel`](reduce::plane::PlaneShuffleReduceMicrokernel), built from
-//! [`PlaneLineReduceMicrokernel`](reduce::plane::PlaneLineReduceMicrokernel) and
-//! [`PlaneColumnsReduceMicrokernel`](reduce::plane::PlaneColumnsReduceMicrokernel)), a cube's
-//! ([`CubeStagedReduceMicrokernel`](reduce::cube::CubeStagedReduceMicrokernel), built from
-//! [`CubeLineReduceMicrokernel`](reduce::cube::CubeLineReduceMicrokernel),
-//! [`CubeColumnsReduceMicrokernel`](reduce::cube::CubeColumnsReduceMicrokernel) and
-//! [`CubeStridedReduceMicrokernel`](reduce::cube::CubeStridedReduceMicrokernel)) and a hypercube's
-//! ([`HypercubeLastArrivalReduceMicrokernel`](reduce::hypercube::HypercubeLastArrivalReduceMicrokernel),
-//! built from [`CubePartialReduceMicrokernel`](reduce::cube::CubePartialReduceMicrokernel), or
-//! [`HypercubeAtomicReduceMicrokernel`](reduce::hypercube::HypercubeAtomicReduceMicrokernel)). They
-//! share the units' reads
-//! ([`UnitStridedReduceMicrokernel`](reduce::read::UnitStridedReduceMicrokernel),
-//! [`UnitWalkReduceMicrokernel`](reduce::read::UnitWalkReduceMicrokernel),
-//! [`UnitPartialsReduceMicrokernel`](reduce::read::UnitPartialsReduceMicrokernel)) and writes
-//! ([`UnitCarrierWriteMicrokernel`](reduce::write::UnitCarrierWriteMicrokernel),
-//! [`UnitLinesWriteMicrokernel`](reduce::write::UnitLinesWriteMicrokernel),
-//! [`UnitRegionWriteMicrokernel`](reduce::write::UnitRegionWriteMicrokernel),
-//! [`UnitGroupColumnWriteMicrokernel`](reduce::write::UnitGroupColumnWriteMicrokernel),
-//! [`UnitPartialStoreMicrokernel`](reduce::write::UnitPartialStoreMicrokernel)), and accumulate into the
-//! carrier a [`ReduceCarrierFamily`](reduce::ReduceCarrierFamily) names
-//! ([`ValuesReduceCarrierFamily`](reduce::ValuesReduceCarrierFamily),
-//! [`IndexedReduceCarrierFamily`](reduce::IndexedReduceCarrierFamily),
-//! [`TopKReduceCarrierFamily`](reduce::TopKReduceCarrierFamily),
-//! [`TopValuesReduceCarrierFamily`](reduce::TopValuesReduceCarrierFamily)). A zeroing's is
-//! [`UnitDirectZeroMicrokernel`](zero::unit::UnitDirectZeroMicrokernel). Gated SwiGLU's cube
-//! microkernels are [`CubeRegionSwigluMicrokernel`](swiglu::cube::CubeRegionSwigluMicrokernel)
-//! and [`CubeRegionSwigluNvfp4Microkernel`](swiglu::cube::CubeRegionSwigluNvfp4Microkernel).
+//! Each family's public facades, behind its feature:
+//!
+//! - `matmul`: `UnitRegistersMatmulMicrokernel`, `PlaneFragmentMatmulMicrokernel`,
+//!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
+//!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
+//!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
+//!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
+//! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
+//!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
+//!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,
+//!   `HypercubeUnstagedAttentionMicrokernel`, `VisibleKeys`, `StepBias`, and `AttentionMicrokernel`.
+//! - `split_keys_merge`: `PlaneSplitKeysMergeMicrokernel` and
+//!   `HypercubeSplitKeysMergeMicrokernel`.
+//! - `attention_backward`: `PlaneDeltaMicrokernel`, `UnitKeyGradientMicrokernel`,
+//!   `PlaneKeyGradientMicrokernel`, `CubeKeyGradientMicrokernel`,
+//!   `HypercubeKeyGradientMicrokernel`, `UnitQueryGradientMicrokernel`,
+//!   `PlaneQueryGradientMicrokernel`, and `CubeQueryGradientMicrokernel`.
+//! - `reduce`: `UnitDirectReduceMicrokernel`, `PlaneShuffleReduceMicrokernel`,
+//!   `PlaneLineReduceMicrokernel`, `PlaneColumnsReduceMicrokernel`,
+//!   `CubeStagedReduceMicrokernel`, `CubeLineReduceMicrokernel`, `CubeColumnsReduceMicrokernel`,
+//!   `CubeStridedReduceMicrokernel`, `CubePartialReduceMicrokernel`,
+//!   `HypercubeLastArrivalReduceMicrokernel`, `HypercubeAtomicReduceMicrokernel`,
+//!   `UnitStridedReduceMicrokernel`, `UnitWalkReduceMicrokernel`,
+//!   `UnitPartialsReduceMicrokernel`, `UnitCarrierWriteMicrokernel`,
+//!   `UnitLinesWriteMicrokernel`, `UnitRegionWriteMicrokernel`,
+//!   `UnitGroupColumnWriteMicrokernel`, `UnitPartialStoreMicrokernel`, and
+//!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
+//!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
+//! - `zero`: `UnitDirectZeroMicrokernel`.
+//! - `rms_norm`: `PlaneRmsNormMicrokernel`, `CubeRmsNormMicrokernel`, and
+//!   `CubeGroupsRmsNormMicrokernel`.
+//! - `swiglu`: `CubeSwigluMicrokernel`, `CubeRegionSwigluMicrokernel`, and
+//!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
+//! - `row_store`: `CubeStore` and `OwnerLines`.
+//! - `interpolate`: `CubeInterpolateMicrokernel`.
+//! - `pool`: `CubeMaxPoolMicrokernel`.
+//! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
@@ -61,7 +69,7 @@ pub mod reduce;
 pub mod rms_norm;
 #[cfg(feature = "row-store")]
 pub mod row_store;
-#[cfg(feature = "attention")]
+#[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 pub mod swiglu;

@@ -3,8 +3,8 @@
 use crate::elements::MatmulElements;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
-    GroupedLhs, MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem, MatmulTensors,
-    MatmulWorkspaceCapacity, SlabRows,
+    FLOAT_FEW_ROWS, GroupedLhs, MatmulIndex, MatmulLanding, MatmulReading, MatmulRoutineProblem,
+    MatmulTensors, MatmulWorkspaceCapacity, QUANTIZED_FEW_ROWS, SlabRows,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::quant::scheme::QuantScheme;
@@ -480,15 +480,9 @@ mod destination_serde {
     }
 }
 
-/// Unified, idempotent autotune key for tiled matrix multiplication.
-///
-/// Extents are bucketed logarithmically (`O(log N)` distinct keys) while preserving:
-/// - Zero extents (`0` is never clamped to `1`).
-/// - Exact power-of-two divisibility along `k`, `n`, and col-major `m` (so re-keying any
-///   representative produces the identical key across row, col, pitched, and tiled layouts).
-/// - Few-rows streamed admission (`m_count * batch_count` stays on the same side of `8` and `16`).
-/// - Distinct input/output element types, output layout, output/operand start alignments,
-///   destination kind, caller-requested `MatmulReading`, workspace availability, and index tables.
+/// Unified autotune key for tiled matrix multiplication. [`from_metadata`](Self::from_metadata),
+/// and [`from_tensors`](Self::from_tensors) through it, bucket a launch's extents into one;
+/// [`dense`](Self::dense) and a struct literal take them as given.
 #[derive(Hash, Eq, PartialEq, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct MatmulKey {
     pub elements: MatmulElements,
@@ -603,6 +597,11 @@ pub struct OperandMetadata<'a> {
 
 impl MatmulKey {
     /// Constructs a [`MatmulKey`] directly from validated [`MatmulTensors`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Those of [`from_metadata`](Self::from_metadata), on the metadata and options `tensors`
+    ///   states.
     pub fn from_tensors<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> Self {
         let problem = tensors.problem();
         let lhs_meta = match problem.index {
@@ -665,12 +664,38 @@ impl MatmulKey {
         )
     }
 
-    /// Constructs the logarithmic, idempotent, admission-preserving [`MatmulKey`] from operand
-    /// metadata and launch options.
+    /// Constructs a launch's [`MatmulKey`] from its operand metadata and options, bucketing its
+    /// extents.
     ///
     /// # Assumptions
     ///
     /// - Both `lhs_in.meta` and `rhs_in.meta` have logical rank `>= 2` and valid storage tiling.
+    ///
+    /// # Guarantees
+    ///
+    /// - Idempotent: re-keying any representative produces the identical key, across row, col,
+    ///   pitched and tiled layouts.
+    /// - A zero extent keys as zero, never clamped to `1`.
+    /// - Each of `m`, `n`, `k` and the batch count takes `O(log N)` distinct values over extents
+    ///   up to `N`: a nonzero extent no larger than the largest power of two a `usize` holds keys
+    ///   to a value in its power-of-two bucket, fixed by the bucket and the divisibility it keeps,
+    ///   with `m`'s bucket capped at `MAX_M_BUCKET_COUNT` (8192) and the batch count's at
+    ///   `MAX_BATCH_BUCKET_COUNT` (64), but for the few `m` and batch counts the next bullet keeps
+    ///   as given.
+    /// - Where the rhs is shared, more than one batch streams and `m * batches` lies between one
+    ///   and the larger of [`FLOAT_FEW_ROWS`] and [`QUANTIZED_FEW_ROWS`], `m` and the batch count
+    ///   are kept as given.
+    /// - Power-of-two divisibility along `k`, `n` and col-major `m` is kept up to each extent's
+    ///   alignment ceiling: [`LineAlignment::MAX_LANE_COUNT`] along a float product's `k` and `n`
+    ///   and along col-major `m`, and `MAX_PACKED_K_ALIGN_COUNT` (8192) and
+    ///   `MAX_PACKED_N_ALIGN_COUNT` (4096) along a packed product's `k` and `n`.
+    /// - Where the rhs is shared, [`streamed_rows`](Self::streamed_rows) is at most
+    ///   [`FLOAT_FEW_ROWS`], and at most [`QUANTIZED_FEW_ROWS`], exactly where the launch's
+    ///   `m * batches` is.
+    /// - Launches that differ in their elements, output layout, destination, requested
+    ///   `MatmulReading`, whether a workspace is bound, the index table as [`MatmulIndexKey`]
+    ///   classes it, or an output or operand start alignment classed up to
+    ///   [`StartAlignment::MAX_BYTES`], key differently.
     ///
     /// # Panics
     ///
@@ -740,15 +765,13 @@ impl MatmulKey {
 
         let is_packed = matches!(lhs_in.kind, OperandKind::Quantized(_))
             || matches!(rhs_in.kind, OperandKind::Quantized(_));
-        let has_pairs = lhs_raw.roles == ColumnRoles::Pairs || rhs_raw.roles == ColumnRoles::Pairs;
         let max_k_align = match is_packed {
             true => Self::MAX_PACKED_K_ALIGN_COUNT,
             false => LineAlignment::MAX_LANE_COUNT,
         };
-        let max_n_align = match (is_packed, has_pairs) {
-            (true, _) => Self::MAX_PACKED_N_ALIGN_COUNT,
-            (false, true) => 2 * LineAlignment::MAX_LANE_COUNT,
-            (false, false) => LineAlignment::MAX_LANE_COUNT,
+        let max_n_align = match is_packed {
+            true => Self::MAX_PACKED_N_ALIGN_COUNT,
+            false => LineAlignment::MAX_LANE_COUNT,
         };
 
         let k_count = match k {
@@ -760,9 +783,10 @@ impl MatmulKey {
             n => KeyedExtent::ceil_pow2(n, max_n_align).extent_count(),
         };
 
-        // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches <= 16` so few-rows
-        // admission thresholds (8 and 16) are never crossed by independent anchoring; otherwise
-        // anchor `m` preserving divisibility along `M` for col-major LHS idempotency.
+        // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches` is at most
+        // `MAX_EXACT_STREAMED_ROW_COUNT`, so the few-rows admission thresholds
+        // (`FLOAT_FEW_ROWS`, `QUANTIZED_FEW_ROWS`) are never crossed by independent anchoring;
+        // otherwise anchor `m` preserving divisibility along `M` for col-major LHS idempotency.
         let m_align = match lhs_raw.layout == OperandLayout::Along(M) {
             true => LineAlignment::MAX_LANE_COUNT,
             false => 1,
@@ -770,7 +794,7 @@ impl MatmulKey {
         let preserve_streamed_product = rhs_batching == MatmulBatching::Shared
             && m > 0
             && batches > 1
-            && m.saturating_mul(batches) <= Self::EXACT_STREAMED_PRODUCT_CEILING;
+            && m.saturating_mul(batches) <= Self::MAX_EXACT_STREAMED_ROW_COUNT;
         let (m_count, batch_count) = if preserve_streamed_product {
             (m, batches)
         } else {
@@ -973,14 +997,47 @@ impl MatmulKey {
     }
 }
 
+// The key anchors `batches` to its power-of-two bucket, capped at `MAX_BATCH_BUCKET_COUNT`, and
+// `m` to a representative in `(bucket / 2, bucket]` of its own bucket, capped at
+// `MAX_M_BUCKET_COUNT`. With one batch, the anchored product is `m`'s representative, which lies
+// on `m`'s side of every power of two up to half the `m` cap: up to the cap it shares `m`'s
+// bucket, and past it, it passes half the cap as `m` does. Past `MAX_EXACT_STREAMED_ROW_COUNT`
+// rows, the anchored product lies past every power of two `m * batches` lies past that is below
+// the batch cap and at most half the `m` cap: a capped `batches` alone makes the product at least
+// the batch cap, and a capped `m` alone passes half the `m` cap. It keeps the side of a few-rows
+// boundary only where the boundary is such a power of two.
+const _: () = {
+    assert!(
+        FLOAT_FEW_ROWS.is_power_of_two() && QUANTIZED_FEW_ROWS.is_power_of_two(),
+        "the key keeps the few-rows boundaries only where they are powers of two"
+    );
+    assert!(
+        MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT < MatmulKey::MAX_BATCH_BUCKET_COUNT,
+        "a capped batch count keeps the product past a few-rows boundary only below the batch cap"
+    );
+    assert!(
+        2 * MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT <= MatmulKey::MAX_M_BUCKET_COUNT,
+        "a capped m keeps the product past a few-rows boundary only up to half the m cap"
+    );
+};
+
 impl MatmulKey {
     const MAX_M_BUCKET_COUNT: usize = 8192;
     const MAX_BATCH_BUCKET_COUNT: usize = 64;
+    /// Divisibility ceiling along `k` for packed products, covering every packed routine's stage
+    /// depth, block-scale grouping, and plane/cube shuffle unit distribution.
     const MAX_PACKED_K_ALIGN_COUNT: usize = 8192;
+    /// Divisibility ceiling along `n` for packed products, covering every packed routine's read
+    /// width, paired-role stage columns, and plane shuffle column grouping.
     const MAX_PACKED_N_ALIGN_COUNT: usize = 4096;
-    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so few-rows
-    /// admission boundaries (`8` and `16`) never cross when anchoring `m` and `batches`.
-    const EXACT_STREAMED_PRODUCT_CEILING: usize = 16;
+    /// Maximum streamed rows (`m * batches`) whose exact product is preserved so the few-rows
+    /// admission boundaries ([`FLOAT_FEW_ROWS`], [`QUANTIZED_FEW_ROWS`]) never cross when
+    /// anchoring `m` and `batches`: the larger of the two.
+    const MAX_EXACT_STREAMED_ROW_COUNT: usize = if FLOAT_FEW_ROWS > QUANTIZED_FEW_ROWS {
+        FLOAT_FEW_ROWS
+    } else {
+        QUANTIZED_FEW_ROWS
+    };
 
     pub(crate) fn to_float_problem(&self) -> MatmulRoutineProblem {
         let held = |batching| match batching {
@@ -1275,6 +1332,7 @@ fn apply_out_alignment(problem: &mut MatmulRoutineProblem, out_alignment: LineAl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{Format, Preparer, ROWS, every_routine, machines, pairings, product};
     use cubecl::ir::FloatKind;
     use cubek_std::devices;
     use cubek_std::layout::tile_order;
@@ -1373,6 +1431,16 @@ mod tests {
         );
     }
 
+    /// The races route a float product of at most eight streamed rows and a packed one of at most
+    /// sixteen to the few-rows candidates, and the key keeps every streamed product up to sixteen
+    /// exact.
+    #[test]
+    fn few_rows_boundaries_keep_their_values() {
+        assert_eq!(FLOAT_FEW_ROWS, 8);
+        assert_eq!(QUANTIZED_FEW_ROWS, 16);
+        assert_eq!(MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT, 16);
+    }
+
     #[test]
     fn streamed_product_preserves_few_rows_boundaries() {
         // 3 * 5 = 15 <= 16 (previously 4 * 8 = 32 > 16!)
@@ -1381,6 +1449,41 @@ mod tests {
         let key = float_key(&lhs, &rhs, F16, 0, None);
         assert_eq!(key.m_count * key.batch_count, 15);
         assert_eq!(key.streamed_rows(), Some(15));
+    }
+
+    /// Where the key anchors `m` and `batches` rather than keeping them, the anchored streamed
+    /// rows keep the launch's side of both few-rows boundaries: past the exact ceiling, with one
+    /// batch under either lhs layout, with the batch count past its cap, and with `m` past its.
+    #[test]
+    fn anchored_streamed_rows_keep_their_side_of_the_few_rows_boundaries() {
+        let rhs = Metadata::new([1, 64, 128], [64 * 128, 128, 1]);
+        let lhs = |m: usize, batches: usize, col_major: bool| {
+            let strides = match col_major {
+                true => [m * 64, 1, m],
+                false => [m * 64, 64, 1],
+            };
+            Metadata::new([batches, m, 64], strides)
+        };
+        for (m, batches, col_major) in [
+            (1, 17, false),
+            (9, 1, false),
+            (9, 1, true),
+            (1, 65, false),
+            (8193, 1, false),
+        ] {
+            let key = float_key(&lhs(m, batches, col_major), &rhs, F16, 0, None);
+            let rows = key.streamed_rows().expect("the rhs is shared");
+            for boundary in [FLOAT_FEW_ROWS, QUANTIZED_FEW_ROWS] {
+                assert_eq!(
+                    rows <= boundary,
+                    m * batches <= boundary,
+                    "{m} rows by {batches} batches (col-major: {col_major}) anchor to {} by {} = \
+                     {rows}, on the other side of {boundary}",
+                    key.m_count,
+                    key.batch_count,
+                );
+            }
+        }
     }
 
     #[test]
@@ -1582,5 +1685,220 @@ mod tests {
             .expect("packed key converts to problem");
         assert_eq!(problem.inputs.lhs, StoredInput::plain(F16));
         assert_eq!(problem.inputs.out, StoredInput::plain(F32));
+    }
+
+    /// The exponent of the highest power of two a swept extent is aligned to.
+    const MAX_SWEPT_EXPONENT: usize = 16;
+
+    /// The extent of the dimension a sweep holds: a multiple of every power of two it reaches.
+    const ALIGNED_EXTENT_COUNT: usize = 1 << MAX_SWEPT_EXPONENT;
+
+    /// The odd factor of every swept extent, so that `ODD_FACTOR << power` is aligned to exactly
+    /// `2^power`.
+    const ODD_FACTOR: usize = 3;
+
+    /// A product swept along one dimension: the dimension's name, the key's ceiling for it, and
+    /// the product at `ODD_FACTOR << power` for every power up to `MAX_SWEPT_EXPONENT`, where
+    /// that product holds whole scale blocks.
+    type Sweep = (&'static str, usize, Vec<Option<MatmulRoutineProblem>>);
+
+    /// Every listed setting that serves a packed product at some swept `k` serves one aligned to
+    /// a power of two the key keeps, and likewise along `n`, on every device: two products the
+    /// key gives one key share every power of two up to the ceilings, so every routine serves
+    /// both or neither only while the alignment it needs lies within them.
+    ///
+    /// A case is one setting on one device, at one row count and one format pairing with a packed
+    /// input, swept along one dimension. It is exercised where the setting serves the product
+    /// aligned to the key's ceiling or one aligned past it, and skipped where it serves neither,
+    /// so that no ceiling decides what it serves; a swept product that is not whole scale blocks
+    /// counts as one it does not serve.
+    #[test]
+    fn every_setting_serves_packed_products_at_an_alignment_the_key_keeps() {
+        // Each device sweeps on a thread of its own: one after another, they take about a minute.
+        let sweeps: Vec<(usize, usize, Vec<String>)> = std::thread::scope(|scope| {
+            let sweeping: Vec<_> = swept_devices()
+                .into_iter()
+                .map(|(device, hw)| scope.spawn(move || sweep_device(device, &hw)))
+                .collect();
+            sweeping
+                .into_iter()
+                .map(|sweep| {
+                    sweep
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        let exercised_count: usize = sweeps.iter().map(|(exercised, ..)| exercised).sum();
+        let skipped_count: usize = sweeps.iter().map(|(_, skipped, _)| skipped).sum();
+        let past_ceiling: Vec<&str> = sweeps
+            .iter()
+            .flat_map(|(.., past)| past)
+            .map(String::as_str)
+            .collect();
+        assert!(
+            exercised_count > 0,
+            "no case was exercised: all {skipped_count} skipped, serving neither the swept \
+             packed product aligned to the key's ceiling nor one aligned past it"
+        );
+        assert!(
+            past_ceiling.is_empty(),
+            "{} cases serve a packed product only aligned past the key's ceilings \
+             (k {}, n {}):\n{}",
+            past_ceiling.len(),
+            MatmulKey::MAX_PACKED_K_ALIGN_COUNT,
+            MatmulKey::MAX_PACKED_N_ALIGN_COUNT,
+            past_ceiling.join("\n")
+        );
+    }
+
+    /// The cases on `hw`, which `device` names: how many are exercised, how many are skipped, and
+    /// a line for each exercised case whose setting serves only past the key's ceiling.
+    fn sweep_device(device: &str, hw: &Hardware) -> (usize, usize, Vec<String>) {
+        let routines = every_routine(hw, true);
+        let mut within_count = 0;
+        let mut skipped_count = 0;
+        let mut past_ceiling = Vec::new();
+        for rows in ROWS {
+            for (activation, weight) in pairings() {
+                let Some(sweeps) = sweeps(hw, rows, activation, weight) else {
+                    continue;
+                };
+                for (routine, settings) in &routines {
+                    for (setting, prepare) in settings {
+                        for (dimension, ceiling, sweep) in &sweeps {
+                            match served_alignment(sweep, prepare, *ceiling) {
+                                None => skipped_count += 1,
+                                Some(None) => within_count += 1,
+                                Some(Some(power)) => past_ceiling.push(format!(
+                                    "{device} · {rows} rows · {} × {}: {routine} {setting} \
+                                     first serves {dimension} = {ODD_FACTOR} × 2^{power}",
+                                    activation.to_name(),
+                                    weight.to_name()
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (
+            within_count + past_ceiling.len(),
+            skipped_count,
+            past_ceiling,
+        )
+    }
+
+    /// Every device fixture as it stands, Blackwell offering the block-scaled and the NVFP4
+    /// instructions, and every device of the composition record, offering the matrix
+    /// instructions its vendor's backend registers.
+    fn swept_devices() -> Vec<(&'static str, Hardware)> {
+        let fixtures = [
+            ("strix_halo()", devices::strix_halo()),
+            ("wgpu_no_subgroups()", devices::wgpu_no_subgroups()),
+            ("rdna_range()", devices::rdna_range()),
+            ("cdna_wave64()", devices::cdna_wave64()),
+            ("m2_pro()", devices::m2_pro()),
+            ("h100()", devices::h100()),
+            ("rtx_pro_6000()", devices::rtx_pro_6000()),
+            ("cpu_12()", devices::cpu_12()),
+            (
+                "offering_block_scaled(rtx_pro_6000())",
+                devices::offering_block_scaled(devices::rtx_pro_6000()),
+            ),
+            (
+                "offering_nvfp4(rtx_pro_6000())",
+                devices::offering_nvfp4(devices::rtx_pro_6000()),
+            ),
+        ];
+        fixtures.into_iter().chain(machines()).collect()
+    }
+
+    /// `rows` rows of `activation` against `weight` on `hw`, swept along `k` and along `n`, the
+    /// other dimension at `ALIGNED_EXTENT_COUNT`. `None` for a product with no packed input, which
+    /// the ceilings do not cover.
+    fn sweeps(
+        hw: &Hardware,
+        rows: usize,
+        activation: Format,
+        weight: Format,
+    ) -> Option<[Sweep; 2]> {
+        let (aligned, _) = product(
+            hw,
+            rows,
+            activation,
+            weight,
+            ALIGNED_EXTENT_COUNT,
+            ALIGNED_EXTENT_COUNT,
+        );
+        if aligned.packings() == MatmulOperands::all(None) {
+            return None;
+        }
+        let sweep = |extents: fn(usize) -> (usize, usize)| -> Vec<Option<MatmulRoutineProblem>> {
+            (0..=MAX_SWEPT_EXPONENT)
+                .map(|power| {
+                    let (k, n) = extents(ODD_FACTOR << power);
+                    let (problem, _) = product(hw, rows, activation, weight, k, n);
+                    holds_whole_blocks(&problem, [(K, k), (N, n)]).then_some(problem)
+                })
+                .collect()
+        };
+        Some([
+            (
+                "k",
+                MatmulKey::MAX_PACKED_K_ALIGN_COUNT,
+                sweep(|k| (k, ALIGNED_EXTENT_COUNT)),
+            ),
+            (
+                "n",
+                MatmulKey::MAX_PACKED_N_ALIGN_COUNT,
+                sweep(|n| (ALIGNED_EXTENT_COUNT, n)),
+            ),
+        ])
+    }
+
+    /// Whether each of `extents` is a whole number of the blocks every packed input of `problem`
+    /// is scaled in along it, as a packed tensor's extents are and as the routines assume.
+    fn holds_whole_blocks(
+        problem: &MatmulRoutineProblem,
+        extents: [(Dimension, usize); 2],
+    ) -> bool {
+        let packings = problem.packings();
+        [packings.lhs, packings.rhs]
+            .into_iter()
+            .flatten()
+            .all(|packing| {
+                extents.iter().all(|&(dimension, extent)| {
+                    packing
+                        .operand
+                        .scale(dimension)
+                        .is_none_or(|block| extent.is_multiple_of(block))
+                })
+            })
+    }
+
+    /// What `prepare` makes of `sweep`: `Some(None)` where it serves a product aligned to at most
+    /// `ceiling`, `Some(Some(power))` where it serves one only past it, the first aligned to
+    /// `2^power`, and `None` where it serves neither the product aligned to `ceiling` nor one
+    /// aligned past it, so that no ceiling decides what it serves.
+    fn served_alignment(
+        sweep: &[Option<MatmulRoutineProblem>],
+        prepare: &Preparer<'_>,
+        ceiling: usize,
+    ) -> Option<Option<usize>> {
+        let serves = |power: &usize| {
+            sweep
+                .get(*power)
+                .and_then(Option::as_ref)
+                .is_some_and(|problem| prepare(problem).is_ok())
+        };
+        let highest_within = ceiling.ilog2() as usize;
+        if serves(&highest_within) {
+            return Some(None);
+        }
+        let first_past = (highest_within + 1..sweep.len()).find(serves)?;
+        // The products below the ceiling decide only a setting that serves one past it.
+        let within = (0..highest_within).any(|power| serves(&power));
+        Some((!within).then_some(first_past))
     }
 }

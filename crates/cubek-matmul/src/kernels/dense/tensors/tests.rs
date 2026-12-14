@@ -543,7 +543,13 @@ fn a_half_of_another_shape_is_unserved() {
         .err()
     };
 
-    assert_eq!(declined([rows, n]), Some(GATED_HALF_MISSHAPEN));
-    assert!(matches!(GATED_HALF_MISSHAPEN, Decline::Unserved { .. }));
-    assert_ne!(declined([rows, n / 2]), Some(GATED_HALF_MISSHAPEN));
+    assert_eq!(declined([rows, n]), Some(MATMUL_REGION_OUTPUT_MISSHAPEN));
+    assert!(matches!(
+        MATMUL_REGION_OUTPUT_MISSHAPEN,
+        Decline::Unserved { .. }
+    ));
+    assert_ne!(
+        declined([rows, n / 2]),
+        Some(MATMUL_REGION_OUTPUT_MISSHAPEN)
+    );
 }

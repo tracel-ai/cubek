@@ -11,15 +11,15 @@ use cubek_swiglu::kernels::SwigluCall;
 use cubek_test_utils::{HostData, HostDataVec, TestInput};
 use half::f16;
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// Both elements a SwiGLU runs in.
-pub(crate) const ELEMENTS: [ElemType; 2] = [F32, F16];
+pub const ELEMENTS: [ElemType; 2] = [F32, F16];
 
 /// `rows` fused rows of `2 · dim`, laid out `[gate | up]`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FusedRows {
+pub struct FusedRows {
     pub rows: usize,
     pub dim: usize,
 }
@@ -30,7 +30,7 @@ impl FusedRows {
     }
 
     /// Every case a launch is held to.
-    pub(crate) fn awkward() -> [Self; 9] {
+    pub fn awkward() -> [Self; 9] {
         [
             // Decode steps: Llama 3.2 1B's `d_ff`, Qwen3-4B's, and a batch of four of a smaller
             // one.
@@ -51,7 +51,7 @@ impl FusedRows {
     }
 
     /// The rows uploaded as `element`.
-    pub(crate) fn call(&self, client: &Client, element: ElemType) -> SwigluCall {
+    pub fn call(&self, client: &Client, element: ElemType) -> SwigluCall {
         let values = (0..self.rows * 2 * self.dim).map(Self::wobble).collect();
         let handle = TestInput::builder(client.clone(), shape![self.rows, 2 * self.dim])
             .dtype(element)
@@ -64,7 +64,7 @@ impl FusedRows {
     }
 
     /// `silu(gate) · up` of each row's halves, both as `element` holds them, in `f64`.
-    pub(crate) fn reference(&self, element: ElemType) -> HostData {
+    pub fn reference(&self, element: ElemType) -> HostData {
         let at = |i: usize| {
             let value = Self::wobble(i);
             match element {
@@ -84,7 +84,7 @@ impl FusedRows {
     }
 
     /// The result rounded once to the element.
-    pub(crate) fn tolerance(element: ElemType) -> f32 {
+    pub fn tolerance(element: ElemType) -> f32 {
         match element {
             F16 => 2e-3,
             _ => 1e-5,

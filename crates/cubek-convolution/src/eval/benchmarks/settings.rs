@@ -3,7 +3,7 @@
 
 use crate::kernels::tiled::CubeStagedConvSettings;
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings as Fragments;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
 
 const ROW_COUNT_16: usize = 16;
 const ROW_COUNT_8: usize = 8;

@@ -5,6 +5,12 @@ use cubek_microkernel::attention::G;
 /// Every plane of the launch whose cube took the first head of its group casting its keys' and
 /// values' gradients out of the sums every cube of the group added into: the other cubes of the
 /// group cover the same keys.
+///
+/// # Operands
+///
+/// - `key_sum` `[b, kv, s, d]`, `value_sum` `[b, kv, s, dv]`: the `f32` sums, read.
+/// - `key_gradient` `[b, kv, s, d]`, `value_gradient` `[b, kv, s, dv]`: written.
+/// - `partitioning`: the routine's partitioning of the sums' space.
 #[cube(launch_unchecked)]
 pub fn cast_key_gradient_kernel(
     key_sum: &TileTensor<'_>,
@@ -31,6 +37,12 @@ pub fn cast_key_gradient_kernel(
 }
 
 /// Every plane of the launch casting its queries' gradient out of the sum every cube added into.
+///
+/// # Operands
+///
+/// - `sum` `[b, kv, g, q, d]`: the `f32` sum, read.
+/// - `query_gradient` `[b, kv, g, q, d]`: written.
+/// - `partitioning`: the routine's partitioning of the sum's space.
 #[cube(launch_unchecked)]
 pub fn cast_query_gradient_kernel(
     sum: &TileTensor<'_>,

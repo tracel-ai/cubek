@@ -7,10 +7,10 @@ use crate::kernels::{
 };
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::interpolate::InterpolateOperand;
 use cubek_microkernel::interpolate::cube::{
     CubeInterpolateMicrokernel, CubeInterpolateMicrokernelSettings,
 };
+use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -101,15 +101,16 @@ impl Routine for CubeInterpolateRoutine {
             .collect()
     }
 
-    /// Its blocks hand the microkernel a unit's channel run: the operands' lines divide it.
+    /// Its own code reads nothing: every access is its microkernel's, over a unit's channel run.
     fn vectorize(
         microkernel: &CubeInterpolateMicrokernel,
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        let channels = partitioning.leaf().extent(space::CHANNEL);
-        InterpolateOperand::require_along_channels(channels, vectorization);
-        microkernel.vectorize(&(), vectorization);
+        let cube_space = InterpolateCubeSpace {
+            channel_count: partitioning.leaf().extent(space::CHANNEL),
+        };
+        microkernel.vectorize(&cube_space, vectorization);
     }
 
     fn prepare(
@@ -148,9 +149,12 @@ impl Routine for CubeInterpolateRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = InterpolateCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &(),
+            &cube_space,
             grid.planes(),
             estimate,
         );

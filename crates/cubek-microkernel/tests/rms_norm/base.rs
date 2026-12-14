@@ -1,8 +1,8 @@
 //! What every RMS norm microkernel computes alone: each row divided by its root mean square and
 //! scaled by the weight, `out = x / sqrt(mean(x²) + ε) · γ`.
 
-use crate::launch::RowBatch;
 use crate::launch::rms_norm::{RmsNormLaunch, RmsNormSettings};
+use crate::launch::{Lines, RowBatch};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -10,15 +10,11 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// The `ε` every case adds to the mean of squares.
 const EPSILON: f32 = 1e-5;
-
-/// Rows of one and several, a width of whole lines, one no wide read divides, and one narrower
-/// than a plane's lanes.
-pub(crate) const SHAPES: [(usize, usize); 3] = [(1, 1024), (3, 1000), (2, 70)];
 
 /// An RMS norm on the host: its rows and weight, eighths exact in `f16`, and what it writes.
 struct HostRmsNorm {
@@ -31,9 +27,7 @@ impl HostRmsNorm {
     fn new(batch: RowBatch) -> Self {
         let RowBatch { rows, dim } = batch;
         Self {
-            input: (0..rows * dim)
-                .map(|i| ((i * 37) % 65) as f32 / 8.0 - 4.0)
-                .collect(),
+            input: RowBatch::eighths(rows * dim),
             weight: (0..dim).map(|i| ((i * 11) % 17) as f32 / 8.0).collect(),
             batch,
         }
@@ -46,8 +40,9 @@ impl HostRmsNorm {
             .input
             .chunks(dim)
             .flat_map(|row| {
-                let mean = row.iter().map(|x| x * x).sum::<f32>() / dim as f32;
-                let factor = 1.0 / (mean + EPSILON).sqrt();
+                // In `f64`: an `f32` sum of a long row's squares drifts past the tolerance.
+                let mean = row.iter().map(|&x| f64::from(x * x)).sum::<f64>() / dim as f64;
+                let factor = (1.0 / (mean + f64::from(EPSILON)).sqrt()) as f32;
                 row.iter()
                     .zip(&self.weight)
                     .map(move |(x, w)| x * factor * w)
@@ -58,29 +53,40 @@ impl HostRmsNorm {
 }
 
 /// The RMS norm microkernel `hw` picks for each case.
-pub(crate) struct RmsNorm {
+pub struct RmsNorm {
     pub hw: Hardware,
 }
 
-/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick.
+/// Rows of `element`, `dim` wide, normalized by the microkernel `settings` pick, planned at the
+/// width `planned` says and its operands bound as `bound` says.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RmsNormCase {
+pub struct RmsNormCase {
     pub element: ElemType,
     pub batch: RowBatch,
     pub settings: RmsNormSettings,
+    pub planned: Lines,
+    pub bound: Lines,
 }
 
 impl RmsNormCase {
-    /// Every shape in `f16` and `f32` at each of `settings`.
-    pub(crate) fn every_shape(settings: impl IntoIterator<Item = RmsNormSettings>) -> Vec<Self> {
+    /// Every shape in `f16` and `f32` at each of `settings`: bound a value a line, as wide as the
+    /// microkernel admits, and planned that wide but bound a value a line, which its Guarantee of
+    /// every narrower width promises.
+    pub fn every_shape(settings: impl IntoIterator<Item = RmsNormSettings>) -> Vec<Self> {
+        let [one, widest] = Lines::EVERY.map(|lines| (lines, lines));
+        let widths = [one, widest, (Lines::Widest, Lines::One)];
         settings
             .into_iter()
             .flat_map(|settings| {
                 [F16, F32].into_iter().flat_map(move |element| {
-                    SHAPES.map(|(rows, dim)| Self {
-                        element,
-                        batch: RowBatch { rows, dim },
-                        settings,
+                    widths.into_iter().flat_map(move |(planned, bound)| {
+                        RowBatch::SHAPES.map(|batch| Self {
+                            element,
+                            batch,
+                            settings,
+                            planned,
+                            bound,
+                        })
                     })
                 })
             })
@@ -93,7 +99,14 @@ impl RmsNorm {
     ///
     /// Why the device runs no RMS norm microkernel at `case`.
     fn launch_at(&self, case: &RmsNormCase) -> Result<RmsNormLaunch, Decline> {
-        RmsNormLaunch::new(&self.hw, case.element, case.batch, &case.settings)
+        RmsNormLaunch::new(
+            &self.hw,
+            case.element,
+            case.batch,
+            &case.settings,
+            case.planned,
+            case.bound,
+        )
     }
 }
 

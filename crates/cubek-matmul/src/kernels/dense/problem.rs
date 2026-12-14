@@ -287,8 +287,9 @@ impl MatmulRoutineProblem {
     }
 
     /// This problem with its packed inputs read as `planned` states: the problem a microkernel
-    /// that re-read them plans and is bound on ([`MatmulMicrokernel::planned_space`](cubek_microkernel::matmul::MatmulMicrokernel::planned_space)). Itself where
-    /// `planned` is `None` or reads every input as it is.
+    /// that re-read them plans and is bound on
+    /// ([`MatmulStatement::planned_space`](cubek_microkernel::matmul::MatmulStatement::planned_space)).
+    /// Itself where `planned` is `None` or reads every input as it is.
     pub fn read_as(&self, planned: Option<MatmulBlocks>) -> Cow<'_, Self> {
         let Some(planned) = planned else {
             return Cow::Borrowed(self);
@@ -651,7 +652,7 @@ impl MatmulRoutineProblem {
 
     /// `operand`'s alignment bound in `order`: over its buffer's order, or as the product names
     /// it. Which order a launch binds it in is its microkernel's choice
-    /// ([`MatmulMicrokernel::orders`](cubek_microkernel::matmul::MatmulMicrokernel::orders)).
+    /// ([`MatmulStatement::orders`](cubek_microkernel::matmul::MatmulStatement::orders)).
     pub fn alignment(&self, operand: MatmulOperand, order: BindingOrder) -> ElemAlignment {
         match order {
             BindingOrder::InBufferOrder => self.buffer_alignments.get(operand),

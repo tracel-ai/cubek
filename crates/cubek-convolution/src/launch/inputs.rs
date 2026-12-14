@@ -24,6 +24,7 @@ impl<const N_SPATIAL: usize> ConvolutionArgs<N_SPATIAL> {
             stride: self.stride[dim],
             padding: self.padding[dim],
             dilation: self.dilation[dim],
+            end: EndPadding::AsBeginning,
         })
     }
 }
@@ -62,12 +63,47 @@ impl<const N_SPATIAL: usize> TryFrom<ArgsRepr> for ConvolutionArgs<N_SPATIAL> {
     }
 }
 
-/// The stride, beginning padding and dilation of one spatial dimension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The stride, padding before and after, and dilation of one spatial dimension.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialWindow {
     pub stride: usize,
+    /// The padding before the input's first position.
     pub padding: usize,
     pub dilation: usize,
+    /// The padding after the input's last position.
+    #[serde(default, skip_serializing_if = "EndPadding::is_as_beginning")]
+    pub end: EndPadding,
+}
+
+/// Prints `end` only where it differs, since a tune key's text carries it into the logs.
+impl core::fmt::Debug for SpatialWindow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut window = f.debug_struct("SpatialWindow");
+        window
+            .field("stride", &self.stride)
+            .field("padding", &self.padding)
+            .field("dilation", &self.dilation);
+        if !self.end.is_as_beginning() {
+            window.field("end", &self.end);
+        }
+        window.finish()
+    }
+}
+
+/// How a window pads past its input's end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EndPadding {
+    /// As many positions as before its start.
+    #[default]
+    AsBeginning,
+    /// None: with a padding of `(taps - 1) * dilation` at stride 1, a causal convolution.
+    Omitted,
+}
+
+impl EndPadding {
+    fn is_as_beginning(&self) -> bool {
+        *self == Self::AsBeginning
+    }
 }
 
 /// The length of a spatial dim.
@@ -89,8 +125,16 @@ pub struct TapIndex(pub usize);
 impl SpatialWindow {
     /// The extent a window of `kernel` taps yields over an `input` of that extent, zero where the
     /// dilated taps do not fit the padded input.
+    ///
+    /// # Assumptions
+    ///
+    /// The stride is at least 1.
     pub fn output(&self, input: SpatialExtent, kernel: TapCount) -> usize {
-        let padded = input.0 + 2 * self.padding;
+        let end = match self.end {
+            EndPadding::AsBeginning => self.padding,
+            EndPadding::Omitted => 0,
+        };
+        let padded = input.0 + self.padding + end;
         let span = self.dilation * kernel.0.saturating_sub(1) + 1;
         match padded.checked_sub(span) {
             Some(room) => room / self.stride + 1,
@@ -157,5 +201,51 @@ impl ConvolutionInputs {
             ConvolutionInputs::BackwardData { .. } => ConvolutionOperation::BackwardData,
             ConvolutionInputs::BackwardWeight { .. } => ConvolutionOperation::BackwardWeight,
         }
+    }
+}
+
+impl SpatialWindow {
+    /// This window with its end padding stated one way: omitting none is mirroring none, and
+    /// one convolution takes one tune key.
+    pub(crate) fn canonical(self) -> Self {
+        match self.padding {
+            0 => Self {
+                end: EndPadding::AsBeginning,
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn causal(stride: usize, dilation: usize, taps: usize) -> SpatialWindow {
+        SpatialWindow {
+            stride,
+            padding: (taps - 1) * dilation,
+            dilation,
+            end: EndPadding::Omitted,
+        }
+    }
+
+    #[test]
+    fn a_causal_window_yields_an_output_of_the_input_s_extent() {
+        let window = causal(1, 2, 3);
+        assert_eq!(window.output(SpatialExtent(7), TapCount(3)), 7);
+    }
+
+    #[test]
+    fn omitting_no_padding_states_the_same_window() {
+        let unpadded = causal(1, 1, 1);
+        assert_eq!(unpadded.canonical().end, EndPadding::AsBeginning);
+    }
+
+    #[test]
+    fn a_strided_causal_window_yields_the_positions_it_steps_on() {
+        let window = causal(2, 1, 3);
+        assert_eq!(window.output(SpatialExtent(7), TapCount(3)), 4);
     }
 }

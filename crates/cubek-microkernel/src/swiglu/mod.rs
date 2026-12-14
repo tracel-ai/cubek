@@ -1,5 +1,5 @@
 //! The SwiGLU microkernels, one folder per scope ([`cube`]), and what every one of them shares:
-//! the axes, the operands, the work item and the partitioning.
+//! the axes, the operands and the work item.
 //!
 //! `out = silu(gate) ⊙ up` over a fused `[gate | up]` row: the fused rows are one operand,
 //! `[r, h, d]`, its two halves along `h`, and the work item is a run of one row, both halves of
@@ -9,11 +9,11 @@
 //! as it takes.
 
 pub mod cube;
+mod dimensions;
 mod gated;
 mod operand;
-mod partitioning;
 mod work_item;
 
-pub use operand::*;
-pub use partitioning::*;
-pub use work_item::*;
+pub use dimensions::{D, H, R};
+pub use operand::{SwigluOperand, SwigluOperands};
+pub use work_item::SwigluWorkItem;

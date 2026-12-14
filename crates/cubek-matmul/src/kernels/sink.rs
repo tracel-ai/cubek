@@ -2,18 +2,17 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineSettings, MatmulSinkLaunch,
-    MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
-    UnitWholeKMatmulRoutine,
+    CubeStagedMatmulRoutineWalk, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk, MatmulRoutine,
+    MatmulRoutineSettings, MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::cube::{CubeShuffleMicrokernel, CubeStagedMicrokernel};
-use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
-use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
-use cubek_microkernel::matmul::unit::UnitRegistersMicrokernel;
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernel;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_std::Hardware;
 
 /// Non-generic prepared matmul ready to write into a caller-supplied [`DestinationLaunch`] sink.
@@ -22,28 +21,54 @@ pub struct MatmulSink {
 }
 
 enum SinkInner {
-    UnitRegisters(Box<MatmulSinkLaunch<UnitRegistersMatmulRoutine, UnitRegistersMicrokernel>>),
-    UnitWholeK(Box<MatmulSinkLaunch<UnitWholeKMatmulRoutine, UnitRegistersMicrokernel>>),
-    PlaneShuffle(Box<MatmulSinkLaunch<PlaneShuffleMatmulRoutine, PlaneShuffleMicrokernel>>),
-    CubeShuffle(Box<MatmulSinkLaunch<CubeShuffleMatmulRoutine, CubeShuffleMicrokernel>>),
-    CubeStaged(Box<MatmulSinkLaunch<CubeStagedMatmulRoutine, CubeStagedMicrokernel, StageStorage>>),
+    UnitRegisters(
+        Box<MatmulSinkLaunch<UnitRegistersMatmulRoutine, UnitRegistersMatmulMicrokernel>>,
+    ),
+    UnitWholeK(Box<MatmulSinkLaunch<UnitWholeKMatmulRoutine, UnitRegistersMatmulMicrokernel>>),
+    PlaneShuffle(Box<MatmulSinkLaunch<PlaneShuffleMatmulRoutine, PlaneShuffleMatmulMicrokernel>>),
+    CubeShuffle(Box<MatmulSinkLaunch<CubeShuffleMatmulRoutine, CubeShuffleMatmulMicrokernel>>),
+    CubeStaged(
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedMatmulRoutine,
+                CubeStagedMatmulMicrokernel,
+                CubeStagedMatmulRoutineWalk,
+            >,
+        >,
+    ),
     CubeStagedFiller(
-        Box<MatmulSinkLaunch<CubeStagedFillerMatmulRoutine, CubeStagedMicrokernel, StageStorage>>,
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedFillerMatmulRoutine,
+                CubeStagedMatmulMicrokernel,
+                CubeStagedMatmulRoutineWalk,
+            >,
+        >,
     ),
     CubeStagedTmaStored(
         Box<
-            MatmulSinkLaunch<CubeStagedTmaStoredMatmulRoutine, CubeStagedMicrokernel, StageStorage>,
+            MatmulSinkLaunch<
+                CubeStagedTmaStoredMatmulRoutine,
+                CubeStagedMatmulMicrokernel,
+                CubeStagedMatmulRoutineWalk,
+            >,
         >,
     ),
     CubeStagedWgmma(
-        Box<MatmulSinkLaunch<CubeStagedWgmmaMatmulRoutine, CubeStagedMicrokernel, StageStorage>>,
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedWgmmaMatmulRoutine,
+                CubeStagedMatmulMicrokernel,
+                CubeStagedMatmulRoutineWalk,
+            >,
+        >,
     ),
     HypercubeLastArrival(
         Box<
             MatmulSinkLaunch<
                 HypercubeLastArrivalMatmulRoutine,
-                HypercubeStagedMicrokernel,
-                StageStorage,
+                HypercubeStagedMatmulMicrokernel,
+                HypercubeLastArrivalMatmulRoutineWalk,
             >,
         >,
     ),

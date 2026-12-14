@@ -3,4 +3,4 @@
 mod base;
 pub mod unit;
 
-pub use base::*;
+pub use base::ZeroOperand;

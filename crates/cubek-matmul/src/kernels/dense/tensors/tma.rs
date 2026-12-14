@@ -21,6 +21,10 @@ use cubek_std::routine::Breakable;
 /// What should hold of a stage the TMA engine fills.
 const TMA_FILLS_A_STAGE_A_BOX_LANDS: &str = "the fill delivers by TMA only a stage a box lands";
 
+/// What should hold of the roles of an operand's columns a stage the TMA engine fills holds.
+const TMA_FILLS_ONE_ROLE_OR_A_PAIR: &str =
+    "a stage the TMA engine fills holds one role of an operand's columns or a pair of them";
+
 /// What should hold of a packed product the TMA engine fills.
 const TMA_FILLS_A_PACKED_RHS: &str = "a packed product the TMA engine fills has a packed rhs";
 
@@ -129,9 +133,8 @@ pub fn tma_packed_operands<Out: MatmulLanding>(
     let packed =
         |tensor: &StoredTensor, planned: Operand, operand: MatmulOperand, across, width| {
             let [rows, ..] = tile_order::values_dimensions(across);
-            let roles = match stage.roles_of(operand) {
-                1 => ColumnRoles::Single,
-                _ => ColumnRoles::Pairs,
+            let Some(roles) = ColumnRoles::from_count(stage.roles_of(operand)) else {
+                return Breakable::broken(TMA_FILLS_ONE_ROLE_OR_A_PAIR);
             };
             let values_dimensions = planned.tile_order().map_or_else(
                 || tile_order::values_dimensions(across).to_vec(),

@@ -17,7 +17,7 @@ pub trait AttentionBackwardMicrokernel:
     Microkernel<
         WorkItem = AttentionBackwardWorkItem,
         Operand = AttentionBackwardOperand,
-        CubeSpace = Partitioning,
+        CubeSpace = (),
     > + core::fmt::Display
 {
 }
@@ -26,7 +26,7 @@ impl<M> AttentionBackwardMicrokernel for M where
     M: Microkernel<
             WorkItem = AttentionBackwardWorkItem,
             Operand = AttentionBackwardOperand,
-            CubeSpace = Partitioning,
+            CubeSpace = (),
         > + core::fmt::Display
 {
 }
@@ -60,7 +60,7 @@ impl<M: AttentionBackwardMicrokernel, SM> AttentionBackwardWalk<M, SM> {
         shared_memory: SM,
     ) -> Self {
         let mut vectorization = Vectorization::new();
-        microkernel.vectorize(&partitioning, &mut vectorization);
+        microkernel.vectorize(&(), &mut vectorization);
         let elements = problem.elements();
         for operand in AttentionBackwardOperand::ALL {
             vectorization.require(VectorRequirement::Aligned {
@@ -101,12 +101,8 @@ impl<M: AttentionBackwardMicrokernel, SM> AttentionBackwardWalk<M, SM> {
         count: &WalkCount,
     ) -> KernelEstimate {
         let mut estimate = KernelEstimate::from(&self.grid);
-        self.microkernel.estimate(
-            &problem.work_item(),
-            &self.partitioning,
-            self.grid.planes(),
-            &mut estimate,
-        );
+        self.microkernel
+            .estimate(&problem.work_item(), &(), self.grid.planes(), &mut estimate);
         count.count(problem, &mut estimate);
         estimate
     }

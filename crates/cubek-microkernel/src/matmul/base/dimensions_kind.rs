@@ -16,7 +16,7 @@ pub enum MatmulDimensionsKind {
 
 impl MatmulDimensionsKind {
     /// The space `space` is: block-split where it carries `K`'s blocks.
-    pub fn of(space: &Space) -> Self {
+    pub fn from_space(space: &Space) -> Self {
         match space.contains(KB) {
             true => Self::BlockSplit,
             false => Self::Plain,

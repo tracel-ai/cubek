@@ -11,4 +11,7 @@ pub mod delta;
 pub mod key_gradient;
 pub mod query_gradient;
 
-pub use base::*;
+pub use base::{
+    ATTENTION_BACKWARD_NO_DIMS, AttentionBackwardOperand, AttentionBackwardOperands,
+    AttentionBackwardWorkItem,
+};

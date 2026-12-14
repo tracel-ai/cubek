@@ -1,5 +1,7 @@
 use super::base::CubeStagedTmaBinding;
-use super::base::{self, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
+use super::base::{
+    self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedPlacement,
+};
 use crate::kernels::{
     CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
@@ -7,14 +9,15 @@ use crate::kernels::{
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
+    CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedStore,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{Grid, Routine};
@@ -39,7 +42,7 @@ const MATMUL_WGMMA_REQUIRES_PLANE_GROUP: Decline = Decline::Unserved {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedWgmmaMatmulRoutineSettings {
-    pub microkernel: CubeStagedMicrokernelSettings,
+    pub microkernel: CubeStagedMatmulMicrokernelSettings,
     pub cube_order: CubeOrder,
 }
 
@@ -65,7 +68,7 @@ impl core::fmt::Display for CubeStagedWgmmaMatmulRoutineSettings {
 
 impl Routine for CubeStagedWgmmaMatmulRoutine {
     type Problem = MatmulRoutineProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedWgmmaMatmulRoutineSettings;
     type Blueprint = CubeStagedWgmmaMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -78,8 +81,8 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
             return Vec::new();
         }
         vec![Self::Settings {
-            microkernel: CubeStagedMicrokernelSettings::boxed(
-                PlaneFragmentMicrokernelSettings::grid(1, 16, 4),
+            microkernel: CubeStagedMatmulMicrokernelSettings::boxed(
+                PlaneFragmentMatmulMicrokernelSettings::grid(1, 16, 4),
                 MatmulPlaneLayout::new(2, 1),
             )
             .pipelined(Pipelining::DOUBLE)
@@ -89,7 +92,7 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -138,7 +141,9 @@ impl Routine for CubeStagedWgmmaMatmulRoutine {
     }
 }
 
-impl MatmulRoutine<CubeStagedMicrokernel, StageStorage> for CubeStagedWgmmaMatmulRoutine {
+impl MatmulRoutine<CubeStagedMatmulMicrokernel, CubeStagedMatmulRoutineWalk>
+    for CubeStagedWgmmaMatmulRoutine
+{
     /// A cube owns a box of the rows.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Tiled;
 

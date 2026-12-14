@@ -1,5 +1,6 @@
-use crate::reduce::cube::{CubeStridedReduceMicrokernel, cube_strided_reduce_microkernel};
-use crate::reduce::write::{UnitRegionWriteMicrokernel, unit_region_write_microkernel};
+use crate::reduce::accumulator::row_value_count;
+use crate::reduce::cube::CubeStridedReduceMicrokernel;
+use crate::reduce::write::UnitRegionWriteMicrokernel;
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -19,6 +20,7 @@ pub struct CubeLineReduceMicrokernel {
 }
 
 impl CubeLineReduceMicrokernel {
+    /// The read of `item`'s rows by a cube of `planes` planes of `lanes` units.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize) -> Self {
         Self {
             item,
@@ -31,18 +33,26 @@ impl CubeLineReduceMicrokernel {
 #[cube]
 impl CubeLineReduceMicrokernel {
     /// As [`CubeStagedReduceMicrokernel::reduce`](crate::reduce::cube::CubeStagedReduceMicrokernel::reduce),
-    /// one line of rows wide (`cube_line_reduce_microkernel`).
+    /// one line of rows wide.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn reduce<
         In: Numeric,
         Acc: Numeric,
@@ -62,11 +72,9 @@ impl CubeLineReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(CubeLineReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes
-            }),
+            self.item,
+            self.lanes,
+            self.planes,
         )
     }
 }
@@ -75,7 +83,7 @@ impl CubeLineReduceMicrokernel {
 /// [`CubeStridedReduceMicrokernel`](crate::reduce::cube::CubeStridedReduceMicrokernel) does, and its
 /// first unit writes the total.
 #[cube]
-pub(crate) fn cube_line_reduce_microkernel<
+fn cube_line_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -87,27 +95,26 @@ pub(crate) fn cube_line_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: CubeLineReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
 ) {
-    let item = microkernel.item;
-    let read = cube_strided_reduce_microkernel::<In, Acc, N, C>(
-        &input.at(cube),
-        0,
-        comptime!(CubeStridedReduceMicrokernel::new(
-            item,
-            microkernel.lanes,
-            microkernel.planes
-        )),
-    );
-    unit_region_write_microkernel::<Out, Idx, Acc, N, C>(
-        cube,
-        read.carrier,
-        out,
-        indices,
-        read.value_count,
-        UNIT_POS == 0,
-        comptime!(UnitRegionWriteMicrokernel::new(item, read.row_lane_count)),
-    );
+    let window = input.at(cube);
+    let lines = window.flat::<In, N>().shape();
+    let values = row_value_count::<N>(lines, item);
+    let read = comptime!(CubeStridedReduceMicrokernel::new(item, lanes, planes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(&window, 0, values);
+    comptime!(UnitRegionWriteMicrokernel::from_item(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(
+            cube,
+            read.carrier,
+            out,
+            indices,
+            read.value_count,
+            UNIT_POS == 0,
+        );
 }
 
 #[cfg(test)]

@@ -1,33 +1,15 @@
 //! The region SwiGLU microkernel alone: cubes gating the boxes a product drained, their gates and
 //! their ups the boxes' two roles.
 
+use crate::launch::RowBatch;
 use crate::launch::swiglu::{RegionSwigluInput, RegionSwigluLaunch};
-use crate::swiglu::{F16, F32};
+use crate::swiglu::{F16, F32, HostSwiglu};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
-
-/// The input `[rows, 2, columns]` on the host, eighths between `-4` and `4`, exact in `f16`.
-fn boxed(rows: usize, columns: usize) -> Vec<f32> {
-    (0..rows * 2 * columns)
-        .map(|i| ((i * 37) % 65) as f32 / 8.0 - 4.0)
-        .collect()
-}
-
-/// `silu(gate) · up` of the input, `[rows, columns]`: the mirror of the microkernel.
-fn mirror(rows: usize, columns: usize) -> HostData {
-    let input = boxed(rows, columns);
-    let out = (0..rows * columns)
-        .map(|idx| {
-            let (m, j) = (idx / columns, idx % columns);
-            let gate = input[(m * 2) * columns + j];
-            let up = input[(m * 2 + 1) * columns + j];
-            gate / (1.0 + (-gate).exp()) * up
-        })
-        .collect();
-    HostData::row_major(HostDataVec::F32(out), shape![rows, columns])
-}
+use cubek_test_utils::{
+    HostData, HostDataType, ScopeChecker, TestInput, TestOutcome, ValidationResult, Written,
+};
 
 struct RegionSwiglu;
 
@@ -36,9 +18,10 @@ impl ScopeChecker for RegionSwiglu {
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let [rows, roles, columns] = case.input_shape();
+        let host = HostSwiglu::new(RowBatch { rows, dim: columns });
         let input = TestInput::builder(client.clone(), shape![rows, roles, columns])
             .dtype(case.element)
-            .custom(boxed(rows, columns))
+            .custom(host.input)
             .generate_without_host_data();
         let out = TestInput::builder(client.clone(), shape![rows, columns])
             .dtype(case.element)
@@ -58,7 +41,7 @@ impl ScopeChecker for RegionSwiglu {
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
         let [rows, _, columns] = case.input_shape();
-        vec![mirror(rows, columns)]
+        vec![HostSwiglu::new(RowBatch { rows, dim: columns }).out()]
     }
 
     /// The output's own rounding: `f16` keeps ten bits.
@@ -100,8 +83,8 @@ fn cube_region_swiglu_matches_its_mirror() {
     RegionSwiglu.check(cases);
 }
 
-/// Returns `Some((client, units))` when the test device supports plane ops and u32 atomic max,
-/// printing a skip reason and returning `None` otherwise.
+/// The test device's client and the units a cube takes, where it supports plane operations and
+/// `u32` atomic max; else `None`, the skip reported through the test policy.
 fn amax_test_client() -> Option<(Client, usize)> {
     use cubecl::features::{AtomicUsage, Plane};
     use cubecl::ir::{ElemType, Type, UIntKind};
@@ -117,7 +100,10 @@ fn amax_test_client() -> Option<(Client, usize)> {
             .shared_atomic_type_usage(u32_atomic)
             .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax)
     {
-        println!("skipped: test device lacks Plane::Ops or u32 atomic max");
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the test device lacks plane operations or u32 atomic max".to_string(),
+        ))
+        .enforce();
         return None;
     }
     let plane_dim = props.hardware.plane_size_max as usize;
@@ -205,20 +191,14 @@ fn overhanging_sentinel_data(
     data
 }
 
-/// Multi-cube `swiglu_with_amax` in `f32` excludes out-of-bounds sentinels past
-/// `[0..valid_rows, 0..valid_cols)`.
+/// Multi-cube `swiglu_with_amax` excludes out-of-bounds sentinels past
+/// `[0..valid_rows, 0..valid_cols)`, in `f32` and in `f16`, whose magnitudes widen to `f32`
+/// before the plane reduction.
 #[test]
-fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f32() {
-    let data = overhanging_sentinel_data(32, 32, 21, 24);
-    assert_swiglu_with_amax(F32, data, 21, 24);
-}
-
-/// Multi-cube `swiglu_with_amax` in `f16` widens magnitudes to `f32` before plane reduction
-/// and excludes out-of-bounds sentinels.
-#[test]
-fn cube_region_swiglu_with_amax_masks_overhanging_boxes_f16() {
-    let data = overhanging_sentinel_data(32, 32, 21, 24);
-    assert_swiglu_with_amax(F16, data, 21, 24);
+fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
+    for element in [F32, F16] {
+        assert_swiglu_with_amax(element, overhanging_sentinel_data(32, 32, 21, 24), 21, 24);
+    }
 }
 
 /// Multi-cube `swiglu_with_amax` leaves `amax[0]` at `0.0` on an all-zero box.
@@ -227,8 +207,9 @@ fn cube_region_swiglu_with_amax_records_zero_on_all_zero_box() {
     assert_swiglu_with_amax(F32, vec![0.0f32; 32 * 2 * 32], 21, 24);
 }
 
-/// Returns `Some((client, units))` when the test device supports plane ops, a plane width
-/// divisible by 8, and `e2m1x2`/`e4m3` conversions, printing a skip reason otherwise.
+/// The test device's client and the units a cube takes, where it supports plane operations, a
+/// plane width a multiple of 8 and `e2m1x2`/`e4m3` conversions; else `None`, the skip reported
+/// through the test policy.
 fn nvfp4_test_client() -> Option<(Client, usize)> {
     use cubecl::features::{Plane, TypeUsage};
     use cubecl::ir::{ElemType, FloatKind};
@@ -250,9 +231,12 @@ fn nvfp4_test_client() -> Option<(Client, usize)> {
         || !has_e2m1
         || !has_e4m3
     {
-        println!(
-            "skipped: test device lacks Plane::Ops, multiple-of-8 planes, or e2m1x2/e4m3 conversion"
-        );
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the test device lacks plane operations, a plane width a multiple of 8, or \
+             e2m1x2/e4m3 conversions"
+                .to_string(),
+        ))
+        .enforce();
         return None;
     }
     Some((client, plane_dim * 2))
@@ -287,8 +271,12 @@ fn assert_nvfp4_microkernel_case(
         width: 1,
         units,
     };
-    let values = boxed(total_rows, total_cols);
-    let expected = mirror(total_rows, total_cols);
+    let host = HostSwiglu::new(RowBatch {
+        rows: total_rows,
+        dim: total_cols,
+    });
+    let expected = host.out();
+    let values = host.input;
     let mut amax = 0.0f32;
     for r in 0..valid_rows {
         for c in 0..valid_cols {
@@ -440,7 +428,7 @@ fn assert_nvfp4_microkernel_case(
     }
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` matches host SwiGLU + NVFP4 quantization across shared and
+/// `CubeRegionNvfp4SwigluMicrokernel` matches host SwiGLU + NVFP4 quantization across shared and
 /// global input vector widths `1..=8`.
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_narrow_widths() {
@@ -458,7 +446,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_narrow_widths() {
     }
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` handles global input vector width `W > 8` (`width = 16`).
+/// `CubeRegionNvfp4SwigluMicrokernel` handles global input vector width `W > 8` (`width = 16`).
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_wide_width() {
     let Some((client, units)) = nvfp4_test_client() else {
@@ -474,7 +462,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_wide_width() {
     );
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` writes `TileOrder` layouts cleanly from `f32` inputs.
+/// `CubeRegionNvfp4SwigluMicrokernel` writes `TileOrder` layouts cleanly from `f32` inputs.
 #[test]
 fn cube_region_swiglu_nvfp4_matches_mirror_tile_order() {
     let Some((client, units)) = nvfp4_test_client() else {
@@ -483,7 +471,7 @@ fn cube_region_swiglu_nvfp4_matches_mirror_tile_order() {
     assert_nvfp4_microkernel_case(&client, units, F32, RegionSwigluInput::Shared, true, false);
 }
 
-/// `CubeRegionSwigluNvfp4Microkernel` computes coarse scale in `f32` without overflowing an `f16`
+/// `CubeRegionNvfp4SwigluMicrokernel` computes coarse scale in `f32` without overflowing an `f16`
 /// bound exceeding `f16::MAX / 2`.
 #[test]
 fn cube_region_swiglu_nvfp4_large_f16_bound_does_not_overflow() {

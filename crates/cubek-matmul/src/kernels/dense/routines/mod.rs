@@ -17,3 +17,6 @@ pub use cube::*;
 pub use hypercube::*;
 pub use plane::*;
 pub use unit::*;
+
+#[cfg(test)]
+pub(crate) use composition::{Format, Preparer, ROWS, every_routine, machines, pairings, product};

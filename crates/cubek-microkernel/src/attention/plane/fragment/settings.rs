@@ -1,6 +1,8 @@
 use crate::attention::CacheLines;
 use crate::matmul::MatmulWorkItem;
-use crate::matmul::plane::{PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings};
+use crate::matmul::plane::{
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+};
 use core::num::NonZeroUsize;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{FragmentSource, ProductStep, Scratch};
@@ -8,7 +10,7 @@ use cubek_std::Hardware;
 
 /// The shape of the tile a plane holds along the queries and along a stage of keys, in units of the
 /// device's matrix unit for the operands
-/// ([`matrix_unit`](crate::matmul::plane::PlaneFragmentMicrokernel::matrix_unit)), how much of its
+/// ([`matrix_unit`](crate::matmul::plane::PlaneFragmentMatmulMicrokernel::matrix_unit)), how much of its
 /// output a correction bounces through shared memory at once, and where it keeps the score. The
 /// instruction is not a setting: the tile layer picks it where the score is held, and it cuts the
 /// same tile whichever it is.
@@ -60,26 +62,56 @@ pub enum ScoreHolder {
 }
 
 impl ScoreHolder {
+    /// The plane of a product that reads the sum `kept` holds here as its `A`, `item` over the
+    /// plane's `tile`, against `rhs`, its `B` as the kernel opens the product's sum on it, its
+    /// settings `grid`: out of the window, cast to the operands' element; held in registers, runs of
+    /// `kept`'s cells as they lie ([`PlaneFragmentMatmulMicrokernel::kept_sum`]). Held cells name no
+    /// element, so the tile picks nothing for them against values a stage's fill decodes
+    /// ([`FragmentSource::Decoded`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `kept` is the plane holding, the way this holder says, the sum the product reads.
+    ///
+    /// # Guarantees
+    ///
+    /// - `None` where the tile picks neither the fragment API nor the crate's own transport over
+    ///   plain values for the product's step.
+    pub fn reader_plane(
+        self,
+        hw: &Hardware,
+        kept: &PlaneFragmentMatmulMicrokernel,
+        item: &MatmulWorkItem,
+        rhs: FragmentSource,
+        grid: PlaneFragmentMatmulMicrokernelSettings,
+        tile: [usize; 3],
+    ) -> Option<PlaneFragmentMatmulMicrokernel> {
+        let step = self.reader_step(kept, item, rhs, tile);
+        PlaneFragmentMatmulMicrokernel::draining(hw, item, grid, step)
+    }
+}
+
+impl ScoreHolder {
     /// The plane holding the sum kept here, `item` over the plane's `tile`, its settings `grid`:
     /// drained into a window, the sum of its operands' values; held in registers, a sum kept for
-    /// the next product ([`PlaneFragmentMicrokernel::keeping`]), which the kernel opens against
+    /// the next product ([`PlaneFragmentMatmulMicrokernel::keeping`]), which the kernel opens against
     /// its lhs.
     pub(crate) fn sum_plane(
         self,
         hw: &Hardware,
         item: &MatmulWorkItem,
-        grid: PlaneFragmentMicrokernelSettings,
+        grid: PlaneFragmentMatmulMicrokernelSettings,
         tile: [usize; 3],
-    ) -> Option<PlaneFragmentMicrokernel> {
+    ) -> Option<PlaneFragmentMatmulMicrokernel> {
         let step = Self::sum_step(item, tile);
         match self {
-            ScoreHolder::Window => PlaneFragmentMicrokernel::draining(hw, item, grid, step),
+            ScoreHolder::Window => PlaneFragmentMatmulMicrokernel::draining(hw, item, grid, step),
             ScoreHolder::Fragments => {
                 let kept = ProductStep {
                     rhs: step.lhs,
                     ..step
                 };
-                PlaneFragmentMicrokernel::keeping(hw, item, grid, kept)
+                PlaneFragmentMatmulMicrokernel::keeping(hw, item, grid, kept)
             }
         }
     }
@@ -90,14 +122,14 @@ impl ScoreHolder {
         self,
         hw: &Hardware,
         item: &MatmulWorkItem,
-        grid: PlaneFragmentMicrokernelSettings,
+        grid: PlaneFragmentMatmulMicrokernelSettings,
         tile: [usize; 3],
-    ) -> Option<PlaneFragmentMicrokernel> {
+    ) -> Option<PlaneFragmentMatmulMicrokernel> {
         let step = Self::sum_step(item, tile);
         match self {
             ScoreHolder::Window => None,
             ScoreHolder::Fragments => {
-                PlaneFragmentMicrokernel::keeping_held_lhs(hw, item, grid, step)
+                PlaneFragmentMatmulMicrokernel::keeping_held_lhs(hw, item, grid, step)
             }
         }
     }
@@ -113,46 +145,26 @@ impl ScoreHolder {
         }
     }
 
-    /// The plane of a product that reads the sum `kept` holds here as its `A`, `item` over the
-    /// plane's `tile`, against `rhs`, its `B` as the kernel opens the product's sum on it, its
-    /// settings `grid`: out of the window, cast to the operands' element; held in registers, runs of
-    /// `kept`'s cells as they lie ([`PlaneFragmentMicrokernel::kept_sum`]). Held cells name no
-    /// element, so the tile picks nothing for them against values a stage's fill decodes
-    /// ([`FragmentSource::Decoded`]).
-    #[cfg(feature = "attention-backward")]
-    pub(crate) fn reader_plane(
-        self,
-        hw: &Hardware,
-        kept: &PlaneFragmentMicrokernel,
-        item: &MatmulWorkItem,
-        rhs: FragmentSource,
-        grid: PlaneFragmentMicrokernelSettings,
-        tile: [usize; 3],
-    ) -> Option<PlaneFragmentMicrokernel> {
-        let step = self.reader_step(kept, item, rhs, tile);
-        PlaneFragmentMicrokernel::draining(hw, item, grid, step)
-    }
-
     /// [`reader_plane`](Self::reader_plane) for a product whose sum's rows are scaled between its
     /// stages, as the forward's output is by its online softmax
-    /// ([`PlaneFragmentMicrokernel::rescaling`]).
+    /// ([`PlaneFragmentMatmulMicrokernel::rescaling`]).
     pub(crate) fn rescaled_reader_plane(
         self,
         hw: &Hardware,
-        kept: &PlaneFragmentMicrokernel,
+        kept: &PlaneFragmentMatmulMicrokernel,
         item: &MatmulWorkItem,
         rhs: FragmentSource,
-        grid: PlaneFragmentMicrokernelSettings,
+        grid: PlaneFragmentMatmulMicrokernelSettings,
         tile: [usize; 3],
-    ) -> Option<PlaneFragmentMicrokernel> {
+    ) -> Option<PlaneFragmentMatmulMicrokernel> {
         let step = self.reader_step(kept, item, rhs, tile);
-        PlaneFragmentMicrokernel::rescaling(hw, item, grid, step)
+        PlaneFragmentMatmulMicrokernel::rescaling(hw, item, grid, step)
     }
 
     /// The step of a product reading the sum `kept` holds here as its `A`, against `rhs`.
     fn reader_step(
         self,
-        kept: &PlaneFragmentMicrokernel,
+        kept: &PlaneFragmentMatmulMicrokernel,
         item: &MatmulWorkItem,
         rhs: FragmentSource,
         tile: [usize; 3],

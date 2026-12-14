@@ -1,5 +1,6 @@
+use crate::reduce::accumulator::accumulate_read;
 use crate::reduce::read::RowsRead;
-use crate::reduce::{Accumulable, REDUCED, ReduceWorkItem, accumulate_read};
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -17,6 +18,7 @@ pub struct UnitStridedReduceMicrokernel {
 }
 
 impl UnitStridedReduceMicrokernel {
+    /// One unit's read of `item`'s rows, `stride` units reading each row in turns.
     pub fn new(item: ReduceWorkItem, stride: usize) -> Self {
         Self { item, stride }
     }
@@ -24,28 +26,35 @@ impl UnitStridedReduceMicrokernel {
 
 #[cube]
 impl UnitStridedReduceMicrokernel {
-    /// The lines of `input` from `first` on, a turn apart, accumulated from the identity, line `l` as
-    /// line `offset + l` of its row (`unit_strided_reduce_microkernel`).
+    /// The lines of `input` from `first` on, a turn apart, read by one unit, line `l` as line
+    /// `offset + l` of its row, a row of `values` values.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     /// - `first` is below the stride, the units that read the row together: one step past the full
     ///   ones then covers the rest.
+    /// - Past `values`, `input` reads the edge monoid's identity.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its carrier holds those lines accumulated from the identity, and its value count is
+    ///   `values`.
+    /// - It issues no barrier.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         input: &Tile,
         first: usize,
         offset: usize,
+        values: usize,
     ) -> RowsRead<C> {
         unit_strided_reduce_microkernel::<In, Acc, N, C>(
             input,
             first,
             offset,
-            comptime!(UnitStridedReduceMicrokernel {
-                item: self.item,
-                stride: self.stride
-            }),
+            values,
+            self.item,
+            self.stride,
         )
     }
 }
@@ -54,38 +63,30 @@ impl UnitStridedReduceMicrokernel {
 /// consecutive loads, and a unit then waits on each line before it asks for the next. `first`
 /// must be below `stride`, so that one step past the full ones covers the rest.
 #[cube]
-pub(crate) fn unit_strided_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn unit_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     first: usize,
     offset: usize,
-    #[comptime] microkernel: UnitStridedReduceMicrokernel,
+    values: usize,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] stride: usize,
 ) -> RowsRead<C> {
-    let item = microkernel.item;
-    let stride = microkernel.stride;
     let lines = input.flat::<In, N>();
     let count = lines.shape();
-    let load = input.vector_tile();
-    let row_lanes = comptime!(load.extent_along(REDUCED));
     let mut acc = C::identity(item.operation.monoid());
     let full_steps = count / stride;
     for step in 0..full_steps {
         let line = first + step * stride;
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, row_lanes, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(line), offset, line, values, item);
     }
 
     let last = first + full_steps * stride;
     if last < count {
-        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, row_lanes, item);
+        accumulate_read::<In, Acc, N, C>(&mut acc, lines.read(last), offset, last, values, item);
     }
     RowsRead::<C> {
         carrier: acc,
-        value_count: count * row_lanes,
-        row_lane_count: row_lanes,
+        value_count: values,
     }
 }
 

@@ -1,7 +1,5 @@
 mod base;
-mod microkernel;
-mod share;
+mod settings;
 
-pub use base::*;
-pub use microkernel::*;
-pub use share::*;
+pub use base::CubeKeyGradientMicrokernel;
+pub use settings::CubeKeyGradientMicrokernelSettings;

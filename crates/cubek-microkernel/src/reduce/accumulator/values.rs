@@ -16,8 +16,7 @@ impl<Acc: Numeric, N: Size> Accumulable<Acc, N> for Vector<Acc, N> {
     fn accumulate(
         acc: &mut Self,
         line: Vector<Acc, N>,
-        _line_index: usize,
-        #[comptime] _row_lanes: usize,
+        _indices: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
         *acc = monoid.combine::<Vector<Acc, N>>(*acc, line);
@@ -49,8 +48,7 @@ mod tests {
     #[cube(harness)]
     fn accumulated<N: Size>(acc: Vector<f32, N>, line: Vector<f32, N>) -> Vector<f32, N> {
         let mut acc = acc;
-        let row_lanes = N::value();
-        Vector::<f32, N>::accumulate(&mut acc, line, 0, row_lanes, Monoid::Sum);
+        Vector::<f32, N>::accumulate(&mut acc, line, Vector::<u32, N>::new(0), Monoid::Sum);
         acc
     }
 

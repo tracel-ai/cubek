@@ -302,11 +302,11 @@ mod tests {
             CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings,
         };
         use cubecl::tile::space::CubeOrder;
-        use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
+        use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 
         let (client, hw) = (client(), Hardware::from_client(&client()));
         let settings = CubeStagedTmaStoredMatmulRoutineSettings {
-            microkernel: CubeStagedMicrokernelSettings::DEFAULT,
+            microkernel: CubeStagedMatmulMicrokernelSettings::DEFAULT,
             filling_planes: 0,
             cube_order: CubeOrder::RowMajor,
         };

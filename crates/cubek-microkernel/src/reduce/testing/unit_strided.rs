@@ -1,6 +1,7 @@
+use crate::reduce::accumulator::row_value_count;
 use crate::reduce::read::UnitStridedReduceMicrokernel;
 use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher};
-use crate::reduce::write::{UnitLinesWriteMicrokernel, unit_lines_write_microkernel};
+use crate::reduce::write::UnitLinesWriteMicrokernel;
 use crate::reduce::{ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::ElemType;
 use cubecl::tile::{Levels, Partitioning, TileTensor};
@@ -9,12 +10,12 @@ use cubek_std::Hardware;
 
 /// Each unit reads its row's lines a stride apart into its carrier, which the lines' write writes.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitStridedMicrokernelLauncher {
+pub struct UnitStridedMicrokernelLauncher {
     stride: usize,
 }
 
 impl UnitStridedMicrokernelLauncher {
-    pub(crate) const fn new(stride: usize) -> Self {
+    pub const fn new(stride: usize) -> Self {
         Self { stride }
     }
 }
@@ -62,15 +63,18 @@ fn unit_strided_reduce_kernel<In: Numeric, Acc: Numeric, Out: Numeric, N: Size>(
         let mut row_out = o.at(&unit);
         let row = x.at(&unit);
         let first = 0usize;
+        let lines = row.flat::<In, N>().shape();
+        let values = row_value_count::<N>(lines, item);
         let read = microkernel
             .runtime()
-            .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first);
-        unit_lines_write_microkernel::<Out, Out, Acc, N, N, Vector<Acc, N>>(
-            read.carrier,
-            &mut row_out,
-            &ComptimeOption::new_None(),
-            read.value_count,
-            comptime!(UnitLinesWriteMicrokernel::new(item)),
-        );
+            .reduce::<In, Acc, N, Vector<Acc, N>>(&row, first, first, values);
+        comptime!(UnitLinesWriteMicrokernel::from_item(item))
+            .runtime()
+            .write::<Out, Out, Acc, N, N, Vector<Acc, N>>(
+                read.carrier,
+                &mut row_out,
+                &ComptimeOption::new_None(),
+                read.value_count,
+            );
     }
 }

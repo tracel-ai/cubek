@@ -1,7 +1,7 @@
 mod base;
-mod microkernel;
+mod settings;
 mod step_reads;
 
-pub use base::*;
-pub use microkernel::*;
-pub use step_reads::*;
+pub use base::PlaneShuffleAttentionMicrokernel;
+pub use settings::PlaneShuffleAttentionMicrokernelSettings;
+pub use step_reads::{PackedStepReads, StepReads, StepReadsExpand, StepWalk, TileStepReads};

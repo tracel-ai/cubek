@@ -9,12 +9,10 @@ use cubecl::tile::{
     Launcher, Partitioning, Space, StageStorage, Tile, TileSpec, TileTensor, TileTensorLaunch,
 };
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::matmul::cube::{
-    CubeStagedNeighbours, CubeStagedWalk, CubeStagedWindowPlacement,
-};
+use cubek_microkernel::matmul::cube::{CubeStagedNeighbours, CubeStagedWindowPlacement};
 use cubek_microkernel::matmul::hypercube::{
-    HypercubeStagedMicrokernel, HypercubeStagedMicrokernelSettings,
-    hypercube_staged_last_arrival_microkernel,
+    HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
+    HypercubeStagedMatmulResolved,
 };
 use cubek_microkernel::matmul::{MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -37,9 +35,9 @@ const BOXES: usize = 2;
 /// line.
 #[derive(Debug, Clone)]
 pub struct HypercubeStagedLaunch {
-    pub microkernel: HypercubeStagedMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
+    walk: HypercubeStagedMatmulResolved,
     storage: StageStorage,
     plane_width: u32,
     shape: [usize; 3],
@@ -54,7 +52,7 @@ impl HypercubeStagedLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &HypercubeStagedMicrokernelSettings,
+        settings: &HypercubeStagedMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
@@ -64,16 +62,16 @@ impl HypercubeStagedLaunch {
             });
         }
         let item = elements.work_item();
-        HypercubeStagedMicrokernel::admits(&item)?;
+        HypercubeStagedMatmulMicrokernel::admits(&item)?;
         // A stage the fill decodes binds its input as words, which this launch's plain bindings
         // do not: the first candidate staging its inputs as they lie, as the cube's launch takes.
-        let microkernel = HypercubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.cube.decoded().is_none())
+        let microkernel = HypercubeStagedMatmulMicrokernel::candidates(hw, &item, settings)
+            .find(|candidate| candidate.cube().decoded().is_none())
             .ok_or(Decline::Unserved {
                 why: "every hypercube staged candidate decodes its stages, which bind words",
             })?;
         let one_box = OneCube::new(
-            microkernel.cube.tiling().cubes(&[M, N]).build(),
+            microkernel.cube().statement().tiling.cubes(&[M, N]).build(),
             ComputeScope::Cube,
             steps,
         );
@@ -83,9 +81,9 @@ impl HypercubeStagedLaunch {
             windows: CubeStagedWindowPlacement::BesideStages,
             routine_bytes: size_of::<u32>(),
         };
-        let resolved = microkernel.cube.resolve(
+        let resolved = microkernel.resolve(
             hw,
-            &microkernel.cube.contracted(&item),
+            &microkernel.cube().contracted(&item),
             item.packings(),
             &one_box.cube_space(),
             neighbours,
@@ -95,11 +93,9 @@ impl HypercubeStagedLaunch {
                 why: "the cube's stages hold more shared memory than the device has",
             });
         }
-        let microkernel = HypercubeStagedMicrokernel {
-            cube: resolved.microkernel,
-        };
+        let microkernel = resolved.microkernel;
         let one_box = OneCube::new(
-            microkernel.cube.launch_tiling().cubes(&[M, N]).build(),
+            microkernel.cube().launch_tiling().cubes(&[M, N]).build(),
             ComputeScope::Cube,
             steps,
         );
@@ -115,16 +111,16 @@ impl HypercubeStagedLaunch {
         let partitioning = Partitioning::new(
             Space::new(&[(M, shape[0]), (N, shape[1]), (K, shape[2])]),
             microkernel
-                .cube
+                .cube()
                 .launch_tiling()
                 .cubes(&[M, N])
                 .shared_by(CUBES)
                 .build(),
         );
         Ok(Self {
-            microkernel,
             elements,
             widths: elements.widths(hw, lines, &vectorization),
+            walk: resolved.walk,
             storage: resolved.storage,
             plane_width: resolved.plane_width,
             shape,
@@ -213,7 +209,7 @@ impl HypercubeStagedLaunch {
                 slots,
                 arrivals.clone().into_arg().into_buffer_arg(),
                 launcher.partitioning_arg(),
-                self.microkernel.cube.walk(),
+                self.walk,
                 self.storage.clone(),
                 [self.elements.sum, self.elements.input],
             );
@@ -224,6 +220,15 @@ impl HypercubeStagedLaunch {
 
 /// Every cube walking its run of the box's stages, handing its sum on through the box's last
 /// arrival.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`.
+/// - `rhs`: float tile tensor bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning` at vector width `VO`, written once by each
+///   box's last arrival; must not alias `lhs`, `rhs` or `slots`.
+/// - `slots`: tile tensor of `EA` holding one part of each box for each cube sharing it.
+/// - `arrivals`: one zeroed counter for each box, which every cube sharing it adds one to.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -236,7 +241,7 @@ fn hypercube_staged_kernel<EA: Numeric, EL: Numeric, VO: Size>(
     slots: &mut TileTensor<'_>,
     arrivals: &[Atomic<u32>],
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: HypercubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL)] _elements: [ElemType; 2],
 ) {
@@ -249,13 +254,12 @@ fn hypercube_staged_kernel<EA: Numeric, EL: Numeric, VO: Size>(
         let tile = portion.region(i);
         let (from, steps) = portion.nth_steps(i);
         let merge: LastArrival<'_> = slots.last_arrival::<VO>(&partitioning, &portion, i, arrivals);
-        hypercube_staged_last_arrival_microkernel::<EA, Tile>(
+        walk.runtime().matmul::<EA, Tile>(
             tile.over(&stages).range(from, steps),
             &a.at(&tile),
             &b.at(&tile),
             merge,
             &c,
-            walk,
             storage.clone(),
         );
     }

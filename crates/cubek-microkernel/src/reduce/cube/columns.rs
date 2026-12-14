@@ -1,7 +1,8 @@
-use crate::reduce::cube::across_planes;
-use crate::reduce::read::{UnitWalkReduceMicrokernel, unit_walk_reduce_microkernel};
-use crate::reduce::write::{UnitGroupColumnWriteMicrokernel, unit_group_column_write_microkernel};
-use crate::reduce::{Accumulable, ReduceWorkItem, cube_columns, spreads_across};
+use super::strided::across_planes;
+use crate::reduce::columns::RowColumns;
+use crate::reduce::read::UnitWalkReduceMicrokernel;
+use crate::reduce::write::UnitGroupColumnWriteMicrokernel;
+use crate::reduce::{Accumulable, BATCH, REDUCED, ReduceWorkItem};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -27,21 +28,21 @@ pub struct CubeColumnsReduceMicrokernel {
 impl CubeColumnsReduceMicrokernel {
     /// # Assumptions
     ///
-    /// - `columns` is a power of two, at most `lanes`.
+    /// - `lanes` and `columns` are powers of two, `columns` at most `lanes`.
+    /// - `item`'s lines run across the reduced dimension, each lane its own row's.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// - Where `columns` do not spread over `lanes`: either is no power of two, or `columns`
+    ///   exceeds `lanes`.
+    /// - Where `item`'s lines run along the reduced dimension.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize, columns: usize) -> Self {
-        assert!(
-            spreads_across(lanes, columns),
-            "CubeColumnsReduceMicrokernel: {columns} columns of {lanes} lanes"
-        );
+        let row_columns = RowColumns::new(&item, lanes, columns);
         Self {
             item,
-            lanes,
+            lanes: row_columns.lane_count,
             planes,
-            columns,
+            columns: row_columns.column_count,
         }
     }
 
@@ -49,25 +50,39 @@ impl CubeColumnsReduceMicrokernel {
     /// [`PlaneColumnsReduceMicrokernel::levels`](crate::reduce::plane::PlaneColumnsReduceMicrokernel::levels)
     /// of each plane.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        cube_columns(owner, self.columns, self.lanes, self.planes)
+        RowColumns {
+            lane_count: self.lanes,
+            column_count: self.columns,
+        }
+        .cube_columns(owner, self.planes)
     }
 }
 
 #[cube]
 impl CubeColumnsReduceMicrokernel {
     /// As [`CubeStagedReduceMicrokernel::reduce`](crate::reduce::cube::CubeStagedReduceMicrokernel::reduce),
-    /// several lines of rows wide (`cube_columns_reduce_microkernel`).
+    /// several lines of rows wide.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - Its item's lines run across the reduced dimension, each lane its own row's.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to, and `cube` is a
+    ///   region of the levels [`levels`](CubeColumnsReduceMicrokernel::levels) states.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its barriers span the cube, every unit of which reaches them.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn reduce<
         In: Numeric,
         Acc: Numeric,
@@ -87,22 +102,19 @@ impl CubeColumnsReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(CubeColumnsReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes,
-                columns: self.columns
-            }),
+            self.item,
+            self.lanes,
+            self.planes,
+            self.columns,
         )
     }
 }
 
-/// A plane's part of a column meets across its lanes' low bits, as
-/// [`plane_columns_reduce_microkernel`](crate::reduce::plane::plane_columns_reduce_microkernel())'s
-/// does; its unit at the run's start stages the partial, and the planes' columns meet in shared memory
-/// ([`across_planes`](crate::reduce::cube::across_planes())).
+/// A plane's part of a column meets across its lanes' low bits, as the plane's columns do; its unit
+/// at the run's start stages the partial, and the planes' columns meet in shared memory
+/// ([`across_planes`]).
 #[cube]
-pub(crate) fn cube_columns_reduce_microkernel<
+fn cube_columns_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -114,38 +126,32 @@ pub(crate) fn cube_columns_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: CubeColumnsReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
+    #[comptime] columns: usize,
 ) {
-    let item = microkernel.item;
-    let columns = microkernel.columns;
-    let per_column = microkernel.lanes / columns;
-    let per_step = microkernel.lanes * microkernel.planes / columns;
-    let read = unit_walk_reduce_microkernel::<In, Acc, N, C>(
-        cube,
-        input,
-        comptime!(UnitWalkReduceMicrokernel::new(item, per_step, columns)),
-    );
+    let per_column = lanes / columns;
+    let per_step = lanes * planes / columns;
+    let read = comptime!(UnitWalkReduceMicrokernel::new(item, per_step, columns))
+        .runtime()
+        .reduce::<In, Acc, N, C>(cube, input);
     let column = comptime!(UnitShare::Group {
         unit_bits: per_column - 1
     });
     let plane = C::across(read.carrier, column, item.operation.monoid());
-    let lane = UNIT_POS_PLANE as usize;
-    let total = across_planes::<Acc, N, C>(
-        plane,
-        lane / per_column,
-        lane.is_multiple_of(per_column),
-        columns,
-        microkernel.planes,
-        item,
-    );
-    unit_group_column_write_microkernel::<Out, Idx, Acc, N, C>(
-        cube,
-        total,
-        out,
-        indices,
-        read.value_count,
-        comptime!(UnitGroupColumnWriteMicrokernel::new(item)),
-    );
+    // The unit's column and its place in it, as the units level states them.
+    let mut unit_column = 0usize;
+    let mut heads_its_column = false;
+    for unit in cube.walk().region(0).leaves() {
+        unit_column = unit.coord(BATCH);
+        heads_its_column = unit.coord(REDUCED) == 0;
+    }
+    let total =
+        across_planes::<Acc, N, C>(plane, unit_column, heads_its_column, columns, planes, item);
+    comptime!(UnitGroupColumnWriteMicrokernel::from_item(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(cube, total, out, indices, read.value_count);
 }
 
 #[cfg(test)]
@@ -160,11 +166,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "64 columns of 32 lanes")]
     fn more_columns_than_lanes_panic() {
+        let across = ReduceWorkItem {
+            lines_along: BATCH,
+            ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+        };
+        CubeColumnsReduceMicrokernel::new(across, LANE_COUNT, PLANE_COUNT, 2 * LANE_COUNT);
+    }
+
+    #[test]
+    #[should_panic(expected = "lines along the reduced dimension")]
+    fn lines_along_the_row_panic() {
         CubeColumnsReduceMicrokernel::new(
             ReduceWorkItem::along_f32(ReduceOperation::Sum),
             LANE_COUNT,
             PLANE_COUNT,
-            2 * LANE_COUNT,
+            2,
         );
     }
 

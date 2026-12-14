@@ -1,7 +1,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, Semiring, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, unit_registers_microkernel};
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 
 /// Every plane of the launch, each of its units running its block, walked within the rhs: a
 /// batch whose entry of a table names no slab holds nothing, so its units take no step and write
@@ -21,7 +21,7 @@ pub fn unit_registers_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destin
     rhs: &TileTensor<'_>,
     out: &mut O::Arg<E>,
     partitioning: Partitioning,
-    #[comptime] microkernel: UnitRegistersMicrokernel,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
@@ -41,7 +41,7 @@ pub fn unit_registers_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destin
 
             sum.zero();
             for step in unit.walk_within(&b) {
-                unit_registers_microkernel(&step, &sum, &a, &b);
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
             }
 
             sum.consumed_by::<O::Served<E>>(&dest, &unit);

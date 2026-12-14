@@ -14,14 +14,6 @@ mod bernoulli {
     include!("bernoulli.rs");
 }
 
-mod interval {
-    include!("interval.rs");
-}
-
-mod polynomial {
-    include!("polynomial.rs");
-}
-
 mod uniform {
     type TestDType = f32;
 

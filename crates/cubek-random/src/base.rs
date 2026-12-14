@@ -20,14 +20,14 @@ pub fn next_seed() -> u64 {
     SEED.lock().get_or_insert_with(get_seeded_rng).random()
 }
 
-/// `output` filled with draws of `distribution` off `seed`, by the kernel `strategy` picks.
+/// `output` filled with draws of `D` at `args` off `seed`, by the kernel `strategy` picks.
 ///
 /// # Errors
 ///
 /// Why the kernel `strategy` names cannot run on this device.
 pub(crate) fn random<D: Distribution>(
     client: &Client,
-    distribution: D,
+    args: <D::Args as LaunchArg>::RuntimeArg,
     output: TensorBinding,
     element: ElemType,
     strategy: RandomStrategy,
@@ -39,11 +39,11 @@ pub(crate) fn random<D: Distribution>(
     }
     let seeds: [u32; 4] = StdRng::seed_from_u64(seed).random();
     let hw = Hardware::from_client(client);
-    let tensor = RandomTensor::new(client, output, element, D::LINES_PER_DRAW);
-    select(strategy, &hw).launch(
+    let tensor = RandomTensor::<D>::new(client, output, element);
+    select(strategy, &hw).launch::<D>(
         &hw,
         &tensor,
-        distribution,
+        args,
         SeedsLaunch::new(seeds[0], seeds[1], seeds[2], seeds[3]),
     )
 }
@@ -58,6 +58,8 @@ mod tests {
         assert_normal_respects_68_95_99_rule, assert_wald_wolfowitz_runs_test,
         random_bernoulli_with_strategy, random_normal_with_strategy, random_uniform_with_strategy,
     };
+    use cubek_microkernel::random::Uniform;
+    use cubek_std::UnitDispatch;
     use cubek_std::routine::Routine;
 
     #[test]
@@ -82,9 +84,9 @@ mod tests {
     fn the_selector_takes_runs_of_their_own_on_a_cpu() {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         let selected = select(RandomStrategy::Selected, &hw);
-        match hw.properties.hardware.num_cpu_cores {
-            Some(_) => assert!(matches!(selected, RandomKernel::Unit(_))),
-            None => assert!(matches!(selected, RandomKernel::Plane(_))),
+        match hw.unit_dispatch() {
+            UnitDispatch::Sweeping { .. } => assert!(matches!(selected, RandomKernel::Unit(_))),
+            UnitDispatch::Spread => assert!(matches!(selected, RandomKernel::Plane(_))),
         }
     }
 
@@ -154,11 +156,10 @@ mod tests {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
         let shape = vec![100_003];
-        let tensor = RandomTensor::new(
+        let tensor = RandomTensor::<Uniform>::new(
             &client,
             TensorHandle::empty(&client, shape.clone(), f32::elem_type_native()).binding(),
             f32::elem_type_native(),
-            1,
         );
         let (plane, _) = PlaneRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();
         let (unit, _) = UnitRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();

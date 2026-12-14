@@ -4,4 +4,6 @@
 pub mod cube;
 pub mod hypercube;
 pub mod plane;
+mod share;
+mod sums;
 pub mod unit;

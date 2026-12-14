@@ -1,7 +1,7 @@
-use crate::reduce::cube::{CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings};
+use crate::reduce::cube::{CubeStagedReduceMicrokernelSettings, CubeStridedReduceMicrokernel};
 use crate::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, LineDirection, MicrokernelLauncher, bound,
+    ComponentLaunch, LaunchedRows, LineDirection, MicrokernelLauncher, bound, cube_lanes,
 };
 use crate::reduce::{BATCH, REDUCED, ReduceCarrierFamily, ReduceWorkItem, SLOTS};
 use cubecl::ir::{ElemType, UIntKind};
@@ -21,13 +21,13 @@ const PARTIAL_LINES: Dimension = Dimension(4);
 /// `parts` cubes of `planes` planes, each reducing its part of the row, the last to finish merging
 /// the parts.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HypercubeLastArrivalMicrokernelLauncher {
+pub struct HypercubeLastArrivalMicrokernelLauncher {
     planes: usize,
     parts: usize,
 }
 
 impl HypercubeLastArrivalMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize, parts: usize) -> Self {
+    pub const fn new(planes: usize, parts: usize) -> Self {
         Self { planes, parts }
     }
 }
@@ -56,10 +56,9 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn plane_width(&self, hw: &Hardware, item: &ReduceWorkItem) -> Result<usize, Decline> {
         let settings = CubeStagedReduceMicrokernelSettings {
             plane_count: self.planes,
-            lane_slot_count: LANE_SLOT_COUNT,
         };
-        HypercubeLastArrivalReduceMicrokernel::best(hw, item, &settings)
-            .map(|hypercube| hypercube.part().lanes())
+        HypercubeLastArrivalReduceMicrokernel::best(hw, item, &settings)?;
+        cube_lanes(hw, item, self.planes)
     }
 
     fn launch_plane_width(&self, _hw: &Hardware, rows: &LaunchedRows) -> usize {
@@ -69,7 +68,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn space(&self, rows: &LaunchedRows) -> Space {
         Space::new(&[
             (BATCH, rows.row_count),
-            (REDUCED, rows.value_count / self.parts),
+            (REDUCED, rows.value_count.div_ceil(self.parts)),
             (SLOTS, rows.cells()),
             (PARTS, self.parts),
             (PARTIAL_LINES, self.partial_lines(rows)),
@@ -86,7 +85,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {
         Levels::leaf(&[
             (BATCH, rows.owned()),
-            (REDUCED, rows.value_count / self.parts),
+            (REDUCED, rows.value_count.div_ceil(self.parts)),
             (SLOTS, rows.cells()),
             (PARTS, 1),
             (PARTIAL_LINES, self.partial_lines(rows)),
@@ -111,14 +110,9 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
             )
         };
         let arrivals = TensorHandle::zeros(launch.client, [rows.row_count], counter);
-        let part_lines = rows.value_count / self.parts / rows.row_lanes();
+        let part_lines = rows.value_count.div_ceil(self.parts) / rows.row_lanes();
         let indexed = rows.item.operation.carrier().carries_indices();
-        let part = CubeStagedReduceMicrokernel::new(
-            rows.item,
-            rows.plane_lane_count,
-            self.planes,
-            LANE_SLOT_COUNT,
-        );
+        let part = CubeStridedReduceMicrokernel::new(rows.item, rows.plane_lane_count, self.planes);
         // SAFETY: every operand but the counters is bound through the launcher at the problem's
         // own extents, and the kernel indexes no buffer but through its tiles and the counters,
         // one a row, each owner's at its first row.
@@ -138,7 +132,7 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
                 self.parts,
                 part_lines,
                 rows.value_count,
-                HypercubeLastArrivalReduceMicrokernel::new(part),
+                HypercubeLastArrivalReduceMicrokernel::from_part(part),
                 elements,
             )
         }
@@ -148,11 +142,15 @@ impl MicrokernelLauncher for HypercubeLastArrivalMicrokernelLauncher {
 /// Every row's part, reduced by its cube; the row's last cube merges the parts.
 ///
 /// Its operands' leaves:
-/// - `input`: the rows, each split into `parts` equal parts.
+/// - `input`: the rows, each split into `parts` equal parts, the last filled past the row's end
+///   with the identity.
 /// - `out`: the hypercube last arrival's cells, one a row (`k` for a top-k).
 /// - `partials`: every part's carrier of every row, in the accumulator's element.
 /// - `partial_indices`: the index of every value `partials` keeps, in `u32`, where it keeps any.
 /// - `arrivals`: one `u32` counter a row, at zero.
+/// - `parts`: one scalar, the parts a row splits into, a cube each.
+/// - `part_lines`: one scalar, the lines of a part.
+/// - `values`: one scalar, the values a row holds.
 #[cube(launch_unchecked)]
 fn hypercube_reduce_kernel<
     In: Numeric,
@@ -168,9 +166,9 @@ fn hypercube_reduce_kernel<
     partial_indices: ComptimeOption<&mut TileTensor<'static>>,
     arrivals: &[Atomic<u32>],
     partitioning: Partitioning,
-    #[comptime] parts: usize,
-    #[comptime] part_lines: usize,
-    #[comptime] values: usize,
+    parts: usize,
+    part_lines: usize,
+    values: usize,
     #[comptime] microkernel: HypercubeLastArrivalReduceMicrokernel,
     #[define(In, Acc, Out)] _elements: [ElemType; 3],
 ) {
