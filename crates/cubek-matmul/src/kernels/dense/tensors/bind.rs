@@ -154,8 +154,7 @@ impl MatmulBinder {
                 .vectorize(blueprint.widths.out)
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)?,
-            arrivals: ArrivalCounters::new(workspace.arrivals.clone(), counters)
-                .into_zeroed_arg(tensors.client()),
+            arrivals: ArrivalCounters::new(workspace.arrivals.clone(), counters),
         })
     }
 

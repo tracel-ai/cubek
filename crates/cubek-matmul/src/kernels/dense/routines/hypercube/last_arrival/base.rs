@@ -619,6 +619,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
     ) {
         let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
         let merge = extras.merge;
+        let arrivals = merge.arrivals.into_zeroed_arg(tensors.client());
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.
         let elements = blueprint
@@ -643,7 +644,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
                 rhs,
                 O::arg(binding.out),
                 merge.slots.arg(),
-                merge.arrivals,
+                arrivals,
                 binding.launcher.partitioning_arg(),
                 blueprint.shared_memory.walk,
                 blueprint.shared_memory.storage,
