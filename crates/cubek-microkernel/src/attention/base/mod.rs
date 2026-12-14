@@ -12,4 +12,8 @@ pub use operand::{AttentionOperand, AttentionOperands, CacheLines, CacheOrder};
 pub use staging_count::AttentionStagingCount;
 pub use visibility::{AttentionVisibility, QueryPlacement};
 pub use visible_keys::{StepBias, VisibleKeys};
-pub use work_item::{AttentionCacheKind, AttentionRead, AttentionReading, AttentionWorkItem};
+#[cfg(feature = "testing")]
+pub use work_item::AttentionRead;
+#[cfg(not(feature = "testing"))]
+pub(crate) use work_item::AttentionRead;
+pub use work_item::{AttentionCacheKind, AttentionReading, AttentionWorkItem};

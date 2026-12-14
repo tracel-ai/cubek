@@ -300,9 +300,6 @@ impl AttentionTensors {
     /// stage it.
     pub const VERIFIED_CACHE: [ElemType; 1] = [ElemType::Float(FloatKind::E4M3)];
 
-    /// The element of every count the kernels read: a length, a page, an end.
-    const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
-
     /// The same attention, its launches keeping their partials, counters and converted query in
     /// `workspace` ([`AttentionWorkspace`]): a launch that keeps any declines where none is
     /// attached, or where this one is too small.
@@ -442,6 +439,9 @@ impl AttentionTensors {
 }
 
 impl AttentionTensors {
+    /// The element of every count the kernels read: a length, a page, an end.
+    pub(crate) const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
+
     /// Nothing, where the keys and values are a float cache.
     ///
     /// # Errors

@@ -148,7 +148,7 @@ impl PackedTileRoute {
     ///
     /// # Assumptions
     ///
-    /// - `query_ends` is `ComptimeOption::Some` (enforced by `dispatch` before launch).
+    /// - `query_ends` is `ComptimeOption::Some` (enforced by `bind` before launch).
     /// - `q_block_size >= 1`.
     /// - `max_q_blocks` equals [`PackedQueryGrid::max_q_blocks`]`(longest, queries, q_block_size)`.
     #[allow(

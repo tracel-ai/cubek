@@ -289,36 +289,27 @@ impl AttentionExecutor {
         )
     }
 
-    /// The launches `settings` prepare for the problem `key` describes, each problem prepared once
-    /// by `preparer`: `None` where they do not serve it.
+    /// The launches `settings` prepare for the problem `key` describes, paired with that problem,
+    /// each problem prepared once by `preparer`: `None` where they do not serve it.
     ///
     /// # Errors
     ///
     /// The [`Decline::Broken`] of a preparation.
-    pub fn prepare_candidate(
+    pub fn prepare_keyed(
         hw: &Hardware,
         settings: &AttentionRoutineSettings,
         preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
-    ) -> Result<Option<AttentionPrepared>, Decline> {
-        let prepared = Self::keyed(hw, settings, preparer, key)?;
-        Ok(prepared.map(|(_, prepared)| prepared))
+    ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
+        Self::keyed(hw, settings, preparer, key)
     }
 
-    /// What the launches `settings` prepare for the problem `key` describes are estimated to
-    /// cost, `None` where they do not serve it.
-    ///
-    /// # Errors
-    ///
-    /// The [`Decline::Broken`] of a preparation.
-    pub fn estimate(
-        hw: &Hardware,
-        settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
-        key: &AttentionKey,
-    ) -> Result<Option<AttentionEstimate>, Decline> {
-        let prepared = Self::keyed(hw, settings, preparer, key)?;
-        Ok(prepared.map(|(problem, prepared)| Self::estimated(&problem, &prepared)))
+    /// What `prepared`'s launches for `problem` are estimated to cost.
+    pub fn estimate_prepared(
+        problem: &AttentionRoutineProblem,
+        prepared: &AttentionPrepared,
+    ) -> AttentionEstimate {
+        Self::estimated(problem, prepared)
     }
 
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a

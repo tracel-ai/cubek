@@ -327,9 +327,6 @@ impl CubeShuffleMatmulMicrokernel {
         why: "the cube shuffle sums a float rhs in cols only: a row rhs's vectors along `N` do not drain into the shared accumulator's one-element cells",
     };
 
-    /// What a cube of tensor-core planes declines.
-    pub(crate) const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
-
     /// This microkernel with its planes meeting as `meet` says: a routine whose cubes reuse their
     /// accumulator box after box meets in slots, which open afresh each box.
     pub fn with_meet(self, meet: CubeMeet) -> Self {
@@ -394,6 +391,9 @@ impl CubeShuffleMatmulMicrokernel {
 }
 
 impl CubeShuffleMatmulMicrokernel {
+    /// What a cube of tensor-core planes declines.
+    pub(crate) const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
+
     /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
     pub(crate) fn split(&self) -> Dimension {
         self.plane.split()
@@ -747,8 +747,8 @@ impl core::fmt::Display for CubeShuffleMatmulMicrokernel {
 
 impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
     /// Its tiling is the levels inside one cube's run, which a routine states the cubes around:
-    /// its planes' steps through all of `K`, split between the planes along
-    /// [`split`](Self::split). Software planes take the steps in turns, plane `p` the steps `p`,
+    /// its planes' steps through all of `K`, split between the planes along `K`.
+    /// Software planes take the steps in turns, plane `p` the steps `p`,
     /// `p + P`, `p + 2P`…, so the cube reads `P` neighbouring steps at once, one run of memory
     /// where the rhs lays its steps of `K` one after another, and the planes need not divide them.
     /// Tensor-core planes take each a contiguous run: they split `K` in windows sized for one.

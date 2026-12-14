@@ -23,6 +23,12 @@ pub enum HypercubeMerge {
 /// another within a launch: the last cube of a box reads what the others stored.
 pub const HYPERCUBE_CUBES_UNMET: Decline = HypercubeSplitKeysMergeMicrokernel::CUBES_UNMET;
 
+/// What a split-keys hypercube routine declines when asked to place one cube on a box: a single
+/// cube walking a box's keys is a cube routine's job.
+pub const HYPERCUBE_ONE_CUBE: Decline = Decline::Unserved {
+    why: "splitting a box's keys across cubes takes at least two cubes along the keys",
+};
+
 impl HypercubeMerge {
     /// Whether `hw` can merge this way.
     ///

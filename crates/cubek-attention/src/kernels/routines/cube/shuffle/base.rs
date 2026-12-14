@@ -3,7 +3,7 @@ use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, Packed
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
-    QueryOrder,
+    EmptyAttentionWorkspaceView, QueryOrder,
 };
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::AttentionOperand;
@@ -151,7 +151,7 @@ impl Routine for CubeShuffleAttentionRoutine {
 }
 
 impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttentionRoutine {
-    type Kept = ();
+    type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(
         _problem: &AttentionRoutineProblem,

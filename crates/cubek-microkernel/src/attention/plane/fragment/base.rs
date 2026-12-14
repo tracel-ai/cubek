@@ -149,11 +149,13 @@ impl PlaneFragmentAttentionMicrokernel {
     /// Where the plane keeps the score: its settings', which the tile picked its instructions for.
     /// Kept in fragments, the score is the value's `A`, read in runs of its cells; windows
     /// decouple the two products.
+    #[cfg(feature = "testing")]
     pub fn score_holder(&self) -> ScoreHolder {
         self.score_holder
     }
 
     /// The edge a fragment of the output spans along the value dim, which a drain writes at once.
+    #[cfg(feature = "testing")]
     pub fn out_edge(&self) -> usize {
         self.value.leaf_extent(MatmulDim::N)
     }
@@ -170,6 +172,7 @@ impl PlaneFragmentAttentionMicrokernel {
 
     /// The elements its query and keys reach the score's instruction in and its values the
     /// value's.
+    #[cfg(feature = "testing")]
     pub fn read(&self) -> AttentionRead {
         self.read
     }
@@ -220,7 +223,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         let settings = *settings;
-        item.readings()
+        item.readings_iter()
             .flat_map(move |read| Self::reading(hw, item, read, settings))
     }
 
@@ -325,6 +328,21 @@ impl PlaneFragmentAttentionMicrokernel {
 }
 
 impl PlaneFragmentAttentionMicrokernel {
+    /// Where the plane keeps the score, for internal walkers and plans.
+    pub(crate) fn score_holder_kind(&self) -> ScoreHolder {
+        self.score_holder
+    }
+
+    /// The edge a fragment of the output spans along the value dim, for internal plans.
+    pub(crate) fn out_edge_len(&self) -> usize {
+        self.value.leaf_extent(MatmulDim::N)
+    }
+
+    /// The elements its query, keys and values reach their instructions in, for internal walkers.
+    pub(crate) fn read_elements(&self) -> AttentionRead {
+        self.read
+    }
+
     /// The score's own levels where the plane reads it through its windows, which its accumulator
     /// is placed in: the walker's level of planes, `planes` its counts, and below it the plane's
     /// score, its queries by the stage's keys by the whole head dim, which the tile cuts and walks.
@@ -366,7 +384,7 @@ impl PlaneFragmentAttentionMicrokernel {
     /// Where it keeps the score in its fragments, each unit holding the state of its own rows:
     /// the routine keeps the score in windows instead ([`ScoreHolder::Window`]).
     pub(crate) fn merges_rows(&self) -> Result<(), Decline> {
-        match self.score_holder() {
+        match self.score_holder {
             ScoreHolder::Window => Ok(()),
             ScoreHolder::Fragments => Err(ROW_STATE_HELD_BY_UNIT),
         }
@@ -592,7 +610,7 @@ impl PlaneFragmentAttentionPlan<'_> {
 
         vectorization.require(VectorRequirement::Access {
             operand: AttentionOperand::Out,
-            elements: self.plane.out_edge(),
+            elements: self.plane.out_edge_len(),
         });
 
         // The value's sum drains in the lines the tile writes it in, along the output's rows.
@@ -674,7 +692,7 @@ impl PlaneFragmentAttentionPlan<'_> {
 
     /// [`PlaneFragmentAttentionMicrokernel::reads_keys_in_runs`].
     fn reads_keys_in_runs(&self) -> bool {
-        match self.plane.score_holder() {
+        match self.plane.score_holder_kind() {
             ScoreHolder::Fragments => {
                 self.plane.value.leaf_extent(MatmulDim::K) < self.plane.seq_kv()
             }
@@ -684,7 +702,7 @@ impl PlaneFragmentAttentionPlan<'_> {
 
     /// [`PlaneFragmentAttentionMicrokernel::window_bytes`].
     fn window_bytes(&self, item: &AttentionWorkItem) -> usize {
-        if self.plane.score_holder() == ScoreHolder::Fragments {
+        if self.plane.score_holder_kind() == ScoreHolder::Fragments {
             return 0;
         }
 
@@ -719,7 +737,7 @@ impl PlaneFragmentAttentionPlan<'_> {
             (
                 DV,
                 block_edge(
-                    self.plane.out_edge(),
+                    self.plane.out_edge_len(),
                     self.plane.value.tile_extent(DV),
                     self.plane.read.value,
                 ),

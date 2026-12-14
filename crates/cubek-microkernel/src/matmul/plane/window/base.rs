@@ -1,4 +1,4 @@
-use crate::matmul::plane::plane_window_microkernel;
+use super::microkernel::plane_window_microkernel;
 use cubecl::tile::{Region, SoftwareMatmul, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube};
 

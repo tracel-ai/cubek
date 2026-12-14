@@ -1,7 +1,8 @@
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionPartitioning,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors, AttentionWorkspaceView,
-    HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout, QueryOrder,
+    HYPERCUBE_ONE_CUBE, HypercubeMerge, HypercubeShuffleMerge, PACKED_QUERIES_UNREAD, QueryLayout,
+    QueryOrder,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -34,14 +35,6 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HypercubeShuffleAttentionRoutine<M> {
     merge: PhantomData<M>,
-}
-
-/// Where a hypercube shuffle's partials meet: what its two routines differ in, each owning the
-/// kernel it launches.
-pub trait HypercubeShuffleMerge: core::fmt::Debug + Copy + Eq + core::hash::Hash {
-    const MERGE: HypercubeMerge;
-    /// What a launch merging this way keeps in the workspace.
-    type Kept: AttentionWorkspaceView<Shape = AttentionSlotsShape>;
 }
 
 /// What a hypercube shuffle's kernel takes alike whether it reads its keys and values as tiles or
@@ -269,6 +262,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
+        if settings.cubes_along_keys.get() < 2 {
+            return Err(HYPERCUBE_ONE_CUBE);
+        }
         M::MERGE.admits(hw)?;
         let item = problem.work_item();
         let microkernel =
@@ -289,7 +285,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
             AttentionBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
-        problem.admit_workspace(M::Kept::bytes(problem, Self::slots(problem, &blueprint)))?;
+        problem.admit_workspace(M::Kept::bytes(problem, Self::slots(&blueprint)))?;
         Ok((blueprint, grid))
     }
 }
@@ -307,15 +303,12 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
         )
     }
 
-    /// What a launch of `blueprint` keeps in the workspace for `problem` is counted from: a slot
-    /// for each cube sharing a box, for every query, and the boxes of the cube's queries, which
-    /// the last arrival counts its cubes in at.
-    pub fn slots(
-        problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> AttentionSlotsShape {
+    /// What a launch of `blueprint` keeps in the workspace is counted from: a slot for each cube
+    /// sharing a box, for every query, and the boxes of the cube's queries, which the last arrival
+    /// counts its cubes in at.
+    pub fn slots(blueprint: &HypercubeShuffleAttentionRoutineBlueprint) -> AttentionSlotsShape {
         AttentionSlotsShape {
-            split_count: Self::slots_shape(problem, blueprint).plane().splits(),
+            split_count: blueprint.partitioning.cubes_along_keys().get(),
             box_query_count: blueprint.microkernel.cube().seq_q(),
         }
     }
@@ -649,5 +642,29 @@ mod tests {
         );
 
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// Splitting a box's keys across cubes requires at least two cubes along the keys.
+    #[test]
+    fn one_cube_along_keys_declines() {
+        let settings = HypercubeShuffleAttentionRoutineSettings {
+            cubes_along_keys: NonZeroUsize::MIN,
+            ..HypercubeShuffleAttentionRoutineSettings::DEFAULT
+        };
+        let [decode, _] = problems();
+
+        let last_arrival = HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &decode,
+            &settings,
+        );
+        let partial = HypercubeShufflePartialAttentionRoutine::prepare(
+            &devices::m2_pro(),
+            &decode,
+            &settings,
+        );
+
+        assert_eq!(last_arrival.err(), Some(HYPERCUBE_ONE_CUBE));
+        assert_eq!(partial.err(), Some(HYPERCUBE_ONE_CUBE));
     }
 }

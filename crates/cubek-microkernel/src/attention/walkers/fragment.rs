@@ -233,7 +233,7 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         value: &Tile,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
     ) -> Tile {
-        let scratch = comptime!(match microkernel.score_holder() {
+        let scratch = comptime!(match microkernel.score_holder_kind() {
             ScoreHolder::Window => microkernel.scratch(),
             ScoreHolder::Fragments => Scratch::None,
         });
@@ -273,13 +273,13 @@ impl StageScore {
         query: &Tile,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
     ) -> StageScore {
-        match microkernel.score_holder() {
+        match microkernel.score_holder_kind() {
             ScoreHolder::Window => StageScore::new_Window(
                 Tile::scratch::<EA>(walk, comptime!(vec![G, Q, S]), StageStorage::STRIDED),
                 Tile::scratch::<E>(walk, comptime!(vec![G, Q, S]), StageStorage::STRIDED),
             ),
             ScoreHolder::Fragments => {
-                let define!(Score) = microkernel.read().score;
+                let define!(Score) = microkernel.read_elements().score;
                 StageScore::new_Fragments(match microkernel.query_holder() {
                     QueryHolder::Stage => {
                         Tile::stage_accumulator::<EA>(walk, comptime!(vec![G, Q, S]), query)
@@ -328,7 +328,7 @@ impl StageScore {
         query: &Tile,
         #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
     ) -> Tile {
-        let define!(Score) = microkernel.read().score;
+        let define!(Score) = microkernel.read_elements().score;
         match self {
             StageScore::Fragments(logits) => query.held_for::<Score>(logits),
             StageScore::Window(_, _) => {

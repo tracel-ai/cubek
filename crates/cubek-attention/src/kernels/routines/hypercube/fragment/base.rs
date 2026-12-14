@@ -2,9 +2,10 @@ use super::kernel::hypercube_fragment_partial_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
-    AttentionSlotsShape, AttentionWorkspaceArgs, AttentionWorkspaceView, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
-    QueryLayout, QueryOrder,
+    AttentionSlotsShape, AttentionWorkspaceArgs, AttentionWorkspaceView, HYPERCUBE_ONE_CUBE,
+    HypercubeMerge, PACKED_QUERIES_UNREAD, PartialAttentionRoutine,
+    PartialSlotsAttentionWorkspaceView, PlaneSplitKeysMergeAttentionProblem, QueryLayout,
+    QueryOrder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
@@ -62,7 +63,7 @@ pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
 
 /// The width its planes store their slots' lines at: one element, as the windows their sums
 /// drain through serve them.
-const SLOT_WIDTH: usize = 1;
+const SLOT_WIDTH_SCALARS: usize = 1;
 
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
@@ -135,6 +136,9 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
+        if settings.cubes_along_keys.get() < 2 {
+            return Err(HYPERCUBE_ONE_CUBE);
+        }
         let item = problem.work_item();
         let microkernel =
             HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
@@ -161,7 +165,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             vectorization,
             storage,
         );
-        problem.admit_workspace(AttentionPartialSlots::bytes(
+        problem.admit_workspace(PartialSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
         ))?;
@@ -184,14 +188,14 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     }
 
     fn slot_width(_blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
-        SLOT_WIDTH
+        SLOT_WIDTH_SCALARS
     }
 }
 
 impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
-    type Kept = AttentionPartialSlots;
+    type Kept = PartialSlotsAttentionWorkspaceView;
 
     /// A slot for each cube sharing a box, for every query.
     fn kept_shape(
@@ -400,5 +404,23 @@ mod tests {
             HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &qwen(16, 1000), &settings);
 
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// Splitting a box's keys across cubes requires at least two cubes along the keys.
+    #[test]
+    fn one_cube_along_keys_declines() {
+        let hw = offering(devices::h100(), 16);
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings {
+            cubes_along_keys: NonZeroUsize::MIN,
+            ..HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT
+        };
+
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(
+            &hw,
+            &qwen(16, 1000).unbounded(),
+            &settings,
+        );
+
+        assert_eq!(declined.err(), Some(HYPERCUBE_ONE_CUBE));
     }
 }

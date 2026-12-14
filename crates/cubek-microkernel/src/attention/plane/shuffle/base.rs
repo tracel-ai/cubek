@@ -104,14 +104,16 @@ impl PlaneShuffleAttentionMicrokernel {
 }
 
 impl PlaneShuffleAttentionMicrokernel {
-    /// The most rows a plane holds: each row's query and output lines sit in every unit's
-    /// registers, so past this many the registers, not the keys, bound the kernel.
-    pub const MAX_ROWS: usize = 8;
-
     /// Units the plane holds: its teams, each of its units per key.
     pub fn units(&self) -> usize {
         self.teams * self.units_per_key
     }
+}
+
+impl PlaneShuffleAttentionMicrokernel {
+    /// The most rows a plane holds: each row's query and output lines sit in every unit's
+    /// registers, so past this many the registers, not the keys, bound the kernel.
+    pub(crate) const MAX_ROWS: usize = 8;
 }
 
 /// Its settings.
@@ -154,7 +156,7 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
 
     /// The one its settings size, where the device commits to a plane width that the units per
     /// key divide, its teams summing their partials across exactly that many lanes, and its rows
-    /// are at most [`MAX_ROWS`](Self::MAX_ROWS). The width is a power of two, and so the units
+    /// are at most 8. The width is a power of two, and so the units
     /// per key that divide it: a team is the lanes a mask of the low bits groups.
     fn candidates(
         hw: &Hardware,

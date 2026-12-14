@@ -60,7 +60,12 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn prepare(&self, key: &AttentionKey) -> Result<Option<AttentionPrepared>, Decline> {
-        AttentionExecutor::prepare_candidate(&self.hw, &self.settings, &self.preparer, key)
+        let Some((_, prepared)) =
+            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(prepared))
     }
 
     /// What the launches this candidate prepares for the problem `key` describes are estimated to
@@ -70,7 +75,14 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn estimate(&self, key: &AttentionKey) -> Result<Option<AttentionEstimate>, Decline> {
-        AttentionExecutor::estimate(&self.hw, &self.settings, &self.preparer, key)
+        let Some((problem, prepared)) =
+            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AttentionExecutor::estimate_prepared(
+            &problem, &prepared,
+        )))
     }
 
     /// The workspace this candidate's launches keep on `tensors`, as prepared on a workspace of

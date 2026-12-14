@@ -87,10 +87,8 @@ impl AttentionWorkspaceBytes {
         match (self == Self::ZERO, capacity) {
             (true, _) => Ok(()),
             (false, None) => Err(ATTENTION_WORKSPACE_ABSENT),
-            (false, Some(capacity)) => match capacity.fits(self) {
-                true => Ok(()),
-                false => Err(ATTENTION_WORKSPACE_SHORT),
-            },
+            (false, Some(capacity)) if capacity.fits(self) => Ok(()),
+            (false, Some(_)) => Err(ATTENTION_WORKSPACE_SHORT),
         }
     }
 }
@@ -123,9 +121,13 @@ pub struct AttentionWorkspace {
 impl AttentionWorkspace {
     /// A workspace on `client` holding at least `bytes` in every buffer, its arrivals zeroed.
     ///
+    /// # Assumptions
+    ///
+    /// Every byte count in `bytes` fits in `usize`.
+    ///
     /// # Panics
     ///
-    /// Where a count of `bytes` exceeds what the host addresses.
+    /// If any byte count in `bytes` exceeds `usize::MAX`, violating the Assumption above.
     pub fn allocate(client: &Client, bytes: AttentionWorkspaceBytes) -> Self {
         let length = |bytes: u64| {
             usize::try_from(bytes.max(4)).expect("a workspace's bytes should fit the host's usize")

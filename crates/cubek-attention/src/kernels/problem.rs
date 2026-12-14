@@ -184,7 +184,7 @@ impl AttentionRoutineProblem {
         let usage = |element| hw.properties.features.type_usage(element);
         let computed =
             usage(self.elements.query).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
-        let stored = [self.elements.key, self.elements.value]
+        let stored = [self.elements.key, self.elements.value, self.elements.out]
             .into_iter()
             .all(|side| usage(side).contains(TypeUsage::Buffer));
         match computed && stored {

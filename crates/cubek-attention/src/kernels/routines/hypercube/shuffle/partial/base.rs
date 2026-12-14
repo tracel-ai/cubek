@@ -6,7 +6,8 @@ use crate::kernels::{
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs, HypercubeMerge,
     HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
-    PackedCacheBinding, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
+    PackedCacheBinding, PartialAttentionRoutine, PartialSlotsAttentionWorkspaceView,
+    PlaneSplitKeysMergeAttentionProblem,
 };
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
@@ -33,7 +34,7 @@ pub struct PartialHypercubeShuffleMerge;
 
 impl HypercubeShuffleMerge for PartialHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::SecondLaunch;
-    type Kept = AttentionPartialSlots;
+    type Kept = PartialSlotsAttentionWorkspaceView;
 }
 
 impl PartialAttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
@@ -63,10 +64,10 @@ impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
 
     /// A slot for each cube sharing a box, for every query.
     fn kept_shape(
-        problem: &AttentionRoutineProblem,
+        _problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint,
     ) -> AttentionSlotsShape {
-        Self::slots(problem, blueprint)
+        Self::slots(blueprint)
     }
 
     /// Every cube leaving its partial in its slot. The keys and values are tiles, or a packed

@@ -1,5 +1,5 @@
 //! How a launch binds the tensors of an attention ([`AttentionBinder`]), and carves its views
-//! out of the workspace ([`AttentionWorkspaceView`]).
+//! out of the workspace ([`AttentionWorkspaceView`](crate::kernels::AttentionWorkspaceView)).
 
 use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
@@ -95,87 +95,6 @@ pub struct AttentionMergeArgs {
     pub slots: [TensorArg; 3],
 }
 
-/// A launch's views of the caller's workspace, carved from the one shape its routine states: the
-/// bytes its preparation checks and the views its bind carves both read that shape.
-pub trait AttentionWorkspaceView: Sized {
-    /// What the views are counted from.
-    type Shape: Copy;
-
-    /// The bytes the views of `shape` take for `problem`, no query converted.
-    fn bytes(problem: &AttentionRoutineProblem, shape: Self::Shape) -> AttentionWorkspaceBytes;
-
-    /// The views of `shape` `binder` carves out of the attached workspace, each region where its
-    /// offset starts.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold them: its preparation read the
-    /// capacity off the same tensors.
-    fn carve(binder: &AttentionBinder, shape: Self::Shape) -> Result<Self, Decline>;
-}
-
-/// Nothing kept: a launch whose cube holds its box alone.
-impl AttentionWorkspaceView for () {
-    type Shape = ();
-
-    fn bytes(_problem: &AttentionRoutineProblem, _shape: ()) -> AttentionWorkspaceBytes {
-        AttentionWorkspaceBytes::ZERO
-    }
-
-    fn carve(_binder: &AttentionBinder, _shape: ()) -> Result<(), Decline> {
-        Ok(())
-    }
-}
-
-/// The slots a second launch merges.
-impl AttentionWorkspaceView for AttentionPartialSlots {
-    type Shape = AttentionSlotsShape;
-
-    fn bytes(
-        problem: &AttentionRoutineProblem,
-        shape: AttentionSlotsShape,
-    ) -> AttentionWorkspaceBytes {
-        AttentionWorkspaceBytes {
-            partials_bytes: shape.partial_starts(problem)[3],
-            ..AttentionWorkspaceBytes::ZERO
-        }
-    }
-
-    fn carve(binder: &AttentionBinder, shape: AttentionSlotsShape) -> Result<Self, Decline> {
-        let workspace = binder.workspace_holding(Self::bytes(&binder.tensors.problem, shape))?;
-        Ok(binder.partial_slots(workspace, shape))
-    }
-}
-
-/// The slots and the counters of a launch whose last cube to arrive at a box merges it.
-impl AttentionWorkspaceView for AttentionArrivingSlots {
-    type Shape = AttentionSlotsShape;
-
-    fn bytes(
-        problem: &AttentionRoutineProblem,
-        shape: AttentionSlotsShape,
-    ) -> AttentionWorkspaceBytes {
-        AttentionWorkspaceBytes {
-            arrivals_bytes: (shape.arrival_count(problem) * size_of::<u32>()) as u64,
-            ..AttentionPartialSlots::bytes(problem, shape)
-        }
-    }
-
-    fn carve(binder: &AttentionBinder, shape: AttentionSlotsShape) -> Result<Self, Decline> {
-        let problem = &binder.tensors.problem;
-        let workspace = binder.workspace_holding(Self::bytes(problem, shape))?;
-        Ok(Self {
-            partials: binder.partial_slots(workspace, shape),
-            arrivals: carve(
-                &workspace.arrivals,
-                0,
-                vec![shape.arrival_count(problem)],
-                AttentionTensors::COUNTER,
-            ),
-        })
-    }
-}
-
 /// Binds the tensors of one attention as a launch reads them, and carves the views a launch keeps
 /// in the caller's workspace.
 pub struct AttentionBinder<'a> {
@@ -191,6 +110,45 @@ impl<'a> AttentionBinder<'a> {
     /// The tensors it binds.
     pub fn tensors(&self) -> &'a AttentionTensors {
         self.tensors
+    }
+
+    /// Carves the partial-attention slots of `shape` out of the attached workspace holding at
+    /// least `required`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold `required`.
+    pub fn carve_partial_slots(
+        &self,
+        required: AttentionWorkspaceBytes,
+        shape: AttentionSlotsShape,
+    ) -> Result<AttentionPartialSlots, Decline> {
+        let workspace = self.workspace_holding(required)?;
+        Ok(self.partial_slots(workspace, shape))
+    }
+
+    /// Carves the partial-attention slots and arrival counters of `shape` out of the attached
+    /// workspace holding at least `required`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold `required`.
+    pub fn carve_arriving_slots(
+        &self,
+        required: AttentionWorkspaceBytes,
+        shape: AttentionSlotsShape,
+    ) -> Result<AttentionArrivingSlots, Decline> {
+        let problem = &self.tensors.problem;
+        let workspace = self.workspace_holding(required)?;
+        Ok(AttentionArrivingSlots {
+            partials: self.partial_slots(workspace, shape),
+            arrivals: carve(
+                &workspace.arrivals,
+                0,
+                vec![shape.arrival_count(problem)],
+                AttentionTensors::COUNTER,
+            ),
+        })
     }
 
     /// The output, the logsumexp and `slots` bound as plain tensors: what a merge that writes the

@@ -1,6 +1,7 @@
+use super::microkernel::plane_fragment_microkernel;
 use crate::matmul::plane::{
     PlaneFragmentDecoding, PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction,
-    PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong, plane_fragment_microkernel,
+    PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
 };
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,

@@ -2,8 +2,8 @@ use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs, KeyFixup, PackedLayout,
-    QueryOrder,
+    AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs, EmptyAttentionWorkspaceView,
+    KeyFixup, PackedLayout, QueryOrder,
 };
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -185,7 +185,7 @@ impl Routine for CubeStagedAttentionRoutine {
 }
 
 impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
-    type Kept = ();
+    type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(
         _problem: &AttentionRoutineProblem,

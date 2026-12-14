@@ -76,10 +76,11 @@ impl VisibleKeys {
             .clone()
             .map::<u32, _>(|ends| {
                 let run = VisibleKeys::capped_entry(sequence, ends.shape(0));
-                let end = ends[run].min(queries);
+                let stride = ends.stride(0);
+                let end = ends[run * stride].min(queries);
                 let mut start = 0u32;
                 if run > 0 {
-                    start = ends[run - 1].min(end);
+                    start = ends[(run - 1) * stride].min(end);
                 }
                 end - start
             })

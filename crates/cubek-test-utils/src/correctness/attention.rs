@@ -1,5 +1,4 @@
-//! The attention of a packed cache as the host computes it: the reference its reads are checked
-//! against.
+//! Forward attention on the host: the reference both float and packed caches are checked against.
 
 /// Vectors as a packed cache stores them, read on the host: vector `v`'s `coords` coordinates lie
 /// low first in its words as `bits`-wide indices into `codebook`, and the vector is scaled by

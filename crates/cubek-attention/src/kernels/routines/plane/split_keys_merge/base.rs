@@ -1,11 +1,12 @@
 use super::kernel::plane_split_keys_merge_attention_kernel;
+use super::microkernel::{PlaneSplitKeysMergeMicrokernel, PlaneSplitKeysMergeOperand};
 use crate::kernels::{
     ATTENTION_EXTENT_EMPTY, AttentionBinder, AttentionMergeArgs, AttentionPartialSlots,
     AttentionRoutineProblem,
 };
 use core::fmt::{self, Display};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
@@ -13,8 +14,7 @@ use cubek_microkernel::attention::{B, G, KV, Q};
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel as MergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
-    ArithmeticInstruction, CubePlanes, CubeStaging, GlobalStream, KernelEstimate, Microkernel,
-    UnitWork,
+    ArithmeticInstruction, CubeStaging, GlobalStream, KernelEstimate, Microkernel, UnitWork,
 };
 use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
 
@@ -35,16 +35,16 @@ pub struct PlaneSplitKeysMergeAttentionProblem {
     /// The sum's element, the slots' and the logsumexp's, then the output's.
     pub elements: [ElemType; 2],
     /// The width of the lines the partial routine wrote the slots' outputs at.
-    pub slot_width: usize,
+    pub slot_width_scalars: usize,
 }
 
 impl PlaneSplitKeysMergeAttentionProblem {
-    /// The merge of `split_count` slots a query of `problem`, their outputs' lines `slot_width`
-    /// elements wide.
+    /// The merge of `split_count` slots a query of `problem`, their outputs' lines
+    /// `slot_width_scalars` elements wide.
     pub fn of_partials(
         problem: &AttentionRoutineProblem,
         split_count: usize,
-        slot_width: usize,
+        slot_width_scalars: usize,
     ) -> Self {
         Self {
             batch_count: problem.batch_count,
@@ -54,7 +54,7 @@ impl PlaneSplitKeysMergeAttentionProblem {
             split_count,
             value_dim_count: problem.value_dim_count,
             elements: problem.work_item().written_elements(),
-            slot_width,
+            slot_width_scalars,
         }
     }
 
@@ -91,78 +91,6 @@ impl EstimatedProblem for PlaneSplitKeysMergeAttentionProblem {
             bytes: one.bytes * queries,
             compute_ops: one.compute_ops * queries,
         }
-    }
-}
-
-/// How the merge microkernel names the operands whose width the launch derives: the slots'
-/// outputs are read at the width the partial routine wrote them, which the problem states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlaneSplitKeysMergeOperand {
-    SlotMax,
-    SlotSum,
-    Out,
-    Logsumexp,
-}
-
-/// The merge microkernel's knobs: none.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PlaneSplitKeysMergeMicrokernelSettings;
-
-impl Display for PlaneSplitKeysMergeMicrokernelSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("default")
-    }
-}
-
-/// A plane merging one query's slots
-/// ([`MergeMicrokernel`]),
-/// as the merge routine's launch calls it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PlaneSplitKeysMergeMicrokernel;
-
-impl Microkernel for PlaneSplitKeysMergeMicrokernel {
-    type WorkItem = ();
-    type Settings = PlaneSplitKeysMergeMicrokernelSettings;
-    type Operand = PlaneSplitKeysMergeOperand;
-    type CubeSpace = ();
-
-    const DECLINE: &'static str = "the split-keys merge runs on planes of one precise width";
-
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![PlaneSplitKeysMergeMicrokernelSettings]
-    }
-
-    fn candidates(
-        _hw: &Hardware,
-        _item: &(),
-        _settings: &Self::Settings,
-    ) -> impl Iterator<Item = Self> {
-        core::iter::once(Self)
-    }
-
-    /// Each query's max, sum, output and logsumexp are read and written an element at a time.
-    fn vectorize(
-        &self,
-        _space: &(),
-        vectorization: &mut Vectorization<PlaneSplitKeysMergeOperand>,
-    ) {
-        for operand in [
-            PlaneSplitKeysMergeOperand::SlotMax,
-            PlaneSplitKeysMergeOperand::SlotSum,
-            PlaneSplitKeysMergeOperand::Out,
-            PlaneSplitKeysMergeOperand::Logsumexp,
-        ] {
-            vectorization.require(VectorRequirement::Elementwise { operand });
-        }
-    }
-
-    fn estimate(
-        &self,
-        _item: &(),
-        _space: &(),
-        _planes: CubePlanes,
-        _estimate: &mut KernelEstimate,
-    ) {
     }
 }
 
@@ -336,7 +264,7 @@ impl PlaneSplitKeysMergeAttentionRoutine {
             logsumexp,
             slots: [slot_out, slot_max, slot_sum],
         } = binder.merge_args(slots);
-        let (slot_width, elements) = (problem.slot_width, problem.elements);
+        let (slot_width, elements) = (problem.slot_width_scalars, problem.elements);
         // SAFETY: a plane for every query, of its cube's region, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
         Ok(move || unsafe {
@@ -378,7 +306,7 @@ mod tests {
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F16),
         ],
-        slot_width: 4,
+        slot_width_scalars: 4,
     };
 
     /// A cube for every query, at `(q, g, b · kv)`, each of one plane.

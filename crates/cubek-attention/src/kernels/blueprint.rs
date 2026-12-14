@@ -78,10 +78,23 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             }
         }
         // An operand lined with others takes the narrowest width any of them reads at, each at
-        // its own element: `e4m3` keys lined with `f16` values bind at the values' width.
+        // its own element: `e4m3` keys lined with `f16` values bind at the values' width. When a
+        // query is converted ahead into the workspace (any element change not reading 32-bit words
+        // as-is), its buffer holds the served element, so that element's ceiling bounds its width.
+        let served_query = microkernel.served(&problem.work_item()).elements.query;
+        let query_bound = match served_query != problem.elements.query
+            && problem.elements.query.size() != size_of::<u32>()
+        {
+            true => served_query,
+            false => problem.elements.query,
+        };
         let widths = problem.elements.map(|operand, _| {
             vectorization.width(operand, |member| {
-                hw.vector_ceiling(problem.elements.get(member))
+                let element = match member {
+                    AttentionOperand::Query => query_bound,
+                    _ => problem.elements.get(member),
+                };
+                hw.vector_ceiling(element)
             })
         });
         Self {
@@ -91,5 +104,45 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             shared_memory,
             compact_packed_queries: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernels::{
+        AttentionRoutineProblem, CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings,
+    };
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+    use cubek_std::routine::Routine;
+
+    /// When a routine widens `f16` queries ahead to `f32`, the query's line width stays within
+    /// `f32`'s vector ceiling rather than `f16`'s wider one.
+    #[test]
+    fn a_widened_query_stays_within_the_served_elements_ceiling() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: f32,
+                b_type: f32,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let mut problem = AttentionRoutineProblem::dense((1, 4, 1), (32, 64), (128, 128), f16);
+        problem.elements.key = f32;
+        problem.elements.value = f32;
+        let (blueprint, _) = CubeStagedAttentionRoutine::prepare(
+            &hw,
+            &problem,
+            &CubeStagedAttentionRoutineSettings::DEFAULT,
+        )
+        .expect("f32 cmma should serve an f16 query converted to f32");
+        assert!(blueprint.widths.query <= hw.vector_ceiling(f32));
     }
 }

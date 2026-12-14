@@ -13,8 +13,12 @@ pub mod plane;
 pub mod unit;
 mod walkers;
 
+#[cfg(feature = "testing")]
+pub use base::AttentionRead;
+#[cfg(not(feature = "testing"))]
+pub(crate) use base::AttentionRead;
 pub use base::{
-    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead,
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
     AttentionReading, AttentionStagingCount, AttentionVisibility, AttentionWorkItem, B, CacheLines,
     CacheOrder, D, DV, G, KV, Q, QueryPlacement, S, StepBias, VisibleKeys,
 };

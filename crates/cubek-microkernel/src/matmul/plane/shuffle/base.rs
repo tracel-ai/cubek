@@ -99,14 +99,6 @@ impl PlaneShuffleMatmulMicrokernel {
     /// a row the kernel unrolls, compiled in.
     pub const MAX_ROWS: usize = 8;
 
-    /// What a packed lhs whose read along `K` is longer than the packed rhs's is declined with: the
-    /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
-    /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
-    pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
-        why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
-              of the lhs along K is longer than the rhs's",
-    };
-
     /// What a product of no rows, or of more than [`MAX_ROWS`](Self::MAX_ROWS), is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, \
@@ -172,6 +164,14 @@ impl PlaneShuffleMatmulMicrokernel {
 }
 
 impl PlaneShuffleMatmulMicrokernel {
+    /// What a packed lhs whose read along `K` is longer than the packed rhs's is declined with: the
+    /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
+    /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
+    pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
+        why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
+              of the lhs along K is longer than the rhs's",
+    };
+
     /// What an rhs lined along neither of its dimensions is declined with.
     const STRIDED_RHS: Decline = Decline::Unserved {
         why: "the plane shuffle reads an rhs lined along `K` or `N`",

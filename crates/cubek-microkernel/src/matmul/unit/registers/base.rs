@@ -1,7 +1,6 @@
+use super::microkernel::unit_registers_microkernel;
 use super::plan::UnitRegistersPlan;
-use crate::matmul::unit::{
-    UnitRegistersBlock, UnitRegistersMatmulMicrokernelSettings, unit_registers_microkernel,
-};
+use crate::matmul::unit::{UnitRegistersBlock, UnitRegistersMatmulMicrokernelSettings};
 use crate::matmul::{
     MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows, MatmulStatement,
     MatmulWorkItem,

@@ -39,21 +39,23 @@ impl MatmulCubeSpace {
         MatmulStage::held_roles(&self.space)
     }
 
-    /// What a cube microkernel declines an item on other dimensions with: it places and stages in
-    /// matmul's own `M`, `N` and `K`.
-    pub(crate) const OTHER_DIMENSIONS: Decline = Decline::Unserved {
-        why: "a cube microkernel works in matmul's own M, N and K",
-    };
-
     /// Whether `item` lies along matmul's own dimensions, which a cube's box is stated in.
     ///
     /// # Errors
     ///
-    /// `OTHER_DIMENSIONS`, for an item on other dimensions.
+    /// [`Decline::Unserved`] for an item on dimensions other than `M`, `N` and `K`.
     pub fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         match item.dimensions == MatmulDimensions::MNK {
             true => Ok(()),
             false => Err(Self::OTHER_DIMENSIONS),
         }
     }
+}
+
+impl MatmulCubeSpace {
+    /// What a cube microkernel declines an item on other dimensions with: it places and stages in
+    /// matmul's own `M`, `N` and `K`.
+    pub(crate) const OTHER_DIMENSIONS: Decline = Decline::Unserved {
+        why: "a cube microkernel works in matmul's own M, N and K",
+    };
 }

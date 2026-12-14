@@ -1,9 +1,9 @@
 use super::kernel::hypercube_stream_fragment_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionArrivingSlots, AttentionBinder, AttentionBlueprint,
-    AttentionCacheLayout, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
-    AttentionSlotsShape, AttentionWorkspaceArgs, AttentionWorkspaceView, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, QueryLayout,
+    ATTENTION_PACKED_UNREAD, ArrivingSlotsAttentionWorkspaceView, AttentionArrivingSlots,
+    AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
+    AttentionRoutine, AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs,
+    AttentionWorkspaceView, HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
@@ -87,7 +87,9 @@ impl HypercubeStreamFragmentAttentionRoutine {
         why: "the stream routine keeps a plane's score in fragments only where the value \
               contracts a stage's keys in one call",
     };
+}
 
+impl HypercubeStreamFragmentAttentionRoutine {
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.
     fn cubes(
@@ -216,7 +218,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             vectorization,
             storage,
         );
-        problem.admit_workspace(AttentionArrivingSlots::bytes(
+        problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
         ))?;
@@ -227,7 +229,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
 impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     for HypercubeStreamFragmentAttentionRoutine
 {
-    type Kept = AttentionArrivingSlots;
+    type Kept = ArrivingSlotsAttentionWorkspaceView;
 
     /// A slot for every run that can share a box, for every query, and a counter for every box
     /// of the cube's queries.

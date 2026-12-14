@@ -161,8 +161,7 @@ impl AttentionAdmitter {
     /// The elements of float operands, where the routines take them: the query in one of
     /// [`VERIFIED`](AttentionTensors::VERIFIED), and the keys and the values each in one of those
     /// or in `e4m3` ([`VERIFIED_CACHE`](AttentionTensors::VERIFIED_CACHE)), whatever the other
-    /// side's. A routine reads each side as stored or converted as it stages it
-    /// ([`AttentionWorkItem::readings`](cubek_microkernel::attention::AttentionWorkItem::readings)),
+    /// side's. A routine reads each side as stored or converted as it stages it,
     /// and declines a pair it reads neither way, or an element its device does not run
     /// ([`AttentionRoutineProblem::admit_on`]).
     ///
@@ -241,18 +240,7 @@ impl AttentionAdmitter {
                 queries,
             ),
             AdmittedQueries::EndToEnd { longest_count, .. } => {
-                let strides = &out.binding().strides;
-                let out_plain = out.viewed(Metadata::new(
-                    [batch, queries, heads, value],
-                    [0, strides[0], strides[1], strides[2]],
-                ));
-                (
-                    QueryLayout::EndToEnd {
-                        total_count: queries,
-                    },
-                    out_plain,
-                    *longest_count,
-                )
+                Self::end_to_end_layout(out, batch, queries, heads, value, *longest_count)
             }
         };
         let dimension = layout.dimension();
@@ -279,6 +267,30 @@ impl AttentionAdmitter {
             workspace: None,
             problem,
         }
+    }
+
+    /// The query layout, broadcast output view and longest sequence count for queries lying end to
+    /// end.
+    fn end_to_end_layout(
+        out: PlainTensor,
+        batch: usize,
+        queries: usize,
+        heads: usize,
+        value: usize,
+        longest_count: usize,
+    ) -> (QueryLayout, PlainTensor, usize) {
+        let strides = &out.binding().strides;
+        let out_plain = out.viewed(Metadata::new(
+            [batch, queries, heads, value],
+            [0, strides[0], strides[1], strides[2]],
+        ));
+        (
+            QueryLayout::EndToEnd {
+                total_count: queries,
+            },
+            out_plain,
+            longest_count,
+        )
     }
 
     /// The problem of `query`, viewed `[b, kv, g, q, d]` along `layout`'s dimension, of the

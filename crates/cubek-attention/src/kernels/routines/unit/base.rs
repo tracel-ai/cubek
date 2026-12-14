@@ -2,7 +2,7 @@ use super::kernel::unit_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
-    PACKED_QUERIES_UNREAD, QueryLayout,
+    EmptyAttentionWorkspaceView, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -167,7 +167,7 @@ impl Routine for UnitAttentionRoutine {
 }
 
 impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
-    type Kept = ();
+    type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(_problem: &AttentionRoutineProblem, _blueprint: &UnitAttentionRoutineBlueprint) {}
 

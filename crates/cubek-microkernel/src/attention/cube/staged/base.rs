@@ -153,6 +153,7 @@ impl CubeStagedAttentionMicrokernel {
     }
 
     /// How the tile lays out its ring of keys and values on the device it was resolved for.
+    #[cfg(feature = "testing")]
     pub fn ring_shape(&self) -> RingShape {
         self.ring
     }
@@ -173,8 +174,9 @@ impl CubeStagedAttentionMicrokernel {
     }
 
     /// The query as it stages it once for its walk: its heads' rows over the whole head dim.
+    #[cfg(feature = "testing")]
     pub fn staged_query(&self, item: &AttentionWorkItem) -> StagedOperand {
-        item.staged_query(self.layout.heads, self.seq_q())
+        self.staged_query_operand(item)
     }
 
     /// Bytes of shared memory one cube holds alone on `hw`, its stages held as `storage`: what it
@@ -388,6 +390,11 @@ impl CubeStagedAttentionMicrokernel {
 }
 
 impl CubeStagedAttentionMicrokernel {
+    /// The query as it stages it once for its walk: its heads' rows over the whole head dim.
+    pub(crate) fn staged_query_operand(&self, item: &AttentionWorkItem) -> StagedOperand {
+        item.staged_query(self.layout.heads, self.seq_q())
+    }
+
     /// Its stages of keys and values of `item`, each moved by the engine the tile chooses for it
     /// on `hw` ([`StagedOperand::moved_on`]).
     pub(crate) fn staged_cache(
@@ -531,7 +538,7 @@ impl CubeStagedAttentionPlan<'_> {
         let planes = cube.layout.planes() * cube.plane.window_bytes(item);
         let query = match cube.plane.query_holder() {
             QueryHolder::Stage => {
-                let query = cube.staged_query(item);
+                let query = cube.staged_query_operand(item);
                 query.bytes(hw, OperandSource::Direct, &cube.query_storage(&query.space))
             }
             QueryHolder::Registers => 0,

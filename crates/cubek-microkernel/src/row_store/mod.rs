@@ -21,4 +21,5 @@ pub use base::{CubeStage, OwnerMemory, PACKED_STORE_UNSERVED, ROWS, RowStore, WI
 pub use cube_store::CubeStore;
 pub use encoded_destination::EncodedDestination;
 pub use owner_lines::OwnerLines;
-pub use run_share::{RunShare, run_holds_line};
+pub use run_share::RunShare;
+pub(crate) use run_share::run_holds_line;

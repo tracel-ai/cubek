@@ -20,7 +20,7 @@ use cubek_attention::{
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
+use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     Distribution, HostAttention, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput,
     TestOutcome, ValidationResult, Written,
@@ -439,15 +439,7 @@ impl AttentionCase {
     /// The case's tensors on `client`, writing each query's logsumexp, its cache under its scales
     /// and the scores under its mask where it has them, the mask stored as `u32` cells; and the
     /// output and logsumexp they write into.
-    ///
-    /// # Errors
-    ///
-    /// [`ELEMENT_NOT_ON_DEVICE`], on a device that does not hold one of its elements: the case
-    /// skips there. Every other decline is a malformed case, which panics.
-    fn tensors(
-        &self,
-        client: &Client,
-    ) -> Result<(AttentionTensors, TensorHandle, TensorHandle), Decline> {
+    fn tensors(&self, client: &Client) -> (AttentionTensors, TensorHandle, TensorHandle) {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
@@ -511,7 +503,7 @@ impl AttentionCase {
             [0, 2, 1],
             f32::elem_type_native(),
         );
-        let tensors = match AttentionTensors::attention(
+        let tensors = AttentionTensors::attention(
             client,
             AttentionQueries::Dense { query, lengths },
             source,
@@ -520,10 +512,8 @@ impl AttentionCase {
                 scale: ScoreScale::Custom(self.scale() as f32),
             },
             out,
-        ) {
-            Err(decline) if decline == ELEMENT_NOT_ON_DEVICE => return Err(decline),
-            tensors => tensors.expect("the case's tensors are verified"),
-        }
+        )
+        .expect("the case's tensors are verified")
         .with_logsumexp(logsumexp)
         .expect("a float cache's attention writes its logsumexp");
         let tensors = match self.hidden {
@@ -550,7 +540,7 @@ impl AttentionCase {
             }
             None => tensors,
         };
-        Ok((tensors, out_handle, logsumexp_handle))
+        (tensors, out_handle, logsumexp_handle)
     }
 }
 
@@ -680,7 +670,7 @@ impl ScopeChecker for Forward {
         let attention = Attention::new(case.strategy);
         let launches: Vec<_> = (0..self.launch_count)
             .map(|_| case.case.tensors(client))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let bytes = attention.workspace_bytes(&launches[0].0);
         let workspace = AttentionWorkspace::allocate(client, bytes);
         let mut written = Vec::with_capacity(2 * self.launch_count);

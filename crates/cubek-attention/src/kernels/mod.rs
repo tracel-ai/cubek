@@ -18,6 +18,7 @@ mod kernel;
 mod key;
 mod kv_source;
 mod packed;
+mod partial_routine;
 mod partitioning;
 mod prepared;
 mod preparer;
@@ -59,6 +60,7 @@ pub use workspace::{
 
 pub(crate) use blueprint::*;
 pub(crate) use executor::AttentionExecutor;
+pub(crate) use partial_routine::PartialAttentionRoutine;
 pub(crate) use partitioning::*;
 pub(crate) use prepared::{AttentionPreparedBlueprint, PreparedQueryRead, PreparedSplitKeys};
 pub(crate) use preparer::*;

@@ -1,9 +1,8 @@
-//! The routines of the attention: one that writes the attention ([`AttentionRoutine`]), and one
-//! that leaves partials for the split-keys merge launched after it ([`PartialAttentionRoutine`]).
+//! The attention routine trait ([`AttentionRoutine`]).
 
 use crate::kernels::{
-    AttentionBinder, AttentionBlueprint, AttentionPartialSlots, AttentionRoutineProblem,
-    AttentionWorkspaceArgs, AttentionWorkspaceView, PlaneSplitKeysMergeAttentionProblem,
+    AttentionBinder, AttentionBlueprint, AttentionRoutineProblem, AttentionWorkspaceArgs,
+    AttentionWorkspaceView,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
@@ -31,7 +30,9 @@ use cubek_std::routine::{Grid, Routine};
 pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     Routine<Problem = AttentionRoutineProblem, Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
 {
-    /// The views of the workspace a launch reads and writes: `()` where it keeps nothing there.
+    /// The views of the workspace a launch reads and writes:
+    /// [`EmptyAttentionWorkspaceView`](crate::kernels::EmptyAttentionWorkspaceView) where it keeps
+    /// nothing there.
     type Kept: AttentionWorkspaceView;
 
     /// What the views a launch of `blueprint` for `problem` keeps are counted from: the bytes its
@@ -50,25 +51,8 @@ pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
     fn bind<'a>(
         binder: &AttentionBinder<'a>,
-        args: AttentionWorkspaceArgs<Self::Kept>,
+        args: AttentionWorkspaceArgs<<Self::Kept as AttentionWorkspaceView>::Carved>,
         blueprint: AttentionBlueprint<M, SM>,
         grid: Grid,
     ) -> Result<impl FnOnce() + 'a, Decline>;
-}
-
-/// A routine that writes partial attention: the cubes sharing each box of queries walk their own
-/// runs of the keys, each leaving its queries' output, unnormalized, and their softmax state in a
-/// slot of its own. It writes no output: the split-keys merge launched after it does.
-pub trait PartialAttentionRoutine<M: AttentionMicrokernel, SM = ()>:
-    AttentionRoutine<M, SM, Kept = AttentionPartialSlots>
-{
-    /// The merge of the slots `blueprint` leaves for `problem`, as the split-keys merge reads
-    /// them.
-    fn merge_problem(
-        problem: &AttentionRoutineProblem,
-        blueprint: &AttentionBlueprint<M, SM>,
-    ) -> PlaneSplitKeysMergeAttentionProblem;
-
-    /// The width of the lines the slots' outputs are stored at.
-    fn slot_width(blueprint: &AttentionBlueprint<M, SM>) -> usize;
 }

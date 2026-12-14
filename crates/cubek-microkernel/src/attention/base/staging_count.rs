@@ -8,8 +8,8 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream};
 /// stage's reads states it: the unit routine for its units' steps, the plane routine for its
 /// planes' own stages, the cube microkernel for its ring.
 ///
-/// The value that component builds in its `estimate`; [`count`](Self::count) sets the estimate's
-/// staging from it, written once for every one of them.
+/// The value that component builds in its `estimate`; [`staging`](Self::staging) builds the
+/// estimate's staging from it, written once for every one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionStagingCount {
     /// Keys one stage covers.

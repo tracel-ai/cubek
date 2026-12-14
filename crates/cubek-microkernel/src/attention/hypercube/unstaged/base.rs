@@ -141,20 +141,22 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = CubeUnstagedAttentionMicrokernel::DECLINE;
+    const DECLINE: &'static str = "the unstaged hypercube splits one head's keys across cubes, on planes of one precise width";
 
     /// Its lead's list ([`HypercubeUnstagedAttentionMicrokernelSettings::listed`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         HypercubeUnstagedAttentionMicrokernelSettings::DEFAULT.listed()
     }
 
-    /// Its unstaged cube's candidates at its cube's settings.
+    /// Its unstaged cube's candidates at its cube's settings, where each cube holds one head.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
+        let single_head = settings.cube.heads.get() == 1;
         CubeUnstagedAttentionMicrokernel::candidates(hw, item, &settings.cube)
+            .filter(move |_| single_head)
             .map(|cube| Self { cube })
     }
 
@@ -201,5 +203,46 @@ fn write_listed(
     match cube.page_steps() {
         Some(steps) => write!(f, " page_steps={steps}"),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
+    use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    /// Its partial task names one head in its slot box, so a setting holding more than one head
+    /// in a cube yields no candidate.
+    #[test]
+    fn a_multi_head_cube_declines() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: f16,
+                key: f16,
+                value: f16,
+                out: f16,
+            },
+            sum: f32,
+            head_dim: 128,
+            val_dim: 128,
+            group: 4,
+            cache: AttentionCacheKind::Sequences,
+            reading: AttentionReading::Rounded,
+        };
+        let multi_head = HypercubeUnstagedAttentionMicrokernelSettings {
+            cube: CubeUnstagedAttentionMicrokernelSettings {
+                heads: NonZeroUsize::new(2).unwrap(),
+                ..CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+            },
+        };
+        assert!(
+            HypercubeUnstagedAttentionMicrokernel::best(&devices::m2_pro(), &item, &multi_head)
+                .is_err()
+        );
     }
 }

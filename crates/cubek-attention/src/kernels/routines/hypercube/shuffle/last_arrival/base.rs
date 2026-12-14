@@ -3,11 +3,11 @@ use super::kernel::{
     hypercube_last_arrival_shuffle_attention_packed_kernel,
 };
 use crate::kernels::{
-    AttentionArrivingSlots, AttentionBinder, AttentionCacheBinding, AttentionMergeArgs,
-    AttentionRoutine, AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs,
-    HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
-    HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
-    PackedCacheBinding,
+    ArrivingSlotsAttentionWorkspaceView, AttentionArrivingSlots, AttentionBinder,
+    AttentionCacheBinding, AttentionMergeArgs, AttentionRoutine, AttentionRoutineProblem,
+    AttentionSlotsShape, AttentionWorkspaceArgs, HypercubeMerge, HypercubeShuffleAttentionRoutine,
+    HypercubeShuffleAttentionRoutineBlueprint, HypercubeShuffleAttentionRoutineSettings,
+    HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
 use cubecl::prelude::{BufferArg, TensorArg};
 use cubecl::tile::TileTensorLaunch;
@@ -35,7 +35,7 @@ pub struct LastArrivalHypercubeShuffleMerge;
 
 impl HypercubeShuffleMerge for LastArrivalHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::LastArrival;
-    type Kept = AttentionArrivingSlots;
+    type Kept = ArrivingSlotsAttentionWorkspaceView;
 }
 
 impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
@@ -46,10 +46,10 @@ impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
     /// A slot for each cube sharing a box, for every query, and a counter for every box of the
     /// cube's queries.
     fn kept_shape(
-        problem: &AttentionRoutineProblem,
+        _problem: &AttentionRoutineProblem,
         blueprint: &HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     ) -> AttentionSlotsShape {
-        Self::slots(problem, blueprint)
+        Self::slots(blueprint)
     }
 
     /// Every cube leaving its partial in its slot and counting itself in at its box, the last of a

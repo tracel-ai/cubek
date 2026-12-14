@@ -116,12 +116,9 @@ impl PreparedQueryRead {
     pub fn estimate(&self) -> Option<KernelEstimate> {
         match self {
             Self::AsStored => None,
-            Self::Converted(conversion) => {
-                let (problem, launch) = conversion.as_ref();
-                Some(AttentionExecutor::launch_estimate::<
-                    UnitConvertQueryAttentionRoutine,
-                >(problem, launch))
-            }
+            Self::Converted(conversion) => Some(AttentionExecutor::launch_estimate::<
+                UnitConvertQueryAttentionRoutine,
+            >(&conversion.0, &conversion.1)),
         }
     }
 }
