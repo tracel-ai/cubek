@@ -680,7 +680,7 @@ impl VisibleKeys {
         let has_unmasked = self.has_unmasked_step_of_key_count(step_key_count);
         // A distance bias hides no key, and still leaves no step unbiased.
         let has_unmasked = comptime!(has_unmasked && self.distance_bias.is_none());
-        let seen_by_all = if comptime!(has_unmasked) {
+        let seen_by_all = if has_unmasked {
             self.seen_by_all(region, region_query_count)
         } else {
             KeySpan::empty()
