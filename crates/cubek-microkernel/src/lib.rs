@@ -40,7 +40,7 @@
 //! - `rms_norm`: `PlaneRmsNormMicrokernel`, `CubeRmsNormMicrokernel`, and
 //!   `CubeGroupsRmsNormMicrokernel`.
 //! - `swiglu`: `CubeSwigluMicrokernel`, `CubeRegionSwigluMicrokernel`, and
-//!   `CubeRegionNvfp4SwigluMicrokernel`.
+//!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
 //! - `row_store`: `CubeStore` and `OwnerLines`.
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
 //! - `pool`: `CubeMaxPoolMicrokernel`.

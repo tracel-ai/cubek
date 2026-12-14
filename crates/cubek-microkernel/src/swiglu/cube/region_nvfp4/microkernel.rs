@@ -1,6 +1,6 @@
-use super::bound::{BoundScalar, E2M1_MAX};
+use super::bound::BoundScalar;
 use super::layout::Nvfp4OutputLayout;
-use crate::swiglu::cube::SwigluBoxBounds;
+use crate::swiglu::cube::{Nvfp4Packing, SwigluBoxBounds};
 use crate::swiglu::gated::silu_mul;
 use cubecl::quant::scheme::ScaleDtype;
 use cubecl::std::quant::round::round_up_to_dtype;
@@ -36,10 +36,14 @@ pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
     ));
     let box_m = comptime!(bounds.box_rows);
     let box_n_role = comptime!(bounds.box_cols);
+    let packing = comptime!(Nvfp4Packing::nvfp4());
     comptime!(assert!(
-        box_n_role > 0 && box_n_role.is_multiple_of(64) && box_m * box_n_role == space.cells(),
-        "cube_region_nvfp4_swiglu_microkernel: bounds ({box_m}x{box_n_role}) must match tile cells ({}) with cols divisible by 64",
-        space.cells()
+        box_n_role > 0
+            && box_n_role.is_multiple_of(packing.group_value_count())
+            && box_m * box_n_role == space.cells(),
+        "cube_region_nvfp4_swiglu_microkernel: bounds ({box_m}x{box_n_role}) must match tile cells ({}) with cols divisible by {}",
+        space.cells(),
+        packing.group_value_count()
     ));
     comptime!(assert!(
         gate_width.is_power_of_two() && up_width.is_power_of_two(),
@@ -53,11 +57,11 @@ pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
     let m_total = bounds.rows as u32;
     let n_half = bounds.cols as u32;
 
-    let groups_per_row = comptime!((box_n_role / 64) as u32);
-    let total_groups = comptime!((box_m * (box_n_role / 64)) as u32);
-    let group_id = UNIT_POS / 8u32;
-    let num_groups = CUBE_DIM / 8u32;
-    let lane_in_group = UNIT_POS_PLANE % 8u32;
+    let groups_per_row = comptime!((box_n_role / packing.group_value_count()) as u32);
+    let total_groups = comptime!((box_m * (box_n_role / packing.group_value_count())) as u32);
+    let group_id = UNIT_POS / comptime!(packing.group_lane_count() as u32);
+    let num_groups = CUBE_DIM / comptime!(packing.group_lane_count() as u32);
+    let lane_in_group = UNIT_POS_PLANE % comptime!(packing.group_lane_count() as u32);
     let group_base = UNIT_POS_PLANE - lane_in_group;
     let turns = total_groups.runtime().div_ceil(num_groups);
 
@@ -72,7 +76,8 @@ pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
         let (word, packed_scales) = quantize_eight(g, u, inv_coarse, group_base);
 
         let r = m_start + safe_group / groups_per_row;
-        let k_start = n_start + (safe_group % groups_per_row) * 64u32;
+        let k_start =
+            n_start + (safe_group % groups_per_row) * comptime!(packing.group_value_count() as u32);
         if active && r < m_total && k_start < n_half {
             store_group(
                 layout,
@@ -90,6 +95,14 @@ pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
 
 /// Gates 8 elements in `f32`, computes the 16-element block scale via lane-pair shuffle, quantizes
 /// to 1 packed `e2m1x2` `u32` word, and packs the 4 `ue4m3` block-scale bytes on lane 0.
+///
+/// # Assumptions
+///
+/// - A block spans two lanes, which one exchange under [`Nvfp4Packing`]'s partner-lane mask meets.
+/// - A word of block scales holds four, so three shuffles gather the scales of a group's other
+///   blocks.
+/// - `group_base` is the plane lane of its group's first lane.
+/// - Every lane of the group calls it in uniform control flow.
 #[cube]
 fn quantize_eight(
     g: Vector<f32, Const<8>>,
@@ -97,6 +110,7 @@ fn quantize_eight(
     inv_coarse: f32,
     group_base: u32,
 ) -> (u32, u32) {
+    let packing = comptime!(Nvfp4Packing::nvfp4());
     let mut y = Vector::<f32, Const<8>>::empty();
     let mut local_max = 0.0f32;
     #[unroll]
@@ -107,8 +121,14 @@ fn quantize_eight(
     }
 
     // Pair lanes (0,1), (2,3), (4,5), (6,7) to get the exact 16-element block maximum.
-    let block_max = max(local_max, plane_shuffle_xor(local_max, 1u32));
-    let wanted = block_max / comptime!(E2M1_MAX);
+    let block_max = max(
+        local_max,
+        plane_shuffle_xor(
+            local_max,
+            comptime!(packing.block_partner_lane_mask() as u32),
+        ),
+    );
+    let wanted = block_max / comptime!(packing.largest_value());
     let inner = round_up_to_dtype::<f32>(wanted * inv_coarse, ScaleDtype::UE4M3);
 
     // Factor `1 / (inner * coarse)` as `(y * inv_coarse) * (1 / inner)` so small `coarse` values
@@ -117,16 +137,28 @@ fn quantize_eight(
     let scaled = (y * Vector::new(inv_coarse)) * Vector::new(inv_inner);
     let codes_f32 = clamp(
         scaled,
-        Vector::new(comptime!(-E2M1_MAX)),
-        Vector::new(comptime!(E2M1_MAX)),
+        Vector::new(comptime!(-packing.largest_value())),
+        Vector::new(comptime!(packing.largest_value())),
     );
     let word = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(codes_f32));
 
     let scale_byte = u32::cast_from(u8::reinterpret(e4m3::cast_from(inner)));
-    let b1 = plane_shuffle(scale_byte, group_base + 2u32);
-    let b2 = plane_shuffle(scale_byte, group_base + 4u32);
-    let b3 = plane_shuffle(scale_byte, group_base + 6u32);
-    let packed_scales = scale_byte | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
+    let b1 = plane_shuffle(
+        scale_byte,
+        group_base + comptime!(packing.block_lane_count() as u32),
+    );
+    let b2 = plane_shuffle(
+        scale_byte,
+        group_base + comptime!((2 * packing.block_lane_count()) as u32),
+    );
+    let b3 = plane_shuffle(
+        scale_byte,
+        group_base + comptime!((3 * packing.block_lane_count()) as u32),
+    );
+    let packed_scales = scale_byte
+        | (b1 << comptime!(packing.scale_bits() as u32))
+        | (b2 << comptime!((2 * packing.scale_bits()) as u32))
+        | (b3 << comptime!((3 * packing.scale_bits()) as u32));
     (word, packed_scales)
 }
 

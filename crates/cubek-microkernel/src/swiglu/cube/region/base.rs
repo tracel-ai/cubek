@@ -42,6 +42,11 @@ pub struct SwigluBoxBounds {
 }
 
 impl CubeRegionSwigluMicrokernel {
+    /// The shared memory, in bytes, its amax reduction takes
+    /// ([`swiglu_with_amax`](Self::swiglu_with_amax)): the one `Atomic<u32>` the cube reduces its
+    /// largest magnitude into, padding included.
+    pub const AMAX_SHARED_BYTES: usize = 16;
+
     /// The cube gating into an output of `element`.
     pub fn new(element: ElemType) -> Self {
         Self { element }

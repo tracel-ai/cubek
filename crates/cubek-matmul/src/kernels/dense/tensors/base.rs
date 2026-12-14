@@ -107,11 +107,16 @@ pub const MATMUL_REGION_ROLES_UNLAID: Decline = Decline::Unserved {
     why: "the weight is not laid in tile order in the roles its Regions are read in",
 };
 
-/// What a launch handing whole Regions to a destination declines for a misshapen or overlapping
-/// half output.
-pub const GATED_HALF_MISSHAPEN: Decline = Decline::Unserved {
-    why: "the half is the product's rows by one role's columns",
+/// What a launch handing whole Regions to a destination declines of an output it writes other
+/// than the product's rows by one role's columns, untiled, nonoverlapping and in a verified
+/// element.
+pub const MATMUL_REGION_OUTPUT_MISSHAPEN: Decline = Decline::Unserved {
+    why: "a region output is the product's rows by one role's columns, untiled, nonoverlapping, in a verified element",
 };
+
+/// The gated product's name for [`MATMUL_REGION_OUTPUT_MISSHAPEN`]: the half it writes is the
+/// region output.
+pub const GATED_HALF_MISSHAPEN: Decline = MATMUL_REGION_OUTPUT_MISSHAPEN;
 
 /// The tensors of one product, the output among them, from which the problem they state is read
 /// ([`problem`](Self::problem)).

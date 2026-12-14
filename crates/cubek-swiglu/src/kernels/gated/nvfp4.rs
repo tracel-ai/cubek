@@ -1,7 +1,7 @@
 //! NVFP4 layout and output descriptors for fused gated SwiGLU + NVFP4 quantization.
 
-use crate::kernels::GatedSink;
-use cubecl::ir::{ElemType, FloatKind};
+use crate::kernels::{BoundElement, GatedSink};
+use cubecl::ir::ElemType;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::swiglu::cube::{
@@ -19,16 +19,34 @@ pub const GATED_NVFP4_LAYOUT_UNSERVED: Decline = Decline::Unserved {
     why: "fused gated SwiGLU + NVFP4 requires columns to be a multiple of 64 and aligned output tiles",
 };
 
-/// Declined on devices without plane shuffle instructions, narrow planes, or NVFP4 conversion
-/// support.
-pub const GATED_NVFP4_NEEDS_PLANES: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 requires plane shuffle instructions, plane width a multiple of 8, and e2m1x2/e4m3 conversions",
+/// Declined when the product is written in an element other than `f32`, `f16` or `bf16`, the
+/// floats the NVFP4 sink gates.
+pub const GATED_NVFP4_OUT_ELEMENT_UNSERVED: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 gates a product written in f32, f16 or bf16",
+};
+
+/// Declined on a device that does not convert to `e2m1x2`, which the NVFP4 sink stores its values
+/// in.
+pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 converts its values to e2m1x2, and this device has no such conversion",
+};
+
+/// Declined on a device that does not convert to `e4m3`, which the NVFP4 sink stores its block
+/// scales in.
+pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 converts its block scales to e4m3, and this device has no such conversion",
+};
+
+/// Declined when the launch's planes are not whole groups of the lanes that quantize one
+/// 64-value group (8), which meet through the plane.
+pub const GATED_NVFP4_PLANE_WIDTH_UNALIGNED: Decline = Decline::Unserved {
+    why: "fused gated SwiGLU + NVFP4 quantizes each 64-value group across 8 lanes of one plane, so its plane width is a positive multiple of 8",
 };
 
 /// Declined when an NVFP4 output or calibration-bound buffer is misaligned or too small for the
-/// declared layout.
+/// declared layout, or when the bound is stated in an element other than `f32`, `f16` or `bf16`.
 pub const GATED_NVFP4_BUFFER_MISSTATED: Decline = Decline::Broken {
-    condition: "NVFP4 output and bound buffers must be aligned and hold enough usable bytes for the declared layout",
+    condition: "NVFP4 output and bound buffers must be aligned and hold enough usable bytes for the declared layout, and the bound must be stated in f32, f16 or bf16",
     cause: None,
 };
 
@@ -293,12 +311,8 @@ impl GatedNvfp4Output {
     /// unsupported `bound_elem`.
     pub fn validate_handles(&self) -> Result<(), Decline> {
         let word_bytes = core::mem::size_of::<u32>() as u64;
-        let bound_bytes = match self.bound_elem {
-            ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16) => {
-                self.bound_elem.size() as u64
-            }
-            _ => return Err(GATED_NVFP4_BUFFER_MISSTATED),
-        };
+        let bound = BoundElement::try_from(self.bound_elem)?;
+        let bound_bytes = ElemType::from(bound).size() as u64;
         let min_words = self
             .layout
             .min_words()
@@ -342,6 +356,7 @@ impl GatedNvfp4Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::ir::FloatKind;
 
     fn valid_tile_order() -> Nvfp4LayoutSpec {
         Nvfp4LayoutSpec::TileOrder {

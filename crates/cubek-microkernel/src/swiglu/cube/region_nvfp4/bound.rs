@@ -1,11 +1,6 @@
+use crate::swiglu::cube::Nvfp4Packing;
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube, prelude::*};
 use half::{bf16, f16};
-
-/// Maximum representable finite magnitude of `e2m1` (`6.0`).
-pub const E2M1_MAX: f32 = 6.0;
-
-/// Maximum representable finite value of `ue4m3` (`448.0`).
-pub const UE4M3_MAX: f32 = 448.0;
 
 /// The one-element calibration bound driving the per-tensor NVFP4 scale, at its own float element.
 ///
@@ -20,11 +15,13 @@ pub enum BoundScalar {
     Bf16(Box<[bf16]>),
 }
 
-/// The per-tensor NVFP4 scale derived from `largest` in `f32` under `e2m1` max (`6.0`) and `ue4m3`
-/// max (`448.0`), floored at `f32::MIN_POSITIVE`.
+/// The per-tensor NVFP4 scale derived from `largest` in `f32` under the largest value and block
+/// scale of [`Nvfp4Packing::nvfp4`], floored at `f32::MIN_POSITIVE`.
 #[cube]
 fn nvfp4_scale_of_largest_floored(largest: f32) -> f32 {
-    let unfloored = f32::abs(largest) / comptime!(E2M1_MAX * UE4M3_MAX);
+    let packing = comptime!(Nvfp4Packing::nvfp4());
+    let unfloored =
+        f32::abs(largest) / comptime!(packing.largest_value() * packing.largest_block_scale());
     max(unfloored, f32::MIN_POSITIVE)
 }
 

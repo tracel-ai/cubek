@@ -5,7 +5,7 @@ mod base {
     use super::super::*;
     use crate::kernels::MatmulRoutine;
     use crate::kernels::{
-        CUBE_STRIPS, MATMUL_PACKED_WALK_PAST_K, MatmulRoutineProblem, MatmulView,
+        CUBE_STRIPS, MATMUL_PACKED_WALK_PAST_K, MatmulRoutineProblem, MatmulView, machines,
     };
     use core::num::NonZeroUsize;
     use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
@@ -490,6 +490,56 @@ mod base {
                 }
             }
         }
+    }
+
+    /// Each setting the two routines whose planes drain their box whole list is one Tunable of a
+    /// race's set, in the order listed, so the lists' members, order and names are the sets'. Both
+    /// routines list the same boxes, the float ones and the block-scaled ones.
+    #[test]
+    fn the_whole_box_routines_list_the_same_settings_in_order() {
+        fn names(settings: Vec<impl core::fmt::Display>) -> Vec<String> {
+            settings.iter().map(ToString::to_string).collect()
+        }
+        let (_, hw) = machines()
+            .into_iter()
+            .find(|(machine, _)| *machine == "rtx-pro-6000")
+            .expect("the composition's device offering block-scaled instructions");
+        let float = [
+            "units=2x8x4 planes=2x2 stages_in_flight=3 filling_planes=1",
+            "units=2x4x4 planes=2x2 stages_in_flight=3 filling_planes=1",
+        ];
+        let block_scaled = [
+            "units=4x4x2 planes=2x4 stages_in_flight=3 filling_planes=0",
+            "units=2x4x2 planes=4x2 stages_in_flight=3 filling_planes=0",
+            "units=2x4x2 planes=2x4 stages_in_flight=3 filling_planes=0",
+            "units=2x4x4 planes=4x2 stages_in_flight=3 filling_planes=0",
+            "units=2x4x4 planes=2x4 stages_in_flight=3 filling_planes=0",
+            "units=4x4x2 planes=2x4 stages_in_flight=4 filling_planes=2",
+        ];
+        let named = |routine: &str, settings: &[&str]| -> Vec<String> {
+            settings
+                .iter()
+                .map(|setting| format!("{routine} {setting}"))
+                .collect()
+        };
+        let tma_stored = "cube-staged-tma-stored-matmul";
+        let region = "cube-staged-region-matmul";
+        assert_eq!(
+            names(CubeStagedTmaStoredMatmulRoutine::settings(&hw)),
+            named(tma_stored, &float)
+        );
+        assert_eq!(
+            names(CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw)),
+            named(tma_stored, &block_scaled)
+        );
+        assert_eq!(
+            names(CubeStagedRegionMatmulRoutine::settings(&hw)),
+            named(region, &float)
+        );
+        assert_eq!(
+            names(CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)),
+            named(region, &block_scaled)
+        );
     }
 
     /// The TMA engine fills a stage only where the tile's own engine decision lands it there:

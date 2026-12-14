@@ -73,25 +73,17 @@ pub struct CubeStagedTmaBinding {
 
 /// How a cube staged routine fills its stages, prepared by [`prepare_filled`]: the TMA engine
 /// from tensor maps it binds where it lands every stage, the units or the copy engine the tile
-/// picks otherwise ([`CubeStagedFill::on`]). The engine lands its stages swizzled and drains
-/// its box whole whatever the settings' layout and scratch, so only settings asking the default
-/// of both try it: another landed by the engine would build the same kernel twice.
+/// picks otherwise ([`CubeStagedFill::on`]), in the order
+/// [`CubeStagedMatmulRoutine::prepare_landed_first`] tries them.
 pub(crate) fn prepare_on_engine(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
     settings: &CubeStagedMatmulMicrokernelSettings,
     cube_order: CubeOrder,
 ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline> {
-    let lands_as_asked = settings.stage_layout == CubeStagedMatmulMicrokernelSettings::SWIZZLED
-        && settings.scratch == CubeStagedMatmulMicrokernelSettings::DEFAULT.scratch;
-    if hw.bulk_tensor_copy() && lands_as_asked {
-        match prepare_filled(hw, problem, settings, cube_order, CubeStagedFill::BY_TMA) {
-            Ok(prepared) => return Ok(prepared),
-            Err(decline) if decline.is_broken() => return Err(decline),
-            Err(_) => {}
-        }
-    }
-    prepare_filled(hw, problem, settings, cube_order, CubeStagedFill::on(hw))
+    CubeStagedMatmulRoutine::prepare_landed_first(hw, settings, |fill| {
+        prepare_filled(hw, problem, settings, cube_order, fill)
+    })
 }
 
 /// A cube staged launch of `settings` in `cube_order`, its stages filled as `fill` says and its
