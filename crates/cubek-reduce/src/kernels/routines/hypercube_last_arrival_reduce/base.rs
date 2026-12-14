@@ -22,6 +22,7 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
+use cubek_std::tensor::ArrivalCounters;
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row; the last of a row's cubes to finish merges the parts: few rows, too long
@@ -403,7 +404,6 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
             problem.elements.accumulator,
         );
         let row_boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
-        let arrivals = TensorHandle::new_contiguous([row_boxes], workspace.arrivals, counter);
         let bind_partials = |handle: TensorHandle, element| {
             ReduceBinder::bind_at(
                 launcher,
@@ -425,7 +425,7 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
                 bind_partials(handle, counter)
             })
             .transpose()?;
-        let arrivals = arrivals.binding().into_tensor_arg().into_buffer_arg();
+        let arrivals = ArrivalCounters::new(workspace.arrivals, row_boxes).into_zeroed_arg(client);
         launch_reduce_kernel!(
             hypercube_last_arrival_reduce_kernel::<F, I>,
             problem,

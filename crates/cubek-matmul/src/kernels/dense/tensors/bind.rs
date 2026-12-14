@@ -9,7 +9,7 @@ use crate::kernels::{
     MatmulRegionOutput, MatmulSinkOutput, TablePlacement,
 };
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::prelude::{BufferArg, TensorBinding};
+use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{Arg, Bound, Decline, Labelled, Unbound};
 use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensorLaunch};
@@ -20,6 +20,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::matmul_dimensions::{K, M, N, S};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
+use cubek_std::tensor::ArrivalCounters;
 
 /// What should hold of a packed product a routine prepared
 /// ([`MatmulRoutineProblem::check_outer_scales`]).
@@ -146,11 +147,6 @@ impl MatmulBinder {
             shape: slots_shape,
             tiling: Tiling::UNTILED,
         };
-        // Safety: `HypercubeLastArrivalMatmulRoutine::prepare` validates that
-        // `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes.
-        let arrivals = unsafe {
-            BufferArg::from_raw_parts_binding(workspace.arrivals.clone().binding(), counters)
-        };
         Ok(MatmulLastArrivalBinding {
             slots: launcher
                 .arg(slots_binding, sum)
@@ -158,7 +154,8 @@ impl MatmulBinder {
                 .vectorize(blueprint.widths.out)
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)?,
-            arrivals,
+            arrivals: ArrivalCounters::new(workspace.arrivals.clone(), counters)
+                .into_zeroed_arg(tensors.client()),
         })
     }
 
