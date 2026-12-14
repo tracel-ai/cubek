@@ -10,7 +10,7 @@ use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
 /// operand is read in its own element and widened into the sum, `EA`: the query in `EQ`, the keys
 /// in `EK`, the values in `EV`. The output, which the merge writes, is not read here.
 ///
-/// - `query`, `key`, `value`, `mask`, `distance_bias`, `len`, `queries`, `keys`, `scale`: as
+/// - `query`, `key`, `value`, `tables`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 /// - `cubes`: the cubes that split each box's keys, a slot each; `val_dim`: elements of a value.
@@ -92,7 +92,7 @@ pub fn hypercube_shuffle_partial_attention_kernel<
 /// [`hypercube_shuffle_partial_attention_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
 ///
-/// - `query`, `key`, `value`, `slot_out`, `slot_max`, `slot_sum`, `mask`, `distance_bias`, `len`,
+/// - `query`, `key`, `value`, `slot_out`, `slot_max`, `slot_sum`, `tables`, `len`,
 ///   `queries`, `keys`, `scale`, `cubes`, `val_dim`: as [`hypercube_shuffle_partial_attention_kernel`]'s, the keys and
 ///   values packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.

@@ -14,7 +14,7 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicro
 /// the sum, `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in
 /// `EO`.
 ///
-/// - `query`, `key`, `value`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `queries`,
+/// - `query`, `key`, `value`, `logsumexp`, `sinks`, `tables`, `len`, `queries`,
 ///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
 /// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
@@ -114,7 +114,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
 /// values as they read them ([`PackedStepReads`]).
 ///
 /// - `query`, `key`, `value`, `out`, `sinks`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`,
-///   `mask`, `distance_bias`, `len`, `queries`, `keys`, `scale`: as
+///   `tables`, `len`, `queries`, `keys`, `scale`: as
 ///   [`hypercube_last_arrival_shuffle_attention_kernel`]'s, the keys and values packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]

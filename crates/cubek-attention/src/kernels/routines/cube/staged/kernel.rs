@@ -9,7 +9,7 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, S, VisibleKeys};
 /// as `storage`, over the keys its rows see, and writing each row's logsumexp where the launch binds
 /// one.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `keys`,
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `tables`, `len`, `keys`,
 ///   `scale`: as `unit_attention_kernel`'s.
 /// - `query_ends`: the cumulative counts of the sequences' queries, `[b]`, where they lie end to
 ///   end.

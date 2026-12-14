@@ -11,7 +11,7 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, VisibleKeys};
 /// launch binds one. Each operand is read in its own element and widened into the sum, `EA`:
 /// the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`,
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `tables`, `len`,
 ///   `query_ends`, `queries`, `max_q_blocks`, `keys`, `scale`, `compact`: as
 ///   `cube_staged_attention_kernel`'s.
 #[allow(

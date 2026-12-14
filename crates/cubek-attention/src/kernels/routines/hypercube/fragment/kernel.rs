@@ -9,7 +9,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S};
 /// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The
 /// output is read for the shape of what its planes sum into.
 ///
-/// - `query`, `key`, `value`, `mask`, `distance_bias`, `len`, `queries`, `keys`, `scale`: as
+/// - `query`, `key`, `value`, `tables`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
