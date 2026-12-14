@@ -97,20 +97,28 @@ pub fn tma_operands<Out: MatmulLanding>(
             .or_broken(TMA_FILLS_A_STAGE_A_BOX_LANDS)?;
         Ok::<_, Decline>(TmaLanding { stage, swizzle })
     };
-    let landed = landing(rhs, MatmulOperand::Rhs)?;
-    let lhs = tma_matrix(
+    let operand = |tensor: &PlainTensor,
+                   dims: [(Dimension, usize); 2],
+                   operand: MatmulOperand|
+     -> Result<TileTensorLaunch, Decline> {
+        let landed = landing(tensor, operand)?;
+        Ok(match orders.get(operand) {
+            BindingOrder::Stated => tma_matrix(tensor, dims, landed),
+            BindingOrder::InBufferOrder => {
+                let [first, second] = dims;
+                let Some(matrix) = tensor.as_one_matrix() else {
+                    return Breakable::broken(TMA_FILLS_A_STAGE_A_BOX_LANDS);
+                };
+                tma_matrix(&matrix.in_buffer_order(), [second, first], landed)
+            }
+        })
+    };
+    let lhs = operand(
         lhs,
         [(M, rows(tensors)), (K, problem.k)],
-        landing(lhs, MatmulOperand::Lhs)?,
-    );
-    let rhs = match orders.rhs {
-        BindingOrder::Stated => tma_matrix(rhs, [(K, problem.k), (N, problem.n)], landed),
-        BindingOrder::InBufferOrder => tma_matrix(
-            &rhs.clone().in_buffer_order(),
-            [(N, problem.n), (K, problem.k)],
-            landed,
-        ),
-    };
+        MatmulOperand::Lhs,
+    )?;
+    let rhs = operand(rhs, [(K, problem.k), (N, problem.n)], MatmulOperand::Rhs)?;
     Ok((lhs, rhs))
 }
 

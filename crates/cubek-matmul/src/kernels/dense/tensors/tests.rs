@@ -553,3 +553,59 @@ fn a_half_of_another_shape_is_unserved() {
         Some(MATMUL_REGION_OUTPUT_MISSHAPEN)
     );
 }
+
+#[test]
+fn tma_operands_in_buffer_order_accepts_unit_batch_rank_3_operands() {
+    use cubecl::tile::{Space, StageStorage};
+    use cubek_microkernel::matmul::{MatmulDimensions, MatmulOperands, MatmulStage};
+    use cubek_std::layout::BindingOrder;
+
+    let (m, k, n, padded_k) = (32, 2048, 32, 2112);
+    let lhs_row = zeros(&[1, m, k], F32);
+    let rhs_col = zeros(&[1, n, padded_k], F32).viewed(Metadata::new(
+        vec![1, k, n],
+        vec![padded_k * n, 1, padded_k],
+    ));
+    let out = zeros(&[1, m, n], F32);
+
+    let tensors = MatmulTensors::writing_into(
+        &client(),
+        StoredTensor::plain(lhs_row),
+        StoredTensor::plain(rhs_col.clone()),
+        out.clone(),
+        MatmulRowsKind::Tiled,
+    )
+    .expect("unit-batch rank-3 col-major rhs admits");
+
+    let stage = MatmulStage::new(
+        Space::new(&[(M, 32), (N, 32), (K, 32)]),
+        MatmulDimensions::MNK,
+    );
+    let orders = MatmulOperands {
+        lhs: BindingOrder::Stated,
+        rhs: BindingOrder::InBufferOrder,
+        ..MatmulOperands::all(BindingOrder::Stated)
+    };
+    tensors
+        .tma_operands(&stage, &StageStorage::STRIDED, orders)
+        .expect("rank-3 unit-batch col-major rhs binds in buffer order for TMA");
+
+    // Also verify a rank-3 unit-batch col-major lhs binds in buffer order without panicking.
+    let lhs_col = zeros(&[1, k, m], F32).viewed(Metadata::new(vec![1, m, k], vec![k * m, 1, m]));
+    let col_tensors = MatmulTensors::writing_into(
+        &client(),
+        StoredTensor::plain(lhs_col),
+        StoredTensor::plain(rhs_col),
+        out,
+        MatmulRowsKind::Tiled,
+    )
+    .expect("unit-batch rank-3 col-major lhs and rhs admit");
+    let both_col = MatmulOperands {
+        lhs: BindingOrder::InBufferOrder,
+        rhs: BindingOrder::InBufferOrder,
+        ..MatmulOperands::all(BindingOrder::Stated)
+    };
+    col_tensors
+        .tma_operands(&stage, &StageStorage::STRIDED, both_col)
+        .expect("rank-3 unit-batch col-major lhs and rhs bind in buffer order for TMA");
+}
