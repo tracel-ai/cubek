@@ -82,7 +82,7 @@ impl SizedDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{MatmulBatching, OperandKey};
+    use crate::kernels::{MatmulBatching, MatmulIndexKey, OperandKey};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
@@ -104,10 +104,14 @@ mod tests {
         )
     }
 
+    fn dense_key() -> MatmulKey {
+        let operand = |along| OperandKey::float(Some(along), MatmulBatching::Shared);
+        MatmulKey::dense(F16, 256, 256, 512, 1, operand(K), operand(N))
+    }
+
     #[test]
     fn sizes_again_as_it_sized_first_on_each_device() {
-        let operand = |along| OperandKey::float(Some(along), MatmulBatching::Shared);
-        let key = MatmulKey::dense(F16, 256, 256, 512, 1, operand(K), operand(N));
+        let key = dense_key();
         let served = offering_mma();
         let mut unserved = served.clone();
         devices::features(&mut unserved).types.atomic.clear();
@@ -117,5 +121,19 @@ mod tests {
         assert_eq!(sizer.size(&unserved, &key), None);
         assert_eq!(sizer.size(&served, &key), first);
         assert_eq!(sizer.size(&unserved, &key), None);
+    }
+
+    #[test]
+    fn keeps_nothing_for_an_indexed_key() {
+        let key = MatmulKey {
+            index: Some(MatmulIndexKey::Slab {
+                slab_count: 3,
+                grouped: false,
+            }),
+            ..dense_key()
+        };
+        let sizer = WorkspaceSizer::new();
+        assert_eq!(sizer.size(&offering_mma(), &key), None);
+        assert!(sizer.devices.lock().is_empty());
     }
 }
