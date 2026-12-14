@@ -1,6 +1,6 @@
 use crate::reduce::testing::{F32, LaunchedRows, bound};
 use crate::reduce::write::UnitLinesWriteMicrokernel;
-use crate::reduce::{Accumulable, BATCH, ReduceOperation, ReduceWorkItem};
+use crate::reduce::{Accumulable, BATCH, ReduceOperation, ReduceWorkItem, ReduceWrites};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, IntKind};
 use cubecl::tile::kind::Boundary;
@@ -17,13 +17,13 @@ const LINE_LANE_COUNT: usize = 4;
 
 /// Checks the lines' write of a carrier of values and indices, the values to one output and the indices
 /// to another beside it.
-pub(crate) struct BothHalvesScopeChecker {
+pub struct BothHalvesScopeChecker {
     hw: Hardware,
 }
 
 impl BothHalvesScopeChecker {
     /// The checker on the test device.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             hw: Hardware::from_client(&cubecl::test_device().client()),
         }
@@ -41,7 +41,7 @@ impl ScopeChecker for BothHalvesScopeChecker {
                 input: F32,
                 accumulator: F32,
                 lines_along: BATCH,
-                with_indices: true,
+                writes: ReduceWrites::Both,
             },
             row_count: LINE_LANE_COUNT,
             value_count: 1,
@@ -84,7 +84,7 @@ impl ScopeChecker for BothHalvesScopeChecker {
                 ),
                 launcher.partitioning_arg(),
                 *index,
-                UnitLinesWriteMicrokernel::new(rows.item),
+                UnitLinesWriteMicrokernel::from_item(rows.item),
                 [F32, F32, I32],
             );
         }

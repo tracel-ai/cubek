@@ -10,9 +10,9 @@ use cubek_matmul::kernels::{
     MatmulRoutine, MatmulTensors, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernelSettings;
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
 use cubek_test_utils::{
@@ -151,9 +151,9 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
     .n(128)
     .k(2048);
     let settings = HypercubeLastArrivalMatmulRoutineSettings {
-        microkernel: HypercubeStagedMicrokernelSettings {
-            cube: CubeStagedMicrokernelSettings::boxed(
-                PlaneFragmentMicrokernelSettings::grid(4, 4, 1),
+        microkernel: HypercubeStagedMatmulMicrokernelSettings {
+            cube: CubeStagedMatmulMicrokernelSettings::boxed(
+                PlaneFragmentMatmulMicrokernelSettings::grid(4, 4, 1),
                 MatmulPlaneLayout::new(4, 2),
             )
             .pipelined(Pipelining::DOUBLE),

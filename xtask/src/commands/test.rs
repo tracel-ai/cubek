@@ -40,6 +40,17 @@ pub(crate) fn handle_command(
             &format!("Test on backend {backend:?}"),
         )?;
 
+        // The random family's accuracy tests live with its microkernels, which no crate above
+        // runs, behind a feature off by default: its unit tests alone, the family alone.
+        let random = format!("std,random,{backend}");
+        build_helpers::custom_crates_tests(
+            vec!["cubek-microkernel"],
+            vec!["--lib", "--no-default-features", "--features", &random],
+            None,
+            None,
+            &format!("Test cubek-microkernel's random family, backend {backend:?}"),
+        )?;
+
         // The seam: cubek-matmul must build and pass with either architecture alone, or the
         // cfg attributes rot. Tiled alone builds every target and runs the tests whose kernel
         // the auto strategy picks; its routine tests are the default pass's. The

@@ -46,6 +46,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }
+cubek-microkernel = { workspace = true, features = ["testing"] }
 cubek-test-utils = { workspace = true }
 num-complex = { workspace = true }
 

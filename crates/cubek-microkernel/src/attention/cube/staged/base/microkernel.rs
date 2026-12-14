@@ -1,0 +1,550 @@
+use super::CubeStagedAttentionMicrokernel;
+use crate::attention::walkers::{
+    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_plane_partials,
+};
+use crate::attention::{DV, S, StepBias};
+use crate::split_keys_merge::SlotBox;
+use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
+use cubecl::tile::stage::OperandPair;
+use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile, Walk};
+use cubecl::{self as cubecl, cube, prelude::*};
+
+/// The single slot reused by the unpipelined trailing masked walk.
+const TAIL_SLOT: usize = 0;
+
+/// A cube's slice of a staged walk over keys: which steps of the walk it takes and how those steps
+/// map back to global key steps for unmasked-prefix accounting.
+#[derive(CubeType, Clone, Copy)]
+struct StepRun {
+    pub walk_start: usize,
+    pub first_step: usize,
+    pub step_count: usize,
+    #[cube(comptime)]
+    pub region_key_count: usize,
+    #[cube(comptime)]
+    pub turn_count: usize,
+}
+
+#[cube]
+impl StepRun {
+    /// One cube walking the first `step_count` consecutive steps of its box.
+    fn cube(step_count: usize, #[comptime] region_key_count: usize) -> Self {
+        StepRun {
+            walk_start: 0usize.runtime(),
+            first_step: 0usize.runtime(),
+            step_count,
+            region_key_count,
+            turn_count: 1usize,
+        }
+    }
+
+    /// One cube of `turn_count` cubes taking steps in turns starting at global step `first_step`.
+    fn interleaved(
+        first_step: usize,
+        step_count: usize,
+        #[comptime] region_key_count: usize,
+        #[comptime] turn_count: usize,
+    ) -> Self {
+        StepRun {
+            walk_start: 0usize.runtime(),
+            first_step,
+            step_count,
+            region_key_count,
+            turn_count,
+        }
+    }
+
+    /// One cube walking `step_count` consecutive steps starting at step `first_step`.
+    fn slice(first_step: usize, step_count: usize, #[comptime] region_key_count: usize) -> Self {
+        StepRun {
+            walk_start: first_step,
+            first_step,
+            step_count,
+            region_key_count,
+            turn_count: 1usize,
+        }
+    }
+}
+
+/// The body of [`CubeStagedAttentionMicrokernel::attention`].
+#[cube]
+pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    query: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &StepBias,
+    steps: usize,
+    scale: EA,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] storage: StageStorage,
+) {
+    // The keys and values are cut to the attended keys from the first: every stage but the walk's
+    // last lies inside them, and fills unchecked.
+    let mut planes = staged_walk::<EA, EV>(
+        || cube.walk().over_run(S),
+        StepRun::cube(steps, microkernel.seq_kv()),
+        out,
+        query,
+        key,
+        value,
+        bias,
+        scale,
+        microkernel,
+        storage,
+    );
+
+    store_box_rows(&mut planes, cube, out, logsumexp);
+}
+
+/// The body of [`CubeStagedAttentionMicrokernel::attention_partial`]: the cube's run walked with
+/// planes that read its stage (`staged_walk`), then each plane's partial left in its slot.
+#[cube]
+pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
+    partitioning: &Partitioning,
+    out: &Tile,
+    query: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &StepBias,
+    steps: usize,
+    scale: EA,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] storage: StageStorage,
+) -> SlotBox {
+    // The cubes take the steps in turns, this one every `splits` from its first. Its steps rise,
+    // and only a box's last are masked, so the ones every row sees whole come first and take no
+    // bias. A step of the walk is a region of the keys, a page of steps where the keys are paged.
+    let run = partitioning.walk();
+    let first = run.region(0).origin(S) / microkernel.seq_kv();
+    let mut planes = staged_walk::<EA, EV>(
+        || partitioning.walk(),
+        StepRun::interleaved(first, steps, microkernel.seq_kv(), splits),
+        out,
+        query,
+        key,
+        value,
+        bias,
+        scale,
+        microkernel,
+        storage,
+    );
+
+    // The cube's run starts at its step of the first `splits`, the cubes taking them in turns:
+    // that step is its slot.
+    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+        &mut planes,
+        &run,
+        first,
+        slot_out,
+        slot_max,
+        slot_sum,
+        microkernel.layout,
+        comptime!(microkernel.planes_merge_over(out.space().extent(DV))),
+        splits,
+    )
+}
+
+/// The body of [`CubeStagedAttentionMicrokernel::attention_shared`]: the cube's run walked with
+/// planes that read its stage (`staged_walk`), then its rows normalized into the box's output where
+/// it is the box's only holder, else left in its slot for the last holder to merge.
+#[cube]
+pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
+    cube: &Region,
+    first: usize,
+    steps: usize,
+    run: &Walk,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    query: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &StepBias,
+    scale: EA,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    holder: usize,
+    holders: usize,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] storage: StageStorage,
+) {
+    let value_dim = comptime!(out.space().extent(DV));
+
+    // Every stage but the box's last lies inside the attended keys, and fills unchecked.
+    let mut planes = staged_walk::<EA, EV>(
+        || cube.walk().over_run(S),
+        StepRun::slice(first, steps, microkernel.seq_kv()),
+        out,
+        query,
+        key,
+        value,
+        bias,
+        scale,
+        microkernel,
+        storage,
+    );
+
+    if holders == 1 {
+        store_box_rows(&mut planes, cube, out, logsumexp);
+    } else {
+        record_shared_holder_partial::<EA, EV, E>(
+            &mut planes,
+            cube,
+            run,
+            out,
+            logsumexp,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            counter,
+            holder,
+            holders,
+            microkernel,
+            splits,
+            value_dim,
+        );
+    }
+}
+
+/// Stage `query` once for every plane and open the cube's fragment planes over `walk`.
+#[cube]
+fn open_fragment_planes<EA: Float, EV: Float>(
+    walk: &Walk,
+    query: &Tile,
+    out: &Tile,
+    key: &Tile,
+    value: &Tile,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+) -> PlaneFragmentAttention<EA, EV> {
+    let plane = microkernel.plane;
+    // Staged once for every plane, laid out as the stages of keys and values are.
+    let storage = comptime!(microkernel.query_storage(&query.space()));
+    let query = query_for_planes(query, walk, plane, storage);
+    PlaneFragmentAttention::<EA, EV>::open(
+        walk,
+        &query,
+        out,
+        key,
+        value,
+        plane,
+        comptime!(microkernel.layout.counts().to_vec()),
+        microkernel.pipelining.fragments,
+    )
+}
+
+/// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
+#[cube]
+fn walk_unmasked_then_tail<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    unmasked_walk: Walk,
+    tail_walk: Walk,
+    run: StepRun,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    unmasked_bias: &Tile,
+    bias: &StepBias,
+    scale: EA,
+) {
+    let unmasked = bias.unmasked_steps(
+        run.first_step,
+        run.step_count,
+        run.region_key_count,
+        run.turn_count,
+    );
+    walk_pipelined::<EA, EV>(
+        stages,
+        unmasked_walk.range(run.walk_start, unmasked),
+        planes,
+        unmasked_bias,
+        scale,
+    );
+    walk_tail::<EA, EV>(
+        stages,
+        tail_walk.range(run.walk_start + unmasked, run.step_count - unmasked),
+        planes,
+        &bias.masked,
+        scale,
+    );
+}
+
+/// Walk `walk` through the pipelined ring, summing each stage's scores with `bias`.
+#[cube]
+fn walk_pipelined<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    walk: Walk,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    bias: &Tile,
+    scale: EA,
+) {
+    stages.walk(walk, |slot, stage| {
+        slot.consume(|key, value| {
+            for plane in stage {
+                planes.step(&plane, key, value, bias, scale);
+            }
+        });
+    });
+}
+
+/// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
+/// boundary tail emits a single step body and allocates no second set of prefetch buffers.
+#[cube]
+fn walk_tail<EA: Float, EV: Float>(
+    stages: &mut Stages<OperandPair>,
+    walk: Walk,
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    bias: &Tile,
+    scale: EA,
+) {
+    for stage in walk {
+        stages.fill(TAIL_SLOT, &stage);
+        stages.slot_mut(TAIL_SLOT).publish();
+        stages.consume(TAIL_SLOT, &stage, |key, value| {
+            for plane in &stage {
+                planes.step(&plane, key, value, bias, scale);
+            }
+        });
+    }
+}
+
+/// Normalize and write `cube`'s rows into `out` and, when present, its row logsumexp.
+#[cube]
+fn store_box_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+) {
+    store_fragment_rows(planes, cube, out);
+
+    #[comptime]
+    match logsumexp {
+        ComptimeOption::Some(logsumexp) => planes.store_logsumexp(cube, logsumexp),
+        ComptimeOption::None => {}
+    }
+}
+
+/// Write this holder's partial, count arrival, and merge every holder's slots when last.
+#[cube]
+fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    cube: &Region,
+    run: &Walk,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    holder: usize,
+    holders: usize,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] value_dim: usize,
+) {
+    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+        planes,
+        run,
+        holder,
+        slot_out,
+        slot_max,
+        slot_sum,
+        microkernel.layout,
+        comptime!(microkernel.planes_merge_over(value_dim)),
+        splits,
+    );
+
+    // The partial lands at device scope before the cube counts itself in.
+    sync_storage();
+
+    let arrived = count_shared_arrival(arrivals, counter);
+
+    // Uniform across the cube: only the box's last cube merges.
+    if arrived as usize + 1 == holders {
+        merge_shared_holder_slots::<EA, E>(
+            cube,
+            out,
+            logsumexp,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            counter,
+            holders,
+            microkernel,
+            splits,
+            value_dim,
+        );
+    }
+}
+
+/// Atomically increment `arrivals[counter]` from unit 0 and broadcast the prior count to the cube.
+#[cube]
+fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
+    let mut arrived = Shared::<[u32]>::new_slice(1usize);
+    if UNIT_POS == 0 {
+        arrived[0] = arrivals[counter].fetch_add(1u32);
+    }
+    sync_cube();
+    arrived[0]
+}
+
+/// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
+/// arrival counter.
+#[cube]
+fn merge_shared_holder_slots<EA: Float, E: Float>(
+    cube: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    holders: usize,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] value_dim: usize,
+) {
+    // What every other holder stored is acquired before it is read.
+    sync_storage();
+
+    let queries = microkernel.plane.seq_q();
+    // A slot for each holder, as many as the cubes along the box's keys.
+    let merge = comptime!(PlaneSplitKeysMergeMicrokernel::counted(
+        microkernel.units,
+        value_dim,
+        splits,
+        queries
+    ));
+
+    for plane in cube.planes() {
+        let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
+
+        merge.runtime().merge_slot_rows::<EA, E, Const<1>>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            &out.at(&plane),
+            &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+            plane_box.first_row,
+            plane_box.seq_q,
+            holders,
+        );
+    }
+
+    if UNIT_POS == 0 {
+        arrivals[counter].store(0u32);
+    }
+}
+
+/// A cube's planes over `run` of `make_walk()`: its query staged once, its keys and values a
+/// stage at a time through the ring for every plane, as they are stored, each plane taking its
+/// part of every stage into its rows of one head with the plane fragment microkernel. Returns
+/// the planes' rows as the walk leaves them, the keys' per-tensor scale on the score the
+/// softmax reads (`StagedCache`), for the level above
+/// to end.
+///
+/// When `bias.unmasked` is present, the unmasked prefix runs pipelined through `stages.walk`
+/// and the short boundary tail runs one stage at a time through [`TAIL_SLOT`], avoiding a
+/// second pipelined schedule and its duplicate step body and register buffers. When absent
+/// (under a window or per-cell mask), the whole walk carries `bias.masked` and runs pipelined.
+///
+/// `out` and `query`, which span no key, are windowed to the cube's box; `key`, `value` and
+/// `bias` are read at the walk's regions, each stage of them held as `storage`, the unmasked
+/// steps summed with no bias ([`StepBias`]). The cube meets on the ring's `sync_cube`, its
+/// planes each on their own `sync_plane`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn staged_walk<EA: Float, EV: Float>(
+    make_walk: impl Fn() -> Walk,
+    run: StepRun,
+    out: &Tile,
+    query: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &StepBias,
+    scale: EA,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] storage: StageStorage,
+) -> PlaneFragmentAttention<EA, EV> {
+    let walk = make_walk();
+    let mut planes = open_fragment_planes::<EA, EV>(&walk, query, out, key, value, microkernel);
+
+    sync_cube();
+
+    let decoded = comptime!(Some(microkernel.plane.decoded_stage()));
+    let cache = planes.cache();
+    // The stages hold the keys and values as stored, without the scales the planes' sums take
+    // out of them.
+    let mut stages = Stages::smem(
+        &walk,
+        &cache.key,
+        &cache.value,
+        storage,
+        microkernel.pipelining,
+        decoded,
+    );
+
+    #[comptime]
+    match &bias.unmasked {
+        ComptimeOption::Some(unmasked) => walk_unmasked_then_tail::<EA, EV>(
+            &mut stages,
+            walk,
+            make_walk(),
+            run,
+            &mut planes,
+            unmasked,
+            bias,
+            scale,
+        ),
+        ComptimeOption::None => walk_pipelined::<EA, EV>(
+            &mut stages,
+            walk.range(run.walk_start, run.step_count),
+            &mut planes,
+            &bias.masked,
+            scale,
+        ),
+    }
+
+    // Nothing reads a stage once the walk is over: what the cube declares after it takes their
+    // bytes, once every unit is past its last read
+    // ([`walk_then_shared_memory`](CubeStagedAttentionMicrokernel::walk_then_shared_memory)).
+    stages.free();
+    sync_cube();
+
+    planes
+}
+
+/// Every plane's rows of `cube` normalized and written into `out`, `cube`'s window of the
+/// output. The softmax and the output read how many planes share a plane's rows off the
+/// plane's region of the walk's first step, whether or not the walk took one. Planes that split
+/// the same rows' keys meet here: the softmax merges their rows' state
+/// ([`OnlineSoftmax::normalizer`](cubecl::tile::ops::softmax::OnlineSoftmax::normalizer)), and
+/// the output sums their products
+/// ([`PlanesOutput`](cubecl::tile::kind::PlanesOutput)).
+#[cube]
+fn store_fragment_rows<EA: Float, EV: Float>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    cube: &Region,
+    out: &Tile,
+) {
+    let mut output = out.planes_output::<EA>(cube);
+
+    for plane in cube.planes() {
+        let sum = planes.normalized_sum_at(&plane);
+        output.drain(&sum, &plane);
+    }
+
+    output.write();
+}

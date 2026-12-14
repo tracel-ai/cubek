@@ -6,9 +6,8 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
-use cubek_attention::kernels::{
-    AttentionLaunch, AttentionScoring, AttentionTensors, DirectAttention, ScoreScale,
-    UnitAttentionRoutine,
+use cubek_attention::{
+    Attention, AttentionKernel, AttentionScoring, AttentionStrategy, AttentionTensors, ScoreScale,
 };
 use cubek_attention_backward::AttentionBackwardTensors;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, UnitAttentionBackward};
@@ -46,6 +45,14 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         .dtype(u32::elem_type_native())
         .custom(vec![case.seq_kv as f32])
         .generate_without_host_data();
+    let (batch, queries, heads, value_dim) = (case.batch, case.seq_q, case.heads, case.val_dim);
+    let (_, out) =
+        PlainTensor::empty_contiguous(&client, [batch, queries, heads, value_dim].into(), element);
+    let (logsumexp, logsumexp_rows) = PlainTensor::empty_contiguous(
+        &client,
+        [batch, heads, queries].into(),
+        f32::elem_type_native(),
+    );
     let tensors = AttentionTensors::new(
         &client,
         query.clone(),
@@ -56,17 +63,16 @@ fn the_backward_pass_reads_the_forward_it_follows() {
             visibility: case.visibility,
             scale: ScoreScale::Custom(case.scale() as f32),
         },
+        out.clone(),
     )
     .expect("the case's tensors are verified")
-    .with_logsumexp()
+    .with_logsumexp(logsumexp_rows)
     .expect("a float cache's attention writes its logsumexp");
-    let logsumexp = tensors.logsumexp().expect("asked for");
-    let out = DirectAttention(UnitAttentionRoutine)
-        .launch_lead_on(&hw, tensors)
+    Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit))
+        .execute(&tensors)
         .expect("the unit routine runs everywhere");
-    let [batch, queries, heads, value_dim] = out.shape().dims::<4>();
-    let strides = out.strides().clone();
-    let out = PlainTensor::from_handle(out).viewed(Metadata::new(
+    let strides = out.binding().strides.clone();
+    let out = out.viewed(Metadata::new(
         [batch, heads, queries, value_dim],
         [strides[0], strides[2], strides[1], strides[3]],
     ));

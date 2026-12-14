@@ -10,8 +10,8 @@ mod lines;
 mod partial;
 mod region;
 
-pub use carrier::*;
-pub use columns::*;
-pub use lines::*;
-pub use partial::*;
-pub use region::*;
+pub use carrier::UnitCarrierWriteMicrokernel;
+pub use columns::UnitGroupColumnWriteMicrokernel;
+pub use lines::UnitLinesWriteMicrokernel;
+pub use partial::UnitPartialStoreMicrokernel;
+pub use region::UnitRegionWriteMicrokernel;

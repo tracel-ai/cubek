@@ -1,9 +1,7 @@
-mod base;
-mod microkernel;
-mod plane;
-mod settings;
+mod layout;
+mod staged;
+mod unstaged;
 
-pub use base::*;
-pub use microkernel::*;
-pub use plane::*;
-pub use settings::*;
+pub use layout::CubePlaneLayout;
+pub use staged::{CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings};
+pub use unstaged::{CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings};

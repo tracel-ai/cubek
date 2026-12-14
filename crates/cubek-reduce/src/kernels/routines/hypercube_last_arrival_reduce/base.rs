@@ -213,7 +213,7 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             problem,
             &microkernel,
             LaneCountLimits {
-                widest_line: microkernel.widest_line(),
+                widest_line: problem.work_item().widest_line(hw),
                 extra_elements,
                 extra_alignments,
             },
@@ -456,10 +456,7 @@ mod tests {
 
     prepares_more_row_axes_than_the_grid_holds!(HypercubeLastArrivalReduceRoutine);
     declines_lacking_every_feature!(HypercubeLastArrivalReduceRoutine);
-    names_its_setting!(
-        HypercubeLastArrivalReduceRoutine,
-        "planes=4 lane_slots=32 unit_lines=32"
-    );
+    names_its_setting!(HypercubeLastArrivalReduceRoutine, "planes=4 unit_lines=32");
     estimates_its_microkernel!(
         HypercubeLastArrivalReduceRoutine,
         ReduceRoutineProblem::work_item

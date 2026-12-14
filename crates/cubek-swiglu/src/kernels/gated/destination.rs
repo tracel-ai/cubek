@@ -19,7 +19,7 @@ use cubecl::tile::{
 };
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube, prelude::*, unexpanded};
 use cubek_microkernel::swiglu::cube::{
-    BoundScalar, BoundScalarArgs, CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    BoundScalar, BoundScalarArgs, CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
     Nvfp4OutputLayout, SwigluBoxBounds,
 };
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI, S};
@@ -77,7 +77,7 @@ pub struct GatedNvfp4SinkArg {
     pub bound: BoundScalar,
     pub layout: Nvfp4OutputLayout,
     #[cube(comptime)]
-    pub microkernel: CubeRegionSwigluNvfp4Microkernel,
+    pub microkernel: CubeRegionNvfp4SwigluMicrokernel,
 }
 
 /// Output sink selected at launch time for [`GatedSwigluDestination`].
@@ -399,7 +399,7 @@ pub enum GatedSwigluSinkOperand {
     },
     Nvfp4 {
         output: GatedQuantizedOutput,
-        microkernel: CubeRegionSwigluNvfp4Microkernel,
+        microkernel: CubeRegionNvfp4SwigluMicrokernel,
     },
 }
 
@@ -466,7 +466,7 @@ impl DestinationLaunch for GatedSwigluDestination {
 /// Builds a [`GatedSwigluSinkArgArgs::Nvfp4`] from a validated [`GatedQuantizedOutput`].
 fn nvfp4_sink_arg(
     nvfp4: GatedQuantizedOutput,
-    microkernel: CubeRegionSwigluNvfp4Microkernel,
+    microkernel: CubeRegionNvfp4SwigluMicrokernel,
 ) -> GatedSwigluSinkArgArgs {
     // SAFETY: the launch's `GatedProductCall::served_tensors` ran `validate_handles()`, verifying
     // alignment and usable byte capacity for `bound`, `out_words`, `out_scales`, and
@@ -600,7 +600,7 @@ mod tests {
         for bound in [BoundElement::F32, BoundElement::F16, BoundElement::Bf16] {
             let output = nvfp4_output(bound);
             assert_eq!(output.validate_handles(), Ok(()), "{bound:?}");
-            let microkernel = CubeRegionSwigluNvfp4Microkernel::new(ElemType::from(bound));
+            let microkernel = CubeRegionNvfp4SwigluMicrokernel::new(ElemType::from(bound));
             let GatedSwigluSinkArgArgs::Nvfp4(arg) = nvfp4_sink_arg(output, microkernel) else {
                 panic!("an NVFP4 output builds the NVFP4 sink's argument");
             };

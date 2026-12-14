@@ -6,10 +6,14 @@ mod visibility;
 mod visible_keys;
 mod work_item;
 
-pub use dimensions::*;
-pub use microkernel::*;
-pub use operand::*;
-pub use staging_count::*;
-pub use visibility::*;
-pub use visible_keys::*;
-pub use work_item::*;
+pub use dimensions::{B, D, DV, G, KV, Q, S};
+pub use microkernel::AttentionMicrokernel;
+pub use operand::{AttentionOperand, AttentionOperands, CacheLines, CacheOrder};
+pub use staging_count::AttentionStagingCount;
+pub use visibility::{AttentionVisibility, QueryPlacement};
+pub use visible_keys::{StepBias, VisibleKeys};
+#[cfg(feature = "testing")]
+pub use work_item::AttentionRead;
+#[cfg(not(feature = "testing"))]
+pub(crate) use work_item::AttentionRead;
+pub use work_item::{AttentionCacheKind, AttentionReading, AttentionWorkItem};

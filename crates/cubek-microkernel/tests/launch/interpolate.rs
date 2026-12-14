@@ -6,18 +6,21 @@
 //! contraction, whatever weights it is handed.
 
 use cubecl::prelude::*;
-use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Partitioning, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::interpolate::InterpolateWorkItem;
 use cubek_microkernel::interpolate::cube::{
-    CubeInterpolateMicrokernel, CubeInterpolateMicrokernelSettings, cube_interpolate_microkernel,
+    CubeInterpolateMicrokernel, CubeInterpolateMicrokernelSettings,
+};
+use cubek_microkernel::interpolate::{
+    InterpolateCubeSpace, InterpolateOperand, InterpolateWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-use super::window::{BATCH, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W};
-pub use super::window::{Channels, WindowDimension, WindowedLaunch};
+use super::window::{
+    BATCH, Channels, OUTPUT_H, OUTPUT_W, TAP_H, TAP_W, WindowDimension, WindowedLaunch,
+};
 
 /// An interpolate microkernel ready to launch.
 #[derive(Debug, Clone, Copy)]
@@ -27,23 +30,35 @@ pub struct InterpolateLaunch {
 }
 
 impl InterpolateLaunch {
+    /// The microkernel `picked_on` picks, launched on `hw`, the input and the output bound at the
+    /// widest width up to `widest` that it admits for a unit's channels.
+    ///
     /// # Errors
     ///
-    /// Why the device runs no interpolate microkernel, or why the `channels` do not walk in whole
-    /// blocks of the plane.
+    /// Why `picked_on` runs no interpolate microkernel, or why the `channels` do not walk in whole
+    /// blocks of `hw`'s plane.
     pub fn new(
-        hw: &Hardware,
+        [hw, picked_on]: [&Hardware; 2],
         windows: [WindowDimension; 2],
         input: [usize; 2],
         channels: Channels,
+        widest: usize,
     ) -> Result<Self, Decline> {
-        let windowed = WindowedLaunch::new(hw, windows, input, channels)?;
         let item = InterpolateWorkItem {
-            channels: channels.per_unit,
-            outputs: channels.per_unit,
+            output_count: channels.per_unit,
         };
-        let microkernel =
-            CubeInterpolateMicrokernel::best(hw, &item, &CubeInterpolateMicrokernelSettings)?;
+        let microkernel = CubeInterpolateMicrokernel::best(
+            picked_on,
+            &item,
+            &CubeInterpolateMicrokernelSettings,
+        )?;
+        let mut vectorization = Vectorization::new();
+        let cube_space = InterpolateCubeSpace {
+            channel_count: channels.per_unit,
+        };
+        microkernel.vectorize(&cube_space, &mut vectorization);
+        let width = vectorization.width(InterpolateOperand::Input, |_| widest);
+        let windowed = WindowedLaunch::new(hw, windows, input, channels, width)?;
         Ok(Self {
             microkernel,
             windowed,
@@ -92,6 +107,12 @@ impl InterpolateLaunch {
 }
 
 /// Every cube walking its channels, a block at a time.
+///
+/// - `input`: the NHWC input, gathered over every output position's window, zero past its edge.
+/// - `weights`: one weight for each tap of each output position, `[1, oh, ow, th, tw]`.
+/// - `output`: the NHWC output, one cell per output position and channel.
+/// - `partitioning`: the cubes, the planes' rows and the units' cells and channel runs.
+/// - `microkernel`: what each block of a cube's walk runs.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -110,12 +131,11 @@ fn cube_interpolate_kernel<E: Float>(
     let output = output.tile_mut(&partitioning);
     for cube in partitioning {
         for block in cube.walk() {
-            cube_interpolate_microkernel(
+            microkernel.runtime().interpolate(
                 &block,
                 &output.at(&block),
                 &weights.at(&block),
                 &input.at(&block),
-                microkernel,
             );
         }
     }

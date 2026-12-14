@@ -1,9 +1,7 @@
 use crate::kernels::routines::cube::packed::PackedTileRoute;
 use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, cube_unstaged_attention_microkernel,
-};
+use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernel;
 use cubek_microkernel::attention::plane::TileStepReads;
 use cubek_microkernel::attention::{AttentionVisibility, B, Q, VisibleKeys};
 
@@ -40,7 +38,7 @@ pub fn cube_shuffle_attention_kernel<
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
@@ -49,8 +47,8 @@ pub fn cube_shuffle_attention_kernel<
     let mask = mask.map(|mask| mask.tile(&partitioning));
 
     let q = query.tile(&partitioning);
-    let k = TileStepReads::<EK>::new(&key.tile(&partitioning));
-    let v = TileStepReads::<EV>::new(&value.tile(&partitioning));
+    let k = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
+    let v = TileStepReads::<EV>::from_tile(&value.tile(&partitioning));
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
@@ -116,7 +114,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
     max_q_blocks: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -164,7 +162,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -209,7 +207,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
@@ -255,10 +253,10 @@ fn run_cube_shuffle_if_in_bounds<EA: Float, EQ: Float, EK: Float, EV: Float, EO:
     lse: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
 ) {
-    if u32::cast_from(cube.origin(Q)) < visible.seq_q {
+    if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
         run_cube_shuffle_active::<EA, EQ, EK, EV, EO, N>(
             cube,
             q,
@@ -284,22 +282,23 @@ fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float
     lse: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
     #[comptime] value_dim: usize,
 ) {
     let steps = visible.steps(cube, microkernel.seq_q(), microkernel.region_keys(), 1usize);
 
-    cube_unstaged_attention_microkernel::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
-        cube,
-        &o.at(cube),
-        &lse.clone().map(|lse| lse.at(cube)),
-        &q.at(cube),
-        k,
-        v,
-        visible,
-        steps,
-        EA::cast_from(scale),
-        value_dim,
-        microkernel,
-    );
+    microkernel
+        .runtime()
+        .attention::<EA, EQ, EO, N, TileStepReads<EK>, TileStepReads<EV>>(
+            cube,
+            &o.at(cube),
+            &lse.clone().map(|lse| lse.at(cube)),
+            &q.at(cube),
+            k,
+            v,
+            visible,
+            steps,
+            EA::cast_from(scale),
+            value_dim,
+        );
 }

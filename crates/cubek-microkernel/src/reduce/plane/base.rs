@@ -1,10 +1,6 @@
-use crate::reduce::plane::{
-    PlaneColumnsReduceMicrokernel, PlaneLineReduceMicrokernel, plane_columns_reduce_microkernel,
-    plane_line_reduce_microkernel,
-};
-use crate::reduce::{
-    Accumulable, ReduceOperand, ReduceWorkItem, TOP_K_LANE_SLOT_COUNTS, lines_across, plane_levels,
-};
+use crate::reduce::columns::RowColumns;
+use crate::reduce::plane::{PlaneColumnsReduceMicrokernel, PlaneLineReduceMicrokernel};
+use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
 use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -26,23 +22,12 @@ pub struct PlaneShuffleReduceMicrokernel {
     /// Units of the plane, as wide as the device commits to.
     #[cube(comptime)]
     lanes: usize,
-    #[cube(comptime)]
-    lane_slots: usize,
     /// Lines of rows its units lie across side by side ([`across_rows`](Self::across_rows)).
     #[cube(comptime)]
     lines_across: usize,
 }
 
 impl PlaneShuffleReduceMicrokernel {
-    pub fn new(item: ReduceWorkItem, lanes: usize, lane_slots: usize) -> Self {
-        Self {
-            item,
-            lanes,
-            lane_slots,
-            lines_across: 1,
-        }
-    }
-
     /// This microkernel with its units across as many lines of rows, `width` wide, as one memory
     /// transaction of `hw` holds, where its lines run across the reduced dimension and `rows`
     /// rows there are; one line of rows where its lines run along it.
@@ -56,11 +41,19 @@ impl PlaneShuffleReduceMicrokernel {
     /// Where its Assumption is broken.
     pub fn across_rows(self, hw: &Hardware, width: usize, rows: usize) -> Self {
         Self {
-            lines_across: lines_across(hw, &self.item, width, rows.div_ceil(width), self.lanes),
+            lines_across: RowColumns::across(
+                hw,
+                &self.item,
+                width,
+                rows.div_ceil(width),
+                self.lanes,
+            )
+            .column_count,
             ..self
         }
     }
 
+    /// Lines of rows its units lie across side by side ([`across_rows`](Self::across_rows)).
     pub fn lines_across(&self) -> usize {
         self.lines_across
     }
@@ -70,42 +63,42 @@ impl PlaneShuffleReduceMicrokernel {
     /// the plane's units laid across them and in turns along the reduced dimension, every step
     /// of which the plane walks.
     pub fn levels(&self, owner: &[(Dimension, usize)]) -> Levels {
-        plane_levels(owner, self.lines_across, self.lanes)
+        RowColumns {
+            lane_count: self.lanes,
+            column_count: self.lines_across,
+        }
+        .plane_levels(owner)
     }
 
+    /// Units of its plane, the plane width the device commits to.
     pub fn lanes(&self) -> usize {
         self.lanes
-    }
-
-    /// As [`UnitDirectReduceMicrokernel::widest_line`](crate::reduce::unit::UnitDirectReduceMicrokernel::widest_line).
-    ///
-    /// # Panics
-    ///
-    /// Where its item breaks an Assumption of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem): a
-    /// top-k that keeps no value.
-    pub fn widest_line(&self) -> Option<usize> {
-        self.item
-            .operation
-            .widest_line_at_lane_slot_count(self.lane_slots)
     }
 }
 
 #[cube]
 impl PlaneShuffleReduceMicrokernel {
-    /// `plane`'s rows of `input` reduced into `out` and `indices` at the same region
-    /// (`plane_shuffle_reduce_microkernel`), `plane` a region of the levels
-    /// [`levels`](PlaneShuffleReduceMicrokernel::levels) states.
+    /// `plane`'s rows of `input` reduced into `out` and `indices` at the same region, `plane` a
+    /// region of the levels [`levels`](PlaneShuffleReduceMicrokernel::levels) states.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The plane that runs it is [`lanes`](PlaneShuffleReduceMicrokernel::lanes) wide, the width
+    ///   the device commits to, and that width is a power of two.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each row's result is in its cells of `out` (`k` for a top-k), and its indices in
+    ///   `indices` where the item writes both.
+    /// - Its units meet in the plane's instructions: it issues no barrier.
     ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices`: a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep.
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow.
     pub fn reduce<
         In: Numeric,
         Acc: Numeric,
@@ -125,26 +118,20 @@ impl PlaneShuffleReduceMicrokernel {
             input,
             out,
             indices,
-            comptime!(PlaneShuffleReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                lane_slots: self.lane_slots,
-                lines_across: self.lines_across
-            }),
+            self.item,
+            self.lanes,
+            self.lines_across,
         )
     }
 }
 
-/// What a measurement settles for a plane's microkernel: its top-k lane slots. Its lanes are the
-/// device's.
+/// A plane's microkernel settles nothing by measurement: its lanes are the device's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneShuffleReduceMicrokernelSettings {
-    pub lane_slot_count: usize,
-}
+pub struct PlaneShuffleReduceMicrokernelSettings;
 
 impl core::fmt::Display for PlaneShuffleReduceMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "lane_slots={}", self.lane_slot_count)
+        write!(f, "default")
     }
 }
 
@@ -158,20 +145,6 @@ impl core::fmt::Display for PlaneShuffleReduceMicrokernel {
     }
 }
 
-/// The plane microkernel at `settings`, where `hw` commits to a plane width.
-fn candidate_of(
-    hw: &Hardware,
-    item: ReduceWorkItem,
-    settings: &PlaneShuffleReduceMicrokernelSettings,
-) -> Option<PlaneShuffleReduceMicrokernel> {
-    let lanes = hw.plane_dim().ok()?;
-    Some(PlaneShuffleReduceMicrokernel::new(
-        item,
-        lanes as usize,
-        settings.lane_slot_count,
-    ))
-}
-
 impl Microkernel for PlaneShuffleReduceMicrokernel {
     type WorkItem = ReduceWorkItem;
     type Settings = PlaneShuffleReduceMicrokernelSettings;
@@ -181,19 +154,27 @@ impl Microkernel for PlaneShuffleReduceMicrokernel {
     const DECLINE: &'static str = "the plane reduce needs a plane width the device commits to";
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        TOP_K_LANE_SLOT_COUNTS
-            .map(|lane_slot_count| PlaneShuffleReduceMicrokernelSettings { lane_slot_count })
-            .to_vec()
+        vec![PlaneShuffleReduceMicrokernelSettings]
     }
 
+    /// One where `hw` commits to a plane width, its units across one line of rows.
     fn candidates(
         hw: &Hardware,
         item: &ReduceWorkItem,
-        settings: &Self::Settings,
+        _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        candidate_of(hw, *item, settings).into_iter()
+        let item = *item;
+        hw.plane_dim().ok().into_iter().map(move |lanes| Self {
+            item,
+            lanes: lanes as usize,
+            lines_across: 1,
+        })
     }
 
+    /// # Panics
+    ///
+    /// Where its item writes what its operation does not allow
+    /// ([`ReduceWorkItem::requirement`]).
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<ReduceOperand>) {
         vectorization.require(self.item.requirement());
     }
@@ -215,7 +196,7 @@ impl Microkernel for PlaneShuffleReduceMicrokernel {
 /// [`lines_across`](PlaneShuffleReduceMicrokernel::lines_across) lines of rows wide
 /// ([`PlaneColumnsReduceMicrokernel`]).
 #[cube]
-pub(crate) fn plane_shuffle_reduce_microkernel<
+fn plane_shuffle_reduce_microkernel<
     In: Numeric,
     Acc: Numeric,
     Out: Numeric,
@@ -227,30 +208,34 @@ pub(crate) fn plane_shuffle_reduce_microkernel<
     input: &Tile,
     out: &Tile,
     indices: &ComptimeOption<Tile>,
-    #[comptime] microkernel: PlaneShuffleReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] lines_across: usize,
 ) {
-    match microkernel.lines_across == 1 {
-        true => plane_line_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            plane,
-            input,
-            out,
-            indices,
-            comptime!(PlaneLineReduceMicrokernel::new(
-                microkernel.item,
-                microkernel.lanes
-            )),
-        ),
-        false => plane_columns_reduce_microkernel::<In, Acc, Out, Idx, N, C>(
-            plane,
-            input,
-            out,
-            indices,
-            comptime!(PlaneColumnsReduceMicrokernel::new(
-                microkernel.item,
-                microkernel.lanes,
-                microkernel.lines_across
-            )),
-        ),
+    match lines_across == 1 {
+        true => comptime!(PlaneLineReduceMicrokernel::new(item, lanes))
+            .runtime()
+            .reduce::<In, Acc, Out, Idx, N, C>(plane, input, out, indices),
+        false => comptime!(PlaneColumnsReduceMicrokernel::new(
+            item,
+            lanes,
+            lines_across
+        ))
+        .runtime()
+        .reduce::<In, Acc, Out, Idx, N, C>(plane, input, out, indices),
+    }
+}
+
+#[cfg(test)]
+impl PlaneShuffleReduceMicrokernel {
+    /// The microkernel of `item` on a plane of `lanes` units, across one line of rows: what the
+    /// component tests launch.
+    pub(crate) fn new(item: ReduceWorkItem, lanes: usize) -> Self {
+        Self {
+            item,
+            lanes,
+            lines_across: 1,
+        }
     }
 }
 
@@ -289,7 +274,6 @@ mod tests {
     #[test]
     fn lines_across_the_rows_lie_a_transaction_across() {
         const LANE_COUNT: usize = 32;
-        const LANE_SLOT_COUNT: usize = 32;
         const LINE_LANE_COUNT: usize = 4;
         const ROW_COUNT: usize = 64;
         let hw = devices::m2_pro();
@@ -297,7 +281,7 @@ mod tests {
             lines_along: BATCH,
             ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
         };
-        let plane = PlaneShuffleReduceMicrokernel::new(item, LANE_COUNT, LANE_SLOT_COUNT);
+        let plane = PlaneShuffleReduceMicrokernel::new(item, LANE_COUNT);
         assert_eq!(
             plane
                 .across_rows(&hw, LINE_LANE_COUNT, ROW_COUNT)
@@ -324,13 +308,11 @@ mod tests {
     #[test]
     fn lines_along_the_row_lie_one_across() {
         const LANE_COUNT: usize = 32;
-        const LANE_SLOT_COUNT: usize = 32;
         const LINE_LANE_COUNT: usize = 4;
         const ROW_COUNT: usize = 64;
         let plane = PlaneShuffleReduceMicrokernel::new(
             ReduceWorkItem::along_f32(ReduceOperation::Sum),
             LANE_COUNT,
-            LANE_SLOT_COUNT,
         );
         assert_eq!(
             plane
@@ -340,23 +322,10 @@ mod tests {
         );
     }
 
-    /// Only a top-k bounds the line.
-    #[test]
-    fn its_widest_line_is_its_carriers() {
-        const LANE_COUNT: usize = 32;
-        const LANE_SLOT_COUNT: usize = 32;
-        let sum = PlaneShuffleReduceMicrokernel::new(
-            ReduceWorkItem::along_f32(ReduceOperation::Sum),
-            LANE_COUNT,
-            LANE_SLOT_COUNT,
-        );
-        assert_eq!(sum.widest_line(), None);
-    }
-
     fn sum() -> PlaneShuffleReduceMicrokernel {
         let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
         let lanes = 32;
-        PlaneShuffleReduceMicrokernel::new(item, lanes, TOP_K_LANE_SLOT_COUNTS[0])
+        PlaneShuffleReduceMicrokernel::new(item, lanes)
     }
 
     #[test]
@@ -419,10 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn its_settings_display_their_lane_slots() {
-        let settings = PlaneShuffleReduceMicrokernelSettings {
-            lane_slot_count: 32,
-        };
-        assert_eq!(settings.to_string(), "lane_slots=32");
+    fn its_settings_display_as_the_default() {
+        assert_eq!(PlaneShuffleReduceMicrokernelSettings.to_string(), "default");
     }
 }

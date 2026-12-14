@@ -13,7 +13,8 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tune::Work;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
+    CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedStore,
 };
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -73,7 +74,7 @@ pub type CubeStagedRegionMatmulRoutineBlueprint = CubeStagedMatmulRoutineBluepri
 /// Settings of [`CubeStagedRegionMatmulRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedRegionMatmulRoutineSettings {
-    pub microkernel: CubeStagedMicrokernelSettings,
+    pub microkernel: CubeStagedMatmulMicrokernelSettings,
     /// Planes set aside to fill the stages beside the planes that contract.
     pub filling_planes: usize,
     pub cube_order: CubeOrder,
@@ -81,7 +82,7 @@ pub struct CubeStagedRegionMatmulRoutineSettings {
 
 impl CubeStagedRegionMatmulRoutineSettings {
     fn new(
-        microkernel: CubeStagedMicrokernelSettings,
+        microkernel: CubeStagedMatmulMicrokernelSettings,
         filling_planes: usize,
         cube_order: CubeOrder,
     ) -> Self {
@@ -148,7 +149,7 @@ impl CubeStagedRegionMatmulRoutine {
         grid: Grid,
         sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
     ) -> Result<(), Decline> {
-        if blueprint.microkernel.store != CubeStagedStore::Tma {
+        if blueprint.microkernel.store() != CubeStagedStore::Tma {
             return Err(MATMUL_REGION_NOT_STORED_IN_BOX);
         }
         let roles = tensors.out().roles.count();
@@ -225,7 +226,7 @@ const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
 
 impl Routine for CubeStagedRegionMatmulRoutine {
     type Problem = CubeStagedRegionProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedRegionMatmulRoutineSettings;
     type Blueprint = CubeStagedRegionMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -253,7 +254,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {

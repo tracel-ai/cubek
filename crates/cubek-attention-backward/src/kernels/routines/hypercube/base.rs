@@ -2,7 +2,8 @@
 //! their blueprint, and how they place their cubes.
 
 use crate::kernels::{
-    AttentionBackwardProblem, AttentionBackwardWalk, KeyGradientElement, WalkStages, key_walk_count,
+    AttentionBackwardProblem, AttentionBackwardWalk, KeyGradientElement, WalkSharing, WalkStages,
+    key_walk_count,
 };
 use cubecl::features::AtomicUsage;
 use cubecl::ir::Type;
@@ -10,8 +11,9 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
+use cubek_microkernel::attention_backward::AttentionBackwardWorkItem;
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
-    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
+    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings, QueryGradientMeeting,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -97,17 +99,39 @@ pub(super) fn key_walk_estimate(
     let mut count = key_walk_count(
         problem,
         &walk.partitioning,
-        &microkernel.cube,
+        &microkernel.cube(),
         &walk.shared_memory,
         written,
     )
     .adding_query_gradient();
     if let Some(sharing) = count.sharing.as_mut() {
-        sharing.window_bytes += microkernel.share_bytes(&item) as u64;
-        if microkernel.meets_in_shared() {
-            sharing.drain_atomics =
-                (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64;
-        }
+        add_share(sharing, microkernel, &item);
     }
     walk.estimate(problem, &count)
+}
+
+/// `sharing` with `microkernel`'s share added: the shared memory it opens beside the walk's, and
+/// the atomic adds it drains with ([`met_atomics`]).
+fn add_share(
+    sharing: &mut WalkSharing,
+    microkernel: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) {
+    sharing.window_bytes += microkernel.share_bytes(item) as u64;
+    sharing.drain_atomics = met_atomics(microkernel, item);
+}
+
+/// The atomic adds a stage's share drains with where `microkernel`'s planes meet in shared memory:
+/// one a cell of the sum they met in. None where each plane adds its own rows, which the share's
+/// writes count.
+fn met_atomics(
+    microkernel: &HypercubeKeyGradientMicrokernel,
+    item: &AttentionBackwardWorkItem,
+) -> u64 {
+    match microkernel.meeting() {
+        QueryGradientMeeting::SharedMemory => {
+            (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64
+        }
+        QueryGradientMeeting::Apart => 0,
+    }
 }

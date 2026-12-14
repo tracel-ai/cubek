@@ -1,6 +1,7 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
-use crate::kernels::{AttentionVisibility, PackedLayout, QueryPlacement};
+use crate::kernels::{AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement};
+use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
@@ -11,27 +12,35 @@ use cubek_microkernel::attention::{
     AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
     B, D, DV, G, KV, Q, S,
 };
+use cubek_std::Hardware;
 use cubek_std::routine::EstimatedProblem;
-use cubek_std::tensor::PlainTensor;
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
+use serde::{Deserialize, Serialize};
 
-/// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / group]ᵀ · scale) · value[b, h / group]`, as
-/// the host describes it, its queries along the dimension [`QueryDimension`] says: a single
-/// position's `group` heads are `group` queries of one head.
+/// What every attention routine declines of an empty problem: no sequence, head, query or feature,
+/// whose output holds nothing to write.
+pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::Unserved {
+    why: "an attention routine computes at least one sequence, head, query and feature",
+};
+
+/// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / g]ᵀ · scale) · value[b, h / g]`, `g` the
+/// `group_count`, as the host describes it, its queries along the dimension [`QueryDimension`]
+/// says: a single position's `group_count` heads are `group_count` queries of one head.
 ///
-/// The queries are the last `queries` positions of the attended keys, whose count `len` only the
-/// device holds: `keys` is the capacity the key and value buffers are allocated to, of which the
-/// kernel reads the first `len`.
+/// The queries are the last `query_count` positions of the attended keys, whose count `len` only
+/// the device holds: `key_count` is the capacity the key and value buffers are allocated to, of
+/// which the kernel reads the first `len`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttentionRoutineProblem {
-    pub batch: usize,
-    pub num_kv_heads: usize,
+    pub batch_count: usize,
+    pub kv_head_count: usize,
     /// Query heads per key head.
-    pub group: usize,
-    pub seq_q: usize,
+    pub group_count: usize,
+    pub query_count: usize,
     /// The keys the buffers hold, attended or not.
-    pub seq_kv: usize,
-    pub head_dim: usize,
-    pub val_dim: usize,
+    pub key_count: usize,
+    pub head_dim_count: usize,
+    pub value_dim_count: usize,
     /// Which of the attended keys a query sees.
     pub visibility: AttentionVisibility,
     /// The element each operand is stored in.
@@ -42,12 +51,44 @@ pub struct AttentionRoutineProblem {
     pub start_bytes: AttentionOperands<u64>,
     /// How the keys and values lie.
     pub cache: AttentionCacheLayout,
-    /// Whether every sequence's queries lie end to end, each sequence's run placed by its
-    /// cumulative count: `seq_q` is then the longest run.
-    pub packed_queries: bool,
-    /// Total queries across all sequences when [`packed_queries`](Self::packed_queries) is set
-    /// and the caller's packed query buffer is known; `None` for dense queries or abstract keys.
-    pub packed_query_count: Option<usize>,
+    /// How the queries lie: `query_count` of every sequence along their dimension, or end to end,
+    /// `query_count` then the longest run.
+    pub queries: QueryLayout,
+    /// The query's elements its buffer holds, each counted once however often its view repeats it
+    /// at stride zero: what converting the query writes. Read off its strides at admission; a
+    /// key, which holds no strides, states the elements its extents count, never fewer.
+    pub distinct_query_count: usize,
+    /// The bytes of the caller's workspace where one is attached: what a launch that keeps
+    /// partials, counters or a converted query there needs.
+    pub workspace: Option<AttentionWorkspaceBytes>,
+}
+
+/// How an attention's queries lie.
+///
+/// Dense queries carry the dimension they are read along: a problem whose group's heads lie along
+/// the query dimension does not give back the caller's queries and heads without it.
+///
+/// # Guarantees
+///
+/// Queries end to end are read along their positions ([`dimension`](Self::dimension)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QueryLayout {
+    /// The same count of queries in every sequence, read along `dimension`.
+    Dense { dimension: QueryDimension },
+    /// Every sequence's queries one after another, `total_count` of them, each sequence's run
+    /// placed by its cumulative count.
+    EndToEnd { total_count: usize },
+}
+
+impl QueryLayout {
+    /// The dimension the queries are read along: queries end to end are read along their
+    /// positions.
+    pub fn dimension(self) -> QueryDimension {
+        match self {
+            Self::Dense { dimension } => dimension,
+            Self::EndToEnd { .. } => QueryDimension::Positions,
+        }
+    }
 }
 
 /// How an attention's keys and values lie.
@@ -78,7 +119,7 @@ impl AttentionRoutineProblem {
     /// The element every microkernel of this kind sums in, whatever it reads and writes.
     pub const SUM: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// The widest capacity [`capacity_classes`](Self::capacity_classes) lists: a multiple of
+    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a multiple of
     /// every step of keys a routine walks.
     pub const WIDEST_CAPACITY_CLASS: usize = 2048;
 
@@ -88,24 +129,112 @@ impl AttentionRoutineProblem {
     /// rather than its last step's alone.
     pub const WIDEST_STEP: usize = 256;
 
-    /// The capacities, up to `limit`, a caller compiling ahead of time runs a prefill at: every
-    /// power of two from 2 to [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS), the last
-    /// one inside `limit` standing for it.
+    /// The capacities, up to `limit_count` keys, a caller compiling ahead of time runs a prefill
+    /// at: every power of two from 2 to [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS),
+    /// the last one inside `limit_count` standing for it.
     ///
     /// A routine's launch compiles apart where the capacity is not a multiple of its step of keys,
     /// the walk's last step then bounded. Two is a multiple of no step wider than it, and the
     /// widest class of every step, so a walk over the classes compiles both launches of every
     /// setting; the powers between land the tuning key's buckets
     /// ([`AttentionKey`](crate::kernels::AttentionKey)).
-    pub fn capacity_classes(limit: usize) -> Vec<usize> {
+    ///
+    /// # Guarantees
+    ///
+    /// The classes increase, none past `limit_count`, and the last is `limit_count` where it is at
+    /// most [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS).
+    pub fn capacity_classes_up_to(limit_count: usize) -> Vec<usize> {
         let mut classes = Vec::new();
         for class in std::iter::successors(Some(2usize), |class| Some(class * 2)) {
-            classes.push(class.min(limit));
-            if class >= limit || class >= Self::WIDEST_CAPACITY_CLASS {
+            classes.push(class.min(limit_count));
+            if class >= limit_count || class >= Self::WIDEST_CAPACITY_CLASS {
                 break;
             }
         }
         classes
+    }
+
+    /// Nothing, where the workspace attached to this problem holds `required`, or where `required`
+    /// is nothing: what a routine keeping anything there checks as it prepares.
+    ///
+    /// # Guarantees
+    ///
+    /// Admits a `required` of nothing whether a workspace is attached or not.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_WORKSPACE_ABSENT`](crate::ATTENTION_WORKSPACE_ABSENT) where none is attached,
+    /// and [`ATTENTION_WORKSPACE_SHORT`](crate::ATTENTION_WORKSPACE_SHORT) where the attached one is
+    /// too small.
+    pub fn admit_workspace(&self, required: AttentionWorkspaceBytes) -> Result<(), Decline> {
+        required.held_by(self.workspace)
+    }
+
+    /// Nothing, where `hw` runs every element of this problem: it computes in and stores the
+    /// query's, and stores each side of the cache's. What every routine checks as it prepares.
+    ///
+    /// # Guarantees
+    ///
+    /// Reads only the Features `hw` reports, never a client.
+    ///
+    /// # Errors
+    ///
+    /// [`ELEMENT_NOT_ON_DEVICE`].
+    pub fn admit_on(&self, hw: &Hardware) -> Result<(), Decline> {
+        let usage = |element| hw.properties.features.type_usage(element);
+        let computed =
+            usage(self.elements.query).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
+        let stored = [self.elements.key, self.elements.value, self.elements.out]
+            .into_iter()
+            .all(|side| usage(side).contains(TypeUsage::Buffer));
+        match computed && stored {
+            true => Ok(()),
+            false => Err(ELEMENT_NOT_ON_DEVICE),
+        }
+    }
+
+    /// Nothing, where this problem has a sequence, a head, a query (among all the sequences', where
+    /// they lie end to end) and a feature: what every routine checks as it prepares, an empty
+    /// output being no launch.
+    ///
+    /// # Guarantees
+    ///
+    /// The keys the buffers hold are not among the extents it checks: an empty cache is each
+    /// routine's to serve.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_EXTENT_EMPTY`].
+    pub fn admit_extents(&self) -> Result<(), Decline> {
+        let queries = match self.queries {
+            QueryLayout::EndToEnd { total_count } => total_count,
+            QueryLayout::Dense { .. } => self.query_count,
+        };
+        let extents = [
+            self.batch_count,
+            self.kv_head_count,
+            self.group_count,
+            self.query_count,
+            queries,
+            self.head_dim_count,
+            self.value_dim_count,
+        ];
+        match extents.contains(&0) {
+            true => Err(ATTENTION_EXTENT_EMPTY),
+            false => Ok(()),
+        }
+    }
+
+    /// This problem on a workspace of any size: what the bytes a launch keeps are counted on.
+    ///
+    /// # Guarantees
+    ///
+    /// Differs from this problem in its workspace alone.
+    pub fn unbounded(&self) -> Self {
+        Self {
+            workspace: Some(AttentionWorkspaceBytes::UNBOUNDED),
+            ..self.clone()
+        }
     }
 
     /// What every microkernel of this problem is handed.
@@ -120,34 +249,88 @@ impl AttentionRoutineProblem {
                 }
             },
             cache: self.cache.kind(),
-            group: self.group,
-            head_dim: self.head_dim,
-            val_dim: self.val_dim,
+            group: self.group_count,
+            head_dim: self.head_dim_count,
+            val_dim: self.value_dim_count,
         }
     }
 
     /// Query heads.
     pub fn heads(&self) -> usize {
-        self.num_kv_heads * self.group
+        self.kv_head_count * self.group_count
     }
 
     /// Every dimension of the problem at its extent: what a routine partitions.
     pub fn space(&self) -> Space {
         Space::new(&[
-            (B, self.batch),
-            (KV, self.num_kv_heads),
-            (G, self.group),
-            (Q, self.seq_q),
-            (S, self.seq_kv),
-            (D, self.head_dim),
-            (DV, self.val_dim),
+            (B, self.batch_count),
+            (KV, self.kv_head_count),
+            (G, self.group_count),
+            (Q, self.query_count),
+            (S, self.key_count),
+            (D, self.head_dim_count),
+            (DV, self.value_dim_count),
         ])
     }
 
+    /// Elements `operand` holds.
+    pub fn elements_of(&self, operand: AttentionOperand) -> usize {
+        let (queries, keys) = (
+            self.batch_count * self.heads() * self.query_count,
+            self.batch_count * self.kv_head_count * self.key_count,
+        );
+        match operand {
+            AttentionOperand::Query => queries * self.head_dim_count,
+            AttentionOperand::Key => keys * self.head_dim_count,
+            AttentionOperand::Value => keys * self.value_dim_count,
+            AttentionOperand::Out => queries * self.value_dim_count,
+        }
+    }
+
+    /// What one query of each head costs over the first `depth_count` keys, or every key the
+    /// buffers hold where fewer: both contractions, and every operand's elements read or written
+    /// once.
+    ///
+    /// # Guarantees
+    ///
+    /// Counts one query of every head of every sequence however the queries lie
+    /// ([`caller_dims`](Self::caller_dims)).
+    pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
+        let (batch, heads, _) = self.caller_dims();
+        let depth = depth_count.min(self.key_count);
+        let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
+        let size = |operand: AttentionOperand| self.elements.get(operand).size();
+        Work {
+            // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
+            // multiply-accumulate, two operations, per key and dim: one query sits at the end of
+            // the attended keys, so every key it scores is one it attends.
+            compute_ops: 2 * queries * depth * (self.head_dim_count + self.value_dim_count),
+            bytes: queries * self.head_dim_count * size(AttentionOperand::Query)
+                + keys * self.head_dim_count * size(AttentionOperand::Key)
+                + keys * self.value_dim_count * size(AttentionOperand::Value)
+                + queries * self.value_dim_count * size(AttentionOperand::Out),
+        }
+    }
+
+    /// The batch, the query heads and the queries of a sequence as the caller states them: a group's
+    /// heads read along the queries are heads of one position.
+    ///
+    /// # Guarantees
+    ///
+    /// Their product is the problem's sequences times its key heads, group and queries.
+    pub fn caller_dims(&self) -> (usize, usize, usize) {
+        let (group, queries) = self
+            .queries
+            .dimension()
+            .caller_extents(self.group_count, self.query_count);
+        (self.batch_count, self.kv_head_count * group, queries)
+    }
+}
+
+#[cfg(test)]
+impl AttentionRoutineProblem {
     /// A problem of dense operands of `element` throughout, their views starting where their
     /// buffers do: what a routine's pure tests prepare against.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dense(
         (batch, heads, kv_heads): (usize, usize, usize),
         (queries, keys): (usize, usize),
@@ -156,13 +339,13 @@ impl AttentionRoutineProblem {
     ) -> Self {
         let aligned = |innermost: usize| ElemAlignment::new(&[1, innermost], &[innermost, 1]);
         Self {
-            batch,
-            num_kv_heads: kv_heads,
-            group: heads / kv_heads,
-            seq_q: queries,
-            seq_kv: keys,
-            head_dim: head,
-            val_dim: value,
+            batch_count: batch,
+            kv_head_count: kv_heads,
+            group_count: heads / kv_heads,
+            query_count: queries,
+            key_count: keys,
+            head_dim_count: head,
+            value_dim_count: value,
             visibility: AttentionVisibility::Attended,
             elements: AttentionOperands {
                 query: element,
@@ -184,22 +367,11 @@ impl AttentionRoutineProblem {
                 out: 0,
             },
             cache: AttentionCacheLayout::Sequences,
-            packed_queries: false,
-            packed_query_count: None,
-        }
-    }
-
-    /// Elements `operand` holds.
-    pub fn elements_of(&self, operand: AttentionOperand) -> usize {
-        let (queries, keys) = (
-            self.batch * self.heads() * self.seq_q,
-            self.batch * self.num_kv_heads * self.seq_kv,
-        );
-        match operand {
-            AttentionOperand::Query => queries * self.head_dim,
-            AttentionOperand::Key => keys * self.head_dim,
-            AttentionOperand::Value => keys * self.val_dim,
-            AttentionOperand::Out => queries * self.val_dim,
+            queries: QueryLayout::Dense {
+                dimension: QueryDimension::Positions,
+            },
+            distinct_query_count: batch * heads * queries * head,
+            workspace: None,
         }
     }
 }
@@ -209,9 +381,9 @@ impl EstimatedProblem for AttentionRoutineProblem {
     /// buffers hold, and every operand's elements once. The attended keys are the device's: a
     /// problem is sized to its capacity, and one whose queries see fewer to all of it.
     fn demand(&self) -> Work {
-        let pairs = self.batch * self.heads() * self.seq_q * self.seq_kv;
+        let pairs = self.batch_count * self.heads() * self.query_count * self.key_count;
         Work {
-            compute_ops: 2 * pairs * (self.head_dim + self.val_dim),
+            compute_ops: 2 * pairs * (self.head_dim_count + self.value_dim_count),
             bytes: AttentionOperand::ALL
                 .iter()
                 .map(|&operand| self.elements_of(operand) * self.elements.get(operand).size())
@@ -233,7 +405,7 @@ pub const ATTENTION_PACKED_UNREAD: Decline = Decline::Unserved {
 /// same keys. Walked along `Q`, the group fills the part of a fragment one position would leave
 /// empty, and its keys are walked once for all of it; the heads are read at their own stride, so
 /// nothing is copied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueryDimension {
     /// The query positions of one head, the heads of a group beside them.
     Positions,
@@ -268,6 +440,17 @@ impl QueryDimension {
         }
     }
 
+    /// The heads a key head and the queries of the attention a problem along this dimension states
+    /// as `group` and `queries`: what [`read`](Self::read) took.
+    pub fn caller_extents(self, group: usize, queries: usize) -> (usize, usize) {
+        match self {
+            Self::Positions => (group, queries),
+            Self::GroupHeads => (queries, 1),
+        }
+    }
+}
+
+impl QueryDimension {
     /// `tensor`'s heads split into a group per key head over the same buffer, the queries along
     /// this dimension: `[b, kv, g, q, x]`, or where it walks the group's heads `[b, kv, q, g, x]`,
     /// the single position and the heads trading places. `dims` names which of the tensor's four
@@ -299,27 +482,68 @@ impl QueryDimension {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::test_support::{offering, qwen};
+    use crate::kernels::test_support::{cached, offering, qwen, storing_fp8};
     use crate::kernels::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
     use cubek_microkernel::attention::{AttentionRead, S};
     use cubek_std::Hardware;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
 
+    /// An `e4m3` cache is admitted on a device that stores the element, and declined on one that
+    /// does not.
+    #[test]
+    fn an_element_the_device_does_not_store_declines() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let problem = cached(1, 4096, e4m3, e4m3);
+
+        assert_eq!(
+            problem.admit_on(&devices::m2_pro()),
+            Err(ELEMENT_NOT_ON_DEVICE)
+        );
+        assert_eq!(problem.admit_on(&storing_fp8(devices::m2_pro())), Ok(()));
+    }
+
+    /// A problem of no sequence or no query, a sequence's or all of them end to end, is declined;
+    /// one of each is admitted.
+    #[test]
+    fn an_empty_problem_declines() {
+        let one = qwen(1, 1);
+
+        assert_eq!(one.admit_extents(), Ok(()));
+        for empty in [
+            AttentionRoutineProblem {
+                batch_count: 0,
+                ..one.clone()
+            },
+            AttentionRoutineProblem {
+                query_count: 0,
+                ..one.clone()
+            },
+            AttentionRoutineProblem {
+                queries: QueryLayout::EndToEnd { total_count: 0 },
+                ..one.clone()
+            },
+        ] {
+            assert_eq!(empty.admit_extents(), Err(ATTENTION_EXTENT_EMPTY));
+        }
+    }
+
     /// Every power of two up to the widest class, the last inside the limit standing for it.
     #[test]
     fn capacity_classes_are_the_powers_of_two_to_the_widest() {
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(1 << 20),
+            AttentionRoutineProblem::capacity_classes_up_to(1 << 20),
             vec![2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
         );
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(100),
+            AttentionRoutineProblem::capacity_classes_up_to(100),
             vec![2, 4, 8, 16, 32, 64, 100]
         );
         assert_eq!(
-            AttentionRoutineProblem::capacity_classes(64),
+            AttentionRoutineProblem::capacity_classes_up_to(64),
             vec![2, 4, 8, 16, 32, 64]
         );
     }
@@ -386,7 +610,8 @@ mod tests {
     }
 
     /// A cube whose planes read keys where they lie walks a paged cache a page at a time only
-    /// where a page holds a whole number of its steps, more than one; a staging cube never does.
+    /// where a page holds a whole number of its steps, more than one; a staging cube stages one
+    /// step at a time.
     #[test]
     fn a_cube_walks_pages_only_where_a_page_holds_several_whole_steps() {
         use cubek_std::routine::Routine;
@@ -403,7 +628,7 @@ mod tests {
                 .expect("the decode step prepares");
             blueprint
                 .microkernel
-                .page_steps
+                .page_steps()
                 .map(core::num::NonZeroUsize::get)
         };
         let keys = CubeShuffleAttentionRoutine::prepare(&hw, &dense, shuffle)
@@ -421,7 +646,10 @@ mod tests {
         let (blueprint, _) =
             CubeStagedAttentionRoutine::prepare(&fragments, &paged(4 * keys), staged_settings)
                 .expect("the decode step prepares");
-        assert_eq!(blueprint.microkernel.page_steps, None);
+        assert_eq!(
+            blueprint.partitioning.stage().extent(S),
+            blueprint.microkernel.seq_kv()
+        );
     }
 
     /// Every routine but the two hypercube shuffles and the staged cube declines a packed cache, at
@@ -450,12 +678,15 @@ mod tests {
         }
         let hw = offering(devices::h100(), 16);
         let layout = PackedLayout {
-            bits: crate::kernels::KvBitWidths { key: 4, value: 4 },
+            bits: crate::kernels::KvBitWidths {
+                key_bits: 4,
+                value_bits: 4,
+            },
             fixup: crate::kernels::KeyFixup::RoundOnly,
         };
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(layout),
-            ..qwen(1, 4096)
+            ..qwen(1, 4096).unbounded()
         };
         assert!(reads::<HypercubeLastArrivalShuffleAttentionRoutine>(
             &hw, &packed
@@ -494,7 +725,7 @@ mod tests {
                 Blueprint = AttentionBlueprint<M, SM>,
             >,
     {
-        let problems = [qwen(512, 512), qwen(1, 4096)];
+        let problems = [qwen(512, 512).unbounded(), qwen(1, 4096).unbounded()];
         let mut prepared = 0;
         for settings in R::settings(hw) {
             for problem in &problems {
@@ -533,8 +764,7 @@ mod tests {
     }
 
     /// A windowed single position keeps its window as rows: every head of the group sees the
-    /// last keys the window spans, which no longer depends on which row it is. More positions
-    /// keep their own window.
+    /// last keys the window spans, whatever its row. More positions keep their own window.
     #[test]
     fn a_single_position_keeps_its_window_as_rows() {
         let window = core::num::NonZeroUsize::new(512).unwrap();
@@ -554,7 +784,5 @@ mod tests {
             QueryDimension::new(7, windowed).read(4, 7, windowed),
             (4, 7, windowed)
         );
-        assert!(windowed.is_causal());
-        assert!(!AttentionVisibility::Recent { window }.is_causal());
     }
 }

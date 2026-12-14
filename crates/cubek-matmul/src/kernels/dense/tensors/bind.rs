@@ -15,7 +15,9 @@ use cubecl::tile::launch::{Arg, Bound, Decline, Labelled, Unbound};
 use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensorLaunch};
 use cubecl::zspace::Tiling;
 use cubecl::zspace::striding::row_major_contiguous_strides;
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulMicrokernel, MatmulOperand};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
+};
 use cubek_std::matmul_dimensions::{K, M, N, S};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
 
@@ -212,7 +214,8 @@ fn bind_buffer_float<Mk: MatmulMicrokernel, SM>(
         .or_broken(ADMITTED_PLAN_RUNS)?;
     let masks = blueprint
         .microkernel
-        .masks_output(tensors.problem().layouts.out);
+        .output_write(tensors.problem().layouts.out)
+        == MatmulOutputWrite::Masked;
     let out = match masks && !out.spec().is_checked() {
         true => masked_rows(out).or_broken(ADMITTED_PLAN_RUNS)?,
         false => out,
@@ -318,6 +321,7 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
 ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
     let blks = blocks(tensors);
     let problem = tensors.problem();
+    let statement = blueprint.microkernel.statement();
     problem
         .check_outer_scales()
         .or_broken(OUTER_SCALES_CHECKED)?;
@@ -353,10 +357,10 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             planned,
             width,
             blueprint.block_scales.get(which),
-            problem.outer_scale(which, blueprint.microkernel.outer_scale()),
+            problem.outer_scale(which, statement.outer_scale),
         ),
     };
-    let [lhs_read, rhs_read] = planned_reads(tensors, blueprint.microkernel.planned_space());
+    let [lhs_read, rhs_read] = planned_reads(tensors, statement.planned_space);
     let lhs = bind(
         MatmulOperand::Lhs,
         &tensors.lhs,
@@ -397,11 +401,14 @@ fn bind_operands<Out: MatmulLanding, Mk: MatmulMicrokernel, SM>(
     })?;
     let (batch_dims, widths) = (batch_dimensions(tensors), blueprint.widths);
     let lhs_batches = batches_of(tensors, MatmulOperand::Lhs, batch_dims.clone());
-    let decoded = blueprint.microkernel.decoded_stage();
+    let MatmulStatement {
+        decoded_stage: decoded,
+        orders,
+        ..
+    } = blueprint.microkernel.statement();
     let source = |tensor: &PlainTensor, dimensions: &'static [Dimension]| {
         float_arg(&launcher, tensor, dimensions, decoded)
     };
-    let orders = blueprint.microkernel.orders();
     let stack_dimensions = tensors
         .table
         .as_ref()
@@ -439,7 +446,7 @@ fn pool_of_rows_arg<Mk: MatmulMicrokernel, SM>(
     blueprint: &MatmulBlueprint<Mk, SM>,
 ) -> Result<TileTensorLaunch, Decline> {
     let dimensions = [TablePlacement::page_group(), rows, K];
-    let decoded = blueprint.microkernel.decoded_stage();
+    let decoded = blueprint.microkernel.statement().decoded_stage;
     Ok(
         float_arg(launcher, &lhs.pool_of_rows(), &dimensions, decoded)
             .vectorize(blueprint.widths.lhs)

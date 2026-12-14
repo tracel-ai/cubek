@@ -162,7 +162,7 @@ mod tests {
 
     prepares_more_row_axes_than_the_grid_holds!(PlaneShuffleReduceRoutine);
     declines_lacking_every_feature!(PlaneShuffleReduceRoutine);
-    names_its_setting!(PlaneShuffleReduceRoutine, "lane_slots=32 planes=4");
+    names_its_setting!(PlaneShuffleReduceRoutine, "default planes=4");
     estimates_its_microkernel!(PlaneShuffleReduceRoutine, ReduceRoutineProblem::work_item);
 
     const LAUNCH: BufferLaunch = ReduceExecutor::execute_first_served::<PlaneShuffleReduceRoutine>;

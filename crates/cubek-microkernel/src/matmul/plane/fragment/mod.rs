@@ -1,9 +1,16 @@
 mod base;
+mod decoding;
+mod grid;
 mod instruction;
 mod microkernel;
 mod settings;
+mod step;
 
-pub use base::*;
-pub use instruction::*;
-pub use microkernel::*;
-pub use settings::*;
+pub use base::{PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel};
+pub use decoding::PlaneFragmentDecoding;
+pub use grid::PlaneFragmentGrid;
+pub use instruction::PlaneFragmentInstruction;
+pub use settings::{
+    PlaneFragmentDepth, PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
+};
+pub use step::PlaneStep;

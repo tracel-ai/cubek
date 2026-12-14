@@ -6,7 +6,7 @@ use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::{FragmentLoads, Pipelining};
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings,
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::FRAGMENTS_AHEAD;
@@ -14,8 +14,8 @@ use cubek_test_utils::{HostData, ScopeChecker, Written};
 
 use crate::matmul::{HostMatmul, Matmul, MatmulCase, MatmulSettings};
 
-impl MatmulSettings for PlaneFragmentMicrokernelSettings {
-    type Microkernel = PlaneFragmentMicrokernel;
+impl MatmulSettings for PlaneFragmentMatmulMicrokernelSettings {
+    type Microkernel = PlaneFragmentMatmulMicrokernel;
     type Launch = PlaneFragmentLaunch;
 
     fn launch(
@@ -33,7 +33,7 @@ impl MatmulSettings for PlaneFragmentMicrokernelSettings {
 /// three stages of `K`, for `f16` and `f32` inputs summed in `f32`.
 #[test]
 fn plane_fragment_matmul_matches_the_cpu() {
-    let matmul = Matmul::<PlaneFragmentMicrokernelSettings>::new(Hardware::from_client(
+    let matmul = Matmul::<PlaneFragmentMatmulMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
     matmul.check(matmul.every_setting());
@@ -42,7 +42,7 @@ fn plane_fragment_matmul_matches_the_cpu() {
 /// The plane fragment microkernel with its fragments loaded ahead of each instruction: each case
 /// of [`Matmul`] at one schedule of [`FRAGMENTS_AHEAD`].
 struct AheadMatmul {
-    matmul: Matmul<PlaneFragmentMicrokernelSettings>,
+    matmul: Matmul<PlaneFragmentMatmulMicrokernelSettings>,
 }
 
 impl AheadMatmul {
@@ -50,7 +50,10 @@ impl AheadMatmul {
     /// `fragments` says.
     fn launch_of(
         &self,
-        case: &(MatmulCase<PlaneFragmentMicrokernelSettings>, FragmentLoads),
+        case: &(
+            MatmulCase<PlaneFragmentMatmulMicrokernelSettings>,
+            FragmentLoads,
+        ),
     ) -> Result<PlaneFragmentLaunch, Decline> {
         let (case, fragments) = case;
         PlaneFragmentLaunch::new(
@@ -65,7 +68,10 @@ impl AheadMatmul {
 }
 
 impl ScopeChecker for AheadMatmul {
-    type Case = (MatmulCase<PlaneFragmentMicrokernelSettings>, FragmentLoads);
+    type Case = (
+        MatmulCase<PlaneFragmentMatmulMicrokernelSettings>,
+        FragmentLoads,
+    );
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         HostMatmul::written_by(&self.launch_of(case)?, client, -1e4)

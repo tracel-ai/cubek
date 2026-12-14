@@ -12,12 +12,12 @@ use cubek_std::Hardware;
 
 /// A plane's units lie across several lines of rows, each taking its line of the walk's first step as its carrier.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnitGroupColumnMicrokernelLauncher {
+pub struct UnitGroupColumnMicrokernelLauncher {
     columns: usize,
 }
 
 impl UnitGroupColumnMicrokernelLauncher {
-    pub(crate) const fn new(columns: usize) -> Self {
+    pub const fn new(columns: usize) -> Self {
         Self { columns }
     }
 }
@@ -46,7 +46,7 @@ impl MicrokernelLauncher for UnitGroupColumnMicrokernelLauncher {
             unit_group_column_write_kernel,
             sizes: [],
             [],
-            UnitGroupColumnWriteMicrokernel::new(launch.rows.item),
+            UnitGroupColumnWriteMicrokernel::from_item(launch.rows.item),
             elements,
         );
     }

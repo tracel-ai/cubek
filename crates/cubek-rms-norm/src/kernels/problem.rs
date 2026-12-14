@@ -2,10 +2,12 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::Space;
+use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
-use cubek_microkernel::rms_norm::{B, RmsNormOperands, RmsNormWorkItem};
+use cubek_microkernel::rms_norm::{B, RmsNormOperand, RmsNormOperands, RmsNormWorkItem};
 use cubek_microkernel::row_store::RowStore;
+use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
 use cubek_std::routine::EstimatedProblem;
 
@@ -27,17 +29,61 @@ pub struct RmsNormRoutineProblem {
 }
 
 impl RmsNormRoutineProblem {
-    /// What every microkernel of this problem is handed.
-    pub fn work_item(&self) -> RmsNormWorkItem {
+    /// What every microkernel of this problem is handed, its operands bound at most `width` wide.
+    ///
+    /// # Assumptions
+    ///
+    /// - `width` is at least one and divides the dim.
+    ///
+    /// # Guarantees
+    ///
+    /// - The problem's element, dim and store, at `width`.
+    pub fn work_item_at_width(&self, width: usize) -> RmsNormWorkItem {
         RmsNormWorkItem {
             element: self.element,
             dim: self.dim,
             store: self.store,
+            lane_count: width,
         }
+    }
+
+    /// The widest width the operands bind at on `hw`: what their binding requires
+    /// ([`binding_requirements`](Self::binding_requirements)), each read along the whole row, beside the
+    /// others, settled at the device's widest read.
+    ///
+    /// # Guarantees
+    ///
+    /// - At least one, at most the device's widest read of the element, and dividing the dim.
+    pub fn widest_width(&self, hw: &Hardware) -> usize {
+        let mut vectorization = Vectorization::new();
+        for requirement in RmsNormOperand::along_run(self.dim).chain(self.binding_requirements()) {
+            vectorization.require(requirement);
+        }
+        vectorization.width(RmsNormOperand::Input, |_| hw.vector_ceiling(self.element))
+    }
+
+    /// What binding the operands requires of their width: each buffer's alignment and where its
+    /// view starts.
+    ///
+    /// # Guarantees
+    ///
+    /// - Two alignments for each operand: its buffer's, and its view's start.
+    pub fn binding_requirements(
+        &self,
+    ) -> impl Iterator<Item = VectorRequirement<RmsNormOperand>> + '_ {
+        RmsNormOperand::ALL.into_iter().flat_map(move |operand| {
+            let start = ElemAlignment::at_start(self.start_bytes.get(operand), self.element.size());
+            [self.elem_alignments.get(operand), start]
+                .map(|alignment| VectorRequirement::Aligned { operand, alignment })
+        })
     }
 
     /// Every dimension of the problem at its extent, its rows and its dim as the store states them:
     /// what a routine partitions.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its rows' dimensions multiply to the problem's rows, and its width's to its dim.
     pub fn space(&self) -> Space {
         let dimensions = [
             vec![(B, self.batch)],
@@ -50,6 +96,10 @@ impl RmsNormRoutineProblem {
 
     /// How one cube walks `rows` ([`RmsNormCubeRows`]): every row read once and written once, the
     /// weight read once, in one stage held while it computes.
+    ///
+    /// # Guarantees
+    ///
+    /// - One stage, its reads and writes the global streams the cube moves, nothing shared.
     pub fn cube_staging(&self, rows: RmsNormCubeRows) -> CubeStaging {
         let size = self.element.size();
         let stream = |elements: usize| GlobalStream {

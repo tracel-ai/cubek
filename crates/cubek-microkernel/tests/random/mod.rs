@@ -2,4 +2,4 @@ mod base;
 mod plane;
 mod unit;
 
-pub(crate) use base::*;
+pub use base::{F16, F32, Random, RandomCase, RandomScope};

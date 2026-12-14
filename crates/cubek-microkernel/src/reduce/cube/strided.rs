@@ -1,6 +1,4 @@
-use crate::reduce::read::{
-    RowsRead, UnitStridedReduceMicrokernel, unit_strided_reduce_microkernel,
-};
+use crate::reduce::read::{RowsRead, UnitStridedReduceMicrokernel};
 use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::tile::space::UnitShare;
@@ -23,6 +21,11 @@ pub struct CubeStridedReduceMicrokernel {
 }
 
 impl CubeStridedReduceMicrokernel {
+    /// The read of `item` by a cube of `planes` planes of `lanes` units.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its [`reduce`](Self::reduce) runs on that cube, and its figures count it.
     pub fn new(item: ReduceWorkItem, lanes: usize, planes: usize) -> Self {
         Self {
             item,
@@ -30,29 +33,70 @@ impl CubeStridedReduceMicrokernel {
             planes,
         }
     }
+
+    /// The units of its cube.
+    ///
+    /// # Guarantees
+    ///
+    /// - Its planes times its lanes, the cube its [`reduce`](Self::reduce) runs on.
+    pub fn units(&self) -> usize {
+        self.lanes * self.planes
+    }
+
+    /// Bytes of shared memory it allocates with its lines `width` lanes wide.
+    ///
+    /// # Guarantees
+    ///
+    /// - What its [`reduce`](Self::reduce) allocates at that width: one slot of the carrier a
+    ///   plane, which its planes meet through, and one line in place of the indices of a carrier
+    ///   that keeps none.
+    pub fn shared_memory_bytes_at_lane_count(&self, width: usize) -> usize {
+        self.item.staged_bytes(self.planes, width)
+    }
+}
+
+impl core::fmt::Display for CubeStridedReduceMicrokernel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{:?} {:?} lanes={} planes={}",
+            self.item.operation, self.item.lines_along, self.lanes, self.planes
+        )
+    }
 }
 
 #[cube]
 impl CubeStridedReduceMicrokernel {
     /// The lines of `input` accumulated by the cube into `C`, the line at `l` read as line
-    /// `first_line + l` of its row (`cube_strided_reduce_microkernel`).
+    /// `first_line + l` of its row, a row of `values` values. Its barriers span the cube, every
+    /// unit of which reaches them.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
+    /// - The cube that runs it holds the planes it was built with ([`new`](Self::new)), each as
+    ///   wide as the lanes it was built with, the width the device commits to.
+    /// - Past `values`, `input` reads the edge monoid's identity.
+    /// - Its shared memory at the launch's width
+    ///   ([`shared_memory_bytes_at_lane_count`](Self::shared_memory_bytes_at_lane_count)) fits the
+    ///   device's budget.
+    ///
+    /// # Guarantees
+    ///
+    /// - The cube's first unit holds the total; the others hold a partial or the identity.
     pub fn reduce<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
         input: &Tile,
         first_line: usize,
+        values: usize,
     ) -> RowsRead<C> {
         cube_strided_reduce_microkernel::<In, Acc, N, C>(
             input,
             first_line,
-            comptime!(CubeStridedReduceMicrokernel {
-                item: self.item,
-                lanes: self.lanes,
-                planes: self.planes
-            }),
+            values,
+            self.item,
+            self.lanes,
+            self.planes,
         )
     }
 }
@@ -66,54 +110,27 @@ impl CubeStridedReduceMicrokernel {
 /// Consecutive units read consecutive lines, each plane's lanes meet in the plane's instructions and
 /// the planes in shared memory ([`across_planes`]).
 #[cube]
-pub(crate) fn cube_strided_reduce_microkernel<
-    In: Numeric,
-    Acc: Numeric,
-    N: Size,
-    C: Accumulable<Acc, N>,
->(
+fn cube_strided_reduce_microkernel<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     input: &Tile,
     first_line: usize,
-    #[comptime] microkernel: CubeStridedReduceMicrokernel,
+    values: usize,
+    #[comptime] item: ReduceWorkItem,
+    #[comptime] lanes: usize,
+    #[comptime] planes: usize,
 ) -> RowsRead<C> {
-    let monoid = microkernel.item.operation.monoid();
-    let unit = PLANE_POS as usize * microkernel.lanes + UNIT_POS_PLANE as usize;
-    let read = unit_strided_reduce_microkernel::<In, Acc, N, C>(
-        input,
-        unit,
-        first_line,
-        comptime!(UnitStridedReduceMicrokernel::new(
-            microkernel.item,
-            microkernel.lanes * microkernel.planes
-        )),
-    );
+    let monoid = item.operation.monoid();
+    let unit = PLANE_POS as usize * lanes + UNIT_POS_PLANE as usize;
+    let read = comptime!(UnitStridedReduceMicrokernel::new(item, lanes * planes))
+        .runtime()
+        .reduce::<In, Acc, N, C>(input, unit, first_line, values);
 
     let plane = C::across(read.carrier, UnitShare::Plane, monoid);
     let one_column = comptime!(1usize);
-    let total = across_planes::<Acc, N, C>(
-        plane,
-        0,
-        UNIT_POS_PLANE == 0,
-        one_column,
-        microkernel.planes,
-        microkernel.item,
-    );
+    let total = across_planes::<Acc, N, C>(plane, 0, UNIT_POS_PLANE == 0, one_column, planes, item);
     RowsRead::<C> {
         carrier: total,
         value_count: read.value_count,
-        row_lane_count: read.row_lane_count,
     }
-}
-
-/// Bytes of shared memory [`across_planes`] allocates for `partials` partials of `item`'s carrier, its
-/// lines `width` lanes wide: the carriers, and one line in place of the indices of one that keeps none.
-pub(crate) fn staged_bytes(item: ReduceWorkItem, partials: usize, width: usize) -> usize {
-    let carrier = item.operation.carrier();
-    let absent_indices = match carrier.carries_indices() {
-        true => 0,
-        false => width * size_of::<u32>(),
-    };
-    partials * carrier.bytes(width, item.accumulator.size()) + absent_indices
 }
 
 /// The partials of the cube's planes, each already met across its own lanes, met in shared
@@ -123,7 +140,7 @@ pub(crate) fn staged_bytes(item: ReduceWorkItem, partials: usize, width: usize) 
 /// meets again so the slots may be staged anew. Only the first plane's units are left with their
 /// column's total; the others hold the identity.
 #[cube]
-pub(crate) fn across_planes<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
+pub fn across_planes<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     acc: C,
     column: usize,
     stages: bool,
@@ -247,9 +264,9 @@ fn staged_partial<Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::reduce::ReduceOperation;
-    use crate::reduce::testing::CubeStridedMicrokernelLauncher;
+    use crate::reduce::testing::{
+        CubeStridedMicrokernelLauncher, CubeStridedOverhangMicrokernelLauncher,
+    };
 
     /// The cube's read into a carrier, rows 300 values long along the reduced dimension, four values a
     /// line.
@@ -264,27 +281,35 @@ mod tests {
         every_operation!(CubeStridedMicrokernelLauncher::new(4), Across, 300, 4);
     }
 
-    const PARTIAL_COUNT: usize = 4;
-    const LINE_LANE_COUNT: usize = 4;
+    /// Rows 10 values long along the reduced dimension, a value a line, laid in three parts and
+    /// read as one window: the window runs past the row's end.
+    mod along_an_overhanging_window {
+        use super::*;
 
-    /// A line of f32 values a partial, and a line in place of the indices.
-    #[test]
-    fn values_alone_stage_a_line_each_and_one_more() {
-        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
-        let line = LINE_LANE_COUNT * size_of::<f32>();
-        assert_eq!(
-            staged_bytes(item, PARTIAL_COUNT, LINE_LANE_COUNT),
-            PARTIAL_COUNT * line + line
-        );
+        const MICROKERNEL: CubeStridedOverhangMicrokernelLauncher =
+            CubeStridedOverhangMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Along, 10, 1);
+
+        /// Rows 2 values long, shorter than a top 3, the window a value past them: the slot no
+        /// value fills keeps the identity's index.
+        mod shorter_than_k {
+            use super::*;
+            reduce_tests!(MICROKERNEL, Along, 2, 1, Plain, [
+                top_3: ReduceOperation::TopK { k: 3 },
+                arg_top_3: ReduceOperation::ArgTopK { k: 3 },
+            ]);
+        }
     }
 
-    #[test]
-    fn indexed_values_stage_two_lines_each() {
-        let item = ReduceWorkItem::along_f32(ReduceOperation::ArgMax);
-        let line = LINE_LANE_COUNT * size_of::<f32>();
-        assert_eq!(
-            staged_bytes(item, PARTIAL_COUNT, LINE_LANE_COUNT),
-            2 * PARTIAL_COUNT * line
-        );
+    /// Rows 10 values long across the reduced dimension, each lane its own row, laid in three
+    /// parts and read as one window.
+    mod across_an_overhanging_window {
+        use super::*;
+
+        const MICROKERNEL: CubeStridedOverhangMicrokernelLauncher =
+            CubeStridedOverhangMicrokernelLauncher::new(4, 3);
+
+        every_operation!(MICROKERNEL, Across, 10, 4);
     }
 }

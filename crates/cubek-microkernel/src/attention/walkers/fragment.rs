@@ -1,0 +1,557 @@
+use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder, ScoreHolder};
+use crate::attention::{DV, G, Q, S};
+use crate::matmul::MatmulOperands;
+use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
+use core::marker::PhantomData;
+use cubecl::tile::ops::softmax::OnlineSoftmax;
+use cubecl::tile::stage::FragmentLoads;
+use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Tile, Walk};
+use cubecl::{self as cubecl, cube, prelude::*};
+
+/// The keys and values a plane fragment attention stages: the keys without the scale they are
+/// multiplied by whole, factored out of them ([`Tile::factor`]) for the softmax to read the score
+/// under, and the values under every scale they carry.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+pub struct StagedCache {
+    pub key: Tile,
+    /// The values under every scale they are stored under, which the output's sum and their
+    /// decode split between them as they are contracted.
+    pub value: Tile,
+    /// The keys' scale, which the softmax reads the score under.
+    pub key_scale: Tile,
+}
+
+#[cube]
+impl StagedCache {
+    /// `key` factored, its scale left to the softmax, and `value` as it is.
+    pub fn new(key: &Tile, value: &Tile) -> StagedCache {
+        let (key, key_scale) = key.factor();
+        StagedCache {
+            key,
+            value: value.clone(),
+            key_scale,
+        }
+    }
+}
+
+/// Planes running the plane fragment microkernel over staged keys and values: each plane's sum of
+/// its rows' outputs in fragments held across the walk, its score where the microkernel keeps it,
+/// and the softmax state of its rows, kept where the score is.
+#[derive(CubeType)]
+pub struct PlaneFragmentAttention<EA: Float, EV: Float> {
+    sum: Tile,
+    score: StageScore,
+    /// The keys and values its stages are filled from, and the scales its sums take on.
+    cache: StagedCache,
+    /// The softmax state of every plane's rows: what the cube merges where its planes split the
+    /// same rows' keys ([`OnlineSoftmax::normalizer`]).
+    softmax: OnlineSoftmax<EA>,
+    query: Tile,
+    /// The element the values are read in, which the probabilities are cast to.
+    #[cube(comptime)]
+    probabilities: PhantomData<EV>,
+    #[cube(comptime)]
+    microkernel: PlaneFragmentAttentionMicrokernel,
+    /// The planes its walker lays it over, along each dimension: what the score's own grid is
+    /// placed under ([`PlaneFragmentAttentionMicrokernel::score_levels`]).
+    #[cube(comptime)]
+    planes: Vec<(Dimension, usize)>,
+    /// How its products load their fragments: under `Ahead`, a product holds one or two steps of
+    /// its contraction in registers rather than all of them.
+    #[cube(comptime)]
+    fragments: FragmentLoads,
+}
+
+#[cube]
+impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
+    /// Every plane's rows over `walk` before any key: its score placed by the walk, and its sum
+    /// opened at zero on `out`, the output it is shaped by, against `value` and the score's
+    /// probabilities, and `key` without the scale the softmax takes out of it, and `value`, which
+    /// its stages are filled from ([`StagedCache`]). `query` is staged, or where the
+    /// microkernel holds it in registers the cube's own window of it, which each plane loads here
+    /// ([`QueryHolder`]), and `planes` the planes its walker lays it over along each dimension.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        walk: &Walk,
+        query: &Tile,
+        out: &Tile,
+        key: &Tile,
+        value: &Tile,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+        #[comptime] planes: Vec<(Dimension, usize)>,
+        #[comptime] fragments: FragmentLoads,
+    ) -> Self {
+        let score = StageScore::open::<EA, EV>(walk, query, microkernel);
+        let softmax = score.softmax::<EA>(microkernel);
+        let cache = StagedCache::new(key, value);
+        let sum = Self::open_sum(out, &score, &cache.value, microkernel);
+        let query = match microkernel.query_holder() {
+            QueryHolder::Stage => query.clone(),
+            QueryHolder::Registers => {
+                let held = score.held_query(query, microkernel);
+                for plane in walk.planes() {
+                    held.at(&plane).copy_cast_from(&query.at(&plane));
+                }
+                held
+            }
+        };
+        PlaneFragmentAttention::<EA, EV> {
+            sum,
+            score,
+            cache,
+            softmax,
+            query,
+            probabilities: PhantomData,
+            microkernel,
+            planes,
+            fragments,
+        }
+    }
+
+    /// `plane`, its region of one step of the walk, taken into its rows ([`StageScore::step`]):
+    /// its keys and values read from `keys` and `values`, each row seeing those `visible` admits,
+    /// scaled by `scale`.
+    pub fn step(&mut self, plane: &Region, keys: &Tile, values: &Tile, visible: &Tile, scale: EA) {
+        let mut sum = self.sum.at(plane);
+        self.score.at(plane).step::<EA, EV>(
+            plane,
+            &mut sum,
+            &mut self.softmax,
+            &self.query.at(plane),
+            &keys.at(plane),
+            &self.cache.key_scale,
+            &values.at(plane),
+            &visible.at(plane),
+            scale,
+            comptime!(self.microkernel.score_levels(&self.planes)),
+            self.fragments,
+            comptime!(self.microkernel.score()),
+            comptime!(self.microkernel.value()),
+        );
+    }
+
+    /// The keys and values its stages are filled from.
+    pub fn cache(&self) -> StagedCache {
+        self.cache.clone()
+    }
+
+    /// `plane`'s rows of the sum its stages' products add into, undivided, under the part of the
+    /// values' scale their decode leaves it, which it is multiplied by as it drains.
+    pub fn sum_at(&self, plane: &Region) -> Tile {
+        self.sum.at(plane)
+    }
+
+    /// `plane`'s rows of the sum, divided by their softmax's normalizer, merged with the planes
+    /// sharing its rows ([`OnlineSoftmax::normalizer`]), under the values' scale.
+    pub fn normalized_sum_at(&mut self, plane: &Region) -> Tile {
+        let sum = self.sum_at(plane);
+        let normalizer = self.softmax.normalizer(plane);
+        self.score.at(plane).rescale::<EA>(&sum, &normalizer);
+        sum
+    }
+
+    /// Each plane's rows' logsumexp, `max + ln(sum)` of their scaled scores, written into
+    /// `logsumexp`, `region`'s window of it, from their state kept where the score is
+    /// ([`OnlineSoftmax::store_logsumexp`]).
+    pub fn store_logsumexp(&self, region: &Region, logsumexp: &Tile) {
+        for plane in region.planes() {
+            self.softmax
+                .store_logsumexp(&self.score.at(&plane).scores(), &mut logsumexp.at(&plane));
+        }
+    }
+
+    /// `plane`'s own rows of `walk`'s first step left undivided in slots, the first `rows` of
+    /// them: row `r`'s output, running max and running sum at slot `first_slot + r · row_stride`
+    /// of `slot_out`, `slot_max` and `slot_sum`.
+    ///
+    /// The plane's sum is drained, as it stands, into its window of a scratch of the walk's step,
+    /// multiplied by the values' scale, and its rows' softmax state, which no scale of the values
+    /// enters, into two more, a cell a row, each written by a unit that holds it
+    /// ([`OnlineSoftmax::store_rows`]); then each row's elements are copied from there into its
+    /// slot by the plane's units in turn, beside its state. Under a probability scale that state
+    /// is the max the softmax keeps and a sum under the scale, beside an output under the same
+    /// scale: a slot that merges as a plain one does. The scratches hold the walk's rows once, so
+    /// planes holding the same rows would share them: its walker holds one plane along the keys
+    /// where it stores this way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_partial(
+        &mut self,
+        walk: &Walk,
+        plane: &Region,
+        slot_out: &mut [Vector<EA, Const<1>>],
+        slot_max: &mut [EA],
+        slot_sum: &mut [EA],
+        first_slot: usize,
+        row_stride: usize,
+        rows: usize,
+    ) {
+        let window = Tile::scratch::<EA>(walk, comptime!(vec![G, Q, DV]), StageStorage::STRIDED);
+        let rows_window = window.at(plane);
+        self.sum_at(plane).drained_into(&rows_window);
+
+        let mut max =
+            Tile::scratch::<EA>(walk, comptime!(vec![G, Q]), StageStorage::STRIDED).at(plane);
+        let mut sum =
+            Tile::scratch::<EA>(walk, comptime!(vec![G, Q]), StageStorage::STRIDED).at(plane);
+
+        self.softmax
+            .store_rows(&self.score.at(plane).scores(), &mut max, &mut sum);
+
+        // The fragments' cells and the rows' state land in the windows before they are read.
+        sync_plane();
+
+        let value = comptime!(rows_window.space().extent(DV));
+        let read = rows_window.flat::<EA, Const<1>>();
+        let (max, sum) = (max.flat::<EA, Const<1>>(), sum.flat::<EA, Const<1>>());
+
+        #[unroll]
+        for r in 0..comptime!(self.microkernel.seq_q()) {
+            if r < rows {
+                let slot = first_slot + r * row_stride;
+                let mut d = UNIT_POS_PLANE as usize;
+                while d < value {
+                    slot_out[slot * value + d] = read.read(r * value + d);
+                    d += PLANE_DIM as usize;
+                }
+
+                if UNIT_POS_PLANE == 0 {
+                    slot_max[slot] = max.read(r).extract(0usize);
+                    slot_sum[slot] = sum.read(r).extract(0usize);
+                }
+            }
+        }
+    }
+
+    /// The output's accumulator every stage's product adds into, at `EA`, opened at zero on `out`
+    /// against what each stage contracts with the value, `score`'s probabilities, its rows scaled
+    /// by each stage's correction ([`Tile::rescaled_accumulator`]): where the tile holds it in the
+    /// fragment API, a window's sum bounces each correction through the settings' scratch.
+    pub fn open_sum(
+        out: &Tile,
+        score: &StageScore,
+        value: &Tile,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    ) -> Tile {
+        let scratch = comptime!(match microkernel.score_holder_kind() {
+            ScoreHolder::Window => microkernel.scratch(),
+            ScoreHolder::Fragments => Scratch::None,
+        });
+        let mut sum = out.rescaled_accumulator::<EA>(
+            &score.probabilities(),
+            value,
+            Semiring::SumProd,
+            scratch,
+        );
+
+        sum.zero();
+        sum
+    }
+}
+
+/// A stage's score as its plane keeps it between the two multiplications ([`ScoreHolder`]): the
+/// plane's windows of the scores and the probabilities, or the score's accumulator fragments.
+// A cube type lives while the kernel expands, a handle a variant: its size is never on a device.
+#[allow(clippy::large_enum_variant)]
+#[expect(
+    dead_code,
+    reason = "built only in its expanded form, by the plane's #[cube] code"
+)]
+#[derive(CubeType, Clone)]
+pub enum StageScore {
+    Window(Tile, Tile),
+    Fragments(Tile),
+}
+
+#[cube]
+impl StageScore {
+    /// The score of one stage of `walk` for every plane, where `microkernel` keeps it: windows of
+    /// shared memory, the scores at `EA` and the probabilities at `E`, or fragments at `EA` opened
+    /// against the staged `query`, which hold no memory.
+    pub fn open<EA: Float, E: Float>(
+        walk: &Walk,
+        query: &Tile,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    ) -> StageScore {
+        match microkernel.score_holder_kind() {
+            ScoreHolder::Window => StageScore::new_Window(
+                Tile::scratch::<EA>(walk, comptime!(vec![G, Q, S]), StageStorage::STRIDED),
+                Tile::scratch::<E>(walk, comptime!(vec![G, Q, S]), StageStorage::STRIDED),
+            ),
+            ScoreHolder::Fragments => {
+                let define!(Score) = microkernel.read_elements().score;
+                StageScore::new_Fragments(match microkernel.query_holder() {
+                    QueryHolder::Stage => {
+                        Tile::stage_accumulator::<EA>(walk, comptime!(vec![G, Q, S]), query)
+                    }
+                    QueryHolder::Registers => Tile::held_factor_accumulator::<EA, Score>(
+                        walk,
+                        comptime!(vec![G, Q, S]),
+                        query,
+                    ),
+                })
+            }
+        }
+    }
+
+    /// What each stage contracts with the value: the probabilities' window, or the score's own
+    /// fragments, cast in their registers.
+    pub fn probabilities(&self) -> Tile {
+        match self {
+            StageScore::Window(_, probabilities) => probabilities.clone(),
+            StageScore::Fragments(logits) => logits.clone(),
+        }
+    }
+
+    /// The tile the scores are kept in: what the softmax state of its rows is taken in from.
+    pub fn scores(&self) -> Tile {
+        match self {
+            StageScore::Window(scores, _) => scores.clone(),
+            StageScore::Fragments(logits) => logits.clone(),
+        }
+    }
+
+    /// `plane`'s part of the score.
+    pub fn at(&self, plane: &Region) -> StageScore {
+        match self {
+            StageScore::Window(scores, probabilities) => {
+                StageScore::new_Window(scores.at(plane), probabilities.at(plane))
+            }
+            StageScore::Fragments(logits) => StageScore::new_Fragments(logits.at(plane)),
+        }
+    }
+
+    /// The fragments each plane holds of `query` in its registers, as this score's fragments
+    /// contract them, unfilled ([`Tile::held_for`]).
+    pub fn held_query(
+        &self,
+        query: &Tile,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    ) -> Tile {
+        let define!(Score) = microkernel.read_elements().score;
+        match self {
+            StageScore::Fragments(logits) => query.held_for::<Score>(logits),
+            StageScore::Window(_, _) => {
+                unreachable!("a query is held in registers beside a score kept in fragments")
+            }
+        }
+    }
+
+    /// `sum`'s rows scaled by `factors`, the softmax state kept where this score is: one factor
+    /// for every row of the plane where it is read through windows
+    /// ([`DimensionSlices::mul_every_slice`](cubecl::tile::DimensionSlices::mul_every_slice)), one
+    /// for each row a unit holds cells of where it is kept in fragments.
+    pub fn rescale<EA: Float>(&self, sum: &Tile, factors: &Array<EA>) {
+        match self {
+            StageScore::Window(_, _) => sum.along(DV).mul_every_slice(factors),
+            StageScore::Fragments(_) => sum.along(DV).mul(factors),
+        }
+    }
+
+    /// The softmax state of `microkernel`'s rows of one plane, kept where the score is: every row
+    /// of the window by every unit, or by each unit the rows it holds fragment cells of. It stores
+    /// the probabilities under the scale of the element they are cast to
+    /// ([`PlaneFragmentAttentionMicrokernel::probability_scale_exponent`]).
+    pub fn softmax<EA: Float>(
+        &self,
+        #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    ) -> OnlineSoftmax<EA> {
+        let softmax = match self {
+            StageScore::Window(_, _) => OnlineSoftmax::<EA>::new(microkernel.seq_q(), S),
+            StageScore::Fragments(logits) => OnlineSoftmax::<EA>::along(logits, S),
+        };
+        softmax.with_probability_scale(microkernel.probability_scale_exponent())
+    }
+
+    /// One stage of one plane's rows: the scores of its keys, taken into the rows' softmax, and
+    /// the probabilities contracted with its values into `sum`, the score kept where this one
+    /// holds it.
+    ///
+    /// `stage` is the plane's region of the stage; this score, `sum`, `query`, `key`, `value` and
+    /// `bias` are windowed to the plane, and the softmax reads the score under `key_scale`, the
+    /// keys' scale ([`StagedCache::key_scale`]). `score_levels` is the score's own grid under the
+    /// walker's planes ([`PlaneFragmentAttentionMicrokernel::score_levels`]), which a score read
+    /// through windows is placed in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step<EA: Float, E: Float>(
+        &self,
+        stage: &Region,
+        sum: &mut Tile,
+        softmax: &mut OnlineSoftmax<EA>,
+        query: &Tile,
+        key: &Tile,
+        key_scale: &Tile,
+        value: &Tile,
+        bias: &Tile,
+        scale: EA,
+        #[comptime] score_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
+        #[comptime] score_product: PlaneFragmentMatmulMicrokernel,
+        #[comptime] value_product: PlaneFragmentMatmulMicrokernel,
+    ) {
+        match self {
+            StageScore::Window(scores, probabilities) => Self::window_step::<EA>(
+                stage,
+                sum,
+                scores,
+                &mut probabilities.clone(),
+                softmax,
+                query,
+                key,
+                key_scale,
+                value,
+                bias,
+                scale,
+                score_levels,
+                fragments,
+                value_product,
+            ),
+            StageScore::Fragments(logits) => Self::fragments_step::<EA, E>(
+                stage,
+                sum,
+                logits,
+                softmax,
+                query,
+                key,
+                key_scale,
+                value,
+                bias,
+                scale,
+                fragments,
+                score_product,
+                value_product,
+            ),
+        }
+    }
+
+    /// [`ScoreHolder::Window`]: the score contracted on its own grid, `score_levels`, and drained
+    /// into the plane's window, the softmax read there, and the probabilities cast into their
+    /// window for the value's fragments to load. The plane meets on `sync_plane` between the score
+    /// landing and the softmax reading it, and between the probabilities landing and the value's
+    /// fragments reading them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_step<EA: Float>(
+        stage: &Region,
+        sum: &mut Tile,
+        scores: &Tile,
+        probabilities: &mut Tile,
+        softmax: &mut OnlineSoftmax<EA>,
+        query: &Tile,
+        key: &Tile,
+        key_scale: &Tile,
+        value: &Tile,
+        bias: &Tile,
+        scale: EA,
+        #[comptime] score_levels: Vec<Level>,
+        #[comptime] fragments: FragmentLoads,
+        #[comptime] value_product: PlaneFragmentMatmulMicrokernel,
+    ) {
+        // The score's accumulator, placed on its own grid below the planes' level: the tile cuts
+        // the plane's score into its calls and walks the head dim.
+        // The query and the keys are windowed to the plane as the scores are: placed on the same
+        // grid, their steps along the head dim are the tile's walk of the score's.
+        let score_window = scores.with_levels(1usize, score_levels.clone());
+        let query = query.with_levels(1usize, score_levels.clone());
+        let key = key.with_levels(1usize, score_levels);
+        let mut logits = score_window.accumulator::<EA>(&query, &key, Semiring::SumProd);
+        logits.zero();
+        logits.mma_loading(&query, &key, fragments);
+        // The window on the score's grid is the plane's window of scores: drained at the depth
+        // the accumulator sits.
+        logits.drained_into(&score_window);
+
+        // The score's cells were stored in the fragments' layout; the softmax reads them by rows.
+        sync_plane();
+
+        // The keys' scale multiplies the softmax's; the window holds the probabilities after it.
+        let correction = softmax.step(&scores.mul(key_scale), bias, scale);
+        probabilities.copy_cast_from(scores);
+
+        // The probabilities land before the fragments load them.
+        sync_plane();
+
+        sum.along(DV).mul_every_slice(&correction);
+
+        // A tile's clone is a handle to the same cells: the shared microkernel reads the
+        // probabilities and adds into the sum through it.
+        value_product.runtime().matmul(
+            stage,
+            &sum.clone(),
+            &probabilities.clone(),
+            value,
+            None,
+            MatmulOperands::AS_BOUND,
+            fragments,
+        );
+    }
+
+    /// [`ScoreHolder::Fragments`]: the score contracted into its fragments, the softmax read where
+    /// the plane's units hold their cells, and the fragments, cast in their registers, contracted
+    /// with the values, which read runs of them as each call's `A`. Nothing crosses the plane's
+    /// units but the row reductions' shuffles, so the plane never meets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fragments_step<EA: Float, E: Float>(
+        stage: &Region,
+        sum: &mut Tile,
+        logits: &Tile,
+        softmax: &mut OnlineSoftmax<EA>,
+        query: &Tile,
+        key: &Tile,
+        key_scale: &Tile,
+        value: &Tile,
+        bias: &Tile,
+        scale: EA,
+        #[comptime] fragments: FragmentLoads,
+        #[comptime] score_product: PlaneFragmentMatmulMicrokernel,
+        #[comptime] value_product: PlaneFragmentMatmulMicrokernel,
+    ) {
+        let mut logits = logits.clone();
+        logits.reset();
+
+        score_product.runtime().matmul(
+            stage,
+            &logits,
+            query,
+            key,
+            comptime!(Some(DV)),
+            MatmulOperands::AS_BOUND,
+            fragments,
+        );
+
+        // The keys' scale multiplies the softmax's; the fragments hold the probabilities after it.
+        let correction = softmax.step(&logits.mul(key_scale), bias, scale);
+        sum.along(DV).mul(&correction);
+
+        let probabilities = logits.cast::<E>();
+        value_product.runtime().matmul(
+            stage,
+            &sum.clone(),
+            &probabilities,
+            value,
+            comptime!(None),
+            MatmulOperands::AS_BOUND,
+            fragments,
+        );
+    }
+}
+
+/// `query` as the planes below `walk` take it before any key, which it spans none of: staged once
+/// for them as `storage`, or left where it lies for each to hold its part of in registers
+/// ([`QueryHolder`]). What is staged lands by the owner's next barrier.
+#[cube]
+pub fn query_for_planes(
+    query: &Tile,
+    walk: &Walk,
+    #[comptime] microkernel: PlaneFragmentAttentionMicrokernel,
+    #[comptime] storage: StageStorage,
+) -> Tile {
+    match microkernel.query_holder() {
+        QueryHolder::Stage => {
+            let mut staged =
+                query.stage_for(walk, storage, comptime!(Some(microkernel.decoded_query())));
+            staged.copy_from(query);
+            staged
+        }
+        QueryHolder::Registers => query.clone(),
+    }
+}

@@ -10,7 +10,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
-use cubek_microkernel::row_store::Encoded;
+use cubek_microkernel::row_store::EncodedDestination;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, PreparedLaunches, Routine};
 use std::sync::Arc;
@@ -154,7 +154,7 @@ where
             call.weight.clone(),
             out,
         )?;
-        self.launch_on::<Encoded, _>(call, &tensors, |blueprint, grid| {
+        self.launch_on::<EncodedDestination, _>(call, &tensors, |blueprint, grid| {
             tensors.bind(blueprint, grid)
         })
     }

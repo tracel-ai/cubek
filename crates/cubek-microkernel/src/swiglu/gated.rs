@@ -9,7 +9,7 @@ pub fn silu_mul(gate: f32, up: f32) -> f32 {
 /// `g · sigmoid(g) · u` per element of the vector, in `f32`. The elements are walked explicitly,
 /// as a packed product's unpack does, so only scalar float intrinsics are needed.
 #[cube(harness)]
-pub(crate) fn gated<E: Float, N: Size>(gate: Vector<E, N>, up: Vector<E, N>) -> Vector<E, N> {
+pub fn gated<E: Float, N: Size>(gate: Vector<E, N>, up: Vector<E, N>) -> Vector<E, N> {
     let mut out = Vector::<E, N>::empty();
     #[unroll]
     for element in 0..N::value() {

@@ -1,3 +1,6 @@
 mod staged;
 
-pub use staged::*;
+pub use staged::{
+    HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
+    HypercubeStagedMatmulResolution, HypercubeStagedMatmulResolved,
+};

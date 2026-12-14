@@ -5,7 +5,7 @@ use crate::kernels::{
     GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
     GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_SCHEME_UNSERVED, GatedOutput, GatedOutputFormat,
     GatedProductCall, GatedProductProblem, GatedQuantizedLayout, GatedSink, GatedSwigluDestination,
-    GatedSwigluOperand, GatedSwigluSinkOperand,
+    GatedSwigluOperand, GatedSwigluSinkOperand, Nvfp4LayoutSpec,
 };
 use core::fmt::{Display, Formatter};
 use cubecl::features::{AtomicUsage, Plane, TypeUsage};
@@ -18,9 +18,9 @@ use cubek_matmul::kernels::{
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
 };
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernel;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::swiglu::cube::{
-    CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel, Nvfp4Packing,
+    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel, Nvfp4Packing,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
@@ -80,7 +80,7 @@ pub enum GatedSinkMicrokernel {
     /// Float-half gating (with optional `amax` reduction).
     Half(CubeRegionSwigluMicrokernel),
     /// Direct in-register SwiGLU + NVFP4 quantization.
-    Nvfp4(CubeRegionSwigluNvfp4Microkernel),
+    Nvfp4(CubeRegionNvfp4SwigluMicrokernel),
 }
 
 /// Every decision of one launch: the prepared region matmul, the gating microkernel, and the sink
@@ -282,7 +282,7 @@ impl CubeStagedGatedProductRoutine {
         match layout {
             GatedQuantizedLayout::Rows => Ok(()),
             GatedQuantizedLayout::TileOrder { tile_k, tile_rows } => {
-                super::nvfp4::validate_tile_order_dims(
+                Nvfp4LayoutSpec::validate_tile_order_dims(
                     problem.product.stated_rows,
                     n_half,
                     tile_k,
@@ -338,7 +338,7 @@ impl CubeStagedGatedProductRoutine {
 
 impl Routine for CubeStagedGatedProductRoutine {
     type Problem = GatedProductProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedGatedProductRoutineSettings;
     type Blueprint = CubeStagedGatedProductRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -353,7 +353,7 @@ impl Routine for CubeStagedGatedProductRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -387,7 +387,7 @@ impl Routine for CubeStagedGatedProductRoutine {
                 GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element))
             }
             GatedOutputFormat::Quantized { .. } => {
-                GatedSinkMicrokernel::Nvfp4(CubeRegionSwigluNvfp4Microkernel::new(element))
+                GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element))
             }
         };
         Ok((

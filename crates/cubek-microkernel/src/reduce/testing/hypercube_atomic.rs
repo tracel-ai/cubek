@@ -1,8 +1,6 @@
 use crate::reduce::cube::CubeStagedReduceMicrokernel;
 use crate::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
-use crate::reduce::testing::{
-    ComponentLaunch, LANE_SLOT_COUNT, LaunchedRows, MicrokernelLauncher, cube_lanes,
-};
+use crate::reduce::testing::{ComponentLaunch, LaunchedRows, MicrokernelLauncher, cube_lanes};
 use crate::reduce::{BATCH, REDUCED, ReduceCarrierFamily, ReduceWorkItem};
 use cubecl::ir::features::AtomicUsage;
 use cubecl::ir::{ElemType, Type};
@@ -14,13 +12,13 @@ use cubek_std::Hardware;
 
 /// `parts` cubes of `planes` planes, each adding its part of the row into an output that holds zero.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HypercubeAtomicMicrokernelLauncher {
+pub struct HypercubeAtomicMicrokernelLauncher {
     planes: usize,
     parts: usize,
 }
 
 impl HypercubeAtomicMicrokernelLauncher {
-    pub(crate) const fn new(planes: usize, parts: usize) -> Self {
+    pub const fn new(planes: usize, parts: usize) -> Self {
         Self { planes, parts }
     }
 }
@@ -61,7 +59,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
 
     fn levels(&self, _hw: &Hardware, rows: &LaunchedRows) -> Levels {
         let [(batch, owned), slots] = rows.owner();
-        let part = rows.value_count / self.parts;
+        let part = rows.value_count.div_ceil(self.parts);
         Levels::leaf(&[(batch, owned), (REDUCED, part), slots]).cubes(&[BATCH, REDUCED])
     }
 
@@ -74,12 +72,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
             rows.owned(),
             TileSpec::direct(&dimensions).boundary(boundary),
         );
-        let part = CubeStagedReduceMicrokernel::new(
-            rows.item,
-            rows.plane_lane_count,
-            self.planes,
-            LANE_SLOT_COUNT,
-        );
+        let part = CubeStagedReduceMicrokernel::new(rows.item, rows.plane_lane_count, self.planes);
         // SAFETY: both operands are bound at the problem's own extents, the kernel indexes no buffer
         // but through its tiles, and the output only receives atomic adds.
         unsafe {
@@ -92,7 +85,7 @@ impl MicrokernelLauncher for HypercubeAtomicMicrokernelLauncher {
                 launch.input,
                 out,
                 launch.launcher.partitioning_arg(),
-                HypercubeAtomicReduceMicrokernel::new(part),
+                HypercubeAtomicReduceMicrokernel::from_part(part),
                 [rows.item.input, rows.item.accumulator, rows.out],
             )
         }

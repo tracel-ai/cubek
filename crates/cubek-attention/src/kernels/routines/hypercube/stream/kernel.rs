@@ -1,7 +1,6 @@
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::cube::cube_staged_attention_shared_microkernel;
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
+use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 
 /// Every cube walking its run of the line every box's steps lie on, end to end: for each box the
@@ -9,7 +8,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// run holds whole is written into the output as the cube routine writes one; a part of a box
 /// several runs share is left in the slot of the run's place among them, and the box's last run
 /// to count itself in merges them into the output
-/// ([`cube_staged_attention_shared_microkernel()`]). Each row's logsumexp is written where the
+/// ([`HypercubeStagedAttentionMicrokernel::attention_shared`]). Each row's logsumexp is written where the
 /// launch binds one.
 ///
 /// The line holds every box's attended steps, as many as the longest sequence's: the steps a box's
@@ -19,7 +18,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 ///
 /// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
-/// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_attention_arrival_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "the query and keys' stage element is defined from them at launch, which the kernel \
@@ -42,7 +41,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: HypercubeAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
     #[comptime] splits: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -57,7 +56,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
 
-    let keys_per_step = microkernel.cube.seq_kv();
+    let keys_per_step = comptime!(microkernel.cube().seq_kv());
 
     // The longest sequence's attended steps, a box's share of the line; one at least, so a box of
     // no key is still some run's, which leaves it empty.
@@ -84,12 +83,17 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             &mask,
             visibility,
         );
-        let k = key.within(S, 0, visible.attended as usize);
-        let v = value.within(S, 0, visible.attended as usize);
+        let k = key.within(S, 0, visible.attended() as usize);
+        let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.step_bias::<EA>(&partitioning, &cube);
 
         // The run's steps of the box its rows see: none past them is walked.
-        let seen = visible.steps(&cube, microkernel.cube.seq_q(), keys_per_step, 1usize);
+        let seen = visible.steps(
+            &cube,
+            comptime!(microkernel.cube().seq_q()),
+            keys_per_step,
+            1usize,
+        );
 
         let mut taken = 0usize;
         if seen > from {
@@ -97,7 +101,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         }
 
         let run = cube.walk().range(from, taken);
-        cube_staged_attention_shared_microkernel::<EA, EV, E>(
+        microkernel.runtime().attention_shared::<EA, EV, E>(
             &cube,
             from,
             taken,
@@ -116,7 +120,6 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             portion.nth_index(i),
             portion.run() - first,
             holders,
-            microkernel.cube,
             splits,
             storage.clone(),
         );

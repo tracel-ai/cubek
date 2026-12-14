@@ -1,4 +1,4 @@
 mod base;
 mod cube;
 
-pub(crate) use base::*;
+pub use base::{F16, F32, Interpolate, InterpolateCase};

@@ -1,6 +1,7 @@
 //! The random routine trait, the tensor a launch binds, and the launch of one routine.
 
 use crate::kernels::{RandomRoutineProblem, VALUES};
+use core::marker::PhantomData;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{LaunchArg, TensorBinding};
@@ -30,18 +31,18 @@ pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
     /// # Errors
     ///
     /// As [`RandomTensor::bind`].
-    fn bind(
+    fn bind<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         blueprint: &Self::Blueprint,
         grid: &Grid,
     ) -> Result<RandomBinding, Decline>;
 
     /// Launch the kernel `blueprint` compiles for `D`, on `grid`, filling `binding`, `tensor` as
-    /// [`bind`](Self::bind) bound it, with draws of `args` off `seeds`.
+    /// [`bind`](Self::bind) bound it, with draws at `args` off `seeds`.
     fn dispatch<D: Distribution>(
         &self,
-        tensor: &RandomTensor,
+        tensor: &RandomTensor<D>,
         binding: RandomBinding,
         args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
@@ -50,7 +51,7 @@ pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
     );
 }
 
-/// `tensor` filled by `routine` at `settings` on `hw` with draws of `distribution` off `seeds`.
+/// `tensor` filled by `routine` at `settings` on `hw` with draws of `D` at `args` off `seeds`.
 ///
 /// # Errors
 ///
@@ -58,44 +59,47 @@ pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
 pub fn launch_random_routine<R: RandomRoutine, D: Distribution>(
     routine: &R,
     hw: &Hardware,
-    tensor: &RandomTensor,
+    tensor: &RandomTensor<D>,
     settings: &R::Settings,
-    distribution: D,
+    args: <D::Args as LaunchArg>::RuntimeArg,
     seeds: SeedsLaunch,
 ) -> Result<(), Decline> {
     let (blueprint, grid) = R::prepare(hw, tensor.problem(), settings)?;
     let binding = routine.bind(tensor, &blueprint, &grid)?;
-    routine.dispatch::<D>(tensor, binding, distribution.args(), seeds, blueprint, grid);
+    routine.dispatch::<D>(tensor, binding, args, seeds, blueprint, grid);
     Ok(())
 }
 
-/// The output of one draw, and the problem it states.
+/// The output of draws of `D`, and the problem it states: the problem counts `D`'s lines per
+/// draw, so only a launch of `D` takes it.
 #[derive(Clone)]
-pub struct RandomTensor {
+pub struct RandomTensor<D: Distribution> {
     client: Client,
     output: TensorBinding,
     problem: RandomRoutineProblem,
+    distribution: PhantomData<D>,
 }
 
-impl RandomTensor {
-    /// `output`, stored in `element`, filled with draws `lines_per_draw` lines at a time.
-    pub fn new(
-        client: &Client,
-        output: TensorBinding,
-        element: ElemType,
-        lines_per_draw: usize,
-    ) -> Self {
+impl<D: Distribution> RandomTensor<D> {
+    /// `output`, stored in `element`, filled with draws of `D`, `D::LINES_PER_DRAW` lines at a
+    /// time; the problem records why `D` writes no value of `element`, where it writes none.
+    pub fn new(client: &Client, output: TensorBinding, element: ElemType) -> Self {
         let output = flattened(output);
         let problem = RandomRoutineProblem {
             values: output.shape.iter().product(),
             element,
-            lines_per_draw,
+            lines_per_draw: D::LINES_PER_DRAW,
+            unserved: D::UNSERVED_ELEMENTS
+                .iter()
+                .find(|&&(unserved, _)| unserved == element)
+                .map(|&(_, why)| why),
             alignment: ElemAlignment::new(&output.shape, &output.strides),
         };
         Self {
             client: client.clone(),
             output,
             problem,
+            distribution: PhantomData,
         }
     }
 

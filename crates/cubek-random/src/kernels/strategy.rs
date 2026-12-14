@@ -4,6 +4,7 @@ use crate::kernels::{
     PlaneRandomRoutine, PlaneRandomRoutineSettings, RandomTensor, UnitRandomRoutine,
     UnitRandomRoutineSettings, launch_random_routine,
 };
+use cubecl::prelude::LaunchArg;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::random::{Distribution, SeedsLaunch};
 use cubek_std::Hardware;
@@ -12,7 +13,8 @@ use cubek_std::Hardware;
 /// outright.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RandomStrategy {
-    /// [`PlaneRandomRoutine`] on a GPU, [`UnitRandomRoutine`] on a CPU, each at its default.
+    /// [`PlaneRandomRoutine`] where cubes spread over the device's workers, [`UnitRandomRoutine`]
+    /// where a core sweeps the units, each at its default.
     #[default]
     Selected,
     /// Run exactly this kernel, for measuring it or holding it to the other.
@@ -29,35 +31,30 @@ pub enum RandomKernel {
 }
 
 impl RandomKernel {
-    /// `tensor` filled by this kernel on `hw` with draws of `distribution` off `seeds`.
+    /// `tensor` filled by this kernel on `hw` with draws of `D` at `args` off `seeds`.
     ///
     /// # Errors
     ///
-    /// Why its routine cannot run the problem here.
+    /// As [`launch_random_routine`].
     pub fn launch<D: Distribution>(
         &self,
         hw: &Hardware,
-        tensor: &RandomTensor,
-        distribution: D,
+        tensor: &RandomTensor<D>,
+        args: <D::Args as LaunchArg>::RuntimeArg,
         seeds: SeedsLaunch,
     ) -> Result<(), Decline> {
         match self {
-            Self::Plane(settings) => launch_random_routine(
+            Self::Plane(settings) => launch_random_routine::<_, D>(
                 &PlaneRandomRoutine,
                 hw,
                 tensor,
                 settings,
-                distribution,
+                args,
                 seeds,
             ),
-            Self::Unit(settings) => launch_random_routine(
-                &UnitRandomRoutine,
-                hw,
-                tensor,
-                settings,
-                distribution,
-                seeds,
-            ),
+            Self::Unit(settings) => {
+                launch_random_routine::<_, D>(&UnitRandomRoutine, hw, tensor, settings, args, seeds)
+            }
         }
     }
 }

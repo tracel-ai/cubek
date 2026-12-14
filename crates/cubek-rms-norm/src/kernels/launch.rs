@@ -13,8 +13,8 @@ use cubek_std::routine::{Grid, Routine};
 /// A routine of this kind around microkernel `M`: it prepares an [`RmsNormBlueprint`] and
 /// launches it on tensors.
 ///
-/// A routine states what is its own — how it places its microkernel's rows, and the kernel it
-/// dispatches through any destination — and the launches around those are written once, on its
+/// A routine states what is its own (how it places its microkernel's rows, and the kernel it
+/// dispatches through any destination), and the launches around those are written once, on its
 /// candidate ([`RmsNormRoutineCandidate`](crate::kernels::RmsNormRoutineCandidate)).
 ///
 /// # Assumptions
@@ -42,7 +42,7 @@ pub trait RmsNormRoutine<M>:
 }
 
 /// A norm prepared for a sink that does not exist yet: the routine, its operands, and the launch
-/// it settled, whose width the sink is then built to — what a fused tail stores through.
+/// it settled, whose width the sink is then built to: what a fused tail stores through.
 pub struct RmsNormRoutineSinkLaunch<R, M> {
     routine: R,
     tensors: RmsNormTensors<Geometry>,

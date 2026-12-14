@@ -10,10 +10,9 @@ use cubek_std::Hardware;
 /// How an interpolate call picks its kernel: a routine at the settings the selector reads off the
 /// problem and the device ([`select`](super::select)), or one kernel named outright.
 ///
-/// The two routines are what an autotune races. On a GPU they differ in how much of a cube one
-/// problem occupies and in whether the gathered input is staged, the choice that swings a run by
-/// up to 4x either way and is therefore measured rather than modelled. A CPU stages nothing, so
-/// both run the same kernel there.
+/// The two routines are what an autotune races. They differ in how much of a cube one problem
+/// occupies and in whether the gathered input is staged, the choice that swings a GPU run by up to
+/// 4x either way and is therefore measured rather than modelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InterpolateStrategy {
     /// [`CubeInterpolateRoutine`], its cube wide so more loads are in flight. Runs everywhere: it

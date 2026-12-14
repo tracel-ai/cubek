@@ -5,19 +5,21 @@ use crate::kernels::{MatmulKey, OperandKind};
 use cubecl::quant::scheme::{QuantScheme, QuantValue};
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
-use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernel, PlaneShuffleMicrokernel};
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentMatmulMicrokernel, PlaneShuffleMatmulMicrokernel,
+};
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::K;
 use cubek_std::{Hardware, block_scaled_for};
 
 /// Maximum streamed rows routed to [`MatmulRace::FewRows`] for float products: the most rows a
-/// plane holds ([`PlaneShuffleMicrokernel::MAX_ROWS`]).
-pub const FLOAT_FEW_ROWS: usize = PlaneShuffleMicrokernel::MAX_ROWS;
+/// plane holds ([`PlaneShuffleMatmulMicrokernel::MAX_ROWS`]).
+pub const FLOAT_FEW_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
 
 /// Maximum streamed rows routed to [`MatmulRace::FewRows`] / [`MatmulRace::FewRowsBlockScaled`]
 /// for packed products: the most rows a plane holds against a packed rhs
-/// ([`PlaneFragmentMicrokernel::MAX_PACKED_ROWS`]).
-pub const QUANTIZED_FEW_ROWS: usize = PlaneFragmentMicrokernel::MAX_PACKED_ROWS;
+/// ([`PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT`]).
+pub const QUANTIZED_FEW_ROWS: usize = PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT;
 
 /// Declined when a float-only candidate is invoked on a packed product.
 pub const FLOAT_SETTING_PACKED_INPUT: Decline = Decline::Unserved {

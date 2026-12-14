@@ -1,6 +1,9 @@
 use crate::attention::{D, DV, S};
+use crate::matmul::MatmulOperand;
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::Vectorization;
 use cubek_std::layout::BindingOrder;
+use cubek_std::microkernel::Microkernel;
 
 /// One of the operands of `out = softmax(query · keyᵀ · scale) · value`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +40,47 @@ impl AttentionOperand {
         match self.lines(order) {
             CacheLines::AsStored => stored,
             CacheLines::AlongKeys => S,
+        }
+    }
+}
+
+impl AttentionOperand {
+    /// What the score's and the value's own accesses require of the operands each binds,
+    /// restated in `vectorization`: the score's of the query and the keys, the value's of the
+    /// values and the output.
+    pub(crate) fn restate_products<Score, Value>(
+        score: &Score,
+        value: &Value,
+        vectorization: &mut Vectorization<Self>,
+    ) where
+        Score: Microkernel<Operand = MatmulOperand, CubeSpace = ()>,
+        Value: Microkernel<Operand = MatmulOperand, CubeSpace = ()>,
+    {
+        let mut reads = Vectorization::new();
+        score.vectorize(&(), &mut reads);
+        vectorization.restate(reads, Self::of_score);
+        let mut reads = Vectorization::new();
+        value.vectorize(&(), &mut reads);
+        vectorization.restate(reads, Self::of_value);
+    }
+
+    /// The operand the score `query · keyᵀ` binds as its matmul's `operand`: its sum is no
+    /// operand of the attention.
+    fn of_score(operand: MatmulOperand) -> Option<Self> {
+        match operand {
+            MatmulOperand::Lhs => Some(Self::Query),
+            MatmulOperand::Rhs => Some(Self::Key),
+            MatmulOperand::Out => None,
+        }
+    }
+
+    /// The operand the value `probabilities · value` binds as its matmul's `operand`: its
+    /// probabilities are no operand of the attention.
+    fn of_value(operand: MatmulOperand) -> Option<Self> {
+        match operand {
+            MatmulOperand::Lhs => None,
+            MatmulOperand::Rhs => Some(Self::Value),
+            MatmulOperand::Out => Some(Self::Out),
         }
     }
 }

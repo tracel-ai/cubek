@@ -1,12 +1,14 @@
-use crate::rms_norm::RmsNormOperand;
-use crate::row_store::RowStore;
+use crate::row_store::{RowStore, RunShare};
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::Vectorization;
-use cubek_std::Hardware;
+use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 
 /// A row of this kind as its microkernels see it: the element every operand is stored in, the
-/// dim the row spans, which every owner holds whole, and how the row is stored, which decides the
-/// runs an owner may split it into.
+/// dim the row spans, which every owner holds whole, how the row is stored, which decides the
+/// runs an owner may split it into, and the widest width the operands bind at.
+///
+/// # Assumptions
+///
+/// - `lane_count` is at least one and divides `dim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RmsNormWorkItem {
     pub element: ElemType,
@@ -14,22 +16,34 @@ pub struct RmsNormWorkItem {
     pub dim: usize,
     /// How the rows are stored, which decides the runs an owner may write.
     pub store: RowStore,
+    /// The widest width the operands bind at, which a microkernel plans its units' shares at: what
+    /// the routine's binding of its operands settles before a microkernel is chosen.
+    pub lane_count: usize,
 }
 
 impl RmsNormWorkItem {
-    /// The width every operand binds at on `hw`: what the operands' one requirement, read along
-    /// the whole row ([`RmsNormOperand::require_along_run`]), settles at the device's widest read.
-    /// The operands are bound as dense rows starting on a whole read, so nothing else narrows it;
-    /// a microkernel sizes its registers at it, and a routine declines a blueprint that binds
-    /// another.
-    pub fn width(&self, hw: &Hardware) -> usize {
-        let mut vectorization = Vectorization::new();
-        RmsNormOperand::require_along_run(self.dim, &mut vectorization);
-        vectorization.width(RmsNormOperand::Input, |_| hw.vector_ceiling(self.element))
+    /// Lines of the row at [`lane_count`](Self::lane_count) elements a line.
+    ///
+    /// # Guarantees
+    ///
+    /// - Whole lines of the row, and at least one: a row of no elements is planned as one line.
+    pub fn lines(&self) -> usize {
+        RunShare::lines_of(self.dim, self.lane_count).max(1)
     }
 
-    /// Lines of the row at [`width`](Self::width).
-    pub fn lines(&self, hw: &Hardware) -> usize {
-        self.dim.div_ceil(self.width(hw)).max(1)
+    /// What one unit of `share` holds when it keeps its whole share of a run in registers beside
+    /// its partial, its lines [`lane_count`](Self::lane_count) elements of the item's element wide.
+    ///
+    /// # Guarantees
+    ///
+    /// - A lower bound: what the unit keeps live, not what the compiler adds; the squares run on
+    ///   the device's vector arithmetic.
+    pub fn held_work(&self, share: RunShare) -> UnitWork {
+        let bytes =
+            share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
+        UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
+        }
     }
 }
