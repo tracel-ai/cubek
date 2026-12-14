@@ -420,14 +420,10 @@ impl HypercubeLastArrivalMatmulRoutine {
         if item.blocks.is_some() && past_k() {
             return Err(MATMUL_PACKED_WALK_PAST_K);
         }
-        let storage = resolved.storage;
-        check_decoded_widths(&resolved.microkernel, problem, &item, &storage)?;
+        check_decoded_widths(&resolved.microkernel, problem, &item, &resolved.storage)?;
         let cube = CubeResources {
             plane_width: resolved.plane_width,
             shared_memory: resolved.shared_memory_bytes,
-        };
-        let microkernel = HypercubeStagedMicrokernel {
-            cube: resolved.microkernel,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let required = Self::required_workspace_bytes(problem, item.blocks.as_ref(), &partitioning);
@@ -441,10 +437,9 @@ impl HypercubeLastArrivalMatmulRoutine {
             hw,
             problem,
             &item,
-            microkernel,
+            resolved,
             partitioning,
             block_scales,
-            storage,
             workspace.partials_start_bytes,
         );
         Ok((blueprint, grid, required))

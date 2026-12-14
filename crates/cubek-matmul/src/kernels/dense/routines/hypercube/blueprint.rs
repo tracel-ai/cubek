@@ -3,28 +3,30 @@ use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
+use cubek_microkernel::matmul::cube::CubeStagedResolved;
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulWorkItem};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::microkernel::Microkernel;
 
-/// The blueprint of a hypercube routine whose cubes run `microkernel` on `item`, placed as
-/// `partitioning` places them and staging as `storage` lays the stages out. Over a float product,
-/// each operand as wide as its buffer and the microkernel let it, the output no wider than a line
-/// of the sum the cubes meet in and aligned with the partials workspace start (`partials_start_bytes`).
-/// Over a block-split space, the widths a cube staged routine binds there ([`widths_in_blocks`]),
-/// constrained by the same sum-element and partials-start requirements.
+/// Builds the hypercube blueprint for `item` using the resolved cube microkernel and stage storage.
+/// Float products use the widest accesses each buffer and the microkernel allow. Block-split
+/// products use [`widths_in_blocks`]. In both cases, the output width must fit a vector of sum
+/// elements and respect the alignment of the partials workspace at `partials_start_bytes`.
 pub(super) fn hypercube_blueprint(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
     item: &MatmulWorkItem,
-    microkernel: HypercubeStagedMicrokernel,
+    resolved: CubeStagedResolved,
     partitioning: MatmulPartitioning,
     block_scales: MatmulOperands<BlockScales>,
-    storage: StageStorage,
     partials_start_bytes: u64,
 ) -> MatmulBlueprint<HypercubeStagedMicrokernel, StageStorage> {
+    let microkernel = HypercubeStagedMicrokernel {
+        cube: resolved.microkernel,
+    };
+    let storage = resolved.storage;
     let sum = problem.sum();
     let partials_start = ElemAlignment::at_start(partials_start_bytes, sum.size());
     let sum_ceiling = hw.vector_ceiling(sum);
