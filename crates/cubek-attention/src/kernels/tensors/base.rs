@@ -87,6 +87,12 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
           visibility to place them",
 };
 
+/// What an attention declines of sinks: a tensor that is no `[b, h, q]`, or `[Σ q_b, h]` for queries
+/// that lie end to end, or of another element than the sum's.
+pub const ATTENTION_SINKS_UNREAD: Decline = Decline::Unserved {
+    why: "sinks are one f32 logit a query, [b, h, q], or [Σ q_b, h] for queries end to end",
+};
+
 /// What an attention declines of a logsumexp: one over a packed cache, of queries that lie end
 /// to end, or another than `[b, h, q]` in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
@@ -178,6 +184,9 @@ pub struct AttentionTensors {
     /// Each query's logsumexp as the kernel writes it, `[b, kv, g, q]` over the caller's `[b, h, q]`
     /// buffer ([`with_logsumexp`](Self::with_logsumexp)).
     logsumexp: Option<PlainTensor>,
+    /// The logit each query takes in once with no value, `[b, kv, g, q]` over the caller's buffer
+    /// ([`with_sinks`](Self::with_sinks)).
+    sinks: Option<PlainTensor>,
     /// Which keys each query of each head does not see, `[b, kv, g, q, s]` over the caller's
     /// buffer as the query is ([`with_mask`](Self::with_mask)); `None` where it sees every key
     /// its visibility admits.
@@ -204,6 +213,7 @@ impl core::fmt::Debug for AttentionTensors {
             .field("out_view", &self.out_view)
             .field("scoring", &self.scoring)
             .field("logsumexp", &self.logsumexp)
+            .field("sinks", &self.sinks)
             .field("mask", &self.mask)
             .field("distance_bias", &self.distance_bias)
             .field("workspace", &self.workspace)
@@ -441,9 +451,48 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// The same attention, each query's softmax taking in one more logit that holds no value, its
+    /// sink. `sinks` is `[b, h, q]`, or `[Σ q_b, h]` where the queries lie end to end, of the sum's
+    /// element, in the units of the scaled scores, and is read where it lies: a dim it does not
+    /// vary along is at stride zero.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every logit is finite.
+    /// - Every backward pass leaves the logit's own gradient to its caller.
+    ///
+    /// # Guarantees
+    ///
+    /// - A query writes the softmax over its seen keys and its logit, applied to the keys' values
+    ///   and a value of zero for the logit: a logit far below every score leaves the output as it
+    ///   is without one, and one far above every score writes zeros.
+    /// - A query that sees no key writes zeros.
+    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) counts the logit, a query that
+    ///   sees no key holding it.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_SINKS_UNREAD`] for logits of other heads or queries than the attention's, or of
+    /// another element than the sum's.
+    pub fn with_sinks(mut self, sinks: PlainTensor) -> Result<Self, Decline> {
+        if sinks.shape().as_slice() != self.query_rows()
+            || sinks.elem() != AttentionRoutineProblem::SUM
+        {
+            return Err(ATTENTION_SINKS_UNREAD);
+        }
+        let widened = Self::with_unit_last_dim(&sinks);
+        let rows = match &self.queries {
+            AdmittedQueries::Dense => widened,
+            AdmittedQueries::EndToEnd { ends, .. } => AttentionAdmitter::end_to_end(widened, ends)?,
+        };
+        self.sinks = Some(self.one_a_query(&rows));
+        Ok(self)
+    }
+
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores
     /// into `logsumexp`, `[b, h, q]` at any strides in the sum's element: what a backward pass
-    /// reads its probabilities back from. A query that sees no key holds the minimum value.
+    /// reads its probabilities back from. A query that sees no key holds the minimum value, or its
+    /// logit where the attention takes sinks ([`with_sinks`](Self::with_sinks)).
     ///
     /// # Errors
     ///
@@ -462,21 +511,7 @@ impl AttentionTensors {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         AttentionAdmitter::admit_unaliased(&logsumexp)?;
-        // Viewed along the query dimension as the output is: a last dim one wide, then left out.
-        let strides = &logsumexp.binding().strides;
-        let widened = logsumexp.viewed(Metadata::new(
-            [batch, heads, queries, 1],
-            [strides[0], strides[1], strides[2], 1],
-        ));
-        let group = heads / self.kv.num_kv_heads();
-        let view = self
-            .problem
-            .queries
-            .dimension()
-            .view(&widened, group, [0, 1, 2, 3]);
-        let (shape, strides) = (&view.binding().shape, &view.binding().strides);
-        let view = view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()));
-        self.logsumexp = Some(view);
+        self.logsumexp = Some(self.one_a_query(&Self::with_unit_last_dim(&logsumexp)));
         Ok(self)
     }
 
@@ -533,14 +568,44 @@ impl AttentionTensors {
     /// The element of every count the kernels read: a length, a page, an end.
     pub(crate) const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
 
+    /// The extents of one value a query of each head: `[b, h, q]`, or `[Σ q_b, h]` where the
+    /// queries lie end to end.
+    fn query_rows(&self) -> Vec<usize> {
+        let (batch, heads, queries) = self.problem.caller_dims();
+        match self.problem.queries {
+            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
+            QueryLayout::Dense { .. } => vec![batch, heads, queries],
+        }
+    }
+
+    /// `values` viewed with one more dim, one wide, last: how one value a query is laid along the
+    /// query dimension as the output is.
+    fn with_unit_last_dim(values: &PlainTensor) -> PlainTensor {
+        let binding = values.binding();
+        let rank = binding.shape.len();
+        let mut shape = binding.shape[..rank].to_vec();
+        let mut strides = binding.strides[..rank].to_vec();
+        shape.push(1);
+        strides.push(1);
+        values.viewed(Metadata::new(shape, strides))
+    }
+
+    /// `rows`, `[b, h, q, 1]`, viewed `[b, kv, g, q]` along the query dimension as the output is.
+    fn one_a_query(&self, rows: &PlainTensor) -> PlainTensor {
+        let group = rows.shape()[1] / self.kv.num_kv_heads();
+        let view = self
+            .problem
+            .queries
+            .dimension()
+            .view(rows, group, [0, 1, 2, 3]);
+        let (shape, strides) = (&view.binding().shape, &view.binding().strides);
+        view.viewed(Metadata::new(shape[..4].to_vec(), strides[..4].to_vec()))
+    }
+
     /// Whether `table` holds a row of at least one cell for each query of each head:
     /// `[b, h, q, ·]`, or `[Σ q_b, h, ·]` where the queries lie end to end.
     fn rows_a_query(&self, table: &PlainTensor) -> bool {
-        let (batch, heads, queries) = self.problem.caller_dims();
-        let rows = match self.problem.queries {
-            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
-            QueryLayout::Dense { .. } => vec![batch, heads, queries],
-        };
+        let rows = self.query_rows();
         table
             .shape()
             .as_slice()

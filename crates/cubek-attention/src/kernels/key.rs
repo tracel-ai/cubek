@@ -55,8 +55,8 @@ impl AttentionKeyElements {
 /// ([`at_depth`](Self::at_depth)). A prompt into an empty cache and a chunk deep into a long one
 /// are keyed apart, and a cache's buffers may be any size.
 ///
-/// **A distance bias is left out.** Every routine serves it, so a winner tuned without one runs
-/// with one.
+/// **A distance bias and sinks are left out.** Every routine serves them, so a winner tuned without
+/// them runs with them.
 ///
 /// # Guarantees
 ///

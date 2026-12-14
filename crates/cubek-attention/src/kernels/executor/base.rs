@@ -663,6 +663,7 @@ impl AttentionExecutor {
         let problem = binder.tensors().problem();
         let slots = R::Kept::carve(binder, R::kept_shape(problem, &blueprint))?;
         let (merge_problem, merge) = &split.merge;
+        // Whoever merges the slots owes each query its sink: no partial launch reads it.
         let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
             binder,
             &slots,

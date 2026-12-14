@@ -21,7 +21,7 @@ use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
 /// The partials a partial attention routine left in slots
 /// ([`PartialAttentionRoutine`](crate::kernels::PartialAttentionRoutine)), merged into the output
 /// of `batch_count · kv_head_count · group_count · query_count` queries, and into its logsumexp
-/// where the tensors ask for it.
+/// where the tensors ask for it, each query taking in its logit where they carry sinks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneSplitKeysMergeAttentionProblem {
     pub batch_count: usize,
@@ -262,6 +262,7 @@ impl PlaneSplitKeysMergeAttentionRoutine {
         let AttentionMergeArgs {
             out,
             logsumexp,
+            sinks,
             slots: [slot_out, slot_max, slot_sum],
         } = binder.merge_args(slots);
         let (slot_width, elements) = (problem.slot_width_scalars, problem.elements);
@@ -275,6 +276,7 @@ impl PlaneSplitKeysMergeAttentionRoutine {
                 slot_width,
                 out,
                 logsumexp.into(),
+                sinks.into(),
                 slot_out,
                 slot_max,
                 slot_sum,

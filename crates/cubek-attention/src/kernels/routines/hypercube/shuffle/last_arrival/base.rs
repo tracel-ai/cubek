@@ -67,6 +67,7 @@ impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
         let AttentionMergeArgs {
             out,
             logsumexp,
+            sinks,
             slots,
         } = binder.merge_args(&args.kept.partials);
         let arrivals = args.kept.to_arrivals_arg();
@@ -74,10 +75,10 @@ impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
         Ok(move || match cache {
             AttentionCacheBinding::Tiles { key, value } => {
-                arrive_over_tiles(launch, key, value, out, logsumexp, arrivals)
+                arrive_over_tiles(launch, key, value, out, logsumexp, sinks, arrivals)
             }
             AttentionCacheBinding::Packed(cache) => {
-                arrive_over_packed(launch, cache, out, arrivals)
+                arrive_over_packed(launch, cache, out, sinks, arrivals)
             }
         })
     }
@@ -92,6 +93,7 @@ fn arrive_over_tiles(
     value: TileTensorLaunch,
     out: TensorArg,
     logsumexp: Option<TensorArg>,
+    sinks: Option<TensorArg>,
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
@@ -114,6 +116,7 @@ fn arrive_over_tiles(
             value,
             out,
             logsumexp.into(),
+            sinks.into(),
             slot_out,
             slot_max,
             slot_sum,
@@ -140,6 +143,7 @@ fn arrive_over_packed(
     launch: HypercubeShuffleLaunch,
     cache: PackedCacheBinding,
     out: TensorArg,
+    sinks: Option<TensorArg>,
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
@@ -156,6 +160,7 @@ fn arrive_over_packed(
             cache.value,
             cache.fixup.into(),
             out,
+            sinks.into(),
             slot_out,
             slot_max,
             slot_sum,

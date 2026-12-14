@@ -88,10 +88,13 @@ impl AttentionArrivingSlots {
 
 /// The plain tensors a merge written by hand reads and writes: the output, `[b, kv, g, q, dv]` at
 /// its own strides, each query's logsumexp, `[b, kv, g, q]` at its own, where the attention writes
-/// it, and the slots' outputs, maxes and sums.
+/// it, its logit, laid out likewise, where the attention takes sinks, and the slots' outputs,
+/// maxes and sums.
 pub struct AttentionMergeArgs {
     pub out: TensorArg,
     pub logsumexp: Option<TensorArg>,
+    /// Where the queries lie end to end, only the tile binding places each sequence's run of it.
+    pub sinks: Option<TensorArg>,
     pub slots: [TensorArg; 3],
 }
 
@@ -147,14 +150,19 @@ impl<'a> AttentionBinder<'a> {
         ))
     }
 
-    /// The output, the logsumexp and `slots` bound as plain tensors: what a merge that writes the
-    /// output by hand addresses.
+    /// The output, the logsumexp, the sinks and `slots` bound as plain tensors: what a merge that
+    /// writes the output by hand addresses.
     pub fn merge_args(&self, slots: &AttentionPartialSlots) -> AttentionMergeArgs {
         AttentionMergeArgs {
             out: self.tensors.out_view.binding().clone().into_tensor_arg(),
             logsumexp: self
                 .tensors
                 .logsumexp
+                .as_ref()
+                .map(|view| view.binding().clone().into_tensor_arg()),
+            sinks: self
+                .tensors
+                .sinks
                 .as_ref()
                 .map(|view| view.binding().clone().into_tensor_arg()),
             slots: slots.to_args(),
@@ -239,8 +247,8 @@ impl<'a> AttentionBinder<'a> {
                 }
                 None => arg(tensor, dimensions, width, read.get(operand)),
             };
-        // Where the queries lie end to end, the query and the output each read the run of their
-        // sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
+        // Where the queries lie end to end, the query, the output and the sinks each read the run of
+        // their sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
         let runs = |bound: TileTensorLaunch| match &self.tensors.queries {
             AdmittedQueries::EndToEnd { ends, .. } => bound
                 .indexed(
@@ -297,6 +305,21 @@ impl<'a> AttentionBinder<'a> {
                     .map(Bound::arg)
             })
             .transpose()?;
+        // A logit a query, read by whoever holds its row: where the queries lie end to end, placed
+        // by its sequence's run as the output is.
+        let sinks = self
+            .tensors
+            .sinks
+            .as_ref()
+            .map(|view| {
+                runs(
+                    arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)?
+                        .arg(),
+                )
+            })
+            .transpose()?;
         // A table read a cell a score, over the scores' dimensions, in its own element.
         let score_table = |table: &Option<PlainTensor>| {
             table
@@ -335,6 +358,7 @@ impl<'a> AttentionBinder<'a> {
             cache,
             out,
             logsumexp,
+            sinks,
             mask,
             distance_bias,
             lengths: self.tensors.lengths.binding().clone().into_tensor_arg(),

@@ -8,12 +8,13 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicro
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
 /// keys and values from tiles, leaving its partial in its slot, then counting itself in at the
 /// box, the last merging it ([`HypercubeSplitKeysMergeMicrokernel::merge`]), with each query's
-/// logsumexp where the launch binds one. Each operand is read in its own element and widened into
+/// logsumexp where the launch binds one, and its logit taken in once where the launch binds
+/// sinks, which no partial takes. Each operand is read in its own element and widened into
 /// the sum, `EA`: the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in
 /// `EO`.
 ///
-/// - `query`, `key`, `value`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`, `keys`,
-///   `scale`: as `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `queries`,
+///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `out`: the output, `[b, kv, g, q, dv]`, written by each box's last arrival.
 /// - `slot_out`, `slot_max`, `slot_sum`: each cube's partial output, running max and running sum, a
 ///   slot for every cube sharing its box, carved from the caller's workspace
@@ -33,6 +34,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     value: &TileTensor<'_>,
     out: &mut Tensor<EO>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -112,7 +114,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
         slot_sum,
         out,
         logsumexp,
-        &ComptimeOption::new_None(),
+        &sinks,
         arrivals,
         active_cubes,
     );
@@ -121,9 +123,9 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
 /// [`hypercube_last_arrival_shuffle_attention_kernel`] over a packed cache, its planes decoding the keys and
 /// values as they read them ([`PackedStepReads`]).
 ///
-/// - `query`, `key`, `value`, `out`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`, `mask`,
-///   `distance_bias`, `len`, `queries`, `keys`, `scale`: as [`hypercube_last_arrival_shuffle_attention_kernel`]'s, the keys and values
-///   packed.
+/// - `query`, `key`, `value`, `out`, `sinks`, `slot_out`, `slot_max`, `slot_sum`, `arrivals`,
+///   `mask`, `distance_bias`, `len`, `queries`, `keys`, `scale`: as
+///   [`hypercube_last_arrival_shuffle_attention_kernel`]'s, the keys and values packed.
 /// - `key_fixup`: the keys' QJL fix-up, where the cache carries one.
 #[cube(launch_unchecked)]
 pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Float, N: Size>(
@@ -132,6 +134,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     value: &TileTensor<'_>,
     key_fixup: ComptimeOption<&TileTensor<'static>>,
     out: &mut Tensor<E>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -218,7 +221,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
         slot_sum,
         out,
         ComptimeOption::new_None(),
-        &ComptimeOption::new_None(),
+        &sinks,
         arrivals,
         active_cubes,
     );

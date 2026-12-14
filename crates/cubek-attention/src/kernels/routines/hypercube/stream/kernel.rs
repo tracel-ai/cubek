@@ -16,8 +16,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
 /// touches no box and leaves at once.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`,
-///   `keys`, `scale`: as `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`,
+///   `queries`, `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -31,6 +31,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -57,6 +58,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     let keys_per_step = microkernel.cube().seq_kv();
 
@@ -106,7 +108,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             &run,
             &o.at(&cube),
             &lse.clone().map(|lse| lse.at(&cube)),
-            &ComptimeOption::new_None(),
+            &sinks.clone().map(|sinks| sinks.at(&cube)),
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),

@@ -8,7 +8,7 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, S, VisibleKeys};
 /// as `storage`, over the keys its rows see, and writing each row's logsumexp where the launch binds
 /// one.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `keys`,
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`, `keys`,
 ///   `scale`: as `unit_attention_kernel`'s.
 /// - `query_ends`: the cumulative counts of the sequences' queries, `[b]`, where they lie end to
 ///   end.
@@ -30,6 +30,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -54,6 +55,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     #[comptime]
     if compact {
@@ -64,6 +66,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
             &value,
             &o,
             &lse,
+            &sinks,
             &mask,
             &distance_bias,
             len,
@@ -87,6 +90,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
                     &value,
                     &o,
                     &lse,
+                    &sinks,
                     &mask,
                     &distance_bias,
                     len,
@@ -112,6 +116,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -140,6 +145,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
             value,
             o,
             lse,
+            sinks,
             mask,
             distance_bias,
             len,
@@ -163,6 +169,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -185,6 +192,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
                     value,
                     o,
                     lse,
+                    sinks,
                     mask,
                     distance_bias,
                     len,
@@ -212,6 +220,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -236,6 +245,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
             value,
             o,
             lse,
+            sinks,
             &visible,
             scale,
             microkernel,
@@ -250,6 +260,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
             value,
             o,
             lse,
+            sinks,
             &visible,
             scale,
             microkernel,
@@ -267,6 +278,7 @@ fn run_cube_staged_if_in_bounds<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
@@ -281,6 +293,7 @@ fn run_cube_staged_if_in_bounds<EA: Float, EV: Float>(
             value,
             o,
             lse,
+            sinks,
             visible,
             scale,
             microkernel,
@@ -298,6 +311,7 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
@@ -312,7 +326,7 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
         cube,
         &o.at(cube),
         &lse.clone().map(|lse| lse.at(cube)),
-        &ComptimeOption::new_None(),
+        &sinks.clone().map(|sinks| sinks.at(cube)),
         &q.at(cube),
         &k.at(cube),
         &v.at(cube),

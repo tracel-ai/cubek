@@ -292,6 +292,7 @@ impl AttentionAdmitter {
             queries: admitted,
             scoring,
             logsumexp: None,
+            sinks: None,
             mask: None,
             distance_bias: None,
             workspace: None,

@@ -9,7 +9,8 @@ use cubek_microkernel::attention::AttentionMicrokernel;
 
 /// A routine that writes partial attention: the cubes sharing each box of queries walk their own
 /// runs of the keys, each leaving its queries' output, unnormalized, and their softmax state in a
-/// slot of its own. It writes no output: the split-keys merge launched after it does.
+/// slot of its own. It writes no output: the split-keys merge launched after it does, and takes in
+/// the sinks, which no partial does.
 ///
 /// # Assumptions
 ///

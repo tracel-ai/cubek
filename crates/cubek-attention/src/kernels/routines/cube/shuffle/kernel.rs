@@ -10,8 +10,9 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, VisibleKeys};
 /// launch binds one. Each operand is read in its own element and widened into the sum, `EA`:
 /// the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `query_ends`,
-///   `queries`, `max_q_blocks`, `keys`, `scale`, `compact`: as `cube_staged_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `sinks`, `mask`, `distance_bias`, `len`,
+///   `query_ends`, `queries`, `max_q_blocks`, `keys`, `scale`, `compact`: as
+///   `cube_staged_attention_kernel`'s.
 #[allow(
     clippy::clone_on_copy,
     reason = "cube macro expands ComptimeOption clone"
@@ -30,6 +31,7 @@ pub fn cube_shuffle_attention_kernel<
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -54,6 +56,7 @@ pub fn cube_shuffle_attention_kernel<
 
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     #[comptime]
     if compact {
@@ -64,6 +67,7 @@ pub fn cube_shuffle_attention_kernel<
             &v,
             &o,
             &lse,
+            &sinks,
             &mask,
             &distance_bias,
             len,
@@ -86,6 +90,7 @@ pub fn cube_shuffle_attention_kernel<
                     &v,
                     &o,
                     &lse,
+                    &sinks,
                     &mask,
                     &distance_bias,
                     len,
@@ -111,6 +116,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -139,6 +145,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
             v,
             o,
             lse,
+            sinks,
             mask,
             distance_bias,
             len,
@@ -162,6 +169,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -183,6 +191,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
                     v,
                     o,
                     lse,
+                    sinks,
                     mask,
                     distance_bias,
                     len,
@@ -209,6 +218,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
     distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
@@ -232,6 +242,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
             v,
             o,
             lse,
+            sinks,
             &visible,
             scale,
             microkernel,
@@ -245,6 +256,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
             v,
             o,
             lse,
+            sinks,
             &visible,
             scale,
             microkernel,
@@ -261,6 +273,7 @@ fn run_cube_shuffle_if_in_bounds<EA: Float, EQ: Float, EK: Float, EV: Float, EO:
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
@@ -274,6 +287,7 @@ fn run_cube_shuffle_if_in_bounds<EA: Float, EQ: Float, EK: Float, EV: Float, EO:
             v,
             o,
             lse,
+            sinks,
             visible,
             scale,
             microkernel,
@@ -290,6 +304,7 @@ fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float
     v: &TileStepReads<EV>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
@@ -303,7 +318,7 @@ fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float
             cube,
             &o.at(cube),
             &lse.clone().map(|lse| lse.at(cube)),
-            &ComptimeOption::new_None(),
+            &sinks.clone().map(|sinks| sinks.at(cube)),
             &q.at(cube),
             k,
             v,
