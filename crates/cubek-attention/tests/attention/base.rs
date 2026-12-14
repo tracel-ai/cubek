@@ -227,6 +227,73 @@ pub(crate) const DECODE_WINDOWED: AttentionCase = AttentionCase {
     ..DECODE
 };
 
+/// A single position over 517 keys seeing the last 137: non-zero start step, interior unmasked
+/// steps and boundary steps on both ends.
+pub(crate) const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Recent {
+        window: match NonZeroUsize::new(137) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+    },
+    ..DECODE_WIDE
+};
+
+/// [`DECODE_WINDOWED_LONG`] over a paged cache of 64-key pages: exercises interior unmasked pages
+/// and leading/trailing in-page step clipping.
+pub(crate) const DECODE_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+    page_size: NonZeroUsize::new(64),
+    ..DECODE_WINDOWED_LONG
+};
+
+/// A single position over 517 keys seeing only the last 5: only one interleaved cube is active,
+/// sitting at a non-zero cube turn that remaps to slot `0`.
+pub(crate) const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Recent {
+        window: match NonZeroUsize::new(5) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+    },
+    ..DECODE_WIDE
+};
+
+/// A causal windowed prompt over 517 keys with window 137 placed last: every box starts past key 0
+/// with leading masked, interior unmasked, and trailing masked steps.
+pub(crate) const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Windowed {
+        window: match NonZeroUsize::new(137) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        queries: QueryPlacement::Last,
+    },
+    ..PROMPT_WIDE
+};
+
+/// [`PROMPT_WINDOWED_LONG`] over a paged cache of 64-key pages.
+pub(crate) const PROMPT_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
+    page_size: NonZeroUsize::new(64),
+    ..PROMPT_WINDOWED_LONG
+};
+
+/// A causal windowed prompt over 517 keys with window 29 placed first: later query boxes start
+/// past key 0 while early boxes start at 0.
+pub(crate) const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
+    seq_kv: 517,
+    visibility: AttentionVisibility::Windowed {
+        window: match NonZeroUsize::new(29) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        queries: QueryPlacement::First,
+    },
+    ..PROMPT_WIDE
+};
+
 /// The prompt with its queries placed first among the keys: query `i` sees the keys up to `i`.
 pub(crate) const PROMPT_PLACED_FIRST: AttentionCase = AttentionCase {
     visibility: AttentionVisibility::Causal {
@@ -733,7 +800,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 21] = [
+    let every_case: [(&str, &[AttentionCase]); 27] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -749,6 +816,12 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPTS_HEAD_DIM_256_PAGED", &PROMPTS_HEAD_DIM_256_PAGED),
         ("DECODE", &[DECODE]),
         ("DECODE_WINDOWED", &[DECODE_WINDOWED]),
+        ("DECODE_WINDOWED_LONG", &[DECODE_WINDOWED_LONG]),
+        ("DECODE_WINDOWED_LONG_PAGED", &[DECODE_WINDOWED_LONG_PAGED]),
+        ("DECODE_WINDOWED_TINY_LONG", &[DECODE_WINDOWED_TINY_LONG]),
+        ("PROMPT_WINDOWED_LONG", &[PROMPT_WINDOWED_LONG]),
+        ("PROMPT_WINDOWED_LONG_PAGED", &[PROMPT_WINDOWED_LONG_PAGED]),
+        ("PROMPT_WINDOWED_FIRST_LONG", &[PROMPT_WINDOWED_FIRST_LONG]),
         ("PROMPT_PLACED_FIRST", &[PROMPT_PLACED_FIRST]),
         ("PROMPT_MASKED", &[PROMPT_MASKED]),
         ("PROMPT_MASKED_PLACED_FIRST", &[PROMPT_MASKED_PLACED_FIRST]),

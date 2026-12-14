@@ -3,7 +3,7 @@
 //! along `Q` for a walk owned by queries, along `S` for one owned by keys; `along` is the other.
 
 use cubecl::tile::stage::FragmentLoads;
-use cubecl::tile::{Dimension, Level, Semiring, Space, Tile, Walk};
+use cubecl::tile::{Dimension, Level, Semiring, Space, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// `window = lhs · rhs`, summed in `EA` on the plane's tile placed as `levels` state it below
@@ -150,14 +150,4 @@ pub fn held_score_gradient<EA: Float>(
         .along(along)
         .softmax_gradient::<EA>(&scores.along(along), delta);
     gradients
-}
-
-/// `queries`' steps from `first_step` to its last: a range takes its count of steps, so the steps
-/// before the first are not walked past the end. A walk owned by keys past every query takes
-/// none.
-#[cube]
-pub fn walk_from(queries: Walk, first_step: usize) -> Walk {
-    let first = first_step.min(queries.total());
-    let steps = queries.total() - first;
-    queries.range(first, steps)
 }

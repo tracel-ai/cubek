@@ -62,8 +62,9 @@ pub fn hypercube_shuffle_partial_attention_kernel<
         &mask,
         visibility,
     );
-    let steps = visible.steps(
+    let turn = visible.interleaved_key_turn(
         &first_step,
+        &run,
         microkernel.cube().seq_q(),
         microkernel.cube().region_keys(),
         cubes,
@@ -72,13 +73,13 @@ pub fn hypercube_shuffle_partial_attention_kernel<
     let _ = microkernel
         .runtime()
         .attention_partial::<EA, EQ, N, TileStepReads<EK>, TileStepReads<EV>>(
-            run,
+            run.range(turn.walk_start, turn.step_count),
+            turn.cube_slot,
             // The query spans no key: its box is the first step's.
             &q.at(&first_step),
             &key,
             &value,
             &visible,
-            steps,
             EA::cast_from(scale),
             slot_out,
             slot_max,
@@ -140,8 +141,9 @@ pub fn hypercube_shuffle_partial_attention_packed_kernel<EA: Float, E: Float, N:
         &mask,
         visibility,
     );
-    let steps = visible.steps(
+    let turn = visible.interleaved_key_turn(
         &first_step,
+        &run,
         microkernel.cube().seq_q(),
         microkernel.cube().region_keys(),
         cubes,
@@ -150,13 +152,13 @@ pub fn hypercube_shuffle_partial_attention_packed_kernel<EA: Float, E: Float, N:
     let _ = microkernel
         .runtime()
         .attention_partial::<EA, E, N, PackedStepReads, PackedStepReads>(
-            run,
+            run.range(turn.walk_start, turn.step_count),
+            turn.cube_slot,
             // The query spans no key: its box is the first step's.
             &q.at(&first_step),
             &key,
             &value,
             &visible,
-            steps,
             EA::cast_from(scale),
             slot_out,
             slot_max,

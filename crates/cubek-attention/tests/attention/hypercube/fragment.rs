@@ -5,8 +5,9 @@ use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
+    DECODE_WINDOWED_LONG, Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, VERIFY_HEAD_DIM_256,
+    VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead, merged, on every prompt case.
@@ -92,4 +93,30 @@ fn multi_head_hypercube_fragment_reads_fp8_cache_at_head_dim_256() {
         )
     });
     forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256_FP8]));
+}
+
+/// The routine over long sliding-window cases (including non-power-of-two cube counts): active
+/// cubes start at the window's first step and remap slots densely.
+#[test]
+fn hypercube_fragment_windowed_long_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let settings = forward.settings();
+    let fragment = |count: usize| {
+        settings
+            .iter()
+            .filter(move |settings| {
+                matches!(
+                    settings,
+                    AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                        if settings.cubes_along_keys.get() == count
+                            && settings.microkernel == cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+                )
+            })
+            .cloned()
+    };
+    forward.check(forward.at(fragment(7).chain(fragment(8)), &[PROMPT_WINDOWED_LONG]));
+    forward.check(forward.at(
+        fragment(7),
+        &[DECODE_WINDOWED_LONG, PROMPT_WINDOWED_FIRST_LONG],
+    ));
 }

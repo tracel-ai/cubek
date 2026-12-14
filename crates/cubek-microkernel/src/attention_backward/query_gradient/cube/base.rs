@@ -1,4 +1,4 @@
-use crate::attention::{G, Q, S};
+use crate::attention::{G, Q, S, StepRange};
 use crate::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernelSettings;
 use crate::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
@@ -44,9 +44,9 @@ pub struct CubeQueryGradientMicrokernel {
 
 #[cube]
 impl CubeQueryGradientMicrokernel {
-    /// One cube's queries of some heads, over the first `steps` steps of the cube's walk through
-    /// `S`, each plane taking every stage with the plane microkernel's step. Run by every unit of
-    /// one cube together, which reads every input tile.
+    /// One cube's queries of some heads, over `steps` of the cube's walk through `S`, each plane
+    /// taking every stage with the plane microkernel's step. Run by every unit of one cube
+    /// together, which reads every input tile.
     ///
     /// The cube stages its box of the query and of the output's gradient once, and the keys and
     /// values a stage at a time for all its planes, as many stages in flight as `pipelining` says.
@@ -54,7 +54,8 @@ impl CubeQueryGradientMicrokernel {
     /// # Assumptions
     ///
     /// - `cube` is the cube's region of a partitioning holding [`tiling`](Self::tiling) below its
-    ///   cubes, and every tile is windowed to it.
+    ///   cubes, `steps.first_step + steps.step_count <= cube.walk().total()`, and every tile is
+    ///   windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
     ///
@@ -77,7 +78,7 @@ impl CubeQueryGradientMicrokernel {
         out_gradient: &Tile,
         logsumexp: &Tile,
         bias: &Tile,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
     ) {

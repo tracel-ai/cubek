@@ -50,7 +50,7 @@ pub fn unit_query_gradient_kernel<EA: Float>(
     let bias = visible.bias::<EA>(&partitioning);
 
     for unit in &partitioning {
-        let steps = visible.steps(&unit, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
+        let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
 
         microkernel.runtime().query_gradient::<EA>(
             &unit,
@@ -116,7 +116,7 @@ pub fn unit_key_gradient_kernel<EA: Float>(
     let bias = visible.keys_first_bias::<EA>(&partitioning);
 
     for unit in &partitioning {
-        let first_step = visible.first_query_step(&unit, microkernel.seq_q());
+        let steps = visible.query_steps(&unit, microkernel.seq_kv(), microkernel.seq_q());
         microkernel.runtime().key_gradient::<EA>(
             &unit,
             &d_k.at(&unit),
@@ -128,7 +128,7 @@ pub fn unit_key_gradient_kernel<EA: Float>(
             &lse.at(&unit),
             &delta.at(&unit),
             &bias.at(&unit),
-            first_step,
+            steps,
             EA::cast_from(scale),
         );
     }

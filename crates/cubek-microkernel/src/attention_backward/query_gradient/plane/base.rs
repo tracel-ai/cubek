@@ -1,5 +1,5 @@
 use crate::attention::plane::ScoreHolder;
-use crate::attention::{DV, G, Q, S};
+use crate::attention::{DV, G, Q, S, StepRange};
 use crate::attention_backward::base::{
     HeldProduct, ProductBinder, ScoreFragments, ScoreHolding, ScoreWindows,
 };
@@ -62,9 +62,9 @@ pub struct PlaneQueryGradientMicrokernel {
 
 #[cube]
 impl PlaneQueryGradientMicrokernel {
-    /// One plane's queries of one head, over the first `steps` steps of the queries' walk through
-    /// `S`, the probabilities read back from each query's `logsumexp`. Run by one plane, whose
-    /// units all call it together, and which reads every input tile.
+    /// One plane's queries of one head, over `steps` of the queries' walk through `S`, the
+    /// probabilities read back from each query's `logsumexp`. Run by one plane, whose units all
+    /// call it together, and which reads every input tile.
     ///
     /// The plane stages its query and the output's gradient once, as its own copies, and its keys
     /// and values a stage at a time, as many stages in flight as `pipelining` says. Its scores,
@@ -75,7 +75,8 @@ impl PlaneQueryGradientMicrokernel {
     /// # Assumptions
     ///
     /// - `queries` is the plane's region of a partitioning holding [`tiling`](Self::tiling)
-    ///   below its planes, and every tile is windowed to it.
+    ///   below its planes, `steps.first_step + steps.step_count <= queries.walk().total()`, and
+    ///   every tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
     ///
@@ -98,7 +99,7 @@ impl PlaneQueryGradientMicrokernel {
         out_gradient: &Tile,
         logsumexp: &Tile,
         bias: &Tile,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
         #[comptime] planes: usize,
