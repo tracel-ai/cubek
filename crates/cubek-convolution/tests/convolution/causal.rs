@@ -124,9 +124,7 @@ fn check(
     if let Err(declined) = routine.launch_on(&Hardware::from_client(&client), tensors) {
         let unoffered = [
             Decline::from(ConvDecline::InstructionUnoffered),
-            Decline::Unserved {
-                why: ROUTINE_LISTS_NO_SETTING,
-            },
+            ROUTINE_LISTS_NO_SETTING,
         ];
         assert!(unoffered.contains(&declined), "{declined:?}");
         return;
