@@ -8,10 +8,6 @@ use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionOperand, AttentionOperands, CacheLines, S};
 use cubek_std::Hardware;
 
-/// What a plane shuffle rests on: it lines every operand alike, at the query's width.
-pub(crate) const PLANE_SHUFFLE_ONE_WIDTH: &str =
-    "the plane shuffle's operands should share one width";
-
 /// What a launch of this kind compiles: the microkernel, the partitioning that places its work
 /// items, the width each operand binds at, and how the routine lays out shared memory.
 ///
@@ -64,18 +60,21 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
                 ),
             });
             let innermost = operand.innermost(order);
-            if innermost == S {
+            let edge = match (innermost == S, partitioning.overhangs(innermost)) {
                 // The keys are read up to the attended length, known only at run time.
-                vectorization.require(VectorRequirement::Masked {
+                (true, _) => Some(VectorRequirement::Masked {
                     operand,
                     extent: MaskedExtent::Unknown,
-                });
-            } else if partitioning.overhangs(innermost) {
-                vectorization.require(VectorRequirement::masked(
+                }),
+                (false, true) => Some(VectorRequirement::masked(
                     operand,
                     partitioning.space(),
                     innermost,
-                ));
+                )),
+                (false, false) => None,
+            };
+            if let Some(edge) = edge {
+                vectorization.require(edge);
             }
         }
         // An operand lined with others takes the narrowest width any of them reads at, each at

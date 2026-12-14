@@ -1,7 +1,8 @@
 use super::kernel::unit_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PACKED_QUERIES_UNREAD,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
+    PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
@@ -43,11 +44,7 @@ impl UnitAttentionRoutineSettings {
 
 impl core::fmt::Display for UnitAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "unit-attention {} planes={}",
-            self.microkernel, self.planes
-        )
+        write!(f, "{} planes={}", self.microkernel, self.planes)
     }
 }
 
@@ -84,11 +81,11 @@ impl Routine for UnitAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Its units' steps: each unit reads its rows of the query once a step, and every key and
-    /// value of the walk, straight from global memory, each unit of the cube reading them again,
+    /// value of the walk, straight from global memory (each unit of the cube reading them again),
     /// and writes its rows once. Then its microkernel, for the work.
     fn estimate(
         problem: &AttentionRoutineProblem,
@@ -119,11 +116,11 @@ impl Routine for UnitAttentionRoutine {
                     out: 1,
                 },
             }
-            .staging(&item, &cube),
+            .staging(&item, cube),
         );
         blueprint
             .microkernel
-            .estimate(&item, &cube, grid.planes(), estimate);
+            .estimate(&item, cube, grid.planes(), estimate);
     }
 
     /// The units cooperate on nothing, so a cube groups its settings' planes, each as wide as the
@@ -134,10 +131,12 @@ impl Routine for UnitAttentionRoutine {
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.admit_extents()?;
+        problem.admit_on(hw)?;
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let microkernel =
@@ -168,13 +167,18 @@ impl Routine for UnitAttentionRoutine {
 }
 
 impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
-    fn dispatch(
-        &self,
-        tensors: &AttentionTensors,
+    type Kept = ();
+
+    fn kept_shape(_problem: &AttentionRoutineProblem, _blueprint: &UnitAttentionRoutineBlueprint) {}
+
+    fn bind<'a>(
+        binder: &AttentionBinder<'a>,
+        args: AttentionWorkspaceArgs<()>,
         blueprint: UnitAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let tensors = binder.tensors();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
@@ -182,7 +186,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         // attended length, capped at the keys the launch is given, the problem's positions the
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths.
-        unsafe {
+        Ok(move || unsafe {
             unit_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -194,52 +198,29 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 binding.logsumexp.into(),
                 binding.mask.into(),
                 binding.lengths,
-                problem.seq_q as u32,
-                problem.seq_kv as u32,
-                tensors.scale(),
+                problem.query_count as u32,
+                problem.key_count as u32,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
                 problem.visibility,
                 problem.work_item().sum,
             );
-        }
-        Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::features::MmaConfig;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, problems,
+    };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
+    use cubek_std::microkernel::Microkernel;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-
-    /// `hw` offering the square instruction of `edge` for `f16` and for `f32`, summed in `f32`.
-    fn offering(hw: Hardware, edge: u32) -> Hardware {
-        let square = |element| MmaConfig {
-            a_type: element,
-            b_type: element,
-            cd_type: F32,
-            m: edge,
-            n: edge,
-            k: edge,
-        };
-        devices::offering_cmma(hw, [square(F16), square(F32)])
-    }
-
-    /// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and
-    /// a head dim of 128 in `f32`, the widest the leads are checked at.
-    fn problems() -> [AttentionRoutineProblem; 4] {
-        [
-            AttentionRoutineProblem::dense((1, 32, 8), (1, 2048), (128, 128), F16),
-            AttentionRoutineProblem::dense((2, 8, 2), (37, 300), (64, 64), F16),
-            AttentionRoutineProblem::dense((1, 16, 1), (512, 4096), (128, 128), F16),
-            AttentionRoutineProblem::dense((1, 8, 2), (64, 256), (128, 128), F32),
-        ]
-    }
 
     /// The floor prepares every setting on every device, whatever the instructions it offers; a
     /// setting other than the default may ask for a cube the device cannot hold, and says so.
@@ -302,5 +283,38 @@ mod tests {
             .expect("the floor prepares everywhere");
         assert_eq!(grid.planes().count, 12);
         assert_eq!(grid.cubes(), Some(2));
+    }
+
+    /// The routine reads no feature: it prepares on a device lacking every one.
+    #[test]
+    fn prepares_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = UnitAttentionRoutineSettings::DEFAULT;
+        for problem in problems() {
+            let prepared = UnitAttentionRoutine::prepare(&hw, &problem, &settings);
+            assert!(prepared.is_ok(), "{prepared:?}");
+        }
+    }
+
+    /// A unit computes in its operands' one element, so every setting declines a cache of `e4m3`
+    /// keys or values beside an `f16` query, at a prompt and at a decode step.
+    #[test]
+    fn an_fp8_cache_declines() {
+        let hw = offering_fp8();
+        for settings in UnitAttentionRoutine::settings(&hw) {
+            let unread = Decline::Unserved {
+                why: UnitAttentionMicrokernel::decline(&settings.microkernel),
+            };
+            for (key, value) in FP8_CACHES {
+                for queries in [512, 1] {
+                    let problem = cached(queries, 4096, key, value).unbounded();
+                    assert_eq!(
+                        UnitAttentionRoutine::prepare(&hw, &problem, &settings).err(),
+                        Some(unread.clone()),
+                        "{settings}: {key:?} keys, {value:?} values at {queries} queries"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,13 +1,25 @@
-//! The devices and problems the family's host-side tests run against.
+//! The devices, problems and buffers the crate's tests run against.
 
 use crate::kernels::{
-    AttentionKey, AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
-    QueryPlacement, ScoreScale,
+    AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutine,
+    AttentionRoutineProblem, AttentionScoring, AttentionTensors, AttentionVisibility,
+    AttentionWorkspace, KvSource, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
 };
-use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use crate::{Attention, AttentionStrategy};
+use cubecl::client::Client;
+use cubecl::features::{MmaConfig, TypeUsage};
+use cubecl::ir::FloatKind;
+use cubecl::prelude::*;
+use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::launch::Decline;
+use cubecl::zspace::Shape;
+use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperands, Q, S};
 use cubek_std::Hardware;
 use cubek_std::devices;
+use cubek_std::routine::Routine;
+use cubek_std::tensor::PlainTensor;
+use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
+use std::collections::BTreeSet;
 
 /// `hw` offering the square `edge`-wide instruction for `f16`, `bf16` and `f32` operands summed in
 /// `f32`.
@@ -33,21 +45,284 @@ pub(crate) fn offering(hw: Hardware, edge: u32) -> Hardware {
 /// Qwen3-8B's attention at `f16`, 32 heads over 8 of 128: `queries` positions over `keys`, causal
 /// past one position.
 pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
+    AttentionRoutineProblem::try_from(&qwen_key(queries, keys)).expect("an even group")
+}
+
+/// A problem of `f16` queries over a cache whose keys are stored as `key` and values as `value`.
+pub(crate) fn cached(
+    queries: usize,
+    keys: usize,
+    key: ElemType,
+    value: ElemType,
+) -> AttentionRoutineProblem {
+    let f16 = qwen(queries, keys);
+    AttentionRoutineProblem {
+        elements: AttentionOperands {
+            key,
+            value,
+            ..f16.elements
+        },
+        ..f16
+    }
+}
+
+/// The manual `mma`'s `16 × 8 × k` form for `element` operands, summed in `f32`.
+pub(crate) fn manual_mma(element: ElemType, k: u32) -> MmaConfig {
+    MmaConfig {
+        a_type: element,
+        b_type: element,
+        cd_type: ElemType::Float(FloatKind::F32),
+        m: 16,
+        n: 8,
+        k,
+    }
+}
+
+/// An RTX PRO 6000 offering the manual `mma`'s 16-bit forms and its `e4m3` one, which serves the
+/// score and the value alike.
+pub(crate) fn offering_fp8() -> Hardware {
+    let (f16, e4m3) = (
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::E4M3),
+    );
+    storing_fp8(devices::offering_mma(
+        devices::rtx_pro_6000(),
+        [
+            manual_mma(f16, 8),
+            manual_mma(f16, 16),
+            manual_mma(e4m3, 32),
+        ],
+    ))
+}
+
+/// `hw` lacking every feature an attention routine reads: no planes, no stores reaching other
+/// cubes within a launch, no atomics, no matrix instruction and no copy engine.
+pub(crate) fn featureless(hw: Hardware) -> Hardware {
+    let hw = devices::lacking_every_feature(hw);
+    let mut hw = devices::offering_mma(devices::offering_cmma(hw, []), []);
+    devices::features(&mut hw).copy_async = false;
+    hw
+}
+
+/// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and a
+/// head dim of 128 in `f32`, the widest the leads are checked at.
+pub(crate) fn problems() -> [AttentionRoutineProblem; 4] {
+    let (f16, f32) = (
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::F32),
+    );
+    [
+        AttentionRoutineProblem::dense((1, 32, 8), (1, 2048), (128, 128), f16),
+        AttentionRoutineProblem::dense((2, 8, 2), (37, 300), (64, 64), f16),
+        AttentionRoutineProblem::dense((1, 16, 1), (512, 4096), (128, 128), f16),
+        AttentionRoutineProblem::dense((1, 8, 2), (64, 256), (128, 128), f32),
+    ]
+}
+
+/// The caches an FP8 setting stores, keys and values: `e4m3` keys, `e4m3` values, and both.
+pub(crate) const FP8_CACHES: [(ElemType, ElemType); 3] = {
+    let (f16, e4m3) = (
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::E4M3),
+    );
+    [(e4m3, f16), (f16, e4m3), (e4m3, e4m3)]
+};
+
+/// Whether any setting `R` lists prepares for `problem` on `hw`.
+pub(crate) fn prepares<R: Routine<Problem = AttentionRoutineProblem>>(
+    hw: &Hardware,
+    problem: &AttentionRoutineProblem,
+) -> bool {
+    R::settings(hw)
+        .iter()
+        .any(|settings| R::prepare(hw, problem, settings).is_ok())
+}
+
+/// The keys a step covers and the query positions a cube's box holds, at every setting `R` lists
+/// that prepares for `problem` on `hw`.
+pub(crate) fn reach<M: AttentionMicrokernel, SM, R: AttentionRoutine<M, SM>>(
+    hw: &Hardware,
+    problem: &AttentionRoutineProblem,
+) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let (mut steps, mut queries) = (BTreeSet::new(), BTreeSet::new());
+    for settings in R::settings(hw) {
+        if let Ok((blueprint, _)) = R::prepare(hw, problem, &settings) {
+            steps.insert(blueprint.partitioning.stage().extent(S));
+            queries.insert(blueprint.partitioning.cube_space().extent(Q));
+        }
+    }
+    (steps, queries)
+}
+
+/// `hw` storing `e4m3` values and converting them, as a device whose runtime runs FP8 does.
+pub(crate) fn storing_fp8(mut hw: Hardware) -> Hardware {
+    devices::features(&mut hw).types.elem.insert(
+        ElemType::Float(FloatKind::E4M3),
+        TypeUsage::Buffer | TypeUsage::Conversion,
+    );
+    hw
+}
+
+/// The key of [`qwen`]'s attention: `queries` positions over `keys`, no mask and no workspace.
+pub(crate) fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
     let f16 = ElemType::Float(FloatKind::F16);
     let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
-    let key = AttentionKey::new(
+    AttentionKey::new(
         AttentionKeyElements::one(f16),
         32,
         8,
+        128,
         128,
         queries,
         keys,
         1,
         visibility,
-        ScoreScale::standard(128),
+        ScoreScale::Standard,
         None,
         false,
+        QueryLayout::Dense {
+            dimension: QueryDimension::new(queries, visibility),
+        },
         false,
-    );
-    AttentionRoutineProblem::try_from(&key).expect("an even group")
+    )
+}
+
+/// A buffer for the output of `queries` over values of `value_dim` elements, at the query's
+/// element: `[b, q, h, dv]`, or `[Σ q_b, h, dv]` where the queries lie end to end. A query of
+/// another rank gets a buffer of one value, which its admission declines before reading.
+pub(crate) fn output_for(
+    client: &Client,
+    queries: &AttentionQueries,
+    value_dim: usize,
+) -> (TensorHandle, PlainTensor) {
+    let query = match queries {
+        AttentionQueries::Dense { query, .. } | AttentionQueries::Packed { query, .. } => query,
+    };
+    let shape = match (queries, query.shape().as_slice()) {
+        (AttentionQueries::Dense { .. }, &[batch, heads, positions, _]) => {
+            vec![batch, positions, heads, value_dim]
+        }
+        (AttentionQueries::Packed { .. }, &[total, heads, _]) => vec![total, heads, value_dim],
+        _ => vec![1],
+    };
+    PlainTensor::empty_contiguous(client, shape.into(), query.elem())
+}
+
+/// The tensors of `queries` over `kv`, scored as `scoring` says, written into a buffer of their
+/// own ([`output_for`]), and that buffer.
+///
+/// # Errors
+///
+/// As [`AttentionTensors::attention`].
+pub(crate) fn attention_into(
+    client: &Client,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+) -> Result<(AttentionTensors, TensorHandle), Decline> {
+    let (handle, out) = output_for(client, &queries, kv.val_dim());
+    let tensors = AttentionTensors::attention(client, queries, kv, scoring, out)?;
+    Ok((tensors, handle))
+}
+
+/// The attention `tensors` state, run as `strategy` says on a workspace that covers it.
+///
+/// # Errors
+///
+/// As [`Attention::execute`].
+pub(crate) fn execute(
+    strategy: AttentionStrategy,
+    tensors: AttentionTensors,
+) -> Result<(), Decline> {
+    let attention = Attention::new(strategy);
+    let bytes = attention.workspace_bytes(&tensors);
+    let workspace = AttentionWorkspace::allocate(tensors.client(), bytes);
+    attention.execute(&tensors.with_workspace(workspace))
+}
+
+/// What `strategy` writes for the attention of `queries` over `kv`, scored as `scoring` says,
+/// read back as `f32`.
+///
+/// # Errors
+///
+/// As [`execute`].
+///
+/// # Panics
+///
+/// Where the operands state no attention: a case's tensors are verified.
+pub(crate) fn written(
+    client: &Client,
+    strategy: AttentionStrategy,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+) -> Result<HostData, Decline> {
+    let (tensors, out) =
+        attention_into(client, queries, kv, scoring).expect("the case's tensors are verified");
+    execute(strategy, tensors)?;
+    Ok(HostData::from_tensor_handle(client, out, HostDataType::F32))
+}
+
+/// A zeroed buffer of `shape` at `element` on the test device, contiguous.
+pub(crate) fn zeros(shape: &[usize], element: ElemType) -> PlainTensor {
+    let client: Client = cubecl::test_device().client();
+    PlainTensor::from_handle(
+        TestInput::builder(client, Shape::from(shape.to_vec()))
+            .dtype(element)
+            .zeros()
+            .generate_without_host_data(),
+    )
+}
+
+/// A buffer of `shape` at `element` on the test device holding `values` in row-major order.
+pub(crate) fn holding(shape: &[usize], element: ElemType, values: Vec<f32>) -> PlainTensor {
+    let client: Client = cubecl::test_device().client();
+    PlainTensor::from_handle(
+        TestInput::builder(client, Shape::from(shape.to_vec()))
+            .dtype(element)
+            .custom(values)
+            .generate_without_host_data(),
+    )
+}
+
+/// `f32` values of `shape` drawn uniformly from `[-1, 1)` under `seed`, on the test device.
+pub(crate) fn random(shape: &[usize], seed: u64) -> PlainTensor {
+    let client: Client = cubecl::test_device().client();
+    PlainTensor::from_handle(
+        TestInput::builder(client, Shape::from(shape.to_vec()))
+            .dtype(f32::elem_type_native())
+            .uniform(seed, -1.0, 1.0)
+            .generate_without_host_data(),
+    )
+}
+
+/// Each of `launches` on each of `cases`, `attend` writing the attention of its operands with a
+/// value past its range where told so, against the same within range. A launch that declines
+/// on this device is a skip, and a broken one fails.
+pub(crate) fn assert_past_reads_as_within<C: core::fmt::Debug + Copy>(
+    launches: &[(String, AttentionStrategy)],
+    cases: &[C],
+    attend: impl Fn(AttentionStrategy, C, bool) -> Result<HostData, Decline>,
+) {
+    let (mut wrong, mut declined) = (Vec::new(), Vec::new());
+    for (name, launch) in launches {
+        for &case in cases {
+            let case_name = format!("{name}, {case:?}");
+            match (attend(*launch, case, false), attend(*launch, case, true)) {
+                (Ok(expected), Ok(actual)) => {
+                    let checked = cubek_test_utils::assert_equals_approx(&actual, &expected, 1e-4);
+                    if !matches!(checked, ValidationResult::Pass) {
+                        wrong.push(format!("{case_name}: {checked:?}"));
+                    }
+                }
+                (Err(decline), _) | (_, Err(decline)) => declined.push((case_name, decline)),
+            }
+        }
+    }
+    let broken: Vec<_> = declined.iter().filter(|(_, why)| why.is_broken()).collect();
+    assert!(broken.is_empty(), "{broken:#?}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for (case, why) in declined {
+        TestOutcome::refused(&case, &why).enforce();
+    }
 }

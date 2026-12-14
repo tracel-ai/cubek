@@ -1,8 +1,10 @@
-use super::kernel::hypercube_fragment_attention_kernel;
+use super::kernel::hypercube_fragment_partial_attention_kernel;
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors, HypercubeMerge,
-    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, QueryOrder,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
+    AttentionSlotsShape, AttentionWorkspaceArgs, AttentionWorkspaceView, HypercubeMerge,
+    PACKED_QUERIES_UNREAD, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionProblem,
+    QueryLayout, QueryOrder,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
@@ -33,7 +35,7 @@ pub struct HypercubeFragmentPartialAttentionRoutine;
 pub struct HypercubeFragmentPartialAttentionRoutineSettings {
     pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
-    /// distributes it whatever the keys ([`AttentionPartitioning::new`]).
+    /// distributes it whatever the keys.
     pub cubes_along_keys: NonZeroUsize,
 }
 
@@ -49,7 +51,7 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "hypercube-fragment-partial-attention {} cubes_along_keys={}",
+            "{} cubes_along_keys={}",
             self.microkernel, self.cubes_along_keys
         )
     }
@@ -69,10 +71,10 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Blueprint = HypercubeFragmentPartialAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its microkernel's settings
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four and
-    /// sixteen, then seven, ten and thirteen: counts that are no power of two, which may fill the
-    /// device's last wave of boxes where a power of two leaves it mostly idle.
+    /// Its microkernel's settings over plane fragments
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight cubes a box, then four
+    /// and sixteen, then seven, ten and thirteen: counts that are no power of two, which may fill
+    /// the device's last wave of boxes where a power of two leaves it mostly idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         [8, 4, 16, 7, 10, 13]
             .into_iter()
@@ -95,7 +97,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Nothing of its own: its cubes' microkernel walks each cube's run of the keys and counts
@@ -108,13 +110,13 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     ) {
         blueprint.microkernel.estimate(
             &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
+            blueprint.partitioning.cube_space(),
             grid.planes(),
             estimate,
         );
     }
 
-    /// The best staged hypercube at the settings, its settings' cubes on every box
+    /// The best hypercube of plane fragments at the settings, its settings' cubes on every box
     /// whatever the keys ([`AttentionPartitioning::new`]), each holding its planes along the keys
     /// and the shared memory its microkernel asks for, its stages laid out as its planes read them.
     /// Serves a cache of any length, at any device fill: neither is a call's to decline, since an
@@ -125,10 +127,12 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.admit_extents()?;
+        problem.admit_on(hw)?;
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
-        if problem.packed_queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let item = problem.work_item();
@@ -141,7 +145,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             settings.cubes_along_keys,
             QueryOrder::InOrder,
         );
-        let storage = microkernel.cube().stage_storage(&partitioning.stage());
+        let storage = microkernel.cube().stage_storage(partitioning.stage());
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
@@ -157,6 +161,10 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             vectorization,
             storage,
         );
+        problem.admit_workspace(AttentionPartialSlots::bytes(
+            problem,
+            Self::kept_shape(problem, &blueprint),
+        ))?;
         Ok((blueprint, grid))
     }
 }
@@ -164,33 +172,50 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
 impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
-    fn cubes_merge(
-        &self,
+    fn merge_problem(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> HypercubeSplitKeysMergeMicrokernel {
-        blueprint.microkernel.cubes_merge(
-            &problem.work_item(),
-            blueprint.partitioning.cubes_along_keys(),
-            HypercubeMerge::SecondLaunch.plane_queries_of_box(blueprint.microkernel.cube().seq_q()),
+    ) -> PlaneSplitKeysMergeAttentionProblem {
+        PlaneSplitKeysMergeAttentionProblem::of_partials(
+            problem,
+            Self::slots_shape(problem, blueprint).plane().splits(),
+            Self::slot_width(blueprint),
         )
     }
 
-    fn slot_width(&self, _blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
+    fn slot_width(_blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
         SLOT_WIDTH
+    }
+}
+
+impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
+    for HypercubeFragmentPartialAttentionRoutine
+{
+    type Kept = AttentionPartialSlots;
+
+    /// A slot for each cube sharing a box, for every query.
+    fn kept_shape(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
+    ) -> AttentionSlotsShape {
+        AttentionSlotsShape {
+            split_count: Self::slots_shape(problem, blueprint).plane().splits(),
+            box_query_count: blueprint.microkernel.cube().seq_q(),
+        }
     }
 
     /// Every plane leaving its partial in its slot.
-    fn dispatch(
-        &self,
-        tensors: &AttentionTensors,
+    fn bind<'a>(
+        binder: &AttentionBinder<'a>,
+        args: AttentionWorkspaceArgs<AttentionPartialSlots>,
         blueprint: HypercubeFragmentPartialAttentionRoutineBlueprint,
         grid: Grid,
-        slots: &AttentionSplitSlots,
-    ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let tensors = binder.tensors();
+        let [slot_out, slot_max, slot_sum] = args.kept.to_args();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
-        let cubes = blueprint.partitioning.cubes_along_keys().get();
+        let cubes = Self::slots_shape(problem, &blueprint).plane().splits();
         let microkernel = blueprint.microkernel;
         let (key, value) = binding.cache.into_tiles()?;
         // Its planes keep their sums in the first, read the query and the keys' stage in the
@@ -199,14 +224,13 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         let [sum, _, staged, probabilities] = microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
-        let [slot_out, slot_max, slot_sum] = slots.to_args();
         // SAFETY: every operand is bound through the launcher, which masks the reads of a tile the
         // problem's edge cuts short, the keys and values are read no further than the attended
         // length, capped at the keys the launch is given, the problem's positions the buffers or
         // their table reach, and the output is read for its shape alone. A plane writes no slot but
         // its own, for the rows of its box the problem holds.
-        unsafe {
-            hypercube_fragment_attention_kernel::launch_unchecked(
+        Ok(move || unsafe {
+            hypercube_fragment_partial_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
@@ -219,9 +243,9 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 slot_sum,
                 binding.mask.into(),
                 binding.lengths,
-                problem.seq_q as u32,
-                problem.seq_kv as u32,
-                tensors.scale(),
+                problem.query_count as u32,
+                problem.key_count as u32,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 microkernel,
                 cubes,
@@ -229,7 +253,152 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 blueprint.shared_memory.clone(),
                 [sum, staged, probabilities],
             );
+        })
+    }
+}
+
+impl HypercubeFragmentPartialAttentionRoutine {
+    /// How the slots `blueprint` leaves for `problem` lie: a slot for each cube sharing a box, a
+    /// query a merging plane.
+    fn slots_shape(
+        problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
+    ) -> HypercubeSplitKeysMergeMicrokernel {
+        blueprint.microkernel.cubes_merge(
+            &problem.work_item(),
+            blueprint.partitioning.cubes_along_keys(),
+            HypercubeMerge::SecondLaunch.plane_queries_of_box(blueprint.microkernel.cube().seq_q()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::ATTENTION_WORKSPACE_ABSENT;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, qwen, storing_fp8,
+    };
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+    use std::collections::BTreeSet;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+
+    /// The elements the score and the value read, at every setting that prepares for `problem` on
+    /// `hw`.
+    fn fragment_reads(
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+    ) -> BTreeSet<(ElemType, ElemType)> {
+        HypercubeFragmentPartialAttentionRoutine::settings(hw)
+            .iter()
+            .filter_map(|settings| {
+                HypercubeFragmentPartialAttentionRoutine::prepare(hw, problem, settings).ok()
+            })
+            .map(|(blueprint, _)| {
+                let served = blueprint.microkernel.served(&problem.work_item()).elements;
+                (served.key, served.value)
+            })
+            .collect()
+    }
+
+    /// Every setting prepares, a decode step and a prompt's chunk alike, where the device offers a
+    /// square instruction: its cubes of one plane along the keys fit the shared memory of the
+    /// devices it is raced on.
+    #[test]
+    fn every_setting_prepares() {
+        for hw in [
+            offering(devices::m2_pro(), 8),
+            offering(devices::h100(), 16),
+        ] {
+            let listed = HypercubeFragmentPartialAttentionRoutine::settings(&hw);
+            for settings in &listed {
+                for problem in [qwen(1, 4096).unbounded(), qwen(16, 1000).unbounded()] {
+                    let prepared =
+                        HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings);
+                    assert!(prepared.is_ok(), "{settings} on {hw:?}: {prepared:?}");
+                }
+            }
         }
-        Ok(())
+    }
+
+    /// The fragments multiply `e4m3` keys and `e4m3` values on the device's FP8 instruction, the
+    /// `f16` query converted ahead and the probabilities cast to `e4m3` beside the values, and
+    /// read every other side as the query's `f16`.
+    #[test]
+    fn an_fp8_cache_is_read_on_the_fp8_instruction() {
+        let hw = offering_fp8();
+        for (key, value) in FP8_CACHES {
+            let prompt = cached(512, 4096, key, value).unbounded();
+            let reads = fragment_reads(&hw, &prompt);
+            assert!(
+                reads.iter().any(|&(score, _)| score == E4M3) == (key == E4M3)
+                    && reads.iter().any(|&(_, read)| read == E4M3) == (value == E4M3)
+                    && reads.iter().all(|&(score, read)| {
+                        [F16, E4M3].contains(&score) && [F16, E4M3].contains(&read)
+                    }),
+                "{key:?} keys, {value:?} values: the fragments read {reads:?}"
+            );
+        }
+    }
+
+    /// On a device without the FP8 instruction each side of an FP8 cache is widened to the
+    /// query's `f16` by its stage as it fills.
+    #[test]
+    fn an_fp8_cache_is_widened_without_the_fp8_instruction() {
+        let hw = storing_fp8(offering(devices::rtx_pro_6000(), 16));
+        for (key, value) in FP8_CACHES {
+            let prompt = cached(512, 4096, key, value).unbounded();
+            let widened = fragment_reads(&hw, &prompt);
+            assert!(
+                !widened.is_empty() && widened.iter().all(|&read| read == (F16, F16)),
+                "{key:?} keys, {value:?} values: the fragments read {widened:?}"
+            );
+        }
+    }
+
+    /// Its planes run a matrix instruction on a plane width the device commits to: lacking every
+    /// feature, the default's microkernel serves nothing.
+    #[test]
+    fn declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+        let problem = qwen(16, 1000).unbounded();
+
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
+
+        let unserved = Decline::Unserved {
+            why: HypercubeStagedAttentionMicrokernel::decline(&settings.microkernel),
+        };
+        assert_eq!(declined.err(), Some(unserved));
+    }
+
+    /// Queries lying end to end are read by the cube routines alone.
+    #[test]
+    fn queries_end_to_end_decline() {
+        let hw = offering(devices::h100(), 16);
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+        let problem = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 16 },
+            ..qwen(16, 1000).unbounded()
+        };
+
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
+
+        assert_eq!(declined.err(), Some(PACKED_QUERIES_UNREAD));
+    }
+
+    /// Its cubes leave their partials in the workspace: without one, it declines.
+    #[test]
+    fn declines_without_a_workspace() {
+        let hw = offering(devices::h100(), 16);
+        let settings = HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT;
+
+        let declined =
+            HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &qwen(16, 1000), &settings);
+
+        assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
     }
 }

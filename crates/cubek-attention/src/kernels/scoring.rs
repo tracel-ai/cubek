@@ -10,41 +10,47 @@ pub struct AttentionScoring {
 }
 
 impl AttentionScoring {
-    /// `visibility` at the standard scale of a head of `head_dim` features, `1 / sqrt(head_dim)`.
-    pub fn standard(visibility: AttentionVisibility, head_dim: usize) -> Self {
+    /// `visibility` at the standard scale, `1 / sqrt(head_dim)`.
+    pub fn standard(visibility: AttentionVisibility) -> Self {
         Self {
             visibility,
-            scale: ScoreScale::standard(head_dim),
+            scale: ScoreScale::Standard,
         }
     }
 }
 
 /// The scale an attention's scores take before the softmax: the standard `1 / sqrt(head_dim)`
-/// or a custom scale.
+/// or a custom scale. Two custom scales are equal where their bits are.
+///
+/// # Guarantees
+///
+/// A launch takes the standard scale over the keys' head dim: a query read wider than its keys,
+/// as one followed by its QJL projection is, scores at its keys' scale.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum ScoreScale {
-    /// `1 / sqrt(head_dim)`.
-    Standard(f32),
+    /// `1 / sqrt(head_dim)`, read off the head the scores are taken over.
+    Standard,
     /// A custom scale set by the model.
     Custom(f32),
 }
 
 impl ScoreScale {
-    /// The standard scale of a head of `head_dim` features, `1 / sqrt(head_dim)`.
-    pub fn standard(head_dim: usize) -> Self {
-        Self::Standard(1.0 / (head_dim as f32).sqrt())
-    }
-
-    /// The scale, standard or custom.
-    pub fn value(self) -> f32 {
+    /// The scale of scores taken over heads of `head_dim` features.
+    pub fn value_for_head_dim(self, head_dim: usize) -> f32 {
         match self {
-            Self::Standard(scale) | Self::Custom(scale) => scale,
+            Self::Standard => 1.0 / (head_dim as f32).sqrt(),
+            Self::Custom(scale) => scale,
         }
     }
+}
 
-    /// Which of the two the scale is, and its bits: what equality and hashing compare.
-    fn identity(self) -> (core::mem::Discriminant<Self>, u32) {
-        (core::mem::discriminant(&self), self.value().to_bits())
+impl ScoreScale {
+    /// The bits of a custom scale, none for the standard one: what equality and hashing compare.
+    fn identity(self) -> Option<u32> {
+        match self {
+            Self::Standard => None,
+            Self::Custom(scale) => Some(scale.to_bits()),
+        }
     }
 }
 
@@ -59,5 +65,26 @@ impl Eq for ScoreScale {}
 impl core::hash::Hash for ScoreScale {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.identity().hash(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The standard scale over a head of 128 features is `1 / √128`.
+    #[test]
+    fn the_standard_scale_is_the_inverse_root_of_the_head_dim() {
+        let scale = ScoreScale::Standard.value_for_head_dim(128);
+
+        assert_eq!(scale, 1.0 / 128f32.sqrt());
+    }
+
+    /// A custom scale is taken whatever the head dim.
+    #[test]
+    fn a_custom_scale_ignores_the_head_dim() {
+        let scale = ScoreScale::Custom(0.25).value_for_head_dim(128);
+
+        assert_eq!(scale, 0.25);
     }
 }

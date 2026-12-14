@@ -5,13 +5,13 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 
 /// Every cube walking its run of its box with plane fragments that read its stage, over the keys
 /// its queries see, each plane leaving its partial in its slot
-/// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The output is
-/// read for the shape of what its planes sum into.
+/// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The
+/// output is read for the shape of what its planes sum into.
 ///
 /// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
-/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_attention_arrival_kernel`'s.
+/// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 /// - `cubes`: the cubes that split each box's keys, a slot each.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -19,7 +19,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
               is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn hypercube_fragment_attention_kernel<EA: Float, ES: Float, EV: Float>(
+pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Float>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
