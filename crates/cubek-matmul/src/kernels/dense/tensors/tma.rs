@@ -5,7 +5,7 @@ use super::bind;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{MatmulLanding, MatmulOutput};
 use core::marker::PhantomData;
-use cubecl::prelude::{TensorMapArg, TensorMapSwizzle};
+use cubecl::prelude::{TensorBinding, TensorMapArg, TensorMapSwizzle};
 use cubecl::tile::launch::{Decline, TmaBox, TmaCoordinates, TmaTerm};
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
@@ -36,6 +36,16 @@ const TMA_STORES_ROWS_AND_COLUMNS: &str =
 const TMA_STORES_INTO_A_BUFFER: &str =
     "the TMA engine stores a box only into a buffer the launch allocates";
 
+/// What should hold of a float operand the TMA engine fills.
+const TMA_OPERAND_IS_ONE_UNTILED_MATRIX: &str = "a TMA float operand holds one untiled matrix";
+
+/// What should hold of a float operand the TMA engine fills in buffer order.
+const TMA_IN_BUFFER_ORDER_IS_COL_MAJOR: &str =
+    "a TMA float operand bound in buffer order lies contiguous along its first dim";
+
+/// What should hold of an output the TMA engine stores.
+const TMA_OUTPUT_IS_ONE_UNTILED_MATRIX: &str = "a TMA output holds one untiled matrix";
+
 /// What should hold of a float lhs filled by TMA beside a packed rhs.
 const TMA_FLOAT_LHS_DENSE_BLOCKS: &str = "a TMA float lhs beside a packed rhs must be unbatched, untiled, row-dense, and have KB > 1 dividing its swizzle span";
 
@@ -61,12 +71,15 @@ pub fn tma_output<Out: MatmulOutput>(
     let Some(out) = tensors.out.addressed() else {
         return Breakable::broken(TMA_STORES_INTO_A_BUFFER);
     };
+    let Some(matrix) = out.as_one_matrix().filter(|matrix| !matrix.is_tiled()) else {
+        return Breakable::broken(TMA_OUTPUT_IS_ONE_UNTILED_MATRIX);
+    };
     let (map, transposed) = tma_store_operand(
-        out.binding().clone(),
+        tma_row_major_binding(&matrix),
         1,
         MatrixLayout::RowMajor,
         (stage.extent(dimensions.m), stage.extent(dimensions.n)),
-        out.elem(),
+        matrix.elem(),
         TensorMapSwizzle::None,
     );
     Ok(TileTensorLaunch::tensor_map(
@@ -97,29 +110,47 @@ pub fn tma_operands<Out: MatmulLanding>(
             .or_broken(TMA_FILLS_A_STAGE_A_BOX_LANDS)?;
         Ok::<_, Decline>(TmaLanding { stage, swizzle })
     };
-    let operand = |tensor: &PlainTensor,
-                   dims: [(Dimension, usize); 2],
-                   operand: MatmulOperand|
-     -> Result<TileTensorLaunch, Decline> {
-        let landed = landing(tensor, operand)?;
-        Ok(match orders.get(operand) {
-            BindingOrder::Stated => tma_matrix(tensor, dims, landed),
-            BindingOrder::InBufferOrder => {
-                let [first, second] = dims;
-                let Some(matrix) = tensor.as_one_matrix() else {
-                    return Breakable::broken(TMA_FILLS_A_STAGE_A_BOX_LANDS);
-                };
-                tma_matrix(&matrix.in_buffer_order(), [second, first], landed)
-            }
-        })
-    };
-    let lhs = operand(
+    let lhs = tma_operand_binding(
         lhs,
         [(M, rows(tensors)), (K, problem.k)],
-        MatmulOperand::Lhs,
+        orders.lhs,
+        landing(lhs, MatmulOperand::Lhs)?,
     )?;
-    let rhs = operand(rhs, [(K, problem.k), (N, problem.n)], MatmulOperand::Rhs)?;
+    let rhs = tma_operand_binding(
+        rhs,
+        [(K, problem.k), (N, problem.n)],
+        orders.rhs,
+        landing(rhs, MatmulOperand::Rhs)?,
+    )?;
     Ok((lhs, rhs))
+}
+
+fn tma_operand_binding(
+    tensor: &PlainTensor,
+    dims: [(Dimension, usize); 2],
+    order: BindingOrder,
+    landed: TmaLanding,
+) -> Result<TileTensorLaunch, Decline> {
+    let Some(matrix) = tensor.as_one_matrix().filter(|matrix| !matrix.is_tiled()) else {
+        return Breakable::broken(TMA_OPERAND_IS_ONE_UNTILED_MATRIX);
+    };
+    match order {
+        BindingOrder::Stated => Ok(tma_matrix(&matrix, dims, landed)),
+        BindingOrder::InBufferOrder => tma_matrix_in_buffer_order(&matrix, dims, landed),
+    }
+}
+
+fn tma_matrix_in_buffer_order(
+    matrix: &PlainTensor,
+    [first, second]: [(Dimension, usize); 2],
+    landed: TmaLanding,
+) -> Result<TileTensorLaunch, Decline> {
+    let (shape, strides) = (matrix.shape(), &matrix.binding().strides);
+    let col_major = strides[0] == 1 && (shape[1] <= 1 || strides[1] >= shape[0]);
+    if !col_major {
+        return Breakable::broken(TMA_IN_BUFFER_ORDER_IS_COL_MAJOR);
+    }
+    Ok(tma_matrix(&matrix.transposed(), [second, first], landed))
 }
 
 /// A packed product's inputs for stages the TMA engine fills.
@@ -264,6 +295,14 @@ pub fn tma_float_lhs<Out: MatmulLanding>(
     )
 }
 
+fn tma_row_major_binding(matrix: &PlainTensor) -> TensorBinding {
+    let binding = matrix.binding();
+    match binding.shape.as_slice() {
+        [1, cols] => matrix.bound_as(Metadata::new([1, *cols], [*cols, 1])),
+        _ => binding.clone(),
+    }
+}
+
 fn tma_matrix(
     tensor: &PlainTensor,
     [(rows, row_count), (columns, column_count)]: [(Dimension, usize); 2],
@@ -271,7 +310,7 @@ fn tma_matrix(
 ) -> TileTensorLaunch {
     let matrices = 1;
     let (map, transposed) = tma_operand(
-        tensor.binding().clone(),
+        tma_row_major_binding(tensor),
         matrices,
         MatrixLayout::RowMajor,
         (landing.stage.extent(rows), landing.stage.extent(columns)),
@@ -288,4 +327,25 @@ fn tma_matrix(
             transposed,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tma_row_major_binding;
+    use crate::kernels::tensor::PlainTensor;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::std::tensor::TensorHandle;
+    use cubek_test_utils::client;
+
+    #[test]
+    fn single_row_binding_normalizes_outer_stride_to_row_width() {
+        let f32 = ElemType::Float(FloatKind::F32);
+        let column = PlainTensor::from_handle(TensorHandle::zeros(&client(), vec![64, 1], f32));
+        let single_row = column.transposed();
+        assert_eq!(&single_row.binding().strides[..], &[1, 1]);
+
+        let binding = tma_row_major_binding(&single_row);
+        assert_eq!(binding.shape.as_slice(), &[1, 64]);
+        assert_eq!(&binding.strides[..], &[64, 1]);
+    }
 }
