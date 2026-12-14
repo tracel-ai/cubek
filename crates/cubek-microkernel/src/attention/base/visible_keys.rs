@@ -138,7 +138,7 @@ impl StepRange {
     /// # Assumptions
     ///
     /// `turn_count > 0`, `cube_index < turn_count`, and
-    /// `self.first_step + self.step_count <= usize::MAX`.
+    /// `self.first_step + self.step_count + (turn_count - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -162,8 +162,8 @@ impl StepRange {
             assert!(turn_count > 0, "turn_count must be positive");
         }
         // Hot path: assumes `cube_index < turn_count` and
-        // `self.first_step + self.step_count <= usize::MAX`; runtime checks omitted to avoid
-        // device-side traps on every cube launch.
+        // `self.first_step + self.step_count + (turn_count - 1) <= usize::MAX`; runtime checks
+        // omitted to avoid device-side traps on every cube launch.
         let end_step = self.first_step + self.step_count;
         let i_start = past(self.first_step, cube_index).div_ceil(turn_count);
         let i_end = past(end_step, cube_index).div_ceil(turn_count);
@@ -561,7 +561,7 @@ impl VisibleKeys {
     ///
     /// # Assumptions
     ///
-    /// `region_query_count > 0`, `keys_per_step > 0`, and
+    /// `attended <= u32::MAX as usize`, `region_query_count > 0`, `keys_per_step > 0`, and
     /// `attended + (keys_per_step - 1) <= usize::MAX`.
     ///
     /// # Guarantees
@@ -981,6 +981,8 @@ fn query_box_key_span(
     #[comptime] visibility: AttentionVisibility,
     #[comptime] intersect: bool,
 ) -> KeySpan {
+    // Hot path: assumes `q_origin + region_query_count + queries_end <= usize::MAX`; runtime check
+    // omitted to avoid device-side traps on every query box.
     let in_bounds = past(seq_q, q_origin).min(region_query_count);
     let q_end = q_origin + in_bounds;
     let first_reach = q_origin + 1usize + queries_end;
@@ -1118,6 +1120,8 @@ fn visible_query_span(
     #[comptime] region_key_count: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> KeySpan {
+    // Hot path: assumes `s_origin.max(attended) + seq_q + queries_end <= usize::MAX`; runtime
+    // check omitted to avoid device-side traps on every key box.
     let in_bounds = past(attended, s_origin).min(region_key_count);
     let s_last = s_origin + in_bounds.max(1usize) - 1usize;
     let q_first = visible_query_start(seq_q, queries_end, s_origin, visibility);
@@ -1165,7 +1169,7 @@ fn recent_key_steps(
 /// Tight upper bound on `visible_key_span(...).steps_of_position_count(keys_per_step).step_count`
 /// over all query boxes of `region_query_count` queries on a sequence attending `attended` keys.
 ///
-/// Assumes `region_query_count > 0`, `keys_per_step > 0`, and
+/// Assumes `attended <= u32::MAX as usize`, `region_query_count > 0`, `keys_per_step > 0`, and
 /// `attended + (keys_per_step - 1) <= usize::MAX`.
 #[cube]
 fn max_visible_key_steps(
@@ -1174,6 +1178,9 @@ fn max_visible_key_steps(
     #[comptime] keys_per_step: usize,
     #[comptime] visibility: AttentionVisibility,
 ) -> usize {
+    // Hot path: assumes `attended <= u32::MAX as usize` and
+    // `attended + (keys_per_step - 1) <= usize::MAX`; runtime checks omitted to avoid device-side
+    // traps on every sequence bound.
     let attended_steps = attended.div_ceil(keys_per_step);
     match comptime!(window_kind(visibility)) {
         WindowKind::Unbounded => attended_steps,
@@ -1651,16 +1658,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn interleaved_turn_partitions_unaligned_power_of_two_turns() {
-        let (first_step, step_count, turns) = (13u32, 19u32, 8usize);
+    /// Window exceeding `u32::MAX` on 64-bit hosts (`1 << 32`), catching both raw `as u32`
+    /// truncation to `0` and `u32` wraparound after capping to `u32::MAX`.
+    const OVERSIZED_WINDOW_KEY_COUNT: NonZeroUsize =
+        NonZeroUsize::new((u32::MAX as usize).saturating_add(1)).unwrap();
+
+    fn assert_interleaved_partition(
+        first_step: u32,
+        step_count: u32,
+        turns: usize,
+        expected_active: u32,
+    ) {
         let mut covered = Vec::new();
         let mut slots = Vec::new();
         for c in 0..turns as u32 {
             let (walk_start, first_global, count, slot, active) =
                 harness_interleaved_turn::harness::<TestRuntime>(first_step, step_count, c, turns);
             slots.push(slot);
-            assert_eq!(active, 8);
+            assert_eq!(active, expected_active);
             assert_eq!(first_global, c + walk_start * turns as u32);
             assert_eq!(count > 0, slot < active);
             for k in 0..count {
@@ -1668,7 +1683,7 @@ mod tests {
             }
         }
         slots.sort_unstable();
-        assert_eq!(slots, (0..8).collect::<Vec<_>>());
+        assert_eq!(slots, (0..turns as u32).collect::<Vec<_>>());
         covered.sort_unstable();
         assert_eq!(
             covered,
@@ -1677,28 +1692,13 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_turn_partitions_unaligned_power_of_two_turns() {
+        assert_interleaved_partition(13, 19, 8, 8);
+    }
+
+    #[test]
     fn interleaved_turn_partitions_non_power_of_two_turns_with_fewer_steps_than_turns() {
-        let (first_step, step_count, turns) = (16_259u32, 5u32, 7usize);
-        let mut covered = Vec::new();
-        let mut slots = Vec::new();
-        for c in 0..turns as u32 {
-            let (walk_start, first_global, count, slot, active) =
-                harness_interleaved_turn::harness::<TestRuntime>(first_step, step_count, c, turns);
-            slots.push(slot);
-            assert_eq!(active, 5);
-            assert_eq!(first_global, c + walk_start * turns as u32);
-            assert_eq!(count > 0, slot < active);
-            for k in 0..count {
-                covered.push(first_global + k * turns as u32);
-            }
-        }
-        slots.sort_unstable();
-        assert_eq!(slots, (0..7).collect::<Vec<_>>());
-        covered.sort_unstable();
-        assert_eq!(
-            covered,
-            (first_step..first_step + step_count).collect::<Vec<_>>()
-        );
+        assert_interleaved_partition(16_259, 5, 7, 5);
     }
 
     #[test]
@@ -1887,9 +1887,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_key_span_handles_u32_max_window() {
+    fn visible_key_span_handles_oversized_windowed_window() {
         let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
             queries: QueryPlacement::Last,
         };
         assert_eq!(
@@ -1899,9 +1899,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_key_span_handles_usize_max_window() {
+    fn visible_key_span_handles_oversized_recent_window() {
         let recent = AttentionVisibility::Recent {
-            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
         };
         assert_eq!(
             harness_visible_key_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent),
@@ -1960,9 +1960,9 @@ mod tests {
     }
 
     #[test]
-    fn seen_by_all_key_span_handles_usize_max_window() {
+    fn seen_by_all_key_span_handles_oversized_window() {
         let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
             queries: QueryPlacement::Last,
         };
         assert_eq!(
@@ -2073,9 +2073,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_query_span_handles_u32_max_window() {
+    fn visible_query_span_handles_oversized_windowed_window() {
         let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
             queries: QueryPlacement::First,
         };
         assert_eq!(
@@ -2085,9 +2085,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_query_span_handles_usize_max_window() {
+    fn visible_query_span_handles_oversized_recent_window() {
         let recent = AttentionVisibility::Recent {
-            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
         };
         assert_eq!(
             harness_visible_query_span::harness::<TestRuntime>(300, 8, 300, 0, 16, recent),
@@ -2209,9 +2209,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_keys_sees_handles_u32_max_recent_window() {
+    fn visible_keys_sees_handles_oversized_recent_window() {
         let recent = AttentionVisibility::Recent {
-            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
         };
         assert_eq!(
             harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 0, recent),
@@ -2220,32 +2220,9 @@ mod tests {
     }
 
     #[test]
-    fn visible_keys_sees_handles_usize_max_recent_window() {
-        let recent = AttentionVisibility::Recent {
-            window: NonZeroUsize::new(usize::MAX).unwrap(),
-        };
-        assert_eq!(
-            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 0, 0, recent),
-            1
-        );
-    }
-
-    #[test]
-    fn visible_keys_sees_handles_u32_max_windowed_visibility() {
+    fn visible_keys_sees_handles_oversized_windowed_visibility() {
         let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(u32::MAX as usize).unwrap(),
-            queries: QueryPlacement::Last,
-        };
-        assert_eq!(
-            harness_visible_keys_sees::harness::<TestRuntime>(300, 8, 7, 0, windowed),
-            1
-        );
-    }
-
-    #[test]
-    fn visible_keys_sees_handles_usize_max_windowed_visibility() {
-        let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(usize::MAX).unwrap(),
+            window: OVERSIZED_WINDOW_KEY_COUNT,
             queries: QueryPlacement::Last,
         };
         assert_eq!(
