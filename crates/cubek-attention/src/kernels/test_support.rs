@@ -254,9 +254,29 @@ pub fn written(
     kv: KvSource,
     scoring: AttentionScoring,
 ) -> Result<HostData, Decline> {
+    written_with(client, strategy, queries, kv, scoring, |tensors| tensors)
+}
+
+/// [`written`], over the tensors as `attach` leaves them.
+///
+/// # Errors
+///
+/// As [`written`].
+///
+/// # Panics
+///
+/// As [`written`].
+pub fn written_with(
+    client: &Client,
+    strategy: AttentionStrategy,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+    attach: impl FnOnce(AttentionTensors) -> AttentionTensors,
+) -> Result<HostData, Decline> {
     let (tensors, out) =
         attention_into(client, queries, kv, scoring).expect("the case's tensors are verified");
-    execute(strategy, tensors)?;
+    execute(strategy, attach(tensors))?;
     Ok(HostData::from_tensor_handle(client, out, HostDataType::F32))
 }
 

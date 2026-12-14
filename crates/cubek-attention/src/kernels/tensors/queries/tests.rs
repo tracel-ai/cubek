@@ -3,7 +3,7 @@
 
 use crate::AttentionStrategy;
 use crate::kernels::test_support::{
-    assert_past_reads_as_within, attention_into, execute, holding, random, written,
+    assert_past_reads_as_within, holding, random, written, written_with,
 };
 use crate::kernels::*;
 use core::num::NonZeroUsize;
@@ -151,18 +151,15 @@ fn lead(
     scoring: AttentionScoring,
     distance_bias: Option<PlainTensor>,
 ) -> Option<HostData> {
-    let (tensors, out) =
-        attention_into(client, queries, kv, scoring).expect("the case's tensors are verified");
-    let tensors = match distance_bias {
+    let attach = |tensors: AttentionTensors| match distance_bias {
         Some(table) => tensors
             .with_distance_bias(table)
             .expect("the table is a row of distances a query"),
         None => tensors,
     };
-    execute(strategy, tensors)
+    written_with(client, strategy, queries, kv, scoring, attach)
         .inspect_err(|decline| TestOutcome::refused(&strategy, decline).enforce())
-        .ok()?;
-    Some(HostData::from_tensor_handle(client, out, HostDataType::F32))
+        .ok()
 }
 
 /// Where `launch` writes another value for `case`'s packed queries than for a launch per
