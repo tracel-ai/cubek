@@ -30,7 +30,6 @@ impl MatmulLayout {
     /// dim of extent one addresses nothing and never competes for the unit stride.
     /// Padding is served, but a stride *below* the row it steps over is a
     /// narrowed, permuted or aliasing view this binding cannot describe.
-    #[cfg(feature = "testing")]
     pub fn lines(
         dimensions: [Dimension; 2],
         extents: [usize; 2],
