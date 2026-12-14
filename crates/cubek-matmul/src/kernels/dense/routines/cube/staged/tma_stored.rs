@@ -47,12 +47,69 @@ pub struct CubeStagedTmaStoredMatmulRoutineSettings {
 }
 
 impl CubeStagedTmaStoredMatmulRoutine {
-    /// The settings a block-scaled product read as stored races on `hw`
-    /// (`block_scaled`): for a prompt's rows, four by four steps on two by
+    /// The settings a block-scaled product read as stored races on `hw`: the boxes
+    /// `block_scaled_whole_box_settings` lists, each kept where this routine serves it on a product
+    /// of its own box. None without a bulk tensor copy.
+    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
+        Self::block_scaled_whole_box_settings(
+            hw,
+            CubeStagedTmaStoredMatmulRoutineSettings::new,
+            |problem, setting| Self::prepare(hw, problem, setting),
+        )
+    }
+}
+
+impl CubeStagedTmaStoredMatmulRoutine {
+    /// The settings a float product races in a routine whose planes drain its box whole into
+    /// shared memory, this one's and
+    /// [`CubeStagedRegionMatmulRoutine`](crate::kernels::CubeStagedRegionMatmulRoutine)'s, each
+    /// microkernel handed to `setting` with its filling planes and cube order. From the same race
+    /// as [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)'s: the `64 × 128`
+    /// box four steps deep beside a filling plane, whose stored box costs no cube a core where the
+    /// stages already hold one alone; and the `64 × 64` box beside a filling plane, which a
+    /// projection with few columns needs to fill the device at all: a 512-row chunk of
+    /// Qwen3-0.6B's output projection is 128 of the `64 × 128` boxes for 188 cores, and on the
+    /// `64 × 64` it takes 16.4 µs against 22.5, what cuBLAS takes. Both fit their ring and box in
+    /// 99 KB. None without a bulk tensor copy.
+    pub(crate) fn whole_box_settings<S>(
+        hw: &Hardware,
+        setting: impl Fn(CubeStagedMicrokernelSettings, usize, CubeOrder) -> S,
+    ) -> Vec<S> {
+        if !hw.bulk_tensor_copy() {
+            return Vec::new();
+        }
+        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
+            CubeStagedMicrokernelSettings::boxed(
+                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
+                MatmulPlaneLayout::new(planes_m, planes_n),
+            )
+        };
+        [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
+            .map(|(grid, planes)| {
+                setting(
+                    boxed(grid, planes).pipelined(Pipelining::TRIPLE),
+                    1,
+                    CubeOrder::RowMajor,
+                )
+            })
+            .into()
+    }
+
+    /// The settings a block-scaled product read as stored races in a routine whose planes drain
+    /// its box whole into shared memory, each microkernel handed to `setting` with its filling
+    /// planes and cube order, and kept where `prepare` serves it on a product of its own box
+    /// (`block_scaled::block_scaled_settings`): for a prompt's rows, four by four steps on two by
     /// four planes, and two by four on four by two or two by four planes, three stages in flight,
     /// which a contraction of a few thousand finishes sooner with; and the first beside two
     /// filling planes, four stages in flight. None without a bulk tensor copy.
-    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
+    pub(crate) fn block_scaled_whole_box_settings<S: PartialEq>(
+        hw: &Hardware,
+        setting: impl Fn(CubeStagedMicrokernelSettings, usize, CubeOrder) -> S,
+        prepare: impl Fn(
+            &MatmulRoutineProblem,
+            &S,
+        ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+    ) -> Vec<S> {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
@@ -67,20 +124,17 @@ impl CubeStagedTmaStoredMatmulRoutine {
             shape((2, 4, 1), (4, 2)),
             shape((2, 4, 1), (2, 4)),
         ];
-        let settings = |filling_planes| {
-            move |microkernel| CubeStagedTmaStoredMatmulRoutineSettings {
-                microkernel,
-                filling_planes,
-                cube_order: CubeOrder::RowMajor,
-            }
+        let setting = &setting;
+        let filled_by = |fill: CubeStagedFill| {
+            move |microkernel| setting(microkernel, fill.filling_planes, CubeOrder::RowMajor)
         };
         let mut listed = block_scaled::block_scaled_settings(
             hw,
             &shapes,
             CubeStagedFill::BY_TMA,
             CubeStagedStore::Tma,
-            settings(0),
-            |problem, setting| Self::prepare(hw, problem, setting),
+            filled_by(CubeStagedFill::BY_TMA),
+            &prepare,
         );
         // The `128 × 128` box beside two filling planes: the activation's scale words, which the
         // units copy, are then theirs alone, so the planes that contract never wait for a slot to
@@ -92,18 +146,33 @@ impl CubeStagedTmaStoredMatmulRoutine {
             pipelining: Pipelining::QUAD,
             ..shapes[0]
         };
+        let beside_two_planes = CubeStagedFill {
+            engine: CopyEngine::Tma,
+            filling_planes: 2,
+        };
         listed.extend(block_scaled::block_scaled_settings(
             hw,
             &[deep],
-            CubeStagedFill {
-                engine: CopyEngine::Tma,
-                filling_planes: 2,
-            },
+            beside_two_planes,
             CubeStagedStore::Tma,
-            settings(2),
-            |problem, setting| Self::prepare(hw, problem, setting),
+            filled_by(beside_two_planes),
+            &prepare,
         ));
         listed
+    }
+}
+
+impl CubeStagedTmaStoredMatmulRoutineSettings {
+    fn new(
+        microkernel: CubeStagedMicrokernelSettings,
+        filling_planes: usize,
+        cube_order: CubeOrder,
+    ) -> Self {
+        Self {
+            microkernel,
+            filling_planes,
+            cube_order,
+        }
     }
 }
 
@@ -126,30 +195,10 @@ impl Routine for CubeStagedTmaStoredMatmulRoutine {
     type Blueprint = CubeStagedTmaStoredMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// From the same race as [`CubeStagedMatmulRoutine`](crate::kernels::CubeStagedMatmulRoutine)'s:
-    /// the `64 × 128` box four steps deep beside a filling plane, whose stored box costs no cube a
-    /// core where the stages already hold one alone; and the `64 × 64` box beside a filling plane,
-    /// which a projection with few columns needs to fill the device at all: a 512-row chunk of
-    /// Qwen3-0.6B's output projection is 128 of the `64 × 128` boxes for 188 cores, and on the
-    /// `64 × 64` it takes 16.4 µs against 22.5, what cuBLAS takes. Both fit their ring and box in
-    /// 99 KB. None without a bulk tensor copy.
+    /// The boxes `whole_box_settings` lists: the `64 × 128` box four steps deep and the `64 × 64`
+    /// box, each beside a filling plane. None without a bulk tensor copy.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        if !hw.bulk_tensor_copy() {
-            return Vec::new();
-        }
-        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-            CubeStagedMicrokernelSettings::boxed(
-                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
-                MatmulPlaneLayout::new(planes_m, planes_n),
-            )
-        };
-        [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
-            .map(|(grid, planes)| Self::Settings {
-                microkernel: boxed(grid, planes).pipelined(Pipelining::TRIPLE),
-                filling_planes: 1,
-                cube_order: CubeOrder::RowMajor,
-            })
-            .into()
+        Self::whole_box_settings(hw, Self::Settings::new)
     }
 
     fn prepare_first_served(

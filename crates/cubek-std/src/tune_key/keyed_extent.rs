@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// - [`extent_count`](Self::extent_count) is always at least `1` (`0` maps to `1`).
 /// - Every constructor is idempotent on the [`extent_count`](Self::extent_count) it returns for
-///   fixed cap/alignment/cutoff parameters.
+///   fixed cap/alignment parameters.
 /// - For extents in `1..=N`, every constructor produces `O(log N)` distinct values.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Copy, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct KeyedExtent {
@@ -84,66 +84,6 @@ impl KeyedExtent {
         Self {
             count: encode_ceil(bucket, align, max_alignment_count),
         }
-    }
-
-    /// Floor power-of-two bucket for `extent_count`, preserving exact power-of-two divisibility
-    /// up to `max_alignment_count`.
-    ///
-    /// Because every `width = 2^w` dividing `extent_count` satisfies
-    /// `floor_pow2(extent_count / width) == floor_pow2(rep / width)`, routines that snap unit
-    /// counts to a power of two below `extent_count / width` select the same count on every call
-    /// sharing this representative.
-    ///
-    /// # Assumptions
-    ///
-    /// - `max_alignment_count` is a power of two (`>= 1`).
-    ///
-    /// # Guarantees
-    ///
-    /// - Preserves power-of-two divisibility up to `max_alignment_count` and
-    ///   `(extent_count / width).ilog2()` for every power-of-two `width <= max_alignment_count`
-    ///   dividing `extent_count`.
-    ///
-    /// # Panics
-    ///
-    /// - If `max_alignment_count` is not a power of two.
-    pub fn floor_pow2(extent_count: usize, max_alignment_count: usize) -> Self {
-        assert!(
-            max_alignment_count.is_power_of_two(),
-            "max_alignment_count must be a power of two"
-        );
-        let extent = extent_count.max(1);
-        let floor = 1usize << extent.ilog2();
-        let align = pow2_factor(extent).min(max_alignment_count);
-        let count = match align < max_alignment_count && align < floor {
-            true => floor + align,
-            false => floor,
-        };
-        Self { count }
-    }
-
-    /// Ceiling power-of-two bucket refined by upper-bound admission `cutoffs`.
-    ///
-    /// # Assumptions
-    ///
-    /// - For cutoff side preservation, `extent_count >= 1` and each `cutoff >= 1`.
-    ///
-    /// # Guarantees
-    ///
-    /// - For every `cutoff` in `cutoffs` with `cutoff >= 1` and `extent_count >= 1`,
-    ///   `extent_count <= cutoff` holds if and only if `self.extent_count() <= cutoff`.
-    /// - Takes at most `ceil(log2(N)) + 1 + cutoffs.len()` distinct values for `extent_count` in
-    ///   `1..=N`.
-    pub fn ceil_pow2_with_cutoffs(extent_count: usize, cutoffs: &[usize]) -> Self {
-        let extent = extent_count.max(1);
-        let bucket = extent.checked_next_power_of_two().unwrap_or(usize::MAX);
-        let count = cutoffs
-            .iter()
-            .copied()
-            .filter(|&cutoff| cutoff >= extent)
-            .min()
-            .map_or(bucket, |cutoff| bucket.min(cutoff));
-        Self { count }
     }
 
     pub const fn extent_count(self) -> usize {
@@ -237,39 +177,5 @@ mod tests {
         let keyed = KeyedExtent::ceil_pow2(usize::MAX, 64);
         assert_eq!(keyed.extent_count(), max_pow2 / 2 + 1);
         assert_eq!(KeyedExtent::ceil_pow2(keyed.extent_count(), 64), keyed);
-
-        let cutoff = KeyedExtent::ceil_pow2_with_cutoffs(usize::MAX, &[32, max_pow2]);
-        assert_eq!(cutoff.extent_count(), usize::MAX);
-        assert_eq!(
-            KeyedExtent::ceil_pow2_with_cutoffs(cutoff.extent_count(), &[32, max_pow2]),
-            cutoff
-        );
-    }
-
-    #[test]
-    fn floor_pow2_preserves_shifted_line_floor_and_idempotence() {
-        for extent in 1..=4096 {
-            let keyed = KeyedExtent::floor_pow2(extent, 64);
-            let rep = keyed.extent_count();
-            assert_eq!(KeyedExtent::floor_pow2(rep, 64), keyed);
-            assert_eq!(pow2_factor(rep).min(64), pow2_factor(extent).min(64));
-            let width = pow2_factor(extent).min(64);
-            assert_eq!((extent / width).ilog2(), (rep / width).ilog2());
-        }
-    }
-
-    #[test]
-    fn ceil_pow2_with_cutoffs_preserves_every_cutoff_side() {
-        let cutoffs = [32, 1700, 65_535];
-        for extent in [
-            1, 16, 31, 32, 33, 64, 1024, 1699, 1700, 1701, 65_535, 65_536,
-        ] {
-            let keyed = KeyedExtent::ceil_pow2_with_cutoffs(extent, &cutoffs);
-            let rep = keyed.extent_count();
-            assert_eq!(KeyedExtent::ceil_pow2_with_cutoffs(rep, &cutoffs), keyed);
-            for cutoff in cutoffs {
-                assert_eq!(rep <= cutoff, extent <= cutoff);
-            }
-        }
     }
 }

@@ -4,17 +4,20 @@ use crate::kernels::tensor::StoredTensor;
 use crate::kernels::{MatmulKey, OperandKind};
 use cubecl::quant::scheme::{QuantScheme, QuantValue};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulStoredTile};
-use cubek_std::layout::stored::{Operand, StoredValues};
-use cubek_std::matmul_dimensions::{K, M};
-use cubek_std::{Hardware, block_scaled_for, value_element};
+use cubek_microkernel::matmul::MatmulOperand;
+use cubek_microkernel::matmul::plane::{PlaneFragmentMicrokernel, PlaneShuffleMicrokernel};
+use cubek_std::layout::stored::Operand;
+use cubek_std::matmul_dimensions::K;
+use cubek_std::{Hardware, block_scaled_for};
 
-/// Maximum streamed rows routed to [`MatmulRace::FewRows`] for float products.
-pub const FLOAT_FEW_ROWS: usize = 8;
+/// Maximum streamed rows routed to [`MatmulRace::FewRows`] for float products: the most rows a
+/// plane holds ([`PlaneShuffleMicrokernel::MAX_ROWS`]).
+pub const FLOAT_FEW_ROWS: usize = PlaneShuffleMicrokernel::MAX_ROWS;
 
 /// Maximum streamed rows routed to [`MatmulRace::FewRows`] / [`MatmulRace::FewRowsBlockScaled`]
-/// for packed products.
-pub const QUANTIZED_FEW_ROWS: usize = 16;
+/// for packed products: the most rows a plane holds against a packed rhs
+/// ([`PlaneFragmentMicrokernel::MAX_PACKED_ROWS`]).
+pub const QUANTIZED_FEW_ROWS: usize = PlaneFragmentMicrokernel::MAX_PACKED_ROWS;
 
 /// Declined when a float-only candidate is invoked on a packed product.
 pub const FLOAT_SETTING_PACKED_INPUT: Decline = Decline::Unserved {
@@ -158,36 +161,6 @@ impl MatmulRace {
                 let step = instruction.shape.k as usize;
                 step.is_multiple_of(lhs_word) && step.is_multiple_of(rhs_word)
             })
-    }
-
-    /// Recommended storage tile `(rows, columns)` for `lhs` when `key` races on
-    /// [`MatmulRace::ManyRows`], or `None` if tiling `lhs` is not beneficial or does not divide
-    /// `(m_count, k_count)`.
-    pub fn lhs_tile(hw: &Hardware, key: &MatmulKey) -> Option<MatmulStoredTile> {
-        if Self::from_key(hw, key) != Some(Self::ManyRows) {
-            return None;
-        }
-        let stored = match key.lhs.kind {
-            OperandKind::Float => key.elements.lhs,
-            OperandKind::Quantized(scheme) if StoredTensor::reads_scales_along(&scheme, [M, K]) => {
-                value_element(scheme.value)?
-            }
-            OperandKind::Quantized(_) => return None,
-        };
-        let tile = StoredTensor::recommended_stored_tile(
-            hw,
-            MatmulOperand::Lhs,
-            StoredValues::Elements(stored),
-            stored,
-        )?;
-        let [rows, columns] = MatmulOperand::Lhs
-            .dimensions()
-            .map(|dimension| tile.extent(dimension));
-        let divides = key.m_count > 0
-            && key.k_count > 0
-            && key.m_count.is_multiple_of(rows)
-            && key.k_count.is_multiple_of(columns);
-        divides.then_some(MatmulStoredTile { rows, columns })
     }
 }
 

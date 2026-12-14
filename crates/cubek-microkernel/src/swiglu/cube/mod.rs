@@ -3,10 +3,12 @@
 
 mod base;
 mod microkernel;
+mod nvfp4_packing;
 mod region;
 mod region_nvfp4;
 
 pub use base::*;
 pub use microkernel::*;
+pub use nvfp4_packing::*;
 pub use region::*;
 pub use region_nvfp4::*;
