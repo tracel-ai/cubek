@@ -1,0 +1,68 @@
+# float cache, one query
+heuristic: hypercube-last-arrival-shuffle-attention@lead, hypercube-shuffle-partial-attention@lead, unit-attention@lead
+specific(unit-attention): unit-attention@lead
+specific(cube-staged-attention): cube-staged-attention@lead
+specific(cube-shuffle-attention): cube-shuffle-attention@lead
+specific(hypercube-last-arrival-shuffle-attention): hypercube-last-arrival-shuffle-attention@lead
+specific(hypercube-shuffle-partial-attention): hypercube-shuffle-partial-attention@lead
+specific(hypercube-fragment-partial-attention): hypercube-fragment-partial-attention@lead
+specific(hypercube-stream-fragment-attention): hypercube-stream-fragment-attention@lead
+configured(unit-attention rows=1 keys=8 planes=2): unit-attention rows=1 keys=8 planes=2
+configured(cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows): cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows
+configured(cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4): cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4
+configured(hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8): hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8
+configured(hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1): hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1
+
+# float cache, many queries
+heuristic: cube-staged-attention@lead, cube-shuffle-attention@lead, unit-attention@lead
+specific(unit-attention): unit-attention@lead
+specific(cube-staged-attention): cube-staged-attention@lead
+specific(cube-shuffle-attention): cube-shuffle-attention@lead
+specific(hypercube-last-arrival-shuffle-attention): hypercube-last-arrival-shuffle-attention@lead
+specific(hypercube-shuffle-partial-attention): hypercube-shuffle-partial-attention@lead
+specific(hypercube-fragment-partial-attention): hypercube-fragment-partial-attention@lead
+specific(hypercube-stream-fragment-attention): hypercube-stream-fragment-attention@lead
+configured(unit-attention rows=1 keys=8 planes=2): unit-attention rows=1 keys=8 planes=2
+configured(cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows): cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows
+configured(cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4): cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4
+configured(hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8): hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8
+configured(hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1): hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1
+
+# packed cache, one query
+heuristic: hypercube-last-arrival-shuffle-attention@lead, hypercube-shuffle-partial-attention@lead
+specific(unit-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(cube-staged-attention): cube-staged-attention@lead
+specific(cube-shuffle-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(hypercube-last-arrival-shuffle-attention): hypercube-last-arrival-shuffle-attention@lead
+specific(hypercube-shuffle-partial-attention): hypercube-shuffle-partial-attention@lead
+specific(hypercube-fragment-partial-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(hypercube-stream-fragment-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(unit-attention rows=1 keys=8 planes=2): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows): cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows
+configured(cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+
+# packed cache, many queries
+heuristic: cube-staged-attention@lead
+specific(unit-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(cube-staged-attention): cube-staged-attention@lead
+specific(cube-shuffle-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(hypercube-last-arrival-shuffle-attention): hypercube-last-arrival-shuffle-attention@lead
+specific(hypercube-shuffle-partial-attention): hypercube-shuffle-partial-attention@lead
+specific(hypercube-fragment-partial-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+specific(hypercube-stream-fragment-attention): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(unit-attention rows=1 keys=8 planes=2): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows): cube-staged-attention fragments=1x1 heads=4 planes_along_queries=1 planes_along_keys=1 layout=padded_rows
+configured(cube-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 heads=1 planes_along_queries=1 planes_along_keys=4): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-last-arrival-shuffle-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32): hypercube-shuffle-partial-attention shuffle rows=4 units_per_key=16 keys_in_flight=2 cubes_along_keys=32
+configured(hypercube-fragment-partial-attention fragments=1x1 score=window cubes_along_keys=8): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+configured(hypercube-stream-fragment-attention fragments=1x1 score=window cubes_per_worker=1): refused: of the attention kernels, only the hypercube last-arrival shuffle, the hypercube shuffle partial and the cube staged read a packed cache
+

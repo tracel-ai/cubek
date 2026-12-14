@@ -1,15 +1,14 @@
 use super::kernel::cube_shuffle_attention_kernel;
-use crate::kernels::routines::cube::packed::PackedQueryGrid;
+use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
-    AttentionRoutine, AttentionRoutineProblem, AttentionTensors, PLANE_SHUFFLE_ONE_WIDTH,
-    QueryOrder,
+    ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
+    AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
+    EmptyAttentionWorkspaceView, QueryOrder,
 };
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::AttentionOperand;
 use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
+    CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -25,46 +24,41 @@ pub struct CubeShuffleAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleAttentionRoutineSettings {
-    pub microkernel: CubeAttentionMicrokernelSettings,
-    /// The order the cubes take the boxes of queries in: part of the partitioning
-    /// ([`AttentionPartitioning::new`]).
+    pub microkernel: CubeUnstagedAttentionMicrokernelSettings,
+    /// The order the cubes take the boxes of queries in: part of the partitioning.
     pub queries: QueryOrder,
 }
 
 impl CubeShuffleAttentionRoutineSettings {
     /// Four planes of the plane shuffle's default splitting one head's keys.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeAttentionMicrokernelSettings::SHUFFLE,
+        microkernel: CubeUnstagedAttentionMicrokernelSettings::DEFAULT,
         queries: QueryOrder::InOrder,
     };
 }
 
 impl core::fmt::Display for CubeShuffleAttentionRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "cube-shuffle-attention {}{}",
-            self.microkernel, self.queries
-        )
+        write!(f, "{}{}", self.microkernel, self.queries)
     }
 }
 
 pub type CubeShuffleAttentionRoutineBlueprint =
-    AttentionBlueprint<CubeAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<CubeUnstagedAttentionMicrokernel>;
 
 impl Routine for CubeShuffleAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = CubeAttentionMicrokernel;
+    type Microkernel = CubeUnstagedAttentionMicrokernel;
     type Settings = CubeShuffleAttentionRoutineSettings;
     type Blueprint = CubeShuffleAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its microkernel's settings over plane shuffles
-    /// ([`CubeAttentionMicrokernelSettings::listed`]) in query order, then its microkernel's lead
-    /// with the boxes taken last first.
-    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        CubeAttentionMicrokernelSettings::SHUFFLE
-            .listed(hw)
+    /// Its microkernel's settings
+    /// ([`CubeUnstagedAttentionMicrokernelSettings::listed`]) in query order, then its
+    /// microkernel's lead with the boxes taken last first.
+    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
+        CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+            .listed()
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
@@ -78,11 +72,11 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeAttentionMicrokernel,
+        microkernel: &CubeUnstagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        microkernel.vectorize(&partitioning.cube_space(), vectorization);
+        microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
     /// Nothing of its own: the cube microkernel places the staging and its planes the work.
@@ -94,7 +88,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     ) {
         blueprint.microkernel.estimate(
             &problem.work_item(),
-            &blueprint.partitioning.cube_space(),
+            blueprint.partitioning.cube_space(),
             grid.planes(),
             estimate,
         );
@@ -109,76 +103,77 @@ impl Routine for CubeShuffleAttentionRoutine {
         problem: &AttentionRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
+        problem.admit_extents()?;
+        problem.admit_on(hw)?;
         if let AttentionCacheLayout::Packed(_) = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         let item = problem.work_item();
-        let microkernel = CubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let mut partitioning = AttentionPartitioning::new(
-            problem.space(),
-            microkernel.tiling(),
-            microkernel.page_steps,
-            AttentionPartitioning::ONE_CUBE_A_BOX,
-            settings.queries,
-        );
-        let storage = microkernel.stage_storage(&partitioning.stage());
-        let cube = CubeResources {
-            plane_width: hw.plane_dim()?,
-            shared_memory: microkernel.shared_memory(hw, &item, &storage),
-        };
-        let (cube_count, compact) = PackedQueryGrid::cube_count(
+        let microkernel = CubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let packed = PackedQueryGrid::for_problem(
             hw,
             problem,
             microkernel.seq_q(),
-            microkernel.heads,
-            partitioning.as_tile().cube_count(),
+            microkernel.layout().heads,
         );
-        if compact {
-            partitioning = AttentionPartitioning::compact_packed_queries(
+        let partitioning = match packed {
+            PackedQueryGrid::FromPartitioning => AttentionPartitioning::new(
                 problem.space(),
                 microkernel.tiling(),
-                microkernel.page_steps,
+                microkernel.page_steps(),
+                AttentionPartitioning::ONE_CUBE_A_BOX,
                 settings.queries,
-            );
-        }
+            ),
+            PackedQueryGrid::Compact(_) => AttentionPartitioning::compact_packed_queries(
+                problem.space(),
+                microkernel.tiling(),
+                microkernel.page_steps(),
+                settings.queries,
+            ),
+        };
+        let cube = CubeResources {
+            plane_width: hw.plane_dim()?,
+            shared_memory: microkernel.shared_memory(&item),
+        };
+        let (cube_count, compact) = match packed {
+            PackedQueryGrid::FromPartitioning => (partitioning.as_tile().cube_count(), false),
+            PackedQueryGrid::Compact(count) => (count, true),
+        };
         let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint {
             compact_packed_queries: compact,
-            ..AttentionBlueprint::new(
-                hw,
-                problem,
-                microkernel,
-                partitioning,
-                vectorization,
-                storage,
-            )
+            ..AttentionBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ())
         };
-        // The plane shuffle lines every operand alike, and the kernel binds them at one width.
-        let widths = &blueprint.widths;
-        if [widths.key, widths.value, widths.out] != [widths.query; 3] {
-            return Result::broken(PLANE_SHUFFLE_ONE_WIDTH);
-        }
         Ok((blueprint, grid))
     }
 }
 
-impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAttentionRoutine {
-    fn dispatch(
-        &self,
-        tensors: &AttentionTensors,
+impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttentionRoutine {
+    type Kept = EmptyAttentionWorkspaceView;
+
+    fn kept_shape(
+        _problem: &AttentionRoutineProblem,
+        _blueprint: &CubeShuffleAttentionRoutineBlueprint,
+    ) {
+    }
+
+    fn bind<'a>(
+        binder: &AttentionBinder<'a>,
+        args: AttentionWorkspaceArgs<()>,
         blueprint: CubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
-    ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let tensors = binder.tensors();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
         if blueprint.compact_packed_queries && binding.query_ends.is_none() {
-            return Result::broken(PackedQueryGrid::COMPACT_REQUIRES_QUERY_ENDS);
+            return Result::broken(COMPACT_REQUIRES_QUERY_ENDS);
         }
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
         let max_q_blocks = PackedQueryGrid::max_q_blocks(
-            problem.seq_q,
+            problem.query_count,
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
@@ -188,7 +183,7 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths and of the query ends; the slots the planes merge in
         // are the cube's own.
-        unsafe {
+        Ok(move || unsafe {
             cube_shuffle_attention_kernel::launch_unchecked(
                 tensors.client(),
                 grid.launch.cube_count,
@@ -204,24 +199,26 @@ impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeShuffleAtt
                 binding.query_ends.into(),
                 binding.query_count,
                 max_q_blocks,
-                problem.seq_kv as u32,
-                tensors.scale(),
+                problem.key_count as u32,
+                binding.scale,
                 binding.launcher.partitioning_arg(),
                 blueprint.microkernel,
-                problem.val_dim,
+                problem.value_dim_count,
                 problem.visibility,
                 blueprint.compact_packed_queries,
                 problem.work_item().operand_elements(),
             );
-        }
-        Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::AttentionCacheLayout;
+    use crate::kernels::test_support::{
+        FP8_CACHES, cached, featureless, offering, offering_fp8, prepares,
+    };
+    use crate::kernels::{AttentionCacheLayout, QueryLayout};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::S;
     use cubek_std::devices;
@@ -264,6 +261,31 @@ mod tests {
         }
     }
 
+    /// Every setting that prepares lines the query, the keys, the values and the output at one
+    /// width: the kernel binds them at the query's.
+    #[test]
+    fn every_setting_lines_its_operands_at_one_width() {
+        for hw in [devices::m2_pro(), devices::h100()] {
+            let settings = CubeShuffleAttentionRoutine::settings(&hw);
+            let prepared = settings
+                .iter()
+                .flat_map(|settings| {
+                    problems().map(|problem| {
+                        CubeShuffleAttentionRoutine::prepare(&hw, &problem, settings)
+                    })
+                })
+                .filter_map(Result::ok);
+            for (blueprint, _) in prepared {
+                let widths = &blueprint.widths;
+                assert_eq!(
+                    [widths.key, widths.value, widths.out],
+                    [widths.query; 3],
+                    "{hw:?}"
+                );
+            }
+        }
+    }
+
     /// Every setting declines where the device commits to no plane width, rather than launching
     /// on lanes it would misread.
     #[test]
@@ -272,7 +294,10 @@ mod tests {
             for settings in CubeShuffleAttentionRoutine::settings(&devices::m2_pro()) {
                 for problem in problems() {
                     let declined = CubeShuffleAttentionRoutine::prepare(&hw, &problem, &settings);
-                    assert!(declined.is_err(), "{settings} on {hw:?}: {declined:?}");
+                    let unserved = Decline::Unserved {
+                        why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+                    };
+                    assert_eq!(declined.err(), Some(unserved), "{settings} on {hw:?}");
                 }
             }
         }
@@ -293,10 +318,85 @@ mod tests {
                 .expect("the lead prepares on the M2");
         let keys = blueprint.microkernel.seq_kv();
         assert_eq!(
-            blueprint.microkernel.page_steps.map(|steps| steps.get()),
+            blueprint.microkernel.page_steps().map(|steps| steps.get()),
             Some(64 / keys)
         );
         assert_eq!(blueprint.partitioning.stage().extent(S), keys);
         assert_eq!(blueprint.partitioning.cube_space().extent(S), 2048);
+    }
+
+    /// A sparse serving batch, its queries end to end, compacts its grid onto the tiles its
+    /// queries span, and stages each step as the same problem dense does, over paged and
+    /// unpaged caches alike.
+    #[test]
+    fn a_compact_grid_stages_as_the_dense_one() {
+        let hw = devices::rtx_pro_6000();
+        let settings = &CubeShuffleAttentionRoutine::settings(&hw)[0];
+        let dense = AttentionRoutineProblem::dense((129, 32, 8), (64, 2048), (128, 128), F16);
+        for cache in [
+            AttentionCacheLayout::Sequences,
+            AttentionCacheLayout::Pages { page_size: 64 },
+        ] {
+            let dense = AttentionRoutineProblem {
+                cache,
+                ..dense.clone()
+            };
+            let packed = AttentionRoutineProblem {
+                queries: QueryLayout::EndToEnd { total_count: 64 },
+                ..dense.clone()
+            };
+            let (dense, dense_grid) = CubeShuffleAttentionRoutine::prepare(&hw, &dense, settings)
+                .expect("the lead should prepare on the RTX PRO 6000");
+            let (packed, packed_grid) =
+                CubeShuffleAttentionRoutine::prepare(&hw, &packed, settings)
+                    .expect("the lead should prepare on the RTX PRO 6000");
+
+            assert!(packed.compact_packed_queries && !dense.compact_packed_queries);
+            assert_eq!(packed.partitioning.stage(), dense.partitioning.stage());
+            assert_eq!(packed_grid.shared_memory, dense_grid.shared_memory);
+        }
+    }
+
+    /// A cube's planes split a decode step's keys into up to eight runs.
+    #[test]
+    fn a_decode_step_reaches_eight_planes_along_the_keys() {
+        let settings = CubeShuffleAttentionRoutine::settings(&offering(devices::m2_pro(), 8));
+        let planes: std::collections::BTreeSet<usize> = settings
+            .iter()
+            .map(|s| s.microkernel.planes_along_keys.get())
+            .collect();
+        assert!(planes.contains(&8), "planes along keys {planes:?}");
+    }
+
+    /// The planes widen `e4m3` keys or values into the sum as they read them, at a prompt and at
+    /// a decode step.
+    #[test]
+    fn every_fp8_cache_is_read_at_a_prompt_and_at_a_decode_step() {
+        let hw = offering_fp8();
+        for (key, value) in FP8_CACHES {
+            for queries in [512, 1] {
+                let problem = cached(queries, 4096, key, value).unbounded();
+                assert!(
+                    prepares::<CubeShuffleAttentionRoutine>(&hw, &problem),
+                    "{key:?} keys beside {value:?} values at {queries} queries"
+                );
+            }
+        }
+    }
+
+    /// Its planes shuffle across a plane width the device commits to: lacking every feature, the
+    /// lead's microkernel serves nothing.
+    #[test]
+    fn declines_on_a_featureless_device() {
+        let hw = featureless(devices::h100());
+        let settings = CubeShuffleAttentionRoutineSettings::DEFAULT;
+        let [decode, ..] = problems();
+
+        let declined = CubeShuffleAttentionRoutine::prepare(&hw, &decode, &settings);
+
+        let unserved = Decline::Unserved {
+            why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+        };
+        assert_eq!(declined.err(), Some(unserved));
     }
 }

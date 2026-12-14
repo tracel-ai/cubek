@@ -2,7 +2,7 @@ use crate::base::random;
 use crate::kernels::RandomStrategy;
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::random::Bernoulli;
+use cubek_microkernel::random::{Bernoulli, BernoulliArgsLaunch};
 
 /// `out` filled with `1` at probability `probability` and `0` otherwise, drawn off `seed`.
 ///
@@ -39,12 +39,6 @@ pub(crate) fn random_bernoulli_with_strategy(
     strategy: RandomStrategy,
     seed: u64,
 ) -> Result<(), Decline> {
-    random(
-        client,
-        Bernoulli { probability },
-        out,
-        dtype,
-        strategy,
-        seed,
-    )
+    let args = BernoulliArgsLaunch::new(probability);
+    random::<Bernoulli>(client, args, out, dtype, strategy, seed)
 }

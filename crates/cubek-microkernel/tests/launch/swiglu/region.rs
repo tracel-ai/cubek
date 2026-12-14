@@ -7,7 +7,7 @@ use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::swiglu::cube::{
-    BoundScalar, BoundScalarArgs, CubeRegionSwigluMicrokernel, CubeRegionSwigluNvfp4Microkernel,
+    BoundScalar, BoundScalarArgs, CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
     Nvfp4OutputLayout, Nvfp4OutputLayoutArgs, SwigluBoxBounds,
 };
 use cubek_std::matmul_dimensions::{M, N, S};
@@ -118,7 +118,7 @@ impl RegionSwigluLaunch {
     }
 
     /// Gates `[rows, 2, columns]` and quantizes directly into packed NVFP4 words and block scales
-    /// using [`CubeRegionSwigluNvfp4Microkernel`].
+    /// using [`CubeRegionNvfp4SwigluMicrokernel`].
     ///
     /// # Errors
     ///
@@ -136,7 +136,7 @@ impl RegionSwigluLaunch {
         valid_cols: usize,
     ) -> Result<(), Decline> {
         let (launcher, _, input_width, shared) = self.prepare_launcher(client)?;
-        let microkernel = CubeRegionSwigluNvfp4Microkernel::new(self.element);
+        let microkernel = CubeRegionNvfp4SwigluMicrokernel::new(self.element);
         // SAFETY: `input` is bound through `launcher`, and `out_words`, `out_scales`, and `bound`
         // are sized for `layout` over `[0..valid_rows, 0..valid_cols)`.
         unsafe {
@@ -326,7 +326,7 @@ fn cube_region_swiglu_nvfp4_kernel<E: Float>(
     valid_rows: u32,
     valid_cols: u32,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeRegionSwigluNvfp4Microkernel,
+    #[comptime] microkernel: CubeRegionNvfp4SwigluMicrokernel,
     #[comptime] box_rows: usize,
     #[comptime] box_cols: usize,
     #[comptime] shared: bool,
@@ -375,7 +375,7 @@ fn run_swiglu_nvfp4_staged(
     layout: &Nvfp4OutputLayout,
     out_words: &mut Box<[u32]>,
     out_scales: &mut Box<[u32]>,
-    #[comptime] microkernel: CubeRegionSwigluNvfp4Microkernel,
+    #[comptime] microkernel: CubeRegionNvfp4SwigluMicrokernel,
 ) {
     let mut boxed = read.smem_box();
     boxed.copy_from(read);

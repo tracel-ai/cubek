@@ -12,7 +12,7 @@ pub mod attention;
 pub mod attention_backward;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
-#[cfg(any(feature = "matmul", feature = "attention"))]
+#[cfg(any(feature = "matmul", feature = "rms-norm", feature = "swiglu"))]
 mod lines;
 #[cfg(feature = "matmul")]
 pub mod matmul;
@@ -24,14 +24,16 @@ pub mod random;
 pub mod rms_norm;
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 mod row_batch;
-#[cfg(feature = "attention")]
+#[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 pub mod swiglu;
 #[cfg(any(feature = "pool", feature = "interpolate"))]
 mod window;
 
-#[cfg(any(feature = "matmul", feature = "attention"))]
+#[cfg(any(feature = "matmul", feature = "rms-norm", feature = "swiglu"))]
 pub use lines::Lines;
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 pub use row_batch::RowBatch;
+#[cfg(any(feature = "pool", feature = "interpolate"))]
+pub use window::{Channels, WindowDimension};

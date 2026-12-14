@@ -17,7 +17,7 @@ mod pool;
 mod random;
 #[cfg(feature = "rms-norm")]
 mod rms_norm;
-#[cfg(feature = "attention")]
+#[cfg(feature = "split-keys-merge")]
 mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 mod swiglu;

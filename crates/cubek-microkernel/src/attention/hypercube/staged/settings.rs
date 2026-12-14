@@ -1,0 +1,300 @@
+use crate::attention::CacheLines;
+use crate::attention::cube::CubeStagedAttentionMicrokernelSettings;
+use crate::attention::plane::{
+    PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
+};
+use core::num::NonZeroUsize;
+use cubecl::tile::stage::Pipelining;
+use cubek_std::Hardware;
+use cubek_std::microkernel::StageLayout;
+
+/// The settings of the staged cube every cube of the hypercube runs: its own walk of its run of the
+/// keys is a cube's
+/// ([`CubeStagedAttentionMicrokernel`](crate::attention::cube::CubeStagedAttentionMicrokernel)),
+/// with every knob a cube has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HypercubeStagedAttentionMicrokernelSettings {
+    pub cube: CubeStagedAttentionMicrokernelSettings,
+}
+
+impl HypercubeStagedAttentionMicrokernelSettings {
+    /// The lead: the cube's plane fragments' default, a plane of one head a
+    /// cube, its planes reading the score through their windows, what every device's fragments
+    /// run.
+    pub const DEFAULT: Self = Self {
+        cube: CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings {
+                score: ScoreHolder::Window,
+                ..PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+            },
+            heads: NonZeroUsize::MIN,
+            planes_along_queries: NonZeroUsize::MIN,
+            planes_along_keys: NonZeroUsize::MIN,
+            pipelining: Pipelining::SINGLE,
+            layout: StageLayout::Strided,
+        },
+    };
+
+    /// The hypercube's settings worth trying on `hw`, this lead first. Only the stage layouts and
+    /// query holders its cubes' planes run as named (`laid_as_named`, `held_as_named`).
+    ///
+    /// # Assumptions
+    ///
+    /// - `hw` reports the target device's matrix-instruction capabilities accurately.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
+    ///   `held_as_named` on `hw`.
+    pub fn listed(self, hw: &Hardware) -> Vec<Self> {
+        Self::fragments_listed(self)
+            .into_iter()
+            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .collect()
+    }
+}
+
+impl HypercubeStagedAttentionMicrokernelSettings {
+    /// Its default, then:
+    /// - swizzled fragment boxes `(1, 8)`, `(2, 4)`, and `(2, 8)` over one plane along queries;
+    /// - the `(1, 8)` swizzled box split across two planes along queries;
+    /// - double-buffered swizzled `(1, 4)` boxes over `2×4` and `4×2` heads by query planes;
+    /// - a double-buffered swizzled `(1, 8)` box over four heads and two query planes;
+    /// - single-buffered padded-row `(1, 1)` multi-head boxes over two and four heads;
+    /// - register-held-query eight-head boxes over one, two, and four key fragments in padded rows
+    ///   and swizzled blocks.
+    ///
+    /// Every entry holds one plane along its run of keys and is listed at most once.
+    fn fragments_listed(lead: Self) -> Vec<Self> {
+        let count = |count: usize| NonZeroUsize::new(count).unwrap();
+        let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let swizzled = [(1, 8), (2, 4), (2, 8)].map(|(rows, keys)| Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(rows, keys),
+                layout: StageLayout::SwizzledBlocks,
+                ..cube
+            },
+        });
+        // A prompt of few heads leaves the device short of cubes. Two planes along the queries,
+        // the keys split four ways across cubes, take Qwen3-0.6B's and Qwen3-1.7B's prompt of 512
+        // on an RTX PRO 6000 to 43 µs, from the cube routine's 49 on the same planes and 74 on one.
+        let split = Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                planes_along_queries: count(2),
+                ..swizzled[0].cube
+            },
+        };
+        // A box of two or four heads on the one-by-four box, its stages on two slots the copy
+        // engine fills: the cube routine's widest boxes, which fit beside a cube's partial once
+        // the walk hands their stages on. Qwen3-8B's last 8k prompt chunk on an RTX PRO 6000
+        // (32/8 heads, 512 queries over 8192 keys) takes 326 µs on four cubes a box, from the
+        // cube routine's 406 on a cube a box, which leaves 60 of the device's 188 SMs idle.
+        let (copied_rows, copied_keys) = (1, 4);
+        let copied = [(2, 4), (4, 2)].map(|(heads, planes)| Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(
+                    copied_rows,
+                    copied_keys,
+                ),
+                heads: count(heads),
+                planes_along_queries: count(planes),
+                pipelining: Pipelining::DOUBLE,
+                layout: StageLayout::SwizzledBlocks,
+                ..cube
+            },
+        });
+        // The cube routine's fastest box on a long prompt: one by eight over four heads and two
+        // planes along their queries, two stages in flight.
+        let (wide_rows, wide_keys) = (1, 8);
+        let wide = Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(wide_rows, wide_keys),
+                heads: count(4),
+                planes_along_queries: count(2),
+                pipelining: Pipelining::DOUBLE,
+                layout: StageLayout::SwizzledBlocks,
+                ..cube
+            },
+        };
+        // Small-stage multi-head boxes in padded rows: fit 64 KiB and 32 KiB shared memory at
+        // wide head dims and run on devices without manual MMA.
+        let padded_multi_head =
+            [(1, 1, 2, 1), (1, 1, 4, 1)].map(|(rows, keys, heads, planes)| Self {
+                cube: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(rows, keys),
+                    heads: count(heads),
+                    planes_along_queries: count(planes),
+                    layout: StageLayout::PaddedRows,
+                    ..cube
+                },
+            });
+        // Multi-head boxes holding their query in registers: zero query shared memory so every
+        // head of a GQA group shares one staged KV read within 64 KiB shared memory even at a
+        // head dim of 256.
+        let held_query_rows = 1;
+        let held_query = [
+            (
+                1,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                2,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                8,
+                1,
+                Pipelining::SINGLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                8,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+        ]
+        .map(|(keys, heads, planes, pipelining, values, layout)| Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(held_query_rows, keys)
+                    .querying(QueryHolder::Registers)
+                    .along(values),
+                heads: count(heads),
+                planes_along_queries: count(planes),
+                pipelining,
+                layout,
+                ..cube
+            },
+        });
+        [lead]
+            .into_iter()
+            .chain(swizzled)
+            .chain([split])
+            .chain(copied)
+            .chain([wide])
+            .chain(padded_multi_head)
+            .chain(held_query)
+            .fold(
+                Vec::new(),
+                CubeStagedAttentionMicrokernelSettings::push_unique,
+            )
+    }
+}
+
+/// Its cube's plane, then what of the cube is not a plane of one head: the heads, the planes along
+/// a head's queries and along its keys, the stages in flight and the layout.
+impl core::fmt::Display for HypercubeStagedAttentionMicrokernelSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let cube = &self.cube;
+        write!(
+            f,
+            "{}{}{}{}",
+            cube.plane,
+            cube.plane_layout(),
+            cube.pipelining,
+            cube.layout
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn cmma_only_hardware() -> Hardware {
+        devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    fn manual_mma_hardware() -> Hardware {
+        devices::offering_mma(
+            cmma_only_hardware(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    /// On CMMA-only hardware, `listed` drops swizzled and register-held-query settings while
+    /// retaining the lead and both padded-row multi-head settings.
+    #[test]
+    fn fragment_listed_filters_manual_mma_settings_on_cmma_only_hardware() {
+        let hw = cmma_only_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        let heads: Vec<usize> = listed.iter().map(|s| s.cube.heads.get()).collect();
+        assert_eq!(heads, vec![1, 2, 4]);
+        assert!(listed.iter().all(|s| {
+            s.cube.layout != StageLayout::SwizzledBlocks && s.cube.plane.query == QueryHolder::Stage
+        }));
+    }
+
+    /// On manual-MMA hardware, `listed` includes both padded-row multi-head candidates and all
+    /// four register-held-query eight-head candidates.
+    #[test]
+    fn fragment_listed_includes_all_six_multi_head_candidates_on_manual_mma_hardware() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        let padded_multi_head_count = listed
+            .iter()
+            .filter(|s| {
+                s.cube.layout == StageLayout::PaddedRows
+                    && s.cube.plane.query == QueryHolder::Stage
+                    && matches!(s.cube.heads.get(), 2 | 4)
+            })
+            .count();
+        let held_query_keys: Vec<usize> = listed
+            .iter()
+            .filter_map(|s| {
+                (s.cube.plane.query == QueryHolder::Registers && s.cube.heads.get() == 8)
+                    .then_some(s.cube.plane.seq_kv.get())
+            })
+            .collect();
+        assert_eq!(padded_multi_head_count, 2);
+        assert_eq!(held_query_keys, vec![1, 2, 4, 4]);
+    }
+
+    /// `DEFAULT.listed` yields exclusively unique settings.
+    #[test]
+    fn fragment_listed_contains_only_unique_fragment_settings() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        for (index, settings) in listed.iter().enumerate() {
+            assert!(
+                !listed[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
+    }
+}

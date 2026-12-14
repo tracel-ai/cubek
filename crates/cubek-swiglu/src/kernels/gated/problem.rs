@@ -1,24 +1,78 @@
 //! The problem a gated product solves ([`GatedProductProblem`]).
 
-use crate::kernels::GatedSink;
+use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
 use cubek_matmul::kernels::MatmulRoutineProblem;
+use cubek_microkernel::swiglu::cube::Nvfp4Packing;
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
-/// hold a gate and an up in pairs: the product's problem, stated in its roles, how the half
-/// it writes lies, and whether the sink records `amax`.
+/// hold a gate and an up in pairs: the product's problem, stated in its roles, and what its
+/// epilogue makes of each gate and up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedProductProblem {
     /// The product of the activation and the weight, its `n` one role's columns.
     pub product: MatmulRoutineProblem,
-    /// The alignment of the half's buffer in elements, over its rows and its columns.
-    pub half_alignment: ElemAlignment,
-    /// Bytes the half's view starts past its buffer's own start.
-    pub half_start_bytes: u64,
-    /// What the destination computes while writing `half`.
-    pub sink: GatedSink,
+    /// What the destination computes from each gate and up, and the output it writes.
+    pub epilogue: GatedEpilogue,
+}
+
+/// What a gated product computes from each gate and up of its product, on three independent
+/// axes: the gate's activation, whether it records the output's largest magnitude, and the
+/// output it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatedEpilogue {
+    pub activation: GateActivation,
+    /// Whether it also records the largest magnitude it writes.
+    pub amax: bool,
+    pub output: GatedOutputFormat,
+}
+
+/// The activation the gate goes through before it scales the up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateActivation {
+    /// `silu(gate) = gate / (1 + exp(-gate))`.
+    Silu,
+}
+
+/// How a gated product's output is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatedOutputFormat {
+    /// A float half, in the product's element.
+    Float {
+        /// The alignment of the half's buffer in elements, over its rows and its columns.
+        alignment: ElemAlignment,
+        /// Bytes the half's view starts past its buffer's own start.
+        start_bytes: u64,
+    },
+    /// Quantized in registers under `scheme`, its words and block scales laid in `layout`'s
+    /// order.
+    Quantized {
+        scheme: QuantScheme,
+        layout: GatedQuantizedLayout,
+    },
+}
+
+/// The order a quantized output's words and block scales lie in, as far as it tells two gated
+/// products apart: the strides that place them stay with the call's buffers
+/// ([`Nvfp4LayoutSpec`](crate::kernels::Nvfp4LayoutSpec)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GatedQuantizedLayout {
+    /// Row-major.
+    Rows,
+    /// Row-by-row tile order of `tile_k` columns by `tile_rows` rows.
+    TileOrder { tile_k: usize, tile_rows: usize },
+}
+
+impl GatedOutputFormat {
+    /// The scheme and the layout's order of a quantized output, `None` for a float one.
+    pub(crate) fn as_quantized(&self) -> Option<(&QuantScheme, GatedQuantizedLayout)> {
+        match self {
+            Self::Float { .. } => None,
+            Self::Quantized { scheme, layout } => Some((scheme, *layout)),
+        }
+    }
 }
 
 impl GatedProductProblem {
@@ -31,8 +85,14 @@ impl GatedProductProblem {
 
 impl EstimatedProblem for GatedProductProblem {
     /// The product of every role, each multiply-add two operations, the weight read whole and
-    /// the activation once; and the half written once (or packed NVFP4 words and block scales for
-    /// NVFP4 sinks). The gate|up product is neither written nor read back.
+    /// the activation once; and the output written once: the half, or, quantized under NVFP4,
+    /// its packed words and block scales. The gate|up product is neither written nor read back.
+    ///
+    /// # Guarantees
+    ///
+    /// - Under a scheme no setting serves, the output's write and its quantization are not
+    ///   counted, as nothing here packs that scheme: the work is then a lower bound, the product,
+    ///   the weight and the gating alone.
     fn demand(&self) -> Work {
         let product = &self.product;
         let roles = product.roles.count();
@@ -41,34 +101,43 @@ impl EstimatedProblem for GatedProductProblem {
             product.batches_held.rhs * product.inputs.rhs.bytes(product.k * product.n);
         let elements = product.batches_held.out * product.stated_rows * product.n;
         let extra_weight = (roles - 1) * weight_role;
-        match self.sink.is_nvfp4() {
-            true => nvfp4_demand(
+        match self.epilogue.output {
+            GatedOutputFormat::Float { .. } => Work {
+                compute_ops: roles * one_role.compute_ops + Self::GATING_OPERATIONS * elements,
+                bytes: one_role.bytes.saturating_add(extra_weight),
+            },
+            GatedOutputFormat::Quantized { scheme, .. } => quantized_demand(
+                Nvfp4Packing::try_from_scheme(&scheme),
                 one_role,
                 roles,
                 elements,
                 extra_weight,
                 product.elements.out.size(),
             ),
-            false => Work {
-                compute_ops: roles * one_role.compute_ops + Self::GATING_OPERATIONS * elements,
-                bytes: one_role.bytes.saturating_add(extra_weight),
-            },
         }
     }
 }
 
-fn nvfp4_demand(
+/// The demand of a quantized output, its values and block scales stored as `packing` packs
+/// them; without a packing, neither their bytes nor their quantization.
+fn quantized_demand(
+    packing: Option<Nvfp4Packing>,
     one_role: Work,
     roles: usize,
     elements: usize,
     extra_weight: usize,
     out_elem_bytes: usize,
 ) -> Work {
-    let out_bytes = elements / 2 + elements / 16;
+    let (operations, out_bytes) = match packing {
+        Some(packing) => (
+            GatedProductProblem::NVFP4_GATING_OPERATIONS,
+            packing.stored_bytes_of_value_count(elements),
+        ),
+        None => (GatedProductProblem::GATING_OPERATIONS, 0),
+    };
     let plain_out_bytes = elements * out_elem_bytes;
     Work {
-        compute_ops: roles * one_role.compute_ops
-            + GatedProductProblem::NVFP4_GATING_OPERATIONS * elements,
+        compute_ops: roles * one_role.compute_ops + operations * elements,
         bytes: one_role
             .bytes
             .saturating_sub(plain_out_bytes)
@@ -81,32 +150,82 @@ fn nvfp4_demand(
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::{ColumnRoles, tile_order};
 
-    fn sample_problem(sink: GatedSink) -> GatedProductProblem {
+    /// The output's elements: 16 rows of 64 columns a role.
+    const ELEMENTS: usize = 16 * 64;
+
+    fn sample_problem(output: GatedOutputFormat) -> GatedProductProblem {
         let f16 = ElemType::Float(FloatKind::F16);
         let base = MatmulRoutineProblem::dense(16, 128, 64, f16).in_roles(ColumnRoles::Pairs);
         GatedProductProblem {
             product: base,
-            half_alignment: ElemAlignment::dense_rows(64),
-            half_start_bytes: 0,
-            sink,
+            epilogue: GatedEpilogue {
+                activation: GateActivation::Silu,
+                amax: false,
+                output,
+            },
+        }
+    }
+
+    fn float_output() -> GatedOutputFormat {
+        GatedOutputFormat::Float {
+            alignment: ElemAlignment::dense_rows(64),
+            start_bytes: 0,
+        }
+    }
+
+    fn quantized_output(scheme: QuantScheme) -> GatedOutputFormat {
+        GatedOutputFormat::Quantized {
+            scheme,
+            layout: GatedQuantizedLayout::Rows,
         }
     }
 
     #[test]
     fn nvfp4_demand_reduces_output_bytes_and_adds_quantization_ops() {
-        let float_work = sample_problem(GatedSink::Swiglu).demand();
-        let nvfp4_work = sample_problem(GatedSink::SwigluNvfp4Rows).demand();
+        let float_work = sample_problem(float_output()).demand();
+        let nvfp4_work = sample_problem(quantized_output(QuantScheme::nvfp4())).demand();
         assert!(nvfp4_work.bytes < float_work.bytes);
         assert!(nvfp4_work.compute_ops > float_work.compute_ops);
     }
 
     #[test]
     fn nvfp4_demand_does_not_underflow_on_zero_output_batches() {
-        let mut zero_batches = sample_problem(GatedSink::SwigluNvfp4Rows);
+        let mut zero_batches = sample_problem(quantized_output(QuantScheme::nvfp4()));
         zero_batches.product.batches_held.out = 0;
         let work = zero_batches.demand();
         assert!(work.bytes > 0);
+    }
+
+    /// Against the half's, an NVFP4 output writes half a byte a value and a byte a block of
+    /// sixteen in place of the half's two bytes a value, and quantizes each value in three more
+    /// operations.
+    #[test]
+    fn the_nvfp4_demand_writes_half_a_byte_a_value_and_a_byte_a_block() {
+        let float_work = sample_problem(float_output()).demand();
+        let nvfp4_work = sample_problem(quantized_output(QuantScheme::nvfp4())).demand();
+        assert_eq!(
+            nvfp4_work,
+            Work {
+                compute_ops: float_work.compute_ops + 3 * ELEMENTS,
+                bytes: float_work.bytes - 2 * ELEMENTS + ELEMENTS / 2 + ELEMENTS / 16,
+            }
+        );
+    }
+
+    /// Under a scheme no setting serves, the demand counts the product, the weight and the
+    /// gating, and neither the output's write nor its quantization.
+    #[test]
+    fn an_unserved_scheme_counts_neither_its_write_nor_its_quantization() {
+        let float_work = sample_problem(float_output()).demand();
+        let unserved = sample_problem(quantized_output(tile_order::nvfp4_row_scheme())).demand();
+        assert_eq!(
+            unserved,
+            Work {
+                compute_ops: float_work.compute_ops,
+                bytes: float_work.bytes - 2 * ELEMENTS,
+            }
+        );
     }
 }

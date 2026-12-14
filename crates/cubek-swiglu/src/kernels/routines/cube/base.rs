@@ -1,4 +1,5 @@
 use super::kernel::cube_swiglu_kernel;
+use crate::kernels::SwigluPartitioning;
 use crate::kernels::{
     SwigluBinding, SwigluBlueprint, SwigluRoutine, SwigluRoutineProblem, SwigluTensors,
 };
@@ -9,7 +10,7 @@ use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_microkernel::row_store::OwnerMemory;
 use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
-use cubek_microkernel::swiglu::{H, R, SwigluOperand, SwigluPartitioning};
+use cubek_microkernel::swiglu::{H, R, SwigluOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -75,7 +76,7 @@ impl CubeSwigluRoutineSettings {
         self.groups
             .get()
             .max(Self::groups_to_fit(hw, problem))
-            .min((hardware.max_units_per_cube as usize / microkernel.units).max(1))
+            .min((hardware.max_units_per_cube as usize / microkernel.units()).max(1))
             .min(staged)
     }
 
@@ -137,9 +138,10 @@ impl Routine for CubeSwigluRoutine {
         estimate: &mut KernelEstimate,
     ) {
         estimate.staging = Some(problem.cube_staging(&blueprint.partitioning.cube_box()));
+        let item = problem.work_item_at_width(blueprint.width);
         blueprint
             .microkernel
-            .estimate(&problem.work_item(), &(), grid.planes(), estimate);
+            .estimate(&item, &(), grid.planes(), estimate);
     }
 
     /// A group is launched as the cube's `x`, its units the group's, and the groups along `y`: the
@@ -149,17 +151,15 @@ impl Routine for CubeSwigluRoutine {
         problem: &SwigluRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let microkernel = CubeSwigluMicrokernel::best(
-            hw,
-            &problem.work_item(),
-            &settings.microkernel_for(hw, problem),
-        )?;
+        let item = problem.work_item_at_width(problem.widest_width(hw));
+        let microkernel =
+            CubeSwigluMicrokernel::best(hw, &item, &settings.microkernel_for(hw, problem))?;
         let store = problem.store;
         store.runs_on(hw)?;
         let staged = store.owners_staged(
             hw,
             OwnerMemory {
-                staged: microkernel.run(),
+                staged_elements: microkernel.run(),
                 element: problem.element,
                 scratch_bytes: 0,
             },
@@ -176,14 +176,13 @@ impl Routine for CubeSwigluRoutine {
             store,
         );
         let cube = CubeResources {
-            plane_width: microkernel.units as u32,
+            plane_width: microkernel.units() as u32,
             shared_memory: store.stage_bytes(groups * microkernel.run(), problem.element),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization)
-            .planned_at(microkernel.width)?;
+        let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
         Ok((blueprint, grid))
     }
 }
@@ -248,43 +247,33 @@ mod tests {
         }
     }
 
-    /// A run is the longest that divides the half within the group's lines, so no tile overhangs
-    /// it, and a group takes no more units than its run has lines: a short half's run is the half,
-    /// a prime half binds one element wide, so its lines are its elements, and a half whose lines
-    /// have no divisor that fills the group is one run, its units taking more lines.
+    /// A half binds at the widest width that divides it: a prime half one element wide, and a
+    /// half of a prime number of pairs two wide.
     #[test]
-    fn a_run_divides_its_row() {
+    fn a_half_binds_at_the_widest_width_dividing_it() {
         let hw = devices::strix_halo();
-        let microkernel = |dim: usize, element| {
-            let problem = SwigluRoutineProblem::dense(1, dim, element);
+        let width = |dim: usize| {
+            let problem = SwigluRoutineProblem::dense(1, dim, F32);
             let (blueprint, _) =
                 CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
                     .expect("the floor prepares");
-            let microkernel = blueprint.microkernel;
-            (microkernel.run_lines, microkernel.units, blueprint.width)
+            blueprint.width
         };
-        assert_eq!(microkernel(8192, F16), (1024, 256, 8));
-        assert_eq!(microkernel(128, F16), (16, 16, 8));
-        assert_eq!(microkernel(2816, F16), (352, 256, 8));
-        assert_eq!(microkernel(111, F32), (111, 64, 1));
-        assert_eq!(microkernel(1031 * 2, F32), (1031, 256, 2));
-        assert_eq!(microkernel(5003, F32), (5003, 256, 1));
+        assert_eq!(width(111), 1);
+        assert_eq!(width(1031 * 2), 2);
     }
 
-    /// A row longer than a group unrolls is walked in a loop: one run, every unit more lines than
-    /// it unrolls, rather than runs of a line in cubes of a unit.
+    /// A half of no elements is split into no runs, so every setting declines it as a grid of no
+    /// cubes rather than panicking: its microkernel plans it as one line.
     #[test]
-    fn a_long_prime_row_is_one_run_walked_in_a_loop() {
-        let hw = devices::strix_halo();
-        let problem = SwigluRoutineProblem::dense(1, 5003, F32);
-        let (blueprint, _) =
-            CubeSwigluRoutine::prepare(&hw, &problem, &CubeSwigluRoutineSettings::DEFAULT)
-                .expect("the floor prepares");
-        assert!(
-            !blueprint.microkernel.unrolled(),
-            "{:?}",
-            blueprint.microkernel
-        );
+    fn a_row_of_no_elements_launches_no_cubes() {
+        for hw in [devices::strix_halo(), devices::cpu_12()] {
+            let problem = SwigluRoutineProblem::dense(1, 0, F16);
+            for settings in CubeSwigluRoutine::settings(&hw) {
+                let declined = CubeSwigluRoutine::prepare(&hw, &problem, &settings).err();
+                assert_eq!(declined, Some(Decline::NoCubes), "{settings}");
+            }
+        }
     }
 
     /// Rows past the cubes a grid's `x` spawns ride more groups a cube, whatever the setting
@@ -353,15 +342,15 @@ mod tests {
         assert_eq!(blueprint.width, 4);
     }
 
-    /// Under a packed store a run is whole words of block scales, and a cube holds no more groups
-    /// than its stage fits in the device's budget: a decode step's row stages in runs, and a
-    /// prompt's rows take fewer groups a cube than the setting targets.
+    /// Under a packed store a cube holds no more groups than its stage fits in the device's
+    /// budget: a decode step's row stages in runs, and a prompt's rows take fewer groups a cube
+    /// than the setting targets.
     #[test]
-    fn a_packed_store_runs_whole_words_of_scales_within_its_stage() {
+    fn a_packed_store_takes_the_groups_its_stage_fits() {
         use cubek_microkernel::row_store::RowStore;
         let store = RowStore::Packed {
-            block: 32,
-            scales_per_word: 4,
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
         };
         let hw = devices::rdna_range();
         for settings in CubeSwigluRoutine::settings(&hw) {
@@ -371,10 +360,6 @@ mod tests {
             ] {
                 let (blueprint, grid) = CubeSwigluRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
-                assert!(
-                    store.holds_cube_run(blueprint.microkernel.run(), problem.dim),
-                    "{settings}"
-                );
                 let stage =
                     grid.planes().count * blueprint.microkernel.run() * problem.element.size();
                 assert!(
@@ -383,6 +368,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A packed store's encoding meets through plane instructions, so on a device without them the
+    /// gate declines it, though it runs a plain store there.
+    #[test]
+    fn an_encoding_store_needs_plane_instructions() {
+        use cubek_microkernel::row_store::RowStore;
+        let store = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let problem = SwigluRoutineProblem::dense(1, 8192, F32).stored(store);
+        let declined = CubeSwigluRoutine::prepare(
+            &devices::wgpu_no_subgroups(),
+            &problem,
+            &CubeSwigluRoutineSettings::DEFAULT,
+        )
+        .err();
+        assert_eq!(declined, Some(Decline::PlanesUnavailable));
     }
 
     /// A decode step's `d_ff`, a prompt's rows, a prime half that binds one element at a time, a

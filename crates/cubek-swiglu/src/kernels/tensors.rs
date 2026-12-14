@@ -41,14 +41,14 @@ pub const SWIGLU_OUTPUT_UNREAD: Decline = Decline::Unserved {
 /// otherwise, and bound as `[r, h, d]`: the gate at `h = 0` and the up at `h = 1`, a half `d`
 /// elements apart. The up half is a stride of the one binding, never a view
 /// starting inside the buffer, which a runtime binds only at its own offset alignment. So the
-/// input binds at the one width a dense run of `d` does ([`SwigluWorkItem::width`]), which is the
+/// input binds at the one width a dense run of `d` does ([`SwigluWorkItem::lane_count`]), which is the
 /// width a tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`SwigluOutputBuffer`] the launch allocates, dense in the input's shape
 /// at half its width, or a [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the
 /// launch encodes the gated rows into or writes them into the tiles of.
 ///
-/// [`SwigluWorkItem::width`]: cubek_microkernel::swiglu::SwigluWorkItem::width
+/// [`SwigluWorkItem::lane_count`]: cubek_microkernel::swiglu::SwigluWorkItem::lane_count
 #[derive(Clone)]
 pub struct SwigluTensors<Out = SwigluOutputBuffer> {
     client: Client,
@@ -279,7 +279,7 @@ impl<Out> SwigluTensors<Out> {
         // The grid's launcher, settled over the extents on its first launch and cloned after.
         let launcher = grid.launcher(self.client(), || {
             (
-                partitioning.kernel(),
+                partitioning.to_kernel(),
                 partitioning.as_tile().space().clone(),
             )
         })?;
@@ -295,7 +295,7 @@ impl<Out> SwigluTensors<Out> {
 }
 
 impl<Out> SwigluBinding<Out> {
-    /// The same binding, its output turned into `T` — what a destination's launch takes.
+    /// The same binding, its output turned into `T`: what a destination's launch takes.
     pub fn map_out<T>(self, f: impl FnOnce(Out) -> T) -> SwigluBinding<T> {
         SwigluBinding {
             launcher: self.launcher,

@@ -32,6 +32,22 @@ fn problem_named(name: &str) -> ConvProblem {
     ConvProblem::from(&conv2d_named(name))
 }
 
+/// On a device lacking every feature it reads (planes, stores reaching other cubes, atomics), every
+/// setting it lists on the device that has them prepares or declines as unsupported.
+#[test]
+fn every_setting_prepares_or_declines_lacking_every_feature() {
+    let lacking = devices::lacking_every_feature(nvidia());
+    let problem = ConvProblem::from(&dense());
+    for settings in CubeStagedConvRoutine::settings(&nvidia()) {
+        let problem = flattened(&problem, &settings);
+        let prepared = CubeStagedConvRoutine::prepare(&lacking, &problem, &settings);
+        assert!(
+            matches!(prepared, Ok(_) | Err(Decline::Unserved { .. })),
+            "{settings}: {prepared:?}"
+        );
+    }
+}
+
 /// A few channels make a step of taps beside the channels, which both instructions serve.
 #[test]
 fn a_step_of_taps_is_served_by_either_instruction() {
@@ -278,6 +294,27 @@ fn some_setting_serves_each_problem() {
     }
 }
 
+/// A forward contracts the input channels, and a flattened weight backward its flattened batch and
+/// positions: the walk contracts its planes' `K`, laid over the roles.
+#[test]
+fn a_blueprint_names_the_contracted_dimension_of_its_roles() {
+    let settings = settings::F2X2_P2X2_T16;
+    let contracted = |problem: ConvProblem, settings: CubeStagedConvSettings| {
+        let problem = flattened(&problem, &settings);
+        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
+            .expect("the setting prepares")
+            .0
+            .walk
+            .contracted()
+    };
+    let weight = ConvProblem::from(&Conv2dProblem {
+        operation: ConvolutionOperation::BackwardWeight,
+        ..dense()
+    });
+    assert_eq!(contracted(ConvProblem::from(&dense()), settings), CI);
+    assert_eq!(contracted(weight, settings.flattened()), P);
+}
+
 /// A device with no plane instruction lists no cube staged setting.
 #[test]
 fn a_device_with_no_plane_instruction_lists_no_cube_staged_setting() {
@@ -414,24 +451,4 @@ fn a_plane_group_setting_is_declined() {
         CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
         Some(ConvDecline::WgmmaUnserved.into())
     );
-}
-
-/// A forward contracts the input channels, and a flattened weight backward its flattened batch and
-/// positions.
-#[test]
-fn a_blueprint_names_the_contracted_dimension_of_its_roles() {
-    let settings = settings::F2X2_P2X2_T16;
-    let contracted = |problem: ConvProblem, settings: CubeStagedConvSettings| {
-        let problem = flattened(&problem, &settings);
-        CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings)
-            .expect("the setting prepares")
-            .0
-            .contracted
-    };
-    let weight = ConvProblem::from(&Conv2dProblem {
-        operation: ConvolutionOperation::BackwardWeight,
-        ..dense()
-    });
-    assert_eq!(contracted(ConvProblem::from(&dense()), settings), CI);
-    assert_eq!(contracted(weight, settings.flattened()), P);
 }

@@ -159,7 +159,7 @@ mod tests {
 
     prepares_more_row_axes_than_the_grid_holds!(CubeStagedReduceRoutine);
     declines_lacking_every_feature!(CubeStagedReduceRoutine);
-    names_its_setting!(CubeStagedReduceRoutine, "planes=4 lane_slots=32");
+    names_its_setting!(CubeStagedReduceRoutine, "planes=4");
     estimates_its_microkernel!(CubeStagedReduceRoutine, ReduceRoutineProblem::work_item);
 
     #[test]

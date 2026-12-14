@@ -1,224 +1,186 @@
-//! A routine of the attention family at one of its settings ([`AttentionRoutineCandidate`]), as a
-//! caller that measures the routines lists, launches and identifies it.
+//! One attention kernel at one setting, as a caller that measures the kernels races it
+//! ([`AttentionCandidate`]).
 
 use crate::kernels::{
-    AttentionBlueprint, AttentionKey, AttentionRoutine, AttentionRoutinePrepared,
-    AttentionRoutineProblem, AttentionTuneInputs, PartialAttentionRoutine, SplitKeysAttention,
+    AttentionEstimate, AttentionExecutor, AttentionKernel, AttentionKey, AttentionLaunchPreparer,
+    AttentionPrepared, AttentionRace, AttentionRoutineSettings, AttentionTensors,
+    AttentionWorkspaceBytes,
 };
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{EstimatedProblem, PreparedLaunches, Routine};
 use std::sync::Arc;
 
-/// A routine of the attention family at one of its settings, prepared for the device it was listed
-/// for: what a caller that measures the routines races, each problem prepared once by every clone.
-/// A partial routine's candidate launches it merged by a second launch
-/// ([`launch_split_keys`](Self::launch_split_keys)).
+/// One attention kernel at one setting, prepared for the device it was listed for: what a caller
+/// that measures the kernels races, keyed by [`AttentionKey`], each problem prepared once by every
+/// clone.
+///
+/// # Assumptions
+///
+/// The device it was listed for is the tensors' device.
+///
+/// # Guarantees
+///
+/// - [`prepare`](Self::prepare) and [`estimate`](Self::estimate) read nothing off the device, and
+///   answer the same for the same key.
+/// - [`launch`](Self::launch) allocates nothing, and launched again on the same tensors writes the
+///   same output and leaves the workspace's counters at zero.
+/// - A launch whose workspace is absent or too small declines it as unsupported while preparing,
+///   before anything is launched.
+/// - [`prepare`](Self::prepare), [`estimate`](Self::estimate) and
+///   [`workspace_bytes`](Self::workspace_bytes) answer `None` where the kernel does not serve the
+///   problem, and a broken preparation as an error: a caller racing candidates skips the first and
+///   reports the second.
 #[derive(Debug, Clone)]
-pub struct AttentionRoutineCandidate<R: Routine> {
-    routine: R,
-    settings: R::Settings,
+pub struct AttentionCandidate {
     hw: Hardware,
-    /// The launches this candidate prepared, shared by its clones: they launch the same routine
-    /// at the same setting on the same device.
-    prepared: Arc<PreparedLaunches<R>>,
+    settings: AttentionRoutineSettings,
+    preparer: Arc<AttentionLaunchPreparer>,
 }
 
-impl<R: Routine + Copy> AttentionRoutineCandidate<R> {
-    /// Every setting `routine` lists on `hw`, as candidates, its default first.
-    pub fn list(routine: R, hw: &Hardware) -> Vec<Self> {
-        R::settings(hw)
-            .into_iter()
-            .map(|settings| Self {
-                routine,
-                settings,
-                hw: hw.clone(),
-                prepared: Arc::default(),
-            })
-            .collect()
+impl AttentionCandidate {
+    /// Every kernel at every setting it lists on `hw`, each kernel's lead first.
+    pub fn list(hw: &Hardware) -> Vec<Self> {
+        AttentionExecutor::candidates(hw, &AttentionKernel::ALL)
     }
 
-    /// The routine this candidate launches.
-    pub fn routine(&self) -> R {
-        self.routine
+    /// The kernels `race` measures at every setting each lists on `hw`, each kernel's lead first.
+    pub fn list_for(hw: &Hardware, race: AttentionRace) -> Vec<Self> {
+        AttentionExecutor::candidates(hw, race.kernels())
     }
-}
 
-impl<R: Routine> AttentionRoutineCandidate<R> {
-    /// The setting this candidate launches its routine at, which names it.
-    pub fn settings(&self) -> &R::Settings {
+    /// The setting this candidate launches its kernel at, which names it.
+    pub fn settings(&self) -> &AttentionRoutineSettings {
         &self.settings
     }
-}
 
-impl<R, M: AttentionMicrokernel, SM> AttentionRoutineCandidate<R>
-where
-    R: AttentionRoutine<M, SM> + Routine<Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>,
-{
-    /// The attention `inputs` state, written into their output by this candidate's routine at its
-    /// setting on the device the candidate was listed for, each problem prepared once
-    /// ([`PreparedLaunches`]), or why it did not run.
-    pub fn launch(&self, inputs: AttentionTuneInputs) -> Result<(), String> {
-        let tensors = inputs.tensors;
-        self.prepared
-            .prepare(&self.hw, &tensors.problem(), &self.settings)
-            .and_then(|(blueprint, grid)| self.routine.dispatch(&tensors, blueprint, grid))
-            .map_err(|why| self.declines(why))
-    }
-}
-
-impl<R, M: AttentionMicrokernel, SM> AttentionRoutineCandidate<R>
-where
-    R: PartialAttentionRoutine<M, SM>
-        + Routine<Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
-        + Copy,
-{
-    /// Both launches' estimates for the problem `key` describes: the partial routine's, then the
-    /// split-keys merge's ([`PlaneSplitKeysMergeRoutine::estimate`]). `None` where either launch
-    /// declines the problem on the device the candidate was listed for.
-    pub fn estimates_split_keys(&self, key: &AttentionKey) -> Option<[KernelEstimate; 2]> {
-        let problem = AttentionRoutineProblem::try_from(key).ok()?;
-        let (blueprint, grid) = self
-            .prepared
-            .prepare(&self.hw, &problem, &self.settings)
-            .ok()?;
-        let split = SplitKeysAttention {
-            partial: self.routine,
+    /// The launches this candidate prepares for the problem `key` describes: `None` where they do
+    /// not serve it.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline::Broken`] met while preparing.
+    pub fn prepare(&self, key: &AttentionKey) -> Result<Option<AttentionPrepared>, Decline> {
+        let Some((_, prepared)) =
+            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
+        else {
+            return Ok(None);
         };
-        split
-            .estimates_prepared(&self.hw, &problem, &blueprint, &grid)
-            .ok()
+        Ok(Some(prepared))
     }
 
-    /// The attention `inputs` state, written into their output by this candidate's partial
-    /// routine at its setting, then the split-keys merge ([`SplitKeysAttention`]), on the device
-    /// the candidate was listed for, the partial routine's launch prepared once a problem
-    /// ([`PreparedLaunches`]), or why it did not run.
-    pub fn launch_split_keys(&self, inputs: AttentionTuneInputs) -> Result<(), String> {
-        let tensors = inputs.tensors;
-        let problem = tensors.problem();
-        let split = SplitKeysAttention {
-            partial: self.routine,
+    /// What the launches this candidate prepares for the problem `key` describes are estimated to
+    /// cost: `None` where they do not serve it.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline::Broken`] met while preparing.
+    pub fn estimate(&self, key: &AttentionKey) -> Result<Option<AttentionEstimate>, Decline> {
+        let Some((problem, prepared)) =
+            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
+        else {
+            return Ok(None);
         };
-        let (blueprint, grid) = self
-            .prepared
-            .prepare(&self.hw, &problem, &self.settings)
-            .map_err(|why| self.declines(why))?;
-        let merge = split
-            .merge(&self.hw, &problem, &blueprint)
-            .map_err(|why| self.declines(why))?;
-        split
-            .dispatch(&tensors, blueprint, grid, merge)
-            .map_err(|why| self.declines(why))
+        Ok(Some(AttentionExecutor::estimated(&problem, &prepared)))
+    }
+
+    /// The workspace this candidate's launches keep on `tensors`, as prepared on a workspace of
+    /// any size: what a caller racing candidates covers. `None` where they do not serve them.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline::Broken`] met while preparing.
+    pub fn workspace_bytes(
+        &self,
+        tensors: &AttentionTensors,
+    ) -> Result<Option<AttentionWorkspaceBytes>, Decline> {
+        AttentionExecutor::candidate_workspace_bytes(
+            &self.hw,
+            &self.settings,
+            &self.preparer,
+            tensors,
+        )
+    }
+
+    /// The attention `tensors` state, written into their output by this candidate's launches.
+    ///
+    /// # Errors
+    ///
+    /// Why the launches do not serve the tensors, or a [`Decline::Broken`] met launching them.
+    pub fn launch(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
+        AttentionExecutor::launch_candidate(&self.hw, &self.settings, &self.preparer, tensors)
     }
 }
 
-impl<R, M: AttentionMicrokernel, SM> AttentionRoutineCandidate<R>
-where
-    R: Routine<
-            Problem = AttentionRoutineProblem,
-            Microkernel = M,
-            Blueprint = AttentionBlueprint<M, SM>,
-        >,
-{
-    /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for.
-    pub fn prepared(&self, key: &AttentionKey) -> Option<AttentionRoutinePrepared<M, SM>> {
-        let problem = AttentionRoutineProblem::try_from(key).ok()?;
-        self.prepared
-            .prepare(&self.hw, &problem, &self.settings)
-            .ok()
-            .map(|(blueprint, grid)| AttentionRoutinePrepared::new(blueprint, grid))
-    }
-
-    /// The estimate of the launch this candidate prepares for the problem `key` describes, its
-    /// demand the problem's, or `None` where the routine declines it on the device it was listed
-    /// for.
-    pub fn estimate(&self, key: &AttentionKey) -> Option<KernelEstimate> {
-        let problem = AttentionRoutineProblem::try_from(key).ok()?;
-        let (blueprint, grid) = self
-            .prepared
-            .prepare(&self.hw, &problem, &self.settings)
-            .ok()?;
-        let mut estimate = KernelEstimate::from(&grid);
-        R::estimate(&problem, &blueprint, &grid, &mut estimate);
-        estimate.demand = Some(problem.demand());
-        Some(estimate)
-    }
-}
-
-impl<R, M: AttentionMicrokernel, SM> AttentionRoutineCandidate<R>
-where
-    R: Routine<
-            Problem = AttentionRoutineProblem,
-            Microkernel = M,
-            Blueprint = AttentionBlueprint<M, SM>,
-        >,
-{
-    /// What a launch reports where the routine declines its problem.
-    fn declines(&self, why: Decline) -> String {
-        let settings = &self.settings;
-        format!("{settings} does not serve this problem: {why:?}")
+impl AttentionCandidate {
+    /// `settings` listed for `hw`, preparing nothing yet.
+    pub(crate) fn new(hw: &Hardware, settings: AttentionRoutineSettings) -> Self {
+        Self {
+            hw: hw.clone(),
+            settings,
+            preparer: Arc::default(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::CubeStagedAttentionRoutine;
-    use crate::kernels::UnitAttentionRoutine;
-    use crate::kernels::{AttentionKeyElements, AttentionVisibility, QueryPlacement, ScoreScale};
-    use cubecl::features::MmaConfig;
+    use crate::kernels::test_support::{offering, qwen_key};
+    use crate::kernels::{
+        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
+        CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
+    };
     use cubecl::ir::{ElemType, FloatKind};
-
     use cubek_std::devices;
+    use cubek_std::routine::{EstimatedProblem, Routine};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-
-    /// `hw` offering the square `16×16×16` instruction for `f16` and for `f32`, summed in `f32`.
-    fn offering(hw: Hardware) -> Hardware {
-        let square = |element| MmaConfig {
-            a_type: element,
-            b_type: element,
-            cd_type: F32,
-            m: 16,
-            n: 16,
-            k: 16,
-        };
-        devices::offering_cmma(hw, [square(F16), square(F32)])
-    }
 
     /// A causal `f16` prompt of `seq` positions, `heads` query heads over `kv_heads` key heads of
-    /// dim 128, one batch.
+    /// dim 128, one batch, with a workspace.
     fn key(heads: usize, kv_heads: usize, seq: usize) -> AttentionKey {
+        let visibility = AttentionVisibility::Causal {
+            queries: QueryPlacement::Last,
+        };
         AttentionKey::new(
             AttentionKeyElements::one(F16),
             heads,
             kv_heads,
             128,
+            128,
             seq,
             seq,
             1,
-            AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
-            },
-            ScoreScale::standard(128),
+            visibility,
+            ScoreScale::Standard,
             None,
             false,
-            false,
+            QueryLayout::Dense {
+                dimension: QueryDimension::new(seq, visibility),
+            },
+            true,
         )
     }
 
+    /// The decode step of [`key`]'s attention: one query over `keys`, with a workspace.
+    fn decode(keys: usize) -> AttentionKey {
+        AttentionKey {
+            has_workspace: true,
+            ..qwen_key(1, keys)
+        }
+    }
+
     #[test]
-    fn a_candidate_per_setting_the_default_first() {
+    fn a_candidate_per_setting_the_lead_first() {
         let hw = devices::m2_pro();
-        let listed: Vec<_> = AttentionRoutineCandidate::list(CubeStagedAttentionRoutine, &hw)
-            .iter()
-            .map(|candidate| *candidate.settings())
+        let listed: Vec<_> = AttentionCandidate::list(&hw)
+            .into_iter()
+            .filter_map(|candidate| match *candidate.settings() {
+                AttentionRoutineSettings::CubeStaged(settings) => Some(settings),
+                _ => None,
+            })
             .collect();
+
         assert_eq!(listed, CubeStagedAttentionRoutine::settings(&hw));
     }
 
@@ -227,112 +189,140 @@ mod tests {
     #[test]
     fn an_uneven_group_prepares_no_launch() {
         let uneven = key(6, 4, 2048);
-        for candidate in AttentionRoutineCandidate::list(UnitAttentionRoutine, &devices::m2_pro()) {
+        for candidate in AttentionCandidate::list(&devices::m2_pro()) {
             let settings = candidate.settings();
-            assert!(candidate.prepared(&uneven).is_none(), "{settings}");
+            assert_eq!(candidate.prepare(&uneven), Ok(None), "{settings}");
         }
     }
 
-    /// A key states the problem dense tensors of its bucket's shape do, so a candidate is placed
-    /// and identified by the launch those tensors prepare.
+    /// A partial shuffle's estimate holds its merge, which reads the slots once, and its partial
+    /// launch reads one stream fewer than the shuffle that merges on the last arrival.
     #[test]
-    fn a_key_states_the_problem_its_dense_tensors_do() {
-        let keyed = AttentionRoutineProblem::try_from(&key(32, 8, 2048)).expect("an even group");
-        let extents = (keyed.seq_q, keyed.seq_kv);
-        let dense = AttentionRoutineProblem {
-            visibility: AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
-            },
-            ..AttentionRoutineProblem::dense((1, 32, 8), extents, (128, 128), F16)
-        };
-        assert_eq!(keyed, dense);
-    }
-
-    /// On devices a dev machine cannot show: the unit routine, the family's floor, prepares
-    /// everywhere, and the staged cube's lead prepares where the device offers its instruction.
-    #[test]
-    fn every_device_keeps_the_floor() {
-        let key = key(32, 8, 2048);
-        for hw in [
-            offering(devices::rdna_range()),
-            offering(devices::cdna_wave64()),
-            offering(devices::h100()),
-            devices::wgpu_no_subgroups(),
-            devices::cpu_12(),
-        ] {
-            for unit in AttentionRoutineCandidate::list(UnitAttentionRoutine, &hw) {
-                assert!(unit.prepared(&key).is_some(), "{}", unit.settings());
-            }
-        }
-        let h100 = offering(devices::h100());
-        let lead =
-            AttentionRoutineCandidate::list(CubeStagedAttentionRoutine, &h100).swap_remove(0);
-        assert!(lead.prepared(&key).is_some());
-    }
-
-    #[test]
-    fn estimates_split_keys_returns_partial_and_merge_without_double_counting_reads() {
-        use crate::kernels::{
-            HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
-        };
-        let hw = offering(devices::h100());
-        let partial =
-            AttentionRoutineCandidate::list(HypercubeShufflePartialAttentionRoutine::new(), &hw)
-                .swap_remove(0);
-        let arrival = AttentionRoutineCandidate::list(
-            HypercubeLastArrivalShuffleAttentionRoutine::new(),
-            &hw,
-        )
-        .swap_remove(0);
-        let decode = key(32, 8, 512);
-        let problem = AttentionRoutineProblem::try_from(&decode).expect("even group");
-
-        let [partial_est, merge_est] = partial
-            .estimates_split_keys(&decode)
-            .expect("h100 supports hypercube shuffle partial");
-        let (arrival_bp, arrival_grid) =
-            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &problem, arrival.settings())
-                .expect("h100 supports hypercube last arrival");
-        let mut arrival_est = KernelEstimate::from(&arrival_grid);
-        HypercubeLastArrivalShuffleAttentionRoutine::estimate(
-            &problem,
-            &arrival_bp,
-            &arrival_grid,
-            &mut arrival_est,
+    fn a_split_estimate_counts_its_merge_apart() {
+        let hw = offering(devices::h100(), 16);
+        let lead = |kernel| AttentionExecutor::candidates(&hw, &[kernel]).swap_remove(0);
+        let (partial, arrival) = (
+            lead(AttentionKernel::HypercubeShufflePartial),
+            lead(AttentionKernel::HypercubeLastArrivalShuffle),
         );
 
-        let partial_reads = partial_est
-            .staging
-            .expect("partial has staging")
-            .reads
-            .len();
-        let arrival_reads = arrival_est
-            .staging
-            .expect("last-arrival has staging")
-            .reads
-            .len();
-        assert_eq!(arrival_reads, partial_reads + 1);
-        assert_eq!(merge_est.staging.expect("merge has staging").reads.len(), 1);
+        let split = partial
+            .estimate(&decode(512))
+            .expect("nothing should be broken")
+            .expect("the h100 should serve the shuffle partial");
+        let merged = arrival
+            .estimate(&decode(512))
+            .expect("nothing should be broken")
+            .expect("the h100 should serve the last-arrival shuffle");
+
+        let reads = |estimate: &AttentionEstimate| {
+            let staging = estimate.attention.staging.as_ref();
+            staging.expect("a staged launch").reads.len()
+        };
+        assert_eq!(reads(&merged), reads(&split) + 1);
+        assert!(merged.merge.is_none());
+        let merge = split.merge.expect("a partial launch should be merged");
+        assert_eq!(merge.staging.expect("a staged merge").reads.len(), 1);
     }
 
+    /// A partial shuffle serves no device lacking its plane shuffle: listed for another device, its
+    /// estimate is none.
     #[test]
-    fn estimates_split_keys_returns_none_for_uneven_group() {
-        let hw = offering(devices::h100());
-        let candidate = AttentionRoutineCandidate::list(
-            crate::kernels::HypercubeShufflePartialAttentionRoutine::new(),
-            &hw,
-        )
-        .swap_remove(0);
-        assert!(candidate.estimates_split_keys(&key(6, 4, 512)).is_none());
+    fn a_split_estimate_is_none_where_it_does_not_serve() {
+        let h100 = offering(devices::h100(), 16);
+        let lead =
+            AttentionExecutor::candidates(&h100, &[AttentionKernel::HypercubeShufflePartial])
+                .swap_remove(0);
+        let unlisted = AttentionCandidate::new(&devices::wgpu_no_subgroups(), *lead.settings());
+
+        let estimate = unlisted.estimate(&decode(512));
+
+        assert_eq!(estimate.map(|estimate| estimate.is_none()), Ok(true));
     }
 
+    /// A preparation its launches decline as unsupported, a partial launch on no workspace, is no
+    /// candidate for the key, and the race goes on.
     #[test]
-    fn estimates_split_keys_returns_none_when_routine_declines() {
-        let candidate = AttentionRoutineCandidate::list(
-            crate::kernels::HypercubeShufflePartialAttentionRoutine::new(),
-            &devices::wgpu_no_subgroups(),
-        )
-        .swap_remove(0);
-        assert!(candidate.estimates_split_keys(&key(32, 8, 512)).is_none());
+    fn an_unsupported_preparation_is_none() {
+        let hw = offering(devices::h100(), 16);
+        let partial =
+            AttentionExecutor::candidates(&hw, &[AttentionKernel::HypercubeShufflePartial])
+                .swap_remove(0);
+
+        let prepared = partial.prepare(&qwen_key(1, 512));
+
+        assert_eq!(prepared, Ok(None));
+    }
+
+    /// Every candidate's estimate on a prompt and on a decode step: each owner down the walk set
+    /// its own part, and the cubes perform at least what the problem asks.
+    #[test]
+    fn every_estimate_performs_its_problem_whole() {
+        let hw = offering(devices::m2_pro(), 8);
+        for candidate in AttentionCandidate::list(&hw) {
+            for key in [key(32, 8, 512), decode(4096)] {
+                let settings = candidate.settings();
+                let Some(estimate) = candidate.estimate(&key).expect("nothing should be broken")
+                else {
+                    continue;
+                };
+                let attention = estimate.attention;
+                assert!(attention.work.is_some(), "{settings}: no work");
+                let staging = attention
+                    .staging
+                    .unwrap_or_else(|| panic!("{settings}: no staging"));
+                assert!(
+                    staging.stages > 0 && !staging.reads.is_empty(),
+                    "{settings}"
+                );
+                let performed = staging.operations * attention.cubes.expect("a static grid") as f64;
+                let problem = AttentionRoutineProblem::try_from(&key).expect("an even group");
+                let useful = problem.demand().compute_ops as f64;
+                assert!(performed >= useful, "{settings}: {performed} < {useful}");
+            }
+        }
+    }
+
+    /// Every kernel listed estimates a prompt or a decode step.
+    #[test]
+    fn every_listed_kernel_estimates_a_prompt_or_a_decode_step() {
+        let hw = offering(devices::m2_pro(), 8);
+        let keys = [key(32, 8, 512), decode(4096)];
+        let candidates = AttentionCandidate::list(&hw);
+        let estimates = |candidate: &AttentionCandidate| {
+            keys.iter().any(|key| {
+                let estimate = candidate.estimate(key).expect("nothing should be broken");
+                estimate.is_some()
+            })
+        };
+        let estimated: std::collections::HashSet<_> = candidates
+            .iter()
+            .filter(|candidate| estimates(candidate))
+            .map(|candidate| candidate.settings().kernel())
+            .collect();
+        for candidate in &candidates {
+            let kernel = candidate.settings().kernel();
+            assert!(
+                estimated.contains(&kernel),
+                "{kernel} estimates neither key"
+            );
+        }
+    }
+
+    /// Preparing a key twice prepares the same launches.
+    #[test]
+    fn preparing_twice_prepares_the_same_launch() {
+        let hw = offering(devices::m2_pro(), 8);
+        let key = key(32, 8, 512);
+        for candidate in AttentionCandidate::list(&hw) {
+            let fresh = AttentionCandidate::new(&hw, *candidate.settings());
+
+            assert_eq!(
+                candidate.prepare(&key),
+                fresh.prepare(&key),
+                "{}",
+                candidate.settings()
+            );
+        }
     }
 }

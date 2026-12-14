@@ -3,6 +3,7 @@
 mod base;
 #[cfg(feature = "benchmarks")]
 mod bench_catalog;
+mod causal;
 mod depthwise;
 mod direct;
 mod im2col;

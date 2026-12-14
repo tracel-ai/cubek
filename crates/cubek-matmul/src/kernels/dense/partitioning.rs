@@ -48,7 +48,7 @@ impl MatmulPartitioning {
         batch_dimensions: Vec<Dimension>,
         rows_kind: MatmulRowsKind,
     ) -> Self {
-        let dimensions_kind = MatmulDimensionsKind::of(partitioning.space());
+        let dimensions_kind = MatmulDimensionsKind::from_space(partitioning.space());
         Self {
             partitioning,
             cube,

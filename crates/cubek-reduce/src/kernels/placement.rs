@@ -20,6 +20,12 @@ pub const TILED_OPERAND_UNSUPPORTED: Decline = Decline::Unserved {
     why: "reduce kernels do not serve storage-tiled operands",
 };
 
+/// Why a problem writing indices beside an operation that keeps none declines: only an operation
+/// whose carrier keeps indices has any to write.
+const INDICES_UNKEPT: Decline = Decline::Unserved {
+    why: "the operation keeps no indices to write beside its values",
+};
+
 /// Upper bounds supplied by a routine when settling its vectorization width.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LaneCountLimits {
@@ -73,8 +79,9 @@ pub struct ReducePlanner;
 
 impl ReducePlanner {
     /// Checks that `hw` and the reduce kernel family can legally compile and run `problem`:
-    /// plain (non-tiled) operands, numeric dtypes supported by `hw`, 32-bit index range and
-    /// index output capacity for indexed carriers, and integer `Mean` divisor range.
+    /// plain (non-tiled) operands, numeric dtypes supported by `hw`, indices written only beside
+    /// an operation whose carrier keeps them, 32-bit index range and index output capacity for
+    /// indexed carriers, and integer `Mean` divisor range.
     ///
     /// # Errors
     ///
@@ -86,7 +93,7 @@ impl ReducePlanner {
         Self::check_numeric_buffer(hw, problem.elements.input)?;
         check_numeric_arithmetic(hw, problem.elements.accumulator)?;
         Self::check_numeric_buffer(hw, problem.elements.out)?;
-        check_indices_buffer(hw, problem.indices)?;
+        check_indices(hw, problem)?;
         check_mean_division(hw, problem)?;
         check_indexed_range(hw, problem)
     }
@@ -434,11 +441,9 @@ fn check_numeric(elem: ElemType) -> Result<(), Decline> {
     }
 }
 
-fn check_indices_buffer(
-    hw: &Hardware,
-    indices: Option<crate::kernels::ReduceIndices>,
-) -> Result<(), Decline> {
-    match indices {
+fn check_indices(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
+    match problem.indices {
+        Some(_) if !problem.operation.carrier().carries_indices() => Err(INDICES_UNKEPT),
         Some(indices) => ReducePlanner::check_numeric_buffer(hw, indices.element),
         None => Ok(()),
     }
@@ -761,6 +766,35 @@ mod tests {
             ReducePlanner::plan_admission(&hw, &problem),
             Err(TILED_OPERAND_UNSUPPORTED)
         );
+    }
+
+    /// Indices beside an operation that keeps none, a problem stated field by field, are declined
+    /// by every routine's prepare before any of its microkernels reads the item.
+    #[test]
+    fn every_prepare_declines_indices_beside_an_operation_that_keeps_none() {
+        use crate::kernels::{
+            CubeStagedReduceRoutine, HypercubeAtomicReduceRoutine,
+            HypercubeLastArrivalReduceRoutine, PlaneShuffleReduceRoutine, UnitDirectReduceRoutine,
+        };
+        use cubek_std::routine::Routine;
+
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem {
+            indices: Some(ReduceIndices {
+                element: U32,
+                layout: ReduceOperandLayout::dense_rows_of_value_count(1),
+            }),
+            ..ReduceRoutineProblem::dense(&[4, 64], 1, ReduceOperation::Sum)
+        };
+        for declined in [
+            UnitDirectReduceRoutine::prepare_first_served(&hw, &problem).err(),
+            PlaneShuffleReduceRoutine::prepare_first_served(&hw, &problem).err(),
+            CubeStagedReduceRoutine::prepare_first_served(&hw, &problem).err(),
+            HypercubeAtomicReduceRoutine::prepare_first_served(&hw, &problem).err(),
+            HypercubeLastArrivalReduceRoutine::prepare_first_served(&hw, &problem).err(),
+        ] {
+            assert_eq!(declined, Some(INDICES_UNKEPT));
+        }
     }
 
     #[test]

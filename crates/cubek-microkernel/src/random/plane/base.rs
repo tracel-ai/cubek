@@ -1,30 +1,59 @@
-use crate::random::Transcendentals;
+use super::microkernel::plane_random_microkernel;
+use super::settings::PlaneRandomMicrokernelSettings;
+use crate::random::{Distribution, Seeds, TranscendentalForm};
 use cubecl::tile::launch::Vectorization;
+use cubecl::tile::{Region, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
 };
 
-/// One plane's run of the output, each lane drawing from its own generator the lines
-/// `lane + i · lanes`: at every draw the plane writes consecutive lines.
+/// Registers one component of a draw holds at least: its four generators and the line it writes.
+const DRAW_REGISTER_COUNT: u32 = 5;
+
+/// One plane's run of the output, each lane drawing from its own generator, at every draw the
+/// plane writing one line a lane side by side: what a GPU's memory coalesces.
 ///
 /// Every device runs it: its lanes share nothing, so a plane of one unit is a plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRandomMicrokernel {
-    pub transcendentals: Transcendentals,
-    /// Values one lane writes over the plane's run.
-    pub values_per_lane: usize,
+    #[cube(comptime)]
+    form: TranscendentalForm,
 }
 
-/// How many values a lane writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlaneRandomMicrokernelSettings {
-    pub values_per_lane: usize,
-}
-
-impl core::fmt::Display for PlaneRandomMicrokernelSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "values-per-lane={}", self.values_per_lane)
+#[cube]
+impl PlaneRandomMicrokernel {
+    /// `run`, this plane's tile of the output at `plane`, filled with draws of `D` at `args`, in
+    /// `E`, one draw a step of `plane`'s walk off each lane's generator.
+    ///
+    /// # Assumptions
+    ///
+    /// - `plane` is this plane's region, which no other plane writes, and this plane calls it once
+    ///   a launch.
+    /// - Each step of `plane`'s walk is `D::LINES_PER_DRAW` rows walked in turn, each row a line a
+    ///   lane, dealt to the plane's units: one line a unit, its leaf one line of `run`.
+    /// - `E` is the element `run` is bound in.
+    ///
+    /// # Guarantees
+    ///
+    /// - Component `c` of the line a lane holds in row `r` of step `s` is component `c` of line
+    ///   `r` of draw `s` off the generator of stream `ABSOLUTE_POS · N + c`, `N` the width `run` is
+    ///   bound at.
+    /// - Each lane writes its own lines and no other, none past the output; it issues no barrier.
+    ///
+    /// # Panics
+    ///
+    /// At expansion, where `run` is no tile of the output bound in `E`.
+    pub fn random<D: Distribution, E: Numeric>(
+        &self,
+        plane: &Region,
+        run: &Tile,
+        args: &D::Args,
+        seeds: &Seeds,
+    ) {
+        let size!(N) = run.vector_size();
+        plane_random_microkernel::<D, E, N>(plane, run, args, seeds, comptime!(self.form))
     }
 }
 
@@ -36,33 +65,37 @@ impl Microkernel for PlaneRandomMicrokernel {
 
     const DECLINE: &'static str = "the plane random draw runs on every device";
 
-    /// 128 values a lane: enough draws to hide the generator's latency, few enough to unroll.
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![PlaneRandomMicrokernelSettings {
-            values_per_lane: 128,
-        }]
+    /// Both transcendental forms, the one the device is expected to run faster first.
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        listed_settings(hw)
     }
 
     fn candidates(
-        hw: &Hardware,
+        _hw: &Hardware,
         _item: &(),
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         core::iter::once(Self {
-            transcendentals: Transcendentals::of(hw),
-            values_per_lane: settings.values_per_lane,
+            form: settings.form,
         })
     }
 
-    /// It reads nothing, and writes whole lines of its run.
+    /// It reads nothing, and writes whole lines, masked past the output: any width.
     fn vectorize(&self, _: &(), _vectorization: &mut Vectorization<()>) {}
 
-    /// It holds its four generators and the line it writes: a lower bound, the registers it keeps
-    /// live per component.
+    /// It holds its four generators and the line it writes: a lower bound, one component's worth,
+    /// whatever width the output binds at.
     fn estimate(&self, _item: &(), _: &(), _planes: CubePlanes, estimate: &mut KernelEstimate) {
         estimate.work = Some(UnitWork {
             instruction: ArithmeticInstruction::Vector,
-            registers: 5,
+            registers: DRAW_REGISTER_COUNT,
         });
     }
+}
+
+/// The settings at each transcendental form, `hw`'s preferred first.
+fn listed_settings(hw: &Hardware) -> Vec<PlaneRandomMicrokernelSettings> {
+    TranscendentalForm::from_hardware(hw)
+        .map(|form| PlaneRandomMicrokernelSettings { form })
+        .to_vec()
 }

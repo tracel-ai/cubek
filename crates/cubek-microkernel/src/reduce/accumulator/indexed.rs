@@ -1,8 +1,11 @@
 //! A value with the index it was read at: the argmax and the argmin.
 
-use crate::reduce::{Accumulable, OneIndexed, ReduceCarrierFamily, lane_indices};
+use crate::reduce::{Accumulable, ReduceCarrierFamily};
 use cubecl::tile::{Carrier, Indexed, Monoid};
 use cubecl::{self as cubecl, cube, prelude::*};
+
+/// One lane's value and index, what an [`Indexed`] row's lanes reduce to.
+type OneIndexed<Acc> = Indexed<Acc, Const<1>>;
 
 /// [`ReduceCarrier::Indexed`](crate::reduce::ReduceCarrier::Indexed): its carrier is [`Indexed`].
 pub struct IndexedReduceCarrierFamily;
@@ -16,13 +19,12 @@ impl<Acc: Numeric, N: Size> Accumulable<Acc, N> for Indexed<Acc, N> {
     fn accumulate(
         acc: &mut Self,
         line: Vector<Acc, N>,
-        line_index: usize,
-        #[comptime] row_lanes: usize,
+        indices: Vector<u32, N>,
         #[comptime] monoid: Monoid,
     ) {
         let read = Indexed::<Acc, N> {
             value: line,
-            index: lane_indices::<N>(line_index, row_lanes),
+            index: indices,
         };
         *acc = Indexed::<Acc, N>::combine_later(*acc, read, monoid);
     }
@@ -66,10 +68,9 @@ mod tests {
     /// The index of the best of `first` and, a line later, `second`, each lane its own row.
     #[cube(harness)]
     fn index_of_best<N: Size>(first: Vector<f32, N>, second: Vector<f32, N>) -> Vector<u32, N> {
-        let a_row_a_lane = comptime!(1usize);
         let mut acc = Indexed::<f32, N>::identity(Monoid::Max);
-        Indexed::<f32, N>::accumulate(&mut acc, first, 0, a_row_a_lane, Monoid::Max);
-        Indexed::<f32, N>::accumulate(&mut acc, second, 1, a_row_a_lane, Monoid::Max);
+        Indexed::<f32, N>::accumulate(&mut acc, first, Vector::<u32, N>::new(0), Monoid::Max);
+        Indexed::<f32, N>::accumulate(&mut acc, second, Vector::<u32, N>::new(1), Monoid::Max);
         Indexed::<f32, N>::index_line(&acc, 0)
     }
 

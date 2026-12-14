@@ -8,12 +8,21 @@ use cubek_std::microkernel::{
 };
 
 /// A window of an output zeroed by one unit alone.
+///
+/// # Assumptions
+///
+/// - No other unit writes the window while it is zeroed.
+///
+/// # Guarantees
+///
+/// - It writes every cell of its window, and no cell outside it.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitDirectZeroMicrokernel {}
 
 #[cube]
 impl UnitDirectZeroMicrokernel {
-    /// A unit's window `out`, every cell set to zero (`unit_direct_zero_microkernel`).
+    /// `out`, one unit's window, every cell set to zero, at the width it is bound at. It reads no
+    /// operand and issues no barrier.
     pub fn zero(&self, out: &mut Tile) {
         unit_direct_zero_microkernel(out)
     }
@@ -62,7 +71,7 @@ impl Microkernel for UnitDirectZeroMicrokernel {
 }
 
 #[cube]
-pub(crate) fn unit_direct_zero_microkernel(out: &mut Tile) {
+fn unit_direct_zero_microkernel(out: &mut Tile) {
     out.zero();
 }
 
@@ -181,6 +190,7 @@ mod tests {
     ///
     /// Its operands' leaves:
     /// - `out`: one tensor of `rows` rows of `cells` cells, row-major.
+    /// - `partitioning`: the rows dealt to the units, a row each.
     #[cube(launch_unchecked)]
     fn unit_zero_kernel(
         out: &mut TileTensor<'_>,

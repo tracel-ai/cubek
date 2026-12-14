@@ -5,13 +5,14 @@ mod microkernel;
 mod plane_layout;
 mod settings;
 mod store;
-mod wgmma_decline;
 
-pub use base::*;
-pub use cube_write::*;
-pub use fill::*;
-pub use microkernel::*;
-pub use plane_layout::*;
-pub use settings::*;
-pub use store::*;
-pub(crate) use wgmma_decline::*;
+pub use base::{
+    CubeStagedBox, CubeStagedDepth, CubeStagedDrain, CubeStagedMatmulMicrokernel,
+    CubeStagedMatmulResolution, CubeStagedNeighbours, CubeStagedWindowPlacement,
+};
+pub use cube_write::MatmulCubeWrite;
+pub use fill::{CubeStagedFill, CubeStagedFillingDecline, CubeStagedTmaDecline};
+pub use microkernel::CubeStagedMatmulResolved;
+pub use plane_layout::MatmulPlaneLayout;
+pub use settings::CubeStagedMatmulMicrokernelSettings;
+pub use store::{CubeStagedBoxDecline, CubeStagedStore, CubeStagedTmaStoreDecline};

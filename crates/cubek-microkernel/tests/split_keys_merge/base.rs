@@ -96,4 +96,52 @@ impl HostSlots {
             HostData::row_major(HostDataVec::F32(logsumexp), shape![1, 1, 1, self.queries]),
         ]
     }
+
+    /// The rows merged but left undivided: `Σ w_t · out_t` `[1, 1, 1, queries, val_dim]`, then
+    /// the merged max `M` and `Σ w_t · sum_t`, each `[1, 1, 1, queries]`. A query whose every slot
+    /// saw nothing weighs each slot by one, its max the minimum value.
+    pub(crate) fn merged_partial(&self) -> [HostData; 3] {
+        let (splits, val_dim) = (self.splits, self.val_dim);
+        let mut out = Vec::with_capacity(self.queries * val_dim);
+        let mut maxima = Vec::with_capacity(self.queries);
+        let mut sums = Vec::with_capacity(self.queries);
+        for q in 0..self.queries {
+            let slots = q * splits..(q + 1) * splits;
+            let merged = self.max[slots.clone()]
+                .iter()
+                .copied()
+                .fold(f32::MIN, f32::max);
+            let weights: Vec<f32> = slots
+                .clone()
+                .map(|t| (self.max[t] - merged).exp())
+                .collect();
+            maxima.push(merged);
+            sums.push(
+                slots
+                    .clone()
+                    .zip(&weights)
+                    .map(|(t, w)| self.sum[t] * w)
+                    .sum(),
+            );
+            for d in 0..val_dim {
+                out.push(
+                    slots
+                        .clone()
+                        .zip(&weights)
+                        .map(|(t, w)| self.out[t * val_dim + d] * w)
+                        .sum(),
+                );
+            }
+        }
+        let rows =
+            |values| HostData::row_major(HostDataVec::F32(values), shape![1, 1, 1, self.queries]);
+        [
+            HostData::row_major(
+                HostDataVec::F32(out),
+                shape![1, 1, 1, self.queries, val_dim],
+            ),
+            rows(maxima),
+            rows(sums),
+        ]
+    }
 }

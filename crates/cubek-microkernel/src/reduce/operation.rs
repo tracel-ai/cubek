@@ -1,8 +1,4 @@
-use cubecl::tile::Monoid;
-
-/// The top-k slots a thread keeps across a line's lanes that autotune tries: a setting of every
-/// reduce microkernel.
-pub const TOP_K_LANE_SLOT_COUNTS: [usize; 1] = [32];
+use cubecl::tile::{Monoid, TOP_K_UNROLL_BUDGET};
 
 /// A reduction along one dimension: a map on each value as it is read, a monoid that combines the
 /// values, and a last step on the total.
@@ -49,6 +45,10 @@ pub enum ReadMap {
 }
 
 /// What a reduction accumulates its values into.
+///
+/// # Assumptions
+///
+/// - A top-k keeps at least one value (`k > 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceCarrier {
     /// The values themselves.
@@ -85,9 +85,40 @@ impl ReduceCarrier {
         };
         self.slots() * width * lane
     }
+
+    /// The widest line it keeps in `register_bytes` bytes of a unit's registers, its values
+    /// `value_bytes` each, where it bounds the line: a top-k keeps its [`bytes`](Self::bytes) in
+    /// every lane, so past the registers they spill and the line narrows, down to one value.
+    ///
+    /// # Guarantees
+    ///
+    /// - A power of two for a top-k, as the line a launch reads is.
+    /// - `None` for the carriers of one slot, which keep a line at every width.
+    ///
+    /// # Panics
+    ///
+    /// For a top-k of no value, which breaks the type's Assumption.
+    pub const fn widest_line_in_register_bytes(
+        self,
+        register_bytes: usize,
+        value_bytes: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::TopK { .. } | Self::TopValues { .. } => {
+                let lines = line_count_at_least_one(register_bytes / self.bytes(1, value_bytes));
+                Some(1 << lines.ilog2())
+            }
+            Self::Values | Self::Indexed => None,
+        }
+    }
 }
 
 impl ReduceCarrier {
+    /// Whether a walk of `slot_count` slots unrolls: where its steps are within the budget.
+    pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
+        slot_count * slot_count <= TOP_K_UNROLL_BUDGET
+    }
+
     /// The values it keeps of a row.
     const fn slots(self) -> usize {
         match self {
@@ -166,25 +197,6 @@ impl ReduceOperation {
         matches!(self, Self::Mean)
     }
 
-    /// The widest line its accumulator keeps apart, where the carrier bounds it, for a thread
-    /// keeping `lane_slots` top-k slots across a line's lanes. A top-k keeps `k` values, and their
-    /// indices where it writes them, for every lane of a line: past `lane_slots` they spill out of registers, so the line
-    /// narrows, down to one value for a list longer than `lane_slots`.
-    ///
-    /// # Assumptions
-    ///
-    /// - A top-k keeps at least one value (`k > 0`).
-    ///
-    /// # Panics
-    ///
-    /// Where its Assumption is broken.
-    pub const fn widest_line_at_lane_slot_count(self, lane_slots: usize) -> Option<usize> {
-        match self {
-            Self::TopK { k } | Self::ArgTopK { k } => Some(line_count_at_least_one(lane_slots / k)),
-            _ => None,
-        }
-    }
-
     /// Cells one reduced row writes: `k` for a top-k, one otherwise.
     pub const fn written_per_row(self) -> usize {
         match self {
@@ -196,21 +208,28 @@ impl ReduceOperation {
 
 /// The host's answer for each operation, the Reference Implementation every reduce kernel and
 /// microkernel is checked against.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 impl ReduceOperation {
-    /// The cells it writes for `row`, computed on the host: one value, or `k` best first for a
-    /// top-k, and an index written as a number. A NaN ranks ahead of every number and the lower
-    /// index wins a tie, so a max or a min keeps a NaN. Past a row shorter than `k`, a top-k
-    /// writes what an empty slot holds: `-inf` for a value and `u32::MAX` for an index.
+    /// The cells it writes for `row`, computed on the host: one value, or `k` for a top-k, an
+    /// index written as a number.
     ///
     /// # Assumptions
     ///
     /// - `row` holds a value where the operation keeps one of them: a max, a min, their
     ///   magnitudes and their indices.
+    /// - `row` holds at most `2^24` values, so every index it writes is exact as an `f32`.
+    ///
+    /// # Guarantees
+    ///
+    /// - A top-k's cells are the `k` largest values, or their indices, in falling order.
+    /// - A NaN ranks ahead of every number, so a max or a min keeps a NaN.
+    /// - Of equal values, the lower index wins.
+    /// - Past a row shorter than `k`, a top-k writes what an empty slot holds: `-inf` for a value
+    ///   and `u32::MAX` for an index.
     ///
     /// # Panics
     ///
-    /// Where its Assumption is broken.
+    /// Where its first Assumption is broken.
     pub fn reference_cells(self, row: &[f32]) -> Vec<f32> {
         match self {
             Self::Sum => vec![row.iter().sum()],
@@ -231,7 +250,7 @@ impl ReduceOperation {
 
 /// The `k` largest values of `row`, best first, each written as `cell` writes it, and `past_row`
 /// for each of the `k` the row is too short to hold.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn best_k(row: &[f32], k: usize, cell: fn((f32, usize)) -> f32, past_row: f32) -> Vec<f32> {
     let mut cells: Vec<f32> = ranked(row, Rank::Largest)
         .into_iter()
@@ -243,7 +262,7 @@ fn best_k(row: &[f32], k: usize, cell: fn((f32, usize)) -> f32, past_row: f32) -
 }
 
 /// Which end of a row ranks first.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 #[derive(Clone, Copy)]
 enum Rank {
     Largest,
@@ -252,7 +271,7 @@ enum Rank {
 
 /// Every value of `row` with its index, best first under `rank`: a NaN ahead of every number,
 /// then the larger (smaller) value, then the lower index.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn ranked(row: &[f32], rank: Rank) -> Vec<(f32, usize)> {
     let mut order: Vec<(f32, usize)> = row.iter().copied().zip(0..).collect();
     order.sort_by(|a, b| {
@@ -269,13 +288,13 @@ fn ranked(row: &[f32], rank: Rank) -> Vec<(f32, usize)> {
 }
 
 /// The magnitude of every value of `row`, in order.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn magnitudes(row: &[f32]) -> Vec<f32> {
     row.iter().map(|value| value.abs()).collect()
 }
 
 /// One where `holds`, zero where not: how a reduction writes a truth.
-#[cfg(feature = "cpu-reference")]
+#[cfg(any(test, feature = "cpu-reference"))]
 fn flag_of_holds(holds: bool) -> f32 {
     f32::from(u8::from(holds))
 }
@@ -482,45 +501,53 @@ mod tests {
     /// No carrier but a top-k's bounds the line.
     #[test]
     fn a_line_is_unbounded_but_for_a_top_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         assert_eq!(
-            ReduceOperation::Sum.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::Indexed.widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             None
         );
     }
 
-    /// A top-k's line spreads its lane slots over its `k` values.
+    /// A top-k with indices keeps a `u32` beside each value: 256 bytes over 4 slots of 8.
     #[test]
-    fn a_top_k_line_spreads_its_slots_over_k() {
-        const LANE_SLOT_COUNT: usize = 32;
+    fn a_top_k_line_spreads_the_bytes_over_its_values_and_indices() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
         const KEPT_COUNT: usize = 4;
         assert_eq!(
-            ReduceOperation::TopK { k: KEPT_COUNT }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
-            Some(LANE_SLOT_COUNT / KEPT_COUNT)
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(8)
+        );
+    }
+
+    /// The bytes over the carrier's (here 5) round down to the power of two a line is.
+    #[test]
+    fn a_top_k_line_rounds_down_to_a_power_of_two() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 2;
+        const KEPT_COUNT: usize = 8;
+        assert_eq!(
+            ReduceCarrier::TopK { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
+            Some(4)
         );
     }
 
     #[test]
-    fn a_top_k_longer_than_its_lane_slots_reads_one_value_a_line() {
-        const LANE_SLOT_COUNT: usize = 32;
-        const KEPT_COUNT: usize = 64;
+    fn a_top_k_past_the_registers_reads_one_value_a_line() {
+        const REGISTER_BYTES: usize = 256;
+        const VALUE_BYTES: usize = 4;
+        const KEPT_COUNT: usize = 65;
         assert_eq!(
-            ReduceOperation::ArgTopK { k: KEPT_COUNT }
-                .widest_line_at_lane_slot_count(LANE_SLOT_COUNT),
+            ReduceCarrier::TopValues { k: KEPT_COUNT }
+                .widest_line_in_register_bytes(REGISTER_BYTES, VALUE_BYTES),
             Some(1)
         );
     }
 
-    /// A top-k keeping no value has no line: its documented panic.
     #[test]
-    #[should_panic]
-    fn a_top_k_keeping_nothing_panics() {
-        const LANE_SLOT_COUNT: usize = 32;
-        ReduceOperation::TopK { k: 0 }.widest_line_at_lane_slot_count(LANE_SLOT_COUNT);
-    }
-
-    #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_sum_adds_the_row() {
         assert_eq!(
             ReduceOperation::Sum.reference_cells(&[1.0, 2.0, 4.0]),
@@ -529,7 +556,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_product_multiplies_the_row() {
         assert_eq!(
             ReduceOperation::Prod.reference_cells(&[2.0, 3.0, 4.0]),
@@ -538,7 +564,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_mean_divides_the_sum_by_the_rows_length() {
         assert_eq!(
             ReduceOperation::Mean.reference_cells(&[1.0, 2.0, 6.0]),
@@ -547,7 +572,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_min_is_the_smallest_value() {
         assert_eq!(
             ReduceOperation::Min.reference_cells(&[2.0, -1.0, 3.0]),
@@ -556,7 +580,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_abs_is_the_largest_magnitude() {
         assert_eq!(
             ReduceOperation::MaxAbs.reference_cells(&[2.0, -5.0, 3.0]),
@@ -565,7 +588,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_min_tie_is_its_lower_index() {
         assert_eq!(
             ReduceOperation::ArgMin.reference_cells(&[3.0, 1.0, 1.0]),
@@ -575,7 +597,6 @@ mod tests {
 
     /// A row with a value that is not zero holds any.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn any_of_a_row_with_one_value_set_is_one() {
         assert_eq!(
             ReduceOperation::Any.reference_cells(&[0.0, 1.0, 0.0, 0.0]),
@@ -585,7 +606,6 @@ mod tests {
 
     /// A row of zeros holds none.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn any_of_a_row_of_zeros_is_zero() {
         assert_eq!(
             ReduceOperation::Any.reference_cells(&[0.0, 0.0, 0.0, 0.0]),
@@ -595,7 +615,6 @@ mod tests {
 
     /// A row with one zero does not hold all.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn all_of_a_row_with_one_value_set_is_zero() {
         assert_eq!(
             ReduceOperation::All.reference_cells(&[0.0, 1.0, 0.0, 0.0]),
@@ -605,7 +624,6 @@ mod tests {
 
     /// A row with no zero holds all.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn all_of_a_row_of_ones_is_one() {
         assert_eq!(
             ReduceOperation::All.reference_cells(&[1.0, 1.0, 1.0, 1.0]),
@@ -615,7 +633,6 @@ mod tests {
 
     /// A max keeps a NaN ahead of every number.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_keeps_a_nan() {
         let cells = ReduceOperation::Max.reference_cells(&[1.0, f32::NAN, 3.0]);
         assert!(cells[0].is_nan());
@@ -623,7 +640,6 @@ mod tests {
 
     /// Of two equal values, the lower index wins.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_max_tie_keeps_the_lower_index() {
         assert_eq!(
             ReduceOperation::ArgMax.reference_cells(&[1.0, 3.0, 3.0]),
@@ -632,7 +648,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_top_k_keeps_the_largest_first() {
         assert_eq!(
             ReduceOperation::TopK { k: 2 }.reference_cells(&[1.0, 4.0, 2.0, 3.0]),
@@ -642,7 +657,6 @@ mod tests {
 
     /// Past a row shorter than `k`, a top-k writes `-inf`.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn a_top_k_past_a_short_row_writes_the_lowest_value() {
         assert_eq!(
             ReduceOperation::TopK { k: 3 }.reference_cells(&[2.0]),
@@ -652,7 +666,6 @@ mod tests {
 
     /// Past a row shorter than `k`, an arg top-k writes `u32::MAX`.
     #[test]
-    #[cfg(feature = "cpu-reference")]
     fn an_arg_top_k_past_a_short_row_writes_the_largest_index() {
         assert_eq!(
             ReduceOperation::ArgTopK { k: 2 }.reference_cells(&[2.0]),
@@ -663,7 +676,6 @@ mod tests {
     /// A max of an empty row has no value to keep: its documented panic.
     #[test]
     #[should_panic]
-    #[cfg(feature = "cpu-reference")]
     fn a_max_of_an_empty_row_panics() {
         ReduceOperation::Max.reference_cells(&[]);
     }

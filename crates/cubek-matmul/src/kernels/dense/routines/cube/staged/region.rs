@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
 };
-use super::block_scaled::{self, StagedShape};
+use super::tma_stored::CubeStagedTmaStoredMatmulRoutine;
 use crate::kernels::{
     CubeOrderLabel, MatmulBinding, MatmulPartitioning, MatmulRegionBinding, MatmulRegionOutput,
     MatmulRoutineProblem, MatmulTensors,
@@ -11,13 +11,11 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 use cubek_microkernel::matmul::cube::{
-    CubeStagedFill, CubeStagedMicrokernel, CubeStagedMicrokernelSettings, CubeStagedStore,
-    MatmulPlaneLayout,
+    CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedStore,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
@@ -76,10 +74,24 @@ pub type CubeStagedRegionMatmulRoutineBlueprint = CubeStagedMatmulRoutineBluepri
 /// Settings of [`CubeStagedRegionMatmulRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedRegionMatmulRoutineSettings {
-    pub microkernel: CubeStagedMicrokernelSettings,
+    pub microkernel: CubeStagedMatmulMicrokernelSettings,
     /// Planes set aside to fill the stages beside the planes that contract.
     pub filling_planes: usize,
     pub cube_order: CubeOrder,
+}
+
+impl CubeStagedRegionMatmulRoutineSettings {
+    fn new(
+        microkernel: CubeStagedMatmulMicrokernelSettings,
+        filling_planes: usize,
+        cube_order: CubeOrder,
+    ) -> Self {
+        Self {
+            microkernel,
+            filling_planes,
+            cube_order,
+        }
+    }
 }
 
 impl core::fmt::Display for CubeStagedRegionMatmulRoutineSettings {
@@ -95,30 +107,11 @@ impl core::fmt::Display for CubeStagedRegionMatmulRoutineSettings {
 }
 
 impl CubeStagedRegionMatmulRoutine {
-    /// Block-scaled settings raced by region-handoff launches on `hw`. None without a bulk tensor
+    /// Block-scaled settings raced by region-handoff launches on `hw`: the boxes
+    /// [`CubeStagedTmaStoredMatmulRoutine::block_scaled_settings`] races, each kept where it hands
+    /// a region of a product of its own box whole to a destination. None without a bulk tensor
     /// copy.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        if !hw.bulk_tensor_copy() {
-            return Vec::new();
-        }
-        let shape = |steps, planes| StagedShape {
-            steps,
-            planes,
-            planes_along_k: 1,
-            pipelining: Pipelining::TRIPLE,
-        };
-        let shapes = [
-            shape((4, 4, 1), (2, 4)),
-            shape((2, 4, 1), (4, 2)),
-            shape((2, 4, 1), (2, 4)),
-        ];
-        let settings = |filling_planes| {
-            move |microkernel| CubeStagedRegionMatmulRoutineSettings {
-                microkernel,
-                filling_planes,
-                cube_order: CubeOrder::RowMajor,
-            }
-        };
         let probe = |product: &MatmulRoutineProblem,
                      setting: &CubeStagedRegionMatmulRoutineSettings| {
             let problem = CubeStagedRegionProblem {
@@ -127,30 +120,11 @@ impl CubeStagedRegionMatmulRoutine {
             };
             Self::prepare(hw, &problem, setting)
         };
-        let mut listed = block_scaled::block_scaled_settings(
+        CubeStagedTmaStoredMatmulRoutine::block_scaled_whole_box_settings(
             hw,
-            &shapes,
-            CubeStagedFill::BY_TMA,
-            CubeStagedStore::Tma,
-            settings(0),
+            CubeStagedRegionMatmulRoutineSettings::new,
             probe,
-        );
-        let deep = StagedShape {
-            pipelining: Pipelining::QUAD,
-            ..shapes[0]
-        };
-        listed.extend(block_scaled::block_scaled_settings(
-            hw,
-            &[deep],
-            CubeStagedFill {
-                engine: CopyEngine::Tma,
-                filling_planes: 2,
-            },
-            CubeStagedStore::Tma,
-            settings(2),
-            probe,
-        ));
-        listed
+        )
     }
 
     /// Launches a prepared region-handoff matmul, passing the bound region to `sink` to construct
@@ -175,7 +149,7 @@ impl CubeStagedRegionMatmulRoutine {
         grid: Grid,
         sink: impl FnOnce(MatmulRegionBinding) -> O::Operand,
     ) -> Result<(), Decline> {
-        if blueprint.microkernel.store != CubeStagedStore::Tma {
+        if blueprint.microkernel.store() != CubeStagedStore::Tma {
             return Err(MATMUL_REGION_NOT_STORED_IN_BOX);
         }
         let roles = tensors.out().roles.count();
@@ -252,28 +226,15 @@ const MATMUL_REGION_FILLED_BY_UNITS: Decline = Decline::Broken {
 
 impl Routine for CubeStagedRegionMatmulRoutine {
     type Problem = CubeStagedRegionProblem;
-    type Microkernel = CubeStagedMicrokernel;
+    type Microkernel = CubeStagedMatmulMicrokernel;
     type Settings = CubeStagedRegionMatmulRoutineSettings;
     type Blueprint = CubeStagedRegionMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
+    /// [`CubeStagedTmaStoredMatmulRoutine`]'s float boxes: the `64 × 128` box four steps deep and
+    /// the `64 × 64` box, each beside a filling plane. None without a bulk tensor copy.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        if !hw.bulk_tensor_copy() {
-            return Vec::new();
-        }
-        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-            CubeStagedMicrokernelSettings::boxed(
-                PlaneFragmentMicrokernelSettings::grid(along_m, along_n, depth),
-                MatmulPlaneLayout::new(planes_m, planes_n),
-            )
-        };
-        [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
-            .map(|(grid, planes)| Self::Settings {
-                microkernel: boxed(grid, planes).pipelined(Pipelining::TRIPLE),
-                filling_planes: 1,
-                cube_order: CubeOrder::RowMajor,
-            })
-            .into()
+        CubeStagedTmaStoredMatmulRoutine::whole_box_settings(hw, Self::Settings::new)
     }
 
     fn prepare_first_served(
@@ -293,7 +254,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
     }
 
     fn vectorize(
-        microkernel: &CubeStagedMicrokernel,
+        microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {

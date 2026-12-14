@@ -477,11 +477,14 @@ impl PlainTensor {
     }
 }
 
-/// Copies `tensor` into a fresh contiguous buffer, forcing scalar reads whenever `start_bytes` is
-/// not aligned to the device's maximum vector width (preventing misaligned vector loads on CUDA).
+/// Use scalar reads unless the offset is aligned for the widest vector `into_contiguous` can load.
 fn copy_contiguous_safe(client: &Client, tensor: PlainTensor) -> PlainTensor {
-    let max_vec_bytes =
-        (client.properties().hardware.max_vector_size as u64).max(1) * tensor.elem.size() as u64;
+    let elem_size = tensor.elem.size();
+    let max_vec_size = client
+        .io_optimized_vector_sizes(elem_size)
+        .next()
+        .unwrap_or(1);
+    let max_vec_bytes = (max_vec_size * elem_size) as u64;
     if tensor.start_bytes().is_multiple_of(max_vec_bytes) {
         return PlainTensor::from_handle(cubecl::std::tensor::into_contiguous(
             client,
@@ -514,6 +517,8 @@ mod tests {
     use super::PlainTensor;
     use crate::layout::Fragments;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::prelude::CubeElement;
+    use cubecl::std::tensor::TensorHandle;
 
     fn tiles_of_8() -> Fragments {
         Fragments::from_slice(&[(8, 128), (8, 1)])
@@ -531,6 +536,22 @@ mod tests {
     #[test]
     fn blocks_that_cut_a_piece_unevenly_are_none() {
         assert!(PlainTensor::split_pieces(&tiles_of_8(), 12).is_none());
+    }
+
+    #[test]
+    fn make_contiguous_copies_f32_rows_without_padding() {
+        let client = cubecl::test_device().client();
+        let data = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0];
+        let handle = client.create_from_slice(f32::as_bytes(&data));
+        let elem = ElemType::Float(FloatKind::F32);
+        let tensor = PlainTensor::from_handle(TensorHandle::new(handle, [2, 2], [4, 1], elem));
+
+        let copy = tensor.make_contiguous(&client);
+
+        assert!(copy.is_contiguous());
+        let bytes =
+            client.read_one_unchecked_tensor(copy.into_binding().into_copy_descriptor(elem.size()));
+        assert_eq!(f32::from_bytes(&bytes), &[1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]

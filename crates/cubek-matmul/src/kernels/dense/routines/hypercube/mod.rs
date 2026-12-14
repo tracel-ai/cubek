@@ -8,4 +8,5 @@ mod last_arrival;
 pub use last_arrival::{
     HypercubeLastArrivalBinding, HypercubeLastArrivalMatmulRoutine,
     HypercubeLastArrivalMatmulRoutineBlueprint, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineWalk,
 };

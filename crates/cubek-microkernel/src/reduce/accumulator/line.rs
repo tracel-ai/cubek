@@ -1,20 +1,12 @@
 //! What every carrier does with one line: read it and index its lanes.
 
-use crate::reduce::{Accumulable, ReadMap, ReduceWorkItem};
-use cubecl::tile::{Indexed, TOP_K_UNROLL_BUDGET};
+use crate::reduce::{Accumulable, REDUCED, ReadMap, ReduceWorkItem};
+use cubecl::tile::Dimension;
 use cubecl::{self as cubecl, cube, prelude::*};
-
-/// One lane's value and index, what an [`Indexed`] row's lanes reduce to.
-pub(crate) type OneIndexed<Acc> = Indexed<Acc, Const<1>>;
-
-/// Whether a walk of `slot_count` slots into as many unrolls: where its steps are within the budget.
-pub(crate) const fn unrolls_a_walk_of_count(slot_count: usize) -> bool {
-    slot_count * slot_count <= TOP_K_UNROLL_BUDGET
-}
 
 /// `line` as `map` reads it.
 #[cube(harness)]
-pub(crate) fn read_mapped<Acc: Numeric, N: Size>(
+fn read_mapped<Acc: Numeric, N: Size>(
     line: Vector<Acc, N>,
     #[comptime] map: ReadMap,
 ) -> Vector<Acc, N> {
@@ -29,34 +21,52 @@ pub(crate) fn read_mapped<Acc: Numeric, N: Size>(
     }
 }
 
-/// `read`, a line of a row in `In`, `row_lanes` of its lanes holding one row's values, mapped as
-/// `item`'s operation reads it and accumulated in `Acc` into `acc` as line `offset + line` of its row.
+/// `read`, a line of a row in `In`, mapped as `item`'s operation reads it and accumulated in `Acc`
+/// into `acc` as line `offset + line` of its row, a row of `values` values.
 #[cube]
-pub(crate) fn accumulate_read<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
+pub fn accumulate_read<In: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
     acc: &mut C,
     read: Vector<In, N>,
     offset: usize,
     line: usize,
-    #[comptime] row_lanes: usize,
+    values: usize,
     #[comptime] item: ReduceWorkItem,
 ) {
     let operation = item.operation;
     let mapped = read_mapped::<Acc, N>(Vector::<Acc, N>::cast_from(read), operation.read_map());
-    C::accumulate(acc, mapped, offset + line, row_lanes, operation.monoid());
+    // Only a carrier that keeps indices reads them: the others take a constant.
+    let indices = match operation.carrier().carries_indices() {
+        true => lane_indices::<N>(offset + line, values, item.lines_along),
+        false => Vector::new(0u32),
+    };
+    C::accumulate(acc, mapped, indices, operation.monoid());
 }
 
-/// The index of each lane of the line read `line_index` lines into the row, `row_lanes` of its
-/// lanes holding one row's values: along the row, consecutive values; across rows, the line's own
-/// position, each lane in its own row.
+/// The index of each lane of the line read `line_index` lines into a row of `values` values: along
+/// the row (`lines_along` the reduced dimension), consecutive values; across rows, the line's own
+/// position, each lane in its own row. A lane past the row's end reads the identity, so it takes
+/// the identity's index, `u32::MAX`, which every read value's beats.
 #[cube(harness)]
-pub(crate) fn lane_indices<N: Size>(
+fn lane_indices<N: Size>(
     line_index: usize,
-    #[comptime] row_lanes: usize,
+    values: usize,
+    #[comptime] lines_along: Dimension,
 ) -> Vector<u32, N> {
-    match row_lanes > 1 {
+    let positions = match comptime!(lines_along == REDUCED) {
         true => consecutive_indices_of_line::<N>(line_index),
         false => Vector::new(line_index as u32),
-    }
+    };
+    // Unchecked on this hot path: only an index carrier reads them, and its row holds fewer than
+    // `u32::MAX` values (the work item's Assumption), so the casts keep every position.
+    let within = positions.less_than(&Vector::new(values as u32));
+    select_many(within, positions, Vector::new(u32::MAX))
+}
+
+/// The values of a row `item` reads as `lines` lines `N` lanes wide.
+#[cube(harness)]
+pub fn row_value_count<N: Size>(lines: usize, #[comptime] item: ReduceWorkItem) -> usize {
+    let width = N::value();
+    lines * comptime!(item.row_lanes_at_lane_count(width))
 }
 
 /// The indices of the `N` consecutive values of the line read `line_index` lines into a row.
@@ -74,20 +84,19 @@ fn consecutive_indices_of_line<N: Size>(line_index: usize) -> Vector<u32, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reduce::ReduceOperation;
+    use crate::reduce::{BATCH, ReduceOperation};
     use cubecl::TestRuntime;
 
     /// `line` read into a sum of magnitudes' carrier that holds one.
     #[cube(harness)]
     fn accumulated<N: Size>(line: Vector<i32, N>) -> Vector<f32, N> {
-        let row_lanes = N::value();
         let mut acc = Vector::<f32, N>::new(1.0);
         accumulate_read::<i32, f32, N, Vector<f32, N>>(
             &mut acc,
             line,
             0,
             0,
-            row_lanes,
+            4,
             comptime!(ReduceWorkItem::along_f32(ReduceOperation::MaxAbs)),
         );
         acc
@@ -132,14 +141,51 @@ mod tests {
     /// The third line of a row whose four lanes all hold its values: the row's values 8 to 11.
     #[test]
     fn a_line_along_a_row_indexes_its_values() {
-        let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 4);
+        let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 12, REDUCED);
         assert_eq!(indices, [8, 9, 10, 11]);
     }
 
     /// The third line where each lane is its own row's: every lane at its row's third value.
     #[test]
     fn a_line_across_rows_indexes_its_position() {
-        let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 1);
+        let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 3, BATCH);
         assert_eq!(indices, [2, 2, 2, 2]);
+    }
+
+    /// The third line of a row of ten values, four a line: its last two lanes lie past the row.
+    #[test]
+    fn a_lane_past_the_row_takes_the_identitys_index() {
+        let indices = lane_indices::harness::<TestRuntime, Const<4>>(2, 10, REDUCED);
+        assert_eq!(indices, [8, 9, u32::MAX, u32::MAX]);
+    }
+
+    /// Three lines along a row, four lanes of it a line.
+    #[test]
+    fn lines_along_a_row_hold_their_lanes_values() {
+        let item = ReduceWorkItem::along_f32(ReduceOperation::Sum);
+        assert_eq!(
+            row_value_count::harness::<TestRuntime, Const<4>>(3, item),
+            12
+        );
+    }
+
+    /// Three lines across rows: a value of each row a line.
+    #[test]
+    fn lines_across_rows_hold_a_value_each() {
+        let item = ReduceWorkItem {
+            lines_along: BATCH,
+            ..ReduceWorkItem::along_f32(ReduceOperation::Sum)
+        };
+        assert_eq!(
+            row_value_count::harness::<TestRuntime, Const<4>>(3, item),
+            3
+        );
+    }
+
+    /// The fourth line where each lane is its own row's, the rows three values long.
+    #[test]
+    fn a_line_past_the_rows_takes_the_identitys_index() {
+        let indices = lane_indices::harness::<TestRuntime, Const<4>>(3, 3, BATCH);
+        assert_eq!(indices, [u32::MAX; 4]);
     }
 }

@@ -1,7 +1,8 @@
 //! What every interpolate microkernel computes alone: each output cell its window's taps inside
 //! the input, each weighted, summed.
 
-use crate::launch::interpolate::{Channels, InterpolateLaunch, WindowDimension};
+use crate::launch::interpolate::InterpolateLaunch;
+use crate::launch::{Channels, WindowDimension};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -9,8 +10,8 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// An interpolation on the host: its NHWC input and its weights, eighths and sixteenths exact in
 /// `f16`, and what it writes.
@@ -43,11 +44,6 @@ impl HostInterpolate {
         let ([h, w], c) = (windowed.input, windowed.channels);
         let [rows, cols] = windowed.windows;
         let [out_h, out_w] = windowed.outputs();
-        let inside = |window: WindowDimension, output: usize, tap: usize, extent: usize| {
-            (output * window.stride + tap * window.dilation)
-                .checked_sub(window.padding)
-                .filter(|&at| at < extent)
-        };
         let mut out = Vec::with_capacity(out_h * out_w * c);
         for oh in 0..out_h {
             for ow in 0..out_w {
@@ -55,9 +51,10 @@ impl HostInterpolate {
                     let mut sum = 0.0;
                     for th in 0..rows.taps {
                         for tw in 0..cols.taps {
-                            let (Some(ih), Some(iw)) =
-                                (inside(rows, oh, th, h), inside(cols, ow, tw, w))
-                            else {
+                            let (Some(ih), Some(iw)) = (
+                                rows.input_position(oh, th, h),
+                                cols.input_position(ow, tw, w),
+                            ) else {
                                 continue;
                             };
                             let weight =
@@ -73,20 +70,25 @@ impl HostInterpolate {
     }
 }
 
-/// The interpolate microkernel `hw` picks for each case.
-pub(crate) struct Interpolate {
+/// The interpolate microkernel each case picks, launched on `hw`.
+pub struct Interpolate {
     pub hw: Hardware,
 }
 
-/// An input of `element` resampled under `windows`, a unit `channel_block` channels a step.
+/// An input of `element` resampled under `windows`, a unit `channel_block` channels a step, bound
+/// in lines as wide as the microkernel admits up to `widest`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct InterpolateCase {
+pub struct InterpolateCase {
+    /// The device whose pick the case launches: its register layout, split along the edge where
+    /// a core sweeps the units, fanned over components where cubes spread, runs anywhere.
+    pub picked_on: fn() -> Hardware,
     pub element: ElemType,
     pub windows: [WindowDimension; 2],
     pub input: [usize; 2],
     /// Channels per unit of the plane: the case has `channel_block · plane · walks` channels.
     pub channel_block: usize,
     pub walks: usize,
+    pub widest: usize,
 }
 
 impl Interpolate {
@@ -97,10 +99,11 @@ impl Interpolate {
         let per_unit = case.channel_block;
         let count = per_unit * self.hw.dispatch_plane_size() as usize * case.walks;
         InterpolateLaunch::new(
-            &self.hw,
+            [&self.hw, &(case.picked_on)()],
             case.windows,
             case.input,
             Channels { count, per_unit },
+            case.widest,
         )
     }
 }

@@ -1,23 +1,32 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// The factor a row is scaled by, `1 / sqrt(sum / dim + epsilon)` for a row whose squares sum to
-/// `sum`: the epsilon a call passes, the dim its kernel is compiled for.
+/// The factor a row is scaled by, `1 / sqrt(sum / dim + epsilon)` for a row of `dim` elements
+/// whose squares sum to `sum`.
 #[derive(CubeType)]
 pub struct RmsNormScale {
     epsilon: f32,
-    #[cube(comptime)]
-    dim: usize,
+    dim: f32,
 }
 
 #[cube]
 impl RmsNormScale {
-    pub fn new(epsilon: f32, #[comptime] dim: usize) -> Self {
-        RmsNormScale { epsilon, dim }
+    /// The scale of rows of `dim` elements under `epsilon`.
+    pub fn new(epsilon: f32, dim: usize) -> Self {
+        RmsNormScale {
+            epsilon,
+            dim: f32::cast_from(dim),
+        }
     }
 
     /// The factor of a row whose squares sum to `sum`.
-    pub fn of(&self, sum: f32) -> f32 {
-        let dim = f32::cast_from(comptime!(self.dim as u32));
-        1.0f32 / (sum / dim + self.epsilon).sqrt()
+    pub fn of_square_sum(&self, sum: f32) -> f32 {
+        inverse_root_mean(sum, self.dim, self.epsilon)
     }
+}
+
+/// `1 / sqrt(sum / dim + epsilon)`: the inverse root of the mean of `dim` squares summing to
+/// `sum`, `epsilon` added under the root.
+#[cube]
+fn inverse_root_mean(sum: f32, dim: f32, epsilon: f32) -> f32 {
+    1.0f32 / (sum / dim + epsilon).sqrt()
 }

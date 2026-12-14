@@ -1,7 +1,7 @@
 //! The stream of plane fragments: every box's keys on one line its cubes share in runs, a run
 //! holding a box whole writing it, and the runs sharing one leaving partials the last merges.
 
-use cubek_attention::kernels::HypercubeStreamFragmentAttentionRoutine;
+use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
@@ -12,14 +12,14 @@ use crate::attention::{
 /// The routine's lead on every prompt case.
 #[test]
 fn the_hypercube_stream_routine_matches_the_host() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_its_lead(&PROMPTS));
 }
 
 /// Every setting the routine lists at a model's head dim.
 #[test]
 fn every_hypercube_stream_setting_matches_the_host_at_a_head_dim_of_128() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_every_setting(&[PROMPT_WIDE]));
 }
 
@@ -28,7 +28,7 @@ fn every_hypercube_stream_setting_matches_the_host_at_a_head_dim_of_128() {
 /// beside the probabilities cast to `e4m3`, or widened to the query's element by their stage.
 #[test]
 fn every_hypercube_stream_setting_reads_every_fp8_cache() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_FP8));
 }
 
@@ -36,16 +36,20 @@ fn every_hypercube_stream_setting_reads_every_fp8_cache() {
 /// holding a box whole and runs leaving partials alike drain under the values' scale.
 #[test]
 fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
 }
 
 /// Multi-head small-q verification (`f16` KV) at head dim 256 in the shared stream launch.
 #[test]
 fn multi_head_hypercube_stream_matches_the_host_at_head_dim_256() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     let multi_head = forward.settings().into_iter().filter(|settings| {
-        settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeStreamFragment(settings)
+                if settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+        )
     });
     forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256]));
 }
@@ -53,9 +57,13 @@ fn multi_head_hypercube_stream_matches_the_host_at_head_dim_256() {
 /// Multi-head small-q verification (`e4m3` KV) at head dim 256 in the shared stream launch.
 #[test]
 fn multi_head_hypercube_stream_reads_fp8_cache_at_head_dim_256() {
-    let forward = Forward::new(HypercubeStreamFragmentAttentionRoutine);
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     let multi_head = forward.settings().into_iter().filter(|settings| {
-        settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeStreamFragment(settings)
+                if settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+        )
     });
     forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256_FP8]));
 }

@@ -4,6 +4,7 @@
 use super::reference::{Case, Reference};
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, CubeStagedAttentionBackward};
+use cubek_microkernel::attention::plane::ScoreHolder;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 
@@ -140,7 +141,8 @@ fn every_held_cube_setting_masks_causally_over_several_stages_in_f16() {
         .settings(&hw)
         .into_iter()
         .filter(|settings| {
-            settings.query_gradient.holds_its_score() && settings.key_gradient.holds_its_score()
+            settings.query_gradient.holder() == ScoreHolder::Fragments
+                && settings.key_gradient.holder() == ScoreHolder::Fragments
         });
     for settings in held {
         Reference::run(

@@ -1,6 +1,5 @@
-use super::CubeStage;
-use cubecl::tile::launch::{Destination, DestinationLaunch};
-use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor, TileTensorLaunch};
+use super::{CubeStage, OwnerLines};
+use cubecl::tile::{Region, StageStorage, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// A cube's window of a producer's output, and where the cube's owners write their lines: the
@@ -9,6 +8,18 @@ use cubecl::{self as cubecl, cube, prelude::*};
 ///
 /// The stage is the cube's alone, laid out in rows over its box, so an owner's run of it starts
 /// where the owners before it end: the offset an owner hands [`owner`](Self::owner).
+///
+/// # Assumptions
+///
+/// - Every unit of the cube calls [`finish`](Self::finish), after its last write through an
+///   owner's lines.
+///
+/// # Guarantees
+///
+/// - Under [`CubeStage::Direct`] it allocates nothing and issues no barrier.
+/// - Under [`CubeStage::Encoded`] it allocates one stage of shared memory over the cube's box,
+///   and [`finish`](Self::finish) returns only once the cube has met after encoding it, so the
+///   stage may be written again.
 #[derive(CubeType)]
 pub struct CubeStore {
     out: Tile,
@@ -22,80 +33,72 @@ impl CubeStore {
     /// The store of `out`, the cube's window of the output, its lines `N` elements of `E` wide,
     /// written as `form` says.
     pub fn new<E: Float, N: Size>(out: Tile, #[comptime] form: CubeStage) -> CubeStore {
-        let stage = match form.clone() {
-            CubeStage::Direct => out.clone(),
-            CubeStage::Encoded { cube_box } => {
-                Tile::smem::<E>(cube_box, N::value(), StageStorage::STRIDED, 0usize)
-            }
-        };
+        let stage = stage_of::<E, N>(&out, form.clone());
         CubeStore { out, stage, form }
     }
 
     /// Where the owner of `region` writes its lines: its window of the output, or its run of the
     /// stage, which starts `first` lines into it.
     pub fn owner(&self, region: &Region, first: usize) -> OwnerLines {
-        match comptime!(self.form.clone()) {
-            CubeStage::Direct => OwnerLines::window(self.out.at(region)),
-            CubeStage::Encoded { .. } => OwnerLines {
-                tile: self.stage.clone(),
-                first,
-            },
-        }
+        owner_lines(
+            &self.out,
+            &self.stage,
+            region,
+            first,
+            comptime!(self.form.clone()),
+        )
     }
 
-    /// Once every owner has written its lines: nothing more, or the cube meets and encodes its
-    /// stage into its window, calibrating each block's scale from its largest magnitude.
+    /// Once every owner has written its lines: nothing more, or the cube meets, encodes its
+    /// stage into its window, calibrating each block's scale from its largest magnitude, and
+    /// meets again.
     pub fn finish(&mut self) {
-        if comptime!(matches!(self.form, CubeStage::Encoded { .. })) {
-            sync_cube();
-            self.out.quantize_from(&self.stage);
+        encode_stage(&mut self.out, &self.stage, comptime!(self.form.clone()));
+    }
+}
+
+/// What the owners write into under `form`: `out` itself, or a stage of the cube's box.
+#[cube]
+fn stage_of<E: Float, N: Size>(out: &Tile, #[comptime] form: CubeStage) -> Tile {
+    match form {
+        CubeStage::Direct => out.clone(),
+        CubeStage::Encoded { cube_box } => {
+            Tile::smem::<E>(cube_box, N::value(), StageStorage::STRIDED, 0usize)
         }
     }
 }
 
-/// Where one owner writes the lines of its box, in the order its box lays them out: a window it
-/// writes at its own positions, or a run of a cube's stage starting `first` lines in.
-#[derive(CubeType)]
-pub struct OwnerLines {
-    tile: Tile,
+/// The lines the owner of `region` writes under `form`: its window of `out`, or the run of
+/// `stage` that starts `first` lines in.
+#[cube]
+fn owner_lines(
+    out: &Tile,
+    stage: &Tile,
+    region: &Region,
     first: usize,
+    #[comptime] form: CubeStage,
+) -> OwnerLines {
+    match form {
+        CubeStage::Direct => OwnerLines::from_window(out.at(region)),
+        CubeStage::Encoded { .. } => OwnerLines::from_stage_run(stage.clone(), first),
+    }
 }
 
+/// Nothing under a direct `form`; under an encoded one, `stage` encoded into `out`
+/// ([`encode_between_meetings`]).
 #[cube]
-impl OwnerLines {
-    /// The lines of `window`, an owner's window of an output, written where they lie.
-    pub fn window(window: Tile) -> OwnerLines {
-        OwnerLines {
-            tile: window,
-            first: 0usize,
-        }
-    }
-
-    /// Line `line` of the owner's box written as `value`.
-    pub fn write<E: Float, N: Size>(&mut self, line: usize, value: Vector<E, N>) {
-        let mut lines = self.tile.flat_mut::<E, N>();
-        lines.write(self.first + line, value);
+fn encode_stage(out: &mut Tile, stage: &Tile, #[comptime] form: CubeStage) {
+    match form {
+        CubeStage::Direct => {}
+        CubeStage::Encoded { .. } => encode_between_meetings(out, stage),
     }
 }
 
-/// A packed output a producer's cubes encode their rows into ([`CubeStore`]): bound as one tile of
-/// its words under their block scales, as a product reads its packed lhs.
-pub struct Encoded;
-
+/// `stage` encoded into `out` once the cube has met, so every owner's run is written, and the
+/// cube meeting again, so the stage may be written again.
 #[cube]
-impl Destination for Encoded {
-    type Arg<E: Numeric> = TileTensor<'static>;
-    type Served<E: Numeric> = Tile;
-
-    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
-        arg.tile_mut(partitioning)
-    }
-}
-
-impl DestinationLaunch for Encoded {
-    type Operand = TileTensorLaunch;
-
-    fn arg<E: Numeric>(operand: TileTensorLaunch) -> TileTensorLaunch {
-        operand
-    }
+fn encode_between_meetings(out: &mut Tile, stage: &Tile) {
+    sync_cube();
+    out.quantize_from(stage);
+    sync_cube();
 }

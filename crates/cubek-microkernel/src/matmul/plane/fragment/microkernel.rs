@@ -1,3 +1,4 @@
+use crate::matmul::plane::PlaneStep;
 use crate::matmul::{MatmulOperands, MatmulRead};
 use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Instruction, Region, Space, Tile, Walk};
@@ -13,6 +14,21 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// takes at its first coordinate: where a stage holds two products over one region, as attention's
 /// score and value, each walks its own dimensions and holds the other's. Each leaf reads its window
 /// of each operand as `reads` says, its fragments loaded as `fragments` says.
+///
+/// # Assumptions
+///
+/// - `held`, where set, leaves exactly one dimension the product contracts, and `reads` matches
+///   how `a` and `b` are bound.
+/// - `sum` was opened on the instruction the plane's tile was sized for.
+///
+/// # Guarantees
+///
+/// - `sum` holds what it held plus `a · b` over `plane`.
+///
+/// # Panics
+///
+/// - At expansion, where `held` is set, both operands are read at runtime offsets and it leaves no
+///   contracted dimension or more than one.
 #[cube]
 pub fn plane_fragment_microkernel(
     plane: &Region,
@@ -23,7 +39,7 @@ pub fn plane_fragment_microkernel(
     #[comptime] reads: MatmulOperands<MatmulRead>,
     #[comptime] fragments: FragmentLoads,
 ) {
-    KWalk::steps(plane, sum, a, b, held, reads, fragments);
+    walk_steps(plane, sum, a, b, held, reads, fragments);
 }
 
 /// How a plane walks its steps of `K`.
@@ -71,50 +87,6 @@ impl KWalk {
 
 #[cube]
 impl KWalk {
-    /// Every step contracted straight into `sum`, a grid of fragments in one call, which loads
-    /// each operand's fragments once. Each step takes `held` at its first coordinate.
-    fn steps(
-        plane: &Region,
-        sum: &Tile,
-        a: &Tile,
-        b: &Tile,
-        #[comptime] held: Option<Dimension>,
-        #[comptime] reads: MatmulOperands<MatmulRead>,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        let (a_shared, b_shared) = (a.is_shared(), b.is_shared());
-        let instruction = sum.sum_instruction();
-        let walk = comptime!(KWalk::new(
-            held,
-            a_shared && b_shared && instruction != Instruction::Wgmma,
-            &a.space(),
-            &b.space(),
-            &sum.space()
-        ));
-
-        match walk {
-            KWalk::Unrolled => {
-                for step in KWalk::held_steps(plane, held).unrolled() {
-                    KWalk::step(&step, sum, a, b, reads, fragments);
-                }
-            }
-            KWalk::Rolled => {
-                for step in KWalk::held_steps(plane, held) {
-                    KWalk::step(&step, sum, a, b, reads, fragments);
-                }
-            }
-            KWalk::Routed(k) => {
-                let depth = KWalk::held_steps(plane, held).total()
-                    / KWalk::held_steps(plane, held).routed(k, 0usize).total();
-                for k_step in 0..depth {
-                    for step in KWalk::held_steps(plane, held).routed(k, k_step).unrolled() {
-                        KWalk::step(&step, sum, a, b, reads, fragments);
-                    }
-                }
-            }
-        }
-    }
-
     /// The steps `plane`'s walk takes, each at `held`'s first coordinate.
     fn held_steps(plane: &Region, #[comptime] held: Option<Dimension>) -> Walk {
         match held {
@@ -122,41 +94,100 @@ impl KWalk {
             None => plane.walk(),
         }
     }
+}
 
-    /// One step of [`steps`](Self::steps).
-    fn step(
-        step: &Region,
-        sum: &Tile,
-        a: &Tile,
-        b: &Tile,
-        #[comptime] reads: MatmulOperands<MatmulRead>,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        let mut step = plane_step(step, sum, a, b, reads);
-        step.sum.mma_loading(&step.lhs, &step.rhs, fragments)
+/// Every step contracted straight into `sum`, a grid of fragments in one call, which loads each
+/// operand's fragments once. Each step takes `held` at its first coordinate.
+#[cube]
+fn walk_steps(
+    plane: &Region,
+    sum: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] held: Option<Dimension>,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let (a_shared, b_shared) = (a.is_shared(), b.is_shared());
+    let instruction = sum.sum_instruction();
+    let walk = comptime!(KWalk::new(
+        held,
+        a_shared && b_shared && instruction != Instruction::Wgmma,
+        &a.space(),
+        &b.space(),
+        &sum.space()
+    ));
+
+    match walk {
+        KWalk::Unrolled => unrolled_steps(plane, sum, a, b, held, reads, fragments),
+        KWalk::Rolled => rolled_steps(plane, sum, a, b, held, reads, fragments),
+        KWalk::Routed(k) => routed_steps(plane, sum, a, b, k, held, reads, fragments),
     }
 }
 
-/// One step of a plane's walk of `K`: the accumulator's window at it and the factors it
-/// contracts, each read as `reads` says.
-#[derive(CubeType)]
-pub(crate) struct PlaneStep {
-    pub sum: Tile,
-    pub lhs: Tile,
-    pub rhs: Tile,
+/// Every step of `plane`'s walk, unrolled.
+#[cube]
+fn unrolled_steps(
+    plane: &Region,
+    sum: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] held: Option<Dimension>,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    for step in KWalk::held_steps(plane, held).unrolled() {
+        contract_step(&step, sum, a, b, reads, fragments);
+    }
 }
 
-/// The [`PlaneStep`] at `step` of a plane contracting `a · b` into `sum`.
+/// Every step of `plane`'s walk, in a rolled loop.
 #[cube]
-pub(crate) fn plane_step(
+fn rolled_steps(
+    plane: &Region,
+    sum: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] held: Option<Dimension>,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    for step in KWalk::held_steps(plane, held) {
+        contract_step(&step, sum, a, b, reads, fragments);
+    }
+}
+
+/// Every step of `plane`'s walk, `k` in a rolled loop and each position of `k` unrolled.
+#[cube]
+fn routed_steps(
+    plane: &Region,
+    sum: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] k: Dimension,
+    #[comptime] held: Option<Dimension>,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let depth = KWalk::held_steps(plane, held).total()
+        / KWalk::held_steps(plane, held).routed(k, 0usize).total();
+    for k_step in 0..depth {
+        for step in KWalk::held_steps(plane, held).routed(k, k_step).unrolled() {
+            contract_step(&step, sum, a, b, reads, fragments);
+        }
+    }
+}
+
+/// One step of `walk_steps`: `a · b` over `step` added into `sum`.
+#[cube]
+fn contract_step(
     step: &Region,
     sum: &Tile,
     a: &Tile,
     b: &Tile,
     #[comptime] reads: MatmulOperands<MatmulRead>,
-) -> PlaneStep {
-    let sum = sum.at(step);
-    let rhs = MatmulRead::leaf(&sum, &b.at(step), reads.rhs);
-    let lhs = MatmulRead::leaf(&sum, &a.at(step), reads.lhs);
-    PlaneStep { sum, lhs, rhs }
+    #[comptime] fragments: FragmentLoads,
+) {
+    let mut step = PlaneStep::new(step, sum, a, b, reads);
+    step.sum.mma_loading(&step.lhs, &step.rhs, fragments)
 }

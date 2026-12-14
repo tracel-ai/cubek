@@ -1,8 +1,8 @@
 //! What every SwiGLU microkernel computes alone: each fused row `[gate | up]` gated into
 //! `silu(gate) ⊙ up`.
 
-use crate::launch::RowBatch;
 use crate::launch::swiglu::SwigluLaunch;
+use crate::launch::{Lines, RowBatch};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -11,27 +11,25 @@ use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A SwiGLU on the host: its fused rows, eighths between `-4` and `4`, exact in `f16`, and what it
-/// writes.
-struct HostSwiglu {
-    input: Vec<f32>,
+/// A SwiGLU on the host, the one reference every SwiGLU microkernel is checked against: its fused
+/// rows `[rows, 2, dim]`, eighths between `-4` and `4`, exact in `f16`, and what it writes.
+pub struct HostSwiglu {
+    pub input: Vec<f32>,
     batch: RowBatch,
 }
 
 impl HostSwiglu {
-    fn new(batch: RowBatch) -> Self {
+    pub fn new(batch: RowBatch) -> Self {
         let RowBatch { rows, dim } = batch;
-        let input = (0..rows * 2 * dim)
-            .map(|i| ((i * 37) % 65) as f32 / 8.0 - 4.0)
-            .collect();
+        let input = RowBatch::eighths(rows * 2 * dim);
         Self { input, batch }
     }
 
     /// `silu(gate) · up`, `[rows, dim]`.
-    fn out(&self) -> HostData {
+    pub fn out(&self) -> HostData {
         let RowBatch { rows, dim } = self.batch;
         let out = (0..rows * dim)
             .map(|idx| {
@@ -46,16 +44,19 @@ impl HostSwiglu {
 }
 
 /// The SwiGLU microkernel `hw` picks for each case.
-pub(crate) struct Swiglu {
+pub struct Swiglu {
     pub hw: Hardware,
 }
 
-/// Rows of `element`, each half `dim` wide, gated at the microkernel's `settings`.
+/// Rows of `element`, each half `dim` wide, gated at the microkernel's `settings`, planned at the
+/// width `planned` says and its operands bound as `bound` says.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SwigluCase {
+pub struct SwigluCase {
     pub element: ElemType,
     pub batch: RowBatch,
     pub settings: CubeSwigluMicrokernelSettings,
+    pub planned: Lines,
+    pub bound: Lines,
 }
 
 impl Swiglu {
@@ -63,7 +64,14 @@ impl Swiglu {
     ///
     /// Why the device runs no SwiGLU microkernel at `case`.
     fn launch_at(&self, case: &SwigluCase) -> Result<SwigluLaunch, Decline> {
-        SwigluLaunch::new(&self.hw, case.element, case.batch, &case.settings)
+        SwigluLaunch::new(
+            &self.hw,
+            case.element,
+            case.batch,
+            &case.settings,
+            case.planned,
+            case.bound,
+        )
     }
 }
 

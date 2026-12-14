@@ -1,15 +1,17 @@
 use super::kernel::{
-    hypercube_attention_partial_kernel, hypercube_attention_partial_packed_kernel,
+    hypercube_shuffle_partial_attention_kernel, hypercube_shuffle_partial_attention_packed_kernel,
 };
 use crate::kernels::{
-    AttentionCacheBinding, AttentionRoutineProblem, AttentionSplitSlots, AttentionTensors,
-    HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
-    HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding, PartialAttentionRoutine,
+    AttentionBinder, AttentionCacheBinding, AttentionPartialSlots, AttentionRoutine,
+    AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspaceArgs, HypercubeMerge,
+    HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
+    HypercubeShuffleAttentionRoutineSettings, HypercubeShuffleLaunch, HypercubeShuffleMerge,
+    PackedCacheBinding, PartialAttentionRoutine, PartialSlotsAttentionWorkspaceView,
+    PlaneSplitKeysMergeAttentionProblem,
 };
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_std::routine::Grid;
 
 /// The hypercube shuffle stopped at its partials: every cube leaves its run's partial in its slot,
@@ -17,52 +19,75 @@ use cubek_std::routine::Grid;
 /// ([`HypercubeMerge::SecondLaunch`]). Every query is merged at once rather than one plane a box,
 /// and no cube reads another's stores, so it runs on every device that has a plane width.
 pub type HypercubeShufflePartialAttentionRoutine =
-    HypercubeShuffleAttentionRoutine<HypercubePartialShuffle>;
+    HypercubeShuffleAttentionRoutine<PartialHypercubeShuffleMerge>;
+
+/// The settings of the hypercube shuffle that leaves its partials to the split-keys merge.
+pub type HypercubeShufflePartialAttentionRoutineSettings = HypercubeShuffleAttentionRoutineSettings;
+
+/// What [`HypercubeShufflePartialAttentionRoutine`] compiles.
+pub type HypercubeShufflePartialAttentionRoutineBlueprint =
+    HypercubeShuffleAttentionRoutineBlueprint;
 
 /// The merge of [`HypercubeShufflePartialAttentionRoutine`]: none of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HypercubePartialShuffle;
+pub struct PartialHypercubeShuffleMerge;
 
-impl HypercubeShuffleMerge for HypercubePartialShuffle {
+impl HypercubeShuffleMerge for PartialHypercubeShuffleMerge {
     const MERGE: HypercubeMerge = HypercubeMerge::SecondLaunch;
-    const NAME: &'static str = "hypercube-shuffle-partial-attention";
+    type Kept = PartialSlotsAttentionWorkspaceView;
 }
 
-impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+impl PartialAttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
     for HypercubeShufflePartialAttentionRoutine
 {
-    fn merge_shape(
-        &self,
+    fn merge_problem(
         problem: &AttentionRoutineProblem,
-        blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> HypercubeMergeShape {
-        HypercubeShuffleAttentionRoutine::merge_shape(self, problem, blueprint)
+        blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint,
+    ) -> PlaneSplitKeysMergeAttentionProblem {
+        PlaneSplitKeysMergeAttentionProblem::of_partials(
+            problem,
+            Self::slots_shape(problem, blueprint).plane().splits(),
+            Self::slot_width(blueprint),
+        )
     }
 
     /// The query's: the plane shuffle lines every operand alike.
-    fn slot_width(&self, blueprint: &HypercubeShuffleAttentionRoutineBlueprint) -> usize {
+    fn slot_width(blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint) -> usize {
         blueprint.widths.query
+    }
+}
+
+impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
+    for HypercubeShufflePartialAttentionRoutine
+{
+    type Kept = <PartialHypercubeShuffleMerge as HypercubeShuffleMerge>::Kept;
+
+    /// A slot for each cube sharing a box, for every query.
+    fn kept_shape(
+        _problem: &AttentionRoutineProblem,
+        blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint,
+    ) -> AttentionSlotsShape {
+        Self::slots(blueprint)
     }
 
     /// Every cube leaving its partial in its slot. The keys and values are tiles, or a packed
     /// cache decoded as the planes read it.
-    fn dispatch(
-        &self,
-        tensors: &AttentionTensors,
-        blueprint: HypercubeShuffleAttentionRoutineBlueprint,
+    fn bind<'a>(
+        binder: &AttentionBinder<'a>,
+        args: AttentionWorkspaceArgs<AttentionPartialSlots>,
+        blueprint: HypercubeShufflePartialAttentionRoutineBlueprint,
         grid: Grid,
-        slots: &AttentionSplitSlots,
-    ) -> Result<(), Decline> {
-        let binding = tensors.bind(&blueprint, &grid)?;
-        let shape =
-            HypercubeShuffleAttentionRoutine::merge_shape(self, &tensors.problem(), &blueprint);
+    ) -> Result<impl FnOnce() + 'a, Decline> {
+        let tensors = binder.tensors();
+        let binding = binder.bind(&blueprint, &grid, &args.query)?;
+        let shape = Self::slots_shape(tensors.problem(), &blueprint);
+        let slots = args.kept.to_args();
         let (launch, cache) =
             HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
-        match cache {
+        Ok(move || match cache {
             AttentionCacheBinding::Tiles { key, value } => leave_over_tiles(launch, key, value),
             AttentionCacheBinding::Packed(cache) => leave_over_packed(launch, cache),
-        }
-        Ok(())
+        })
     }
 }
 
@@ -79,7 +104,7 @@ fn leave_over_tiles(
     // buffers or their table reach. A cube writes no slot but its own, for the queries of its box
     // the problem holds.
     unsafe {
-        hypercube_attention_partial_kernel::launch_unchecked(
+        hypercube_shuffle_partial_attention_kernel::launch_unchecked(
             launch.client,
             launch.cube_count,
             launch.cube_dim,
@@ -97,7 +122,8 @@ fn leave_over_tiles(
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.shape.plane().splits(),
+            launch.shape.plane().val_dim(),
             launch.visibility,
             launch.operand_elements,
         );
@@ -110,7 +136,7 @@ fn leave_over_packed(launch: HypercubeShuffleLaunch, cache: PackedCacheBinding) 
     // SAFETY: as the tiles' launch; a field indexes its codebook, which holds an entry for every
     // index (`PackedAttentionCache::admit`).
     unsafe {
-        hypercube_attention_partial_packed_kernel::launch_unchecked(
+        hypercube_shuffle_partial_attention_packed_kernel::launch_unchecked(
             launch.client,
             launch.cube_count,
             launch.cube_dim,
@@ -129,7 +155,8 @@ fn leave_over_packed(launch: HypercubeShuffleLaunch, cache: PackedCacheBinding) 
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.shape.plane().splits(),
+            launch.shape.plane().val_dim(),
             launch.visibility,
             launch.kernel_elements,
         );

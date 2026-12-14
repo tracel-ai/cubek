@@ -1,7 +1,8 @@
 //! What every max pool microkernel computes alone: each output cell the largest tap of its window
 //! that lies inside the input.
 
-use crate::launch::pool::{Channels, PoolLaunch, WindowDimension};
+use crate::launch::pool::PoolLaunch;
+use crate::launch::{Channels, WindowDimension};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
@@ -9,48 +10,58 @@ use cubecl::zspace::shape;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub const F16: ElemType = ElemType::Float(FloatKind::F16);
+pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A max pool on the host: its NHWC input, distinct eighths exact in `f16` so every window has
-/// one largest tap, and what it writes.
+/// The input's lowest value: it spans 31.25 from there, so every tap is negative and a padded one
+/// read as zero would win its window.
+const LOWEST: f32 = -32.0;
+
+/// A max pool on the host: its NHWC input, distinct eighths from [`LOWEST`] up, exact in `f16` so
+/// every window has one largest tap, NaN where the case says, and what it writes.
 struct HostPool {
     input: Vec<f32>,
     launch: PoolLaunch,
 }
 
 impl HostPool {
-    fn new(launch: PoolLaunch) -> Self {
+    fn new(launch: PoolLaunch, case: &PoolCase) -> Self {
         let [h, w] = launch.windowed.input;
-        let input = (0..h * w * launch.windowed.channels)
-            .map(|i| ((i * 97) % 251) as f32 / 8.0 - 15.0)
+        let mut input: Vec<f32> = (0..h * w * launch.windowed.channels)
+            .map(|i| ((i * 97) % 251) as f32 / 8.0 + LOWEST)
             .collect();
+        if let Some(at) = case.nan_tap {
+            input[at] = f32::NAN;
+        }
         Self { input, launch }
     }
 
-    /// Every output cell's largest tap inside the input, `[1, oh, ow, c]`.
+    /// Every output cell's largest tap inside the input, `[1, oh, ow, c]`: NaN where a tap is,
+    /// `-inf` where no tap lies inside.
     fn out(&self) -> HostData {
         let launch = &self.launch.windowed;
         let ([h, w], c) = (launch.input, launch.channels);
         let [rows, cols] = launch.windows;
         let [out_h, out_w] = launch.outputs();
-        let inside = |window: WindowDimension, output: usize, tap: usize, extent: usize| {
-            (output * window.stride + tap * window.dilation)
-                .checked_sub(window.padding)
-                .filter(|&at| at < extent)
-        };
         let mut out = Vec::with_capacity(out_h * out_w * c);
         for oh in 0..out_h {
             for ow in 0..out_w {
                 for channel in 0..c {
                     let taps = (0..rows.taps).flat_map(|th| {
                         (0..cols.taps).filter_map(move |tw| {
-                            Some((inside(rows, oh, th, h)?, inside(cols, ow, tw, w)?))
+                            Some((
+                                rows.input_position(oh, th, h)?,
+                                cols.input_position(ow, tw, w)?,
+                            ))
                         })
                     });
                     out.push(
                         taps.map(|(ih, iw)| self.input[(ih * w + iw) * c + channel])
-                            .fold(f32::NEG_INFINITY, f32::max),
+                            .fold(f32::NEG_INFINITY, |max, tap| match max.is_nan() {
+                                true => max,
+                                false if tap.is_nan() => tap,
+                                false => max.max(tap),
+                            }),
                     );
                 }
             }
@@ -60,19 +71,23 @@ impl HostPool {
 }
 
 /// The max pool microkernel `hw` picks for each case.
-pub(crate) struct Pool {
+pub struct Pool {
     pub hw: Hardware,
 }
 
-/// An input of `element` pooled under `windows`, a unit `channel_block` channels a step.
+/// An input of `element` pooled under `windows`, a unit `channel_block` channels a step, bound in
+/// lines as wide as the microkernel admits up to `widest`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PoolCase {
+pub struct PoolCase {
     pub element: ElemType,
     pub windows: [WindowDimension; 2],
     pub input: [usize; 2],
     /// Channels per unit of the plane: the case has `channel_block · plane · walks` channels.
     pub channel_block: usize,
     pub walks: usize,
+    pub widest: usize,
+    /// The index in the NHWC input of a tap made NaN, if any.
+    pub nan_tap: Option<usize>,
 }
 
 impl Pool {
@@ -87,6 +102,7 @@ impl Pool {
             case.windows,
             case.input,
             Channels { count, per_unit },
+            case.widest,
         )
     }
 }
@@ -99,7 +115,7 @@ impl ScopeChecker for Pool {
         let windowed = launch.windowed;
         let ([h, w], c) = (windowed.input, windowed.channels);
         let [out_h, out_w] = windowed.outputs();
-        let host = HostPool::new(launch);
+        let host = HostPool::new(launch, case);
         let input = TestInput::builder(client.clone(), shape![1, h, w, c])
             .dtype(case.element)
             .custom(host.input)
@@ -125,7 +141,7 @@ impl ScopeChecker for Pool {
         let launch = self
             .launch_at(case)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        vec![HostPool::new(launch).out()]
+        vec![HostPool::new(launch, case).out()]
     }
 
     /// A max picks one of its taps: exact.

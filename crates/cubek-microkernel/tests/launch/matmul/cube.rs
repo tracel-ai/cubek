@@ -4,12 +4,12 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Dimension, Partitioning, SoftwareMatmul, StageStorage, Tile, TileTensor};
+use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
-    CubeMeet, CubeShuffleMicrokernel, CubeShuffleMicrokernelSettings, CubeStagedMicrokernel,
-    CubeStagedMicrokernelSettings, CubeStagedNeighbours, CubeStagedWalk, cube_shuffle_microkernel,
-    cube_staged_microkernel,
+    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeShuffleMatmulResolved,
+    CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolved,
+    CubeStagedNeighbours,
 };
 use cubek_microkernel::matmul::{
     MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
@@ -25,7 +25,7 @@ use crate::launch::Lines;
 /// of the cube's step of `K` deep, its operands `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct CubeShuffleLaunch {
-    pub microkernel: CubeShuffleMicrokernel,
+    pub microkernel: CubeShuffleMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     rows: WholeRows,
@@ -44,16 +44,16 @@ impl CubeShuffleLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &CubeShuffleMicrokernelSettings,
+        settings: &CubeShuffleMatmulMicrokernelSettings,
         rows: WholeRows,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
         let item = elements.work_item_of(MatmulRows::Whole(rows.0), Self::RHS);
-        let microkernel = CubeShuffleMicrokernel::best(hw, &item, settings)?;
+        let microkernel = CubeShuffleMatmulMicrokernel::best(hw, &item, settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
-        let levels = microkernel.tiling().cubes(&[M, N]).build();
+        let levels = microkernel.statement().tiling.cubes(&[M, N]).build();
         Ok(Self {
             microkernel,
             elements,
@@ -87,7 +87,7 @@ impl MatmulLaunch for CubeShuffleLaunch {
         let microkernel = &self.microkernel;
         let launcher = self
             .one_cube
-            .launcher(client, microkernel.plane.plane_width() as u32)?;
+            .launcher(client, microkernel.plane_width() as u32)?;
         let [lhs, rhs, out] =
             self.elements
                 .bound(&launcher, [lhs, rhs, out], self.rhs_layout(), self.widths);
@@ -103,11 +103,8 @@ impl MatmulLaunch for CubeShuffleLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                microkernel.plane.software_matmul(),
-                microkernel.meet,
-                microkernel.split(),
-                microkernel.planes_along_k.get(),
-                microkernel.plane.reads(
+                microkernel.resolved(),
+                microkernel.reads(
                     &self
                         .elements
                         .work_item_of(MatmulRows::Whole(self.rows.0), Self::RHS),
@@ -120,6 +117,12 @@ impl MatmulLaunch for CubeShuffleLaunch {
 }
 
 /// The one cube's planes taking `K` in turns and meeting in one accumulator.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`, every row held whole.
+/// - `rhs`: float tile tensor laid in columns, bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -130,10 +133,7 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] block: Option<SoftwareMatmul>,
-    #[comptime] meet: CubeMeet,
-    #[comptime] split: Dimension,
-    #[comptime] planes: usize,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
@@ -141,17 +141,9 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for cube in &partitioning {
-        cube_shuffle_microkernel::<EA, Tile>(
-            &cube,
-            &c,
-            &a.at(&cube),
-            &b.at(&cube),
-            block,
-            meet,
-            split,
-            planes,
-            reads,
-        );
+        microkernel
+            .runtime()
+            .matmul::<EA, Tile>(&cube, &c, &a.at(&cube), &b.at(&cube), reads);
     }
 }
 
@@ -160,37 +152,56 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
 /// values a line.
 #[derive(Debug, Clone)]
 pub struct CubeStagedLaunch {
-    pub microkernel: CubeStagedMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
+    walk: CubeStagedMatmulResolved,
     storage: StageStorage,
     plane_width: u32,
     one_cube: OneCube,
 }
 
 impl CubeStagedLaunch {
+    /// The first cube staged microkernel `hw` lists at `settings` ([`nth`](Self::nth)).
+    ///
     /// # Errors
     ///
-    /// Why the device runs none, or cannot hold its stages in its shared memory.
+    /// As [`nth`](Self::nth).
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &CubeStagedMicrokernelSettings,
+        settings: &CubeStagedMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
+        Self::nth(hw, elements, settings, lines, steps, 0)
+    }
+
+    /// The cube staged microkernel `hw` lists at `settings` in place `nth` of those staging their
+    /// inputs as they lie: a stage the fill decodes binds its input as words, which this launch's
+    /// plain bindings do not.
+    ///
+    /// # Errors
+    ///
+    /// Why the device runs no such candidate, or cannot hold its stages in its shared memory.
+    pub fn nth(
+        hw: &Hardware,
+        elements: MatmulElements,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        lines: Lines,
+        steps: usize,
+        nth: usize,
+    ) -> Result<Self, Decline> {
         let item = elements.work_item();
-        CubeStagedMicrokernel::admits(&item)?;
-        // A stage the fill decodes binds its input as words, which this launch's plain bindings
-        // do not: the first candidate staging its inputs as they lie.
-        let microkernel = CubeStagedMicrokernel::candidates(hw, &item, settings)
-            .find(|candidate| candidate.decoded().is_none())
+        CubeStagedMatmulMicrokernel::admits(&item)?;
+        let microkernel = CubeStagedMatmulMicrokernel::candidates(hw, &item, settings)
+            .filter(|candidate| candidate.decoded().is_none())
+            .nth(nth)
             .ok_or(Decline::Unserved {
-                why: "every cube staged candidate decodes its stages, which bind words",
+                why: "no cube staged candidate in that place stages its inputs as they lie: the device lists fewer, or they decode their stages, which bind words",
             })?;
         let contracted = microkernel.contracted(&item);
         let placed = OneCube::new(
-            microkernel.tiling().cubes(&[M, N]).build(),
+            microkernel.statement().tiling.cubes(&[M, N]).build(),
             ComputeScope::Cube,
             steps,
         );
@@ -215,9 +226,9 @@ impl CubeStagedLaunch {
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&one_cube.cube_space(), &mut vectorization);
         Ok(Self {
-            microkernel,
             elements,
             widths: elements.widths(hw, lines, &vectorization),
+            walk: resolved.walk,
             storage: resolved.storage,
             plane_width: resolved.plane_width,
             one_cube,
@@ -256,7 +267,7 @@ impl MatmulLaunch for CubeStagedLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                self.microkernel.walk(),
+                self.walk,
                 self.storage.clone(),
                 [self.elements.sum, self.elements.input],
             );
@@ -266,6 +277,12 @@ impl MatmulLaunch for CubeStagedLaunch {
 }
 
 /// The one cube walking its box's `K` a stage at a time.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`.
+/// - `rhs`: float tile tensor bound through `partitioning`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -276,7 +293,7 @@ fn cube_staged_kernel<EA: Numeric, EL: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] walk: CubeStagedWalk,
+    #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL)] _elements: [ElemType; 2],
 ) {
@@ -285,13 +302,12 @@ fn cube_staged_kernel<EA: Numeric, EL: Numeric>(
     let c = out.tile_mut(&partitioning);
     for cube in &partitioning {
         let b = b.at(&cube);
-        cube_staged_microkernel::<EA, Tile>(
+        walk.runtime().matmul::<EA, Tile>(
             cube.walk_within(&b),
             &a.at(&cube),
             &b,
             &c,
             &cube,
-            walk,
             storage.clone(),
         );
     }
