@@ -31,6 +31,10 @@ impl WorkspaceSizer {
     /// The bytes every last-arrival setting that admits `key` on `hw` fits in, or `None` where none
     /// does.
     pub fn size(&self, hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
+        // No last-arrival setting serves an index table, whose exact slab count would fill the map.
+        if key.index.is_some() {
+            return None;
+        }
         if let Some(sized) = self.sized(hw, key) {
             return sized;
         }
