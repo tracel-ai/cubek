@@ -6,10 +6,12 @@ use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
-    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS, Forward, PROMPT,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WIDE_SINKS,
+    DECODE, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS,
+    DECODES_WINDOWED_LONG_DISTANCE, DECODES_WINDOWED_LONG_SINKS, Forward, PROMPT,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_SINKS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WIDE_SINKS,
+    PROMPTS_WINDOWED_LONG_DISTANCE, PROMPTS_WINDOWED_LONG_SINKS,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -46,6 +48,8 @@ fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
 fn the_cube_shuffle_routine_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
 }
 
 /// Every cube shuffle setting under a distance bias on a decode step, at every placement: a
@@ -77,6 +81,8 @@ fn the_cube_shuffle_routine_takes_in_sinks() {
     .concat();
     forward.check(forward.at_its_lead(&cases));
     forward.assert_a_negligible_sink_changes_no_bit(&[PROMPT, DECODE]);
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_SINKS));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_SINKS));
 }
 
 /// One plane along each head's keys takes its rows' sinks in as it stores them, over steps and
@@ -94,4 +100,16 @@ fn one_plane_along_the_keys_takes_in_sinks() {
     };
     let cases = [PROMPTS_SINKS.as_slice(), &PROMPTS_WIDE_SINKS].concat();
     forward.check(forward.at([whole], &cases));
+}
+
+/// The cube shuffle routine over long sliding-window cases, both unpaged and paged.
+#[test]
+fn cube_shuffle_windowed_long_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_LONG,
+        PROMPT_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_FIRST_LONG,
+    ]));
 }

@@ -3,7 +3,7 @@ use crate::attention::plane::{
 };
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead, AttentionWorkItem, B,
-    CacheLines, CacheOrder, D, DV, G, KV, Q, S,
+    CacheLines, CacheOrder, D, DV, G, KV, Q, S, StepRange,
 };
 use crate::matmul::plane::{
     PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
@@ -81,9 +81,9 @@ pub const BLOCK_ROW_BYTES: usize = 128;
 #[cube]
 impl PlaneFragmentAttentionMicrokernel {
     /// One plane's rows: the plane stages its query once and its keys and values a stage at a
-    /// time, holding as many stages in flight as `pipelining` says, takes every stage of its first
-    /// `steps` into its rows, drains them into `out` normalized, and writes each row's logsumexp
-    /// where the caller asks for it. Run by one plane, whose units call it together; it meets on
+    /// time, holding as many stages in flight as `pipelining` says, takes every stage of `steps`
+    /// into its rows, drains them into `out` normalized, and writes each row's logsumexp where
+    /// the caller asks for it. Run by one plane, whose units call it together; it meets on
     /// `sync_plane` only.
     ///
     /// `out`, `logsumexp`, `query`, `key`, `value` and `bias` are windowed to `rows`; `planes` is
@@ -92,16 +92,16 @@ impl PlaneFragmentAttentionMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), and `steps` is at most
-    ///   the walk's.
+    /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), and
+    ///   `steps.first_step + steps.step_count <= rows.walk().total()`.
     /// - Every plane of the cube takes the same `steps`: a backend may lower `sync_plane` to a
     ///   barrier of the whole cube, as WGSL does.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
-    ///   over the keys of the first `steps` stages, normalized, and its row of `logsumexp`, where
-    ///   it is given, the log-sum-exp of those scores.
+    ///   over the keys of `steps`, normalized, and its row of `logsumexp`, where it is given, the
+    ///   log-sum-exp of those scores.
     /// - Writes every cell of `out`, and of `logsumexp` where it is given, and no other.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, EV: Float>(
@@ -113,7 +113,7 @@ impl PlaneFragmentAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &Tile,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
         #[comptime] planes: usize,

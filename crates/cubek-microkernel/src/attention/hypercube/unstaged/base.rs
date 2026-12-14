@@ -40,15 +40,15 @@ impl HypercubeUnstagedAttentionMicrokernel {
     /// splitting the same queries' keys first merging on `sync_cube`. Returns the box as the slots
     /// hold it.
     ///
-    /// `run` is the cube level's walk, this cube's run of the steps of keys or the pages of them,
-    /// of which it takes the first `steps`. `query`, which spans no key, is windowed to the box;
+    /// `run` is this cube's walk ranged to the steps of keys or pages it walks, and `cube_slot` is
+    /// its dense merge slot in `0..splits`. `query`, which spans no key, is windowed to the box;
     /// `key` and `value` are where each step's lines come from, `value_dim` elements of a value,
     /// each row seeing the keys `visible` admits.
     ///
     /// # Assumptions
     ///
-    /// - The cube's run starts at its step, or page, of the first `splits`, the cubes taking them
-    ///   in turns.
+    /// - `splits > 0`, `cube_slot < splits`, and `value_dim` matches `slot_out` and `value`'s `DV`
+    ///   extent.
     ///
     /// # Guarantees
     ///
@@ -56,17 +56,17 @@ impl HypercubeUnstagedAttentionMicrokernel {
     ///   [`cubes_merge`](Self::cubes_merge) reads it: the values weighted by the exponentials of
     ///   its scores less its running max, undivided, in `slot_out`, that max in `slot_max`, and the
     ///   exponentials' sum in `slot_sum`.
-    /// - Writes each row's unnormalized partial into the cube's slot of `slot_out`, `slot_max` and
+    /// - Writes each row's unnormalized partial into `cube_slot` of `slot_out`, `slot_max` and
     ///   `slot_sum`, and no other cell of them.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_partial<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
         &self,
         run: Walk,
+        cube_slot: usize,
         query: &Tile,
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        steps: usize,
         scale: EA,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
@@ -75,8 +75,8 @@ impl HypercubeUnstagedAttentionMicrokernel {
         #[comptime] value_dim: usize,
     ) -> SlotBox {
         self.cube.runtime().attention_partial::<EA, E, N, K, L>(
-            run, query, key, value, visible, steps, scale, slot_out, slot_max, slot_sum, splits,
-            value_dim,
+            run, cube_slot, query, key, value, visible, scale, slot_out, slot_max, slot_sum,
+            splits, value_dim,
         )
     }
 }

@@ -2,14 +2,14 @@ use crate::attention::cube::{CubePlaneLayout, CubeStagedAttentionMicrokernelSett
 use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder};
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, B, CacheOrder, D, DV, KV, S, StepBias,
+    AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S, StepBias, StepRange,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
-use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile, Walk};
+use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -18,6 +18,10 @@ use cubek_std::microkernel::{
 };
 
 mod microkernel;
+
+/// Shared-memory alignment in bytes applied to each scratch allocation used when draining
+/// fragment partials.
+const PARTIAL_SCRATCH_ALIGNMENT_BYTES: usize = 128;
 
 /// A box of queries of some heads of the group a cube owns: its planes each take the rows of one
 /// head with the plane fragments, and the cube stages the keys and values once for all of them,
@@ -67,20 +71,22 @@ impl CubeStagedAttentionMicrokernel {
     /// split the same rows' keys, and each row's logsumexp written where the caller asks for it.
     /// The cube meets on `sync_cube`, its planes each on their own `sync_plane`.
     ///
-    /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes the first
-    /// `steps`, each held as `storage`; `out`, `logsumexp`, `sinks`, `query`, `key`, `value` and
-    /// `bias` are windowed to it. Where there are `sinks`, one logit a row with no value, each
-    /// row's softmax takes it in once, and the logsumexp counts it.
+    /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes `steps`,
+    /// each held as `storage`; `out`, `logsumexp`, `sinks`, `query`, `key`, `value` and `bias` are
+    /// windowed to it. Where there are `sinks`, one logit a row with no value, each row's softmax
+    /// takes it in once, and the logsumexp counts it.
     ///
     /// # Assumptions
     ///
-    /// - `steps` is at most `cube.walk().total()`.
+    /// - `steps.first_step + steps.step_count <= cube.walk().total()`, every step of `steps`
+    ///   before its last lies wholly inside `key` and `value`'s `S` run, and every step wholly
+    ///   inside `bias.seen_by_all` is visible to every in-bounds query of `cube`.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
-    ///   over the keys of the first `steps` stages, normalized, and its row of `logsumexp`, where
-    ///   it is given, the log-sum-exp of those scores.
+    ///   over the keys of `steps`, normalized, and its row of `logsumexp`, where it is given, the
+    ///   log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, EV: Float>(
@@ -93,7 +99,7 @@ impl CubeStagedAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &StepBias,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] storage: StageStorage,
     ) {
@@ -298,7 +304,7 @@ impl CubeStagedAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &StepBias,
-        steps: usize,
+        turn: InterleavedStepTurn,
         scale: EA,
         slot_out: &mut Tensor<Vector<EA, Const<1>>>,
         slot_max: &mut Tensor<EA>,
@@ -313,7 +319,7 @@ impl CubeStagedAttentionMicrokernel {
             key,
             value,
             bias,
-            steps,
+            turn,
             scale,
             slot_out,
             slot_max,
@@ -338,9 +344,7 @@ impl CubeStagedAttentionMicrokernel {
     pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
         &self,
         cube: &Region,
-        first: usize,
-        steps: usize,
-        run: &Walk,
+        steps: StepRange,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
         sinks: &ComptimeOption<Tile>,
@@ -361,9 +365,7 @@ impl CubeStagedAttentionMicrokernel {
     ) {
         microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
             cube,
-            first,
             steps,
-            run,
             out,
             logsumexp,
             sinks,
@@ -434,6 +436,16 @@ impl CubeStagedAttentionMicrokernel {
     /// values, held as `storage`; and then `after` bytes it declares once the walk has freed its
     /// stages, which take their bytes: where the cube walks its run once. A cube that walks a box
     /// at a time, in a loop, frees nothing what follows could take.
+    ///
+    /// # Assumptions
+    ///
+    /// - `storage` matches this cube's stage storage for `self.served(item)` on `hw`.
+    /// - `after` bytes are allocated only after the walk's stages are freed.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns the cube's total shared-memory byte budget computed at `self.served(item)`, with
+    ///   `after` overlapping the freed stage ring.
     pub(crate) fn walk_then_shared_memory(
         &self,
         hw: &Hardware,
@@ -451,9 +463,19 @@ impl CubeStagedAttentionMicrokernel {
         self.planes_merge_over(item.val_dim)
     }
 
-    /// Bytes of shared memory its planes leave their rows in slots through: a window of every row
-    /// of the cube's box over the value dim, and two of one cell a row, their softmax state's max
-    /// and sum.
+    /// Bytes of shared memory its planes leave their rows in slots through: fragments drain in
+    /// turns through one single-plane window over the value dim plus per-row scratch cells for
+    /// each row group's softmax max and sum, each allocation aligned to 128 bytes.
+    ///
+    /// # Assumptions
+    ///
+    /// - `item.sum.size() > 0` and `item.val_dim > 0`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns the sum of `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()` plus the
+    ///   128-byte-aligned single-plane output window bytes and two 128-byte-aligned per-row-group
+    ///   softmax state scratch buffers.
     pub(crate) fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         self.plan().partial_bytes(item)
     }
@@ -540,15 +562,26 @@ impl CubeStagedAttentionPlan<'_> {
         after: usize,
     ) -> usize {
         let cube = self.cube;
-        let planes = cube.layout.planes() * cube.plane.window_bytes(item);
-        let query = match cube.plane.query_holder() {
+        let served = cube.served(item);
+        let planes = cube.layout.planes() * cube.plane.window_bytes(&served);
+        let query = self.staged_query_bytes(hw, &served);
+        planes + query + self.ring(hw, &served, storage).bytes().max(after)
+    }
+
+    /// Bytes of shared memory the cube holds for its staged query on `hw`, or none where its
+    /// planes hold their query in registers.
+    fn staged_query_bytes(&self, hw: &Hardware, served: &AttentionWorkItem) -> usize {
+        match self.cube.plane.query_holder() {
             QueryHolder::Stage => {
-                let query = cube.staged_query_operand(item);
-                query.bytes(hw, OperandSource::Direct, &cube.query_storage(&query.space))
+                let query = self.cube.staged_query_operand(served);
+                query.bytes(
+                    hw,
+                    OperandSource::Direct,
+                    &self.cube.query_storage(&query.space),
+                )
             }
             QueryHolder::Registers => 0,
-        };
-        planes + query + self.ring(hw, item, storage).bytes().max(after)
+        }
     }
 
     /// Bytes of shared memory its planes that split the same rows' keys meet in once the walk
@@ -567,8 +600,13 @@ impl CubeStagedAttentionPlan<'_> {
 
     /// [`CubeStagedAttentionMicrokernel::partial_bytes`].
     fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
-        let rows = self.cube.layout.row_groups() * self.cube.plane.seq_q();
-        rows * (item.val_dim + 2) * item.sum.size()
+        let elem = item.sum.size();
+        let out = CopyEngine::TMA_STAGE_ALIGNMENT
+            + (self.cube.plane.seq_q() * item.val_dim * elem)
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let state = (self.cube.layout.row_groups() * self.cube.plane.seq_q() * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        out + 2 * state
     }
 
     /// The settings it was resolved from.
@@ -681,6 +719,7 @@ mod tests {
     use cubek_std::microkernel::CubeFootprint;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     fn offering_f16(hw: Hardware, edge: u32) -> Hardware {
@@ -932,5 +971,88 @@ mod tests {
             planes_along_keys: NonZeroUsize::new(planes).unwrap(),
             ..CubeStagedAttentionMicrokernelSettings::DEFAULT
         }
+    }
+
+    /// On an `f16`-only MMA device, `walk_then_shared_memory` budgets widened `f16` stage bytes
+    /// for an `e4m3` cache rather than its narrower stored element size.
+    #[test]
+    fn walk_then_shared_memory_counts_widened_fp8_stage_bytes() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let f16 = f16_item();
+        let fp8 = AttentionWorkItem {
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..f16.elements
+            },
+            ..f16
+        };
+        let settings = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let mk_f16 = CubeStagedAttentionMicrokernel::best(&hw, &f16, &settings)
+            .expect("the device runs f16 fragment attention");
+        let mk_fp8 = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &settings)
+            .expect("the device widens e4m3 stages to f16");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk_fp8.seq_kv()),
+            (D, fp8.head_dim),
+            (DV, fp8.val_dim),
+        ]);
+        let storage = mk_fp8.stage_storage(&stage);
+        assert_eq!(
+            mk_fp8.walk_then_shared_memory(&hw, &fp8, &storage, 0),
+            mk_f16.walk_then_shared_memory(&hw, &f16, &storage, 0),
+        );
+    }
+
+    /// Fragment partial scratch includes `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()`
+    /// and rounds both the single-plane output window and each softmax state buffer up to
+    /// 128-byte alignment.
+    #[test]
+    fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = AttentionWorkItem {
+            group: 6,
+            head_dim: 256,
+            val_dim: 256,
+            ..f16_item()
+        };
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            heads: NonZeroUsize::MIN,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let cube = CubeStagedAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs a 16x16 f16 fragment cube");
+        // TMA slack (1024) + 16 * 256 * 4 = 16384 (already 128-byte aligned);
+        // state = 16 * 4 = 64 -> 128 each.
+        assert_eq!(
+            cube.partial_bytes(&item),
+            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 128
+        );
+    }
+
+    /// Adding head or query planes scales only the aligned softmax state buffers while keeping
+    /// the fragment output window at a single plane.
+    #[test]
+    fn fragment_partial_bytes_keeps_single_plane_window_across_row_groups() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let item = AttentionWorkItem {
+            group: 6,
+            head_dim: 256,
+            val_dim: 256,
+            ..f16_item()
+        };
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            heads: NonZeroUsize::new(6).unwrap(),
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let cube = CubeStagedAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs a 6-head 16x16 f16 fragment cube");
+        // TMA slack (1024) + 16 * 256 * 4 = 16384; state = 6 * 16 * 4 = 384 (multiple of 128) each.
+        assert_eq!(
+            cube.partial_bytes(&item),
+            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 384
+        );
     }
 }

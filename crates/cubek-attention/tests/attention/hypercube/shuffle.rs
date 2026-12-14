@@ -5,8 +5,10 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
-    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS, Forward,
+    DECODE, DECODE_WINDOWED, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
+    DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS,
+    DECODES_WINDOWED_LONG_DISTANCE, DECODES_WINDOWED_LONG_SINKS, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -66,14 +68,26 @@ fn every_last_arrival_setting_reads_a_cache_quantized_per_tensor() {
 /// boxes that do as they are.
 #[test]
 fn every_partial_setting_decodes_through_a_window() {
+    let cases = [
+        DECODE_WINDOWED_LONG,
+        DECODE_WINDOWED_LONG_PAGED,
+        DECODE_WINDOWED_TINY_LONG,
+    ];
     let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
+    forward.check(forward.at_its_lead(&cases));
     forward.check(forward.at_every_setting(&[DECODE_WINDOWED]));
 }
 
 /// Every setting of the last arrival over a decode step that sees only the last few of its keys.
 #[test]
 fn every_last_arrival_setting_decodes_through_a_window() {
+    let cases = [
+        DECODE_WINDOWED_LONG,
+        DECODE_WINDOWED_LONG_PAGED,
+        DECODE_WINDOWED_TINY_LONG,
+    ];
     let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    forward.check(forward.at_its_lead(&cases));
     forward.check(forward.at_every_setting(&[DECODE_WINDOWED]));
 }
 
@@ -85,6 +99,7 @@ fn the_partial_routine_merged_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
     forward.check(forward.at_its_lead(&DECODES_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
 }
 
 /// The last arrival's lead under a distance bias, on a decode step and through a window, and
@@ -94,6 +109,7 @@ fn the_last_arrival_routine_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
     forward.check(forward.at_its_lead(&DECODES_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
 }
 
 /// The partial routine's lead with sinks, on a decode step and through a window, over paged and
@@ -104,6 +120,7 @@ fn the_partial_routine_merged_takes_in_sinks() {
     let cases = [DECODES_SINKS.as_slice(), &DECODES_WIDE_SINKS].concat();
     forward.check(forward.at_its_lead(&cases));
     forward.assert_a_negligible_sink_changes_no_bit(&[DECODE]);
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_SINKS));
 }
 
 /// The last arrival's lead with sinks: the last cube of a box takes each query's in once.
@@ -113,4 +130,5 @@ fn the_last_arrival_routine_takes_in_sinks() {
     let cases = [DECODES_SINKS.as_slice(), &DECODES_WIDE_SINKS].concat();
     forward.check(forward.at_its_lead(&cases));
     forward.assert_a_negligible_sink_changes_no_bit(&[DECODE]);
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_SINKS));
 }

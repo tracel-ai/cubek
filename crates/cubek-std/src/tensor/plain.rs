@@ -119,13 +119,14 @@ impl PlainTensor {
         (range.end - range.start) as usize
     }
 
+    /// Whether `client`'s runtime supports both arithmetic and buffer storage for `elem`.
+    pub fn elem_runs_on(client: &Client, elem: ElemType) -> bool {
+        elem_runs_on(client, elem)
+    }
+
     /// Whether `client`'s runtime supports both arithmetic and buffer storage for this element.
     pub fn runs_on(&self, client: &Client) -> bool {
-        client
-            .properties()
-            .features
-            .type_usage(self.elem)
-            .is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer)
+        Self::elem_runs_on(client, self.elem)
     }
 
     /// The buffer's shape, strides, and tiling.
@@ -475,6 +476,14 @@ impl PlainTensor {
         stated.extend(pieces);
         stated
     }
+}
+
+fn elem_runs_on(client: &Client, elem: ElemType) -> bool {
+    client
+        .properties()
+        .features
+        .type_usage(elem)
+        .is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer)
 }
 
 /// Use scalar reads unless the offset is aligned for the widest vector `into_contiguous` can load.

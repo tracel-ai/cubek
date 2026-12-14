@@ -20,5 +20,6 @@ pub(crate) use base::AttentionRead;
 pub use base::{
     AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
     AttentionReading, AttentionStagingCount, AttentionVisibility, AttentionWorkItem, B, CacheLines,
-    CacheOrder, D, DV, G, KV, Q, QueryPlacement, S, StepBias, VisibleKeys,
+    CacheOrder, D, DV, G, InterleavedStepTurn, KV, KeySpan, Q, QueryPlacement, S, StepBias,
+    StepRange, StepSplit, VisibleKeys,
 };

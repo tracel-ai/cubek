@@ -2,7 +2,7 @@ use crate::attention::cube::{CubePlaneLayout, CubeUnstagedAttentionMicrokernelSe
 use crate::attention::plane::{PlaneShuffleAttentionMicrokernel, StepReads};
 use crate::attention::{
     AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
-    AttentionStagingCount, AttentionWorkItem, CacheOrder, VisibleKeys,
+    AttentionStagingCount, AttentionWorkItem, CacheOrder, StepRange, VisibleKeys,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
@@ -53,21 +53,21 @@ impl CubeUnstagedAttentionMicrokernel {
     /// the planes meet nowhere.
     ///
     /// `cube` is the region the cube owns, its walk the steps of keys or the pages of them, of
-    /// which it takes the first `steps`; `out`, `logsumexp`, `sinks` and `query` are windowed to
-    /// it. Where there are `sinks`, one logit a row with no value, each row's softmax takes it in
-    /// once where its keys are whole, and the logsumexp counts it. The query is read in `E` and the
-    /// output written in `EO`, the keys and values in what `key` and `value` read them in,
-    /// `value_dim` elements a value, each row seeing the keys `visible` admits.
+    /// which it takes `steps`; `out`, `logsumexp`, `sinks` and `query` are windowed to it. Where
+    /// there are `sinks`, one logit a row with no value, each row's softmax takes it in once where
+    /// its keys are whole, and the logsumexp counts it. The query is read in `E` and the output
+    /// written in `EO`, the keys and values in what `key` and `value` read them in, `value_dim`
+    /// elements a value, each row seeing the keys `visible` admits.
     ///
     /// # Assumptions
     ///
-    /// - `steps` is at most `cube.walk().total()`.
+    /// - `steps.first_step + steps.step_count <= cube.walk().total()`.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale) · value` over the
-    ///   keys of the first `steps` steps, or pages of them, that `visible` admits it, normalized,
-    ///   and its row of `logsumexp`, where it is given, the log-sum-exp of those scores.
+    ///   keys of `steps` (steps or pages of them) that `visible` admits it, normalized, and its
+    ///   row of `logsumexp`, where it is given, the log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -80,7 +80,7 @@ impl CubeUnstagedAttentionMicrokernel {
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] value_dim: usize,
     ) {
@@ -237,11 +237,11 @@ impl CubeUnstagedAttentionMicrokernel {
     >(
         &self,
         run: Walk,
+        cube_slot: usize,
         query: &Tile,
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        steps: usize,
         scale: EA,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
@@ -251,11 +251,11 @@ impl CubeUnstagedAttentionMicrokernel {
     ) -> SlotBox {
         microkernel::cube_unstaged_attention_partial_microkernel::<EA, E, N, K, L>(
             run,
+            cube_slot,
             query,
             key,
             value,
             visible,
-            steps,
             scale,
             slot_out,
             slot_max,

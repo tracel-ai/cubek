@@ -1,13 +1,14 @@
 use crate::attention::cube::CubeStagedAttentionMicrokernel;
 use crate::attention::hypercube::HypercubeStagedAttentionMicrokernelSettings;
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, StepBias,
+    AttentionMicrokernel, AttentionOperand, AttentionWorkItem, CacheOrder, InterleavedStepTurn,
+    StepBias, StepRange,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Vectorization;
-use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile, Walk};
+use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -40,13 +41,18 @@ impl HypercubeStagedAttentionMicrokernel {
     /// on `sync_cube`, its planes each on their own `sync_plane`.
     ///
     /// `partitioning`'s walk is the cube level's, this cube's run of the steps of keys, of which
-    /// the ring takes the first `steps`: its unmasked steps first, then the rest. `out` and
-    /// `query`, which span no key, are windowed to the box; `key`, `value` and `bias` are read at
-    /// the walk's regions, each stage of them held as `storage`.
+    /// the ring takes `turn`'s slice: its unmasked interior pipelined and its leading and trailing
+    /// boundary steps through `TAIL_SLOT`. `out` and `query`, which span no key, are windowed to
+    /// the box; `key`, `value` and `bias` are read at the walk's regions, each stage of them held
+    /// as `storage`.
     ///
     /// # Assumptions
     ///
-    /// - `out` spans a static `DV` dimension, and `steps` is at most `partitioning.walk().total()`.
+    /// - `out` spans a static `DV` dimension, `splits > 0`,
+    ///   `turn.walk_start + turn.step_count <= partitioning.walk().total()`,
+    ///   `turn.first_global_step` matches `partitioning.walk().region(turn.walk_start)`'s global
+    ///   key step, `turn.cube_slot < splits`, and every step wholly inside `bias.seen_by_all` is
+    ///   visible to every in-bounds query of the box.
     ///
     /// # Guarantees
     ///
@@ -54,8 +60,8 @@ impl HypercubeStagedAttentionMicrokernel {
     ///   [`cubes_merge`](Self::cubes_merge) reads it: the values weighted by the exponentials of
     ///   its scores less its running max, undivided, in `slot_out`, that max in `slot_max`, and the
     ///   exponentials' sum in `slot_sum`.
-    /// - Writes each plane's unnormalized partial into its slot of `slot_out`, `slot_max` and
-    ///   `slot_sum`, and no other cell of them.
+    /// - Writes each plane's unnormalized partial into `turn.cube_slot` of `slot_out`, `slot_max`
+    ///   and `slot_sum`, and no other cell of them.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_partial<EA: Float, EV: Float>(
         &self,
@@ -65,7 +71,7 @@ impl HypercubeStagedAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &StepBias,
-        steps: usize,
+        turn: InterleavedStepTurn,
         scale: EA,
         slot_out: &mut Tensor<Vector<EA, Const<1>>>,
         slot_max: &mut Tensor<EA>,
@@ -80,7 +86,7 @@ impl HypercubeStagedAttentionMicrokernel {
             key,
             value,
             bias,
-            steps,
+            turn,
             scale,
             slot_out,
             slot_max,
@@ -99,12 +105,12 @@ impl HypercubeStagedAttentionMicrokernel {
     /// normalized, with the logsumexp where asked, then leaves the counter at zero. No cube waits
     /// on another.
     ///
-    /// The cube takes `steps` steps of `cube`'s walk from step `first`, and `run` is that run, read
-    /// for where the slots lie. `out`, `logsumexp`, `sinks` and `query`, which span no key, are
-    /// windowed to `cube`, the box; where there are `sinks`, one logit a row with no value, a row
-    /// takes it in once where its keys are whole, never in a partial. `key`, `value` and `bias` are
-    /// read at the walk's regions, each stage of them held as `storage`. A run of no step leaves an
-    /// empty partial, which merges to nothing.
+    /// The cube takes `steps` of `cube`'s walk, and `cube.walk()` is read for where the slots lie.
+    /// `out`, `logsumexp`, `sinks` and `query`, which span no key, are windowed to `cube`, the box;
+    /// where there are `sinks`, one logit a row with no value, a row takes it in once where its
+    /// keys are whole, never in a partial. `key`, `value` and `bias` are read at the walk's
+    /// regions, each stage of them held as `storage`. A run of no step leaves an empty partial,
+    /// which merges to nothing.
     ///
     /// # Assumptions
     ///
@@ -112,7 +118,9 @@ impl HypercubeStagedAttentionMicrokernel {
     ///   cube's stores reach another within the launch
     ///   ([`HypercubeSplitKeysMergeMicrokernel::runs_on`]).
     /// - `holder < holders <= splits`, `arrivals[counter]` starts at zero, `out` spans a static
-    ///   `DV` dimension, and `first + steps` is at most `cube.walk().total()`.
+    ///   `DV` dimension, `steps.first_step + steps.step_count <= cube.walk().total()`, every step
+    ///   of `steps` before its last lies wholly inside `key` and `value`'s `S` run, and every step
+    ///   wholly inside `bias.seen_by_all` is visible to every in-bounds query of `cube`.
     ///
     /// # Guarantees
     ///
@@ -122,9 +130,7 @@ impl HypercubeStagedAttentionMicrokernel {
     pub fn attention_shared<EA: Float, EV: Float, E: Float>(
         &self,
         cube: &Region,
-        first: usize,
-        steps: usize,
-        run: &Walk,
+        steps: StepRange,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
         sinks: &ComptimeOption<Tile>,
@@ -144,8 +150,8 @@ impl HypercubeStagedAttentionMicrokernel {
         #[comptime] storage: StageStorage,
     ) {
         self.cube.runtime().attention_shared::<EA, EV, E>(
-            cube, first, steps, run, out, logsumexp, sinks, query, key, value, bias, scale,
-            slot_out, slot_max, slot_sum, arrivals, counter, holder, holders, splits, storage,
+            cube, steps, out, logsumexp, sinks, query, key, value, bias, scale, slot_out, slot_max,
+            slot_sum, arrivals, counter, holder, holders, splits, storage,
         )
     }
 }
@@ -206,10 +212,10 @@ impl HypercubeStagedAttentionMicrokernel {
     }
 }
 
-/// Its planes.
+/// Its plane, and any multi-head or multi-plane cube counts.
 impl core::fmt::Display for HypercubeStagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.cube.plane())
+        write!(f, "{}{}", self.cube.plane(), self.cube.layout())
     }
 }
 
@@ -228,7 +234,7 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
     }
 
     /// Its staged cube's candidates at its cube's settings, where they hold one plane along the
-    /// keys: a staging cube's planes leave their slots through one window of the cube's queries.
+    /// keys: a staging cube's planes drain their slots in turns through one single-plane window.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
@@ -270,5 +276,75 @@ impl AttentionMicrokernel for HypercubeStagedAttentionMicrokernel {
     /// Its cube's.
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
         self.cube.served(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::cube::CubeStagedAttentionMicrokernelSettings;
+    use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn staged_microkernel(
+        heads: usize,
+        planes_along_queries: usize,
+    ) -> HypercubeStagedAttentionMicrokernel {
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: heads.max(1),
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let settings = HypercubeStagedAttentionMicrokernelSettings {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                heads: NonZeroUsize::new(heads).unwrap(),
+                planes_along_queries: NonZeroUsize::new(planes_along_queries).unwrap(),
+                ..HypercubeStagedAttentionMicrokernelSettings::DEFAULT.cube
+            },
+        };
+        HypercubeStagedAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs staged fragment attention")
+    }
+
+    /// Single-head, single-plane staged hypercube microkernels display only their plane.
+    #[test]
+    fn display_omits_unit_cube_counts() {
+        let mk = staged_microkernel(1, 1);
+        assert_eq!(format!("{mk}"), format!("{}", mk.cube().plane()));
+    }
+
+    /// Multi-head and multi-plane cube counts appear in `Display` output when greater than one.
+    #[test]
+    fn display_includes_non_unit_cube_counts() {
+        let mk = staged_microkernel(4, 2);
+        assert_eq!(
+            format!("{mk}"),
+            format!("{} heads=4 planes_along_queries=2", mk.cube().plane())
+        );
     }
 }

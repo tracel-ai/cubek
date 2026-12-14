@@ -356,21 +356,25 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     )
     .with_distance_bias(&distance_bias);
     let cubes = merge.plane().splits();
-    let steps = visible.steps(
+    let turn = visible.interleaved_key_turn(
         &first_step,
+        &run,
         microkernel.cube().seq_q(),
         microkernel.cube().region_keys(),
         cubes,
     );
+    if turn.cube_slot >= turn.active_cube_count {
+        terminate!();
+    }
     let slot_box = microkernel
         .runtime()
         .attention_partial::<EA, E, N, TileStepReads<E>, TileStepReads<E>>(
-            run,
+            run.range(turn.walk_start, turn.step_count),
+            turn.cube_slot,
             &q.at(&first_step),
             &key,
             &value,
             &visible,
-            steps,
             EA::cast_from(scale),
             slot_out,
             slot_max,
@@ -379,7 +383,15 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
             merge.plane().val_dim(),
         );
     merge.runtime().merge::<EA, E, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, &sinks, arrivals, cubes,
+        &slot_box,
+        slot_out,
+        slot_max,
+        slot_sum,
+        out,
+        logsumexp,
+        &sinks,
+        arrivals,
+        turn.active_cube_count,
     );
 }
 
@@ -702,10 +714,16 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
         .tile(&partitioning)
         .within(S, 0, visible.attended() as usize);
     let o = out.tile(&partitioning);
-    let bias = visible.step_bias::<EA>(&partitioning, &first_step);
-    let cubes = comptime!(CUBES.get());
-    let steps = visible.steps(
+    let bias = visible.step_bias::<EA>(
+        &partitioning,
         &first_step,
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
+    );
+    let cubes = comptime!(CUBES.get());
+    let turn = visible.interleaved_key_turn(
+        &first_step,
+        &run,
         microkernel.cube().seq_q(),
         microkernel.cube().seq_kv(),
         cubes,
@@ -718,7 +736,7 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
         &k,
         &v,
         &bias,
-        steps,
+        turn,
         EA::cast_from(scale),
         slot_out,
         slot_max,
@@ -775,29 +793,25 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
             .with_distance_bias(&distance_bias);
             let k = key.within(S, 0, visible.attended() as usize);
             let v = value.within(S, 0, visible.attended() as usize);
-            let bias = visible.step_bias::<EA>(&partitioning, &cube);
-            let seen = visible.steps(
+            let bias = visible.step_bias::<EA>(
+                &partitioning,
                 &cube,
                 microkernel.cube().seq_q(),
                 microkernel.cube().seq_kv(),
-                1usize,
+            );
+            let seen = visible.key_steps(
+                &cube,
+                microkernel.cube().seq_q(),
+                microkernel.cube().seq_kv(),
             );
             let total = cube.walk().total();
             let per = total.div_ceil(holders);
             for holder in 0..holders {
                 // A run past the steps the box's rows see walks none of them.
-                let start = holder * per;
-                let mut taken = 0usize;
-                if seen > start {
-                    taken = per.min(seen - start);
-                }
-                let first = start.min(total - 1);
-                let run = cube.walk().range(first, taken);
+                let taken = seen.slice(holder * per, per);
                 microkernel.runtime().attention_shared::<EA, ES, ES>(
                     &cube,
-                    first,
                     taken,
-                    &run,
                     &o.at(&cube),
                     &lse.clone().map(|lse| lse.at(&cube)),
                     &sinks.clone().map(|sinks| sinks.at(&cube)),

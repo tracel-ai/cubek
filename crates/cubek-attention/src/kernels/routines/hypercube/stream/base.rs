@@ -309,11 +309,14 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::test_support::{featureless, manual_mma, offering, qwen};
+    use crate::kernels::test_support::{
+        featureless, fp8_verify_head_dim_256, manual_mma, manual_mma_64k_lds, offering, qwen,
+    };
     use crate::kernels::{
         ATTENTION_WORKSPACE_ABSENT, HYPERCUBE_CUBES_UNMET, KeyFixup, KvBitWidths, PackedLayout,
     };
     use cubecl::ir::{ElemType, FloatKind};
+    use cubek_microkernel::attention::G;
     use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
     use cubek_microkernel::attention::plane::PlaneFragmentAttentionMicrokernelSettings;
     use cubek_std::devices;
@@ -453,5 +456,36 @@ mod tests {
         );
 
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
+    }
+
+    /// A stream-fragment candidate shares all six GQA heads at head dim 256 within 64 KiB of
+    /// shared memory on manual-MMA hardware.
+    #[test]
+    fn six_head_candidate_fits_in_64k_manual_mma_shared_memory() {
+        let hw = manual_mma_64k_lds();
+        let problem = fp8_verify_head_dim_256().unbounded();
+        let fits = HypercubeStreamFragmentAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                HypercubeStreamFragmentAttentionRoutine::prepare(&hw, &problem, settings)
+                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
+            });
+        assert!(fits);
+    }
+
+    /// Preparing the routine declines when the hardware lacks plane and matrix-instruction
+    /// features.
+    #[test]
+    fn declines_on_hardware_without_fragment_features() {
+        let hw = devices::wgpu_no_subgroups();
+        let problem = qwen(16, 512).unbounded();
+        assert!(
+            HypercubeStreamFragmentAttentionRoutine::prepare(
+                &hw,
+                &problem,
+                &HypercubeStreamFragmentAttentionRoutineSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

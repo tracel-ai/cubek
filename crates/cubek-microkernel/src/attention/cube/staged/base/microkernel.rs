@@ -1,8 +1,8 @@
 use super::CubeStagedAttentionMicrokernel;
 use crate::attention::walkers::{
-    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_plane_partials,
+    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_fragment_plane_partials,
 };
-use crate::attention::{DV, S, StepBias};
+use crate::attention::{DV, InterleavedStepTurn, S, StepBias, StepRange, StepSplit};
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubecl::tile::stage::OperandPair;
@@ -13,7 +13,7 @@ use cubecl::{self as cubecl, cube, prelude::*};
 const TAIL_SLOT: usize = 0;
 
 /// A cube's slice of a staged walk over keys: which steps of the walk it takes and how those steps
-/// map back to global key steps for unmasked-prefix accounting.
+/// map back to global key steps for unmasked-interior accounting.
 #[derive(CubeType, Clone, Copy)]
 struct StepRun {
     pub walk_start: usize,
@@ -27,26 +27,17 @@ struct StepRun {
 
 #[cube]
 impl StepRun {
-    /// One cube walking the first `step_count` consecutive steps of its box.
-    fn cube(step_count: usize, #[comptime] region_key_count: usize) -> Self {
-        StepRun {
-            walk_start: 0usize.runtime(),
-            first_step: 0usize.runtime(),
-            step_count,
-            region_key_count,
-            turn_count: 1usize,
-        }
-    }
-
-    /// One cube of `turn_count` cubes taking steps in turns starting at global step `first_step`.
+    /// One cube of `turn_count` cubes taking steps in turns starting at local `walk_start` and
+    /// global step `first_step`.
     fn interleaved(
+        walk_start: usize,
         first_step: usize,
         step_count: usize,
         #[comptime] region_key_count: usize,
         #[comptime] turn_count: usize,
     ) -> Self {
         StepRun {
-            walk_start: 0usize.runtime(),
+            walk_start,
             first_step,
             step_count,
             region_key_count,
@@ -77,7 +68,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &StepBias,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
@@ -86,7 +77,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     // last lies inside them, and fills unchecked.
     let mut planes = staged_walk::<EA, EV>(
         || cube.walk().over_run(S),
-        StepRun::cube(steps, microkernel.seq_kv()),
+        StepRun::slice(steps.first_step, steps.step_count, microkernel.seq_kv()),
         out,
         query,
         key,
@@ -110,7 +101,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     bias: &StepBias,
-    steps: usize,
+    turn: InterleavedStepTurn,
     scale: EA,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
@@ -119,14 +110,16 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     #[comptime] splits: usize,
     #[comptime] storage: StageStorage,
 ) -> SlotBox {
-    // The cubes take the steps in turns, this one every `splits` from its first. Its steps rise,
-    // and only a box's last are masked, so the ones every row sees whole come first and take no
-    // bias. A step of the walk is a region of the keys, a page of steps where the keys are paged.
     let run = partitioning.walk();
-    let first = run.region(0).origin(S) / microkernel.seq_kv();
     let mut planes = staged_walk::<EA, EV>(
         || partitioning.walk(),
-        StepRun::interleaved(first, steps, microkernel.seq_kv(), splits),
+        StepRun::interleaved(
+            turn.walk_start,
+            turn.first_global_step,
+            turn.step_count,
+            microkernel.seq_kv(),
+            splits,
+        ),
         out,
         query,
         key,
@@ -137,17 +130,15 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    // The cube's run starts at its step of the first `splits`, the cubes taking them in turns:
-    // that step is its slot.
-    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    store_fragment_plane_partials::<EA, EV>(
         &mut planes,
         &run,
-        first,
+        turn.cube_slot,
         slot_out,
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.planes_merge_over(out.space().extent(DV))),
+        microkernel.plane.seq_q(),
         splits,
     )
 }
@@ -158,9 +149,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
 #[cube]
 pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     cube: &Region,
-    first: usize,
-    steps: usize,
-    run: &Walk,
+    steps: StepRange,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
     sinks: &ComptimeOption<Tile>,
@@ -185,7 +174,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     // Every stage but the box's last lies inside the attended keys, and fills unchecked.
     let mut planes = staged_walk::<EA, EV>(
         || cube.walk().over_run(S),
-        StepRun::slice(first, steps, microkernel.seq_kv()),
+        StepRun::slice(steps.first_step, steps.step_count, microkernel.seq_kv()),
         out,
         query,
         key,
@@ -202,7 +191,6 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
         record_shared_holder_partial::<EA, EV, E>(
             &mut planes,
             cube,
-            run,
             out,
             logsumexp,
             sinks,
@@ -246,7 +234,7 @@ fn open_fragment_planes<EA: Float, EV: Float>(
     )
 }
 
-/// Run the pipelined unmasked prefix followed by the single-stage masked boundary tail.
+/// Run the pipelined unmasked interior followed by the single-stage masked boundary steps.
 #[cube]
 fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     stages: &mut Stages<OperandPair>,
@@ -258,7 +246,7 @@ fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     bias: &StepBias,
     scale: EA,
 ) {
-    let unmasked = bias.unmasked_steps(
+    let split = bias.split_steps(
         run.first_step,
         run.step_count,
         run.region_key_count,
@@ -266,17 +254,23 @@ fn walk_unmasked_then_tail<EA: Float, EV: Float>(
     );
     walk_pipelined::<EA, EV>(
         stages,
-        unmasked_walk.range(run.walk_start, unmasked),
+        unmasked_walk.range(
+            run.walk_start + split.leading_masked_count,
+            split.unmasked_count,
+        ),
         planes,
         unmasked_bias,
         scale,
     );
-    walk_tail::<EA, EV>(
+    walk_boundary::<EA, EV>(
         stages,
-        tail_walk.range(run.walk_start + unmasked, run.step_count - unmasked),
+        &tail_walk,
+        run.walk_start,
+        &split,
         planes,
         &bias.masked,
         scale,
+        bias.has_leading_mask,
     );
 }
 
@@ -298,17 +292,47 @@ fn walk_pipelined<EA: Float, EV: Float>(
     });
 }
 
-/// Walk the short trailing masked steps one stage at a time through [`TAIL_SLOT`], so the
-/// boundary tail emits a single step body and allocates no second set of prefetch buffers.
+/// Local walk index for the `k`-th masked boundary step across leading and trailing segments.
+///
+/// Assumes `k < split.masked_count()` and
+/// `walk_start + split.leading_masked_count + split.unmasked_count + split.trailing_masked_count <= usize::MAX`.
 #[cube]
-fn walk_tail<EA: Float, EV: Float>(
+fn boundary_step_index(
+    walk_start: usize,
+    split: &StepSplit,
+    k: usize,
+    #[comptime] has_leading_mask: bool,
+) -> usize {
+    if has_leading_mask {
+        select(
+            k < split.leading_masked_count,
+            walk_start + k,
+            walk_start + k + split.unmasked_count,
+        )
+    } else {
+        walk_start + split.unmasked_count + k
+    }
+}
+
+/// Walk the leading and trailing masked boundary steps one stage at a time through [`TAIL_SLOT`],
+/// so the boundary emits a single step body and allocates no second set of prefetch buffers.
+///
+/// Assumes `walk_start + split.leading_masked_count + split.unmasked_count +
+/// split.trailing_masked_count <= walk.total()`.
+#[cube]
+fn walk_boundary<EA: Float, EV: Float>(
     stages: &mut Stages<OperandPair>,
-    walk: Walk,
+    walk: &Walk,
+    walk_start: usize,
+    split: &StepSplit,
     planes: &mut PlaneFragmentAttention<EA, EV>,
     bias: &Tile,
     scale: EA,
+    #[comptime] has_leading_mask: bool,
 ) {
-    for stage in walk {
+    for k in 0..split.masked_count() {
+        let idx = boundary_step_index(walk_start, split, k, has_leading_mask);
+        let stage = walk.region(idx);
         stages.fill(TAIL_SLOT, &stage);
         stages.slot_mut(TAIL_SLOT).publish();
         stages.consume(TAIL_SLOT, &stage, |key, value| {
@@ -342,7 +366,6 @@ fn store_box_rows<EA: Float, EV: Float>(
 fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     cube: &Region,
-    run: &Walk,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
     sinks: &ComptimeOption<Tile>,
@@ -357,15 +380,15 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
 ) {
-    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    store_fragment_plane_partials::<EA, EV>(
         planes,
-        run,
+        &cube.walk(),
         holder,
         slot_out,
         slot_max,
         slot_sum,
         microkernel.layout,
-        microkernel.planes_merge_over(value_dim),
+        microkernel.plane.seq_q(),
         splits,
     );
 
@@ -463,11 +486,11 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
 /// softmax reads (`StagedCache`), for the level above
 /// to end.
 ///
-/// When `bias.unmasked` is present, the unmasked prefix runs pipelined through `stages.walk`
-/// and the short boundary tail runs one stage at a time through [`TAIL_SLOT`], avoiding a
-/// second pipelined schedule and its duplicate step body and register buffers. When absent
-/// (under a window, a per-cell mask or a distance bias), the whole walk carries `bias.masked` and
-/// runs pipelined.
+/// When `bias.unmasked` is present, the unmasked interior runs pipelined through `stages.walk`
+/// and the short leading and trailing boundary steps run one stage at a time through
+/// [`TAIL_SLOT`], avoiding a second pipelined schedule and its duplicate step body and register
+/// buffers. When absent (under a per-cell mask, a distance bias or a window narrower than one
+/// stage), the whole walk carries `bias.masked` and runs pipelined.
 ///
 /// `out` and `query`, which span no key, are windowed to the cube's box; `key`, `value` and
 /// `bias` are read at the walk's regions, each stage of them held as `storage`, the unmasked

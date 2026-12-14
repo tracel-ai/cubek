@@ -1,6 +1,6 @@
 //! Derivation of [`MatmulRoutineProblem`] from validated [`MatmulTensors`].
 
-use super::admit;
+use super::admit::MatmulAdmitter;
 use super::base::MatmulTensors;
 use crate::kernels::dense::workspace::MatmulWorkspace;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
@@ -12,19 +12,26 @@ use cubek_std::matmul_dimensions::{K, N};
 
 /// The problem these tensors state, read off them.
 pub fn state_problem<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> MatmulRoutineProblem {
-    let mut problem = match (&tensors.lhs, &tensors.rhs) {
-        (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
-            let (lhs, rhs) = (lhs.values(), rhs.values());
-            match &tensors.table {
-                None => tensors.out.problem(lhs, rhs),
-                Some(table) => indexed_problem(tensors, lhs, rhs, table),
-            }
+    let mut problem = match (tensors.lhs.read(), tensors.rhs.read()) {
+        (StoredRead::Float, StoredRead::Float) => {
+            float_problem(tensors, tensors.lhs.values(), tensors.rhs.values())
         }
-        (lhs, rhs) => packed_problem(tensors, lhs, rhs),
+        _ => packed_problem(tensors, &tensors.lhs, &tensors.rhs),
     };
     problem.reading = tensors.reading;
     problem.workspace = tensors.workspace.as_ref().map(MatmulWorkspace::capacity);
     problem
+}
+
+fn float_problem<Out: MatmulLanding>(
+    tensors: &MatmulTensors<Out>,
+    lhs: &PlainTensor,
+    rhs: &PlainTensor,
+) -> MatmulRoutineProblem {
+    match &tensors.table {
+        None => tensors.out.problem(lhs, rhs),
+        Some(table) => indexed_problem(tensors, lhs, rhs, table),
+    }
 }
 
 fn packed_problem<Out: MatmulLanding>(
@@ -42,9 +49,14 @@ fn packed_problem<Out: MatmulLanding>(
         true => operand.values().elem(),
         false => MatmulRoutineProblem::PACKED,
     };
-    let out = tensors.out.element(lhs, rhs);
-    let packed =
-        MatmulRoutineProblem::packed(admit::rows_of(lhs), rhs.extent([K, N], N), k, out, packings);
+    let out = tensors.out.element();
+    let packed = MatmulRoutineProblem::packed(
+        MatmulAdmitter::rows_of(lhs),
+        rhs.extent([K, N], N),
+        k,
+        out,
+        packings,
+    );
     let input = |operand: &StoredTensor, stated: StoredInput| match operand.read().sums_values() {
         true => StoredInput::plain(operand.values().elem()),
         false => StoredInput {
@@ -134,7 +146,7 @@ fn indexed_problem<Out: MatmulLanding>(
         Some(_) => 2,
         None => table.entries().shape().rank() + 2,
     };
-    let matrix = admit::matrix_of(rhs, table.index());
+    let matrix = MatmulAdmitter::matrix_of(rhs, table.index());
     let problem = tensors.out.problem(
         &lhs.broadcast_to_rank(rank),
         &matrix.broadcast_to_rank(rank),

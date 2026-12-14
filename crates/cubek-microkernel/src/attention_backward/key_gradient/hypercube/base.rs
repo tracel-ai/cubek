@@ -1,3 +1,4 @@
+use crate::attention::StepRange;
 use crate::attention::plane::ScoreHolder;
 use crate::attention_backward::base::{HeldProduct, ProductBinder, ScoreHolding};
 use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
@@ -88,7 +89,7 @@ impl HypercubeKeyGradientMicrokernel {
         logsumexp: &Tile,
         delta: &Tile,
         bias: &Tile,
-        first_step: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
     ) {
@@ -106,7 +107,7 @@ impl HypercubeKeyGradientMicrokernel {
                 logsumexp,
                 delta,
                 bias,
-                first_step,
+                steps,
                 scale,
                 comptime!(self.query_gradient),
                 comptime!(self.share_scratch),
