@@ -18,6 +18,9 @@ pub struct ArrivalCounters {
 impl ArrivalCounters {
     /// The first `count` counters of `memory`.
     pub fn new(memory: Handle, count: usize) -> Self {
+        let unused_bytes = memory.size_in_used() - (count * size_of::<u32>()) as u64;
+        // Writing to the whole memory would settle a failure recorded on the words past them.
+        let memory = memory.offset_end(unused_bytes);
         Self { memory, count }
     }
 
