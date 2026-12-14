@@ -67,7 +67,7 @@ pub enum GatedQuantizedLayout {
 
 impl GatedOutputFormat {
     /// The scheme and the layout's order of a quantized output, `None` for a float one.
-    pub(crate) fn quantized(&self) -> Option<(&QuantScheme, GatedQuantizedLayout)> {
+    pub(crate) fn as_quantized(&self) -> Option<(&QuantScheme, GatedQuantizedLayout)> {
         match self {
             Self::Float { .. } => None,
             Self::Quantized { scheme, layout } => Some((scheme, *layout)),

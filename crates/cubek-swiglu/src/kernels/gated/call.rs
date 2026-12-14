@@ -179,7 +179,7 @@ impl GatedProductCall {
     pub fn problem(&self) -> Result<GatedProductProblem, Decline> {
         let product = self.tensors()?.problem();
         let (amax, output) = match &self.output {
-            GatedOutput::Half { half, amax } => (amax.is_some(), Self::float_format(half)),
+            GatedOutput::Half { half, amax } => (amax.is_some(), Self::to_float_format(half)),
             GatedOutput::Quantized(quantized) => (
                 false,
                 GatedOutputFormat::Quantized {
@@ -257,7 +257,7 @@ impl GatedProductCall {
         Ok(tensors)
     }
 
-    fn float_format(half: &TensorHandle) -> GatedOutputFormat {
+    fn to_float_format(half: &TensorHandle) -> GatedOutputFormat {
         let half = PlainTensor::from_handle(half.clone());
         GatedOutputFormat::Float {
             alignment: half.elem_alignment(),

@@ -59,7 +59,9 @@ impl TryFrom<&GatedEpilogue> for GatedSink {
     /// then [`GATED_QUANTIZED_AMAX_UNSERVED`] where a quantized output also records `amax`.
     fn try_from(epilogue: &GatedEpilogue) -> Result<Self, Decline> {
         match epilogue.activation {
-            GateActivation::Silu => Self::of_silu_gate(epilogue.amax, epilogue.output.quantized()),
+            GateActivation::Silu => {
+                Self::of_silu_gate(epilogue.amax, epilogue.output.as_quantized())
+            }
         }
     }
 }
