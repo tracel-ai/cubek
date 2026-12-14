@@ -626,17 +626,18 @@ mod tests {
         )
     }
 
-    fn supported_float_override(client: &Client) -> ElemType {
-        [F16, BF16, F32]
+    fn supported_float_override(client: &Client) -> Option<ElemType> {
+        [F16, BF16]
             .into_iter()
             .find(|&elem| PlainTensor::elem_runs_on(client, elem))
-            .expect("at least f32 runs on the test device")
     }
 
     #[test]
     fn sink_written_in_sets_explicit_output_element_for_float() {
         let client = client();
-        let out_elem = supported_float_override(&client);
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
         let sink = MatmulTensors::sink_written_in(
             &client,
             StoredTensor::plain(zeros(&client, &[4, 8], F32)),
@@ -653,7 +654,9 @@ mod tests {
     #[test]
     fn sink_written_in_sets_explicit_output_element_for_packed() {
         let client = client();
-        let out_elem = supported_float_override(&client);
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
         let sink = MatmulTensors::sink_written_in(
             &client,
             nvfp4_operand(&client, M, 4, 64),
@@ -685,7 +688,7 @@ mod tests {
     #[test]
     fn sink_written_in_declines_unsupported_device_element() {
         let client = client();
-        let Some(unsupported) = MatmulInputs::VERIFIED
+        let Some(unsupported) = MatmulInputs::FLOATS
             .into_iter()
             .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
         else {
@@ -706,9 +709,6 @@ mod tests {
     #[test]
     fn sink_written_in_declines_integer_output_for_packed_inputs() {
         let client = client();
-        if !PlainTensor::elem_runs_on(&client, I32) {
-            return;
-        }
         let declined = MatmulTensors::sink_written_in(
             &client,
             nvfp4_operand(&client, M, 4, 64),
@@ -724,9 +724,6 @@ mod tests {
     #[test]
     fn sink_written_in_declines_cross_family_output_for_float_inputs() {
         let client = client();
-        if !PlainTensor::elem_runs_on(&client, I32) {
-            return;
-        }
         let declined = MatmulTensors::sink_written_in(
             &client,
             StoredTensor::plain(zeros(&client, &[4, 8], F32)),
@@ -740,9 +737,26 @@ mod tests {
     }
 
     #[test]
+    fn sink_written_in_declines_cross_family_output_for_integer_inputs() {
+        let client = client();
+        let declined = MatmulTensors::sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], I32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], I32)),
+            BF16,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
     fn sink_into_rows_kind_preserves_output_element() {
         let client = client();
-        let out_elem = supported_float_override(&client);
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
         let tiled = MatmulTensors::sink_written_in(
             &client,
             StoredTensor::plain(zeros(&client, &[4, 8], F32)),
@@ -764,7 +778,7 @@ mod tests {
     #[test]
     fn sink_into_rows_kind_keeps_compatible_tensors() {
         let client = client();
-        let out_elem = supported_float_override(&client);
+        let out_elem = supported_float_override(&client).unwrap_or(F32);
         let tiled = MatmulTensors::sink_written_in(
             &client,
             StoredTensor::plain(zeros(&client, &[4, 8], F32)),

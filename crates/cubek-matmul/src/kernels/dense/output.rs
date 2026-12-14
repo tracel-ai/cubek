@@ -59,6 +59,11 @@ pub trait MatmulLanding {
     const DESTINATION: MatmulDestination;
 
     /// The product of `lhs` and `rhs` landing here.
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs` and `rhs` share a logical rank of at least two with broadcast-compatible leading
+    ///   batch dimensions.
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem;
 
     /// The element the product is written in.
@@ -112,8 +117,7 @@ impl MatmulLanding for MatmulOutputBuffer {
     }
 }
 
-/// Where a product lands when a caller binds its own sink destination: its row-major output
-/// geometry and the resolved element type in which the sink writes the product.
+/// Where a product lands when a caller binds its own sink destination.
 #[derive(Debug, Clone)]
 pub struct MatmulSinkOutput {
     /// Row-major output extents and strides over the product's rows and columns.

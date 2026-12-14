@@ -79,7 +79,7 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> SinkLaunch for MatmulSin
     }
 
     fn elements(&self) -> usize {
-        element_count(self.tensors.out().shape())
+        element_count(&self.tensors)
     }
 
     fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
@@ -94,8 +94,8 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> SinkLaunch for MatmulSin
     }
 }
 
-fn element_count(shape: &[usize]) -> usize {
-    shape.iter().product()
+fn element_count(tensors: &MatmulTensors<MatmulSinkOutput>) -> usize {
+    tensors.out().shape().iter().product()
 }
 
 #[cfg(test)]

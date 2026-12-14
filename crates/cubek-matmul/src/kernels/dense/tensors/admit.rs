@@ -128,9 +128,6 @@ impl MatmulAdmitter {
         if !MatmulInputs::VERIFIED.contains(&out) {
             return Err(MATMUL_OUTPUT_UNREAD);
         }
-        if !PlainTensor::elem_runs_on(client, out) {
-            return Err(ELEMENT_NOT_ON_DEVICE);
-        }
         sink_with_elem(client, lhs, rhs, Some(out), rows_kind)
     }
 
@@ -373,6 +370,11 @@ fn sink_float(
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
+    if let Some(out) = elem
+        && !PlainTensor::elem_runs_on(client, out)
+    {
+        return Err(ELEMENT_NOT_ON_DEVICE);
+    }
     let operands = Operands::read(client, lhs, rhs, rows_kind)?;
     let geometry = Geometry::row_major(&operands.sink_shape());
     let elem = elem.unwrap_or_else(|| operands.lhs.elem());
@@ -400,6 +402,11 @@ fn sink_packed(
         && !MatmulInputs::FLOATS.contains(&out)
     {
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+    }
+    if let Some(out) = elem
+        && !PlainTensor::elem_runs_on(client, out)
+    {
+        return Err(ELEMENT_NOT_ON_DEVICE);
     }
     let (lhs, rhs, _k) = stored_inputs(client, lhs, rhs)?;
     let geometry = Geometry::row_major(&[MatmulAdmitter::rows_of(&lhs), rhs.extent([K, N], N)]);
