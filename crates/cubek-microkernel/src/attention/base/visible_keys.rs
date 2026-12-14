@@ -9,11 +9,11 @@ use cubecl::{self as cubecl, cube, ir::Scope, prelude::*};
 /// Which keys a query sees, and the bias its scores are summed with: at a key it sees, zero or,
 /// under a [distance bias](VisibleKeys::with_distance_bias), the table's; the minimum value
 /// elsewhere. A microkernel that holds a tile of scores sums the bias into it; one that scores keys
-/// in its own registers asks [`sees`](VisibleKeys::sees) and
-/// [`seen_bias`](VisibleKeys::seen_bias). A query sees the first `attended` keys; under [`Causal`](AttentionVisibility::Causal) none past its own position: query
-/// `q` of `queries` sees key `s` where `s + queries ≤ q + queries_end`; under
-/// [`Windowed`](AttentionVisibility::Windowed) none `window` or more before it either, where `s +
-/// queries + window > q + queries_end`; under [`Recent`](AttentionVisibility::Recent) the last
+/// in its own registers asks [`sees`](VisibleKeys::sees) and [`seen_bias`](VisibleKeys::seen_bias).
+/// A query sees the first `attended` keys; under [`Causal`](AttentionVisibility::Causal) none past
+/// its own position: query `q` of `queries` sees key `s` where `s + queries ≤ q + queries_end`;
+/// under [`Windowed`](AttentionVisibility::Windowed) none `window` or more before it either, where
+/// `s + queries + window > q + queries_end`; under [`Recent`](AttentionVisibility::Recent) the last
 /// `window` of them, where `s + window ≥ attended`; and, where there is a mask, none whose cell is
 /// not zero.
 ///
@@ -217,8 +217,8 @@ impl VisibleKeys {
     ///
     /// # Guarantees
     ///
-    /// Sets `unmasked` to `Some` iff neither a window nor a mask hides keys and there is no distance
-    /// bias, and sets `seen_by_all` to `0` under a window or a mask.
+    /// Sets `unmasked` to `Some` iff neither a window nor a mask hides keys and there is no
+    /// distance bias, and sets `seen_by_all` to `0` under a window or a mask.
     ///
     /// # Panics
     ///

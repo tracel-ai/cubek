@@ -80,10 +80,11 @@ pub const ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS: Decline = Decline::Unserved 
     why: "keys read through an index list have no position a distance is counted from",
 };
 
-/// What an attention declines of a distance bias over several query positions that no causal
-/// visibility places among the keys.
+/// What an attention declines of a distance bias over several query positions, or over queries
+/// lying end to end however few, that no causal visibility places among the keys.
 pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved {
-    why: "a distance bias over several query positions needs a causal visibility to place them",
+    why: "a distance bias over several query positions, or queries end to end, needs a causal \
+          visibility to place them",
 };
 
 /// What an attention declines of a logsumexp: one over a packed cache, of queries that lie end
@@ -392,6 +393,11 @@ impl AttentionTensors {
     /// `[b, h, q, extent]`, or `[Σ q_b, h, extent]` where the queries lie end to end, and is read
     /// where it lies.
     ///
+    /// # Assumptions
+    ///
+    /// No backward pass reads the logsumexp of a biased attention: it recomputes the
+    /// probabilities without the bias, so its gradients would be wrong.
+    ///
     /// # Guarantees
     ///
     /// - The score of query `q` over the key `d` positions before it takes `table[b, h, q, d]` for
@@ -400,15 +406,14 @@ impl AttentionTensors {
     ///   `end` the attended keys where the queries are their last positions and `queries` where
     ///   they are the first; under any other, a single position lies at the last attended key.
     /// - A key a query does not see stays unseen.
-    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias, and no backward
-    ///   pass takes it: one reading that logsumexp computes wrong gradients.
+    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) holds the bias.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`] over keys read through an index list;
-    /// [`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`] over several query positions under a
-    /// visibility that is not causal; [`ATTENTION_DISTANCE_BIAS_UNREAD`] for a table of another
-    /// shape, or of an element the routines do not read; and [`ELEMENT_NOT_ON_DEVICE`] for one
+    /// [`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`] over several query positions, or queries end
+    /// to end, under a visibility that is not causal; [`ATTENTION_DISTANCE_BIAS_UNREAD`] for a
+    /// table of another shape, or of an element the routines do not read; and [`ELEMENT_NOT_ON_DEVICE`] for one
     /// this device does not run.
     pub fn with_distance_bias(mut self, table: PlainTensor) -> Result<Self, Decline> {
         if let AdmittedKeys::Listed = self.keys {

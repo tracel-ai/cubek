@@ -61,7 +61,7 @@ is an axis of the attention's space.
 **Distance bias** (`with_distance_bias`): a table `[b, h, q, extent]`, or `[Σ q_b, h, extent]`
 under packed queries, whose cell `d` is added to the score of its query over the key `d` positions
 before it, after the scale. A farther key takes nothing. A causal visibility places each query;
-without one only a single position, the last, takes a bias
+without one only a single position of dense queries, the last, takes a bias
 (`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`). Listed keys have no position and take none
 (`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`). The logsumexp holds the bias and no backward pass
 takes it, so a backward pass that reads it computes wrong gradients.
