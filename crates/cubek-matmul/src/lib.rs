@@ -10,6 +10,8 @@
 //! # Examples
 //!
 //! ```no_run
+//! # #[cfg(feature = "tiled")]
+//! # {
 //! use cubecl::client::Client;
 //! use cubek_matmul::{Matmul, MatmulStrategy, PlainTensor, StoredTensor};
 //!
@@ -18,6 +20,7 @@
 //!         .execute(client, StoredTensor::plain(lhs), StoredTensor::plain(rhs), out)
 //!         .expect("matmul launch");
 //! }
+//! # }
 //! ```
 
 /// The problem, its element types, and the errors either architecture can raise.
