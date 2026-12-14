@@ -25,6 +25,11 @@ const OUTER_SCALES_CHECKED: &str =
     "the element packed inputs are decoded in holds the outer scales kept in their values";
 
 /// Binds validated [`MatmulTensors`] operands and outputs for tile launches.
+///
+/// # Assumptions
+///
+/// - `blueprint` and `grid` were prepared for `tensors.problem()` on `tensors.client()`'s
+///   hardware.
 pub struct MatmulBinder;
 
 impl MatmulBinder {
@@ -101,6 +106,10 @@ impl MatmulBinder {
         Ok((launcher, MatmulRegionBinding { product, half }))
     }
 
+    /// # Assumptions
+    ///
+    /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
+    ///   arrival counter count.
     pub fn bind_last_arrival<Out: MatmulLanding + MatmulOutput, Mk: MatmulMicrokernel, SM>(
         tensors: &MatmulTensors<Out>,
         blueprint: &MatmulBlueprint<Mk, SM>,
@@ -213,8 +222,8 @@ fn bind_buffer_float<Mk: MatmulMicrokernel, SM>(
     let batches = batches_of(tensors, MatmulOperand::Out, batch_dimensions(tensors));
     let out = launcher
         .arg(
-            tensors.out.bound().binding().clone(),
-            tensors.out.bound().elem(),
+            tensors.out.plain().binding().clone(),
+            tensors.out.plain().elem(),
         )
         .dimensions(&[M, N])
         .batches(&batches)
@@ -258,11 +267,11 @@ fn bind_buffer_packed<Mk: MatmulMicrokernel, SM>(
     let blks = blocks_of(
         tensors,
         MatmulOperand::Out,
-        tensors.out.bound(),
+        tensors.out.plain(),
         blocks(tensors),
     );
     let batches = batches_of(tensors, MatmulOperand::Out, table_batches(tensors));
-    let (out, out_dimensions) = tensors.out.bound().restated(&blks, M, N, &batches);
+    let (out, out_dimensions) = tensors.out.plain().restated(&blks, M, N, &batches);
     let out = launcher
         .arg(out.binding().clone(), out.elem())
         .dimensions(&out_dimensions)
@@ -567,5 +576,67 @@ fn blocks_of<Out: MatmulLanding>(
             ..blks
         },
         _ => blks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::UnitRegistersMatmulRoutine;
+    use cubecl::ir::FloatKind;
+    use cubecl::std::tensor::TensorHandle;
+    use cubek_microkernel::matmul::MatmulRowsKind;
+    use cubek_std::Hardware;
+    use cubek_std::routine::Routine;
+    use cubek_test_utils::client;
+
+    fn zeros(shape: &[usize]) -> StoredTensor {
+        StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+            &client(),
+            shape.to_vec(),
+            ElemType::Float(FloatKind::F32),
+        )))
+    }
+
+    #[test]
+    fn bind_sink_binds_float_sink_operands() {
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        let sink = MatmulTensors::sink(
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("dense float sink tensors");
+        let (blueprint, grid) =
+            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &sink.problem())
+                .expect("unit registers prepares small sink");
+
+        let binding = MatmulBinder::bind_sink(&sink, &blueprint, &grid);
+
+        assert!(binding.is_ok());
+    }
+
+    #[test]
+    fn bind_last_arrival_declines_without_workspace() {
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        let tensors = MatmulTensors::new(
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("dense float tensors");
+        let (blueprint, grid) =
+            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+                .expect("unit registers prepares small product");
+        let binding = MatmulBinder::bind_buffer(&tensors, &blueprint, &grid)
+            .expect("buffer operands bind cleanly");
+
+        let err = MatmulBinder::bind_last_arrival(&tensors, &blueprint, &binding.launcher).err();
+
+        assert!(matches!(err, Some(Decline::Broken { .. })));
     }
 }

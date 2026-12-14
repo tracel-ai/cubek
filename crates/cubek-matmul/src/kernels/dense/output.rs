@@ -38,10 +38,6 @@ impl MatmulOutputBuffer {
         self.tensor
     }
 
-    pub(crate) fn bound(&self) -> &PlainTensor {
-        &self.bound
-    }
-
     pub(crate) fn tensor_cloned(&self) -> Option<TensorHandle> {
         self.tensor.clone()
     }
@@ -62,8 +58,22 @@ pub trait MatmulLanding {
     ///
     /// # Assumptions
     ///
-    /// - `lhs` and `rhs` share a logical rank of at least two with broadcast-compatible leading
-    ///   batch dimensions.
+    /// - `lhs`, `rhs`, and the output target share a logical rank of at least two, with the
+    ///   output target's leading extents holding the broadcast batch dimensions of `lhs` and
+    ///   `rhs`.
+    /// - When [`roles`](Self::roles) holds multiple roles, those roles divide `rhs`'s columns.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `destination` to [`Self::DESTINATION`], `elements.out` to
+    ///   [`element`](Self::element), `roles` to [`roles`](Self::roles), and `start_bytes.out` to
+    ///   [`start_bytes`](Self::start_bytes).
+    ///
+    /// # Panics
+    ///
+    /// An implementation may panic if `lhs`, `rhs`, or the output target has logical rank `< 2`,
+    /// has fewer dimensions than `lhs`, or has columns not divisible by [`roles`](Self::roles)
+    /// (violating the rank or role-divisibility assumptions).
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem;
 
     /// The element the product is written in.

@@ -279,4 +279,47 @@ mod tests {
 
         assert_eq!(sink.elements(), 4 * 16);
     }
+
+    #[test]
+    fn sink_launch_written_in_on_declines_unverified_output_element() {
+        let (client, hw) = (client(), Hardware::from_client(&client()));
+        let declined = UnitRegistersMatmulRoutine::sink_launch_written_in_on(
+            &hw,
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            ElemType::Float(FloatKind::F64),
+            &UnitRegistersMatmulRoutineSettings::DEFAULT,
+        )
+        .err();
+
+        assert_eq!(declined, Some(crate::kernels::MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_launch_written_in_on_declines_when_prepare_declines() {
+        use crate::kernels::{
+            CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings,
+        };
+        use cubecl::tile::space::CubeOrder;
+        use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
+
+        let (client, hw) = (client(), Hardware::from_client(&client()));
+        let settings = CubeStagedTmaStoredMatmulRoutineSettings {
+            microkernel: CubeStagedMicrokernelSettings::DEFAULT,
+            filling_planes: 0,
+            cube_order: CubeOrder::RowMajor,
+        };
+        let declined = CubeStagedTmaStoredMatmulRoutine::sink_launch_written_in_on(
+            &hw,
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            ElemType::Float(FloatKind::F32),
+            &settings,
+        )
+        .err();
+
+        assert!(matches!(declined, Some(Decline::Unserved { .. })));
+    }
 }

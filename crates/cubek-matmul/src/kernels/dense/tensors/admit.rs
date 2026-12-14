@@ -2,10 +2,11 @@
 
 use super::base::{
     GATED_HALF_MISSHAPEN, MATMUL_BATCHES_DO_NOT_BROADCAST, MATMUL_COLUMN_FIRST_TILES,
-    MATMUL_CONTRACTIONS_DISAGREE, MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP, MATMUL_OUTPUT_UNREAD,
-    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT,
-    MATMUL_STACK_NOT_THE_TABLES, MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER,
-    MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED, MatmulTensors, StatedProblem,
+    MATMUL_CONTRACTIONS_DISAGREE, MATMUL_ELEMENT_UNVERIFIED, MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP,
+    MATMUL_OUTPUT_UNREAD, MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_REGION_ROLES_UNLAID,
+    MATMUL_SCALED_BESIDE_FLOAT, MATMUL_STACK_NOT_THE_TABLES, MATMUL_TABLE_NOT_U32,
+    MATMUL_TILED_ROWS_RANKS_DIFFER, MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED, MatmulTensors,
+    StatedProblem,
 };
 use crate::kernels::dense::workspace::MatmulReading;
 use crate::kernels::tensor::{
@@ -29,6 +30,10 @@ use cubek_std::layout::{ColumnRoles, contiguous};
 use cubek_std::matmul_dimensions::{K, M, N};
 
 /// Admits and validates matmul operand tensors for [`MatmulTensors`] constructors.
+///
+/// # Assumptions
+///
+/// - All tensors passed to any method taking `client` live on `client`'s device.
 pub struct MatmulAdmitter;
 
 impl MatmulAdmitter {
@@ -125,9 +130,6 @@ impl MatmulAdmitter {
         out: ElemType,
         rows_kind: MatmulRowsKind,
     ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
-        if !MatmulInputs::VERIFIED.contains(&out) {
-            return Err(MATMUL_OUTPUT_UNREAD);
-        }
         sink_with_elem(client, lhs, rhs, Some(out), rows_kind)
     }
 
@@ -187,6 +189,9 @@ impl MatmulAdmitter {
         })
     }
 
+    /// # Assumptions
+    ///
+    /// - `elem` is supported on `client`'s device.
     pub fn admit_for_region_unbound(
         client: &Client,
         lhs: StoredTensor,
@@ -213,6 +218,9 @@ impl MatmulAdmitter {
         })
     }
 
+    /// # Assumptions
+    ///
+    /// - `rhs` has logical rank `>= 1` when `index` is [`MatmulIndex::Slab`].
     pub fn matrix_of(rhs: &PlainTensor, index: MatmulIndex) -> PlainTensor {
         match index {
             MatmulIndex::Slab { .. } => strip_slab_axis(rhs),
@@ -364,8 +372,15 @@ fn sink_float(
     rows_kind: MatmulRowsKind,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     if let Some(out) = elem
-        && lhs.elem() == rhs.elem()
-        && MatmulInputs::VERIFIED.contains(&lhs.elem())
+        && !MatmulInputs::VERIFIED.contains(&out)
+    {
+        return Err(MATMUL_OUTPUT_UNREAD);
+    }
+    Operands::out_shape(&lhs, &rhs, rows_kind)?;
+    if lhs.elem() != rhs.elem() || !MatmulInputs::VERIFIED.contains(&lhs.elem()) {
+        return Err(MATMUL_ELEMENT_UNVERIFIED);
+    }
+    if let Some(out) = elem
         && matches!(lhs.elem(), ElemType::Int(_)) != matches!(out, ElemType::Int(_))
     {
         return Err(MATMUL_OUTPUT_UNREAD);
@@ -398,19 +413,18 @@ fn sink_packed(
     rhs: StoredTensor,
     elem: Option<ElemType>,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
-    if let Some(out) = elem
-        && !MatmulInputs::FLOATS.contains(&out)
-    {
+    let elem = elem.unwrap_or_else(|| packed_output(&lhs, &rhs));
+    if !MatmulInputs::FLOATS.contains(&elem) {
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
     }
-    if let Some(out) = elem
-        && !PlainTensor::elem_runs_on(client, out)
-    {
+    if rhs.packing().is_none() && lhs.packing().is_none() {
+        return Err(MATMUL_SCALED_BESIDE_FLOAT);
+    }
+    if !PlainTensor::elem_runs_on(client, elem) {
         return Err(ELEMENT_NOT_ON_DEVICE);
     }
     let (lhs, rhs, _k) = stored_inputs(client, lhs, rhs)?;
     let geometry = Geometry::row_major(&[MatmulAdmitter::rows_of(&lhs), rhs.extent([K, N], N)]);
-    let elem = elem.unwrap_or_else(|| packed_output(&lhs, &rhs));
     let out = MatmulSinkOutput { geometry, elem };
     Ok(MatmulTensors {
         client: client.clone(),
@@ -908,5 +922,246 @@ impl Operands {
             .into_iter()
             .chain([lhs_shape[rank - 2], rhs_shape[rank - 1]])
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{FloatKind, IntKind, UIntKind};
+    use cubecl::std::tensor::TensorHandle;
+    use cubek_std::layout::tile_order::nvfp4_row_scheme;
+    use cubek_test_utils::client;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const F64: ElemType = ElemType::Float(FloatKind::F64);
+    const I32: ElemType = ElemType::Int(IntKind::I32);
+    const U32: ElemType = ElemType::UInt(UIntKind::U32);
+
+    fn zeros(client: &Client, shape: &[usize], elem: ElemType) -> PlainTensor {
+        PlainTensor::from_handle(TensorHandle::zeros(client, shape.to_vec(), elem))
+    }
+
+    fn nvfp4_operand(client: &Client, across: Dimension, rows: usize, k: usize) -> StoredTensor {
+        let scheme = nvfp4_row_scheme();
+        let words = zeros(client, &[rows, k / scheme.num_quants()], U32);
+        let block_scales = zeros(client, &[rows, k / 16 / 4], U32);
+        StoredTensor::new(
+            words,
+            block_scales,
+            Some(zeros(client, &[1, 1], U32)),
+            scheme,
+            K,
+            None,
+            [(across, rows), (K, k)],
+        )
+    }
+
+    fn supported_float_override(client: &Client) -> Option<ElemType> {
+        [F16, BF16]
+            .into_iter()
+            .find(|&elem| PlainTensor::elem_runs_on(client, elem))
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_float() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let sink = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_sets_explicit_output_element_for_packed() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let sink = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            out_elem,
+            MatmulRowsKind::Whole,
+        )
+        .expect("supported float output element is admitted for packed inputs");
+
+        assert_eq!(sink.out().elem, out_elem);
+        assert_eq!(sink.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_written_in_declines_unverified_output_element() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            F64,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_written_in_declines_unsupported_device_element() {
+        let client = client();
+        let Some(unsupported) = MatmulInputs::FLOATS
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
+            return;
+        };
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            unsupported,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(ELEMENT_NOT_ON_DEVICE));
+    }
+
+    #[test]
+    fn admit_sink_written_in_declines_unsupported_device_element_for_packed() {
+        let client = client();
+        let Some(unsupported) = MatmulInputs::FLOATS
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
+            return;
+        };
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            unsupported,
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(ELEMENT_NOT_ON_DEVICE));
+    }
+
+    #[test]
+    fn sink_written_in_declines_integer_output_for_packed_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            nvfp4_operand(&client, M, 4, 64),
+            nvfp4_operand(&client, N, 16, 64),
+            I32,
+            MatmulRowsKind::Whole,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED));
+    }
+
+    #[test]
+    fn sink_written_in_declines_cross_family_output_for_float_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            I32,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_written_in_declines_cross_family_output_for_integer_inputs() {
+        let client = client();
+        let declined = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], I32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], I32)),
+            BF16,
+            MatmulRowsKind::Tiled,
+        )
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn sink_into_rows_kind_preserves_output_element() {
+        let client = client();
+        let Some(out_elem) = supported_float_override(&client) else {
+            return;
+        };
+        let tiled = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let whole = MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Whole)
+            .expect("converting rows kind preserves explicit output element");
+
+        assert_eq!(whole.rows_kind(), MatmulRowsKind::Whole);
+        assert_eq!(whole.out().elem, out_elem);
+        assert_eq!(whole.problem().elements.out, out_elem);
+    }
+
+    #[test]
+    fn sink_into_rows_kind_keeps_compatible_tensors() {
+        let client = client();
+        let out_elem = supported_float_override(&client).unwrap_or(F32);
+        let tiled = MatmulAdmitter::admit_sink_written_in(
+            &client,
+            StoredTensor::plain(zeros(&client, &[4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[8, 16], F32)),
+            out_elem,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("supported float output element is admitted");
+
+        let kept = MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Tiled)
+            .expect("compatible rows kind returns tensors unchanged");
+
+        assert_eq!(kept.rows_kind(), MatmulRowsKind::Tiled);
+        assert_eq!(kept.out().elem, out_elem);
+    }
+
+    #[test]
+    fn admit_sink_into_rows_kind_declines_batched_rhs_for_whole_rows() {
+        let client = client();
+        let tiled = MatmulAdmitter::admit_sink(
+            &client,
+            StoredTensor::plain(zeros(&client, &[2, 4, 8], F32)),
+            StoredTensor::plain(zeros(&client, &[2, 8, 16], F32)),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("batched tiled sink is admitted");
+
+        let declined =
+            MatmulAdmitter::admit_sink_into_rows_kind(tiled, MatmulRowsKind::Whole).err();
+
+        assert_eq!(declined, Some(MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH));
     }
 }
