@@ -434,16 +434,21 @@ impl AttentionCase {
         self.lengths.map_or(self.seq_kv, |lengths| lengths[b])
     }
 
+    /// The key position just past sequence `b`'s last query.
+    fn queries_end(&self, b: usize) -> usize {
+        match self.visibility.queries() {
+            Some(QueryPlacement::First) => self.seq_q,
+            Some(QueryPlacement::Last) | None => self.attended(b),
+        }
+    }
+
     /// What the score of query `i` of head `h` in sequence `b` over key `j` is summed with, where
     /// the query sees the key: its distance bias's cell at the key's distance before it, the query
     /// placed by its causal diagonal or, under any other visibility, at the last key; zero past the
     /// table's extent or where the case has no bias.
     fn score_bias(&self, b: usize, h: usize, i: usize, j: usize) -> f64 {
         let (queries, keys) = (self.seq_q, self.attended(b));
-        let queries_end = match self.visibility.queries() {
-            Some(QueryPlacement::First) => queries,
-            Some(QueryPlacement::Last) | None => keys,
-        };
+        let queries_end = self.queries_end(b);
         let (reach, key_end) = match self.visibility.is_causal() {
             true => (i + queries_end, j + queries),
             false => (keys, j + 1),
@@ -460,10 +465,7 @@ impl AttentionCase {
     /// hides.
     fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
         let (queries, keys) = (self.seq_q, self.attended(b));
-        let queries_end = match self.visibility.queries() {
-            Some(QueryPlacement::First) => queries,
-            Some(QueryPlacement::Last) | None => keys,
-        };
+        let queries_end = self.queries_end(b);
         let mut seen = j < keys;
         if self.visibility.is_causal() {
             seen &= j + queries <= i + queries_end;

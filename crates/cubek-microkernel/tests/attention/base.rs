@@ -86,6 +86,15 @@ impl HostAttention {
         1.0 / (self.dims[0] as f32).sqrt()
     }
 
+    /// The key position just past the last query of `seq` queries and keys.
+    fn queries_end(seq: [usize; 2], visibility: AttentionVisibility) -> usize {
+        let [queries, keys] = seq;
+        match visibility.queries() {
+            Some(QueryPlacement::First) => queries,
+            Some(QueryPlacement::Last) | None => keys,
+        }
+    }
+
     /// Whether `query` sees `key` under `visibility`, over `seq` queries and keys: the rule
     /// [`VisibleKeys`](cubek_microkernel::attention::VisibleKeys) states, the queries' end the
     /// keys' where they are the last positions and their own count where they are the first.
@@ -96,10 +105,7 @@ impl HostAttention {
         key: usize,
     ) -> bool {
         let [queries, keys] = seq;
-        let queries_end = match visibility.queries() {
-            Some(QueryPlacement::First) => queries,
-            Some(QueryPlacement::Last) | None => keys,
-        };
+        let queries_end = Self::queries_end(seq, visibility);
         let before_own = key + queries <= query + queries_end;
         match visibility {
             AttentionVisibility::Attended => true,
@@ -130,10 +136,7 @@ impl HostAttention {
         key: usize,
     ) -> usize {
         let [queries, keys] = seq;
-        let queries_end = match visibility.queries() {
-            Some(QueryPlacement::First) => queries,
-            Some(QueryPlacement::Last) | None => keys,
-        };
+        let queries_end = Self::queries_end(seq, visibility);
         match visibility.is_causal() {
             true => (query + queries_end).saturating_sub(key + queries),
             false => queries_end.saturating_sub(key + 1),
