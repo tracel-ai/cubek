@@ -5,7 +5,8 @@ use crate::kernels::{
     QueryPlacement, ScoreScale,
 };
 use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+use cubecl::ir::{ElemType, FloatKind, TargetProperties};
 use cubek_std::Hardware;
 use cubek_std::devices;
 
@@ -50,4 +51,42 @@ pub(crate) fn qwen(queries: usize, keys: usize) -> AttentionRoutineProblem {
         false,
     );
     AttentionRoutineProblem::try_from(&key).expect("an even group")
+}
+
+/// A 64 KiB shared-memory device offering 16×16×{16, 32} `f16` and `e4m3` CMMA and manual MMA
+/// under RDNA4 WMMA target properties.
+pub(crate) fn manual_mma_64k_lds() -> Hardware {
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const SHARED_MEMORY_BYTES: usize = 64 * 1024;
+    let squares = [F16, E4M3].map(|element| {
+        [16, 32].map(|k| MmaConfig {
+            a_type: element,
+            b_type: element,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k,
+        })
+    });
+    let squares = squares.as_flattened();
+    let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
+    let mut hw = devices::offering_mma(hw, squares.to_vec());
+    devices::topology(&mut hw).max_shared_memory_size = SHARED_MEMORY_BYTES;
+    let target = TargetProperties {
+        mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+    };
+    Hardware::new(hw.properties, &target)
+}
+
+/// Six query heads sharing one key head at head dim 256 over an `e4m3` KV cache with 8 queries
+/// and 4096 keys.
+pub(crate) fn fp8_verify_head_dim_256() -> AttentionRoutineProblem {
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+    let mut problem = AttentionRoutineProblem::dense((1, 6, 1), (8, 4096), (256, 256), F16);
+    problem.elements.key = E4M3;
+    problem.elements.value = E4M3;
+    problem
 }

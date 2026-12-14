@@ -190,18 +190,13 @@ impl CubeAttentionMicrokernel {
         storage: &StageStorage,
         after: usize,
     ) -> usize {
-        let planes = self.layout().planes() * self.plane.window_bytes(item);
+        let served = self.served(item);
+        let planes = self.layout().planes() * self.plane.window_bytes(&served);
         let (query, ring) = match self.plane.reads() {
-            CubePlaneReads::Stage => {
-                let query = match self.plane.stages_query() {
-                    true => {
-                        let query = self.staged_query(item);
-                        query.bytes(hw, OperandSource::Direct, &self.query_storage(&query.space))
-                    }
-                    false => 0,
-                };
-                (query, self.ring(hw, item, storage).bytes())
-            }
+            CubePlaneReads::Stage => (
+                self.staged_query_bytes(hw, &served),
+                self.ring(hw, &served, storage).bytes(),
+            ),
             CubePlaneReads::Global => (0, 0),
         };
         planes + query + ring.max(after)
@@ -295,6 +290,16 @@ impl Microkernel for CubeAttentionMicrokernel {
 }
 
 impl CubeAttentionMicrokernel {
+    /// Bytes of shared memory the cube holds for its staged query on `hw`, or none where its
+    /// planes hold their query in registers or read global memory directly.
+    fn staged_query_bytes(&self, hw: &Hardware, served: &AttentionWorkItem) -> usize {
+        if !self.plane.stages_query() {
+            return 0;
+        }
+        let query = self.staged_query(served);
+        query.bytes(hw, OperandSource::Direct, &self.query_storage(&query.space))
+    }
+
     /// This cube walking `item`'s paged cache a page at a time where its planes read keys where
     /// they lie and a page holds a whole number of its steps, more than one; otherwise still
     /// walking steps.
@@ -430,6 +435,7 @@ mod tests {
     use cubek_std::microkernel::CubeFootprint;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     fn offering_f16(hw: Hardware, edge: u32) -> Hardware {
@@ -608,5 +614,38 @@ mod tests {
         let (plane, total, _) =
             estimate_registers(&hw, &item, &CubeAttentionMicrokernelSettings::SHUFFLE);
         assert_eq!(total, plane);
+    }
+
+    /// On an `f16`-only MMA device, `walk_then_shared_memory` budgets widened `f16` stage bytes
+    /// for an `e4m3` cache rather than its narrower stored element size.
+    #[test]
+    fn walk_then_shared_memory_counts_widened_fp8_stage_bytes() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let f16 = f16_item();
+        let fp8 = AttentionWorkItem {
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..f16.elements
+            },
+            ..f16
+        };
+        let settings = CubeAttentionMicrokernelSettings::FRAGMENT;
+        let mk_f16 = CubeAttentionMicrokernel::best(&hw, &f16, &settings)
+            .expect("the device runs f16 fragment attention");
+        let mk_fp8 = CubeAttentionMicrokernel::best(&hw, &fp8, &settings)
+            .expect("the device widens e4m3 stages to f16");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk_fp8.seq_kv()),
+            (D, fp8.head_dim),
+            (DV, fp8.val_dim),
+        ]);
+        let storage = mk_fp8.stage_storage(&stage);
+        assert_eq!(
+            mk_fp8.walk_then_shared_memory(&hw, &fp8, &storage, 0),
+            mk_f16.walk_then_shared_memory(&hw, &f16, &storage, 0),
+        );
     }
 }

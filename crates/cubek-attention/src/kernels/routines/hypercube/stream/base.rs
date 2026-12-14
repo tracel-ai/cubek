@@ -291,3 +291,25 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::test_support::{fp8_verify_head_dim_256, manual_mma_64k_lds};
+    use cubek_microkernel::attention::G;
+
+    /// A stream-fragment candidate shares all six GQA heads at head dim 256 within 64 KiB of
+    /// shared memory on manual-MMA hardware.
+    #[test]
+    fn six_head_candidate_fits_in_64k_manual_mma_shared_memory() {
+        let hw = manual_mma_64k_lds();
+        let problem = fp8_verify_head_dim_256();
+        let fits = HypercubeStreamFragmentAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                HypercubeStreamFragmentAttentionRoutine::prepare(&hw, &problem, settings)
+                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
+            });
+        assert!(fits);
+    }
+}

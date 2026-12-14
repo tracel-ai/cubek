@@ -92,6 +92,16 @@ impl CubeAttentionMicrokernelSettings {
     pub fn held_as_named(&self, hw: &Hardware) -> bool {
         !self.plane.holds_query() || manual_mma(hw).next().is_some()
     }
+}
+
+impl CubeAttentionMicrokernelSettings {
+    /// Append `item` to `listed` unless `listed` already contains an equal entry.
+    pub(crate) fn push_unique<T: PartialEq>(mut listed: Vec<T>, item: T) -> Vec<T> {
+        if !listed.contains(&item) {
+            listed.push(item);
+        }
+        listed
+    }
 
     /// A star off `lead`: each larger box of fragments, each count of heads, two and four planes
     /// along a head's queries, two and three stages in flight, each other layout of a stage, the whole grid
@@ -350,16 +360,7 @@ impl CubeAttentionMicrokernelSettings {
             .chain(one_head_planes)
             .chain(windowed_small_planes)
             .chain(values_along_keys)
-            .fold(Vec::new(), Self::listed_once)
-    }
-
-    /// `listed` with `settings` after it, unless it already holds them: two entries that once
-    /// differed in what only the tile now decides are one setting.
-    fn listed_once(mut listed: Vec<Self>, settings: Self) -> Vec<Self> {
-        if !listed.contains(&settings) {
-            listed.push(settings);
-        }
-        listed
+            .fold(Vec::new(), Self::push_unique)
     }
 
     /// A star off `lead`: two and eight planes along a head's keys, eight rows a plane,

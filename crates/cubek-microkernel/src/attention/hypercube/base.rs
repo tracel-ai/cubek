@@ -144,10 +144,11 @@ impl core::fmt::Display for HypercubeAttentionMicrokernel {
             ("heads", layout.heads),
             ("planes_along_queries", layout.planes_along_queries),
             ("planes_along_keys", layout.planes_along_keys),
-        ] {
-            if count > 1 {
-                write!(f, " {name}={count}")?;
-            }
+        ]
+        .into_iter()
+        .filter(|&(_, count)| count > 1)
+        {
+            write!(f, " {name}={count}")?;
         }
         if let Some(steps) = self.cube.page_steps {
             write!(f, " page_steps={steps}")?;
@@ -165,5 +166,74 @@ impl AttentionMicrokernel for HypercubeAttentionMicrokernel {
     /// Its cube's.
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
         self.cube.served(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn shuffle_microkernel(
+        heads: usize,
+        planes_along_queries: usize,
+        planes_along_keys: usize,
+        page_steps: Option<usize>,
+    ) -> HypercubeAttentionMicrokernel {
+        let hw = devices::strix_halo();
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: heads.max(1),
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let mut settings = HypercubeAttentionMicrokernelSettings::SHUFFLE;
+        settings.cube.heads = NonZeroUsize::new(heads).unwrap();
+        settings.cube.planes_along_queries = NonZeroUsize::new(planes_along_queries).unwrap();
+        settings.cube.planes_along_keys = NonZeroUsize::new(planes_along_keys).unwrap();
+        let mut mk = HypercubeAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs shuffle attention");
+        mk.cube.page_steps = page_steps.and_then(NonZeroUsize::new);
+        mk
+    }
+
+    /// Single-head, single-plane hypercube microkernels without paging display only their plane.
+    #[test]
+    fn display_omits_unit_cube_counts_and_page_steps() {
+        let mk = shuffle_microkernel(1, 1, 1, None);
+        assert_eq!(format!("{mk}"), format!("{}", mk.cube.plane));
+    }
+
+    /// Multi-head and multi-plane cube counts appear in `Display` output when greater than one.
+    #[test]
+    fn display_includes_non_unit_cube_counts() {
+        let mk = shuffle_microkernel(4, 2, 4, None);
+        assert_eq!(
+            format!("{mk}"),
+            format!(
+                "{} heads=4 planes_along_queries=2 planes_along_keys=4",
+                mk.cube.plane
+            )
+        );
+    }
+
+    /// Paged hypercube microkernels append `page_steps` in `Display` output.
+    #[test]
+    fn display_includes_page_steps_when_present() {
+        let mk = shuffle_microkernel(1, 1, 1, Some(4));
+        assert_eq!(format!("{mk}"), format!("{} page_steps=4", mk.cube.plane));
     }
 }

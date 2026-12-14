@@ -5,10 +5,9 @@ use cubek_attention::kernels::HypercubeFragmentPartialAttentionRoutine;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, Forward, PROMPT_HEAD_DIM_256, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
-use cubecl::ir::FloatKind;
 
 /// The routine's lead, merged, on every prompt case.
 #[test]
@@ -67,23 +66,22 @@ fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
     forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PER_TENSOR));
 }
 
-/// Multi-head small-q verification (`seq_q = 7`, `group = 6`, `head_dim = 256`, `f16` and `e4m3`
-/// KV) exercises turn-serialized single-plane fragment partial drains across all 6 GQA heads.
+/// Multi-head small-q verification (`f16` KV) at head dim 256 across all six GQA heads.
 #[test]
 fn multi_head_hypercube_fragment_matches_the_host_at_head_dim_256() {
     let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
-    let verify_f16 = AttentionCase {
-        seq_q: 7,
-        seq_kv: 300,
-        ..PROMPT_HEAD_DIM_256
-    };
-    let verify_fp8 = AttentionCase {
-        keys: FloatKind::E4M3,
-        values: FloatKind::E4M3,
-        ..verify_f16
-    };
     let multi_head = forward.settings().into_iter().filter(|settings| {
         settings.cubes_along_keys.get() == 8 && settings.microkernel.cube.heads.get() > 1
     });
-    forward.check(forward.at(multi_head, &[verify_f16, verify_fp8]));
+    forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256]));
+}
+
+/// Multi-head small-q verification (`e4m3` KV) at head dim 256 across all six GQA heads.
+#[test]
+fn multi_head_hypercube_fragment_reads_fp8_cache_at_head_dim_256() {
+    let forward = Forward::split_keys(HypercubeFragmentPartialAttentionRoutine);
+    let multi_head = forward.settings().into_iter().filter(|settings| {
+        settings.cubes_along_keys.get() == 8 && settings.microkernel.cube.heads.get() > 1
+    });
+    forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256_FP8]));
 }

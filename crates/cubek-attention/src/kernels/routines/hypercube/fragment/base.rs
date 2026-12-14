@@ -60,7 +60,7 @@ pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
 
 /// The width its planes store their slots' lines at: one element, as the windows their sums
 /// drain through serve them.
-const SLOT_WIDTH: usize = 1;
+const SLOT_ELEMENT_COUNT: usize = 1;
 
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
@@ -177,7 +177,7 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
     }
 
     fn slot_width(&self, _blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
-        SLOT_WIDTH
+        SLOT_ELEMENT_COUNT
     }
 
     /// Every plane leaving its partial in its slot.
@@ -231,5 +231,62 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::test_support::{
+        fp8_verify_head_dim_256, manual_mma_64k_lds, offering, qwen,
+    };
+    use cubek_microkernel::attention::G;
+    use cubek_std::devices;
+
+    /// A 64-cube fragment candidate shares all six GQA heads at head dim 256 within 64 KiB of
+    /// shared memory on manual-MMA hardware.
+    #[test]
+    fn six_head_64_cube_candidate_fits_in_64k_manual_mma_shared_memory() {
+        let hw = manual_mma_64k_lds();
+        let problem = fp8_verify_head_dim_256();
+        let fits = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                settings.cubes_along_keys.get() == 64
+                    && HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings)
+                        .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
+            });
+        assert!(fits);
+    }
+
+    /// A four-head fragment candidate at head dim 256 fits within 64 KiB of shared memory on
+    /// CMMA-only hardware.
+    #[test]
+    fn four_head_candidate_fits_in_64k_cmma_shared_memory() {
+        let hw = offering(devices::strix_halo(), 16);
+        let problem = fp8_verify_head_dim_256();
+        let fits = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .iter()
+            .any(|settings| {
+                HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, settings)
+                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 4)
+            });
+        assert!(fits);
+    }
+
+    /// Preparing the routine declines when the hardware lacks plane and matrix-instruction
+    /// features.
+    #[test]
+    fn declines_on_hardware_without_fragment_features() {
+        let hw = devices::wgpu_no_subgroups();
+        let problem = qwen(16, 512);
+        assert!(
+            HypercubeFragmentPartialAttentionRoutine::prepare(
+                &hw,
+                &problem,
+                &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

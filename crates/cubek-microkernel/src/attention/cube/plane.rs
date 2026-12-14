@@ -9,6 +9,10 @@ use cubecl::tile::{Levels, Space, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout};
 
+/// Shared-memory alignment in bytes applied to each scratch allocation used when draining
+/// fragment partials.
+const PARTIAL_SCRATCH_ALIGNMENT_BYTES: usize = 128;
+
 /// The plane microkernel a cube runs on each of its planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(
@@ -198,15 +202,23 @@ impl CubeAttentionPlane {
     /// in slots.
     ///
     /// Fragments drain in turns through one single-plane window over the value dim plus per-row
-    /// scratch cells for each row group's softmax max and sum. A shuffle's rows leave their slots
-    /// from its units' registers, after its planes that split the same rows' keys meet
-    /// ([`merge_bytes`](Self::merge_bytes)).
+    /// scratch cells for each row group's softmax max and sum, each allocation aligned to 128
+    /// bytes. A shuffle's rows leave their slots from its units' registers, after its planes that
+    /// split the same rows' keys meet ([`merge_bytes`](Self::merge_bytes)).
+    ///
+    /// # Assumptions
+    ///
+    /// - `item.sum.size() > 0` and `item.val_dim > 0`.
+    /// - `layout` describes the cube's plane counts matching this plane microkernel.
+    ///
+    /// # Guarantees
+    ///
+    /// - For [`Self::Fragment`], returns the sum of the 128-byte-aligned single-plane output
+    ///   window bytes and two 128-byte-aligned per-row-group softmax state scratch buffers.
+    /// - For [`Self::Shuffle`], returns [`Self::merge_bytes`] for `(item, layout)`.
     pub fn partial_bytes(&self, item: &AttentionWorkItem, layout: CubePlaneLayout) -> usize {
         match self {
-            Self::Fragment(_) => {
-                (self.seq_q() * item.val_dim + 2 * layout.row_groups() * self.seq_q())
-                    * item.sum.size()
-            }
+            Self::Fragment(_) => self.fragment_partial_bytes(item, layout),
             Self::Shuffle(_) => self.merge_bytes(item, layout),
         }
     }
@@ -310,11 +322,135 @@ impl CubeAttentionPlane {
     }
 }
 
+impl CubeAttentionPlane {
+    fn fragment_partial_bytes(&self, item: &AttentionWorkItem, layout: CubePlaneLayout) -> usize {
+        let elem = item.sum.size();
+        let out =
+            (self.seq_q() * item.val_dim * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let state = (layout.row_groups() * self.seq_q() * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        out + 2 * state
+    }
+}
+
 impl core::fmt::Display for CubeAttentionPlane {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Fragment(plane) => plane.fmt(f),
             Self::Shuffle(plane) => plane.fmt(f),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn f16_item(val_dim: usize) -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 6,
+            head_dim: val_dim,
+            val_dim,
+        }
+    }
+
+    fn fragment_plane(item: &AttentionWorkItem) -> CubeAttentionPlane {
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let settings = CubeAttentionPlaneSettings::Fragment(
+            PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
+        );
+        CubeAttentionPlane::candidates(&hw, item, &settings)
+            .into_iter()
+            .next()
+            .expect("the device runs a 16x16 f16 fragment plane")
+    }
+
+    fn shuffle_plane(item: &AttentionWorkItem) -> CubeAttentionPlane {
+        let hw = devices::strix_halo();
+        let settings =
+            CubeAttentionPlaneSettings::Shuffle(PlaneShuffleAttentionMicrokernelSettings::DEFAULT);
+        CubeAttentionPlane::candidates(&hw, item, &settings)
+            .into_iter()
+            .next()
+            .expect("the device runs the default shuffle plane")
+    }
+
+    /// Fragment partial scratch rounds both the single-plane output window and each softmax state
+    /// buffer up to 128-byte alignment.
+    #[test]
+    fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
+        let item = f16_item(256);
+        let plane = fragment_plane(&item);
+        let layout = CubePlaneLayout {
+            heads: 1,
+            planes_along_queries: 1,
+            planes_along_keys: 1,
+        };
+        // 16 * 256 * 4 = 16384 (already 128-byte aligned); state = 16 * 4 = 64 -> 128 each.
+        assert_eq!(plane.partial_bytes(&item, layout), 16_384 + 2 * 128);
+    }
+
+    /// Adding head or query planes scales only the aligned softmax state buffers while keeping
+    /// the fragment output window at a single plane.
+    #[test]
+    fn fragment_partial_bytes_keeps_single_plane_window_across_row_groups() {
+        let item = f16_item(256);
+        let plane = fragment_plane(&item);
+        let layout = CubePlaneLayout {
+            heads: 6,
+            planes_along_queries: 1,
+            planes_along_keys: 1,
+        };
+        // 16 * 256 * 4 = 16384; state = 6 * 16 * 4 = 384 (multiple of 128) each.
+        assert_eq!(plane.partial_bytes(&item, layout), 16_384 + 2 * 384);
+    }
+
+    /// Shuffle partial bytes match `merge_bytes`, returning zero without key-splitting planes and
+    /// the merge slot footprint when planes split keys.
+    #[test]
+    fn shuffle_partial_bytes_matches_merge_bytes() {
+        let item = f16_item(128);
+        let plane = shuffle_plane(&item);
+        let unsplit = CubePlaneLayout {
+            heads: 2,
+            planes_along_queries: 1,
+            planes_along_keys: 1,
+        };
+        let split = CubePlaneLayout {
+            heads: 2,
+            planes_along_queries: 1,
+            planes_along_keys: 4,
+        };
+        assert_eq!(plane.partial_bytes(&item, unsplit), 0);
+        assert_eq!(
+            plane.partial_bytes(&item, split),
+            plane.merge_bytes(&item, split)
+        );
     }
 }

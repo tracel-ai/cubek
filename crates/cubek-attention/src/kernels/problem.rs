@@ -144,9 +144,25 @@ impl AttentionRoutineProblem {
         ])
     }
 
+    /// Elements `operand` holds.
+    pub fn elements_of(&self, operand: AttentionOperand) -> usize {
+        let (queries, keys) = (
+            self.batch * self.heads() * self.seq_q,
+            self.batch * self.num_kv_heads * self.seq_kv,
+        );
+        match operand {
+            AttentionOperand::Query => queries * self.head_dim,
+            AttentionOperand::Key => keys * self.head_dim,
+            AttentionOperand::Value => keys * self.val_dim,
+            AttentionOperand::Out => queries * self.val_dim,
+        }
+    }
+}
+
+#[cfg(test)]
+impl AttentionRoutineProblem {
     /// A problem of dense operands of `element` throughout, their views starting where their
     /// buffers do: what a routine's pure tests prepare against.
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dense(
         (batch, heads, kv_heads): (usize, usize, usize),
@@ -186,20 +202,6 @@ impl AttentionRoutineProblem {
             cache: AttentionCacheLayout::Sequences,
             packed_queries: false,
             packed_query_count: None,
-        }
-    }
-
-    /// Elements `operand` holds.
-    pub fn elements_of(&self, operand: AttentionOperand) -> usize {
-        let (queries, keys) = (
-            self.batch * self.heads() * self.seq_q,
-            self.batch * self.num_kv_heads * self.seq_kv,
-        );
-        match operand {
-            AttentionOperand::Query => queries * self.head_dim,
-            AttentionOperand::Key => keys * self.head_dim,
-            AttentionOperand::Value => keys * self.val_dim,
-            AttentionOperand::Out => queries * self.val_dim,
         }
     }
 }
@@ -267,7 +269,9 @@ impl QueryDimension {
             Self::GroupHeads => (1, group * queries, visibility.of_last_position()),
         }
     }
+}
 
+impl QueryDimension {
     /// `tensor`'s heads split into a group per key head over the same buffer, the queries along
     /// this dimension: `[b, kv, g, q, x]`, or where it walks the group's heads `[b, kv, q, g, x]`,
     /// the single position and the heads trading places. `dims` names which of the tensor's four
@@ -556,80 +560,5 @@ mod tests {
         );
         assert!(windowed.is_causal());
         assert!(!AttentionVisibility::Recent { window }.is_causal());
-    }
-
-    /// Serializing fragment partial drains through a single-plane scratch lets a 6-head,
-    /// head-dim-256 verification problem fit in 64 KiB shared memory as a single box in both
-    /// `HypercubeFragmentPartialAttentionRoutine` (up to 64 cubes) and
-    /// `HypercubeStreamFragmentAttentionRoutine` on an RDNA4-like 64 KiB manual-MMA device, and
-    /// lets 4 heads fit on a CMMA-only 64 KiB device where the previous all-planes drain alone
-    /// exceeded 64 KiB.
-    #[test]
-    fn hypercube_fragments_share_kv_across_group_on_64k_lds() {
-        use cubecl::features::MmaConfig;
-        use cubecl::ir::TargetProperties;
-        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
-        use cubek_microkernel::attention::G;
-        use cubek_std::routine::Routine;
-        const F16: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
-        const E4M3: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::E4M3);
-        const F32: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32);
-        let squares = [F16, E4M3].map(|element| {
-            [16, 32].map(|k| MmaConfig {
-                a_type: element,
-                b_type: element,
-                cd_type: F32,
-                m: 16,
-                n: 16,
-                k,
-            })
-        });
-        let squares = squares.as_flattened();
-        let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
-        let mut hw = devices::offering_mma(hw, squares.to_vec());
-        devices::topology(&mut hw).max_shared_memory_size = 64 * 1024;
-        let target = TargetProperties {
-            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
-        };
-        let hw_mma = Hardware::new(hw.properties, &target);
-        assert_eq!(hw_mma.properties.hardware.max_shared_memory_size, 65_536);
-
-        let mut problem = AttentionRoutineProblem::dense((1, 6, 1), (8, 4096), (256, 256), F16);
-        problem.elements.key = E4M3;
-        problem.elements.value = E4M3;
-
-        let frag_settings = HypercubeFragmentPartialAttentionRoutine::settings(&hw_mma);
-        let has_64_cube_full_group = frag_settings.iter().any(|settings| {
-            settings.cubes_along_keys.get() == 64
-                && HypercubeFragmentPartialAttentionRoutine::prepare(&hw_mma, &problem, settings)
-                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
-        });
-        assert!(
-            has_64_cube_full_group,
-            "expected a 64-cube multi-head fragment candidate sharing all 6 GQA heads in 64 KiB LDS"
-        );
-
-        let stream_settings = HypercubeStreamFragmentAttentionRoutine::settings(&hw_mma);
-        let has_stream_full_group = stream_settings.iter().any(|settings| {
-            HypercubeStreamFragmentAttentionRoutine::prepare(&hw_mma, &problem, settings)
-                .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 6)
-        });
-        assert!(
-            has_stream_full_group,
-            "expected a stream-fragment candidate sharing all 6 GQA heads in 64 KiB LDS"
-        );
-
-        // CMMA-only 64 KiB device: 4 heads fit (previously declined from 64.5 KiB drain scratch).
-        let hw_cmma = offering(devices::strix_halo(), 16);
-        let has_cmma_four_heads = HypercubeFragmentPartialAttentionRoutine::settings(&hw_cmma)
-            .iter()
-            .any(|settings| {
-                HypercubeFragmentPartialAttentionRoutine::prepare(&hw_cmma, &problem, settings)
-                    .is_ok_and(|(bp, _)| bp.partitioning.cube_space().extent(G) == 4)
-            });
-        assert!(
-            has_cmma_four_heads,
-            "expected a 4-head fragment candidate to fit in 64 KiB LDS on a CMMA-only device"
-        );
     }
 }

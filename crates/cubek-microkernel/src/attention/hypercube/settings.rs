@@ -56,6 +56,16 @@ impl HypercubeAttentionMicrokernelSettings {
     /// Only the stage layouts and query holders its cubes' planes run as named
     /// ([`CubeAttentionMicrokernelSettings::laid_as_named`],
     /// [`CubeAttentionMicrokernelSettings::held_as_named`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `hw` reports the target device's matrix-instruction capabilities accurately.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned setting uses the same plane kind as `self`, appears at most once, and
+    ///   satisfies [`CubeAttentionMicrokernelSettings::laid_as_named`] and
+    ///   [`CubeAttentionMicrokernelSettings::held_as_named`] on `hw`.
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
         let listed = match self.cube.plane {
             CubeAttentionPlaneSettings::Fragment(_) => Self::fragments_listed(self),
@@ -66,7 +76,9 @@ impl HypercubeAttentionMicrokernelSettings {
             .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
             .collect()
     }
+}
 
+impl HypercubeAttentionMicrokernelSettings {
     /// Every one of two, four and eight rows a plane, eight and sixteen units on a key and two and
     /// four keys in flight, a plane a cube; then four planes along a cube's run of the keys over
     /// the same units and keys at two rows, four and eight planes at four rows, and four planes at
@@ -96,7 +108,12 @@ impl HypercubeAttentionMicrokernelSettings {
                 }
             }
         }
-        layouts.push((plane(8, 16, 2), 4));
+        let (wide_rows, wide_units_per_key, wide_keys_in_flight, wide_planes_along_keys) =
+            (8, 16, 2, 4);
+        layouts.push((
+            plane(wide_rows, wide_units_per_key, wide_keys_in_flight),
+            wide_planes_along_keys,
+        ));
         layouts
             .into_iter()
             .map(|(plane, planes_along_keys)| Self {
@@ -109,11 +126,16 @@ impl HypercubeAttentionMicrokernelSettings {
             .collect()
     }
 
-    /// Its default, then the cube's swizzled boxes of fragments over its heads, the score kept in
-    /// the fragments: a cube of the cube routine's at its widest, on a run of the keys; then the
-    /// one-by-eight box on two planes along a head's queries, and the one-by-four box over two and
-    /// four heads on two slots the copy engine fills. Every one holds one plane along its run, as
-    /// a staging cube does; the swizzled ones are listed only where the device reads them so.
+    /// Its default, then:
+    /// - swizzled fragment boxes `(1, 8)`, `(2, 4)`, and `(2, 8)` over one plane along queries;
+    /// - the `(1, 8)` swizzled box split across two planes along queries;
+    /// - double-buffered swizzled `(1, 4)` boxes over `2×4` and `4×2` heads by query planes;
+    /// - a double-buffered swizzled `(1, 8)` box over four heads and two query planes;
+    /// - single-buffered padded-row `(1, 1)` multi-head boxes over two and four heads;
+    /// - register-held-query eight-head boxes over one, two, and four key fragments in padded rows
+    ///   and swizzled blocks.
+    ///
+    /// Every entry holds one plane along its run of keys and is listed at most once.
     fn fragments_listed(lead: Self) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeAttentionMicrokernelSettings::FRAGMENT;
@@ -140,10 +162,11 @@ impl HypercubeAttentionMicrokernelSettings {
         // the walk hands their stages on. Qwen3-8B's last 8k prompt chunk on an RTX PRO 6000
         // (32/8 heads, 512 queries over 8192 keys) takes 326 µs on four cubes a box, from the
         // cube routine's 406 on a cube a box, which leaves 60 of the device's 188 SMs idle.
+        let (copied_rows, copied_keys) = (1, 4);
         let copied = [(2, 4), (4, 2)].map(|(heads, planes)| Self {
             cube: CubeAttentionMicrokernelSettings {
                 plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, 4),
+                    PlaneFragmentAttentionMicrokernelSettings::fragments(copied_rows, copied_keys),
                 ),
                 heads: count(heads),
                 planes_along_queries: count(planes),
@@ -154,10 +177,11 @@ impl HypercubeAttentionMicrokernelSettings {
         });
         // The cube routine's fastest box on a long prompt: one by eight over four heads and two
         // planes along their queries, two stages in flight.
+        let (wide_rows, wide_keys) = (1, 8);
         let wide = Self {
             cube: CubeAttentionMicrokernelSettings {
                 plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8),
+                    PlaneFragmentAttentionMicrokernelSettings::fragments(wide_rows, wide_keys),
                 ),
                 heads: count(4),
                 planes_along_queries: count(2),
@@ -183,6 +207,7 @@ impl HypercubeAttentionMicrokernelSettings {
         // Multi-head boxes holding their query in registers: zero query shared memory so every
         // head of a GQA group shares one staged KV read within 64 KiB shared memory even at a
         // head dim of 256.
+        let held_query_rows = 1;
         let held_query = [
             (
                 1,
@@ -220,7 +245,7 @@ impl HypercubeAttentionMicrokernelSettings {
         .map(|(keys, heads, planes, pipelining, values, layout)| Self {
             cube: CubeAttentionMicrokernelSettings {
                 plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
+                    PlaneFragmentAttentionMicrokernelSettings::fragments(held_query_rows, keys)
                         .querying(QueryHolder::Registers)
                         .along(values),
                 ),
@@ -239,14 +264,7 @@ impl HypercubeAttentionMicrokernelSettings {
             .chain([wide])
             .chain(padded_multi_head)
             .chain(held_query)
-            .fold(Vec::new(), Self::listed_once)
-    }
-
-    fn listed_once(mut listed: Vec<Self>, settings: Self) -> Vec<Self> {
-        if !listed.contains(&settings) {
-            listed.push(settings);
-        }
-        listed
+            .fold(Vec::new(), CubeAttentionMicrokernelSettings::push_unique)
     }
 }
 
@@ -260,11 +278,129 @@ impl core::fmt::Display for HypercubeAttentionMicrokernelSettings {
             ("heads", cube.heads),
             ("planes_along_queries", cube.planes_along_queries),
             ("planes_along_keys", cube.planes_along_keys),
-        ] {
-            if count.get() > 1 {
-                write!(f, " {name}={count}")?;
-            }
+        ]
+        .into_iter()
+        .filter(|&(_, count)| count.get() > 1)
+        {
+            write!(f, " {name}={count}")?;
         }
         write!(f, "{}{}", cube.pipelining, cube.layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn cmma_only_hardware() -> Hardware {
+        devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    fn manual_mma_hardware() -> Hardware {
+        devices::offering_mma(
+            cmma_only_hardware(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        )
+    }
+
+    /// On CMMA-only hardware, `listed` drops swizzled and register-held-query settings while
+    /// retaining the lead and both padded-row multi-head settings.
+    #[test]
+    fn fragment_listed_filters_manual_mma_settings_on_cmma_only_hardware() {
+        let hw = cmma_only_hardware();
+        let listed = HypercubeAttentionMicrokernelSettings::FRAGMENT.listed(&hw);
+        let heads: Vec<usize> = listed.iter().map(|s| s.cube.heads.get()).collect();
+        assert_eq!(heads, vec![1, 2, 4]);
+        assert!(listed.iter().all(|s| {
+            s.cube.layout != StageLayout::SwizzledBlocks && !s.cube.plane.holds_query()
+        }));
+    }
+
+    /// On manual-MMA hardware, `listed` includes both padded-row multi-head candidates and all
+    /// four register-held-query eight-head candidates.
+    #[test]
+    fn fragment_listed_includes_all_six_multi_head_candidates_on_manual_mma_hardware() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeAttentionMicrokernelSettings::FRAGMENT.listed(&hw);
+        let padded_multi_head_count = listed
+            .iter()
+            .filter(|s| {
+                s.cube.layout == StageLayout::PaddedRows
+                    && !s.cube.plane.holds_query()
+                    && matches!(s.cube.heads.get(), 2 | 4)
+            })
+            .count();
+        let held_query_keys: Vec<usize> = listed
+            .iter()
+            .filter_map(|s| match s.cube.plane {
+                CubeAttentionPlaneSettings::Fragment(plane)
+                    if plane.query == QueryHolder::Registers && s.cube.heads.get() == 8 =>
+                {
+                    Some(plane.seq_kv.get())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(padded_multi_head_count, 2);
+        assert_eq!(held_query_keys, vec![1, 2, 4, 4]);
+    }
+
+    /// `FRAGMENT.listed` yields exclusively fragment settings with no duplicate entries.
+    #[test]
+    fn fragment_listed_contains_only_unique_fragment_settings() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeAttentionMicrokernelSettings::FRAGMENT.listed(&hw);
+        assert!(
+            listed
+                .iter()
+                .all(|s| matches!(s.cube.plane, CubeAttentionPlaneSettings::Fragment(_)))
+        );
+        for (index, settings) in listed.iter().enumerate() {
+            assert!(
+                !listed[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
+    }
+
+    /// `SHUFFLE.listed` yields exclusively shuffle settings with no duplicate entries.
+    #[test]
+    fn shuffle_listed_contains_only_unique_shuffle_settings() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeAttentionMicrokernelSettings::SHUFFLE.listed(&hw);
+        assert!(
+            listed
+                .iter()
+                .all(|s| matches!(s.cube.plane, CubeAttentionPlaneSettings::Shuffle(_)))
+        );
+        for (index, settings) in listed.iter().enumerate() {
+            assert!(
+                !listed[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
     }
 }

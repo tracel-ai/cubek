@@ -113,6 +113,19 @@ pub(crate) const PROMPT_HEAD_DIM_256: AttentionCase = AttentionCase {
     ..PROMPT_WIDE
 };
 
+/// A small-query verification step at head dim 256 over six query heads sharing one key head.
+pub(crate) const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
+    seq_q: 7,
+    ..PROMPT_HEAD_DIM_256
+};
+
+/// [`VERIFY_HEAD_DIM_256`] over an `e4m3` cache.
+pub(crate) const VERIFY_HEAD_DIM_256_FP8: AttentionCase = AttentionCase {
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    ..VERIFY_HEAD_DIM_256
+};
+
 /// A decode step at a model's head dim: one position of the wide prompt's heads.
 pub(crate) const DECODE_WIDE: AttentionCase = AttentionCase {
     seq_q: 1,
@@ -669,10 +682,12 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 19] = [
+    let every_case: [(&str, &[AttentionCase]); 21] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
+        ("VERIFY_HEAD_DIM_256", &[VERIFY_HEAD_DIM_256]),
+        ("VERIFY_HEAD_DIM_256_FP8", &[VERIFY_HEAD_DIM_256_FP8]),
         ("DECODE_WIDE", &[DECODE_WIDE]),
         ("PROMPTS_WIDE_FP8", &PROMPTS_WIDE_FP8),
         ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
