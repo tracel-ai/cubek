@@ -8,7 +8,7 @@ use cubecl::prelude::TensorBinding;
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantValue, ScaleDtype};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubecl::tile::layout::Stagger;
+use cubecl::tile::layout::{ElemAlignment, Stagger};
 use cubecl::tile::{Dimension, kind::Field};
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
@@ -24,8 +24,9 @@ use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    BoundElement, CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedOutput, GatedProductCall,
-    GatedQuantizedOutput, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
+    BoundElement, CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue,
+    GatedOutput, GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput,
+    GatedSink, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -303,6 +304,30 @@ fn the_gated_nvfp4_tile_order_product_matches_product_swiglu_then_quantize() {
 
     let rows = 64usize;
     let activation = nvfp4_matrix(&client, rows, K_EXTENT, 99, M, |row| row);
+    let (layout, words_len, scales_len) = tile_order_layout(&hw, rows, n_half);
+    let matched = check_gated_nvfp4_case(
+        &hw,
+        &client,
+        &activation,
+        &weight,
+        &alone,
+        rows,
+        n_half,
+        layout,
+        words_len,
+        scales_len,
+    );
+
+    if matched == 0 {
+        println!(
+            "skipped: the device declined every fused gated NVFP4 TileOrder setting as Unsupported"
+        );
+    }
+}
+
+/// The staggered `TileOrder (128, 16)` layout of an NVFP4 output `[rows, n_half]`, with the words
+/// and the block-scale words it spans.
+fn tile_order_layout(hw: &Hardware, rows: usize, n_half: usize) -> (Nvfp4LayoutSpec, usize, usize) {
     let scheme = tile_order::nvfp4_scheme();
     let byte_bits = u8::BITS as usize;
     let transaction =
@@ -324,24 +349,137 @@ fn the_gated_nvfp4_tile_order_product_matches_product_swiglu_then_quantize() {
         strip_words,
         strip_scale_words,
     };
-    let matched = check_gated_nvfp4_case(
-        &hw,
-        &client,
-        &activation,
-        &weight,
-        &alone,
-        rows,
-        n_half,
-        layout,
-        strips * strip_words,
-        strips * strip_scale_words,
-    );
+    (layout, strips * strip_words, strips * strip_scale_words)
+}
 
-    if matched == 0 {
-        println!(
-            "skipped: the device declined every fused gated NVFP4 TileOrder setting as Unsupported"
-        );
+/// A call's problem states the output the call writes: a half at its own alignment and start,
+/// recording `amax` where the call binds a buffer for it, or NVFP4 in its layout's order, with no
+/// alignment and no `amax`.
+#[test]
+fn a_call_problem_states_the_output_the_call_writes() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, n_half) = (64, 256);
+    let weight = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Pairs);
+    let activation = nvfp4_matrix(&client, rows, K_EXTENT, 5, M, |row| row);
+    for (output, epilogue) in outputs_of_each_kind(&client, &hw, rows, n_half) {
+        let call = GatedProductCall {
+            output,
+            ..gated_call(&client, &activation, &weight, rows, n_half)
+        };
+        let problem = call.problem().expect("a packed weight in pairs");
+        assert_eq!(problem.epilogue, epilogue);
     }
+}
+
+/// A call's key names the sink its problem drains into, whatever the output it writes: the sink
+/// a race keys the call under is the one each blueprint prepared from its problem is built for.
+#[test]
+fn a_call_key_names_the_sink_its_problem_drains_into() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, n_half) = (64, 256);
+    let weight = weight_in(&client, K_EXTENT, 2 * n_half, ColumnRoles::Pairs);
+    let activation = nvfp4_matrix(&client, rows, K_EXTENT, 5, M, |row| row);
+    for (output, _) in outputs_of_each_kind(&client, &hw, rows, n_half) {
+        let call = GatedProductCall {
+            output,
+            ..gated_call(&client, &activation, &weight, rows, n_half)
+        };
+        let problem = call.problem().expect("a packed weight in pairs");
+        let key = call.key().expect("a half or NVFP4");
+        assert_eq!(GatedSink::try_from(&problem.epilogue), Ok(key.sink));
+    }
+}
+
+/// An output `[rows, n_half]` of each kind, each beside the epilogue a call writing it states:
+/// a dense half without and with `amax`, and NVFP4 in rows and in tile order.
+fn outputs_of_each_kind(
+    client: &Client,
+    hw: &Hardware,
+    rows: usize,
+    n_half: usize,
+) -> [(GatedOutput, GatedEpilogue); 4] {
+    let half = || {
+        TestInput::builder(client.clone(), shape![rows, n_half])
+            .dtype(F16)
+            .zeros()
+            .generate_without_host_data()
+    };
+    let amax = TestInput::builder(client.clone(), shape![1])
+        .dtype(ElemType::Float(FloatKind::F32))
+        .zeros()
+        .generate_without_host_data();
+    let dense = GatedOutputFormat::Float {
+        alignment: ElemAlignment::dense_rows(n_half),
+        start_bytes: 0,
+    };
+    let rows_layout = Nvfp4LayoutSpec::dense_rows(rows, n_half);
+    let rows_words = (rows_layout.min_words(), rows_layout.min_scale_words());
+    let (Some(words_len), Some(scales_len)) = rows_words else {
+        panic!("a dense NVFP4 output of {rows} rows by {n_half} columns has a size");
+    };
+    let (tile_layout, tile_words_len, tile_scales_len) = tile_order_layout(hw, rows, n_half);
+    let epilogue = |amax, output| GatedEpilogue {
+        activation: GateActivation::Silu,
+        amax,
+        output,
+    };
+    let nvfp4 = |layout| GatedOutputFormat::Quantized {
+        scheme: QuantScheme::nvfp4(),
+        layout,
+    };
+    [
+        (
+            GatedOutput::Half {
+                half: half(),
+                amax: None,
+            },
+            epilogue(false, dense),
+        ),
+        (
+            GatedOutput::Half {
+                half: half(),
+                amax: Some(amax),
+            },
+            epilogue(true, dense),
+        ),
+        (
+            nvfp4_output(client, rows_layout, words_len, scales_len),
+            epilogue(false, nvfp4(GatedQuantizedLayout::Rows)),
+        ),
+        (
+            nvfp4_output(client, tile_layout, tile_words_len, tile_scales_len),
+            epilogue(
+                false,
+                nvfp4(GatedQuantizedLayout::TileOrder {
+                    tile_k: 128,
+                    tile_rows: 16,
+                }),
+            ),
+        ),
+    ]
+}
+
+/// An NVFP4 output in `layout`, its buffers `words_len` and `scales_len` words long, its bound an
+/// `f32` of one.
+fn nvfp4_output(
+    client: &Client,
+    layout: Nvfp4LayoutSpec,
+    words_len: usize,
+    scales_len: usize,
+) -> GatedOutput {
+    GatedOutput::Quantized(GatedQuantizedOutput {
+        scheme: QuantScheme::nvfp4(),
+        out_words: client.empty(words_len * size_of::<u32>()),
+        out_words_len: words_len,
+        out_scales: client.empty(scales_len * size_of::<u32>()),
+        out_scales_len: scales_len,
+        out_global_scale: client.empty(size_of::<f32>()),
+        bound: client.create_from_slice(&1f32.to_le_bytes()),
+        bound_elem: BoundElement::F32,
+        layout,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

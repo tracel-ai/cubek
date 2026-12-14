@@ -883,7 +883,10 @@ mod tests {
             for setting in &settings {
                 let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting)
                     .expect_err("2^16 rows by 2 roles of 2^15 columns count past u32");
-                assert_eq!(decline, GATED_PRODUCT_PAST_32_BITS, "{epilogue:?} {setting}");
+                assert_eq!(
+                    decline, GATED_PRODUCT_PAST_32_BITS,
+                    "{epilogue:?} {setting}"
+                );
             }
         }
     }
@@ -1064,7 +1067,9 @@ mod tests {
         };
         let layout = Nvfp4LayoutSpec::dense_rows(64, 256);
         let words = layout.min_words().expect("the layout counts its words");
-        let scales = layout.min_scale_words().expect("the layout counts its scales");
+        let scales = layout
+            .min_scale_words()
+            .expect("the layout counts its scales");
         let call = GatedProductCall {
             hw: Hardware::from_client(&client),
             client: client.clone(),

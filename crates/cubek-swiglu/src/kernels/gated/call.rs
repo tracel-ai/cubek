@@ -433,7 +433,9 @@ mod tests {
     fn quantized_output(scheme: QuantScheme, layout: Nvfp4LayoutSpec) -> GatedOutput {
         let client = cubecl::test_device().client();
         let words = layout.min_words().expect("the layout counts its words");
-        let scales = layout.min_scale_words().expect("the layout counts its scales");
+        let scales = layout
+            .min_scale_words()
+            .expect("the layout counts its scales");
         GatedOutput::Quantized(GatedQuantizedOutput {
             scheme,
             out_words: client.empty(words * 4),
