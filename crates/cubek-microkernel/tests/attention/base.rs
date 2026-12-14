@@ -13,7 +13,10 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
-use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{
+    HostData, HostDataType, HostDataVec, HostQueries, HostQueryPlacement, ScopeChecker, TestInput,
+    Written,
+};
 
 use crate::matmul::{F16, F32};
 
@@ -86,12 +89,18 @@ impl HostAttention {
         1.0 / (self.dims[0] as f32).sqrt()
     }
 
-    /// The key position just past the last query of `seq` queries and keys.
-    fn queries_end(seq: [usize; 2], visibility: AttentionVisibility) -> usize {
-        let [queries, keys] = seq;
-        match visibility.queries() {
-            Some(QueryPlacement::First) => queries,
-            Some(QueryPlacement::Last) | None => keys,
+    /// The queries of `seq` among its keys under `visibility`.
+    fn queries(seq: [usize; 2], visibility: AttentionVisibility) -> HostQueries {
+        let [query_count, key_count] = seq;
+        let placement = match visibility.queries() {
+            Some(QueryPlacement::First) => HostQueryPlacement::First,
+            Some(QueryPlacement::Last) => HostQueryPlacement::Last,
+            None => HostQueryPlacement::Unplaced,
+        };
+        HostQueries {
+            query_count,
+            key_count,
+            placement,
         }
     }
 
@@ -105,7 +114,7 @@ impl HostAttention {
         key: usize,
     ) -> bool {
         let [queries, keys] = seq;
-        let queries_end = Self::queries_end(seq, visibility);
+        let queries_end = Self::queries(seq, visibility).end_position();
         let before_own = key + queries <= query + queries_end;
         match visibility {
             AttentionVisibility::Attended => true,
@@ -126,30 +135,12 @@ impl HostAttention {
         (0..queries).any(|query| (0..keys).all(|key| !Self::sees(seq, visibility, query, key)))
     }
 
-    /// How many positions key `key` lies before query `query` under `visibility`, none for a key
-    /// past it, a causal query at `query + queries_end - queries` and any other at the last
-    /// position.
-    fn distance(
-        seq: [usize; 2],
-        visibility: AttentionVisibility,
-        query: usize,
-        key: usize,
-    ) -> usize {
-        let [queries, keys] = seq;
-        let queries_end = Self::queries_end(seq, visibility);
-        match visibility.is_causal() {
-            true => (query + queries_end).saturating_sub(key + queries),
-            false => queries_end.saturating_sub(key + 1),
-        }
-    }
-
     /// The bias the score of `query` over `key` takes under `visibility`: the table's cell at
-    /// their distance, none at `DISTANCE_EXTENT` or past it.
+    /// their distance, none past the table.
     fn bias(seq: [usize; 2], visibility: AttentionVisibility, query: usize, key: usize) -> f32 {
-        match Self::distance(seq, visibility, query, key) {
-            distance if distance < DISTANCE_EXTENT => distance_cell(query, distance),
-            _ => 0.0,
-        }
+        Self::queries(seq, visibility)
+            .biased_distance(query, key, DISTANCE_EXTENT)
+            .map_or(0.0, |distance| distance_cell(query, distance))
     }
 
     /// The table `[queries, DISTANCE_EXTENT]` of a distance bias, row-major.

@@ -104,3 +104,46 @@ impl HostAttention {
         }
     }
 }
+
+/// Where a sequence's queries lie among its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostQueryPlacement {
+    /// Causal, query `q` at key `q`.
+    First,
+    /// Causal, the queries at the last keys.
+    Last,
+    /// No causal order: a distance is counted from the last key.
+    Unplaced,
+}
+
+/// One sequence's queries among its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostQueries {
+    pub query_count: usize,
+    pub key_count: usize,
+    pub placement: HostQueryPlacement,
+}
+
+impl HostQueries {
+    /// The key position just past the last query.
+    pub fn end_position(&self) -> usize {
+        match self.placement {
+            HostQueryPlacement::First => self.query_count,
+            HostQueryPlacement::Last | HostQueryPlacement::Unplaced => self.key_count,
+        }
+    }
+
+    /// How many positions key `key` lies before query `query`, the cell of a distance bias their
+    /// score takes: `None` for a key past the query, or at `extent_count` distances or more.
+    pub fn biased_distance(&self, query: usize, key: usize, extent_count: usize) -> Option<usize> {
+        let position = match self.placement {
+            HostQueryPlacement::First | HostQueryPlacement::Last => {
+                (query + self.end_position()).checked_sub(self.query_count)
+            }
+            HostQueryPlacement::Unplaced => self.key_count.checked_sub(1),
+        };
+        position?
+            .checked_sub(key)
+            .filter(|&distance| distance < extent_count)
+    }
+}
