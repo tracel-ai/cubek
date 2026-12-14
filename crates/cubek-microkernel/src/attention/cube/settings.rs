@@ -418,3 +418,22 @@ impl core::fmt::Display for CubeAttentionMicrokernelSettings {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `push_unique` appends an item that is not yet in the list.
+    #[test]
+    fn push_unique_appends_unseen_item() {
+        let listed = CubeAttentionMicrokernelSettings::push_unique(vec![1usize, 2], 3);
+        assert_eq!(listed, vec![1, 2, 3]);
+    }
+
+    /// `push_unique` skips an item already present without altering existing order.
+    #[test]
+    fn push_unique_skips_duplicate_preserving_order() {
+        let listed = CubeAttentionMicrokernelSettings::push_unique(vec![3usize, 1, 2], 1);
+        assert_eq!(listed, vec![3, 1, 2]);
+    }
+}

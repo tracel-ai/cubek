@@ -182,6 +182,8 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// - `plane` has exclusive access to `scratch` for the duration of this call.
     /// - All units of `plane` execute uniformly.
     /// - `plane` is a plane region of the walk this attention was opened over.
+    /// - Invoked at most once per `plane` when values carry a scale, because draining applies
+    ///   carried value scales to the plane's sum in place.
     /// - `slot_out`, `slot_max`, and `slot_sum` have length covering `first_slot + r * row_stride`
     ///   for every `0 <= r < rows.min(seq_q)`, with `val_dim` elements per `slot_out` entry.
     ///

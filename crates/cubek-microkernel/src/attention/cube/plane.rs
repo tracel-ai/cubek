@@ -213,8 +213,9 @@ impl CubeAttentionPlane {
     ///
     /// # Guarantees
     ///
-    /// - For [`Self::Fragment`], returns the sum of the 128-byte-aligned single-plane output
-    ///   window bytes and two 128-byte-aligned per-row-group softmax state scratch buffers.
+    /// - For [`Self::Fragment`], returns the sum of `CopyEngine::TMA_STAGE_ALIGNMENT` slack for
+    ///   `smem_box()` plus the 128-byte-aligned single-plane output window bytes and two
+    ///   128-byte-aligned per-row-group softmax state scratch buffers.
     /// - For [`Self::Shuffle`], returns [`Self::merge_bytes`] for `(item, layout)`.
     pub fn partial_bytes(&self, item: &AttentionWorkItem, layout: CubePlaneLayout) -> usize {
         match self {
@@ -325,8 +326,9 @@ impl CubeAttentionPlane {
 impl CubeAttentionPlane {
     fn fragment_partial_bytes(&self, item: &AttentionWorkItem, layout: CubePlaneLayout) -> usize {
         let elem = item.sum.size();
-        let out =
-            (self.seq_q() * item.val_dim * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let out = CopyEngine::TMA_STAGE_ALIGNMENT
+            + (self.seq_q() * item.val_dim * elem)
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         let state = (layout.row_groups() * self.seq_q() * elem)
             .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         out + 2 * state
@@ -353,7 +355,7 @@ mod tests {
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    fn f16_item(val_dim: usize) -> AttentionWorkItem {
+    fn f16_item_with_val_dim_count(val_dim: usize) -> AttentionWorkItem {
         AttentionWorkItem {
             elements: AttentionOperands {
                 query: F16,
@@ -402,41 +404,49 @@ mod tests {
             .expect("the device runs the default shuffle plane")
     }
 
-    /// Fragment partial scratch rounds both the single-plane output window and each softmax state
-    /// buffer up to 128-byte alignment.
+    /// Fragment partial scratch includes `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()`
+    /// and rounds both the single-plane output window and each softmax state buffer up to
+    /// 128-byte alignment.
     #[test]
     fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
-        let item = f16_item(256);
+        let item = f16_item_with_val_dim_count(256);
         let plane = fragment_plane(&item);
         let layout = CubePlaneLayout {
             heads: 1,
             planes_along_queries: 1,
             planes_along_keys: 1,
         };
-        // 16 * 256 * 4 = 16384 (already 128-byte aligned); state = 16 * 4 = 64 -> 128 each.
-        assert_eq!(plane.partial_bytes(&item, layout), 16_384 + 2 * 128);
+        // TMA slack (1024) + 16 * 256 * 4 = 16384 (already 128-byte aligned);
+        // state = 16 * 4 = 64 -> 128 each.
+        assert_eq!(
+            plane.partial_bytes(&item, layout),
+            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 128
+        );
     }
 
     /// Adding head or query planes scales only the aligned softmax state buffers while keeping
     /// the fragment output window at a single plane.
     #[test]
     fn fragment_partial_bytes_keeps_single_plane_window_across_row_groups() {
-        let item = f16_item(256);
+        let item = f16_item_with_val_dim_count(256);
         let plane = fragment_plane(&item);
         let layout = CubePlaneLayout {
             heads: 6,
             planes_along_queries: 1,
             planes_along_keys: 1,
         };
-        // 16 * 256 * 4 = 16384; state = 6 * 16 * 4 = 384 (multiple of 128) each.
-        assert_eq!(plane.partial_bytes(&item, layout), 16_384 + 2 * 384);
+        // TMA slack (1024) + 16 * 256 * 4 = 16384; state = 6 * 16 * 4 = 384 (multiple of 128) each.
+        assert_eq!(
+            plane.partial_bytes(&item, layout),
+            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 384
+        );
     }
 
     /// Shuffle partial bytes match `merge_bytes`, returning zero without key-splitting planes and
     /// the merge slot footprint when planes split keys.
     #[test]
     fn shuffle_partial_bytes_matches_merge_bytes() {
-        let item = f16_item(128);
+        let item = f16_item_with_val_dim_count(128);
         let plane = shuffle_plane(&item);
         let unsplit = CubePlaneLayout {
             heads: 2,

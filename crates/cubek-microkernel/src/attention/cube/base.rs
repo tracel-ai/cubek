@@ -183,6 +183,16 @@ impl CubeAttentionMicrokernel {
     /// [`walk_shared_memory`](Self::walk_shared_memory), and then `after` bytes it declares once
     /// the walk has freed its stages, which take their bytes: where the cube walks its run once.
     /// A cube that walks a box at a time, in a loop, frees nothing what follows could take.
+    ///
+    /// # Assumptions
+    ///
+    /// - `storage` matches this cube's stage storage for `self.served(item)` on `hw`.
+    /// - `after` bytes are allocated only after the walk's stages are freed.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns the cube's total shared-memory byte budget computed at `self.served(item)`, with
+    ///   `after` overlapping the freed stage ring.
     pub fn walk_then_shared_memory(
         &self,
         hw: &Hardware,

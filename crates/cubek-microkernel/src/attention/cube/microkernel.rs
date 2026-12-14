@@ -1231,6 +1231,12 @@ impl CubeAttentionMicrokernel {
     /// Every shuffle plane of a cube leaving its queries' partial in the cube's slot, `cube_slot`
     /// of `splits`: planes splitting the same queries' keys merge into it first. Returns the box as
     /// the slots hold it, `run`'s first step's. The slots lie as [`SlotBox`] states.
+    ///
+    /// # Assumptions
+    ///
+    /// - `cube_slot < splits`, and `slot_out`, `slot_max`, and `slot_sum` are sized for
+    ///   `[B, KV, G, Q, splits, DV]` and `[B, KV, G, Q, splits]`.
+    /// - All units of the cube execute uniformly when `cube.settings.planes_along_keys.get() > 1`.
     #[allow(clippy::too_many_arguments)]
     fn store_shuffle_plane_partials<EA: Float, N: Size>(
         planes: &mut PlaneShuffleAttention<EA, N>,
