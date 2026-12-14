@@ -444,6 +444,7 @@ impl HypercubeLastArrivalMatmulRoutine {
             plane_width: resolved.plane_width,
             shared_memory: resolved.shared_memory_bytes,
         };
+        let microkernel = resolved.microkernel;
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let required = Self::required_workspace_bytes(problem, item.blocks.as_ref(), &partitioning);
         let Some(workspace) = problem.workspace else {
@@ -456,9 +457,13 @@ impl HypercubeLastArrivalMatmulRoutine {
             hw,
             problem,
             &item,
-            resolved,
+            microkernel,
             partitioning,
             block_scales,
+            HypercubeLastArrivalMatmulRoutineWalk {
+                walk: resolved.walk,
+                storage: resolved.storage,
+            },
             workspace.partials_start_bytes,
         );
         Ok((blueprint, grid, required))
