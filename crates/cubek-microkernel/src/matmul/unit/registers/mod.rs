@@ -1,5 +1,9 @@
 mod base;
+mod block;
 mod microkernel;
+mod plan;
+mod settings;
 
-pub use base::*;
-pub use microkernel::*;
+pub use base::UnitRegistersMatmulMicrokernel;
+pub use block::UnitRegistersBlock;
+pub use settings::UnitRegistersMatmulMicrokernelSettings;

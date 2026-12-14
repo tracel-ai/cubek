@@ -34,7 +34,7 @@ const NVFP4: QuantScheme = QuantScheme {
 };
 
 /// What the NVFP4 scheme fixes for a cube that gates a Region into it
-/// ([`CubeRegionSwigluNvfp4Microkernel`](super::CubeRegionSwigluNvfp4Microkernel)), each lane
+/// ([`CubeRegionNvfp4SwigluMicrokernel`](super::CubeRegionNvfp4SwigluMicrokernel)), each lane
 /// quantizing one `u32` word of a row's values.
 ///
 /// # Guarantees
@@ -63,6 +63,17 @@ impl Nvfp4Packing {
     ///   [`QuantScheme::nvfp4`] collects its block size.
     pub fn nvfp4() -> Self {
         Self::from_scheme(&NVFP4)
+    }
+
+    /// The packing of `scheme` where it is [`QuantScheme::nvfp4`], the one scheme the cube
+    /// quantizes into, and `None` for any other.
+    ///
+    /// # Guarantees
+    ///
+    /// - The packing is [`nvfp4`](Self::nvfp4)'s.
+    /// - Allocates nothing: it compares `scheme` with the scheme written out.
+    pub fn try_from_scheme(scheme: &QuantScheme) -> Option<Self> {
+        (*scheme == NVFP4).then(Self::nvfp4)
     }
 
     /// The largest magnitude a value holds.
@@ -166,6 +177,28 @@ mod tests {
     #[test]
     fn the_scheme_written_out_is_nvfp4() {
         assert_eq!(NVFP4, QuantScheme::nvfp4());
+    }
+
+    #[test]
+    fn the_nvfp4_scheme_reads_as_the_nvfp4_packing() {
+        assert_eq!(
+            Nvfp4Packing::try_from_scheme(&QuantScheme::nvfp4()),
+            Some(Nvfp4Packing::nvfp4())
+        );
+    }
+
+    /// Every other scheme reads as none, the tile order's NVFP4 schemes too: they store the same
+    /// values and block scales in `u32` words, under another store.
+    #[test]
+    fn any_other_scheme_reads_as_no_packing() {
+        for scheme in [
+            tile_order::nvfp4_scheme(),
+            tile_order::nvfp4_row_scheme(),
+            QuantScheme::mxfp4_row_factored(),
+            QuantScheme::fp8_per_row(),
+        ] {
+            assert_eq!(Nvfp4Packing::try_from_scheme(&scheme), None, "{scheme:?}");
+        }
     }
 
     /// The values the microkernel and the gated product's admission rely on, which hold the

@@ -49,8 +49,8 @@ impl RmsNormCandidate {
     ///
     /// # Errors
     ///
-    /// Why the routine cannot write the norm into `out` at its setting — the plane routine, whose
-    /// planes no cube holds, never encodes — or why `out` cannot hold it.
+    /// Why the routine cannot write the norm into `out` at its setting (the plane routine, whose
+    /// planes no cube holds, never encodes), or why `out` cannot hold it.
     pub fn launch_into(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
         match self {
             Self::CubeGroups(candidate) => candidate.launch_into(call, out),

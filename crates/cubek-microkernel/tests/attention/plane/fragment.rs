@@ -7,13 +7,17 @@ use cubek_microkernel::attention::plane::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings,
 };
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{Attention, AttentionSettings, DIMS};
 
 impl AttentionSettings for PlaneFragmentAttentionMicrokernelSettings {
-    type Microkernel = PlaneFragmentAttentionMicrokernel;
     type Launch = PlaneFragmentAttentionLaunch;
+
+    fn listed(hw: &Hardware) -> Vec<Self> {
+        PlaneFragmentAttentionMicrokernel::settings(hw)
+    }
 
     fn launch(
         &self,

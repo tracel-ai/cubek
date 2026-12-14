@@ -2,11 +2,9 @@
 //! owning its queries of one head. A cube stages its keys and values for its planes, or its planes
 //! read them where they lie.
 
-mod base;
 mod packed;
 mod shuffle;
 mod staged;
 
-pub use base::*;
 pub use shuffle::*;
 pub use staged::*;

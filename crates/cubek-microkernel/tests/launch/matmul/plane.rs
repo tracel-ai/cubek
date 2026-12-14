@@ -6,17 +6,19 @@ use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{
-    Launcher, Partitioning, Region, Scratch, Semiring, SoftwareMatmul, Space, StageStorage, Stages,
-    Tile, TileTensor,
+    Launcher, Partitioning, Region, Scratch, Semiring, Space, StageStorage, Stages, Tile,
+    TileTensor,
 };
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::matmul::cube::CubeStagedMicrokernelSettings;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMicrokernel, PlaneFragmentMicrokernelSettings, PlaneShuffleMicrokernel,
-    PlaneShuffleMicrokernelSettings, plane_fragment_microkernel, plane_shuffle_microkernel,
-    plane_window_microkernel,
+    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
+    PlaneWindowMatmulMicrokernel,
 };
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{
     MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRows, MatmulStage,
 };
@@ -32,7 +34,7 @@ use crate::launch::Lines;
 /// `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct PlaneFragmentLaunch {
-    pub microkernel: PlaneFragmentMicrokernel,
+    pub microkernel: PlaneFragmentMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     /// `m`, `n` and `k` of the problem.
@@ -52,22 +54,24 @@ impl PlaneFragmentLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &PlaneFragmentMicrokernelSettings,
+        settings: &PlaneFragmentMatmulMicrokernelSettings,
         lines: Lines,
         steps: usize,
         ring: Pipelining,
     ) -> Result<Self, Decline> {
         let item = elements.work_item();
-        let microkernel = PlaneFragmentMicrokernel::best(hw, &item, settings)?;
+        let microkernel = PlaneFragmentMatmulMicrokernel::best(hw, &item, settings)?;
         let [m, n, k] = [M, N, K].map(|dimension| microkernel.tile_extent(dimension));
         let stage = MatmulStage::new(Space::new(&[(M, m), (N, n), (K, k)]), MatmulDimensions::MNK);
-        let plane_width = microkernel.instruction.units(hw)?;
+        let plane_width = microkernel.instruction().units(hw)?;
         // The launch stages the plane's operands itself, as a cube staged fill would.
         let mut vectorization = Vectorization::new();
-        stage.require_runs(StagedOperands::Both, microkernel.orders, &mut vectorization);
+        for requirement in stage.runs(StagedOperands::Both, microkernel.statement().orders) {
+            vectorization.require(requirement);
+        }
         microkernel.vectorize(&(), &mut vectorization);
         let storage = microkernel.stage_storage(
-            CubeStagedMicrokernelSettings::SWIZZLED,
+            CubeStagedMatmulMicrokernelSettings::SWIZZLED,
             CopyEngine::Units,
             &stage,
         );
@@ -104,7 +108,8 @@ impl MatmulLaunch for PlaneFragmentLaunch {
         let partitioning = Partitioning::new(
             space.clone(),
             self.microkernel
-                .tiling()
+                .statement()
+                .tiling
                 .walk_every(&[K])
                 .launch_planes(
                     &[M, N],
@@ -132,6 +137,7 @@ impl MatmulLaunch for PlaneFragmentLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
+                self.microkernel,
                 self.stage.clone(),
                 self.ring,
                 [sum, input],
@@ -153,6 +159,7 @@ fn plane_fragment_kernel<EA: Numeric, EL: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] microkernel: PlaneFragmentMatmulMicrokernel,
     #[comptime] stage: StageStorage,
     #[comptime] ring: Pipelining,
     #[define(EA, EL)] _elements: [ElemType; 2],
@@ -169,7 +176,7 @@ fn plane_fragment_kernel<EA: Numeric, EL: Numeric>(
             .with_scratch(Scratch::None);
         sum.zero();
 
-        plane_fragment_staged_microkernel(&plane, &sum, &a, &b, stage.clone(), ring);
+        plane_fragment_staged_microkernel(&plane, &sum, &a, &b, microkernel, stage.clone(), ring);
 
         sum.drained_into(&c);
     }
@@ -186,6 +193,7 @@ fn plane_fragment_staged_microkernel(
     sum: &Tile,
     a: &Tile,
     b: &Tile,
+    #[comptime] microkernel: PlaneFragmentMatmulMicrokernel,
     #[comptime] stage: StageStorage,
     #[comptime] ring: Pipelining,
 ) {
@@ -195,7 +203,7 @@ fn plane_fragment_staged_microkernel(
     stages.walk(walk, |slot, step| {
         let sum_step = sum.at(step);
         slot.consume(|a_step, b_step| {
-            plane_fragment_microkernel(
+            microkernel.runtime().matmul(
                 step,
                 &sum_step,
                 a_step,
@@ -213,7 +221,7 @@ fn plane_fragment_staged_microkernel(
 /// `widths` values a line.
 #[derive(Debug, Clone)]
 pub struct PlaneShuffleLaunch {
-    pub microkernel: PlaneShuffleMicrokernel,
+    pub microkernel: PlaneShuffleMatmulMicrokernel,
     pub elements: MatmulElements,
     widths: MatmulOperands<usize>,
     one_cube: OneCube,
@@ -231,17 +239,18 @@ impl PlaneShuffleLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &PlaneShuffleMicrokernelSettings,
+        settings: &PlaneShuffleMatmulMicrokernelSettings,
         rows: WholeRows,
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
         let item = elements.work_item_of(MatmulRows::Whole(rows.0), Self::RHS);
-        let microkernel = PlaneShuffleMicrokernel::best(hw, &item, settings)?;
+        let microkernel = PlaneShuffleMatmulMicrokernel::best(hw, &item, settings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let levels = microkernel
-            .tiling()
+            .statement()
+            .tiling
             .launch_planes(&[M, N], PlaneOrder::new(&[(N, 1)], CubeOrder::RowMajor))
             .build();
         Ok(Self {
@@ -286,7 +295,7 @@ impl MatmulLaunch for PlaneShuffleLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                self.microkernel.software_matmul(),
+                self.microkernel,
                 [self.elements.sum, self.elements.out],
             );
         }
@@ -305,7 +314,7 @@ fn plane_shuffle_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneShuffleMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
@@ -313,10 +322,13 @@ fn plane_shuffle_kernel<EA: Numeric, E: Numeric>(
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
         let (c, a, b) = (c.at(&plane), a.at(&plane), b.at(&plane));
-        let mut sum = c.register_accumulator::<EA>(&a, &b, block, Semiring::SumProd);
+        let mut sum =
+            c.register_accumulator::<EA>(&a, &b, microkernel.software_matmul(), Semiring::SumProd);
         sum.zero();
         for k_step in plane.walk_within(&b) {
-            plane_shuffle_microkernel(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
+            microkernel
+                .runtime()
+                .matmul(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
         }
         sum.drained_into(&c);
     }
@@ -336,7 +348,7 @@ pub struct PlaneWindowShape {
 /// line.
 #[derive(Debug, Clone)]
 pub struct PlaneWindowLaunch {
-    pub microkernel: UnitRegistersMicrokernel,
+    pub microkernel: UnitRegistersMatmulMicrokernel,
     pub elements: MatmulElements,
     units: u32,
     one_cube: OneCube,
@@ -351,10 +363,11 @@ impl PlaneWindowLaunch {
     pub fn new(
         hw: &Hardware,
         elements: MatmulElements,
-        settings: &UnitRegistersMicrokernelSettings,
+        settings: &UnitRegistersMatmulMicrokernelSettings,
         shape: PlaneWindowShape,
     ) -> Result<Self, Decline> {
-        let microkernel = UnitRegistersMicrokernel::best(hw, &elements.work_item(), settings)?;
+        let microkernel =
+            UnitRegistersMatmulMicrokernel::best(hw, &elements.work_item(), settings)?;
         let levels = microkernel
             .block_tiling()
             .units_distributed(N, shape.blocks)
@@ -403,7 +416,9 @@ impl MatmulLaunch for PlaneWindowLaunch {
                 rhs,
                 out,
                 launcher.partitioning_arg(),
-                self.microkernel.software_matmul().split_edge(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    self.microkernel.software_matmul().split_edge(),
+                ),
                 [self.elements.sum, self.elements.out],
             );
         }
@@ -422,13 +437,13 @@ fn plane_window_kernel<EA: Numeric, E: Numeric>(
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     partitioning: Partitioning,
-    #[comptime] block: SoftwareMatmul,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let a = lhs.tile(&partitioning);
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for plane in &partitioning {
-        plane_window_microkernel(plane, &a, &b, &c, block);
+        microkernel.runtime().matmul(&plane, &a, &b, &c);
     }
 }

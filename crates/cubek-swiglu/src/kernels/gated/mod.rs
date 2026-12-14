@@ -17,7 +17,7 @@ mod problem;
 mod routine;
 
 pub use call::*;
-pub(crate) use destination::*;
+pub(crate) use destination::{GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand};
 pub use key::*;
 pub use nvfp4::*;
 pub use problem::*;

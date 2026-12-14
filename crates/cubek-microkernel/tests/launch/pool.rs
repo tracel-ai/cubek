@@ -3,25 +3,27 @@
 //! [`WindowedLaunch`] says. The reduce reads the max's identity past the input's edge.
 
 use cubecl::prelude::*;
-use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube};
-use cubek_microkernel::pool::PoolWorkItem;
-use cubek_microkernel::pool::cube::{
-    CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings, cube_max_pool_microkernel,
-};
+use cubek_microkernel::pool::cube::{CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings};
+use cubek_microkernel::pool::{PoolCubeSpace, PoolOperand, PoolWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
-pub use super::window::{Channels, WindowDimension, WindowedLaunch};
+use super::window::{Channels, WindowDimension, WindowedLaunch};
 
 /// A max pool microkernel ready to launch.
 #[derive(Debug, Clone, Copy)]
 pub struct PoolLaunch {
+    pub microkernel: CubeMaxPoolMicrokernel,
     pub windowed: WindowedLaunch,
 }
 
 impl PoolLaunch {
+    /// The input and the output bound at the widest width up to `widest` that the microkernel
+    /// admits for a unit's channels.
+    ///
     /// # Errors
     ///
     /// Why the device runs no max pool microkernel, or why the `channels` do not walk in whole
@@ -31,14 +33,23 @@ impl PoolLaunch {
         windows: [WindowDimension; 2],
         input: [usize; 2],
         channels: Channels,
+        widest: usize,
     ) -> Result<Self, Decline> {
-        let windowed = WindowedLaunch::new(hw, windows, input, channels)?;
         let item = PoolWorkItem {
-            channels: channels.per_unit,
-            outputs: channels.per_unit,
+            output_count: channels.per_unit,
         };
-        CubeMaxPoolMicrokernel::best(hw, &item, &CubeMaxPoolMicrokernelSettings)?;
-        Ok(Self { windowed })
+        let microkernel = CubeMaxPoolMicrokernel::best(hw, &item, &CubeMaxPoolMicrokernelSettings)?;
+        let mut vectorization = Vectorization::new();
+        let cube_space = PoolCubeSpace {
+            channel_count: channels.per_unit,
+        };
+        microkernel.vectorize(&cube_space, &mut vectorization);
+        let width = vectorization.width(PoolOperand::Input, |_| widest);
+        let windowed = WindowedLaunch::new(hw, windows, input, channels, width)?;
+        Ok(Self {
+            microkernel,
+            windowed,
+        })
     }
 
     /// `output[0, oh, ow, c]`, the largest of `input[0, oh · s + th · d - p, ow · s + tw · d - p,
@@ -66,6 +77,7 @@ impl PoolLaunch {
                 self.windowed.gathered(input, element),
                 self.windowed.output(output, element),
                 launcher.partitioning_arg(),
+                self.microkernel,
                 element,
             );
         }
@@ -74,6 +86,12 @@ impl PoolLaunch {
 }
 
 /// Every cube walking its channels, a block at a time.
+///
+/// - `input`: the NHWC input, gathered over every output position's window, every tap past its
+///   edge masked.
+/// - `output`: the NHWC output, one cell per output position and channel.
+/// - `partitioning`: the cubes, the planes' rows and the units' cells and channel runs.
+/// - `microkernel`: what each block of a cube's walk runs.
 #[allow(
     clippy::extra_unused_type_parameters,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
@@ -83,13 +101,16 @@ fn cube_max_pool_kernel<E: Numeric>(
     input: &TileTensor<'_>,
     output: &mut TileTensor<'_>,
     partitioning: Partitioning,
+    #[comptime] microkernel: CubeMaxPoolMicrokernel,
     #[define(E)] _element: ElemType,
 ) {
     let input = input.tile(&partitioning);
     let output = output.tile_mut(&partitioning);
     for cube in partitioning {
         for block in cube.walk() {
-            cube_max_pool_microkernel(&block, &output.at(&block), &input.at(&block));
+            microkernel
+                .runtime()
+                .pool(&block, &output.at(&block), &input.at(&block));
         }
     }
 }

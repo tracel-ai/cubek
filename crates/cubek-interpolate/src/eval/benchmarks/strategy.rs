@@ -44,23 +44,18 @@ impl BenchTier {
 /// The two do not want the same sweep. `c > 1` is a unit's column run, which vectorizes a CPU's
 /// inner loop and is worth 1.32x there; on a GPU the channel axis already fills the units, and
 /// dropping every `c > 1` geometry costs 0.6% on CUDA and nothing on wgpu. Deep row runs split the
-/// same way. The staged routine declines on CPU, so a CPU catalogue that offered it would spend
-/// half its entries producing the same error.
+/// same way. Both sweep both routines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BenchTarget {
     Gpu,
     Cpu,
 }
 
-impl BenchTarget {
-    /// The routines worth launching on this device.
-    fn routines(self) -> &'static [fn(CubeInterpolateRoutineSettings) -> InterpolateKernel] {
-        match self {
-            BenchTarget::Gpu => &[InterpolateKernel::CubeStaged, InterpolateKernel::Cube],
-            BenchTarget::Cpu => &[InterpolateKernel::Cube],
-        }
-    }
+/// The routines every catalogue launches at each of its geometries.
+const ROUTINES: [fn(CubeInterpolateRoutineSettings) -> InterpolateKernel; 2] =
+    [InterpolateKernel::CubeStaged, InterpolateKernel::Cube];
 
+impl BenchTarget {
     /// The bounds this device sweeps within at `tier`.
     fn sweep(self, tier: BenchTier) -> Sweep {
         match (self, tier) {
@@ -146,22 +141,20 @@ fn kernel_entry(
 /// The routines at the settings the selector picks, which is what an autotuner sweeps.
 ///
 /// They lead every tier so a recorded sweep says where the geometry the device picked for itself
-/// ranks against the ones it did not pick, rather than measuring the box alone. A CPU runs both
-/// strategies as one kernel, so offering both there would time the same launch twice.
-fn selected_entries(target: BenchTarget) -> Vec<CatalogEntry<InterpolateStrategy>> {
-    let mut entries = vec![CatalogEntry::new(
-        "cube".to_string(),
-        "selected (cube)".to_string(),
-        InterpolateStrategy::Cube,
-    )];
-    if target == BenchTarget::Gpu {
-        entries.push(CatalogEntry::new(
+/// ranks against the ones it did not pick, rather than measuring the box alone.
+fn selected_entries() -> Vec<CatalogEntry<InterpolateStrategy>> {
+    vec![
+        CatalogEntry::new(
+            "cube".to_string(),
+            "selected (cube)".to_string(),
+            InterpolateStrategy::Cube,
+        ),
+        CatalogEntry::new(
             "cube_staged".to_string(),
             "selected (cube staged)".to_string(),
             InterpolateStrategy::CubeStaged,
-        ));
-    }
-    entries
+        ),
+    ]
 }
 
 /// The catalogue at a stated tier and target.
@@ -169,8 +162,8 @@ pub fn strategies_at(
     tier: BenchTier,
     target: BenchTarget,
 ) -> Vec<CatalogEntry<InterpolateStrategy>> {
-    let mut entries = selected_entries(target);
-    for &routine in target.routines() {
+    let mut entries = selected_entries();
+    for routine in ROUTINES {
         for geometry in target.geometries(tier) {
             entries.push(kernel_entry(routine, geometry));
         }
@@ -293,31 +286,13 @@ mod tests {
         }
     }
 
-    /// The staged routine declines on CPU, so offering it would spend half the catalogue on one
-    /// decline.
-    #[test]
-    fn the_cpu_geometries_stage_nothing() {
-        for tier in TIERS {
-            for entry in strategies_at(tier, BenchTarget::Cpu) {
-                assert!(
-                    !matches!(
-                        entry.value,
-                        InterpolateStrategy::Specific(InterpolateKernel::CubeStaged(_))
-                    ),
-                    "{}",
-                    entry.id
-                );
-            }
-        }
-    }
-
     /// Every tier measures the selector's own choices, not just the box around them.
     #[test]
     fn every_tier_measures_the_selected_strategies() {
         for tier in TIERS {
             for target in TARGETS {
                 let entries = strategies_at(tier, target);
-                for intent in selected_entries(target) {
+                for intent in selected_entries() {
                     assert!(
                         entries.iter().any(|entry| entry.value == intent.value),
                         "{tier:?}/{target:?} is missing {}",

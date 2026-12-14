@@ -8,7 +8,9 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{
     MatmulLayout, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStagingCount, MatmulWorkItem,
 };
@@ -68,7 +70,7 @@ impl UnitWholeKBlock {
         &self,
         hw: &Hardware,
         item: &MatmulWorkItem,
-    ) -> UnitRegistersMicrokernelSettings {
+    ) -> UnitRegistersMatmulMicrokernelSettings {
         let vector = hw.vector_ceiling(item.elements.rhs);
         let (columns, depth) = match item.layouts.rhs {
             MatmulLayout::Col => (self.columns.get(), self.depth.get() * vector),
@@ -76,7 +78,7 @@ impl UnitWholeKBlock {
                 (self.columns.get() * vector, self.depth.get())
             }
         };
-        UnitRegistersMicrokernelSettings {
+        UnitRegistersMatmulMicrokernelSettings {
             rows: NonZeroUsize::MIN,
             columns: NonZeroUsize::new(columns).unwrap(),
             depth: NonZeroUsize::new(depth).unwrap(),
@@ -118,11 +120,11 @@ impl core::fmt::Display for UnitWholeKMatmulRoutineSettings {
     }
 }
 
-pub type UnitWholeKMatmulRoutineBlueprint = MatmulBlueprint<UnitRegistersMicrokernel>;
+pub type UnitWholeKMatmulRoutineBlueprint = MatmulBlueprint<UnitRegistersMatmulMicrokernel>;
 
 impl Routine for UnitWholeKMatmulRoutine {
     type Problem = MatmulRoutineProblem;
-    type Microkernel = UnitRegistersMicrokernel;
+    type Microkernel = UnitRegistersMatmulMicrokernel;
     type Settings = UnitWholeKMatmulRoutineSettings;
     type Blueprint = UnitWholeKMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
@@ -159,7 +161,7 @@ impl Routine for UnitWholeKMatmulRoutine {
     /// Nothing of its own: it walks the launch's planes and their units, and its microkernel makes
     /// every access.
     fn vectorize(
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         _: &MatmulPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -182,7 +184,7 @@ impl Routine for UnitWholeKMatmulRoutine {
         );
         let (cube, block) = (partitioning.cube_space().space, partitioning.leaf());
         let plane_row = block.extent(N) * Self::blocks_per_plane(partitioning);
-        let rhs_run = match blueprint.microkernel.orders.rhs {
+        let rhs_run = match blueprint.microkernel.statement().orders.rhs {
             BindingOrder::InBufferOrder => cube.extent(K),
             BindingOrder::Stated => plane_row,
         };
@@ -204,7 +206,7 @@ impl Routine for UnitWholeKMatmulRoutine {
             },
             drain_atomics: 0,
         };
-        staging.count(&item, &cube, estimate);
+        estimate.staging = Some(staging.staging(&item, &cube));
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -222,15 +224,19 @@ impl Routine for UnitWholeKMatmulRoutine {
         problem.check_unindexed()?;
         let view = MatmulView::new(problem, Self::ROWS_KIND)?;
         let item = view.work_item();
-        let microkernel =
-            UnitRegistersMicrokernel::best(hw, &item, &settings.block.microkernel(hw, &item))?;
+        let microkernel = UnitRegistersMatmulMicrokernel::best(
+            hw,
+            &item,
+            &settings.block.microkernel(hw, &item),
+        )?;
         let planes = settings.planes.get();
         let plane_width = (hw.properties.hardware.max_units_per_cube / planes as u32)
             .min(hw.dispatch_plane_size())
             .max(1);
         let partitioning = view.plane_partitioning(
             microkernel
-                .tiling()
+                .statement()
+                .tiling
                 .units_distributed(N, settings.blocks_per_plane.get()),
             &[M, N],
             PlaneOrder::new(&[(N, planes)], CubeOrder::RowMajor),
@@ -248,7 +254,7 @@ impl Routine for UnitWholeKMatmulRoutine {
     }
 }
 
-impl MatmulRoutine<UnitRegistersMicrokernel> for UnitWholeKMatmulRoutine {
+impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitWholeKMatmulRoutine {
     /// A unit holds every row, compiled in, against each step of the rhs.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Whole;
 
@@ -294,7 +300,7 @@ impl MatmulRoutine<UnitRegistersMicrokernel> for UnitWholeKMatmulRoutine {
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernel;
+    use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -342,7 +348,7 @@ mod tests {
     fn the_default_prepares_every_few_row_projection_where_the_shuffles_decline() {
         let settings = UnitWholeKMatmulRoutineSettings::DEFAULT;
         for hw in uncommitted() {
-            for m in 1..=PlaneShuffleMicrokernel::MAX_ROWS {
+            for m in 1..=PlaneShuffleMatmulMicrokernel::MAX_ROWS {
                 for (n, k) in [(4096, 2048), (2048, 2048), (6144, 2048), (2048, 6144)] {
                     for rhs in [MatmulLayout::Col, MatmulLayout::Row] {
                         let prepared =
@@ -377,8 +383,7 @@ mod tests {
         }
     }
 
-    /// It holds from one row to its bound and declines past it, so the selector's float few-rows
-    /// bound is its own as much as the plane shuffle's.
+    /// It holds from one row to its unit's bound on rows held whole, and declines past it.
     #[test]
     fn it_holds_its_rows_and_declines_past_them() {
         let hw = devices::rdna_range();
@@ -390,10 +395,10 @@ mod tests {
                 &settings,
             )
         };
-        assert!(rows(PlaneShuffleMicrokernel::MAX_ROWS).is_ok());
+        assert!(rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT).is_ok());
         assert_eq!(
-            rows(PlaneShuffleMicrokernel::MAX_ROWS + 1).err(),
-            Some(UnitRegistersMicrokernel::WHOLE_ROWS_OUT_OF_RANGE)
+            rows(UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT + 1).err(),
+            Some(UnitRegistersMatmulMicrokernel::WHOLE_ROWS_OUT_OF_RANGE)
         );
     }
 

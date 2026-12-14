@@ -75,7 +75,7 @@ pub(crate) fn key_walk_count(
     written: KeyGradientElement,
 ) -> WalkCount {
     let planes = microkernel.plane_count();
-    let windows = planes * microkernel.plane.walk_bytes(&problem.work_item());
+    let windows = microkernel.walk_bytes(&problem.work_item());
     let mut count = WalkCount::key_walk(
         problem,
         partitioning,

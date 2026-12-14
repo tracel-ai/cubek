@@ -1,7 +1,7 @@
 //! The problem a routine computes.
 
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
@@ -20,11 +20,26 @@ pub struct RandomRoutineProblem {
     pub element: ElemType,
     /// The lines one draw of the distribution writes.
     pub lines_per_draw: usize,
+    /// Why the distribution writes no value of `element`, where it writes none.
+    pub unserved: Option<&'static str>,
     /// The alignment of the output's buffer in elements.
     pub alignment: ElemAlignment,
 }
 
 impl RandomRoutineProblem {
+    /// Whether the distribution writes values of `element`: what every routine's `prepare` checks
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Unserved`], naming the element, where it writes none.
+    pub fn served(&self) -> Result<(), Decline> {
+        match self.unserved {
+            Some(why) => Err(Decline::Unserved { why }),
+            None => Ok(()),
+        }
+    }
+
     /// One dimension, as long as the output holds values.
     pub fn space(&self) -> Space {
         Space::new(&[(VALUES, self.values)])

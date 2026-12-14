@@ -1,3 +1,4 @@
+mod base;
 mod microkernel;
 
-pub use microkernel::*;
+pub use base::PlaneWindowMatmulMicrokernel;

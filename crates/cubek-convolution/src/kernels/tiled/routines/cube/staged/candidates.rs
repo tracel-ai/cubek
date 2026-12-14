@@ -1,8 +1,8 @@
 use crate::kernels::tiled::{CubeStagedConvSettings, InstructionShape};
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
-use cubek_microkernel::matmul::cube::{CubeStagedMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::PlaneFragmentMicrokernelSettings;
+use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_std::{Hardware, Instructions, UNIT_REGISTERS, manual_mma};
 
 /// The share of a unit's registers the accumulators take, the rest left to the operand fragments,
@@ -11,8 +11,8 @@ const ACCUMULATOR_REGISTER_SHARE: usize = 4;
 
 /// The counts every other candidate moves one setting off: two fragments along each dimension on
 /// two planes along each.
-const BASE_FRAGMENTS: PlaneFragmentMicrokernelSettings =
-    PlaneFragmentMicrokernelSettings::grid(2, 2, 1);
+const BASE_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
+    PlaneFragmentMatmulMicrokernelSettings::grid(2, 2, 1);
 const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 
 /// Planes along the rows by along the columns: one by two, and one by one.
@@ -144,9 +144,9 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         across: bool,
     ) -> Vec<CubeStagedConvSettings> {
         let count = |count: usize| NonZeroUsize::new(count).expect("a count is not zero");
-        let with = |plane: PlaneFragmentMicrokernelSettings, planes: MatmulPlaneLayout| {
+        let with = |plane: PlaneFragmentMatmulMicrokernelSettings, planes: MatmulPlaneLayout| {
             CubeStagedConvSettings {
-                microkernel: CubeStagedMicrokernelSettings {
+                microkernel: CubeStagedMatmulMicrokernelSettings {
                     plane,
                     planes,
                     ..base.microkernel
@@ -157,7 +157,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         let fragments = base.microkernel.plane;
         let planes = base.microkernel.planes;
         let with_rows = |rows: usize| {
-            let plane = PlaneFragmentMicrokernelSettings {
+            let plane = PlaneFragmentMatmulMicrokernelSettings {
                 along_m: count(rows),
                 ..fragments
             };
@@ -180,7 +180,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         let shortest = with_rows(FEWEST_ROW_FRAGMENT_COUNT).flattened();
         around.push(shortest);
         around.push(shortest.rows_in_order());
-        let grown = PlaneFragmentMicrokernelSettings {
+        let grown = PlaneFragmentMatmulMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
             ..fragments
@@ -197,15 +197,18 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
 
     /// One instruction a plane, the planes spent across the output rows; nothing unless `across`.
     fn across_rows(
-        with: &impl Fn(PlaneFragmentMicrokernelSettings, MatmulPlaneLayout) -> CubeStagedConvSettings,
-        fragments: PlaneFragmentMicrokernelSettings,
+        with: &impl Fn(
+            PlaneFragmentMatmulMicrokernelSettings,
+            MatmulPlaneLayout,
+        ) -> CubeStagedConvSettings,
+        fragments: PlaneFragmentMatmulMicrokernelSettings,
         planes_across: usize,
         across: bool,
     ) -> Vec<CubeStagedConvSettings> {
         if !across {
             return Vec::new();
         }
-        let one = PlaneFragmentMicrokernelSettings {
+        let one = PlaneFragmentMatmulMicrokernelSettings {
             along_m: NonZeroUsize::MIN,
             along_n: NonZeroUsize::MIN,
             ..fragments
@@ -320,7 +323,7 @@ mod tests {
         let microkernel = base.microkernel;
         assert_eq!(
             microkernel.plane,
-            PlaneFragmentMicrokernelSettings::grid(2, 2, 1)
+            PlaneFragmentMatmulMicrokernelSettings::grid(2, 2, 1)
         );
         assert_eq!(microkernel.planes, MatmulPlaneLayout::new(2, 2));
         assert_eq!(base.across, NonZeroUsize::MIN);

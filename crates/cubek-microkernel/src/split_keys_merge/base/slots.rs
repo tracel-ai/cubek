@@ -1,22 +1,5 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// Partials of the same rows left in slots, each by a worker that walked its own part of the keys:
-/// a row's slots lie side by side, `splits` of them, each a running max, a running sum, and an
-/// output of `value` elements, unnormalized, in lines of the operands' width. A row's slot `t`
-/// lies at `row · splits + t` of the maxima and the sums, and its output's line `l` at that slot
-/// times the lines of a value, plus `l`.
-///
-/// What a merge of them is compiled for, beside the units of the plane that merges a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SlotShape {
-    /// Units of the plane that merges a row, which share its work.
-    pub units: usize,
-    /// Elements of a row's output.
-    pub val_dim: usize,
-    /// Slots of every row.
-    pub splits: usize,
-}
-
 /// A box of queries of one head as the slots hold them: the first query's position as the
 /// output's `(b, kv, g, q)`, its index in the slots' order, and how many of the box's queries the
 /// problem holds.
@@ -25,7 +8,7 @@ pub struct SlotShape {
 /// `splits` cubes sharing its box holds a slot of it, `t`: the slots' max and sum lie at
 /// `(((b · kv_heads + kv) · group + g) · queries + q) · splits + t`, shaped `[b, kv, g, q,
 /// splits]`, and the slots' output holds the row's lines there as
-/// [`SlotShape`](crate::split_keys_merge::SlotShape) lays them out.
+/// [`PlaneSplitKeysMergeMicrokernel`](crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel) lays them out.
 #[derive(CubeType, Clone)]
 pub struct SlotBox {
     pub batch: usize,

@@ -1,5 +1,5 @@
-use crate::reduce::write::{UnitCarrierWriteMicrokernel, unit_carrier_write_microkernel};
-use crate::reduce::{Accumulable, ReduceWorkItem, takes_partial_indices};
+use crate::reduce::write::UnitCarrierWriteMicrokernel;
+use crate::reduce::{Accumulable, ReduceWorkItem};
 use cubecl::tile::Tile;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 
@@ -12,32 +12,36 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 pub struct UnitPartialsReduceMicrokernel {
     #[cube(comptime)]
     item: ReduceWorkItem,
-    /// As [`UnitCarrierWriteMicrokernel`](crate::reduce::write::UnitCarrierWriteMicrokernel)'s.
-    #[cube(comptime)]
-    row_lanes: usize,
 }
 
 impl UnitPartialsReduceMicrokernel {
-    pub fn new(item: ReduceWorkItem, row_lanes: usize) -> Self {
-        Self { item, row_lanes }
+    /// The merge of `item`'s partials.
+    pub fn from_item(item: ReduceWorkItem) -> Self {
+        Self { item }
     }
 }
 
 #[cube]
 impl UnitPartialsReduceMicrokernel {
     /// The first `parts` partials of `partials` and `partial_indices` reduced into `out` and
-    /// `indices`, `values` the values each of the rows holds (`unit_partials_reduce_microkernel`).
+    /// `indices` by one unit, `values` the values each of the rows holds.
     ///
     /// # Assumptions
     ///
     /// - Those of [`ReduceWorkItem`](crate::reduce::ReduceWorkItem), of its item.
     ///
+    /// # Guarantees
+    ///
+    /// - Each row's cells of `out` hold the partials' merged result, a mean divided by `values`,
+    ///   and `indices` its indices where the item writes both.
+    /// - It issues no barrier.
+    ///
     /// # Panics
     ///
     /// When the kernel compiles, where the item breaks
     /// [`ReduceWorkItem`](crate::reduce::ReduceWorkItem)'s Assumptions on `indices` (a tile handed
-    /// where the item writes no indices, none where it writes them, or indices written that its
-    /// carrier does not keep) or on `partial_indices` (a tile handed where its carrier keeps no
+    /// where the item writes no indices, none where it writes them, or writes its operation does
+    /// not allow) or on `partial_indices` (a tile handed where its carrier keeps no
     /// indices, or none where it keeps them).
     pub fn reduce<Out: Numeric, Idx: Numeric, Acc: Numeric, N: Size, C: Accumulable<Acc, N>>(
         &self,
@@ -55,17 +59,14 @@ impl UnitPartialsReduceMicrokernel {
             out,
             indices,
             values,
-            comptime!(UnitPartialsReduceMicrokernel {
-                item: self.item,
-                row_lanes: self.row_lanes
-            }),
+            self.item,
         )
     }
 }
 
 /// The carriers combine in the order their partials lie.
 #[cube]
-pub(crate) fn unit_partials_reduce_microkernel<
+fn unit_partials_reduce_microkernel<
     Out: Numeric,
     Idx: Numeric,
     Acc: Numeric,
@@ -78,14 +79,13 @@ pub(crate) fn unit_partials_reduce_microkernel<
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     values: usize,
-    #[comptime] microkernel: UnitPartialsReduceMicrokernel,
+    #[comptime] item: ReduceWorkItem,
 ) {
-    let item = microkernel.item;
     let monoid = item.operation.monoid();
     let slots = item.operation.written_per_row();
     let handed = partial_indices.is_some();
     comptime!(assert!(
-        takes_partial_indices(item.operation.carrier(), handed),
+        item.takes_partial_indices(handed),
         "UnitPartialsReduceMicrokernel: {:?} takes its partials' indices exactly where it keeps any",
         item.operation.carrier()
     ));
@@ -107,16 +107,9 @@ pub(crate) fn unit_partials_reduce_microkernel<
         merged = C::combine(merged, stored, monoid);
     }
 
-    unit_carrier_write_microkernel::<Out, Idx, Acc, N, C>(
-        merged,
-        out,
-        indices,
-        values,
-        comptime!(UnitCarrierWriteMicrokernel::new(
-            item,
-            microkernel.row_lanes
-        )),
-    );
+    comptime!(UnitCarrierWriteMicrokernel::from_item(item))
+        .runtime()
+        .write::<Out, Idx, Acc, N, C>(merged, out, indices, values);
 }
 
 #[cfg(test)]

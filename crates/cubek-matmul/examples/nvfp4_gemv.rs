@@ -360,10 +360,10 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
 /// unit, planes a cube and planes a compute unit, under each split of `K` a plane's units take.
 fn explored_planes() -> Vec<cubek_matmul::kernels::PlaneShuffleMatmulRoutineSettings> {
     use core::num::NonZeroUsize;
-    use cubek_microkernel::matmul::plane::PlaneShuffleMicrokernelSettings;
+    use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
     let mut out = Vec::new();
     for columns in [1, 2, 4] {
-        let plane = PlaneShuffleMicrokernelSettings::stepping(columns, None);
+        let plane = PlaneShuffleMatmulMicrokernelSettings::stepping(columns, None);
         for microkernel in [plane, plane.one_transaction(), plane.one_tile()] {
             for planes in [1, 2, 4, 8] {
                 for planes_per_worker in [None, NonZeroUsize::new(16), NonZeroUsize::new(32)] {

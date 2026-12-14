@@ -3,14 +3,16 @@
 use crate::launch::Lines;
 use crate::launch::matmul::{MatmulElements, UnitRegistersLaunch};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::{Matmul, MatmulSettings};
 
-impl MatmulSettings for UnitRegistersMicrokernelSettings {
-    type Microkernel = UnitRegistersMicrokernel;
+impl MatmulSettings for UnitRegistersMatmulMicrokernelSettings {
+    type Microkernel = UnitRegistersMatmulMicrokernel;
     type Launch = UnitRegistersLaunch;
 
     fn launch(
@@ -28,7 +30,7 @@ impl MatmulSettings for UnitRegistersMicrokernelSettings {
 /// three of its steps of `K`, for `f16` and `f32` inputs summed in `f32`.
 #[test]
 fn unit_registers_matmul_matches_the_cpu() {
-    let matmul = Matmul::<UnitRegistersMicrokernelSettings>::new(Hardware::from_client(
+    let matmul = Matmul::<UnitRegistersMatmulMicrokernelSettings>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
     matmul.check(matmul.every_setting());

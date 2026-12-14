@@ -14,7 +14,10 @@ use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-use cubek_microkernel::matmul::unit::{UnitRegistersMicrokernel, UnitRegistersMicrokernelSettings};
+use cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel;
+use cubek_microkernel::matmul::unit::{
+    UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -57,7 +60,7 @@ impl PlaneWindowConvRoutine {
     fn plane_deal(
         hw: &Hardware,
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         blocks: usize,
         planes: MatmulPlaneLayout,
     ) -> PlaneDeal {
@@ -66,10 +69,12 @@ impl PlaneWindowConvRoutine {
         let tiles = AcrossCounts {
             // The resolved rows, which a work item holding its rows whole sets apart from the
             // settings'.
-            row_count: problem.extent(dimensions.m).div_ceil(microkernel.rows),
+            row_count: problem
+                .extent(dimensions.m)
+                .div_ceil(microkernel.block().rows.get()),
             across_count: problem.across_extent(),
         };
-        let columns = microkernel.settings.columns.get() * blocks;
+        let columns = microkernel.block().columns.get() * blocks;
         let launch_tiles =
             tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
         PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
@@ -82,7 +87,7 @@ impl PlaneWindowConvRoutine {
     /// that runs along them too.
     fn vectorization(
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMicrokernel,
+        microkernel: &UnitRegistersMatmulMicrokernel,
         partitioning: &ConvPartitioning,
     ) -> Vectorization<MatmulOperand> {
         let mut vectorization = Vectorization::new();
@@ -106,7 +111,7 @@ impl PlaneWindowConvRoutine {
             true => vec![
                 VectorRequirement::Access {
                     operand: MatmulOperand::Out,
-                    elements: microkernel.settings.columns.get(),
+                    elements: microkernel.block().columns.get(),
                 },
                 VectorRequirement::Together {
                     operand: MatmulOperand::Rhs,
@@ -144,7 +149,7 @@ impl PlaneWindowConvRoutine {
 
 impl Routine for PlaneWindowConvRoutine {
     type Problem = ConvProblem;
-    type Microkernel = UnitRegistersMicrokernel;
+    type Microkernel = UnitRegistersMatmulMicrokernel;
     type Settings = PlaneWindowConvSettings;
     type Blueprint = PlaneWindowConvBlueprint;
     type Partitioning = ConvPartitioning;
@@ -168,7 +173,7 @@ impl Routine for PlaneWindowConvRoutine {
     /// The runs the input and the rhs are read in along their contiguous axes: the rest of a
     /// block's accesses depend on the problem, which [`Self::vectorization`] states.
     fn vectorize(
-        _: &UnitRegistersMicrokernel,
+        _: &UnitRegistersMatmulMicrokernel,
         partitioning: &ConvPartitioning,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
@@ -211,7 +216,7 @@ impl Routine for PlaneWindowConvRoutine {
         let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
         let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
         let block = UnitRegistersMatmulRoutineSettings {
-            microkernel: UnitRegistersMicrokernelSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
                 rows: along(rows),
                 columns: along(columns),
                 depth: along(BlockDepth::of(hw).size(hw, problem)),
@@ -221,7 +226,7 @@ impl Routine for PlaneWindowConvRoutine {
             cube_order: settings.cube_order,
         };
         let microkernel =
-            UnitRegistersMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
+            UnitRegistersMatmulMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
         let dimensions = roles.dimensions();
         let planes = settings.planes;
         let plane_width = UnitRegistersMatmulRoutine::plane_width(hw, planes.count());
@@ -301,7 +306,9 @@ impl ConvRoutine for PlaneWindowConvRoutine {
                 out,
                 bias.into(),
                 launcher.partitioning_arg(),
-                blueprint.microkernel.software_matmul().split_edge(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    blueprint.microkernel.software_matmul().split_edge(),
+                ),
                 blueprint.bounded.clone(),
                 placement.bias.clone(),
                 extents,
@@ -379,8 +386,8 @@ mod tests {
                 let (blueprint, _) = PlaneWindowConvRoutine::prepare(&hw, &problem, &settings)
                     .unwrap_or_else(|refusal| panic!("{operation:?} at {settings}: {refusal:?}"));
                 let block = (
-                    blueprint.microkernel.rows,
-                    blueprint.microkernel.settings.columns.get(),
+                    blueprint.microkernel.block().rows.get(),
+                    blueprint.microkernel.block().columns.get(),
                 );
                 let expected = form.size(settings.block, &hw, problem.sum);
                 assert_eq!(block, expected, "{operation:?} at {settings}");

@@ -6,4 +6,4 @@ mod base;
 pub mod hypercube;
 pub mod plane;
 
-pub use base::*;
+pub use base::SlotBox;

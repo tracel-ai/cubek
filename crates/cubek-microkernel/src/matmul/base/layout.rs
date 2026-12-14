@@ -1,6 +1,6 @@
 use crate::matmul::MatmulOperand;
+use cubecl::tile::Dimension;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Geometry, Projection};
 use cubecl::zspace::metadata::Metadata;
 use cubek_std::layout::contiguous;
 use cubek_std::layout::stored::Packing;
@@ -22,7 +22,7 @@ pub enum MatmulLayout {
 
 impl MatmulLayout {
     /// Which of `dimensions` a matrix of `extents` at `strides` is contiguous along, and what its
-    /// buffer steps across its lines — or `None` for a matrix no cut here walks.
+    /// buffer steps across its lines, or `None` for a matrix no cut here walks.
     ///
     /// The reading, apart from the tensor it is usually read off, because both of
     /// its declines are about the strides alone. The cuts walk one dimension in vectors
@@ -35,6 +35,8 @@ impl MatmulLayout {
         extents: [usize; 2],
         strides: [usize; 2],
     ) -> Option<(Dimension, usize)> {
+        use cubecl::tile::{Geometry, Projection};
+
         let dimension = contiguous(&Metadata::new(extents, strides), dimensions)?;
         if !dimensions.contains(&dimension) {
             return None;
@@ -90,15 +92,17 @@ impl MatmulLayout {
 
     /// The alignment of an operand of `shape` at `strides` over the order its buffer steps: a col
     /// one's over its transposed buffer, any other's over the dimensions the product names.
+    ///
+    /// # Assumptions
+    ///
+    /// - `shape` and `strides` have the same rank, at least two for a col operand.
+    ///
+    /// # Panics
+    ///
+    /// On a col operand of rank below two.
     pub fn buffer_alignment(self, shape: &[usize], strides: &[usize]) -> ElemAlignment {
         match self {
-            Self::Col => {
-                let rank = shape.len();
-                let (mut shape, mut strides) = (shape.to_vec(), strides.to_vec());
-                shape.swap(rank - 2, rank - 1);
-                strides.swap(rank - 2, rank - 1);
-                ElemAlignment::new(&shape, &strides)
-            }
+            Self::Col => transposed_alignment(shape, strides),
             Self::Row | Self::Strided => ElemAlignment::new(shape, strides),
         }
     }
@@ -112,6 +116,20 @@ impl core::fmt::Display for MatmulLayout {
             Self::Strided => "strided",
         })
     }
+}
+
+/// The alignment of an operand of `shape` at `strides` over its buffer transposed: its last two
+/// dimensions exchanged.
+///
+/// # Panics
+///
+/// On a rank below two.
+fn transposed_alignment(shape: &[usize], strides: &[usize]) -> ElemAlignment {
+    let rank = shape.len();
+    let (mut shape, mut strides) = (shape.to_vec(), strides.to_vec());
+    shape.swap(rank - 2, rank - 1);
+    strides.swap(rank - 2, rank - 1);
+    ElemAlignment::new(&shape, &strides)
 }
 
 #[cfg(test)]

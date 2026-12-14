@@ -14,8 +14,6 @@ pub const CHANNEL: Dimension = Dimension(5);
 
 /// What a partitioning over these dimensions prints as ([`Partitioning::labelled`]): a
 /// [`Dimension`] is an index, and only the kernel that assigned it knows what it stands for.
-///
-/// Only tests print one today. It widens when a caller does.
 #[cfg(test)]
 const LABELS: [(Dimension, &str); 6] = [
     (BATCH, "b"),
@@ -55,9 +53,9 @@ impl InterpolateSpace {
     /// below `units * 4` channels), this plane's rows, then this unit's columns and channel lines.
     /// The levels, stated **from the leaf up, in counts**: one unit's columns by its channel block
     /// by a plane's rows, the units of a plane across columns and channels, the planes of a cube
-    /// across rows, every channel block the cube's box holds, and a cube per box. The geometry was
-    /// already a product — `rows_per_cube` is planes by rows, `cols_per_cube` units by columns — so
-    /// this states the counts it holds rather than the sizes it multiplied them into. A unit split
+    /// across rows, every channel block the cube's box holds, and a cube per box. The geometry already
+    /// holds these counts (`rows_per_cube` is planes by rows, `cols_per_cube` units by columns), so
+    /// the levels state them rather than the sizes they multiply into. A unit split
     /// of one along a dimension is no split, and the dimension is handed down whole.
     pub fn levels(&self) -> Vec<Level> {
         let (geometry, plane_size) = (self.geometry, self.plane_size);
@@ -99,10 +97,8 @@ impl InterpolateSpace {
 /// What one unit of `partitioning` is handed: its leaf's output positions, each its channel run.
 pub fn work_item(partitioning: &Partitioning) -> InterpolateWorkItem {
     let leaf = partitioning.leaf();
-    let channels = leaf.extent(CHANNEL);
     InterpolateWorkItem {
-        channels,
-        outputs: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * channels,
+        output_count: leaf.extent(OUTPUT_H) * leaf.extent(OUTPUT_W) * leaf.extent(CHANNEL),
     }
 }
 

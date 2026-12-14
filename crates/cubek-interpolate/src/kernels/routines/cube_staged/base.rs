@@ -3,27 +3,21 @@ use crate::kernels::filter::SeparableFilterFamily;
 use crate::kernels::geometry::TileGeometry;
 use crate::kernels::space;
 use crate::kernels::{
-    CubeInterpolateRoutineSettings, InterpolateBinding, InterpolateRoutine,
+    CubeInterpolateRoutine, CubeInterpolateRoutineSettings, InterpolateBinding, InterpolateRoutine,
     InterpolateRoutineProblem, InterpolateTensors,
 };
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubek_microkernel::interpolate::InterpolateOperand;
 use cubek_microkernel::interpolate::cube::CubeInterpolateMicrokernel;
+use cubek_microkernel::interpolate::{InterpolateCubeSpace, InterpolateOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
-/// What [`CubeStagedInterpolateRoutine`] declines with on a CPU, which has no shared memory to
-/// stage a window in.
-pub const STAGED_INTERPOLATE_ON_CPU: Decline = Decline::Unserved {
-    why: "a CPU has no shared memory to stage the tap window in",
-};
-
 /// Every cube a box of output rows and columns, walking its channels a block at a time, each
 /// block's tap window staged in shared memory once and read there by every tap.
 ///
-/// It declines where the window outgrows the device's shared memory, and on a CPU.
+/// It declines where the window outgrows the device's shared memory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CubeStagedInterpolateRoutine;
 
@@ -62,15 +56,13 @@ impl Routine for CubeStagedInterpolateRoutine {
             .collect()
     }
 
-    /// Its blocks hand the microkernel a unit's channel run: the operands' lines divide it.
+    /// As [`CubeInterpolateRoutine`]'s: the stage changes no access its microkernel makes.
     fn vectorize(
         microkernel: &CubeInterpolateMicrokernel,
         partitioning: &Partitioning,
         vectorization: &mut Vectorization<InterpolateOperand>,
     ) {
-        let channels = partitioning.leaf().extent(space::CHANNEL);
-        InterpolateOperand::require_along_channels(channels, vectorization);
-        microkernel.vectorize(&(), vectorization);
+        CubeInterpolateRoutine::vectorize(microkernel, partitioning, vectorization);
     }
 
     fn prepare(
@@ -78,9 +70,6 @@ impl Routine for CubeStagedInterpolateRoutine {
         problem: &InterpolateRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        if hw.properties.hardware.num_cpu_cores.is_some() {
-            return Err(STAGED_INTERPOLATE_ON_CPU);
-        }
         let plane_width = hw.dispatch_plane_size() as usize;
         let geometry = TileGeometry::new(settings, problem.forward.channels, plane_width);
         let partitioning = problem.space(geometry, plane_width).partitioning();
@@ -126,9 +115,12 @@ impl Routine for CubeStagedInterpolateRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
+        let cube_space = InterpolateCubeSpace {
+            channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
+        };
         blueprint.microkernel.estimate(
             &space::work_item(&blueprint.partitioning),
-            &(),
+            &cube_space,
             grid.planes(),
             estimate,
         );
@@ -170,6 +162,45 @@ impl InterpolateRoutine for CubeStagedInterpolateRoutine {
             blueprint.padded,
             blueprint.microkernel,
             problem.element,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::definition::{InterpolateForwardProblem, InterpolateMode, InterpolateOptions};
+    use crate::kernels::select;
+    use crate::{InterpolateKernel, InterpolateStrategy};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+
+    /// A steep Lanczos3 downsample gathers a window the test device's shared memory cannot hold,
+    /// so the staged routine declines it at the settings the staged strategy picks.
+    #[test]
+    fn a_window_past_the_shared_memory_declines() {
+        let hw = Hardware::from_client(&cubecl::test_device().client());
+        let options = InterpolateOptions::new(InterpolateMode::Lanczos3).with_align_corners(false);
+        let problem = InterpolateRoutineProblem {
+            forward: InterpolateForwardProblem::from_input_output_shapes(
+                &[1, 64, 64, 64].into(),
+                &[2, 2],
+                options,
+            ),
+            element: ElemType::Float(FloatKind::F32),
+            elem_alignments: [ElemAlignment::dense_rows(64); 2],
+        };
+        let strategy = InterpolateStrategy::CubeStaged;
+        let InterpolateKernel::CubeStaged(settings) =
+            select(strategy, &hw.properties.hardware, &problem.forward)[0]
+        else {
+            panic!("the staged strategy lists the staged routine first");
+        };
+        let declined = CubeStagedInterpolateRoutine::prepare(&hw, &problem, &settings);
+        assert!(
+            matches!(declined, Err(Decline::SharedMemoryPastDevice { .. })),
+            "the stage fits after all: {:?}",
+            declined.err()
         );
     }
 }

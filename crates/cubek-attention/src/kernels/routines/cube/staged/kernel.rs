@@ -1,9 +1,7 @@
 use crate::kernels::routines::cube::packed::PackedTileRoute;
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, cube_staged_attention_microkernel,
-};
+use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, B, Q, S, VisibleKeys};
 
 /// Every cube running the cube microkernel on its box with planes that read its stage, laid out
@@ -40,7 +38,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
@@ -117,7 +115,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
     max_q_blocks: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -165,7 +163,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -212,7 +210,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
@@ -261,10 +259,10 @@ fn run_cube_staged_if_in_bounds<EA: Float, EV: Float>(
     lse: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
-    if u32::cast_from(cube.origin(Q)) < visible.seq_q {
+    if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
         run_cube_staged_active::<EA, EV>(
             cube,
             partitioning,
@@ -292,15 +290,15 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
     lse: &ComptimeOption<Tile>,
     visible: &VisibleKeys,
     scale: f32,
-    #[comptime] microkernel: CubeAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
-    let k = key.within(S, 0, visible.attended as usize);
-    let v = value.within(S, 0, visible.attended as usize);
+    let k = key.within(S, 0, visible.attended() as usize);
+    let v = value.within(S, 0, visible.attended() as usize);
     let bias = visible.step_bias::<EA>(partitioning, cube);
     let steps = visible.steps(cube, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
 
-    cube_staged_attention_microkernel::<EA, EV>(
+    microkernel.runtime().attention::<EA, EV>(
         cube,
         &o.at(cube),
         &lse.clone().map(|lse| lse.at(cube)),
@@ -310,7 +308,6 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
         &bias.at(cube),
         steps,
         EA::cast_from(scale),
-        microkernel,
         storage,
     );
 }

@@ -11,6 +11,7 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
+use cubek_microkernel::attention::plane::ScoreHolder;
 use cubek_microkernel::attention_backward::key_gradient::cube::{
     CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
 };
@@ -98,7 +99,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         // flight.
         let score_holding = CubeKeyGradientMicrokernel::settings(hw)
             .into_iter()
-            .filter(|key_gradient| key_gradient.holds_its_score())
+            .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
             .map(|key_gradient| Self::Settings {
                 key_gradient,
                 pipelining: Pipelining::DOUBLE,
@@ -110,7 +111,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         // so they are left to the lists above.
         let queries_holding: Vec<_> = CubeQueryGradientMicrokernel::settings(hw)
             .into_iter()
-            .filter(|query_gradient| query_gradient.holds_its_score())
+            .filter(|query_gradient| query_gradient.holder() == ScoreHolder::Fragments)
             .collect();
         let narrow_keys = [(2, 2), (2, 4), (4, 2), (4, 4), (8, 4)].map(|(queries, planes)| {
             CubeKeyGradientMicrokernelSettings {

@@ -63,11 +63,14 @@ macro_rules! edge_rows {
             ]);
         }
 
-        /// A NaN twice: it ranks ahead of every number, so an extremum keeps the first.
+        /// A NaN twice: it ranks ahead of every number, so an extremum keeps the first; and it is
+        /// not zero, so it is set.
         mod nan {
             use super::*;
             use $crate::reduce::ReduceOperation;
             reduce_tests!($microkernel, $lines, $len, $width, Nan, [
+                any: ReduceOperation::Any,
+                all: ReduceOperation::All,
                 max: ReduceOperation::Max,
                 min: ReduceOperation::Min,
                 max_abs: ReduceOperation::MaxAbs,
@@ -176,7 +179,7 @@ macro_rules! estimates_its_items_work {
                 count: 4,
                 width: 32,
             };
-            let mut estimate = $crate::reduce::empty_estimate();
+            let mut estimate = $crate::reduce::testing::empty_estimate();
             $microkernel.estimate(&item, &(), planes, &mut estimate);
             assert_eq!(estimate.work, Some(item.unit_work()));
         }

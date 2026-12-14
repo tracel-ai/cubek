@@ -7,9 +7,10 @@ use cubecl::cmma::MatrixLayout;
 use cubecl::features::{
     AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, TypeUsage, WgmmaConfig,
 };
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
 use cubecl::ir::{
-    DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties, IntKind,
-    MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type, UIntKind,
+    DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentPositions, HardwareProperties,
+    IntKind, MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type, UIntKind,
 };
 use cubecl::profile::TimingMethod;
 
@@ -59,6 +60,19 @@ pub fn rdna_range() -> Hardware {
     device.features.device_memory_scope = true;
     u32_atomic_counters(&mut device);
     hardware(device)
+}
+
+/// AMD RDNA3 (`gfx11`) under ROCm: [`rdna_range`] at planes of 32, with the 16-bit `16 × 16`
+/// matrix cores sixteen and thirty-two deep, its target laying out RDNA3's lanes, which hold each
+/// cell of `B` in both halves of a plane.
+pub fn rdna3() -> Hardware {
+    rocm_rdna(AmdWmma::Rdna3)
+}
+
+/// AMD RDNA4 (`gfx12`) under ROCm: [`rdna3`] with RDNA4's lanes, which hold each cell of `B` once
+/// across a plane.
+pub fn rdna4() -> Hardware {
+    rocm_rdna(AmdWmma::Rdna4)
 }
 
 /// AMD CDNA (MI300-class) under ROCm: an exact wave64, which halves the planes a cube can hold
@@ -319,6 +333,30 @@ fn device(hardware: HardwareProperties) -> DeviceProperties {
 /// a device it states no target for.
 pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
     on(device, accumulator_not_a_target())
+}
+
+/// An RDNA GPU as ROCm reports it, its target's lanes laid out as `core`'s: planes of 32 and the
+/// 16-bit `16 × 16` matrix cores, sixteen and thirty-two deep.
+fn rocm_rdna(core: AmdWmma) -> Hardware {
+    let mut hw = rdna_range();
+    let topology = topology(&mut hw);
+    topology.plane_size_min = 32;
+    topology.plane_size_max = 32;
+    let f16 = ElemType::Float(FloatKind::F16);
+    let shapes = || {
+        [16, 32].map(|k| MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: ElemType::Float(FloatKind::F32),
+            m: 16,
+            n: 16,
+            k,
+        })
+    };
+    let hw = offering_mma(offering_cmma(hw, shapes()), shapes());
+    let mut mma = AmdMatrixCore::Wmma(core).mma_properties();
+    mma.fragment_positions = FragmentPositions::AsElementPositions;
+    Hardware::new(hw.properties.clone(), &TargetProperties { mma })
 }
 
 /// `device` compiling for `target`.

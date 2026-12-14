@@ -8,7 +8,7 @@ mod rows;
 mod strided;
 mod walk;
 
-pub use partials::*;
-pub use rows::*;
-pub use strided::*;
-pub use walk::*;
+pub use partials::UnitPartialsReduceMicrokernel;
+pub use rows::RowsRead;
+pub use strided::UnitStridedReduceMicrokernel;
+pub use walk::UnitWalkReduceMicrokernel;

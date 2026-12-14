@@ -32,7 +32,7 @@ pub enum QueryPlacement {
 impl AttentionVisibility {
     /// The visibility of a caller that states it as a flag and a window, as the attention seam
     /// does: none past a query's own position where `causal`, the queries placed among the keys
-    /// as `queries` says, and within `window` keys of it where there is one — of its own
+    /// as `queries` says, and within `window` keys of it where there is one, of its own
     /// position where `causal`, of the last attended key otherwise.
     pub fn new(causal: bool, window: Option<NonZeroUsize>, queries: QueryPlacement) -> Self {
         match (causal, window) {

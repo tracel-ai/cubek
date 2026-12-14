@@ -2,4 +2,4 @@ mod base;
 mod cube;
 mod region;
 
-pub(crate) use base::*;
+pub use base::{F16, F32, HostSwiglu, Swiglu, SwigluCase};
