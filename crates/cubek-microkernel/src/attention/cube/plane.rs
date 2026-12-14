@@ -382,8 +382,9 @@ mod tests {
                 k: 16,
             }],
         );
+        let (row_fragments, key_fragments) = (1, 1);
         let settings = CubeAttentionPlaneSettings::Fragment(
-            PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1),
+            PlaneFragmentAttentionMicrokernelSettings::fragments(row_fragments, key_fragments),
         );
         CubeAttentionPlane::candidates(&hw, item, &settings)
             .into_iter()

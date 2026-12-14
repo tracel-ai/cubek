@@ -114,13 +114,13 @@ pub(crate) const PROMPT_HEAD_DIM_256: AttentionCase = AttentionCase {
 };
 
 /// A small-query verification step at head dim 256 over six query heads sharing one key head.
-pub(crate) const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
+pub const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
     seq_q: 7,
     ..PROMPT_HEAD_DIM_256
 };
 
 /// [`VERIFY_HEAD_DIM_256`] over an `e4m3` cache.
-pub(crate) const VERIFY_HEAD_DIM_256_FP8: AttentionCase = AttentionCase {
+pub const VERIFY_HEAD_DIM_256_FP8: AttentionCase = AttentionCase {
     keys: FloatKind::E4M3,
     values: FloatKind::E4M3,
     ..VERIFY_HEAD_DIM_256

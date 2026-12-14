@@ -45,11 +45,6 @@ impl StagedCache {
 /// - `max` and `sum` each span `[G = 1, Q = seq_q]` row-major in shared memory at the
 ///   accumulation element with [`ComputeScope::Plane`](cubecl::tile::space::ComputeScope::Plane)
 ///   placement.
-///
-/// # Guarantees
-///
-/// - Provides the output, running-maximum, and running-sum shared-memory scratch tiles that
-///   [`PlaneFragmentAttention::store_partial`] drains a plane's partial through.
 #[derive(CubeType, Clone)]
 pub struct FragmentPartialScratch {
     pub out: Tile,
@@ -199,7 +194,8 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// # Panics
     ///
     /// - Panics at expansion time when `scratch.out` violates the Assumption that it spans a
-    ///   static [`DV`] dimension.
+    ///   static [`DV`] dimension, or when `scratch` violates [`FragmentPartialScratch`]'s
+    ///   shared-memory placement Assumptions required by `drained_into` and `store_rows`.
     #[allow(clippy::too_many_arguments)]
     pub fn store_partial(
         &mut self,
