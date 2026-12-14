@@ -10,7 +10,9 @@ use cubecl::tile::launch::{Decline, TmaBox, TmaCoordinates, TmaTerm};
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides};
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperand, MatmulOperands, MatmulStage};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
+};
 use cubek_std::MatrixLayout;
 use cubek_std::launch::tma::{swizzle_span_bytes, tma_meta_tiled, tma_operand, tma_store_operand};
 use cubek_std::layout::stored::{BlockScales, Operand};
@@ -35,6 +37,16 @@ const TMA_STORES_ROWS_AND_COLUMNS: &str =
 /// What should hold of where the TMA engine stores.
 const TMA_STORES_INTO_A_BUFFER: &str =
     "the TMA engine stores a box only into a buffer the launch allocates";
+
+/// What should hold of a float operand the TMA engine fills.
+const TMA_OPERAND_IS_ONE_UNTILED_MATRIX: &str = "a TMA float operand holds one untiled matrix";
+
+/// What should hold of a float operand the TMA engine fills in buffer order.
+const TMA_IN_BUFFER_ORDER_IS_COL_MAJOR: &str =
+    "a TMA float operand bound in buffer order lies contiguous along its first dim";
+
+/// What should hold of an output the TMA engine stores.
+const TMA_OUTPUT_IS_ONE_UNTILED_MATRIX: &str = "a TMA output holds one untiled matrix";
 
 /// What should hold of a float lhs filled by TMA beside a packed rhs.
 const TMA_FLOAT_LHS_DENSE_BLOCKS: &str = "a TMA float lhs beside a packed rhs must be unbatched, untiled, row-dense, and have KB > 1 dividing its swizzle span";
@@ -61,12 +73,15 @@ pub fn tma_output<Out: MatmulOutput>(
     let Some(out) = tensors.out.addressed() else {
         return Breakable::broken(TMA_STORES_INTO_A_BUFFER);
     };
+    let Some(matrix) = untiled_output_matrix(tensors, out) else {
+        return Breakable::broken(TMA_OUTPUT_IS_ONE_UNTILED_MATRIX);
+    };
     let (map, transposed) = tma_store_operand(
-        out.binding().clone(),
+        matrix.binding().clone(),
         1,
         MatrixLayout::RowMajor,
         (stage.extent(dimensions.m), stage.extent(dimensions.n)),
-        out.elem(),
+        matrix.elem(),
         TensorMapSwizzle::None,
     );
     Ok(TileTensorLaunch::tensor_map(
@@ -97,21 +112,71 @@ pub fn tma_operands<Out: MatmulLanding>(
             .or_broken(TMA_FILLS_A_STAGE_A_BOX_LANDS)?;
         Ok::<_, Decline>(TmaLanding { stage, swizzle })
     };
-    let landed = landing(rhs, MatmulOperand::Rhs)?;
-    let lhs = tma_matrix(
+    let lhs = tma_operand_binding(
         lhs,
         [(M, rows(tensors)), (K, problem.k)],
+        orders.lhs,
         landing(lhs, MatmulOperand::Lhs)?,
-    );
-    let rhs = match orders.rhs {
-        BindingOrder::Stated => tma_matrix(rhs, [(K, problem.k), (N, problem.n)], landed),
-        BindingOrder::InBufferOrder => tma_matrix(
-            &rhs.clone().in_buffer_order(),
-            [(N, problem.n), (K, problem.k)],
-            landed,
-        ),
-    };
+    )?;
+    let rhs = tma_operand_binding(
+        rhs,
+        [(K, problem.k), (N, problem.n)],
+        orders.rhs,
+        landing(rhs, MatmulOperand::Rhs)?,
+    )?;
     Ok((lhs, rhs))
+}
+
+/// Views `tensor` as a single untiled 2D matrix, collapsing any leading unit dims.
+fn untiled_matrix(tensor: &PlainTensor) -> Option<PlainTensor> {
+    tensor.as_one_matrix().filter(|matrix| !matrix.is_tiled())
+}
+
+/// Views `out` as one untiled 2D matrix, merging leading dims when `tensors` reads rows whole.
+fn untiled_output_matrix<Out: MatmulOutput>(
+    tensors: &MatmulTensors<Out>,
+    out: &PlainTensor,
+) -> Option<PlainTensor> {
+    if out.is_tiled() {
+        return None;
+    }
+    match (tensors.rows_kind, tensors.table.is_none()) {
+        (MatmulRowsKind::Whole, true) => Some(out.as_rows(rows(tensors), tensors.problem().n)),
+        _ => untiled_matrix(out),
+    }
+}
+
+fn tma_operand_binding(
+    tensor: &PlainTensor,
+    dims: [(Dimension, usize); 2],
+    order: BindingOrder,
+    landed: TmaLanding,
+) -> Result<TileTensorLaunch, Decline> {
+    let Some(matrix) = untiled_matrix(tensor) else {
+        return Breakable::broken(TMA_OPERAND_IS_ONE_UNTILED_MATRIX);
+    };
+    match order {
+        BindingOrder::Stated => Ok(tma_matrix(&matrix, dims, landed)),
+        BindingOrder::InBufferOrder => tma_matrix_in_buffer_order(&matrix, dims, landed),
+    }
+}
+
+/// Binds `matrix` in buffer order by transposing its two dims and swapping `first` and `second`.
+///
+/// # Assumptions
+///
+/// - `matrix` is an untiled rank-2 matrix.
+fn tma_matrix_in_buffer_order(
+    matrix: &PlainTensor,
+    [first, second]: [(Dimension, usize); 2],
+    landed: TmaLanding,
+) -> Result<TileTensorLaunch, Decline> {
+    let (shape, strides) = (matrix.shape(), &matrix.binding().strides);
+    let col_major = shape[0] > 1 && strides[0] == 1 && (shape[1] <= 1 || strides[1] >= shape[0]);
+    if !col_major {
+        return Breakable::broken(TMA_IN_BUFFER_ORDER_IS_COL_MAJOR);
+    }
+    Ok(tma_matrix(&matrix.transposed(), [second, first], landed))
 }
 
 /// A packed product's inputs for stages the TMA engine fills.
