@@ -142,18 +142,6 @@ impl SpatialWindow {
         }
     }
 
-    /// This window with its end padding stated one way: omitting none is mirroring none, and
-    /// one convolution takes one tune key.
-    pub(crate) fn canonical(self) -> Self {
-        match self.padding {
-            0 => Self {
-                end: EndPadding::AsBeginning,
-                ..self
-            },
-            _ => self,
-        }
-    }
-
     /// The input position a forward window reads at output position `out` and tap `tap`,
     /// `out * stride + tap * dilation - padding`: negative before the input's start.
     pub fn position(&self, out: SpatialPosition, tap: TapIndex) -> isize {
@@ -212,6 +200,20 @@ impl ConvolutionInputs {
             ConvolutionInputs::Forward { .. } => ConvolutionOperation::Forward,
             ConvolutionInputs::BackwardData { .. } => ConvolutionOperation::BackwardData,
             ConvolutionInputs::BackwardWeight { .. } => ConvolutionOperation::BackwardWeight,
+        }
+    }
+}
+
+impl SpatialWindow {
+    /// This window with its end padding stated one way: omitting none is mirroring none, and
+    /// one convolution takes one tune key.
+    pub(crate) fn canonical(self) -> Self {
+        match self.padding {
+            0 => Self {
+                end: EndPadding::AsBeginning,
+                ..self
+            },
+            _ => self,
         }
     }
 }
