@@ -12,9 +12,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S};
 /// - `key`, `value`: the keys and the values, read no further than each sequence's attended length.
 /// - `out`: the output, `[b, kv, g, q, dv]`.
 /// - `logsumexp`: each query's logsumexp, `[b, kv, g, q]`, where the launch binds one.
-/// - `mask`: which keys each query does not see, `[b, kv, g, q, s]`, where the launch binds one.
-/// - `distance_bias`: what each seen score takes by its key's distance before its query,
-///   `[b, kv, g, q, extent]`, where the launch binds one.
+/// - `tables`: the mask and the distance bias, each where the launch binds it ([`ScoreTables`]).
 /// - `len`: each sequence's attended length, `[b]`, read by stride.
 /// - `queries`, `keys`: queries and keys a sequence; a length past `keys` attends as `keys`.
 /// - `scale`: what each dot product is scaled by before the softmax.

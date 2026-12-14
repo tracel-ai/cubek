@@ -18,7 +18,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// window, are walked by no one, so every run but the last holds the same steps whatever the keys.
 /// A cube whose run is empty touches no box and leaves at once.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`,
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `tables`, `len`, `queries`,
 ///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
