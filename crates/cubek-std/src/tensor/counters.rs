@@ -9,6 +9,7 @@ use cubecl::server::Handle;
 /// # Assumptions
 ///
 /// - The memory holds at least `count` words of `u32`.
+/// - `count` is below 2^32, as many as a launch's positions index.
 pub struct ArrivalCounters {
     memory: Handle,
     count: usize,
