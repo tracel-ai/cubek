@@ -13,7 +13,7 @@ use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
-use crate::split_keys_merge::{F16, F32, HostSlots};
+use crate::split_keys_merge::{F16, F32, HostSlots, MergeSinks};
 
 /// What an output holds before anything writes it: no merge here reaches it.
 const POISON: f32 = -7.0;
@@ -24,8 +24,8 @@ struct HypercubeMerge {
 }
 
 /// `queries` queries of `splits` slots `val_dim` wide, in boxes of `box_queries`, each box counted
-/// in by `cubes` cubes of `planes` planes each, merged into an output of `out`, each taking in a
-/// logit with no value where `sinks`.
+/// in by `cubes` cubes of `planes` planes each, merged into an output of `out`, taking in
+/// `sinks`.
 #[derive(Debug, Clone, Copy)]
 struct HypercubeMergeCase {
     out: ElemType,
@@ -35,7 +35,7 @@ struct HypercubeMergeCase {
     box_queries: usize,
     cubes: usize,
     planes: usize,
-    sinks: bool,
+    sinks: MergeSinks,
 }
 
 impl ScopeChecker for HypercubeMerge {
@@ -99,10 +99,9 @@ impl ScopeChecker for HypercubeMerge {
             let mut tensors = HypercubeMergeTensors {
                 out: early_out.clone(),
                 logsumexp: early_logsumexp.clone(),
-                sinks: sinks.then(|| {
-                    let logits = (0..queries).map(HostSlots::sink).collect();
-                    tensor(logits, shape![1, 1, 1, queries], F32)
-                }),
+                sinks: sinks
+                    .logits(queries)
+                    .map(|logits| tensor(logits, shape![1, 1, 1, queries], F32)),
                 source_out: tensor(slots.out.clone(), row_shape.clone(), F32),
                 source_max: tensor(slots.max.clone(), slot_shape.clone(), F32),
                 source_sum: tensor(slots.sum.clone(), slot_shape.clone(), F32),
@@ -165,7 +164,7 @@ impl ScopeChecker for HypercubeMerge {
 /// The shapes the merge runs over, written in `f16` and `f32`: one query a box, and boxes of two
 /// whose last holds one, among three cubes a box; and a box the one cube that counts in merges
 /// alone.
-fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
+fn merge_cases(sinks: MergeSinks) -> Vec<HypercubeMergeCase> {
     let shapes = [
         // A query a box, three cubes a box, single plane.
         HypercubeMergeCase {
@@ -176,7 +175,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
             box_queries: 1,
             cubes: 3,
             planes: 1,
-            sinks: false,
+            sinks: MergeSinks::Absent,
         },
         // Boxes of two queries, the last holding one, rows and splits wider than the plane, two
         // planes a cube (`planes == box_queries`).
@@ -188,7 +187,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
             box_queries: 2,
             cubes: 48,
             planes: 2,
-            sinks: false,
+            sinks: MergeSinks::Absent,
         },
         // Multi-plane strided merge with more queries than planes (`planes < box_queries`) and a
         // partial tail box.
@@ -200,7 +199,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
             box_queries: 5,
             cubes: 4,
             planes: 2,
-            sinks: false,
+            sinks: MergeSinks::Absent,
         },
         // Multi-plane merge with more planes than queries in a box (`planes > box_queries`) so
         // idle planes skip cleanly.
@@ -212,7 +211,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
             box_queries: 2,
             cubes: 2,
             planes: 4,
-            sinks: false,
+            sinks: MergeSinks::Absent,
         },
         // A box one cube counts in and merges alone across multiple planes.
         HypercubeMergeCase {
@@ -223,7 +222,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
             box_queries: 4,
             cubes: 1,
             planes: 2,
-            sinks: false,
+            sinks: MergeSinks::Absent,
         },
     ];
     [F16, F32]
@@ -236,7 +235,7 @@ fn merge_cases(sinks: bool) -> Vec<HypercubeMergeCase> {
 #[test]
 fn the_last_cube_of_a_box_merges_it_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    HypercubeMerge { hw }.check(merge_cases(false));
+    HypercubeMerge { hw }.check(merge_cases(MergeSinks::Absent));
 }
 
 /// The last of a box's cubes takes in a logit with no value a query, once the box's slots are
@@ -244,5 +243,5 @@ fn the_last_cube_of_a_box_merges_it_like_the_host() {
 #[test]
 fn the_last_cube_of_a_box_takes_in_sinks_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    HypercubeMerge { hw }.check(merge_cases(true));
+    HypercubeMerge { hw }.check(merge_cases(MergeSinks::PerQuery));
 }

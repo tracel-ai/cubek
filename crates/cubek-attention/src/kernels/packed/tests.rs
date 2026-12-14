@@ -2,9 +2,7 @@
 //! reads.
 
 use crate::AttentionStrategy;
-use crate::kernels::test_support::{
-    assert_past_reads_as_within, attention_into, execute, sink_ramp,
-};
+use crate::kernels::test_support::{assert_past_reads_as_within, attention_into, execute};
 use crate::kernels::*;
 use cubecl::client::Client;
 use cubecl::prelude::*;
@@ -282,7 +280,7 @@ impl PagedPool {
     }
 
     /// The attention `kind` states over the pool, as the host computes it over the decoded
-    /// vectors each query sees, each query with its sink ([`sink_ramp`]) where `sinks`: the
+    /// vectors each query sees, each query with its sink ([`HostAttention::sink_ramp`]) where `sinks`: the
     /// output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]` under queries end to end.
     fn reference(&self, kind: PagedCaseKind, sinks: bool) -> HostData {
         let packed = |words, norms, codebook| PackedVectors {
@@ -320,7 +318,7 @@ impl PagedPool {
                     let value = |j, c| values.decoded(self.vector(sequence, kv, j), c);
                     let attended = host.attend(&query, &seen, key, value, COORDS_COUNT);
                     let attended = match sinks {
-                        true => attended.with_sink(sink_ramp(row, h) as f64),
+                        true => attended.with_sink(HostAttention::sink_ramp([0, h, row]) as f64),
                         false => attended,
                     };
                     out.extend(attended.out);
@@ -345,7 +343,7 @@ fn sink_logits(client: &Client, kind: PagedCaseKind) -> PlainTensor {
     let heads = KV_HEADS_COUNT * GROUP_HEADS_COUNT;
     let rows: usize = kind.runs().iter().sum();
     let cells: Vec<f32> = (0..rows)
-        .flat_map(|row| (0..heads).map(move |head| sink_ramp(row, head)))
+        .flat_map(|row| (0..heads).map(move |head| HostAttention::sink_ramp([0, head, row])))
         .collect();
     let shape = match kind {
         PagedCaseKind::RoundOnlyRuns => vec![rows, heads],
@@ -384,7 +382,7 @@ fn attention_attending(
     .expect("the case's tensors are verified")
 }
 
-/// `kernel`'s read of the paged pool `kind` states, each query with its sink ([`sink_ramp`])
+/// `kernel`'s read of the paged pool `kind` states, each query with its sink ([`HostAttention::sink_ramp`])
 /// where `sinks`, against the host's attention over the vectors each query sees through the table.
 /// A kernel that declines on this device, and a device without the committed plane width every
 /// packed reader runs on, report a skip.

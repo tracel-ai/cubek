@@ -95,7 +95,7 @@ impl SinkRows {
 /// reading another row's is caught and every one moves the output.
 const SINK_LOGITS: SinkRows = SinkRows {
     per_head: false,
-    logit: AttentionCase::sink_ramp,
+    logit: HostAttention::sink_ramp,
 };
 
 /// A logit far under every score, which leaves every output as it is without one.
@@ -618,11 +618,6 @@ impl AttentionCase {
         ((batch + 3 * head + 5 * query + 7 * distance) % 13) as f32 / 4. - 1.5
     }
 
-    /// A sink's logit, in `[-1, 1.5]`, that differs from row to row and head to head.
-    fn sink_ramp([batch, head, query]: [usize; 3]) -> f32 {
-        ((batch + 5 * head + 3 * query) % 11) as f32 / 4. - 1.
-    }
-
     fn negligible_sink(_: [usize; 3]) -> f32 {
         -1e4
     }
@@ -807,7 +802,31 @@ impl AttentionCase {
 
     /// The block of its cache a sequence's `i`-th listed block is.
     fn listed_block(&self, i: usize, block_size: NonZeroUsize) -> usize {
-        self.seq_kv / block_size.get() - i
+        self.seq_kv / block_size - i
+    }
+
+    /// The logits of `sinks` as `[b, h, q]` of `f32`, one a head viewed at stride zero along the
+    /// batch and the queries.
+    fn sink_logits(&self, client: &Client, sinks: SinkRows) -> PlainTensor {
+        let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
+        let [rows_b, rows_q] = match sinks.per_head {
+            true => [1, 1],
+            false => [batch, queries],
+        };
+        let cells = (0..rows_b)
+            .flat_map(|b| (0..heads).map(move |h| (b, h)))
+            .flat_map(|(b, h)| (0..rows_q).map(move |i| sinks.at([b, h, i])))
+            .collect();
+        let logits = PlainTensor::from_handle(
+            TestInput::builder(client.clone(), Shape::new([rows_b, heads, rows_q]))
+                .dtype(f32::elem_type_native())
+                .custom(cells)
+                .generate_without_host_data(),
+        );
+        match sinks.per_head {
+            true => logits.viewed(Metadata::new([batch, heads, queries], [0, 1, 0])),
+            false => logits,
+        }
     }
 
     /// `table`'s cells `[b, h, q, extent]`, row-major.
@@ -942,7 +961,7 @@ impl AttentionCase {
             value,
             scales,
             blocks: self.listed_block_size.map(|position_count| {
-                let blocks = self.seq_kv / position_count.get();
+                let blocks = self.seq_kv / position_count;
                 let table = (0..self.batch)
                     .flat_map(|_| 0..blocks)
                     .map(|i| self.listed_block(i, position_count) as f32)
@@ -1028,25 +1047,9 @@ impl AttentionCase {
             None => tensors,
         };
         let tensors = match self.sinks {
-            Some(sinks) => {
-                let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
-                let logits = |shape: [usize; 3]| {
-                    let [batch, heads, queries] = shape;
-                    let cells = (0..batch)
-                        .flat_map(|b| (0..heads).map(move |h| (b, h)))
-                        .flat_map(|(b, h)| (0..queries).map(move |i| sinks.at([b, h, i])))
-                        .collect();
-                    upload(cells, Shape::new(shape), f32::elem_type_native())
-                };
-                let logits = match sinks.per_head {
-                    true => logits([1, heads, 1])
-                        .viewed(Metadata::new([batch, heads, queries], [0, 1, 0])),
-                    false => logits([batch, heads, queries]),
-                };
-                tensors
-                    .with_sinks(logits)
-                    .expect("the logits are one a row")
-            }
+            Some(sinks) => tensors
+                .with_sinks(self.sink_logits(client, sinks))
+                .expect("the logits are one a row"),
             None => tensors,
         };
         (tensors, out_handle, logsumexp_handle)

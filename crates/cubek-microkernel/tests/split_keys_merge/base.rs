@@ -12,10 +12,27 @@ use cubek_test_utils::{HostData, HostDataVec};
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-/// A logit with no value for query `query`, a few tenths either side of zero and differing from
-/// query to query; `shift` moves the ramp so two tests' logits differ.
-pub(crate) fn sink_logit(query: usize, shift: usize) -> f32 {
-    ((3 * query + shift) % 11) as f32 / 4.0 - 1.0
+/// Whether a merge is handed sinks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MergeSinks {
+    Absent,
+    /// One logit with no value a query.
+    PerQuery,
+}
+
+impl MergeSinks {
+    /// Query `query`'s logit, where the merge is handed sinks.
+    pub(crate) fn logit(self, query: usize) -> Option<f32> {
+        match self {
+            Self::Absent => None,
+            Self::PerQuery => Some(cubek_test_utils::HostAttention::sink_ramp([1, 0, query])),
+        }
+    }
+
+    /// The logits of `queries` queries, where the merge is handed sinks.
+    pub(crate) fn logits(self, queries: usize) -> Option<Vec<f32>> {
+        (0..queries).map(|query| self.logit(query)).collect()
+    }
 }
 
 /// Slots on the host: every query's, the last query's empty, and what they merge to.
@@ -60,20 +77,15 @@ impl HostSlots {
         }
     }
 
-    /// The logit with no value that query `query` takes in where there are sinks.
-    pub(crate) fn sink(query: usize) -> f32 {
-        sink_logit(query, 1)
-    }
-
     /// The merged output `[1, 1, 1, queries, val_dim]`, then the logsumexp `[1, 1, 1, queries]`,
-    /// each query's logit ([`sink`](Self::sink)) taken in once where `sinks`.
-    pub(crate) fn merged(&self, sinks: bool) -> [HostData; 2] {
+    /// each query taking in its logit of `sinks` once.
+    pub(crate) fn merged(&self, sinks: MergeSinks) -> [HostData; 2] {
         let (splits, val_dim) = (self.splits, self.val_dim);
         let mut out = Vec::with_capacity(self.queries * val_dim);
         let mut logsumexp = Vec::with_capacity(self.queries);
         for q in 0..self.queries {
             let slots = q * splits..(q + 1) * splits;
-            let sink = sinks.then(|| Self::sink(q));
+            let sink = sinks.logit(q);
             let merged = self.max[slots.clone()]
                 .iter()
                 .copied()

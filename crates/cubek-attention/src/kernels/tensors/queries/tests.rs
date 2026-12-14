@@ -3,7 +3,7 @@
 
 use crate::AttentionStrategy;
 use crate::kernels::test_support::{
-    assert_past_reads_as_within, holding, random, sink_ramp, written, written_with,
+    assert_past_reads_as_within, holding, random, written, written_with,
 };
 use crate::kernels::*;
 use core::num::NonZeroUsize;
@@ -12,7 +12,7 @@ use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
-use cubek_test_utils::{HostData, TestOutcome, ValidationResult};
+use cubek_test_utils::{HostAttention, HostData, TestOutcome, ValidationResult};
 
 const HEAD_COUNT: usize = 4;
 const KV_HEAD_COUNT: usize = 2;
@@ -322,14 +322,19 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
     let own_logits = |first: usize, count: usize| {
         case.sinks.then(|| {
             let cells = (0..HEAD_COUNT)
-                .flat_map(|head| (first..first + count).map(move |query| sink_ramp(query, head)))
+                .flat_map(|head| {
+                    (first..first + count)
+                        .map(move |query| HostAttention::sink_ramp([0, head, query]))
+                })
                 .collect();
             holding(&[1, HEAD_COUNT, count], f32, cells)
         })
     };
     let packed_logits = case.sinks.then(|| {
         let cells = (0..total)
-            .flat_map(|query| (0..HEAD_COUNT).map(move |head| sink_ramp(query, head)))
+            .flat_map(|query| {
+                (0..HEAD_COUNT).map(move |head| HostAttention::sink_ramp([0, head, query]))
+            })
             .collect();
         holding(&[total, HEAD_COUNT], f32, cells)
     });
@@ -467,7 +472,14 @@ fn many_packed_sequences_match_a_batch() {
     for (name, kernel) in routines {
         let launch = |queries| {
             let strategy = AttentionStrategy::Specific(kernel);
-            lead(strategy, &client, queries, cache(), scoring, Terms::default())
+            lead(
+                strategy,
+                &client,
+                queries,
+                cache(),
+                scoring,
+                Terms::default(),
+            )
         };
         let Some(packed) = launch(packed()) else {
             continue;

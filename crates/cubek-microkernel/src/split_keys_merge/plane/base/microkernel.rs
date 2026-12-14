@@ -223,27 +223,34 @@ fn merge_query_row<EA: Float, E: Float, N: Size>(
 }
 
 /// Element offset of `(slot_box.batch, slot_box.kv, slot_box.head, slot_box.first_query + r)` in
-/// a 4D+ tensor laid out with those leading axes.
+/// a tensor of those leading axes, under their strides.
 #[cube]
-fn slot_row_offset<T: CubePrimitive>(
-    tensor: &mut Tensor<T>,
+fn slot_row_offset(
     slot_box: &SlotBox,
     r: usize,
+    batch_stride: usize,
+    kv_stride: usize,
+    head_stride: usize,
+    query_stride: usize,
 ) -> usize {
-    slot_box.batch * tensor.stride(0)
-        + slot_box.kv * tensor.stride(1)
-        + slot_box.head * tensor.stride(2)
-        + (slot_box.first_query + r) * tensor.stride(3)
+    slot_box.batch * batch_stride
+        + slot_box.kv * kv_stride
+        + slot_box.head * head_stride
+        + (slot_box.first_query + r) * query_stride
 }
 
-/// The logit of row `r` of `slot_box` in `sinks`, laid out as the logsumexp is. Apart from
-/// `slot_row_offset`, which takes its tensor by `&mut` where `sinks` is only read.
+/// The logit of row `r` of `slot_box` in `sinks`, laid out as the logsumexp is.
 #[cube]
 fn sink_of_row<EA: Float>(sinks: &Tensor<EA>, slot_box: &SlotBox, r: usize) -> EA {
-    sinks[slot_box.batch * sinks.stride(0)
-        + slot_box.kv * sinks.stride(1)
-        + slot_box.head * sinks.stride(2)
-        + (slot_box.first_query + r) * sinks.stride(3)]
+    let at = slot_row_offset(
+        slot_box,
+        r,
+        sinks.stride(0),
+        sinks.stride(1),
+        sinks.stride(2),
+        sinks.stride(3),
+    );
+    sinks[at]
 }
 
 /// Store `value` at row `r` of `logsumexp` from lane 0.
@@ -254,7 +261,14 @@ fn store_lane0_logsumexp<EA: Float>(
     r: usize,
     value: EA,
 ) {
-    let at = slot_row_offset(logsumexp, slot_box, r);
+    let at = slot_row_offset(
+        slot_box,
+        r,
+        logsumexp.stride(0),
+        logsumexp.stride(1),
+        logsumexp.stride(2),
+        logsumexp.stride(3),
+    );
     if UNIT_POS_PLANE == 0 {
         logsumexp[at] = value;
     }
@@ -275,7 +289,14 @@ fn write_merged_row<EA: Float, E: Float, N: Size>(
     let elements = lines.div_ceil(units);
     let lane = UNIT_POS_PLANE as usize;
 
-    let row_start = slot_row_offset(out, slot_box, r);
+    let row_start = slot_row_offset(
+        slot_box,
+        r,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+    );
     let element_stride = out.stride(4);
 
     #[unroll]

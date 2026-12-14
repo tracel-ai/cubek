@@ -156,7 +156,7 @@ impl HostAttention {
 
     /// The logit with no value that query `query` takes in where a case has sinks.
     pub(crate) fn sink(query: usize) -> f32 {
-        crate::split_keys_merge::sink_logit(query, 0)
+        cubek_test_utils::HostAttention::sink_ramp([0, 0, query])
     }
 
     /// The output over `[B, KV, G, Q, DV]`, and the logsumexp over `[B, KV, G, Q]`, each query

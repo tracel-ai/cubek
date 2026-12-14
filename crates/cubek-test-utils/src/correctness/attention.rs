@@ -41,6 +41,12 @@ pub struct HostAttended {
 }
 
 impl HostAttention {
+    /// The sink logit of query `query` of head `head` in sequence `batch`: in `[-1, 1.5]`, a few
+    /// tenths either side of a test's scores, and different from row to row and head to head.
+    pub fn sink_ramp([batch, head, query]: [usize; 3]) -> f32 {
+        ((batch + 5 * head + 3 * query) % 11) as f32 / 4. - 1.
+    }
+
     /// The dot products of `query` with the keys `seen` names, each times the scale, in the order
     /// `seen` names them: key `j`'s coordinate `d` is `key(j, d)`.
     pub fn scores(
@@ -106,8 +112,17 @@ impl HostAttention {
 }
 
 impl HostAttended {
-    /// This attention with one more score `logit`, finite, whose value is zero: the softmax over
-    /// the keys' scores and it.
+    /// This attention with one more score, `logit`, whose value is zero.
+    ///
+    /// # Assumptions
+    ///
+    /// - `logit` is finite, in the units of the scaled scores.
+    /// - `logsumexp` is that of the scores `out` was weighed by, `-∞` where there were none.
+    ///
+    /// # Guarantees
+    ///
+    /// - The output and the logsumexp are those of the softmax over those scores and `logit`.
+    /// - Where there were no scores, the output stays zero and the logsumexp is `logit`.
     pub fn with_sink(mut self, logit: f64) -> Self {
         let max = self.logsumexp.max(logit);
         let logsumexp = max + ((self.logsumexp - max).exp() + (logit - max).exp()).ln();

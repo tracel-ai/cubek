@@ -454,12 +454,11 @@ impl AttentionTensors {
     /// The same attention, each query's softmax taking in one more logit that holds no value, its
     /// sink. `sinks` is `[b, h, q]`, or `[Σ q_b, h]` where the queries lie end to end, of the sum's
     /// element, in the units of the scaled scores, and is read where it lies: a dim it does not
-    /// vary along is at stride zero.
+    /// vary along is at stride zero. No backward pass takes the logit's own gradient.
     ///
     /// # Assumptions
     ///
-    /// - Every logit is finite.
-    /// - Every backward pass leaves the logit's own gradient to its caller.
+    /// Every logit is finite.
     ///
     /// # Guarantees
     ///
