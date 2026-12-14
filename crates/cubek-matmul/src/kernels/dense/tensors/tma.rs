@@ -5,12 +5,14 @@ use super::bind;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{MatmulLanding, MatmulOutput};
 use core::marker::PhantomData;
-use cubecl::prelude::{TensorBinding, TensorMapArg, TensorMapSwizzle};
+use cubecl::prelude::{TensorMapArg, TensorMapSwizzle};
 use cubecl::tile::launch::{Decline, TmaBox, TmaCoordinates, TmaTerm};
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides};
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperand, MatmulOperands, MatmulStage};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
+};
 use cubek_std::MatrixLayout;
 use cubek_std::launch::tma::{swizzle_span_bytes, tma_meta_tiled, tma_operand, tma_store_operand};
 use cubek_std::layout::stored::{BlockScales, Operand};
@@ -71,11 +73,11 @@ pub fn tma_output<Out: MatmulOutput>(
     let Some(out) = tensors.out.addressed() else {
         return Breakable::broken(TMA_STORES_INTO_A_BUFFER);
     };
-    let Some(matrix) = out.as_one_matrix().filter(|matrix| !matrix.is_tiled()) else {
+    let Some(matrix) = untiled_output_matrix(tensors, out) else {
         return Breakable::broken(TMA_OUTPUT_IS_ONE_UNTILED_MATRIX);
     };
     let (map, transposed) = tma_store_operand(
-        tma_row_major_binding(&matrix),
+        matrix.binding().clone(),
         1,
         MatrixLayout::RowMajor,
         (stage.extent(dimensions.m), stage.extent(dimensions.n)),
@@ -125,13 +127,32 @@ pub fn tma_operands<Out: MatmulLanding>(
     Ok((lhs, rhs))
 }
 
+/// Views `tensor` as a single untiled 2D matrix, collapsing any leading unit dims.
+fn untiled_matrix(tensor: &PlainTensor) -> Option<PlainTensor> {
+    tensor.as_one_matrix().filter(|matrix| !matrix.is_tiled())
+}
+
+/// Views `out` as one untiled 2D matrix, merging leading dims when `tensors` reads rows whole.
+fn untiled_output_matrix<Out: MatmulOutput>(
+    tensors: &MatmulTensors<Out>,
+    out: &PlainTensor,
+) -> Option<PlainTensor> {
+    if out.is_tiled() {
+        return None;
+    }
+    match (tensors.rows_kind, tensors.table.is_none()) {
+        (MatmulRowsKind::Whole, true) => Some(out.as_rows(rows(tensors), tensors.problem().n)),
+        _ => untiled_matrix(out),
+    }
+}
+
 fn tma_operand_binding(
     tensor: &PlainTensor,
     dims: [(Dimension, usize); 2],
     order: BindingOrder,
     landed: TmaLanding,
 ) -> Result<TileTensorLaunch, Decline> {
-    let Some(matrix) = tensor.as_one_matrix().filter(|matrix| !matrix.is_tiled()) else {
+    let Some(matrix) = untiled_matrix(tensor) else {
         return Breakable::broken(TMA_OPERAND_IS_ONE_UNTILED_MATRIX);
     };
     match order {
@@ -140,13 +161,18 @@ fn tma_operand_binding(
     }
 }
 
+/// Binds `matrix` in buffer order by transposing its two dims and swapping `first` and `second`.
+///
+/// # Assumptions
+///
+/// - `matrix` is an untiled rank-2 matrix.
 fn tma_matrix_in_buffer_order(
     matrix: &PlainTensor,
     [first, second]: [(Dimension, usize); 2],
     landed: TmaLanding,
 ) -> Result<TileTensorLaunch, Decline> {
     let (shape, strides) = (matrix.shape(), &matrix.binding().strides);
-    let col_major = strides[0] == 1 && (shape[1] <= 1 || strides[1] >= shape[0]);
+    let col_major = shape[0] > 1 && strides[0] == 1 && (shape[1] <= 1 || strides[1] >= shape[0]);
     if !col_major {
         return Breakable::broken(TMA_IN_BUFFER_ORDER_IS_COL_MAJOR);
     }
@@ -295,14 +321,6 @@ pub fn tma_float_lhs<Out: MatmulLanding>(
     )
 }
 
-fn tma_row_major_binding(matrix: &PlainTensor) -> TensorBinding {
-    let binding = matrix.binding();
-    match binding.shape.as_slice() {
-        [1, cols] => matrix.bound_as(Metadata::new([1, *cols], [*cols, 1])),
-        _ => binding.clone(),
-    }
-}
-
 fn tma_matrix(
     tensor: &PlainTensor,
     [(rows, row_count), (columns, column_count)]: [(Dimension, usize); 2],
@@ -310,7 +328,7 @@ fn tma_matrix(
 ) -> TileTensorLaunch {
     let matrices = 1;
     let (map, transposed) = tma_operand(
-        tma_row_major_binding(tensor),
+        tensor.binding().clone(),
         matrices,
         MatrixLayout::RowMajor,
         (landing.stage.extent(rows), landing.stage.extent(columns)),
@@ -327,25 +345,4 @@ fn tma_matrix(
             transposed,
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tma_row_major_binding;
-    use crate::kernels::tensor::PlainTensor;
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::std::tensor::TensorHandle;
-    use cubek_test_utils::client;
-
-    #[test]
-    fn single_row_binding_normalizes_outer_stride_to_row_width() {
-        let f32 = ElemType::Float(FloatKind::F32);
-        let column = PlainTensor::from_handle(TensorHandle::zeros(&client(), vec![64, 1], f32));
-        let single_row = column.transposed();
-        assert_eq!(&single_row.binding().strides[..], &[1, 1]);
-
-        let binding = tma_row_major_binding(&single_row);
-        assert_eq!(binding.shape.as_slice(), &[1, 64]);
-        assert_eq!(&binding.strides[..], &[64, 1]);
-    }
 }

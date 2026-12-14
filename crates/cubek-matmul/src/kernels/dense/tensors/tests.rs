@@ -621,25 +621,65 @@ fn tma_operands_in_buffer_order_accepts_unit_batch_rank_3_col_lhs() {
 }
 
 #[test]
-fn tma_operands_and_output_collapse_unit_batch_broadcast_stride() {
+fn tma_operands_collapse_unit_batch_broadcast_stride() {
+    let (m, k, n) = (32, 64, 32);
+    let lhs = zeros(&[m, k], F32).viewed(Metadata::new(vec![1, m, k], vec![0, k, 1]));
+    let declined = declined_tma_operands(
+        lhs,
+        zeros(&[1, k, n], F32),
+        zeros(&[1, m, n], F32),
+        (BindingOrder::Stated, BindingOrder::Stated),
+    );
+    assert_eq!(declined, None);
+}
+
+#[test]
+fn tma_output_collapses_unit_batch_dim() {
     let (m, k, n) = (32, 64, 32);
     let tensors = tiled_tensors(
-        zeros(&[m, k], F32).broadcast_to_rank(3),
+        zeros(&[1, m, k], F32),
         zeros(&[1, k, n], F32),
         zeros(&[m, n], F32).broadcast_to_rank(3),
     );
-    let stage = tma_stage();
-    assert_eq!(
-        tensors
-            .tma_operands(
-                &stage,
-                &StageStorage::STRIDED,
-                MatmulOperands::all(BindingOrder::Stated),
-            )
-            .err(),
-        None
+    assert_eq!(tensors.tma_output(&tma_stage()).err(), None);
+}
+
+#[test]
+fn tma_output_declines_broken_for_batched_output() {
+    let (b, m, k, n) = (2, 32, 64, 32);
+    let tensors = tiled_tensors(
+        zeros(&[b, m, k], F32),
+        zeros(&[b, k, n], F32),
+        zeros(&[b, m, n], F32),
     );
-    assert_eq!(tensors.tma_output(&stage).err(), None);
+    assert!(matches!(
+        tensors.tma_output(&tma_stage()),
+        Err(Decline::Broken { .. })
+    ));
+}
+
+#[test]
+fn tma_output_merges_multi_batch_packed_output_rows() {
+    let (b, m, k, n) = (2, 16, 128, 64);
+    let scheme = nvfp4_scheme();
+    let rhs = StoredTensor::new(
+        zeros(&[n, k / scheme.num_quants()], U32),
+        zeros(&[n, k / 16 / 4], U32),
+        Some(zeros(&[1, 1], U32)),
+        scheme,
+        K,
+        None,
+        [(N, n), (K, k)],
+    );
+    let tensors = MatmulTensors::writing_into(
+        &client(),
+        StoredTensor::plain(zeros(&[b, m, k], F32)),
+        rhs,
+        zeros(&[b, m, n], F32),
+        MatmulRowsKind::Whole,
+    )
+    .expect("batched packed matmul admits");
+    assert_eq!(tensors.tma_output(&tma_stage()).err(), None);
 }
 
 #[test]
@@ -663,6 +703,19 @@ fn tma_operands_declines_broken_for_row_major_in_buffer_order() {
         zeros(&[1, k, n], F32),
         zeros(&[1, m, n], F32),
         (BindingOrder::Stated, BindingOrder::InBufferOrder),
+    );
+    assert!(matches!(declined, Some(Decline::Broken { .. })));
+}
+
+#[test]
+fn tma_operands_declines_broken_for_single_row_in_buffer_order() {
+    let (m, k, n) = (1, 64, 32);
+    let lhs = zeros(&[m, k], F32).viewed(Metadata::new(vec![1, m, k], vec![k, 1, 1]));
+    let declined = declined_tma_operands(
+        lhs,
+        zeros(&[1, k, n], F32),
+        zeros(&[1, m, n], F32),
+        (BindingOrder::InBufferOrder, BindingOrder::Stated),
     );
     assert!(matches!(declined, Some(Decline::Broken { .. })));
 }

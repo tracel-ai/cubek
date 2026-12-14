@@ -9,7 +9,7 @@ use cubecl::zspace::{Shape, Strides, Tiling, shape, strides};
 
 use cubecl::tile::launch::TmaLanding;
 
-use crate::MatrixLayout;
+use crate::{MatrixLayout, TMA_ALIGNMENT_BYTES};
 
 /// Defines the non-contiguous stride alignment in terms of powers of two
 pub fn stride_align_bits(strides: &[usize], layout: &MatrixLayout, dtype: &ElemType) -> u32 {
@@ -118,6 +118,7 @@ pub fn tma_operand_typed(
         strides![binding.strides[0], binding.strides[1]]
     };
     let transposed = transpose_inner_for_tma(&mut shape, &mut strides, layout);
+    align_single_row_stride(&shape, &mut strides, elem_ty);
     // Re-insert the batch stride after the (possible) swap so it stays outermost.
     if strides.len() == 2 {
         let stride = strides[0];
@@ -136,6 +137,20 @@ pub fn tma_operand_typed(
         _kind: PhantomData,
     };
     (arg, transposed)
+}
+
+/// Rounds the unreachable outer stride of a single-row TMA descriptor up to 16-byte alignment.
+///
+/// # Assumptions
+///
+/// - `shape` has rank 3 (`[batches, rows, cols]`) and `strides` has length 2 or 3.
+fn align_single_row_stride(shape: &Shape, strides: &mut Strides, elem_ty: ElemType) {
+    if shape[1] != 1 {
+        return;
+    }
+    let align = TMA_ALIGNMENT_BYTES.div_ceil(elem_ty.size().max(1)).max(1);
+    let index = strides.len() - 2;
+    strides[index] = strides[index].max(shape[2]).max(1).next_multiple_of(align);
 }
 
 /// A storage-tiled operand's tensor map, its box `box_shape` landing as `landing` says.
@@ -567,5 +582,41 @@ mod tests {
             f32::elem_type_native(),
             TensorMapSwizzle::None,
         );
+    }
+
+    #[test]
+    fn single_row_descriptor_rounds_outer_stride_to_16_byte_alignment() {
+        let mut binding = tiled();
+        binding.shape = shape![1, 17];
+        binding.strides = strides![1, 1];
+        binding.tiling = Tiling::UNTILED;
+        let (arg, _) = tma_operand_typed(
+            binding,
+            1,
+            MatrixLayout::RowMajor,
+            (1, 16),
+            f32::elem_type_native(),
+            TensorMapSwizzle::None,
+        );
+        assert_eq!(&arg.metadata.metadata.shape()[..], &[1, 1, 17]);
+        assert_eq!(&arg.metadata.metadata.strides()[..], &[20, 20, 1]);
+    }
+
+    #[test]
+    fn single_row_descriptor_keeps_already_aligned_pitched_stride() {
+        let mut binding = tiled();
+        binding.shape = shape![1, 17];
+        binding.strides = strides![32, 1];
+        binding.tiling = Tiling::UNTILED;
+        let (arg, _) = tma_operand_typed(
+            binding,
+            1,
+            MatrixLayout::RowMajor,
+            (1, 16),
+            f32::elem_type_native(),
+            TensorMapSwizzle::None,
+        );
+        assert_eq!(&arg.metadata.metadata.shape()[..], &[1, 1, 17]);
+        assert_eq!(&arg.metadata.metadata.strides()[..], &[32, 32, 1]);
     }
 }
