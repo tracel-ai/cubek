@@ -547,7 +547,8 @@ impl Operand {
     ///
     /// # Errors
     ///
-    /// Units that do not distribute the scales' words evenly.
+    /// Units that do not distribute the scales' words evenly, or that leave a unit a run of an
+    /// ungrouped dimension that is not whole reads.
     pub fn spread_across(
         &self,
         dimension: Dimension,
@@ -561,6 +562,15 @@ impl Operand {
                 true => extent / units,
                 false => extent,
             };
+            // A unit walks its run a read at a time, so a run of no whole reads walks none of it:
+            // one scale over the whole of a `K` of 32 hands a plane of 32 units a value each,
+            // against a by-block read of 32.
+            if !per_unit.is_multiple_of(read) {
+                return Err(Decline::Unserved {
+                    why: "a unit's run of the dimension is not whole reads: the units cut it \
+                          finer than one read brings",
+                });
+            }
             return Ok(Spread {
                 leaf: vec![(inside, read)],
                 units: match extent.is_multiple_of(units) {
