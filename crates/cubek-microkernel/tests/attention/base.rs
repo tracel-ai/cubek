@@ -24,7 +24,7 @@ pub(crate) const DIMS: [usize; 2] = [64, 64];
 /// The visibilities that hide keys from a query: causal with the queries the first positions and
 /// the last, sliding windows placed first and last (both narrower and wider than a step), and the
 /// most recent keys. Non-power-of-two widths place window boundaries inside steps.
-pub(crate) const HIDING: [AttentionVisibility; 6] = [
+pub const HIDING: [AttentionVisibility; 6] = [
     AttentionVisibility::Causal {
         queries: QueryPlacement::First,
     },

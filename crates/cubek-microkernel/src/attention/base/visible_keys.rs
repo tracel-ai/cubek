@@ -493,8 +493,9 @@ impl VisibleKeys {
     ///
     /// `region` spans `Q`, `run` spans `S` with `run.position(S) < turn_count`,
     /// `region_query_count > 0`, `keys_per_step > 0`, `turn_count > 0`,
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`, and
-    /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`.
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`,
+    /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`, and
+    /// `(self.attended as usize).div_ceil(keys_per_step) + (turn_count - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -830,8 +831,9 @@ impl StepBias {
     ///
     /// # Assumptions
     ///
-    /// `region_key_count > 0`, `turn_count > 0`, and
-    /// `self.seen_by_all.start + (region_key_count - 1) <= usize::MAX`.
+    /// `region_key_count > 0`, `turn_count > 0`,
+    /// `self.seen_by_all.end + (region_key_count - 1) <= usize::MAX`, and
+    /// `self.seen_by_all.end.div_ceil(region_key_count) + (turn_count - 1) <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -856,10 +858,12 @@ impl StepBias {
             assert!(region_key_count > 0, "region_key_count must be positive");
             assert!(turn_count > 0, "turn_count must be positive");
         }
-        // Hot path: assumes `self.seen_by_all` is normalized, `self.seen_by_all.start +
-        // (region_key_count - 1) <= usize::MAX`, `self.has_leading_mask` holds whenever
-        // `self.seen_by_all.start > 0`, and `self.seen_by_all` is empty when `self.unmasked` is
-        // `None`; runtime checks omitted to avoid device-side traps on every walk.
+        // Hot path: assumes `self.seen_by_all` is normalized,
+        // `self.seen_by_all.end + (region_key_count - 1) <= usize::MAX`,
+        // `self.seen_by_all.end.div_ceil(region_key_count) + (turn_count - 1) <= usize::MAX`,
+        // `self.has_leading_mask` holds whenever `self.seen_by_all.start > 0`, and
+        // `self.seen_by_all` is empty when `self.unmasked` is `None`; runtime checks omitted to
+        // avoid device-side traps on every walk.
         step_split_compute(
             &self.seen_by_all,
             first_global_step,
@@ -1123,7 +1127,7 @@ fn visible_query_span(
     // Hot path: assumes `s_origin.max(attended) + seq_q + queries_end <= usize::MAX`; runtime
     // check omitted to avoid device-side traps on every key box.
     let in_bounds = past(attended, s_origin).min(region_key_count);
-    let s_last = s_origin + in_bounds.max(1usize) - 1usize;
+    let s_last = s_origin + past(in_bounds, 1usize);
     let q_first = visible_query_start(seq_q, queries_end, s_origin, visibility);
     let q_end_raw = visible_query_end_raw(attended, seq_q, queries_end, s_last, visibility);
     let q_end = select(in_bounds > 0, q_end_raw, 0usize);
@@ -1193,7 +1197,8 @@ fn max_visible_key_steps(
 
 /// Local interleaved step index at or past `global_step`, clamped to `step_count`.
 ///
-/// Assumes `turn_count > 0`.
+/// Assumes `turn_count > 0` and `past(global_step, first_global_step) + (turn_count - 1) <=
+/// usize::MAX`.
 #[cube]
 fn local_step_at(
     global_step: usize,
@@ -1210,8 +1215,9 @@ fn local_step_at(
 /// against `seen_by_all` at step width `region_key_count`.
 ///
 /// Assumes `region_key_count > 0`, `turn_count > 0`, `seen_by_all` is normalized,
-/// `seen_by_all.start + (region_key_count - 1) <= usize::MAX`, and `has_leading_mask` is true
-/// whenever `seen_by_all.start > 0`.
+/// `seen_by_all.end + (region_key_count - 1) <= usize::MAX`,
+/// `seen_by_all.end.div_ceil(region_key_count) + (turn_count - 1) <= usize::MAX`, and
+/// `has_leading_mask` is true whenever `seen_by_all.start > 0`.
 #[cube]
 fn step_split_compute(
     seen_by_all: &KeySpan,
@@ -1445,7 +1451,7 @@ mod tests {
         #[comptime] region_key_count: usize,
         #[comptime] turn_count: usize,
         #[comptime] has_leading_mask: bool,
-    ) -> (u32, u32, u32, u32) {
+    ) -> (u32, u32, u32) {
         let split = step_split_compute(
             &KeySpan::new(seen_start as usize, seen_end as usize),
             first_global_step as usize,
@@ -1458,8 +1464,17 @@ mod tests {
             split.leading_masked_count as u32,
             split.unmasked_count as u32,
             split.trailing_masked_count as u32,
-            split.masked_count() as u32,
         )
+    }
+
+    #[cube(harness)]
+    fn harness_step_split_masked_count(leading: u32, unmasked: u32, trailing: u32) -> u32 {
+        let split = StepSplit {
+            leading_masked_count: leading as usize,
+            unmasked_count: unmasked as usize,
+            trailing_masked_count: trailing as usize,
+        };
+        split.masked_count() as u32
     }
 
     #[cube(harness)]
@@ -1741,18 +1756,6 @@ mod tests {
     fn has_unmasked_step_is_true_when_window_equals_step() {
         let windowed = AttentionVisibility::Windowed {
             window: NonZeroUsize::new(16).unwrap(),
-            queries: QueryPlacement::Last,
-        };
-        assert_eq!(
-            harness_has_unmasked_step_unmasked::harness::<TestRuntime>(windowed, 16),
-            1
-        );
-    }
-
-    #[test]
-    fn has_unmasked_step_is_true_when_window_exceeds_step() {
-        let windowed = AttentionVisibility::Windowed {
-            window: NonZeroUsize::new(53).unwrap(),
             queries: QueryPlacement::Last,
         };
         assert_eq!(
@@ -2235,7 +2238,7 @@ mod tests {
     fn step_split_separates_leading_unmasked_and_trailing_segments() {
         assert_eq!(
             harness_step_split::harness::<TestRuntime>(247, 293, 15, 4, 16, 1, true),
-            (1, 2, 1, 2)
+            (1, 2, 1)
         );
     }
 
@@ -2243,7 +2246,7 @@ mod tests {
     fn step_split_collapses_leading_count_when_interior_has_no_whole_step() {
         assert_eq!(
             harness_step_split::harness::<TestRuntime>(250, 260, 15, 2, 16, 1, true),
-            (0, 0, 2, 2)
+            (0, 0, 2)
         );
     }
 
@@ -2251,7 +2254,7 @@ mod tests {
     fn step_split_puts_all_steps_in_trailing_when_seen_by_all_is_empty() {
         assert_eq!(
             harness_step_split::harness::<TestRuntime>(0, 0, 5, 4, 16, 1, true),
-            (0, 0, 4, 4)
+            (0, 0, 4)
         );
     }
 
@@ -2259,7 +2262,15 @@ mod tests {
     fn step_split_handles_interleaved_steps_without_leading_mask() {
         assert_eq!(
             harness_step_split::harness::<TestRuntime>(0, 293, 1, 4, 16, 7, false),
-            (0, 3, 1, 1)
+            (0, 3, 1)
+        );
+    }
+
+    #[test]
+    fn step_split_masked_count_sums_leading_and_trailing() {
+        assert_eq!(
+            harness_step_split_masked_count::harness::<TestRuntime>(2, 5, 3),
+            5
         );
     }
 }

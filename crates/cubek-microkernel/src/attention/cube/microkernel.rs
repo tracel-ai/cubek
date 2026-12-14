@@ -376,8 +376,8 @@ pub fn cube_unstaged_attention_partial_microkernel<
 ///
 /// # Panics
 ///
-/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`] or `out`
-/// does not span a static [`DV`] dimension.
+/// Panics at expansion time when `microkernel.plane` is [`CubeAttentionPlane::Shuffle`], `out`
+/// does not span a static [`DV`] dimension, or `splits == 0` when `bias.unmasked` is `Some`.
 #[cube]
 pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     partitioning: &Partitioning,
@@ -819,19 +819,17 @@ fn is_region_unmasked(
     }
 }
 
-/// In-page step range covering keys of `page` visible to at least one in-bounds query.
+/// In-page step range covering keys of `page` inside `visible_keys`.
 ///
-/// Assumes `page` spans `[Q, S]`, `rows > 0`, and `keys > 0`.
+/// Assumes `page` spans `S`, `keys > 0`, and `page_len + (keys - 1) <= usize::MAX`.
 #[cube]
 fn page_visible_steps(
-    visible: &VisibleKeys,
+    visible_keys: &KeySpan,
     page: &Region,
     page_len: usize,
-    #[comptime] rows: usize,
     #[comptime] keys: usize,
 ) -> StepRange {
-    visible
-        .visible_keys(page, rows)
+    visible_keys
         .relative_to(page.origin(S), page_len)
         .steps_of_position_count(keys)
 }
@@ -1023,6 +1021,7 @@ impl CubeAttentionMicrokernel {
         #[comptime] keys: usize,
         #[comptime] page_keys: usize,
     ) {
+        let visible_keys = visible.visible_keys(&walk.region(0), rows);
         for p in 0..walk.total() {
             let page = walk.region(p);
             let (page_keys_tile, page_values) = (key.at(&page), value.at(&page));
@@ -1032,8 +1031,8 @@ impl CubeAttentionMicrokernel {
                 &page_keys_tile,
                 &page_values,
                 visible,
+                &visible_keys,
                 seen_by_all,
-                rows,
                 keys,
                 page_keys,
             );
@@ -1049,8 +1048,8 @@ impl CubeAttentionMicrokernel {
         page_keys: &K,
         page_values: &L,
         visible: &VisibleKeys,
+        visible_keys: &KeySpan,
         seen_by_all: &KeySpan,
-        #[comptime] rows: usize,
         #[comptime] keys: usize,
         #[comptime] page_key_count: usize,
     ) {
@@ -1077,7 +1076,7 @@ impl CubeAttentionMicrokernel {
                 page_keys,
                 page_values,
                 visible,
-                page_visible_steps(visible, page, page_len, rows, keys),
+                page_visible_steps(visible_keys, page, page_len, keys),
                 true,
             );
         }
