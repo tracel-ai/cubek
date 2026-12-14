@@ -5,6 +5,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_convolution::kernels::tiled::{ConvDecline, ConvRoutineKind, ConvTensors};
 use cubek_convolution::{ConvolutionInputs, EndPadding, SpatialWindow};
+use cubek_std::routine::ROUTINE_LISTS_NO_SETTING;
 use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{HostData, HostDataType};
 
@@ -121,7 +122,13 @@ fn check(
     let tensors = ConvTensors::of(&client, operands, &WINDOW, elems)
         .expect("a causal window states an output of the input's extent");
     if let Err(declined) = routine.launch_on(&Hardware::from_client(&client), tensors) {
-        assert_eq!(declined, Decline::from(ConvDecline::InstructionUnoffered));
+        let unoffered = [
+            Decline::from(ConvDecline::InstructionUnoffered),
+            Decline::Unserved {
+                why: ROUTINE_LISTS_NO_SETTING,
+            },
+        ];
+        assert!(unoffered.contains(&declined), "{declined:?}");
         return;
     }
     let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
