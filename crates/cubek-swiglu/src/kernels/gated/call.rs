@@ -165,7 +165,11 @@ impl GatedProductCall {
     ///
     /// As [`sink`](Self::sink), before anything else; [`GATED_CALL_MISSTATED`] where the call's
     /// output element is incompatible with its output; [`GATED_AMAX_MISSTATED`] where `amax` is
-    /// invalid; as [`MatmulTensors::for_region`] or [`MatmulTensors::for_region_unbound`].
+    /// invalid; for a quantized output, as
+    /// [`Nvfp4LayoutSpec::validate`](crate::kernels::Nvfp4LayoutSpec::validate) and
+    /// [`GatedQuantizedOutput::validate_handles`], and [`GATED_HALF_MISSHAPEN`] where its layout's
+    /// shape is not the product's; as [`MatmulTensors::for_region`] or
+    /// [`MatmulTensors::for_region_unbound`].
     pub fn tensors(&self) -> Result<MatmulTensors<MatmulRegionOutput>, Decline> {
         self.sink()?;
         self.served_tensors()

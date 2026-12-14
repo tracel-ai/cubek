@@ -117,8 +117,7 @@ impl CubeStagedGatedProductRoutine {
     /// state the problem the blueprint was prepared on: no sink (`call.sink()` declines, with
     /// [`GATED_SCHEME_UNSERVED`](crate::kernels::GATED_SCHEME_UNSERVED) as its cause) or another
     /// than the blueprint's (`call.sink() != blueprint.mode`), invalid `amax`
-    /// ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), NVFP4 buffers or bound
-    /// element misstated
+    /// ([`GATED_AMAX_MISSTATED`](crate::kernels::GATED_AMAX_MISSTATED)), NVFP4 buffers misstated
     /// ([`GATED_NVFP4_BUFFER_MISSTATED`](crate::kernels::GATED_NVFP4_BUFFER_MISSTATED)), weight
     /// not laid in pairs, output shape mismatch
     /// ([`GATED_HALF_MISSHAPEN`](cubek_matmul::kernels::GATED_HALF_MISSHAPEN)); where the
