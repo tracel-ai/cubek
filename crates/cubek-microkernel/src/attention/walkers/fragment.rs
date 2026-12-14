@@ -282,7 +282,6 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
 /// - `row` is within the plane's drained rows, `slot` is in bounds of `slot_out`, `slot_max`,
 ///   and `slot_sum`, and `out` holds `value` elements per row.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn copy_partial_row<EA: Float>(
     out: &Tile,
     max: &Tile,

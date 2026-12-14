@@ -21,7 +21,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// - `cube_slot < splits`, and `slot_out`, `slot_max`, and `slot_sum` are sized for
 ///   `[B, KV, G, Q, splits, DV]` and `[B, KV, G, Q, splits]`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn store_fragment_plane_partials<EA: Float, EV: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     run: &Walk,
@@ -41,7 +40,7 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float>(
     let first = run.region(0);
     let slot_box = plane_slot_box::<EA>(slot_max, &first, queries * layout.planes_along_queries);
 
-    let row_groups = comptime!(layout.row_groups());
+    let row_groups = layout.row_groups();
     let out_scratch = planes.sum_at(&first.walk().region(0)).smem_box();
     let max_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
     let sum_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
@@ -69,7 +68,6 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float>(
 /// `merge` does. Returns the box as the slots hold it, `run`'s first step's. The slots lie as
 /// [`SlotBox`] states.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn store_shuffle_plane_partials<EA: Float, N: Size>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     run: &Walk,
@@ -177,7 +175,6 @@ pub fn row_group(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
 /// - `cube_slot < splits`, and `slot_out`, `slot_max`, and `slot_sum` are sized for
 ///   `[B, KV, G, Q, splits, DV]` and `[B, KV, G, Q, splits]`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_fragment_plane_turn<EA: Float, EV: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     plane: &Region,
@@ -207,7 +204,6 @@ fn store_fragment_plane_turn<EA: Float, EV: Float>(
 ///   `cube_slot < splits` with slot tensors sized for `[B, KV, G, Q, splits, DV]` and
 ///   `[B, KV, G, Q, splits]`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn drain_fragment_plane_partial<EA: Float, EV: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     plane: &Region,
@@ -241,7 +237,7 @@ fn drain_fragment_plane_partial<EA: Float, EV: Float>(
 /// - Called uniformly by every unit in the cube outside any plane loop.
 #[cube]
 fn sync_partial_window(#[comptime] layout: CubePlaneLayout) {
-    if comptime!(layout.row_groups() > 1) {
+    if layout.row_groups() > 1 {
         sync_cube();
     }
 }
@@ -249,7 +245,6 @@ fn sync_partial_window(#[comptime] layout: CubePlaneLayout) {
 /// [`store_shuffle_plane_partials`] where one plane holds a group of rows: each plane leaves its
 /// own rows in the cube's slot.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_plane_rows<EA: Float, N: Size>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     run: &Walk,
@@ -278,7 +273,6 @@ fn store_plane_rows<EA: Float, N: Size>(
 /// [`store_shuffle_plane_partials`] where planes split the same rows' keys: they meet in shared
 /// slots, and each merges its share of them into the cube's slot.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn merge_plane_rows<EA: Float, N: Size>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     run: &Walk,

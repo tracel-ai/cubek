@@ -146,7 +146,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.plane.seq_q()),
+        microkernel.plane.seq_q(),
         splits,
     )
 }
@@ -360,7 +360,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.plane.seq_q()),
+        microkernel.plane.seq_q(),
         splits,
     );
 
