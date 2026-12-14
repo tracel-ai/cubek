@@ -1,5 +1,5 @@
 //! The hypercube split-keys merge on its work item: the slots `splits` workers left for every query
-//! of one head, the queries in boxes of `merge.seq_q`, every box counted in by `merge.cubes` cubes,
+//! of one head, the queries in boxes of the merge's queries, every box counted in by `cubes` cubes,
 //! the last of which merges it across its planes. Each cube first stores its own share of the slots, the
 //! splits it would have walked, so a box's slots are whole only once its last cube has arrived.
 
@@ -7,15 +7,14 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::split_keys_merge::SlotBox;
-use cubek_microkernel::split_keys_merge::hypercube::{
-    HypercubeMergeShape, hypercube_split_keys_merge_microkernel,
-};
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
-/// A hypercube merge ready to launch over `queries` queries of one head, its slots laid out as
-/// `merge.slots` says.
+/// A hypercube merge ready to launch over `queries` queries of one head, each box of them counted
+/// in by `cubes` cubes of `planes` planes.
 #[derive(Debug, Clone, Copy)]
 pub struct HypercubeMergeLaunch {
-    pub merge: HypercubeMergeShape,
+    pub merge: HypercubeSplitKeysMergeMicrokernel,
+    pub cubes: usize,
     pub queries: usize,
     pub planes: usize,
 }
@@ -38,9 +37,9 @@ pub struct HypercubeMergeTensors {
 }
 
 impl HypercubeMergeLaunch {
-    /// The boxes of queries, the last one short where `merge.seq_q` does not divide them.
+    /// The boxes of queries, the last one short where the merge's queries do not divide them.
     pub fn boxes(&self) -> usize {
-        self.queries.div_ceil(self.merge.seq_q)
+        self.queries.div_ceil(self.merge.plane().queries())
     }
 
     /// Cube `cube` of every box, alone: it stores its share of its box's slots and counts itself
@@ -64,7 +63,7 @@ impl HypercubeMergeLaunch {
             hypercube_merge_kernel::launch_unchecked(
                 client,
                 CubeCount::new_3d(1, self.boxes() as u32, 1),
-                CubeDim::new_2d(self.merge.slots.units as u32, self.planes as u32),
+                CubeDim::new_2d(self.merge.plane().units() as u32, self.planes as u32),
                 1,
                 arg(&tensors.out),
                 Some(arg(&tensors.logsumexp)).into(),
@@ -76,6 +75,7 @@ impl HypercubeMergeLaunch {
                 arg(&tensors.slot_sum),
                 arrivals.clone().into_arg().into_buffer_arg(),
                 cube as u32,
+                self.cubes as u32,
                 self.merge,
                 [sum, out_element],
             );
@@ -98,12 +98,15 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
     cube: u32,
-    #[comptime] merge: HypercubeMergeShape,
+    cubes: u32,
+    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
-    let (splits, val_dim) = (merge.slots.splits, merge.slots.val_dim);
-    let first_query = CUBE_POS_Y as usize * merge.seq_q;
-    let mut end = first_query + merge.seq_q;
+    let (splits, val_dim) = comptime!((merge.plane().splits(), merge.plane().val_dim()));
+    let box_queries = comptime!(merge.plane().queries());
+    let cubes = cubes as usize;
+    let first_query = CUBE_POS_Y as usize * box_queries;
+    let mut end = first_query + box_queries;
     if end > slot_max.shape(3) {
         end = slot_max.shape(3);
     }
@@ -120,19 +123,11 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
                 slot_out[slot * val_dim + d] = source_out[slot * val_dim + d];
                 d += CUBE_DIM as usize;
             }
-            split += merge.cubes;
+            split += cubes;
         }
     }
-    let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, merge.seq_q);
-    hypercube_split_keys_merge_microkernel::<EA, E, N>(
-        &slot_box,
-        slot_out,
-        slot_max,
-        slot_sum,
-        out,
-        logsumexp,
-        arrivals,
-        merge.cubes,
-        merge,
+    let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, box_queries);
+    merge.runtime().merge::<EA, E, N>(
+        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
     );
 }

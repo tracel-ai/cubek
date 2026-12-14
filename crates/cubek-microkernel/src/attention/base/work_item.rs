@@ -6,7 +6,7 @@ use crate::matmul::{
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, FragmentSource, Space};
 use cubek_std::microkernel::OperandSource;
-use cubek_std::microkernel::StagedOperand;
+use cubek_std::microkernel::{CubeStaging, GlobalStream, StagedOperand};
 
 /// A work item of this kind as its microkernels see it: the elements it reads and writes, the
 /// one it sums in, the query heads that share each key head, and the dims a row of the query and
@@ -171,17 +171,16 @@ impl AttentionWorkItem {
             && AttentionRead::all(f32) == AttentionRead { score: key, value }
             && query == f32)
             .then(|| AttentionRead::all(ElemType::Float(FloatKind::TF32)));
-        let pairs: Vec<_> = scores
+        scores
             .into_iter()
             .flatten()
-            .flat_map(|score| {
+            .flat_map(move |score| {
                 values
                     .into_iter()
                     .flatten()
                     .map(move |value| AttentionRead { score, value })
             })
-            .collect();
-        pairs.into_iter().chain(tf32)
+            .chain(tf32)
     }
 
     /// The keys and the values as a kernel reading them at `read` opens its sums on them, in the
@@ -282,6 +281,17 @@ impl AttentionWorkItem {
         ]
     }
 
+    /// What one cube writes of its partial of a box covering `cube_space`: every row of the value
+    /// dim, its max and its sum, in the sum's element.
+    pub fn partial_stream(&self, cube_space: &Space) -> GlobalStream {
+        let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
+        let size = self.sum.size();
+        GlobalStream {
+            bytes: rows * (self.val_dim as u64 + 2) * size as u64,
+            run_bytes: self.val_dim * size,
+        }
+    }
+
     /// The query as a cube stages it once for its walk: one batch and one head of keys, `queries`
     /// rows of each of `heads` of its heads, over the whole head dim, its lines along it.
     pub fn staged_query(&self, heads: usize, queries: usize) -> StagedOperand {
@@ -296,6 +306,21 @@ impl AttentionWorkItem {
             ]),
             D,
         )
+    }
+}
+
+impl AttentionWorkItem {
+    /// `staging` with one cube's partial of a box covering `cube_space` written to its slot
+    /// ([`partial_stream`](Self::partial_stream)); none where there is no staging.
+    pub(crate) fn with_partial_write(
+        &self,
+        staging: Option<CubeStaging>,
+        cube_space: &Space,
+    ) -> Option<CubeStaging> {
+        staging.map(|mut staging| {
+            staging.writes.push(self.partial_stream(cube_space));
+            staging
+        })
     }
 }
 

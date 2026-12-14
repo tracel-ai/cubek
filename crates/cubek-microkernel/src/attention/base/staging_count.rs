@@ -2,7 +2,7 @@ use crate::attention::{AttentionOperand, AttentionOperands, AttentionWorkItem, G
 use cubecl::tile::Space;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
-use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
+use cubek_std::microkernel::{CubeStaging, GlobalStream};
 
 /// How the cubes of a kernel of this kind walk the keys, as the component that places the
 /// stage's reads states it: the unit routine for its units' steps, the plane routine for its
@@ -36,16 +36,11 @@ impl AttentionStagingCount {
         held: false,
     };
 
-    /// Set `estimate`'s staging to what one cube walking the space `cube_space` this way moves
-    /// and computes for `item`: its rows' queries and outputs, and every key and value the buffers
+    /// What one cube walking the space `cube_space` this way moves and computes for `item`, the
+    /// staging of its estimate: its rows' queries and outputs, and every key and value the buffers
     /// hold, each as many times over as it has readers. The attended keys are the device's, so a
     /// cube is counted against the capacity; a box the problem's edge cuts short is counted whole.
-    pub fn count(
-        &self,
-        item: &AttentionWorkItem,
-        cube_space: &Space,
-        estimate: &mut KernelEstimate,
-    ) {
+    pub fn staging(&self, item: &AttentionWorkItem, cube_space: &Space) -> CubeStaging {
         let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
         let keys = cube_space.extent(S) as u64;
         let (head, value) = (item.head_dim as u64, item.val_dim as u64);
@@ -56,7 +51,7 @@ impl AttentionStagingCount {
                 run_bytes: self.runs.get(operand) * size,
             }
         };
-        estimate.staging = Some(CubeStaging {
+        CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
             operations: 2.0 * (rows * keys * (head + value)) as f64,
@@ -76,6 +71,6 @@ impl AttentionStagingCount {
             },
             engine: self.engine,
             fill: self.fill,
-        });
+        }
     }
 }

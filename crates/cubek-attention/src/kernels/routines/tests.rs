@@ -4,7 +4,7 @@
 use crate::kernels::test_support::{offering, qwen};
 use crate::kernels::*;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
+use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperands, Q, S};
 use cubek_std::microkernel::StageLayout;
 use cubek_std::routine::Routine;
@@ -85,7 +85,7 @@ fn the_cube_reaches_every_ring_and_layout() {
     let settings = CubeStagedAttentionRoutine::settings(&hw);
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT.microkernel;
     for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
-        let listed = CubeAttentionMicrokernelSettings { pipelining, ..lead };
+        let listed = CubeStagedAttentionMicrokernelSettings { pipelining, ..lead };
         assert!(
             settings.iter().any(|s| s.microkernel == listed),
             "{listed} is not listed"
@@ -96,7 +96,7 @@ fn the_cube_reaches_every_ring_and_layout() {
         StageLayout::Blocks,
         StageLayout::PaddedBlocks,
     ] {
-        let listed = CubeAttentionMicrokernelSettings { layout, ..lead };
+        let listed = CubeStagedAttentionMicrokernelSettings { layout, ..lead };
         assert!(
             settings.iter().any(|s| s.microkernel == listed),
             "{listed} is not listed"

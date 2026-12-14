@@ -11,5 +11,10 @@ pub mod cube;
 pub mod hypercube;
 pub mod plane;
 pub mod unit;
+mod walkers;
 
-pub use base::*;
+pub use base::{
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionRead,
+    AttentionReading, AttentionStagingCount, AttentionVisibility, AttentionWorkItem, B, CacheLines,
+    CacheOrder, D, DV, G, KV, Q, QueryPlacement, S, StepBias, VisibleKeys,
+};

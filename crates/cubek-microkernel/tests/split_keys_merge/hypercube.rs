@@ -2,13 +2,14 @@
 //! and the last to arrive merges the box's slots across its planes.
 
 use crate::launch::split_keys_merge::{HypercubeMergeLaunch, HypercubeMergeTensors};
+use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
-use cubek_microkernel::split_keys_merge::SlotShape;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
@@ -39,11 +40,7 @@ impl ScopeChecker for HypercubeMerge {
     type Case = HypercubeMergeCase;
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        if !self.hw.properties.features.device_memory_scope {
-            return Err(Decline::Unserved {
-                why: "the last arrival reads what other cubes stored within the launch",
-            });
-        }
+        HypercubeSplitKeysMergeMicrokernel::runs_on(&self.hw)?;
         let HypercubeMergeCase {
             out: out_element,
             queries,
@@ -53,16 +50,17 @@ impl ScopeChecker for HypercubeMerge {
             cubes,
             planes,
         } = *case;
+        let count = |count: usize| NonZeroUsize::new(count).expect("a case counts at least one");
         let launch = HypercubeMergeLaunch {
-            merge: HypercubeMergeShape {
-                slots: SlotShape {
-                    units: self.hw.dispatch_plane_size() as usize,
+            merge: HypercubeSplitKeysMergeMicrokernel::from_plane(
+                PlaneSplitKeysMergeMicrokernel::new(
+                    self.hw.dispatch_plane_size() as usize,
                     val_dim,
-                    splits,
-                },
-                cubes,
-                seq_q: box_queries,
-            },
+                    count(splits),
+                    count(box_queries),
+                ),
+            ),
+            cubes,
             queries,
             planes,
         };

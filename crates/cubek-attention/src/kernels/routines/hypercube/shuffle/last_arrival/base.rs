@@ -6,9 +6,9 @@ use crate::kernels::{
     HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
+use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_std::routine::Grid;
 use cubek_std::tensor::PlainTensor;
 
@@ -27,7 +27,7 @@ impl HypercubeShuffleMerge for HypercubeLastArrivalShuffle {
     const NAME: &'static str = "hypercube-last-arrival-shuffle-attention";
 }
 
-impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
     for HypercubeLastArrivalShuffleAttentionRoutine
 {
     /// Every cube leaving its partial in its slot and counting itself in at its box, the last of a
@@ -40,11 +40,11 @@ impl AttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         grid: Grid,
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
-        let shape = self.merge_shape(&tensors.problem(), &blueprint);
-        let slots = tensors.split_slots(shape.slots.splits);
-        let arrivals = tensors.box_arrivals(blueprint.microkernel.cube.seq_q());
+        let merge = self.cubes_merge(&tensors.problem(), &blueprint);
+        let slots = tensors.split_slots(merge.plane().splits());
+        let arrivals = tensors.box_arrivals(blueprint.microkernel.cube().seq_q());
         let (launch, cache) =
-            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, &slots);
+            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, merge, &slots);
         match cache {
             AttentionCacheBinding::Tiles { key, value } => {
                 arrive_over_tiles(tensors, launch, key, value, arrivals)
@@ -96,7 +96,7 @@ fn arrive_over_tiles(
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.merge,
             launch.visibility,
             launch.operand_elements,
         );
@@ -136,7 +136,7 @@ fn arrive_over_packed(
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.merge,
             launch.visibility,
             launch.kernel_elements,
         );

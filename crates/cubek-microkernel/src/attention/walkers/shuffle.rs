@@ -1,6 +1,8 @@
-use super::base::PlaneShuffleAttentionMicrokernel;
-use super::step_reads::{StepReads, StepReadsExpand, StepWalk};
+use crate::attention::plane::{
+    PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand, StepWalk,
+};
 use crate::attention::{D, G, Q, S, VisibleKeys};
+use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -60,7 +62,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let head_lines = comptime!(query.space().extent(D) / width);
         let value_lines = comptime!(val_dim / width);
         let rows = microkernel.seq_q();
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
         let per_value = value_lines.div_ceil(units_per_key);
 
@@ -106,7 +108,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     ///
     /// - `keys.per_tensor_scale()` was already passed as `key_scale` to
     ///   [`PlaneShuffleAttention::open`].
-    /// - When `!checked`, every key in `plane` is `< visible.attended`, in bounds of `keys` and
+    /// - When `!checked`, every key in `plane` is `< visible.attended()`, in bounds of `keys` and
     ///   `values`, and visible (`visible.sees(...) == true`) to every query row of the plane.
     ///
     /// # Guarantees
@@ -126,9 +128,9 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let microkernel = comptime!(self.microkernel);
         let (head_lines, value_lines) = comptime!((self.head_lines, self.value_lines));
         let rows = microkernel.seq_q();
-        let teams = microkernel.teams;
-        let in_flight = microkernel.settings.keys_in_flight.get();
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let teams = microkernel.teams();
+        let in_flight = microkernel.keys_in_flight();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
         let per_value = value_lines.div_ceil(units_per_key);
 
@@ -140,7 +142,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         let walk = StepWalk {
             team,
             lane,
-            attended: visible.attended,
+            attended: visible.attended(),
             teams,
             keys_in_flight: in_flight,
             units_per_key,
@@ -250,6 +252,24 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         }
     }
 
+    /// The teams merged, then each plane's rows of `region` written normalized into `out` in `E`
+    /// ([`store_normalized`](Self::store_normalized)), and each row's logsumexp into `logsumexp`
+    /// where the caller asks for it ([`store_logsumexp`](Self::store_logsumexp)).
+    pub fn store<E: Float>(
+        &mut self,
+        region: &Region,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+    ) {
+        self.store_normalized::<E>(region, out);
+
+        #[comptime]
+        match logsumexp {
+            ComptimeOption::Some(logsumexp) => self.store_logsumexp(region, logsumexp),
+            ComptimeOption::None => {}
+        }
+    }
+
     /// The plane's own rows left undivided in slots, the first `rows` of them: row `r`'s output,
     /// running max and running sum at slot `first_slot + r · row_stride` of `slot_out`,
     /// `slot_max` and `slot_sum`, once the teams are merged (`close`).
@@ -277,7 +297,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
         let head_lines = comptime!(self.head_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_head = head_lines.div_ceil(units_per_key);
 
         let lane = UNIT_POS_PLANE as usize % units_per_key;
@@ -305,8 +325,8 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn close(&mut self) {
         let microkernel = comptime!(self.microkernel);
         let rows = microkernel.seq_q();
-        if microkernel.teams > 1 {
-            let units_per_key = microkernel.settings.units_per_key.get();
+        if microkernel.teams() > 1 {
+            let units_per_key = microkernel.units_per_key();
             let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
             let teams = comptime!(UnitShare::Group {
                 unit_bits: (microkernel.units() - 1) & !(units_per_key - 1)
@@ -352,7 +372,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     /// The closed rows written as a partial, the first `rows` of them: row `r`'s running max and
     /// sum at `first_slot + r · row_stride` of `max` and `sum`, and its unnormalized output's line
     /// `l` at that slot times the lines of a value, plus `l`, of `out`
-    /// ([`SlotShape`](crate::split_keys_merge::SlotShape)). The first team's units write their
+    /// ([`SlotBox`](crate::split_keys_merge::SlotBox)). The first team's units write their
     /// lines, and the plane's first unit the state.
     fn write_partial(
         &self,
@@ -365,7 +385,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     ) {
         let microkernel = comptime!(self.microkernel);
         let value_lines = comptime!(self.value_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_value = value_lines.div_ceil(units_per_key);
 
         let unit = UNIT_POS_PLANE as usize;
@@ -398,7 +418,7 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     fn store_rows<E: Float>(&self, out: &mut Tile) {
         let microkernel = comptime!(self.microkernel);
         let value_lines = comptime!(self.value_lines);
-        let units_per_key = microkernel.settings.units_per_key.get();
+        let units_per_key = microkernel.units_per_key();
         let per_value = value_lines.div_ceil(units_per_key);
 
         let unit = UNIT_POS_PLANE as usize;
@@ -473,4 +493,207 @@ fn step_weight<EA: Float>(
         // Hot path: caller's `!checked` assumption guarantees `visible.sees(head, query, key)`.
         (score - after).exp2()
     }
+}
+
+/// Walk `steps` pages of `walk`, cutting each page's keys and values once.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    steps: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] rows: usize,
+    #[comptime] keys: usize,
+) {
+    for p in 0..steps.min(walk.total()) {
+        let page = walk.region(p);
+        let (page_keys, page_values) = (key.at(&page), value.at(&page));
+        step_page::<EA, N, K, L>(
+            planes,
+            &page,
+            &page_keys,
+            &page_values,
+            visible,
+            seen_by_all,
+            rows,
+            keys,
+        );
+    }
+}
+
+/// Walk all visible steps inside `page`, skipping per-key bounds and visibility checks when the
+/// entire page lies below `seen_by_all`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    page: &Region,
+    page_keys: &K,
+    page_values: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] rows: usize,
+    #[comptime] keys: usize,
+) {
+    let in_page = page.walk();
+    let page_len = in_page.total() * keys;
+
+    if page.origin(S) + page_len <= seen_by_all {
+        step_in_page::<EA, N, K, L>(
+            planes,
+            &in_page,
+            page_keys,
+            page_values,
+            visible,
+            in_page.total(),
+            false,
+        );
+    } else {
+        step_in_page::<EA, N, K, L>(
+            planes,
+            &in_page,
+            page_keys,
+            page_values,
+            visible,
+            visible.steps(page, rows, keys, 1usize).min(in_page.total()),
+            true,
+        );
+    }
+}
+
+/// Execute `count` steps of `in_page` with `checked` bounds/visibility handling.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    in_page: &Walk,
+    page_keys: &K,
+    page_values: &L,
+    visible: &VisibleKeys,
+    count: usize,
+    #[comptime] checked: bool,
+) {
+    for i in 0..count {
+        step_region::<EA, N, K, L>(
+            planes,
+            &in_page.region(i),
+            page_keys,
+            page_values,
+            visible,
+            checked,
+        );
+    }
+}
+
+/// `steps` of `walk` run by `planes`, each cut with the page table entry read during the step
+/// before it, so the table load overlaps that step's compute. Keys and values read one page
+/// table, so the key's entry serves both.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    steps: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    let count = steps.min(walk.total());
+    if count > 0 {
+        walk_reading_ahead_nonempty::<EA, N, K, L>(
+            planes,
+            walk,
+            count,
+            key,
+            value,
+            visible,
+            seen_by_all,
+            step_keys,
+        );
+    }
+}
+
+/// `walk_reading_ahead` for `count > 0`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    walk: &Walk,
+    count: usize,
+    key: &K,
+    value: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    let last = walk.total() - 1;
+    let mut entry = plane_page_entry::<N, K>(walk, key, 0);
+
+    for i in 0..count {
+        let next = plane_page_entry::<N, K>(walk, key, (i + 1).min(last));
+        let (keys, values) = (key.with_page_entry(&entry), value.with_page_entry(&entry));
+        let step = walk.region(i);
+        walk_step::<EA, N, K, L>(
+            planes,
+            &step,
+            &keys,
+            &values,
+            visible,
+            seen_by_all,
+            step_keys,
+        );
+        entry = next;
+    }
+}
+
+/// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie below
+/// `seen_by_all`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    step: &Region,
+    keys: &K,
+    values: &L,
+    visible: &VisibleKeys,
+    seen_by_all: usize,
+    #[comptime] step_keys: usize,
+) {
+    if step.origin(S) + step_keys <= seen_by_all {
+        step_region::<EA, N, K, L>(planes, step, keys, values, visible, false);
+    } else {
+        step_region::<EA, N, K, L>(planes, step, keys, values, visible, true);
+    }
+}
+
+/// Advance `planes` across every plane region of `step`.
+#[cube]
+fn step_region<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
+    planes: &mut PlaneShuffleAttention<EA, N>,
+    step: &Region,
+    keys: &K,
+    values: &L,
+    visible: &VisibleKeys,
+    #[comptime] checked: bool,
+) {
+    for plane in step {
+        planes.step::<K, L>(&plane, keys, values, visible, checked);
+    }
+}
+
+/// The entry `key` is cut with at step `index` of `walk`, for the plane this worker runs there.
+#[cube]
+fn plane_page_entry<N: Size, K: StepReads<N>>(walk: &Walk, key: &K, index: usize) -> PageEntry {
+    let mut entry = PageEntry::unlisted();
+    for plane in walk.region(index) {
+        entry = key.read_page_entry(&plane);
+    }
+
+    entry
 }

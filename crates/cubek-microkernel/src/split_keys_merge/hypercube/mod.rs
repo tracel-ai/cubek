@@ -1,5 +1,3 @@
-mod merge_shape;
-mod microkernel;
+mod base;
 
-pub use merge_shape::*;
-pub use microkernel::*;
+pub use base::HypercubeSplitKeysMergeMicrokernel;

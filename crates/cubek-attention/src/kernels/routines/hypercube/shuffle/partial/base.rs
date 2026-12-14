@@ -6,10 +6,10 @@ use crate::kernels::{
     HypercubeMerge, HypercubeShuffleAttentionRoutine, HypercubeShuffleAttentionRoutineBlueprint,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding, PartialAttentionRoutine,
 };
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
-use cubecl::tile::{StageStorage, TileTensorLaunch};
-use cubek_microkernel::attention::hypercube::HypercubeAttentionMicrokernel;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::routine::Grid;
 
 /// The hypercube shuffle stopped at its partials: every cube leaves its run's partial in its slot,
@@ -28,15 +28,15 @@ impl HypercubeShuffleMerge for HypercubePartialShuffle {
     const NAME: &'static str = "hypercube-shuffle-partial-attention";
 }
 
-impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
+impl PartialAttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
     for HypercubeShufflePartialAttentionRoutine
 {
-    fn merge_shape(
+    fn cubes_merge(
         &self,
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> HypercubeMergeShape {
-        HypercubeShuffleAttentionRoutine::merge_shape(self, problem, blueprint)
+    ) -> HypercubeSplitKeysMergeMicrokernel {
+        HypercubeShuffleAttentionRoutine::cubes_merge(self, problem, blueprint)
     }
 
     /// The query's: the plane shuffle lines every operand alike.
@@ -54,10 +54,10 @@ impl PartialAttentionRoutine<HypercubeAttentionMicrokernel, StageStorage>
         slots: &AttentionSplitSlots,
     ) -> Result<(), Decline> {
         let binding = tensors.bind(&blueprint, &grid)?;
-        let shape =
-            HypercubeShuffleAttentionRoutine::merge_shape(self, &tensors.problem(), &blueprint);
+        let merge =
+            HypercubeShuffleAttentionRoutine::cubes_merge(self, &tensors.problem(), &blueprint);
         let (launch, cache) =
-            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, shape, slots);
+            HypercubeShuffleLaunch::new(tensors, binding, &blueprint, grid, merge, slots);
         match cache {
             AttentionCacheBinding::Tiles { key, value } => leave_over_tiles(launch, key, value),
             AttentionCacheBinding::Packed(cache) => leave_over_packed(launch, cache),
@@ -97,7 +97,8 @@ fn leave_over_tiles(
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.merge.plane().splits(),
+            launch.merge.plane().val_dim(),
             launch.visibility,
             launch.operand_elements,
         );
@@ -129,7 +130,8 @@ fn leave_over_packed(launch: HypercubeShuffleLaunch, cache: PackedCacheBinding) 
             launch.scale,
             launch.launcher.partitioning_arg(),
             launch.microkernel,
-            launch.shape,
+            launch.merge.plane().splits(),
+            launch.merge.plane().val_dim(),
             launch.visibility,
             launch.kernel_elements,
         );

@@ -1,7 +1,7 @@
 use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::unit::{UnitAttentionMicrokernel, unit_attention_microkernel};
+use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 
 /// Every unit of the launch running its rows, and writing each row's logsumexp where the launch
@@ -51,17 +51,12 @@ pub fn unit_attention_kernel<EA: Float>(
             &mask,
             visibility,
         );
-        let k = key.within(S, 0, visible.attended as usize);
-        let v = value.within(S, 0, visible.attended as usize);
+        let k = key.within(S, 0, visible.attended() as usize);
+        let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);
-        let steps = visible.steps(
-            &unit,
-            microkernel.settings.seq_q.get(),
-            microkernel.seq_kv(),
-            1usize,
-        );
+        let steps = visible.steps(&unit, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
 
-        unit_attention_microkernel::<EA>(
+        microkernel.runtime().attention::<EA>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
@@ -71,7 +66,6 @@ pub fn unit_attention_kernel<EA: Float>(
             &bias.at(&unit),
             steps,
             EA::cast_from(scale),
-            microkernel,
         );
     }
 }

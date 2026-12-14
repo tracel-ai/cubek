@@ -4,7 +4,7 @@ use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tune::Work;
 use cubecl::{self as cubecl, prelude::*};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubeFootprint, CubeStaging, GlobalStream, KernelEstimate, UnitWork,
@@ -21,18 +21,18 @@ use cubek_std::routine::LaunchSettings;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneSplitKeysMergeRoutine;
 
-/// What the merge compiles and launches: how the slots lie, the width their outputs' lines are
-/// stored at, and its grid.
+/// What the merge compiles and launches: the plane merge that reads the slots, the width their
+/// outputs' lines are stored at, and its grid.
 #[derive(Debug, Clone)]
 pub struct PlaneSplitKeysMergeBlueprint {
-    pub merge: HypercubeMergeShape,
+    pub merge: PlaneSplitKeysMergeMicrokernel,
     pub slot_width: usize,
     pub launch: LaunchSettings,
 }
 
 impl PlaneSplitKeysMergeRoutine {
-    /// The merge of `problem`'s slots, laid out as `merge` says, their outputs' lines
-    /// `slot_width` elements wide.
+    /// The merge of `problem`'s slots by `merge`, their outputs' lines `slot_width` elements
+    /// wide.
     ///
     /// # Errors
     ///
@@ -41,11 +41,11 @@ impl PlaneSplitKeysMergeRoutine {
         &self,
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
-        merge: HypercubeMergeShape,
+        merge: PlaneSplitKeysMergeMicrokernel,
         slot_width: usize,
     ) -> Result<PlaneSplitKeysMergeBlueprint, Decline> {
         let launch = LaunchSettings {
-            cube_dim: CubeDim::new_1d(merge.slots.units as u32),
+            cube_dim: CubeDim::new_1d(merge.units() as u32),
             cube_count: CubeCount::new_3d(
                 problem.seq_q as u32,
                 (problem.num_kv_heads * problem.group) as u32,
@@ -70,8 +70,8 @@ impl PlaneSplitKeysMergeRoutine {
         blueprint: &PlaneSplitKeysMergeBlueprint,
     ) -> KernelEstimate {
         let item = problem.work_item();
-        let splits = blueprint.merge.slots.splits as u64;
-        let val_dim = blueprint.merge.slots.val_dim as u64;
+        let splits = blueprint.merge.splits() as u64;
+        let val_dim = blueprint.merge.val_dim() as u64;
         let sum_size = item.sum.size() as u64;
         let out_size = item.elements.out.size() as u64;
         let cubes = (problem.seq_q * problem.num_kv_heads * problem.group * problem.batch) as u64;
@@ -81,7 +81,7 @@ impl PlaneSplitKeysMergeRoutine {
         KernelEstimate {
             cubes: Some(cubes),
             cube: CubeFootprint {
-                units: blueprint.merge.slots.units as u32,
+                units: blueprint.merge.units() as u32,
                 shared_memory: 0,
             },
             staging: Some(CubeStaging {
@@ -105,7 +105,7 @@ impl PlaneSplitKeysMergeRoutine {
             }),
             work: Some(UnitWork {
                 instruction: ArithmeticInstruction::Vector,
-                registers: ((val_dim / blueprint.merge.slots.units.max(1) as u64) * 2 + 8) as u32,
+                registers: ((val_dim / blueprint.merge.units().max(1) as u64) * 2 + 8) as u32,
             }),
             demand: Some(Work {
                 bytes: (cubes * (read_bytes + write_bytes)) as usize,

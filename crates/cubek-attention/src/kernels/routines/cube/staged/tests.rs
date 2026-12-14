@@ -6,7 +6,7 @@ mod fragment {
     use crate::kernels::{AttentionRoutineProblem, QueryOrder};
     use cubecl::tile::launch::{CopyEngine, Decline};
     use cubek_microkernel::attention::AttentionRead;
-    use cubek_microkernel::attention::cube::CubeAttentionMicrokernelSettings;
+    use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
 
     use cubek_microkernel::attention::plane::BLOCK_ROW_BYTES;
     use cubek_std::routine::Routine;
@@ -18,7 +18,6 @@ mod fragment {
     use cubecl::ir::{ElemType, FloatKind, TargetProperties};
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
-    use cubek_microkernel::attention::cube::{CubeAttentionPlane, CubeAttentionPlaneSettings};
     use cubek_microkernel::attention::plane::{
         PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ROW_STATE_HELD_BY_UNIT, ScoreHolder,
     };
@@ -111,10 +110,8 @@ mod fragment {
         let [_, _, f16, _] = problems();
         let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &f16, &Settings::DEFAULT)
             .expect("f16 prepares on an NVIDIA GPU's shapes");
-        let CubeAttentionPlane::Fragment(plane) = blueprint.microkernel.plane else {
-            panic!("the routine runs plane fragments")
-        };
-        let [(_, m), (_, n), (_, k)] = plane.score.instruction().shape();
+        let plane = blueprint.microkernel.plane();
+        let [(_, m), (_, n), (_, k)] = plane.score().instruction().shape();
         assert_eq!((m, n, k), (16, 16, 16));
     }
 
@@ -127,25 +124,23 @@ mod fragment {
         let [_, _, _, f32] = problems();
         let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &f32, &Settings::DEFAULT)
             .expect("f32 prepares on tf32's 16×16×8");
-        let CubeAttentionPlane::Fragment(plane) = blueprint.microkernel.plane else {
-            panic!("the routine runs plane fragments")
-        };
+        let plane = blueprint.microkernel.plane();
         assert_eq!(
-            plane.read,
+            plane.read(),
             AttentionRead::all(ElemType::Float(FloatKind::TF32))
         );
         assert_eq!(
             (
-                plane.score.tile_extent(S),
-                plane.score.tile_extent(D),
-                plane.score.leaf_extent(MatmulDim::K)
+                plane.score().tile_extent(S),
+                plane.score().tile_extent(D),
+                plane.score().leaf_extent(MatmulDim::K)
             ),
             (16, 128, 8)
         );
         assert_eq!(
             (
-                plane.value.tile_extent(S),
-                plane.value.leaf_extent(MatmulDim::K)
+                plane.value().tile_extent(S),
+                plane.value().leaf_extent(MatmulDim::K)
             ),
             (16, 8)
         );
@@ -159,7 +154,7 @@ mod fragment {
         let [_, _, _, f32] = problems();
         let lead = Settings::DEFAULT;
         let double = Settings {
-            microkernel: CubeAttentionMicrokernelSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
                 pipelining: Pipelining::DOUBLE,
                 ..lead.microkernel
             },
@@ -167,11 +162,8 @@ mod fragment {
         };
         let (blueprint, _) =
             CubeStagedAttentionRoutine::prepare(&hw, &f32, &double).expect("f32 prepares on tf32");
-        assert_eq!(
-            blueprint.microkernel.settings.pipelining,
-            Pipelining::DOUBLE
-        );
-        assert!(!blueprint.microkernel.ring.held);
+        assert_eq!(blueprint.microkernel.pipelining(), Pipelining::DOUBLE);
+        assert!(!blueprint.microkernel.ring_shape().held);
     }
 
     /// A padded stage costs one chunk a row of its keys and values, and of the query staged beside
@@ -187,7 +179,7 @@ mod fragment {
         let item = problem.work_item();
         let prepared = |layout| {
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
                     layout,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -214,9 +206,7 @@ mod fragment {
         let strided = bytes(StageLayout::Strided);
         assert_eq!(bytes(StageLayout::PaddedRows), strided + whole_rows * chunk);
         assert_eq!(bytes(StageLayout::Blocks), strided);
-        let CubeAttentionPlane::Fragment(plane) = microkernel.plane else {
-            panic!("the routine runs plane fragments")
-        };
+        let plane = microkernel.plane();
         assert_eq!(plane.out_edge() * F16.size(), RowChunks::CHUNK_BYTES);
         let block = plane.stage_tile();
         let padded_block_rows: usize = stage
@@ -281,10 +271,9 @@ mod fragment {
         let shared = |query, heads, planes| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
-                    plane: CubeAttentionPlaneSettings::Fragment(
-                        PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1).querying(query),
-                    ),
+                microkernel: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                        .querying(query),
                     heads: NonZeroUsize::new(heads).unwrap(),
                     planes_along_queries: NonZeroUsize::new(planes).unwrap(),
                     // Strided, so the staged query costs its bytes and no padding.
@@ -323,10 +312,9 @@ mod fragment {
         let staging = |query| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
-                    plane: CubeAttentionPlaneSettings::Fragment(
-                        PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1).querying(query),
-                    ),
+                microkernel: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                        .querying(query),
                     heads: NonZeroUsize::MIN,
                     planes_along_queries: NonZeroUsize::MIN,
                     ..lead.microkernel
@@ -363,11 +351,9 @@ mod fragment {
         problem.elements.value = E4M3;
         let lead = Settings::DEFAULT;
         let settings = Settings {
-            microkernel: CubeAttentionMicrokernelSettings {
-                plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                        .querying(QueryHolder::Registers),
-                ),
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                    .querying(QueryHolder::Registers),
                 heads: NonZeroUsize::new(8).unwrap(),
                 planes_along_queries: NonZeroUsize::new(4).unwrap(),
                 ..lead.microkernel
@@ -388,11 +374,9 @@ mod fragment {
         let [_, _, problem, _] = problems();
         let lead = Settings::DEFAULT;
         let in_registers = Settings {
-            microkernel: CubeAttentionMicrokernelSettings {
-                plane: CubeAttentionPlaneSettings::Fragment(
-                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                        .querying(QueryHolder::Registers),
-                ),
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                    .querying(QueryHolder::Registers),
                 ..lead.microkernel
             },
             ..lead
@@ -409,7 +393,7 @@ mod fragment {
         let [_, _, problem, _] = problems();
         let storage = |layout| {
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
                     layout,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -458,7 +442,7 @@ mod fragment {
         let in_registers = |hw: &Hardware| {
             CubeStagedAttentionRoutine::settings(hw)
                 .iter()
-                .any(|settings| settings.microkernel.plane.holds_query())
+                .any(|settings| settings.microkernel.plane.query == QueryHolder::Registers)
         };
         assert!(!in_registers(&offering(devices::m2_pro(), 8)));
         assert!(in_registers(&offering_square_mma()));
@@ -480,11 +464,9 @@ mod fragment {
         let prepared = |value_lines| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
-                    plane: CubeAttentionPlaneSettings::Fragment(
-                        PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                            .along(value_lines),
-                    ),
+                microkernel: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                        .along(value_lines),
                     ..lead.microkernel
                 },
                 ..lead
@@ -506,7 +488,7 @@ mod fragment {
         let [_, _, problem, _] = problems();
         let prepared = |hw: &Hardware| {
             let settings = Settings {
-                microkernel: CubeAttentionMicrokernelSettings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
                     pipelining: Pipelining::DOUBLE,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -516,10 +498,10 @@ mod fragment {
                 .expect("the lead prepares on two stages in flight");
             blueprint
         };
-        assert_eq!(prepared(&hw).microkernel.engine, CopyEngine::AsyncCopy);
+        assert_eq!(prepared(&hw).microkernel.engine(), CopyEngine::AsyncCopy);
         let mut no_engine = hw.clone();
         devices::features(&mut no_engine).copy_async = false;
-        assert_eq!(prepared(&no_engine).microkernel.engine, CopyEngine::Units);
+        assert_eq!(prepared(&no_engine).microkernel.engine(), CopyEngine::Units);
     }
 
     /// A cube's box is its heads over its queries, a plane each, and its stage is that box against
@@ -536,11 +518,11 @@ mod fragment {
             blueprint.partitioning.stage(),
         );
         let microkernel = blueprint.microkernel;
-        let heads = microkernel.heads;
+        let heads = microkernel.layout().heads;
         assert_eq!(heads, problem.group.min(4));
         assert_eq!(cube.extent(G), heads);
         assert_eq!(stage.extent(G), heads);
-        assert_eq!(stage.extent(S), microkernel.plane.seq_kv());
+        assert_eq!(stage.extent(S), microkernel.plane().seq_kv());
         assert_eq!(grid.planes().count, heads);
     }
 
@@ -558,7 +540,7 @@ mod fragment {
             k,
         };
         let hw = devices::offering_mma(offering(devices::h100(), 16), [manual(16), manual(8)]);
-        let holder = |settings: CubeAttentionMicrokernelSettings| {
+        let holder = |settings: CubeStagedAttentionMicrokernelSettings| {
             let (blueprint, _) = CubeStagedAttentionRoutine::prepare(
                 &hw,
                 &problems()[2],
@@ -568,10 +550,7 @@ mod fragment {
                 },
             )
             .expect("prepares where both cmma and the manual mma are offered");
-            let CubeAttentionPlane::Fragment(plane) = blueprint.microkernel.plane else {
-                panic!("the routine runs plane fragments")
-            };
-            plane.score_holder()
+            blueprint.microkernel.plane().score_holder()
         };
         let settings = CubeStagedAttentionRoutine::settings(&hw);
         let lead = settings[0].microkernel;
@@ -604,10 +583,7 @@ mod fragment {
             let (blueprint, _) =
                 CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
                     .expect("the lead prepares where both cmma and the manual mma are offered");
-            let CubeAttentionPlane::Fragment(plane) = blueprint.microkernel.plane else {
-                panic!("the routine runs plane fragments")
-            };
-            plane.score_holder()
+            blueprint.microkernel.plane().score_holder()
         };
         let [_, _, float, _] = problems();
         let packed = AttentionRoutineProblem {
@@ -637,7 +613,7 @@ mod fragment {
             devices::offering_cmma(devices::h100(), []),
             [manual(16), manual(8)],
         );
-        let split = CubeAttentionMicrokernelSettings {
+        let split = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::new(1).unwrap(),
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
             ..Settings::DEFAULT.microkernel

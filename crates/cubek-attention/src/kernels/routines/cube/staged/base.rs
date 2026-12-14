@@ -7,8 +7,9 @@ use crate::kernels::{
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::cube::{
-    CubeAttentionMicrokernel, CubeAttentionMicrokernelSettings,
+    CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
 };
+use cubek_microkernel::attention::plane::PlaneFragmentAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, CacheOrder};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -37,19 +38,19 @@ pub struct CubeStagedAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedAttentionRoutineSettings {
-    pub microkernel: CubeAttentionMicrokernelSettings,
+    pub microkernel: CubeStagedAttentionMicrokernelSettings,
     /// The order the cubes take the boxes of queries in: part of the partitioning
     /// ([`AttentionPartitioning::new`]).
     pub queries: QueryOrder,
 }
 
 pub type CubeStagedAttentionRoutineBlueprint =
-    AttentionBlueprint<CubeAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<CubeStagedAttentionMicrokernel, StageStorage>;
 
 impl CubeStagedAttentionRoutineSettings {
     /// The cube's lead over plane fragments, its boxes taken in order.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeAttentionMicrokernelSettings::FRAGMENT,
+        microkernel: CubeStagedAttentionMicrokernelSettings::DEFAULT,
         queries: QueryOrder::InOrder,
     };
 }
@@ -59,7 +60,7 @@ impl core::fmt::Display for CubeStagedAttentionRoutineSettings {
         write!(
             f,
             "cube-{}-attention {}{}",
-            self.microkernel.plane.name(),
+            PlaneFragmentAttentionMicrokernel::NAME,
             self.microkernel,
             self.queries
         )
@@ -68,20 +69,19 @@ impl core::fmt::Display for CubeStagedAttentionRoutineSettings {
 
 impl Routine for CubeStagedAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = CubeAttentionMicrokernel;
+    type Microkernel = CubeStagedAttentionMicrokernel;
     type Settings = CubeStagedAttentionRoutineSettings;
     type Blueprint = CubeStagedAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its default, then its microkernel's settings over plane fragments
-    /// ([`CubeAttentionMicrokernelSettings::listed`]) with the boxes taken last first. Under a
-    /// causal mask a
-    /// later box sees more keys, so the heaviest start first and the light ones fill the
+    /// Its default, then its microkernel's settings
+    /// ([`CubeStagedAttentionMicrokernelSettings::listed`]) with the boxes taken last first. Under
+    /// a causal mask a later box sees more keys, so the heaviest start first and the light ones fill the
     /// device's tail; without one the order changes nothing. On an RTX PRO 6000, a 6016 by 8192
     /// causal `f16` prompt (32/8 heads, head dim 128) takes 8 to 10% less time last first on
     /// every setting tried.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        let last_first = CubeAttentionMicrokernelSettings::FRAGMENT
+        let last_first = CubeStagedAttentionMicrokernelSettings::DEFAULT
             .listed(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
@@ -95,7 +95,7 @@ impl Routine for CubeStagedAttentionRoutine {
 
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeAttentionMicrokernel,
+        microkernel: &CubeStagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
@@ -121,7 +121,8 @@ impl Routine for CubeStagedAttentionRoutine {
     /// head it holds along every plane of its queries and of their keys, each as many units as
     /// the device's plane, and the shared memory the cube microkernel asks for, its stages laid out
     /// as its planes read them, the cubes taking the boxes in the settings' order. Its planes read
-    /// the stage as it is laid out, and merge their queries where they split the keys.
+    /// the stage as it is laid out, and merge their queries where they split the keys
+    /// ([`CubeStagedAttentionMicrokernel`] declines the settings whose planes cannot).
     fn prepare(
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
@@ -136,14 +137,14 @@ impl Routine for CubeStagedAttentionRoutine {
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Pages { .. } => false,
         };
         let item = problem.work_item();
-        let microkernel = CubeAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = CubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
         if packed && microkernel.cache_order() != CacheOrder::AS_STORED {
             return Err(STAGED_PACKED_TRANSPOSED);
         }
         let mut partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.tiling(),
-            microkernel.page_steps,
+            None,
             AttentionPartitioning::ONE_CUBE_A_BOX,
             settings.queries,
         );
@@ -156,21 +157,18 @@ impl Routine for CubeStagedAttentionRoutine {
             hw,
             problem,
             microkernel.seq_q(),
-            microkernel.heads,
+            microkernel.layout().heads,
             partitioning.as_tile().cube_count(),
         );
         if compact {
             partitioning = AttentionPartitioning::compact_packed_queries(
                 problem.space(),
                 microkernel.tiling(),
-                microkernel.page_steps,
+                None,
                 settings.queries,
             );
         }
         let grid = Grid::with_cube_count(hw, partitioning.as_tile(), cube, cube_count)?;
-        if settings.microkernel.planes_along_keys.get() > 1 {
-            microkernel.plane.merges_rows()?;
-        }
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint {
@@ -188,7 +186,7 @@ impl Routine for CubeStagedAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<CubeAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
+impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
     /// Every cube staging its keys and values once for its planes, which read the stage, laid
     /// out as the blueprint's storage.
     fn dispatch(

@@ -42,7 +42,7 @@ where
         PlaneSplitKeysMergeRoutine.prepare(
             hw,
             problem,
-            self.partial.merge_shape(problem, blueprint),
+            self.partial.cubes_merge(problem, blueprint).plane(),
             self.partial.slot_width(blueprint),
         )
     }
@@ -101,7 +101,7 @@ where
         grid: Grid,
         merge: PlaneSplitKeysMergeBlueprint,
     ) -> Result<(), Decline> {
-        let slots = tensors.split_slots(merge.merge.slots.splits);
+        let slots = tensors.split_slots(merge.merge.splits());
         self.partial.dispatch(tensors, blueprint, grid, &slots)?;
         PlaneSplitKeysMergeRoutine.dispatch(tensors, merge, slots);
         Ok(())

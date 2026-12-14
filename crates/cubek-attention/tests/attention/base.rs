@@ -18,7 +18,7 @@ use cubek_attention::kernels::{
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
-use cubek_std::tensor::PlainTensor;
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use cubek_test_utils::{
     Distribution, HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written,
 };
@@ -456,7 +456,12 @@ impl AttentionCase {
 
     /// The case's tensors on `client`, asking for each query's logsumexp, its cache under its
     /// scales and the scores under its mask where it has them, the mask stored as `u32` cells.
-    fn tensors(&self, client: &Client) -> AttentionTensors {
+    ///
+    /// # Errors
+    ///
+    /// [`ELEMENT_NOT_ON_DEVICE`], on a device that does not hold one of its elements: the case
+    /// skips there. Every other decline is a malformed case, which panics.
+    fn tensors(&self, client: &Client) -> Result<AttentionTensors, Decline> {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
@@ -503,7 +508,7 @@ impl AttentionCase {
             }
             None => source,
         };
-        let tensors = AttentionTensors::attention(
+        let tensors = match AttentionTensors::attention(
             client,
             AttentionQueries::Dense { query, lengths },
             source,
@@ -511,8 +516,10 @@ impl AttentionCase {
                 visibility: self.visibility,
                 scale: ScoreScale::Custom(self.scale() as f32),
             },
-        )
-        .expect("the case's tensors are verified")
+        ) {
+            Err(decline) if decline == ELEMENT_NOT_ON_DEVICE => return Err(decline),
+            tensors => tensors.expect("the case's tensors are verified"),
+        }
         .with_logsumexp()
         .expect("a float cache's attention writes its logsumexp");
         match self.hidden {
@@ -529,15 +536,15 @@ impl AttentionCase {
                         }
                     }
                 }
-                tensors
+                Ok(tensors
                     .with_mask(upload(
                         cells,
                         shape![batch, heads, queries, keys],
                         u32::elem_type_native(),
                     ))
-                    .expect("the mask is a cell a score")
+                    .expect("the mask is a cell a score"))
             }
-            None => tensors,
+            None => Ok(tensors),
         }
     }
 }
@@ -629,7 +636,7 @@ impl<L: AttentionLaunch> ScopeChecker for Forward<L> {
     type Case = ForwardCase<SettingsOf<L>>;
 
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        let tensors = case.case.tensors(client);
+        let tensors = case.case.tensors(client)?;
         let logsumexp = tensors.logsumexp().expect("asked for");
         let out = self.launched.launch_on(&self.hw, tensors, &case.settings)?;
         Ok(vec![

@@ -1,7 +1,6 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::split_keys_merge::SlotBox;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
-use cubek_microkernel::split_keys_merge::plane::plane_split_keys_merge_microkernel;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 
 /// A plane for every query merging the query's slots into the output, and into the query's
 /// logsumexp where the launch binds one: the query is `q = x`, head `g = y % group` of key head
@@ -13,7 +12,7 @@ pub fn plane_split_keys_merge_kernel<EA: Float, E: Float, N: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
-    #[comptime] merge: HypercubeMergeShape,
+    #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let group = slot_max.shape(2);
@@ -29,18 +28,16 @@ pub fn plane_split_keys_merge_kernel<EA: Float, E: Float, N: Size>(
         query_head / group,
         query_head % group,
         query,
-        merge.seq_q,
+        comptime!(merge.queries()),
     );
 
-    plane_split_keys_merge_microkernel::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N>(
         slot_out,
         slot_max,
         slot_sum,
         out,
         logsumexp,
         &slot_box,
-        merge.slots.splits,
-        merge.slots,
-        merge.seq_q,
+        comptime!(merge.splits()),
     );
 }

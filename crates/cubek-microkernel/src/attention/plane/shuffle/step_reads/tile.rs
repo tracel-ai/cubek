@@ -25,7 +25,7 @@ impl<E: Float> TileStepReads<E> {
     /// read once, for the sums its lines enter, held in the units' own registers, to take on
     /// ([`StepReads::per_tensor_scale`]). A scale that varies along a dimension stays on the
     /// operand, which a flat read refuses.
-    pub fn new(operand: &Tile) -> TileStepReads<E> {
+    pub fn from_tile(operand: &Tile) -> TileStepReads<E> {
         let (tile, scale) = operand.factor();
         TileStepReads::<E> {
             tile,

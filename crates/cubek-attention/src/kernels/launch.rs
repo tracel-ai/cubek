@@ -4,7 +4,7 @@ use crate::kernels::{
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::AttentionMicrokernel;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeMergeShape;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, ROUTINE_LISTS_NO_SETTING, Routine};
 
@@ -123,12 +123,13 @@ where
 pub trait PartialAttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     Routine<Problem = AttentionRoutineProblem, Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
 {
-    /// How the slots `blueprint` leaves for `problem` lie, as the merge reads them.
-    fn merge_shape(
+    /// The merge of the slots `blueprint` leaves for `problem`: a slot for every cube sharing a
+    /// box, its plane merge what the second launch runs on them.
+    fn cubes_merge(
         &self,
         problem: &AttentionRoutineProblem,
         blueprint: &AttentionBlueprint<M, SM>,
-    ) -> HypercubeMergeShape;
+    ) -> HypercubeSplitKeysMergeMicrokernel;
 
     /// The width of the lines the slots' outputs are stored at.
     fn slot_width(&self, blueprint: &AttentionBlueprint<M, SM>) -> usize;

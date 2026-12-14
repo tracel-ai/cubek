@@ -1,8 +1,8 @@
 //! How an attention is told apart from another, for a caller that measures the
 //! routines and for the candidates it measures.
 //!
-//! A key describes the *problem* — the head shape, the extents, which keys a
-//! query sees and the scale its scores take — so it lives beside the plans
+//! A key describes the *problem* (the head shape, the extents, which keys a
+//! query sees and the scale its scores take), so it lives beside the plans
 //! rather than beside the autotune that consumes it. A caller builds the autotune; it is
 //! this crate that knows what makes two attentions the same attention.
 //!
@@ -45,7 +45,7 @@ impl AttentionKeyElements {
 
 /// What makes two attentions want the same kernel.
 ///
-/// The head shape is **exact** — it is fixed by the model config, and the GQA
+/// The head shape is **exact**: it is fixed by the model config, and the GQA
 /// ratio decides how much expansion a flash candidate pays. The queries, the
 /// keys and the batch are bucketed: they are the dimensions a prompt and a cache
 /// vary freely, and where the crossovers between kernels live.
