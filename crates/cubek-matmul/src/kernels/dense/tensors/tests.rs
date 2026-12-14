@@ -8,12 +8,15 @@ use cubecl::quant::scheme::{QuantScheme, QuantStore};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Space, StageStorage};
 use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulRowsKind};
-use cubek_std::layout::ColumnRoles;
+use cubek_microkernel::matmul::{
+    MatmulDimensions, MatmulLayout, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
+};
 use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_test_utils::client;
 
@@ -554,179 +557,119 @@ fn a_half_of_another_shape_is_unserved() {
     );
 }
 
-fn tma_stage() -> cubek_microkernel::matmul::MatmulStage {
-    use cubecl::tile::Space;
-    use cubek_microkernel::matmul::{MatmulDimensions, MatmulStage};
-
+fn tma_stage() -> MatmulStage {
     MatmulStage::new(
         Space::new(&[(M, 32), (N, 32), (K, 32)]),
         MatmulDimensions::MNK,
     )
 }
 
+fn tiled_tensors(lhs: PlainTensor, rhs: PlainTensor, out: PlainTensor) -> MatmulTensors {
+    MatmulTensors::writing_into(
+        &client(),
+        StoredTensor::plain(lhs),
+        StoredTensor::plain(rhs),
+        out,
+        MatmulRowsKind::Tiled,
+    )
+    .expect("tiled tensors admit")
+}
+
+fn declined_tma_operands(
+    lhs: PlainTensor,
+    rhs: PlainTensor,
+    out: PlainTensor,
+    (lhs_order, rhs_order): (BindingOrder, BindingOrder),
+) -> Option<Decline> {
+    let orders = MatmulOperands {
+        lhs: lhs_order,
+        rhs: rhs_order,
+        ..MatmulOperands::all(BindingOrder::Stated)
+    };
+    tiled_tensors(lhs, rhs, out)
+        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
+        .err()
+}
+
 #[test]
 fn tma_operands_in_buffer_order_accepts_unit_batch_rank_3_col_rhs() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (m, k, n, padded_k) = (32, 2048, 32, 2112);
-    let lhs = zeros(&[1, m, k], F32);
     let rhs = zeros(&[1, n, padded_k], F32).viewed(Metadata::new(
         vec![1, k, n],
         vec![padded_k * n, 1, padded_k],
     ));
-    let out = zeros(&[1, m, n], F32);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("unit-batch rank-3 col-major rhs admits");
-
-    let orders = MatmulOperands {
-        lhs: BindingOrder::Stated,
-        rhs: BindingOrder::InBufferOrder,
-        ..MatmulOperands::all(BindingOrder::Stated)
-    };
-    tensors
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .expect("rank-3 unit-batch col-major rhs binds in buffer order for TMA");
+    let declined = declined_tma_operands(
+        zeros(&[1, m, k], F32),
+        rhs,
+        zeros(&[1, m, n], F32),
+        (BindingOrder::Stated, BindingOrder::InBufferOrder),
+    );
+    assert_eq!(declined, None);
 }
 
 #[test]
 fn tma_operands_in_buffer_order_accepts_unit_batch_rank_3_col_lhs() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (m, k, n) = (32, 64, 32);
     let lhs = zeros(&[1, k, m], F32).viewed(Metadata::new(vec![1, m, k], vec![k * m, 1, m]));
-    let rhs = zeros(&[1, k, n], F32);
-    let out = zeros(&[1, m, n], F32);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("unit-batch rank-3 col-major lhs admits");
-
-    let orders = MatmulOperands {
-        lhs: BindingOrder::InBufferOrder,
-        rhs: BindingOrder::Stated,
-        ..MatmulOperands::all(BindingOrder::Stated)
-    };
-    tensors
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .expect("rank-3 unit-batch col-major lhs binds in buffer order for TMA");
+    let declined = declined_tma_operands(
+        lhs,
+        zeros(&[1, k, n], F32),
+        zeros(&[1, m, n], F32),
+        (BindingOrder::InBufferOrder, BindingOrder::Stated),
+    );
+    assert_eq!(declined, None);
 }
 
 #[test]
 fn tma_operands_and_output_collapse_unit_batch_broadcast_stride() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (m, k, n) = (32, 64, 32);
-    let lhs = zeros(&[m, k], F32).broadcast_to_rank(3);
-    let rhs = zeros(&[1, k, n], F32);
-    let out = zeros(&[m, n], F32).broadcast_to_rank(3);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("broadcast unit-batch rank-3 tensors admit");
-
+    let tensors = tiled_tensors(
+        zeros(&[m, k], F32).broadcast_to_rank(3),
+        zeros(&[1, k, n], F32),
+        zeros(&[m, n], F32).broadcast_to_rank(3),
+    );
     let stage = tma_stage();
-    let orders = MatmulOperands::all(BindingOrder::Stated);
-    tensors
-        .tma_operands(&stage, &StageStorage::STRIDED, orders)
-        .expect("broadcast unit-batch stated operands bind for TMA");
-    tensors
-        .tma_output(&stage)
-        .expect("broadcast unit-batch output binds for TMA");
+    assert_eq!(
+        tensors
+            .tma_operands(
+                &stage,
+                &StageStorage::STRIDED,
+                MatmulOperands::all(BindingOrder::Stated),
+            )
+            .err(),
+        None
+    );
+    assert_eq!(tensors.tma_output(&stage).err(), None);
 }
 
 #[test]
 fn tma_operands_declines_broken_for_batched_operand() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (b, m, k, n) = (2, 32, 64, 32);
-    let lhs = zeros(&[b, m, k], F32);
     let rhs = zeros(&[b, n, k], F32).viewed(Metadata::new(vec![b, k, n], vec![n * k, 1, k]));
-    let out = zeros(&[b, m, n], F32);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("batched rank-3 tensors admit");
-
-    let orders = MatmulOperands {
-        lhs: BindingOrder::Stated,
-        rhs: BindingOrder::InBufferOrder,
-        ..MatmulOperands::all(BindingOrder::Stated)
-    };
-    let declined = tensors
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .err();
+    let declined = declined_tma_operands(
+        zeros(&[b, m, k], F32),
+        rhs,
+        zeros(&[b, m, n], F32),
+        (BindingOrder::Stated, BindingOrder::InBufferOrder),
+    );
     assert!(matches!(declined, Some(Decline::Broken { .. })));
 }
 
 #[test]
 fn tma_operands_declines_broken_for_row_major_in_buffer_order() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (m, k, n) = (32, 64, 32);
-    let lhs = zeros(&[1, m, k], F32);
-    let rhs = zeros(&[1, k, n], F32);
-    let out = zeros(&[1, m, n], F32);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("row-major rank-3 tensors admit");
-
-    let orders = MatmulOperands {
-        lhs: BindingOrder::Stated,
-        rhs: BindingOrder::InBufferOrder,
-        ..MatmulOperands::all(BindingOrder::Stated)
-    };
-    let declined = tensors
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .err();
+    let declined = declined_tma_operands(
+        zeros(&[1, m, k], F32),
+        zeros(&[1, k, n], F32),
+        zeros(&[1, m, n], F32),
+        (BindingOrder::Stated, BindingOrder::InBufferOrder),
+    );
     assert!(matches!(declined, Some(Decline::Broken { .. })));
 }
 
 #[test]
 fn tma_operands_declines_broken_for_tiled_operand() {
-    use cubecl::tile::StageStorage;
-    use cubek_microkernel::matmul::MatmulOperands;
-    use cubek_std::layout::BindingOrder;
-
     let (m, k, n) = (32, 64, 32);
-    let lhs = zeros(&[1, m, k], F32);
     let tiling = Tiling::from_physical_dims(&[&[0usize, 2][..], &[1, 3]]).expect("listed dims");
     let rhs = zeros(&[k * n], F32)
         .viewed(
@@ -735,24 +678,11 @@ fn tma_operands_declines_broken_for_tiled_operand() {
                 .expect("a matrix in tiles"),
         )
         .broadcast_to_rank(3);
-    let out = zeros(&[1, m, n], F32);
-
-    let tensors = MatmulTensors::writing_into(
-        &client(),
-        StoredTensor::plain(lhs),
-        StoredTensor::plain(rhs),
-        out,
-        MatmulRowsKind::Tiled,
-    )
-    .expect("tiled rhs admits");
-
-    let orders = MatmulOperands {
-        lhs: BindingOrder::Stated,
-        rhs: BindingOrder::InBufferOrder,
-        ..MatmulOperands::all(BindingOrder::Stated)
-    };
-    let declined = tensors
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .err();
+    let declined = declined_tma_operands(
+        zeros(&[1, m, k], F32),
+        rhs,
+        zeros(&[1, m, n], F32),
+        (BindingOrder::Stated, BindingOrder::InBufferOrder),
+    );
     assert!(matches!(declined, Some(Decline::Broken { .. })));
 }
