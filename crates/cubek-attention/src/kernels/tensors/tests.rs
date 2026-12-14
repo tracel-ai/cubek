@@ -255,6 +255,16 @@ fn a_distance_bias_over_the_scores_heads_and_queries_is_taken() {
 }
 
 #[test]
+fn a_distance_bias_is_keyed_apart() {
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+    let biased = attend_causal()
+        .with_distance_bias(table)
+        .expect("a table over the scores' heads and queries");
+
+    assert_ne!(biased.key_at_depth(12), attend_causal().key_at_depth(12));
+}
+
+#[test]
 fn a_distance_bias_of_other_heads_declines() {
     let table = zeros(&[1, 2, 3, 5], f32::elem_type_native());
 

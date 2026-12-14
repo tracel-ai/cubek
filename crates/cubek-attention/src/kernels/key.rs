@@ -55,13 +55,13 @@ impl AttentionKeyElements {
 /// ([`at_depth`](Self::at_depth)). A prompt into an empty cache and a chunk deep into a long one
 /// are keyed apart, and a cache's buffers may be any size.
 ///
-/// **A distance bias and sinks are left out.** Every routine serves them, so a winner tuned without
-/// them runs with them.
+/// **Sinks are left out.** Every routine serves them, so a winner tuned without them runs with
+/// them.
 ///
 /// # Guarantees
 ///
 /// A key built by [`at_depth`](Self::at_depth) from the problem a key states, at the key's own
-/// scoring, mask and keys, is that key.
+/// scoring, mask and keys, is that key, but for [`biased`](Self::biased), which it leaves unset.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct AttentionKey {
     /// The element each operand is read in: a cache's keys and values may each be stored in
@@ -95,6 +95,9 @@ pub struct AttentionKey {
     /// Whether a mask tensor narrows the keys each query sees: its read is a cost per score
     /// the unmasked launch does not pay.
     pub masked: bool,
+    /// Whether a distance bias weighs the seen scores: it is read a cell a score and leaves no
+    /// step unmasked, so a winner measured without one does not serve it.
+    pub biased: bool,
     /// How the queries lie, their total at its bucket where they lie end to end: the routines
     /// that merge split keys outside the tiles decline queries end to end, so a winner measured
     /// on one does not serve the other.
@@ -144,6 +147,7 @@ impl AttentionKey {
             scoring.scale,
             page_size,
             masked,
+            false,
             query_layout,
             problem.workspace.is_some(),
         )
