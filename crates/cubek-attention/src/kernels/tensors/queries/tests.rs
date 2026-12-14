@@ -3,7 +3,7 @@
 
 use crate::AttentionStrategy;
 use crate::kernels::test_support::{
-    assert_past_reads_as_within, holding, random, written, written_with,
+    assert_past_reads_as_within, holding, random, sink_ramp, written, written_with,
 };
 use crate::kernels::*;
 use core::num::NonZeroUsize;
@@ -33,6 +33,8 @@ struct Case {
     paged: bool,
     /// The extent of a distance bias over the queries, where the case has one.
     distance_extent: Option<usize>,
+    /// Whether each query has a sink.
+    sinks: bool,
 }
 
 const BASE: Case = Case {
@@ -43,6 +45,7 @@ const BASE: Case = Case {
     window: None,
     paged: false,
     distance_extent: None,
+    sinks: false,
 };
 
 /// Positions a distance bias reaches back over in the cases that have one: fewer than the longest
@@ -111,6 +114,28 @@ fn packed_queries_with_a_distance_bias_match_a_launch_per_sequence() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The same with a sink a query, laid over the packed queries as `[Σ q, h]`: each run reads the
+/// sinks of its own queries, which the launch of its sequence alone reads as `[1, h, q]`.
+#[test]
+fn packed_queries_with_sinks_match_a_launch_per_sequence() {
+    let failures = failures_of(&CASES.map(|case| Case {
+        sinks: true,
+        ..case
+    }));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The same under a distance bias and sinks together: one run places both.
+#[test]
+fn packed_queries_with_a_distance_bias_and_sinks_match_a_launch_per_sequence() {
+    let failures = failures_of(&CASES.map(|case| Case {
+        distance_extent: Some(DISTANCE_EXTENT),
+        sinks: true,
+        ..case
+    }));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// What each cube routine writes for `cases` that differs from a launch per sequence.
 fn failures_of(cases: &[Case]) -> Vec<String> {
     let last_first = CubeStagedAttentionRoutineSettings {
@@ -141,6 +166,13 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         .collect()
 }
 
+/// What a launch adds to its scores, where the case has it.
+#[derive(Default)]
+struct Terms {
+    distance_bias: Option<PlainTensor>,
+    sinks: Option<PlainTensor>,
+}
+
 /// What `strategy` writes, or `None` where it declines on this device, which reports a skip. A
 /// broken launch fails.
 fn lead(
@@ -149,13 +181,24 @@ fn lead(
     queries: AttentionQueries,
     kv: KvSource,
     scoring: AttentionScoring,
-    distance_bias: Option<PlainTensor>,
+    Terms {
+        distance_bias,
+        sinks,
+    }: Terms,
 ) -> Option<HostData> {
-    let attach = |tensors: AttentionTensors| match distance_bias {
-        Some(table) => tensors
-            .with_distance_bias(table)
-            .expect("the table is a row of distances a query"),
-        None => tensors,
+    let attach = |tensors: AttentionTensors| {
+        let tensors = match distance_bias {
+            Some(table) => tensors
+                .with_distance_bias(table)
+                .expect("the table is a row of distances a query"),
+            None => tensors,
+        };
+        match sinks {
+            Some(logits) => tensors
+                .with_sinks(logits)
+                .expect("the sinks are one a query"),
+            None => tensors,
+        }
     };
     written_with(client, strategy, queries, kv, scoring, attach)
         .inspect_err(|decline| TestOutcome::refused(&strategy, decline).enforce())
@@ -274,13 +317,32 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
         }
         holding(&[total, HEAD_COUNT, extent], f32, cells)
     });
+    // The sinks `[1, h, q]` of the sequence whose queries are the `count` packed ones from
+    // `first`, and every query's `[Σ q, h]`.
+    let own_logits = |first: usize, count: usize| {
+        case.sinks.then(|| {
+            let cells = (0..HEAD_COUNT)
+                .flat_map(|head| (first..first + count).map(move |query| sink_ramp(query, head)))
+                .collect();
+            holding(&[1, HEAD_COUNT, count], f32, cells)
+        })
+    };
+    let packed_logits = case.sinks.then(|| {
+        let cells = (0..total)
+            .flat_map(|query| (0..HEAD_COUNT).map(move |head| sink_ramp(query, head)))
+            .collect();
+        holding(&[total, HEAD_COUNT], f32, cells)
+    });
     let packed = lead(
         strategy,
         &client,
         packed,
         cache(&keys, &cached_values, sequences),
         scoring,
-        packed_table,
+        Terms {
+            distance_bias: packed_table,
+            sinks: packed_logits,
+        },
     )?;
 
     let mut start = 0;
@@ -303,8 +365,11 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
             lengths: lengths(&case.lengths[sequence..=sequence]),
         };
         let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-        let table = own_table(start, count);
-        let dense = lead(strategy, &client, dense, kv, scoring, table)
+        let terms = Terms {
+            distance_bias: own_table(start, count),
+            sinks: own_logits(start, count),
+        };
+        let dense = lead(strategy, &client, dense, kv, scoring, terms)
             .expect("what reads packed queries reads dense ones");
         for query in 0..count {
             for head in 0..HEAD_COUNT {
@@ -402,7 +467,7 @@ fn many_packed_sequences_match_a_batch() {
     for (name, kernel) in routines {
         let launch = |queries| {
             let strategy = AttentionStrategy::Specific(kernel);
-            lead(strategy, &client, queries, cache(), scoring, None)
+            lead(strategy, &client, queries, cache(), scoring, Terms::default())
         };
         let Some(packed) = launch(packed()) else {
             continue;

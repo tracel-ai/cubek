@@ -719,3 +719,70 @@ fn listed_blocks_are_keyed_as_the_pages_read() {
     let key = tensors.key_at_depth(12).expect("a float cache is keyed");
     assert_eq!(key.page_size, Some(4));
 }
+
+#[test]
+fn sinks_over_the_heads_and_queries_are_taken() {
+    let sinks = zeros(&[1, 4, 3], f32::elem_type_native());
+
+    assert!(attend_causal().with_sinks(sinks).is_ok());
+}
+
+/// A logit a head, one cell viewed over the batch and the queries at stride zero.
+#[test]
+fn sinks_a_head_at_stride_zero_are_taken() {
+    let sinks =
+        zeros(&[1, 4, 1], f32::elem_type_native()).viewed(Metadata::new([1, 4, 3], [0, 1, 0]));
+
+    assert!(attend_causal().with_sinks(sinks).is_ok());
+}
+
+#[test]
+fn sinks_of_other_heads_declines() {
+    let sinks = zeros(&[1, 2, 3], f32::elem_type_native());
+
+    let declined = attend_causal().with_sinks(sinks).err();
+
+    assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+}
+
+#[test]
+fn sinks_of_other_queries_declines() {
+    let sinks = zeros(&[1, 4, 2], f32::elem_type_native());
+
+    let declined = attend_causal().with_sinks(sinks).err();
+
+    assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+}
+
+#[test]
+fn sinks_of_another_element_than_the_sum_decline() {
+    let sinks = zeros(&[1, 4, 3], half::f16::elem_type_native());
+
+    let declined = attend_causal().with_sinks(sinks).err();
+
+    assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+}
+
+/// Queries end to end hold one logit a query of every sequence, `[Σ q_b, h]`.
+#[test]
+fn sinks_over_packed_queries_are_taken_end_to_end() {
+    let ends = zeros(&[2], u32::elem_type_native());
+    let tensors = attend_packed_queries(ends, causal()).expect("an attention");
+
+    let sinks = zeros(&[2, 4], f32::elem_type_native());
+
+    assert!(tensors.with_sinks(sinks).is_ok());
+}
+
+/// A table of a batch's queries is another shape than one of the queries end to end.
+#[test]
+fn sinks_of_a_batch_over_packed_queries_decline() {
+    let ends = zeros(&[2], u32::elem_type_native());
+    let tensors = attend_packed_queries(ends, causal()).expect("an attention");
+
+    let declined = tensors
+        .with_sinks(zeros(&[2, 4, 1], f32::elem_type_native()))
+        .err();
+
+    assert_eq!(declined, Some(ATTENTION_SINKS_UNREAD));
+}

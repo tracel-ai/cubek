@@ -21,6 +21,12 @@ use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 use std::collections::BTreeSet;
 
+/// The sink logit of query `query` of head `head`: a few tenths either side of the scores, and
+/// different from row to row and head to head.
+pub fn sink_ramp(query: usize, head: usize) -> f32 {
+    ((3 * query + 5 * head) % 11) as f32 / 4. - 1.
+}
+
 /// `hw` offering the square `edge`-wide instruction for `f16`, `bf16` and `f32` operands summed in
 /// `f32`.
 pub fn offering(hw: Hardware, edge: u32) -> Hardware {

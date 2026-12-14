@@ -2,7 +2,9 @@
 //! reads.
 
 use crate::AttentionStrategy;
-use crate::kernels::test_support::{assert_past_reads_as_within, attention_into, execute};
+use crate::kernels::test_support::{
+    assert_past_reads_as_within, attention_into, execute, sink_ramp,
+};
 use crate::kernels::*;
 use cubecl::client::Client;
 use cubecl::prelude::*;
@@ -280,9 +282,9 @@ impl PagedPool {
     }
 
     /// The attention `kind` states over the pool, as the host computes it over the decoded
-    /// vectors each query sees: the output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]`
-    /// under queries end to end.
-    fn reference(&self, kind: PagedCaseKind) -> HostData {
+    /// vectors each query sees, each query with its sink ([`sink_ramp`]) where `sinks`: the
+    /// output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]` under queries end to end.
+    fn reference(&self, kind: PagedCaseKind, sinks: bool) -> HostData {
         let packed = |words, norms, codebook| PackedVectors {
             words,
             norms,
@@ -316,7 +318,12 @@ impl PagedPool {
                         }
                     };
                     let value = |j, c| values.decoded(self.vector(sequence, kv, j), c);
-                    out.extend(host.attend(&query, &seen, key, value, COORDS_COUNT).out);
+                    let attended = host.attend(&query, &seen, key, value, COORDS_COUNT);
+                    let attended = match sinks {
+                        true => attended.with_sink(sink_ramp(row, h) as f64),
+                        false => attended,
+                    };
+                    out.extend(attended.out);
                 }
                 row += 1;
             }
@@ -330,6 +337,26 @@ impl PagedPool {
         };
         HostData::row_major(HostDataVec::F32(out), Shape::from(shape))
     }
+}
+
+/// Every query's sink, `[Σ q_b, h]` under queries end to end and `[b, h, 1]` at a decode step,
+/// which lie in the same order.
+fn sink_logits(client: &Client, kind: PagedCaseKind) -> PlainTensor {
+    let heads = KV_HEADS_COUNT * GROUP_HEADS_COUNT;
+    let rows: usize = kind.runs().iter().sum();
+    let cells: Vec<f32> = (0..rows)
+        .flat_map(|row| (0..heads).map(move |head| sink_ramp(row, head)))
+        .collect();
+    let shape = match kind {
+        PagedCaseKind::RoundOnlyRuns => vec![rows, heads],
+        PagedCaseKind::RoundOnlyDecode | PagedCaseKind::QjlDecode => vec![rows, heads, 1],
+    };
+    PlainTensor::from_handle(
+        TestInput::builder(client.clone(), Shape::from(shape))
+            .dtype(f32::elem_type_native())
+            .custom(cells)
+            .generate_without_host_data(),
+    )
 }
 
 /// The attention `kind` states over a paged pool, on `client`, and its output.
@@ -357,10 +384,11 @@ fn attention_attending(
     .expect("the case's tensors are verified")
 }
 
-/// `kernel`'s read of the paged pool `kind` states, against the host's attention over the
-/// vectors each query sees through the table. A kernel that declines on this device, and a
-/// device without the committed plane width every packed reader runs on, report a skip.
-fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
+/// `kernel`'s read of the paged pool `kind` states, each query with its sink ([`sink_ramp`])
+/// where `sinks`, against the host's attention over the vectors each query sees through the table.
+/// A kernel that declines on this device, and a device without the committed plane width every
+/// packed reader runs on, report a skip.
+fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel, sinks: bool) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     if let Err(decline) = hw.plane_dim() {
@@ -369,10 +397,16 @@ fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
     }
     let pool = PagedPool::new();
     let (tensors, out) = paged_attention(&client, &pool, kind);
+    let tensors = match sinks {
+        true => tensors
+            .with_sinks(sink_logits(&client, kind))
+            .expect("the logits are one a query"),
+        false => tensors,
+    };
     match execute(AttentionStrategy::Specific(kernel), tensors) {
         Ok(()) => cubek_test_utils::assert_equals_approx(
             &HostData::from_tensor_handle(&client, out, HostDataType::F32),
-            &pool.reference(kind),
+            &pool.reference(kind, sinks),
             TOLERANCE,
         )
         .as_test_outcome()
@@ -383,32 +417,62 @@ fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
 
 #[test]
 fn the_staged_cube_reads_round_only_pages_at_a_decode_step() {
-    check_paged_read(PagedCaseKind::RoundOnlyDecode, STAGED_CUBE);
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, STAGED_CUBE, false);
 }
 
 #[test]
 fn the_last_arrival_shuffle_reads_round_only_pages_at_a_decode_step() {
-    check_paged_read(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE);
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE, false);
 }
 
 #[test]
 fn the_second_launch_shuffle_reads_round_only_pages_at_a_decode_step() {
-    check_paged_read(PagedCaseKind::RoundOnlyDecode, SECOND_LAUNCH_SHUFFLE);
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, SECOND_LAUNCH_SHUFFLE, false);
 }
 
 #[test]
 fn the_last_arrival_shuffle_reads_qjl_pages_at_a_decode_step() {
-    check_paged_read(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE);
+    check_paged_read(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, false);
 }
 
 #[test]
 fn the_second_launch_shuffle_reads_qjl_pages_at_a_decode_step() {
-    check_paged_read(PagedCaseKind::QjlDecode, SECOND_LAUNCH_SHUFFLE);
+    check_paged_read(PagedCaseKind::QjlDecode, SECOND_LAUNCH_SHUFFLE, false);
 }
 
 #[test]
 fn the_staged_cube_reads_round_only_pages_under_query_runs() {
-    check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE);
+    check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE, false);
+}
+
+#[test]
+fn the_staged_cube_takes_in_sinks_over_round_only_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, STAGED_CUBE, true);
+}
+
+#[test]
+fn the_staged_cube_takes_in_sinks_over_round_only_pages_under_query_runs() {
+    check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE, true);
+}
+
+#[test]
+fn the_last_arrival_shuffle_takes_in_sinks_over_round_only_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE, true);
+}
+
+#[test]
+fn the_last_arrival_shuffle_takes_in_sinks_over_qjl_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, true);
+}
+
+#[test]
+fn the_second_launch_shuffle_takes_in_sinks_over_round_only_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, SECOND_LAUNCH_SHUFFLE, true);
+}
+
+#[test]
+fn the_second_launch_shuffle_takes_in_sinks_over_qjl_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::QjlDecode, SECOND_LAUNCH_SHUFFLE, true);
 }
 
 /// A length past the keys a sequence's row of the table reaches attends as a length of those

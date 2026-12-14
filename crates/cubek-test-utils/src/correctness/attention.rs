@@ -105,6 +105,21 @@ impl HostAttention {
     }
 }
 
+impl HostAttended {
+    /// This attention with one more score `logit`, finite, whose value is zero: the softmax over
+    /// the keys' scores and it.
+    pub fn with_sink(mut self, logit: f64) -> Self {
+        let max = self.logsumexp.max(logit);
+        let logsumexp = max + ((self.logsumexp - max).exp() + (logit - max).exp()).ln();
+        let kept = (self.logsumexp - logsumexp).exp();
+        for value in &mut self.out {
+            *value *= kept;
+        }
+        self.logsumexp = logsumexp;
+        self
+    }
+}
+
 /// Where a sequence's queries lie among its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostQueryPlacement {
