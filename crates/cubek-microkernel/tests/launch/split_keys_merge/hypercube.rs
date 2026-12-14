@@ -103,7 +103,7 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let (splits, val_dim) = comptime!((merge.plane().splits(), merge.plane().val_dim()));
-    let box_queries = comptime!(merge.plane().queries());
+    let box_queries = merge.plane().queries();
     let cubes = cubes as usize;
     let first_query = CUBE_POS_Y as usize * box_queries;
     let mut end = first_query + box_queries;

@@ -89,7 +89,7 @@ mod tests {
             let mut sum = gradient.register_accumulator::<f32>(
                 &lhs,
                 &rhs,
-                comptime!(product.software_matmul()),
+                product.software_matmul(),
                 Semiring::SumProd,
             );
             sum.zero();

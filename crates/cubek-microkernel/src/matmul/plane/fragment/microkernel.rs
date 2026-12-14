@@ -159,7 +159,6 @@ fn rolled_steps(
 
 /// Every step of `plane`'s walk, `k` in a rolled loop and each position of `k` unrolled.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn routed_steps(
     plane: &Region,
     sum: &Tile,

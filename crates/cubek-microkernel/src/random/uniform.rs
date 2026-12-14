@@ -166,7 +166,7 @@ fn largest_below<E: Numeric, N: Size>(upper: Vector<f32, N>) -> Vector<f32, N> {
 #[cube]
 fn float_before<N: Size>(value: Vector<f32, N>, #[comptime] dropped_bits: u32) -> Vector<f32, N> {
     let bits = Vector::<u32, N>::reinterpret(value);
-    let step = Vector::new(comptime!(1u32 << dropped_bits));
+    let step = Vector::new(1u32 << dropped_bits);
     let zero = Vector::new(0.0f32);
     let below_zero = Vector::new(comptime!(SIGN_BIT | (1u32 << dropped_bits)));
     let negative = select_many(value.less_than(&zero), bits + step, below_zero);

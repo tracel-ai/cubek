@@ -96,8 +96,8 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
-    let block = comptime!(microkernel.software_matmul);
-    match comptime!(microkernel.meet) {
+    let block = microkernel.software_matmul;
+    match microkernel.meet {
         CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, block, reads),
         CubeMeet::InSlots => meet_in_slots::<EA, D>(
             cube,
@@ -105,8 +105,8 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
             a,
             b,
             block,
-            comptime!(microkernel.split),
-            comptime!(microkernel.planes_along_k),
+            microkernel.split,
+            microkernel.planes_along_k,
             reads,
         ),
     }
@@ -146,7 +146,6 @@ fn meet_atomically<EA: Numeric, D: ServedDestination>(
 /// The cube's run, each of its `planes` planes along `split` landing its partial in a slot of its
 /// own, which the output adds in plane order as the cube hands it to `dest` at `cube`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_in_slots<EA: Numeric, D: ServedDestination>(
     cube: &Region,
     dest: &D,

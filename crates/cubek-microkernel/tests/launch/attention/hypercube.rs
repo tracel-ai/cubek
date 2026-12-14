@@ -331,11 +331,11 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &ComptimeOption::new_None(),
         visibility,
     );
-    let cubes = comptime!(merge.plane().splits());
+    let cubes = merge.plane().splits();
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
         cubes,
     );
     let slot_box = microkernel
@@ -352,7 +352,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
             slot_max,
             slot_sum,
             cubes,
-            comptime!(merge.plane().val_dim()),
+            merge.plane().val_dim(),
         );
     merge.runtime().merge::<EA, E, N>(
         &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
@@ -666,8 +666,8 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
     let cubes = comptime!(CUBES.get());
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().seq_kv()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
         cubes,
     );
     // The query and the output span no key: their box is the first step's.
@@ -733,8 +733,8 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
             let bias = visible.step_bias::<EA>(&partitioning, &cube);
             let seen = visible.steps(
                 &cube,
-                comptime!(microkernel.cube().seq_q()),
-                comptime!(microkernel.cube().seq_kv()),
+                microkernel.cube().seq_q(),
+                microkernel.cube().seq_kv(),
                 1usize,
             );
             let total = cube.walk().total();

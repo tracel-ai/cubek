@@ -68,20 +68,20 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     );
     let active_cubes = visible.active_cubes(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
+        merge.plane().splits(),
     );
-    let cube_slot = first_step.origin(S) / comptime!(microkernel.cube().region_keys());
+    let cube_slot = first_step.origin(S) / microkernel.cube().region_keys();
     if cube_slot >= active_cubes {
         terminate!();
     }
 
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
+        merge.plane().splits(),
     );
 
     let slot_box = microkernel
@@ -98,8 +98,8 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
             slot_out,
             slot_max,
             slot_sum,
-            comptime!(merge.plane().splits()),
-            comptime!(merge.plane().val_dim()),
+            merge.plane().splits(),
+            merge.plane().val_dim(),
         );
 
     merge.runtime().merge::<EA, EO, N>(
@@ -169,20 +169,20 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     );
     let active_cubes = visible.active_cubes(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
+        merge.plane().splits(),
     );
-    let cube_slot = first_step.origin(S) / comptime!(microkernel.cube().region_keys());
+    let cube_slot = first_step.origin(S) / microkernel.cube().region_keys();
     if cube_slot >= active_cubes {
         terminate!();
     }
 
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
-        comptime!(merge.plane().splits()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
+        merge.plane().splits(),
     );
 
     let slot_box = microkernel
@@ -199,8 +199,8 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
             slot_out,
             slot_max,
             slot_sum,
-            comptime!(merge.plane().splits()),
-            comptime!(merge.plane().val_dim()),
+            merge.plane().splits(),
+            merge.plane().val_dim(),
         );
 
     // A packed cache is read for inference: no backward pass reads its logsumexp.

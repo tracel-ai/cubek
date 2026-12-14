@@ -337,7 +337,6 @@ pub fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// `out` normalized, and its logsumexp into `logsumexp` where the caller asks for it. A row whose
 /// every slot saw nothing writes zeros, and the minimum value as its logsumexp.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn merge_slot_row<EA: Float, E: Float, N: Size>(
     slot_out: &mut [Vector<EA, N>],
     slot_max: &mut [EA],

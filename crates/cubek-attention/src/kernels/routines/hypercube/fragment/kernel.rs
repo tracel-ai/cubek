@@ -67,8 +67,8 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
 
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().seq_kv()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
         cubes,
     );
 

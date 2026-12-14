@@ -110,7 +110,7 @@ pub fn cube_unstaged_attention_partial_microkernel<
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.planes_merge_over(value_dim)),
+        microkernel.planes_merge_over(value_dim),
         splits,
     )
 }
@@ -124,7 +124,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
 /// step's lines come from ([`StepReads`]), `value_dim` elements of a value, each row seeing the
 /// keys `visible` admits. The planes meet nowhere.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     walk: &Walk,
     steps: usize,
@@ -183,7 +182,6 @@ fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>
 /// cube's region, each plane its window of it; over pages, the cube's walk of them, then each
 /// plane's rows stored.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn planes_on_their_rows<
     EA: Float,
     E: Float,
@@ -218,7 +216,7 @@ fn planes_on_their_rows<
         );
         planes.store::<EO>(cube, out, logsumexp);
     } else {
-        let plane = comptime!(microkernel.plane);
+        let plane = microkernel.plane;
         plane.runtime().attention::<EA, E, EO, N, K, L>(
             cube, out, logsumexp, query, key, value, visible, steps, scale, value_dim,
         );
@@ -229,7 +227,6 @@ fn planes_on_their_rows<
 /// planes meeting in slots of shared memory, each merging its share of them into `out`, and into
 /// `logsumexp` where the caller asks for it.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     cube: &Region,
     out: &Tile,
@@ -254,7 +251,7 @@ fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L:
         value_dim,
         microkernel,
     );
-    let merge = comptime!(microkernel.planes_merge_over(value_dim));
+    let merge = microkernel.planes_merge_over(value_dim);
     let layout = microkernel.layout;
     let (mut slot_out, mut slot_max, mut slot_sum) = split_planes_in_slots::<
         EA,

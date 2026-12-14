@@ -497,7 +497,6 @@ fn step_weight<EA: Float>(
 
 /// Walk `steps` pages of `walk`, cutting each page's keys and values once.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     walk: &Walk,
@@ -528,7 +527,6 @@ pub fn walk_pages<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
 /// Walk all visible steps inside `page`, skipping per-key bounds and visibility checks when the
 /// entire page lies below `seen_by_all`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     page: &Region,
@@ -567,7 +565,6 @@ fn step_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
 
 /// Execute `count` steps of `in_page` with `checked` bounds/visibility handling.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     in_page: &Walk,
@@ -593,7 +590,6 @@ fn step_in_page<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
 /// before it, so the table load overlaps that step's compute. Keys and values read one page
 /// table, so the key's entry serves both.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     walk: &Walk,
@@ -621,7 +617,6 @@ pub fn walk_reading_ahead<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
 
 /// `walk_reading_ahead` for `count > 0`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     walk: &Walk,
@@ -655,7 +650,6 @@ fn walk_reading_ahead_nonempty<EA: Float, N: Size, K: StepReads<N>, L: StepReads
 /// Execute one step of `walk_reading_ahead`, unchecked when all keys of `step` lie below
 /// `seen_by_all`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn walk_step<EA: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     planes: &mut PlaneShuffleAttention<EA, N>,
     step: &Region,

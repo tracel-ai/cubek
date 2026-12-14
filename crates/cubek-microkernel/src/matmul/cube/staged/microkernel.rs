@@ -169,7 +169,7 @@ impl CubeStagedMatmulResolved {
         b: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) -> Tile {
-        let mut sum = match comptime!(walk.plane.grid().rows_along) {
+        let mut sum = match walk.plane.grid().rows_along {
             PlaneFragmentRowsAlong::M => over.accumulator::<EA>(a, b, Semiring::SumProd),
             PlaneFragmentRowsAlong::N => over.accumulator::<EA>(b, a, Semiring::SumProd),
         };
@@ -512,7 +512,7 @@ impl CubeStagedMatmulResolved {
         b_stage: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
-        let microkernel = comptime!(walk.plane);
+        let microkernel = walk.plane;
         for plane in stage {
             microkernel.runtime().matmul(
                 &plane,

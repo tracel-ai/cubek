@@ -32,7 +32,7 @@ pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
         cube.origin(KV),
         cube.origin(G),
         cube.origin(Q),
-        comptime!(merge.queries()),
+        merge.queries(),
     );
 
     merge.runtime().merge::<EA, E, N>(
@@ -42,6 +42,6 @@ pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
         out,
         logsumexp,
         &slot_box,
-        comptime!(merge.splits()),
+        merge.splits(),
     );
 }

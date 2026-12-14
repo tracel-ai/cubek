@@ -11,7 +11,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// gradient into `query_gradient` where it is given, on the product and through the scratch
 /// `sharing` gives with it ([`CubeKeyGradientMicrokernel::key_gradient_sharing`]).
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_key_gradient<EA: Float, ES: Float>(
     cube: &Region,
     key_gradient: &Tile,
@@ -36,8 +35,8 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     let sharer = match query_gradient {
         ComptimeOption::Some(sum) => ComptimeOption::new_Some(QueryGradientSharer::new(
             sum,
-            comptime!(sharing.expect("a shared sum comes with its product").0),
-            comptime!(sharing.expect("a shared sum comes with its scratch").1),
+            sharing.expect("a shared sum comes with its product").0,
+            sharing.expect("a shared sum comes with its scratch").1,
         )),
         ComptimeOption::None => ComptimeOption::<QueryGradientSharer>::new_None(),
     };

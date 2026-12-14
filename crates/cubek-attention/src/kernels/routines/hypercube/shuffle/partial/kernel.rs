@@ -64,8 +64,8 @@ pub fn hypercube_shuffle_partial_attention_kernel<
     );
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
         cubes,
     );
 
@@ -142,8 +142,8 @@ pub fn hypercube_shuffle_partial_attention_packed_kernel<EA: Float, E: Float, N:
     );
     let steps = visible.steps(
         &first_step,
-        comptime!(microkernel.cube().seq_q()),
-        comptime!(microkernel.cube().region_keys()),
+        microkernel.cube().seq_q(),
+        microkernel.cube().region_keys(),
         cubes,
     );
 
