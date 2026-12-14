@@ -168,6 +168,7 @@ pub fn storing_fp8(mut hw: Hardware) -> Hardware {
 pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
     let f16 = ElemType::Float(FloatKind::F16);
     let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
+    let biased = false;
     AttentionKey::new(
         AttentionKeyElements::one(f16),
         32,
@@ -181,6 +182,7 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
         ScoreScale::Standard,
         None,
         false,
+        biased,
         QueryLayout::Dense {
             dimension: QueryDimension::new(queries, visibility),
         },
