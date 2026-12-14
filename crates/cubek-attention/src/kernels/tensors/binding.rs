@@ -1,3 +1,4 @@
+use crate::kernels::ScoreTablesLaunch;
 use cubecl::prelude::TensorArg;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -29,12 +30,9 @@ pub struct AttentionBinding {
     /// The logit each query takes in once with no value, `[b, kv, g, q]`, where the tensors carry
     /// sinks.
     pub sinks: Option<TileTensorLaunch>,
-    /// Which keys each query does not see, over `[B, KV, G, Q, S]`, where the tensors carry a
-    /// mask.
-    pub mask: Option<TileTensorLaunch>,
-    /// What each seen score takes by its key's distance before its query, over `[B, KV, G, Q, S]`
-    /// with the distance along `S`, where the tensors carry a distance bias.
-    pub distance_bias: Option<TileTensorLaunch>,
+    /// The tables read a cell a score over `[B, KV, G, Q, S]`, each where the tensors carry it,
+    /// the distance bias's distance along `S`.
+    pub tables: ScoreTablesLaunch,
     /// The attended length of each sequence.
     pub lengths: TensorArg,
     /// Where every sequence's queries lie end to end, their cumulative counts, one a sequence.

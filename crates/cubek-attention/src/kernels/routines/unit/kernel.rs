@@ -1,8 +1,9 @@
+use crate::kernels::ScoreTables;
 use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S};
 
 /// Every unit of the launch running its rows, and writing each row's logsumexp where the launch
 /// binds one.
@@ -27,8 +28,7 @@ pub fn unit_attention_kernel<EA: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     sinks: ComptimeOption<&TileTensor<'static>>,
-    mask: ComptimeOption<&TileTensor<'static>>,
-    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -38,8 +38,7 @@ pub fn unit_attention_kernel<EA: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA)] _sum: ElemType,
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
-    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -50,16 +49,14 @@ pub fn unit_attention_kernel<EA: Float>(
     let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     for unit in &partitioning {
-        let visible = VisibleKeys::new(
+        let visible = tables.visible_keys(
             len,
             &ComptimeOption::new_None(),
             &unit,
             queries,
             keys,
-            &mask,
             visibility,
-        )
-        .with_distance_bias(&distance_bias);
+        );
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);

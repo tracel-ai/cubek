@@ -1,8 +1,9 @@
+use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::attention::AttentionVisibility;
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
@@ -39,8 +40,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
-    mask: ComptimeOption<&TileTensor<'static>>,
-    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -51,8 +51,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
-    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
     let key = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
     let value = TileStepReads::<EV>::from_tile(&value.tile(&partitioning));
 
@@ -61,16 +60,14 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     let first_step = run.region(0);
     let q = query.tile(&partitioning);
 
-    let visible = VisibleKeys::new(
+    let visible = tables.visible_keys(
         len,
         &ComptimeOption::new_None(),
         &first_step,
         queries,
         keys,
-        &mask,
         visibility,
-    )
-    .with_distance_bias(&distance_bias);
+    );
     let turn = visible.interleaved_key_turn(
         &first_step,
         &run,
@@ -132,8 +129,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
-    mask: ComptimeOption<&TileTensor<'static>>,
-    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -144,8 +140,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
-    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
     let key = PackedStepReads {
         tile: key.tile(&partitioning),
         fixup: key_fixup.map(|fixup| fixup.tile(&partitioning)),
@@ -160,16 +155,14 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     let first_step = run.region(0);
     let q = query.tile(&partitioning);
 
-    let visible = VisibleKeys::new(
+    let visible = tables.visible_keys(
         len,
         &ComptimeOption::new_None(),
         &first_step,
         queries,
         keys,
-        &mask,
         visibility,
-    )
-    .with_distance_bias(&distance_bias);
+    );
     let turn = visible.interleaved_key_turn(
         &first_step,
         &run,
