@@ -94,22 +94,16 @@ impl Reduction {
     }
 }
 
-/// The workspace `reduction`'s caller gives it on `client`, as large as any routine asks, its
-/// counters away from zero.
+/// The workspace `reduction`'s caller gives it on `client`, as large as any routine asks.
 pub fn given_workspace(client: &Client, reduction: &Reduction) -> ReduceWorkspace {
-    let workspace = ReduceWorkspaceAllocator::allocate(
+    ReduceWorkspaceAllocator::allocate(
         client,
         &reduction.shape,
         reduction.axis,
         reduction.operation,
         reduction.elements(),
         ReduceOutputMode::Single,
-    );
-    let counter_bytes = workspace.arrivals.size_in_used() as usize;
-    ReduceWorkspace {
-        arrivals: client.create_from_slice(&vec![7; counter_bytes]),
-        ..workspace
-    }
+    )
 }
 
 /// `reduction`'s output on `client`, every cell starting away from zero.

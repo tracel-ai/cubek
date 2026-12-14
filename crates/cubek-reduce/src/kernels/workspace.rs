@@ -21,16 +21,21 @@ pub const WORKSPACE_CHECKED_BY_PREPARE: &str =
 /// # Assumptions
 ///
 /// - Its buffers live on the client the tensors it is given with launch on.
+/// - Every counter of `arrivals` holds zero when the caller first gives the workspace.
 /// - The launches given one workspace run sequentially, each starting after the previous ends.
 /// - Its three buffers are disjoint from each other and from the input and outputs of every launch
 ///   given them.
+///
+/// # Guarantees
+///
+/// - Every launch leaves the counters at zero, so one workspace serves every launch after it.
 #[derive(Debug, Clone)]
 pub struct ReduceWorkspace {
     /// The partials, in the accumulator's element.
     pub partials: Handle,
     /// The partials' indices, in `u32`.
     pub partial_indices: Handle,
-    /// The arrival counters, `u32` each, which a launch zeroes before it counts in them.
+    /// The arrival counters, `u32` each, zero.
     pub arrivals: Handle,
 }
 
