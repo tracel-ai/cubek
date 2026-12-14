@@ -68,7 +68,25 @@ impl HostAttention {
         value: impl Fn(usize, usize) -> f64,
         val_dim: usize,
     ) -> HostAttended {
-        let scores = self.scores(query, seen, key);
+        self.attend_biased(query, seen, key, |_| 0.0, value, val_dim)
+    }
+
+    /// [`attend`](Self::attend) with `bias(j)` added to key `j`'s score.
+    pub fn attend_biased(
+        &self,
+        query: &[f64],
+        seen: &[usize],
+        key: impl Fn(usize, usize) -> f64,
+        bias: impl Fn(usize) -> f64,
+        value: impl Fn(usize, usize) -> f64,
+        val_dim: usize,
+    ) -> HostAttended {
+        let scores: Vec<f64> = self
+            .scores(query, seen, key)
+            .into_iter()
+            .zip(seen)
+            .map(|(score, &j)| score + bias(j))
+            .collect();
         let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let weights: Vec<f64> = scores.iter().map(|score| (score - max).exp()).collect();
         let total: f64 = weights.iter().sum();

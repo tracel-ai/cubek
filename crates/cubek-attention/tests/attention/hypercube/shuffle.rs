@@ -5,7 +5,8 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODE_WINDOWED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -74,4 +75,23 @@ fn every_partial_setting_decodes_through_a_window() {
 fn every_last_arrival_setting_decodes_through_a_window() {
     let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
     forward.check(forward.at_every_setting(&[DECODE_WINDOWED]));
+}
+
+/// The partial routine's lead under a distance bias, its keys split across cubes and merged by a
+/// second launch, on a decode step and through a window, and over a paged cache: each cube's
+/// partial holds the bias of its own keys.
+#[test]
+fn the_partial_routine_merged_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
+    forward.check(forward.at_its_lead(&DECODES_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+}
+
+/// The last arrival's lead under a distance bias, on a decode step and through a window, and
+/// over a paged cache.
+#[test]
+fn the_last_arrival_routine_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    forward.check(forward.at_its_lead(&DECODES_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
 }
