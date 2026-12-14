@@ -108,8 +108,16 @@ impl CubeStagedAttentionMicrokernelSettings {
 
     /// Whether a plane on `hw` holds its query where these settings name it: in registers it is the
     /// `A` of the manual `mma`, which a device that offers none declines.
-    fn held_as_named(&self, hw: &Hardware) -> bool {
+    pub(crate) fn held_as_named(&self, hw: &Hardware) -> bool {
         self.plane.query == QueryHolder::Stage || manual_mma(hw).next().is_some()
+    }
+
+    /// Append `item` to `listed` unless `listed` already contains an equal entry.
+    pub(crate) fn push_unique<T: PartialEq>(mut listed: Vec<T>, item: T) -> Vec<T> {
+        if !listed.contains(&item) {
+            listed.push(item);
+        }
+        listed
     }
 
     /// A star off `lead`: each larger box of fragments, each count of heads, two and four planes
@@ -361,16 +369,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             .chain(one_head_planes)
             .chain(windowed_small_planes)
             .chain(values_along_keys)
-            .fold(Vec::new(), Self::listed_once)
-    }
-
-    /// `listed` with `settings` after it, unless it already holds them: two entries that once
-    /// differed in what only the tile now decides are one setting.
-    fn listed_once(mut listed: Vec<Self>, settings: Self) -> Vec<Self> {
-        if !listed.contains(&settings) {
-            listed.push(settings);
-        }
-        listed
+            .fold(Vec::new(), Self::push_unique)
     }
 }
 
@@ -386,5 +385,24 @@ impl core::fmt::Display for CubeStagedAttentionMicrokernelSettings {
             self.pipelining,
             self.layout
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `push_unique` appends an item that is not yet in the list.
+    #[test]
+    fn push_unique_appends_unseen_item() {
+        let listed = CubeStagedAttentionMicrokernelSettings::push_unique(vec![1usize, 2], 3);
+        assert_eq!(listed, vec![1, 2, 3]);
+    }
+
+    /// `push_unique` skips an item already present without altering existing order.
+    #[test]
+    fn push_unique_skips_duplicate_preserving_order() {
+        let listed = CubeStagedAttentionMicrokernelSettings::push_unique(vec![3usize, 1, 2], 1);
+        assert_eq!(listed, vec![3, 1, 2]);
     }
 }

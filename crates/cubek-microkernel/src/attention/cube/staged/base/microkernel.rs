@@ -1,6 +1,6 @@
 use super::CubeStagedAttentionMicrokernel;
 use crate::attention::walkers::{
-    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_plane_partials,
+    PlaneFragmentAttention, plane_slot_box, query_for_planes, store_fragment_plane_partials,
 };
 use crate::attention::{DV, InterleavedStepTurn, S, StepBias, StepRange, StepSplit};
 use crate::split_keys_merge::SlotBox;
@@ -129,7 +129,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    store_fragment_plane_partials::<EA, EV>(
         &mut planes,
         &run,
         turn.cube_slot,
@@ -137,7 +137,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.planes_merge_over(out.space().extent(DV))),
+        microkernel.plane.seq_q(),
         splits,
     )
 }
@@ -375,7 +375,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
 ) {
-    store_plane_partials::<EA, Const<1>, PlaneFragmentAttention<EA, EV>>(
+    store_fragment_plane_partials::<EA, EV>(
         planes,
         &cube.walk(),
         holder,
@@ -383,7 +383,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
         slot_max,
         slot_sum,
         microkernel.layout,
-        microkernel.planes_merge_over(value_dim),
+        microkernel.plane.seq_q(),
         splits,
     );
 

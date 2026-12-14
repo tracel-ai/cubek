@@ -209,10 +209,10 @@ impl HypercubeStagedAttentionMicrokernel {
     }
 }
 
-/// Its planes.
+/// Its plane, and any multi-head or multi-plane cube counts.
 impl core::fmt::Display for HypercubeStagedAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.cube.plane())
+        write!(f, "{}{}", self.cube.plane(), self.cube.layout())
     }
 }
 
@@ -231,7 +231,7 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
     }
 
     /// Its staged cube's candidates at its cube's settings, where they hold one plane along the
-    /// keys: a staging cube's planes leave their slots through one window of the cube's queries.
+    /// keys: a staging cube's planes drain their slots in turns through one single-plane window.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
@@ -273,5 +273,75 @@ impl AttentionMicrokernel for HypercubeStagedAttentionMicrokernel {
     /// Its cube's.
     fn served(&self, item: &AttentionWorkItem) -> AttentionWorkItem {
         self.cube.served(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::cube::CubeStagedAttentionMicrokernelSettings;
+    use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn staged_microkernel(
+        heads: usize,
+        planes_along_queries: usize,
+    ) -> HypercubeStagedAttentionMicrokernel {
+        let hw = devices::offering_cmma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: F16,
+                value: F16,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: heads.max(1),
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let settings = HypercubeStagedAttentionMicrokernelSettings {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                heads: NonZeroUsize::new(heads).unwrap(),
+                planes_along_queries: NonZeroUsize::new(planes_along_queries).unwrap(),
+                ..HypercubeStagedAttentionMicrokernelSettings::DEFAULT.cube
+            },
+        };
+        HypercubeStagedAttentionMicrokernel::best(&hw, &item, &settings)
+            .expect("the device runs staged fragment attention")
+    }
+
+    /// Single-head, single-plane staged hypercube microkernels display only their plane.
+    #[test]
+    fn display_omits_unit_cube_counts() {
+        let mk = staged_microkernel(1, 1);
+        assert_eq!(format!("{mk}"), format!("{}", mk.cube().plane()));
+    }
+
+    /// Multi-head and multi-plane cube counts appear in `Display` output when greater than one.
+    #[test]
+    fn display_includes_non_unit_cube_counts() {
+        let mk = staged_microkernel(4, 2);
+        assert_eq!(
+            format!("{mk}"),
+            format!("{} heads=4 planes_along_queries=2", mk.cube().plane())
+        );
     }
 }

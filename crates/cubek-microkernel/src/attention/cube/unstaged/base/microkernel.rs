@@ -1,8 +1,8 @@
 use super::CubeUnstagedAttentionMicrokernel;
 use crate::attention::plane::{StepReads, StepReadsExpand};
 use crate::attention::walkers::{
-    PlaneShuffleAttention, row_group, split_planes_in_slots, store_plane_partials, walk_pages,
-    walk_reading_ahead,
+    PlaneShuffleAttention, row_group, split_planes_in_slots, store_shuffle_plane_partials,
+    walk_pages, walk_reading_ahead,
 };
 use crate::attention::{S, StepRange, VisibleKeys};
 use crate::split_keys_merge::SlotBox;
@@ -98,7 +98,7 @@ pub fn cube_unstaged_attention_partial_microkernel<
         microkernel,
     );
 
-    store_plane_partials::<EA, N, PlaneShuffleAttention<EA, N>>(
+    store_shuffle_plane_partials::<EA, N>(
         &mut planes,
         &run,
         cube_slot,
@@ -247,11 +247,8 @@ fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L:
     );
     let merge = microkernel.planes_merge_over(value_dim);
     let layout = microkernel.layout;
-    let (mut slot_out, mut slot_max, mut slot_sum) = split_planes_in_slots::<
-        EA,
-        N,
-        PlaneShuffleAttention<EA, N>,
-    >(&mut planes, &cube.walk(), layout, merge);
+    let (mut slot_out, mut slot_max, mut slot_sum) =
+        split_planes_in_slots::<EA, N>(&mut planes, &cube.walk(), layout, merge);
 
     let queries = merge.queries();
 

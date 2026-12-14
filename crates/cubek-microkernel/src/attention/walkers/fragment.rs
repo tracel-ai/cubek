@@ -35,6 +35,24 @@ impl StagedCache {
     }
 }
 
+/// One plane's shared-memory drain windows allocated at cube scope so planes drain their
+/// unnormalized partials in turns rather than reserving an output window per plane simultaneously.
+///
+/// # Assumptions
+///
+/// - `out` spans `[G = 1, Q = seq_q, DV = val_dim]` row-major in shared memory at the
+///   accumulation element, nested at the plane placement depth matching
+///   [`PlaneFragmentAttention::sum_at`] (for example from `smem_box()`).
+/// - `max` and `sum` each span `[G = 1, Q = seq_q]` row-major in shared memory at the
+///   accumulation element with [`ComputeScope::Plane`](cubecl::tile::space::ComputeScope::Plane)
+///   placement.
+#[derive(CubeType, Clone)]
+pub struct FragmentPartialScratch {
+    pub out: Tile,
+    pub max: Tile,
+    pub sum: Tile,
+}
+
 /// Planes running the plane fragment microkernel over staged keys and values: each plane's sum of
 /// its rows' outputs in fragments held across the walk, its score where the microkernel keeps it,
 /// and the softmax state of its rows, kept where the score is.
@@ -135,7 +153,6 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     pub fn cache(&self) -> StagedCache {
         self.cache.clone()
     }
-
     /// `plane`'s rows of the sum its stages' products add into, undivided, under the part of the
     /// values' scale their decode leaves it, which it is multiplied by as it drains.
     pub fn sum_at(&self, plane: &Region) -> Tile {
@@ -161,24 +178,38 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         }
     }
 
-    /// `plane`'s own rows of `walk`'s first step left undivided in slots, the first `rows` of
-    /// them: row `r`'s output, running max and running sum at slot `first_slot + r · row_stride`
-    /// of `slot_out`, `slot_max` and `slot_sum`.
+    /// `plane`'s own rows left undivided in slots through the cube-owned single-plane `scratch`,
+    /// the first `rows` of them: row `r`'s output, running max and running sum at slot
+    /// `first_slot + r · row_stride` of `slot_out`, `slot_max` and `slot_sum`.
     ///
-    /// The plane's sum is drained, as it stands, into its window of a scratch of the walk's step,
-    /// multiplied by the values' scale, and its rows' softmax state, which no scale of the values
-    /// enters, into two more, a cell a row, each written by a unit that holds it
-    /// ([`OnlineSoftmax::store_rows`]); then each row's elements are copied from there into its
-    /// slot by the plane's units in turn, beside its state. Under a probability scale that state
-    /// is the max the softmax keeps and a sum under the scale, beside an output under the same
-    /// scale: a slot that merges as a plain one does. The scratches hold the walk's rows once, so
-    /// planes holding the same rows would share them: its walker holds one plane along the keys
-    /// where it stores this way.
+    /// # Assumptions
+    ///
+    /// - `scratch` satisfies [`FragmentPartialScratch`]'s Assumptions for this plane's configured
+    ///   query rows (`seq_q`) and a static [`DV`] value dimension.
+    /// - `plane` has exclusive access to `scratch` for the duration of this call.
+    /// - All units of `plane` execute uniformly.
+    /// - `plane` is a plane region of the walk this attention was opened over.
+    /// - Invoked at most once per `plane` when values carry a scale, because draining applies
+    ///   carried value scales to the plane's sum in place.
+    /// - `slot_out`, `slot_max`, and `slot_sum` have length covering `first_slot + r * row_stride`
+    ///   for every `0 <= r < rows.min(seq_q)`, with `val_dim` elements per `slot_out` entry.
+    ///
+    /// # Guarantees
+    ///
+    /// - Drains `plane`'s unnormalized sum (with the values' scale applied) and softmax `(max, sum)`
+    ///   through `scratch` using only `sync_plane()`, and writes the first `rows.min(seq_q)` rows
+    ///   into `slot_out`, `slot_max`, and `slot_sum`.
+    ///
+    /// # Panics
+    ///
+    /// - Panics at expansion time when `scratch.out` violates the Assumption that it spans a
+    ///   static [`DV`] dimension, or when `scratch` violates [`FragmentPartialScratch`]'s
+    ///   shared-memory placement Assumptions required by `drained_into` and `store_rows`.
     #[allow(clippy::too_many_arguments)]
     pub fn store_partial(
         &mut self,
-        walk: &Walk,
         plane: &Region,
+        scratch: &FragmentPartialScratch,
         slot_out: &mut [Vector<EA, Const<1>>],
         slot_max: &mut [EA],
         slot_sum: &mut [EA],
@@ -186,14 +217,10 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         row_stride: usize,
         rows: usize,
     ) {
-        let window = Tile::scratch::<EA>(walk, comptime!(vec![G, Q, DV]), StageStorage::STRIDED);
-        let rows_window = window.at(plane);
-        self.sum_at(plane).drained_into(&rows_window);
+        self.sum_at(plane).drained_into(&scratch.out);
 
-        let mut max =
-            Tile::scratch::<EA>(walk, comptime!(vec![G, Q]), StageStorage::STRIDED).at(plane);
-        let mut sum =
-            Tile::scratch::<EA>(walk, comptime!(vec![G, Q]), StageStorage::STRIDED).at(plane);
+        let mut max = scratch.max.clone();
+        let mut sum = scratch.sum.clone();
 
         self.softmax
             .store_rows(&self.score.at(plane).scores(), &mut max, &mut sum);
@@ -201,24 +228,22 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         // The fragments' cells and the rows' state land in the windows before they are read.
         sync_plane();
 
-        let value = comptime!(rows_window.space().extent(DV));
-        let read = rows_window.flat::<EA, Const<1>>();
-        let (max, sum) = (max.flat::<EA, Const<1>>(), sum.flat::<EA, Const<1>>());
+        let value = comptime!(scratch.out.space().extent(DV));
 
         #[unroll]
         for r in 0..comptime!(self.microkernel.seq_q()) {
             if r < rows {
-                let slot = first_slot + r * row_stride;
-                let mut d = UNIT_POS_PLANE as usize;
-                while d < value {
-                    slot_out[slot * value + d] = read.read(r * value + d);
-                    d += PLANE_DIM as usize;
-                }
-
-                if UNIT_POS_PLANE == 0 {
-                    slot_max[slot] = max.read(r).extract(0usize);
-                    slot_sum[slot] = sum.read(r).extract(0usize);
-                }
+                copy_partial_row::<EA>(
+                    &scratch.out,
+                    &max,
+                    &sum,
+                    slot_out,
+                    slot_max,
+                    slot_sum,
+                    r,
+                    first_slot + r * row_stride,
+                    value,
+                );
             }
         }
     }
@@ -247,6 +272,56 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         sum.zero();
         sum
     }
+}
+
+/// Copy row `row` of `out`, `max`, and `sum` into `slot` of `slot_out`, `slot_max`, and
+/// `slot_sum`.
+///
+/// # Assumptions
+///
+/// - `row` is within the plane's drained rows, `slot` is in bounds of `slot_out`, `slot_max`,
+///   and `slot_sum`, and `out` holds `value` elements per row.
+#[cube]
+fn copy_partial_row<EA: Float>(
+    out: &Tile,
+    max: &Tile,
+    sum: &Tile,
+    slot_out: &mut [Vector<EA, Const<1>>],
+    slot_max: &mut [EA],
+    slot_sum: &mut [EA],
+    row: usize,
+    slot: usize,
+    #[comptime] value: usize,
+) {
+    let read = out.flat::<EA, Const<1>>();
+    let mut d = UNIT_POS_PLANE as usize;
+    while d < value {
+        slot_out[slot * value + d] = read.read(row * value + d);
+        d += PLANE_DIM as usize;
+    }
+
+    if UNIT_POS_PLANE == 0 {
+        write_partial_row_state::<EA>(max, sum, slot_max, slot_sum, row, slot);
+    }
+}
+
+/// Write row `row`'s running max and sum into `slot` of `slot_max` and `slot_sum`.
+///
+/// # Assumptions
+///
+/// - Called by lane 0 of the plane with `row` and `slot` in bounds.
+#[cube]
+fn write_partial_row_state<EA: Float>(
+    max: &Tile,
+    sum: &Tile,
+    slot_max: &mut [EA],
+    slot_sum: &mut [EA],
+    row: usize,
+    slot: usize,
+) {
+    let (max, sum) = (max.flat::<EA, Const<1>>(), sum.flat::<EA, Const<1>>());
+    slot_max[slot] = max.read(row).extract(0usize);
+    slot_sum[slot] = sum.read(row).extract(0usize);
 }
 
 /// A stage's score as its plane keeps it between the two multiplications ([`ScoreHolder`]): the
@@ -390,7 +465,7 @@ impl StageScore {
         #[comptime] value_product: PlaneFragmentMatmulMicrokernel,
     ) {
         match self {
-            StageScore::Window(scores, probabilities) => Self::window_step::<EA>(
+            StageScore::Window(scores, probabilities) => StageScore::window_step::<EA>(
                 stage,
                 sum,
                 scores,
@@ -406,7 +481,7 @@ impl StageScore {
                 fragments,
                 value_product,
             ),
-            StageScore::Fragments(logits) => Self::fragments_step::<EA, E>(
+            StageScore::Fragments(logits) => StageScore::fragments_step::<EA, E>(
                 stage,
                 sum,
                 logits,
@@ -423,7 +498,10 @@ impl StageScore {
             ),
         }
     }
+}
 
+#[cube]
+impl StageScore {
     /// [`ScoreHolder::Window`]: the score contracted on its own grid, `score_levels`, and drained
     /// into the plane's window, the softmax read there, and the probabilities cast into their
     /// window for the value's fragments to load. The plane meets on `sync_plane` between the score
