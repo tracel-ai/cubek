@@ -222,7 +222,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     #[comptime] check_box_in_bounds: bool,
 ) {
     let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility)
-        .with_distance_bias(distance_bias, query_ends, cube, queries);
+        .with_distance_bias(distance_bias);
     #[comptime]
     if check_box_in_bounds {
         run_cube_shuffle_if_in_bounds::<EA, EQ, EK, EV, EO, N>(

@@ -68,12 +68,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
         &mask,
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let active_cubes = visible.active_cubes(
         &first_step,
         microkernel.cube().seq_q(),
@@ -177,12 +172,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
         &mask,
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let active_cubes = visible.active_cubes(
         &first_step,
         microkernel.cube().seq_q(),

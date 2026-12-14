@@ -56,12 +56,7 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
         &mask,
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
 
     let q = query.tile(&partitioning);
     let k = key

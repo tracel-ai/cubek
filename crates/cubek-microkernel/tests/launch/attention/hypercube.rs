@@ -345,12 +345,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         &ComptimeOption::new_None(),
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let cubes = merge.plane().splits();
     let steps = visible.steps(
         &first_step,
@@ -683,12 +678,7 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
         &ComptimeOption::new_None(),
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let q = query.tile(&partitioning);
     let k = key
         .tile(&partitioning)
@@ -765,12 +755,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
                 &ComptimeOption::new_None(),
                 visibility,
             )
-            .with_distance_bias(
-                &distance_bias,
-                &ComptimeOption::new_None(),
-                &cube,
-                queries,
-            );
+            .with_distance_bias(&distance_bias);
             let k = key.within(S, 0, visible.attended() as usize);
             let v = value.within(S, 0, visible.attended() as usize);
             let bias = visible.step_bias::<EA>(&partitioning, &cube);

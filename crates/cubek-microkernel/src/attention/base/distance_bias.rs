@@ -1,4 +1,4 @@
-use crate::attention::{B, G, KV, Q, S};
+use crate::attention::{G, Q, S};
 use cubecl::tile::procedural::MemoryValues;
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -12,8 +12,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[expand(derive(Clone))]
 pub struct DistanceBias {
     table: MemoryValues,
-    sequence: u32,
-    key_head: u32,
     first_query: u32,
 }
 
@@ -23,9 +21,7 @@ impl DistanceBias {
     /// distance along `S`.
     pub fn new(table: &Tile, owner: &Region, first_query: u32) -> DistanceBias {
         DistanceBias {
-            table: table.values(),
-            sequence: u32::cast_from(owner.origin(B)),
-            key_head: u32::cast_from(owner.origin(KV)),
+            table: table.at(owner).values(),
             first_query,
         }
     }
@@ -33,11 +29,9 @@ impl DistanceBias {
     /// The bias of query `query` of head `head` over the key `distance` positions before it.
     pub fn at<E: Numeric>(&self, head: u32, query: u32, distance: u32) -> E {
         let mut cell = Sequence::<u32>::new();
-        cell.push(self.sequence);
-        cell.push(self.key_head);
         cell.push(head);
         cell.push(self.first_query + query);
         cell.push(distance);
-        self.table.read::<E>(comptime!(vec![B, KV, G, Q, S]), &cell)
+        self.table.read::<E>(comptime!(vec![G, Q, S]), &cell)
     }
 }

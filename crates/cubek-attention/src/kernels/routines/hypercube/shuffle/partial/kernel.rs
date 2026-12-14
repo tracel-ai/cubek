@@ -64,12 +64,7 @@ pub fn hypercube_shuffle_partial_attention_kernel<
         &mask,
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let steps = visible.steps(
         &first_step,
         microkernel.cube().seq_q(),
@@ -150,12 +145,7 @@ pub fn hypercube_shuffle_partial_attention_packed_kernel<EA: Float, E: Float, N:
         &mask,
         visibility,
     )
-    .with_distance_bias(
-        &distance_bias,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-    );
+    .with_distance_bias(&distance_bias);
     let steps = visible.steps(
         &first_step,
         microkernel.cube().seq_q(),

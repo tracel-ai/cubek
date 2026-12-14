@@ -210,7 +210,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
             &mask,
             visibility,
         )
-        .with_distance_bias(&distance_bias, &ComptimeOption::new_None(), &plane, queries);
+        .with_distance_bias(&distance_bias);
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);

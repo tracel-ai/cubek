@@ -395,12 +395,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 &mask,
                 visibility,
             )
-            .with_distance_bias(
-                &distance_bias,
-                &ComptimeOption::new_None(),
-                &cube,
-                queries,
-            );
+            .with_distance_bias(&distance_bias);
             let k = key.within(S, 0, visible.attended() as usize);
             let v = value.within(S, 0, visible.attended() as usize);
             let bias = visible.step_bias::<EA>(&partitioning, &cube);
@@ -459,12 +454,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                 &mask,
                 visibility,
             )
-            .with_distance_bias(
-                &distance_bias,
-                &ComptimeOption::new_None(),
-                &cube,
-                queries,
-            );
+            .with_distance_bias(&distance_bias);
             let steps = visible.steps(
                 &cube,
                 microkernel.seq_q(),
