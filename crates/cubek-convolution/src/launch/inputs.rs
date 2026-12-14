@@ -63,7 +63,7 @@ impl<const N_SPATIAL: usize> TryFrom<ArgsRepr> for ConvolutionArgs<N_SPATIAL> {
     }
 }
 
-/// The stride, padding and dilation of one spatial dimension.
+/// The stride, padding before and after, and dilation of one spatial dimension.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialWindow {
     pub stride: usize,
@@ -125,6 +125,10 @@ pub struct TapIndex(pub usize);
 impl SpatialWindow {
     /// The extent a window of `kernel` taps yields over an `input` of that extent, zero where the
     /// dilated taps do not fit the padded input.
+    ///
+    /// # Assumptions
+    ///
+    /// The stride is at least 1.
     pub fn output(&self, input: SpatialExtent, kernel: TapCount) -> usize {
         let end = match self.end {
             EndPadding::AsBeginning => self.padding,
@@ -135,6 +139,18 @@ impl SpatialWindow {
         match padded.checked_sub(span) {
             Some(room) => room / self.stride + 1,
             None => 0,
+        }
+    }
+
+    /// This window with its end padding stated one way: omitting none is mirroring none, and
+    /// one convolution takes one tune key.
+    pub(crate) fn canonical(self) -> Self {
+        match self.padding {
+            0 => Self {
+                end: EndPadding::AsBeginning,
+                ..self
+            },
+            _ => self,
         }
     }
 
@@ -217,6 +233,12 @@ mod tests {
     fn a_causal_window_yields_an_output_of_the_input_s_extent() {
         let window = causal(1, 2, 3);
         assert_eq!(window.output(SpatialExtent(7), TapCount(3)), 7);
+    }
+
+    #[test]
+    fn omitting_no_padding_states_the_same_window() {
+        let unpadded = causal(1, 1, 1);
+        assert_eq!(unpadded.canonical().end, EndPadding::AsBeginning);
     }
 
     #[test]
