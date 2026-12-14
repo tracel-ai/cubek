@@ -237,6 +237,124 @@ fn a_mask_of_another_shape_than_the_scores_declines() {
     assert_eq!(declined, Some(ATTENTION_MASK_UNREAD));
 }
 
+/// The causal attention of one sequence's three queries of four heads over four keys of two heads,
+/// of head dim eight, float.
+fn attend_causal() -> AttentionTensors {
+    let client: Client = cubecl::test_device().client();
+    let f32 = f32::elem_type_native();
+    let queries = AttentionQueries::Dense {
+        query: zeros(&QUERY, f32),
+        lengths: one_length(),
+    };
+    let visibility = AttentionVisibility::new(true, None, QueryPlacement::Last);
+    let scoring = AttentionScoring::standard(visibility);
+    let (tensors, _) =
+        attention_into(&client, queries, float_kv(), scoring).expect("the attention is admitted");
+    tensors
+}
+
+#[test]
+fn a_distance_bias_over_the_scores_heads_and_queries_is_taken() {
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+    assert!(attend_causal().with_distance_bias(table).is_ok());
+}
+
+#[test]
+fn a_distance_bias_of_other_heads_declines() {
+    let table = zeros(&[1, 2, 3, 5], f32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_other_queries_declines() {
+    let table = zeros(&[1, 4, 2, 5], f32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_no_distance_declines() {
+    // A table of no column is a view of one cell, which no buffer holds empty.
+    let table = zeros(&[1, 4, 3, 1], f32::elem_type_native())
+        .viewed(Metadata::new([1, 4, 3, 0], [3, 1, 1, 1]));
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+/// Queries end to end are a row of the table each: a table of a batch's queries is another shape.
+#[test]
+fn a_distance_bias_of_a_batch_over_packed_queries_declines() {
+    let client: Client = cubecl::test_device().client();
+    let f32 = f32::elem_type_native();
+    let queries = AttentionQueries::Packed {
+        query: zeros(&[2, 4, 8], f32),
+        ends: zeros(&[2], u32::elem_type_native()),
+        longest: 1,
+        lengths: one_length(),
+    };
+    let kv = KvSource::new(AttentionCache::float(
+        zeros(&[2, 2, 4, 8], f32),
+        zeros(&[2, 2, 4, 8], f32),
+    ));
+    let visibility = AttentionVisibility::new(true, None, QueryPlacement::Last);
+    let scoring = AttentionScoring::standard(visibility);
+    let (tensors, _) =
+        attention_into(&client, queries, kv, scoring).expect("the attention is admitted");
+
+    let declined = tensors.with_distance_bias(zeros(&[2, 4, 1, 5], f32)).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_integers_declines() {
+    let table = zeros(&[1, 4, 3, 5], u32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+/// Several queries that no causal visibility places among the keys have no distance to them.
+#[test]
+fn a_distance_bias_over_queries_seeing_every_key_declines() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+    let declined = tensors.with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED));
+}
+
+/// A listed key's position is its slot in the list, which no distance is counted from.
+#[test]
+fn a_distance_bias_over_listed_keys_declines() {
+    let f32 = f32::elem_type_native();
+    let kv = KvSource::new(AttentionCache::Float {
+        key: zeros(&VALUE, f32),
+        value: zeros(&VALUE, f32),
+        scales: CacheScales::default(),
+        blocks: Some(KeyBlocks {
+            table: zeros(&[1, 1], u32::elem_type_native()),
+            position_count: NonZeroUsize::MIN,
+        }),
+    });
+    let tensors = attend_over(kv).expect("listed keys, attended whole");
+    let table = zeros(&[1, 4, 3, 5], f32);
+
+    let declined = tensors.with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
+}
+
 /// Two sequences' two queries end to end, over their float keys and values.
 fn attend_packed_queries(ends: PlainTensor) -> Result<AttentionTensors, Decline> {
     let client: Client = cubecl::test_device().client();

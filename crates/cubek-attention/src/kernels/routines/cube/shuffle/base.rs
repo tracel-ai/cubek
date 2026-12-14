@@ -195,6 +195,7 @@ impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttention
                 binding.out,
                 binding.logsumexp.into(),
                 binding.mask.into(),
+                binding.distance_bias.into(),
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,

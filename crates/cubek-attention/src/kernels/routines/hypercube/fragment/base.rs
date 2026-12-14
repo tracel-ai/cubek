@@ -246,6 +246,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 slot_max,
                 slot_sum,
                 binding.mask.into(),
+                binding.distance_bias.into(),
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,

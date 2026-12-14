@@ -297,18 +297,22 @@ impl<'a> AttentionBinder<'a> {
                     .map(Bound::arg)
             })
             .transpose()?;
+        // A table read a cell a score, over the scores' dimensions, in its own element.
+        let score_table = |table: &Option<PlainTensor>| {
+            table
+                .as_ref()
+                .map(|table| {
+                    arg(table, &[B, KV, G, Q, S], 1, table.elem())
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)
+                        .map(Bound::arg)
+                })
+                .transpose()
+        };
         // A cell a read: a mask broadcast over a dim lies there at stride zero.
-        let mask = self
-            .tensors
-            .mask
-            .as_ref()
-            .map(|mask| {
-                arg(mask, &[B, KV, G, Q, S], 1, mask.elem())
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
-            })
-            .transpose()?;
+        let mask = score_table(&self.tensors.mask)?;
+        // Read at the key's distance along `S`: one past the table's extent reads zero.
+        let distance_bias = score_table(&self.tensors.distance_bias)?;
         // The query last: one read at another element was converted into the workspace.
         let query = match query {
             AttentionQueryArg::AsStored => &self.tensors.query,
@@ -332,6 +336,7 @@ impl<'a> AttentionBinder<'a> {
             out,
             logsumexp,
             mask,
+            distance_bias,
             lengths: self.tensors.lengths.binding().clone().into_tensor_arg(),
             query_ends: match &self.tensors.queries {
                 AdmittedQueries::EndToEnd { ends, .. } => {

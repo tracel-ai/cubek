@@ -197,6 +197,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 binding.out,
                 binding.logsumexp.into(),
                 binding.mask.into(),
+                binding.distance_bias.into(),
                 binding.lengths,
                 problem.query_count as u32,
                 problem.key_count as u32,

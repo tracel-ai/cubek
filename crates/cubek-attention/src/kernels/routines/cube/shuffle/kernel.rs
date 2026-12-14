@@ -10,8 +10,8 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, VisibleKeys};
 /// launch binds one. Each operand is read in its own element and widened into the sum, `EA`:
 /// the query in `EQ`, the keys in `EK`, the values in `EV`; the output is written in `EO`.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `query_ends`, `queries`,
-///   `max_q_blocks`, `keys`, `scale`, `compact`: as `cube_staged_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `query_ends`,
+///   `queries`, `max_q_blocks`, `keys`, `scale`, `compact`: as `cube_staged_attention_kernel`'s.
 #[allow(
     clippy::clone_on_copy,
     reason = "cube macro expands ComptimeOption clone"
@@ -31,6 +31,7 @@ pub fn cube_shuffle_attention_kernel<
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -45,6 +46,7 @@ pub fn cube_shuffle_attention_kernel<
     #[define(EA, EQ, EK, EV, EO)] _elements: [ElemType; 5],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
 
     let q = query.tile(&partitioning);
     let k = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
@@ -63,6 +65,7 @@ pub fn cube_shuffle_attention_kernel<
             &o,
             &lse,
             &mask,
+            &distance_bias,
             len,
             &query_ends,
             queries,
@@ -84,6 +87,7 @@ pub fn cube_shuffle_attention_kernel<
                     &o,
                     &lse,
                     &mask,
+                    &distance_bias,
                     len,
                     &query_ends,
                     queries,
@@ -108,6 +112,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
     o: &Tile,
     lse: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
+    distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -135,6 +140,7 @@ fn run_compact_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N:
             o,
             lse,
             mask,
+            distance_bias,
             len,
             query_ends,
             queries,
@@ -157,6 +163,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
     o: &Tile,
     lse: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
+    distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -177,6 +184,7 @@ fn run_routed_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: 
                     o,
                     lse,
                     mask,
+                    distance_bias,
                     len,
                     query_ends,
                     queries,
@@ -202,6 +210,7 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     o: &Tile,
     lse: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
+    distance_bias: &ComptimeOption<Tile>,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -212,7 +221,8 @@ fn run_cube_shuffle<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float, N: Si
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
 ) {
-    let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility);
+    let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility)
+        .with_distance_bias(distance_bias, query_ends, cube, queries);
     #[comptime]
     if check_box_in_bounds {
         run_cube_shuffle_if_in_bounds::<EA, EQ, EK, EV, EO, N>(

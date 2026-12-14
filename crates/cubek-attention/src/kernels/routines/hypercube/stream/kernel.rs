@@ -16,8 +16,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// so every run but the last holds the same steps whatever the keys. A cube whose run is empty
 /// touches no box and leaves at once.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
-///   `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `distance_bias`, `len`, `queries`,
+///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -36,6 +36,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -48,6 +49,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -82,7 +84,8 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             keys,
             &mask,
             visibility,
-        );
+        )
+        .with_distance_bias(&distance_bias, &ComptimeOption::new_None(), &cube, queries);
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.step_bias::<EA>(&partitioning, &cube);

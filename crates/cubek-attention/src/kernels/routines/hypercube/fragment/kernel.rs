@@ -8,7 +8,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The
 /// output is read for the shape of what its planes sum into.
 ///
-/// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
+/// - `query`, `key`, `value`, `mask`, `distance_bias`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
@@ -28,6 +28,7 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     mask: ComptimeOption<&TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -40,6 +41,7 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
 ) {
     let mask = mask.map(|mask| mask.tile(&partitioning));
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
 
     // The cube level's walk, this cube's run of the steps of keys: once for the staging ring,
     // once for where the slots lie.
@@ -53,6 +55,12 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
         keys,
         &mask,
         visibility,
+    )
+    .with_distance_bias(
+        &distance_bias,
+        &ComptimeOption::new_None(),
+        &first_step,
+        queries,
     );
 
     let q = query.tile(&partitioning);
