@@ -431,7 +431,7 @@ impl CubeShuffleMatmulMicrokernel {
         let planes = PlaneShuffleMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneShuffleMatmulMicrokernel::candidates(hw, item, settings));
-        planes.into_iter().flatten().filter_map(move |plane| {
+        flatten_optional(planes).filter_map(move |plane| {
             let planes = match plane.blocks() {
                 None => col_weight.then_some(target)?,
                 Some(_) => target.min(plane.turns()?),
@@ -459,7 +459,7 @@ impl CubeShuffleMatmulMicrokernel {
         let planes = PlaneFragmentMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneFragmentMatmulMicrokernel::candidates(hw, item, settings));
-        planes.into_iter().flatten().filter_map(move |plane| {
+        flatten_optional(planes).filter_map(move |plane| {
             let windows = item.blocks?.k / plane.tile_extent(plane.dimensions().k);
             Some(Self {
                 plane: CubeShufflePlaneDispatch::Fragment(plane),
@@ -638,6 +638,12 @@ fn shuffle_vectors(
     float.into_iter().flatten()
 }
 
+/// Flattens an optional iterator by advancing it in place, keeping a single copy
+/// of the iterator state.
+fn flatten_optional<I: Iterator>(mut iter: Option<I>) -> impl Iterator<Item = I::Item> {
+    core::iter::from_fn(move || iter.as_mut()?.next())
+}
+
 /// Whether a cube shuffle admits `item` ([`Microkernel::admits`]): of a float rhs on matmul's own
 /// dimensions and in cols, or of a packed rhs on its block-split space, either way its words lie,
 /// which one of its planes admits.
@@ -709,10 +715,7 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
                 (None, Some(Self::fragment_cubes(hw, item, plane, target)))
             }
         };
-        shuffle
-            .into_iter()
-            .flatten()
-            .chain(fragment.into_iter().flatten())
+        flatten_optional(shuffle).chain(flatten_optional(fragment))
     }
 
     /// Its planes read as the plane microkernel's: a col rhs's step down `K`, merged with the
