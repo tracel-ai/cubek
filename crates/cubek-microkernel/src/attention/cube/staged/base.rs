@@ -68,8 +68,9 @@ impl CubeStagedAttentionMicrokernel {
     /// The cube meets on `sync_cube`, its planes each on their own `sync_plane`.
     ///
     /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes the first
-    /// `steps`, each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are
-    /// windowed to it.
+    /// `steps`, each held as `storage`; `out`, `logsumexp`, `sinks`, `query`, `key`, `value` and
+    /// `bias` are windowed to it. Where there are `sinks`, one logit a row with no value, each
+    /// row's softmax takes it in once, and the logsumexp counts it.
     ///
     /// # Assumptions
     ///
@@ -87,6 +88,7 @@ impl CubeStagedAttentionMicrokernel {
         cube: &Region,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -99,6 +101,7 @@ impl CubeStagedAttentionMicrokernel {
             cube,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,
@@ -340,6 +343,7 @@ impl CubeStagedAttentionMicrokernel {
         run: &Walk,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -362,6 +366,7 @@ impl CubeStagedAttentionMicrokernel {
             run,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,

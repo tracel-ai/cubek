@@ -303,6 +303,7 @@ fn run_cube_shuffle_active<EA: Float, EQ: Float, EK: Float, EV: Float, EO: Float
             cube,
             &o.at(cube),
             &lse.clone().map(|lse| lse.at(cube)),
+            &ComptimeOption::new_None(),
             &q.at(cube),
             k,
             v,

@@ -98,6 +98,7 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
@@ -158,6 +159,11 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
+        // A logit a query, read by whoever holds its row.
+        let sinks = sinks
+            .map(|sinks| bound(sinks, item.sum, 1, &[B, KV, G, Q]).build())
+            .transpose()?;
+        let sinks = sinks.map(|sinks| sinks.arg()).into();
         // A table of distances over the queries, read a cell a score.
         let distance_bias = distance_bias
             .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
@@ -179,6 +185,7 @@ impl AttentionLaunch for CubeStagedAttentionLaunch {
                 value.arg(),
                 out.arg(),
                 logsumexp,
+                sinks,
                 no_mask,
                 distance_bias,
                 lengths,
@@ -257,6 +264,7 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
@@ -317,6 +325,11 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
             .transpose()?;
+        // A logit a query, read by whoever holds its row.
+        let sinks = sinks
+            .map(|sinks| bound(sinks, item.sum, 1, &[B, KV, G, Q]).build())
+            .transpose()?;
+        let sinks = sinks.map(|sinks| sinks.arg()).into();
         // A table of distances over the queries, read a cell a score.
         let distance_bias = distance_bias
             .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
@@ -340,6 +353,7 @@ impl AttentionLaunch for CubeUnstagedAttentionLaunch {
                 value.arg(),
                 out.arg(),
                 logsumexp,
+                sinks,
                 no_mask,
                 distance_bias,
                 lengths,
@@ -365,6 +379,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -384,6 +399,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
     let value = value.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for sequence in &partitioning {
         for cube in sequence {
             let visible = VisibleKeys::new(
@@ -404,6 +420,7 @@ fn cube_staged_attention_kernel<EA: Float, ES: Float>(
                 &cube,
                 &o.at(&cube),
                 &lse.clone().map(|lse| lse.at(&cube)),
+                &sinks.clone().map(|sinks| sinks.at(&cube)),
                 &q.at(&cube),
                 &k.at(&cube),
                 &v.at(&cube),
@@ -424,6 +441,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -443,6 +461,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
     let v = TileStepReads::<E>::from_tile(&value.tile(&partitioning));
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for sequence in &partitioning {
         for cube in sequence {
             let visible = VisibleKeys::new(
@@ -467,6 +486,7 @@ fn cube_unstaged_attention_kernel<EA: Float, E: Float, N: Size>(
                     &cube,
                     &o.at(&cube),
                     &lse.clone().map(|lse| lse.at(&cube)),
+                    &sinks.clone().map(|sinks| sinks.at(&cube)),
                     &q.at(&cube),
                     &k,
                     &v,

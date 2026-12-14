@@ -98,7 +98,9 @@ pub trait AttentionLaunch: Debug {
     /// `visibility` says. Where `distance_bias` is given, `[1, 1, 1, queries, extent]` in the sum's
     /// element, the score of a query over the key `d` positions before it takes its cell `d`, and
     /// nothing at `extent` or past it. Where `logsumexp` is given, `[1, 1, 1, queries]` in the
-    /// sum's element, each query's `ln Σ exp(score)` over the keys it sees lands there.
+    /// sum's element, each query's `ln Σ exp(score)` over the keys it sees lands there. Where
+    /// `sinks` is given, `[1, 1, 1, queries]` in the sum's element, each query's logit is one more
+    /// score, with a value of zero, in its softmax and its logsumexp.
     ///
     /// # Errors
     ///
@@ -112,6 +114,7 @@ pub trait AttentionLaunch: Debug {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,

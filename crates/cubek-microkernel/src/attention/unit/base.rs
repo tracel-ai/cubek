@@ -40,8 +40,9 @@ impl UnitAttentionMicrokernel {
     /// barrier.
     ///
     /// `rows` is the region the unit owns, its walk the steps of keys; `out`, `logsumexp`,
-    /// `query`, `key`, `value` and `bias` are windowed to it, the bias read at each score's own
-    /// coordinates.
+    /// `sinks`, `query`, `key`, `value` and `bias` are windowed to it, the bias read at each
+    /// score's own coordinates. Where there are `sinks`, one logit a row with no value, each row's
+    /// softmax takes it in once, and the logsumexp counts it.
     ///
     /// # Assumptions
     ///
@@ -60,6 +61,7 @@ impl UnitAttentionMicrokernel {
         rows: &Region,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -68,7 +70,8 @@ impl UnitAttentionMicrokernel {
         scale: EA,
     ) {
         microkernel::unit_attention_microkernel::<EA>(
-            rows, out, logsumexp, query, key, value, bias, steps, scale, self.score, self.value,
+            rows, out, logsumexp, sinks, query, key, value, bias, steps, scale, self.score,
+            self.value,
         )
     }
 }

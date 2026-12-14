@@ -13,6 +13,7 @@ pub fn unit_attention_microkernel<EA: Float>(
     rows: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -44,7 +45,12 @@ pub fn unit_attention_microkernel<EA: Float>(
         );
     }
 
-    sum.along(DV).mul(&softmax.recip_l());
+    let recip = #[comptime]
+    match sinks {
+        ComptimeOption::Some(sinks) => softmax.recip_l_with_sinks(bias, sinks),
+        ComptimeOption::None => softmax.recip_l(),
+    };
+    sum.along(DV).mul(&recip);
     sum.mul(&value_scale).drained_into(out);
 
     #[comptime]

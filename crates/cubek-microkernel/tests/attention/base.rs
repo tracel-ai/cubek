@@ -1,6 +1,7 @@
 //! What every attention microkernel computes alone: `softmax(scale · q · kᵀ) · v` over one batch
 //! and one head, each query over the keys a visibility lets it see, all row-major, and each
-//! query's `ln Σ exp(scale · q · kᵀ)` over the same keys.
+//! query's `ln Σ exp(scale · q · kᵀ)` over the same keys. Where a case has sinks, each query's
+//! logit is one more score of those keys, with a value of zero.
 
 use crate::launch::Lines;
 use crate::launch::attention::{AttentionElements, AttentionLaunch};
@@ -153,13 +154,20 @@ impl HostAttention {
             .collect()
     }
 
+    /// The logit with no value that query `query` takes in where a case has sinks.
+    pub(crate) fn sink(query: usize) -> f32 {
+        crate::split_keys_merge::sink_logit(query, 0)
+    }
+
     /// The output over `[B, KV, G, Q, DV]`, and the logsumexp over `[B, KV, G, Q]`, each query
     /// over the keys it sees under `visibility`, each seen score summed with the distance bias's
-    /// cell where `distance_bias` is set.
+    /// cell where `distance_bias` is set, and its logit ([`sink`](Self::sink)) taken in where
+    /// `sinks` is.
     pub(crate) fn out(
         &self,
         visibility: AttentionVisibility,
         distance_bias: bool,
+        sinks: bool,
     ) -> [HostData; 2] {
         let [queries, keys] = self.seq;
         let [head, val] = self.dims;
@@ -184,9 +192,15 @@ impl HostAttention {
                         + bias
                 })
                 .collect();
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sink = sinks.then(|| Self::sink(i));
+            let max = scores
+                .iter()
+                .copied()
+                .chain(sink)
+                .fold(f32::NEG_INFINITY, f32::max);
             let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            let total: f32 = weights.iter().sum();
+            let total: f32 =
+                weights.iter().sum::<f32>() + sink.map_or(0.0, |sink| (sink - max).exp());
             logsumexp[i] = max + total.ln();
             for d in 0..val {
                 out[i * val + d] = seen
@@ -234,6 +248,8 @@ pub(crate) struct AttentionCase<S> {
     pub steps: usize,
     /// Whether each seen score is summed with a distance bias of `DISTANCE_EXTENT` distances.
     pub distance_bias: bool,
+    /// Whether each query takes in a logit with no value.
+    pub sinks: bool,
 }
 
 /// The attention microkernel `hw` picks at each case's settings.
@@ -272,6 +288,7 @@ impl<S: AttentionSettings> Attention<S> {
                             visibility: AttentionVisibility::Attended,
                             steps,
                             distance_bias: false,
+                            sinks: false,
                         })
                     })
                 });
@@ -286,6 +303,7 @@ impl<S: AttentionSettings> Attention<S> {
                     visibility,
                     steps: 3,
                     distance_bias: false,
+                    sinks: false,
                 });
                 attended.chain(hiding)
             })
@@ -296,6 +314,30 @@ impl<S: AttentionSettings> Attention<S> {
     /// three steps of keys under the causal visibility with its queries last, each score summed
     /// with a distance bias.
     pub(crate) fn with_distance_bias(&self, runs: impl Fn(&S) -> bool) -> Vec<AttentionCase<S>> {
+        self.first_causal(runs)
+            .into_iter()
+            .map(|case| AttentionCase {
+                distance_bias: true,
+                ..case
+            })
+            .collect()
+    }
+
+    /// The case [`with_distance_bias`](Self::with_distance_bias) states, each query taking in a
+    /// logit with no value in place of the bias.
+    pub(crate) fn with_sinks(&self, runs: impl Fn(&S) -> bool) -> Vec<AttentionCase<S>> {
+        self.first_causal(runs)
+            .into_iter()
+            .map(|case| AttentionCase {
+                sinks: true,
+                ..case
+            })
+            .collect()
+    }
+
+    /// The first setting the device lists that `runs`, at `f32` throughout, one value a line, over
+    /// three steps of keys under the causal visibility with its queries last.
+    fn first_causal(&self, runs: impl Fn(&S) -> bool) -> Vec<AttentionCase<S>> {
         S::listed(&self.hw)
             .into_iter()
             .filter(|settings| runs(settings))
@@ -312,7 +354,8 @@ impl<S: AttentionSettings> Attention<S> {
                     queries: QueryPlacement::Last,
                 },
                 steps: 3,
-                distance_bias: true,
+                distance_bias: false,
+                sinks: false,
             })
             .collect()
     }
@@ -349,6 +392,10 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
         let logsumexp = tensor(vec![-1e4; queries], shape![1, 1, 1, queries], item.sum);
         let lengths = tensor(vec![keys as f32], shape![1], ElemType::UInt(UIntKind::U32));
         let scale = attention.scale();
+        let sinks = case.sinks.then(|| {
+            let logits = (0..queries).map(HostAttention::sink).collect();
+            tensor(logits, shape![1, 1, 1, queries], item.sum).binding()
+        });
         let distance_bias = case.distance_bias.then(|| {
             tensor(
                 attention.distance_table(),
@@ -364,6 +411,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             tensor(attention.value, shape![1, 1, keys, val], input).binding(),
             out.clone().binding(),
             Some(logsumexp.clone().binding()),
+            sinks,
             distance_bias,
             lengths.binding().into_tensor_arg(),
             scale,
@@ -389,7 +437,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             .launch(&self.hw, case.elements, case.lines, case.steps)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
         HostAttention::new(launch.seq(), DIMS)
-            .out(case.visibility, case.distance_bias)
+            .out(case.visibility, case.distance_bias, case.sinks)
             .into()
     }
 

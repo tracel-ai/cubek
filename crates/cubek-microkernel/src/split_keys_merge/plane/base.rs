@@ -13,6 +13,10 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 /// one plane's units. A query whose every slot saw nothing merges to zeros, its logsumexp the
 /// minimum value.
 ///
+/// A merge that ends its rows takes `sinks`, one logit a query with no value, laid out as the
+/// logsumexp is: each query takes its own in once, the logsumexp counts it, and a query that saw
+/// nothing holds it as its logsumexp.
+///
 /// # Assumptions
 ///
 /// - Every unit of a merging plane calls it together, the plane `units` wide (the device's plane
@@ -102,6 +106,7 @@ impl PlaneSplitKeysMergeMicrokernel {
         slot_sum: &mut Tensor<EA>,
         out: &mut Tensor<E>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
+        sinks: &ComptimeOption<&Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
     ) {
@@ -111,6 +116,7 @@ impl PlaneSplitKeysMergeMicrokernel {
             slot_sum,
             out,
             logsumexp,
+            sinks,
             slot_box,
             active_splits,
             comptime!(PlaneSplitKeysMergeMicrokernel {
@@ -142,6 +148,7 @@ impl PlaneSplitKeysMergeMicrokernel {
         slot_sum: &mut Tensor<EA>,
         out: &mut Tensor<E>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
+        sinks: &ComptimeOption<&Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
         plane_index: usize,
@@ -153,6 +160,7 @@ impl PlaneSplitKeysMergeMicrokernel {
             slot_sum,
             out,
             logsumexp,
+            sinks,
             slot_box,
             active_splits,
             plane_index,
@@ -190,6 +198,7 @@ impl PlaneSplitKeysMergeMicrokernel {
         slot_sum: &mut [EA],
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         first_row: usize,
         split: usize,
     ) {
@@ -199,6 +208,7 @@ impl PlaneSplitKeysMergeMicrokernel {
             slot_sum,
             out,
             logsumexp,
+            sinks,
             first_row,
             split,
             comptime!(PlaneSplitKeysMergeMicrokernel {
@@ -233,6 +243,7 @@ impl PlaneSplitKeysMergeMicrokernel {
         slot_sum: &mut [EA],
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         first_row: usize,
         rows: usize,
         holders: usize,
@@ -243,6 +254,7 @@ impl PlaneSplitKeysMergeMicrokernel {
             slot_sum,
             out,
             logsumexp,
+            sinks,
             first_row,
             rows,
             holders,

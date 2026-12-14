@@ -100,9 +100,11 @@ impl HypercubeStagedAttentionMicrokernel {
     /// on another.
     ///
     /// The cube takes `steps` steps of `cube`'s walk from step `first`, and `run` is that run, read
-    /// for where the slots lie. `out`, `logsumexp` and `query`, which span no key, are windowed to
-    /// `cube`, the box; `key`, `value` and `bias` are read at the walk's regions, each stage of them
-    /// held as `storage`. A run of no step leaves an empty partial, which merges to nothing.
+    /// for where the slots lie. `out`, `logsumexp`, `sinks` and `query`, which span no key, are
+    /// windowed to `cube`, the box; where there are `sinks`, one logit a row with no value, a row
+    /// takes it in once where its keys are whole, never in a partial. `key`, `value` and `bias` are
+    /// read at the walk's regions, each stage of them held as `storage`. A run of no step leaves an
+    /// empty partial, which merges to nothing.
     ///
     /// # Assumptions
     ///
@@ -125,6 +127,7 @@ impl HypercubeStagedAttentionMicrokernel {
         run: &Walk,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &Tile,
         value: &Tile,
@@ -141,8 +144,8 @@ impl HypercubeStagedAttentionMicrokernel {
         #[comptime] storage: StageStorage,
     ) {
         self.cube.runtime().attention_shared::<EA, EV, E>(
-            cube, first, steps, run, out, logsumexp, query, key, value, bias, scale, slot_out,
-            slot_max, slot_sum, arrivals, counter, holder, holders, splits, storage,
+            cube, first, steps, run, out, logsumexp, sinks, query, key, value, bias, scale,
+            slot_out, slot_max, slot_sum, arrivals, counter, holder, holders, splits, storage,
         )
     }
 }

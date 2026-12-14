@@ -106,6 +106,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             &run,
             &o.at(&cube),
             &lse.clone().map(|lse| lse.at(&cube)),
+            &ComptimeOption::new_None(),
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),

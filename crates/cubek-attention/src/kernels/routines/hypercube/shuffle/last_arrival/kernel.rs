@@ -112,6 +112,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
         slot_sum,
         out,
         logsumexp,
+        &ComptimeOption::new_None(),
         arrivals,
         active_cubes,
     );
@@ -217,6 +218,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
         slot_sum,
         out,
         ComptimeOption::new_None(),
+        &ComptimeOption::new_None(),
         arrivals,
         active_cubes,
     );

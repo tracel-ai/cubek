@@ -22,6 +22,7 @@ pub fn cube_unstaged_attention_microkernel<
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &K,
     value: &L,
@@ -36,6 +37,7 @@ pub fn cube_unstaged_attention_microkernel<
             cube,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,
@@ -50,6 +52,7 @@ pub fn cube_unstaged_attention_microkernel<
             cube,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,
@@ -193,6 +196,7 @@ fn planes_on_their_rows<
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &K,
     value: &L,
@@ -214,11 +218,11 @@ fn planes_on_their_rows<
             value_dim,
             microkernel,
         );
-        planes.store::<EO>(cube, out, logsumexp);
+        planes.store::<EO>(cube, out, logsumexp, sinks);
     } else {
         let plane = microkernel.plane;
         plane.runtime().attention::<EA, E, EO, N, K, L>(
-            cube, out, logsumexp, query, key, value, visible, steps, scale, value_dim,
+            cube, out, logsumexp, sinks, query, key, value, visible, steps, scale, value_dim,
         );
     }
 }
@@ -231,6 +235,7 @@ fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L:
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &K,
     value: &L,
@@ -268,6 +273,7 @@ fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L:
             &mut slot_sum,
             &out.at(&plane),
             &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+            &sinks.clone().map(|sinks| sinks.at(&plane)),
             row_group(&plane, layout) * queries,
             plane.coord(S),
         );

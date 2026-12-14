@@ -126,6 +126,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
@@ -148,6 +149,9 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             logsumexp: logsumexp
                 .is_some()
                 .then(|| zeros(&[1, 1, 1, queries], item.sum).binding()),
+            sinks: sinks
+                .is_some()
+                .then(|| zeros(&[1, 1, 1, queries], item.sum).binding()),
             distance_bias: distance_bias
                 .as_ref()
                 .map(|table| zeros(table.shape.as_slice(), item.sum).binding()),
@@ -165,6 +169,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            sinks,
             distance_bias,
             lengths,
         };
@@ -180,6 +185,7 @@ struct AttentionBindings {
     value: TensorBinding,
     out: TensorBinding,
     logsumexp: Option<TensorBinding>,
+    sinks: Option<TensorBinding>,
     distance_bias: Option<TensorBinding>,
     lengths: TensorArg,
 }
@@ -201,6 +207,7 @@ impl HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            sinks,
             distance_bias,
             lengths,
         } = bindings;
@@ -286,6 +293,7 @@ impl HypercubeAttentionLaunch {
                 logsumexp
                     .map(|logsumexp| logsumexp.into_tensor_arg())
                     .into(),
+                sinks.map(|sinks| sinks.into_tensor_arg()).into(),
                 distance_bias.map(|table| table.arg()).into(),
                 slot_out.into_arg(),
                 slot_max.into_arg(),
@@ -314,6 +322,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     value: &TileTensor<'_>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -370,7 +379,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
             merge.plane().val_dim(),
         );
     merge.runtime().merge::<EA, E, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
+        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, &sinks, arrivals, cubes,
     );
 }
 
@@ -471,6 +480,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
@@ -593,6 +603,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                     logsumexp
                         .expect("the merge writes every query's logsumexp")
                         .into_tensor_arg(),
+                    sinks.map(|sinks| sinks.into_tensor_arg()),
                     slot_out.into_arg(),
                     slot_max.into_arg(),
                     slot_sum.into_arg(),
@@ -604,6 +615,9 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                 // A value a query, written by whoever merges its row.
                 let logsumexp = logsumexp
                     .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
+                    .transpose()?;
+                let sinks = sinks
+                    .map(|sinks| bound(sinks, item.sum, 1, &[B, KV, G, Q]).build())
                     .transpose()?;
                 let arrivals = TensorHandle::zeros(client, [1], u32::elem_type_native());
                 // SAFETY: every operand the cube reads is bound through the launcher at the
@@ -621,6 +635,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                         value.arg(),
                         out.arg(),
                         logsumexp.map(|logsumexp| logsumexp.arg()).into(),
+                        sinks.map(|sinks| sinks.arg()).into(),
                         distance_bias.map(|table| table.arg()).into(),
                         slot_out.into_arg(),
                         slot_max.into_arg(),
@@ -722,6 +737,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
@@ -743,6 +759,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
     let value = value.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     let holders = comptime!(CUBES.get());
     for sequence in &partitioning {
         for cube in sequence {
@@ -783,6 +800,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
                     &run,
                     &o.at(&cube),
                     &lse.clone().map(|lse| lse.at(&cube)),
+                    &sinks.clone().map(|sinks| sinks.at(&cube)),
                     &q.at(&cube),
                     &k.at(&cube),
                     &v.at(&cube),

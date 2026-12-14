@@ -155,3 +155,27 @@ fn hypercube_staged_attention_adds_a_distance_bias() {
         .collect::<Vec<_>>();
     attention.check(cases);
 }
+
+/// The unstaged hypercube attention microkernel taking in a logit with no value a query: the box's
+/// last arrival takes it in once, after merging the slots.
+#[test]
+fn hypercube_attention_takes_in_sinks() {
+    let attention = Attention::<HypercubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_sinks(|_| true));
+}
+
+/// The staged hypercube attention microkernel at its first setting, through each task, each query
+/// taking in a logit with no value where its partials are merged.
+#[test]
+fn hypercube_staged_attention_takes_in_sinks() {
+    let attention = Attention::<HypercubeStagedCase>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    let cases = [HypercubeStagedTask::Partial, HypercubeStagedTask::Shared]
+        .into_iter()
+        .flat_map(|task| attention.with_sinks(|case| case.task == task))
+        .collect::<Vec<_>>();
+    attention.check(cases);
+}

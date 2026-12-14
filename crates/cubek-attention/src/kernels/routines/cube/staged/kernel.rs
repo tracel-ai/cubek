@@ -312,6 +312,7 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
         cube,
         &o.at(cube),
         &lse.clone().map(|lse| lse.at(cube)),
+        &ComptimeOption::new_None(),
         &q.at(cube),
         &k.at(cube),
         &v.at(cube),

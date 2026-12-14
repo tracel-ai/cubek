@@ -49,3 +49,13 @@ fn unit_attention_adds_a_distance_bias() {
     ));
     attention.check(attention.with_distance_bias(|_| true));
 }
+
+/// The unit attention microkernel at its first setting with each query taking in a logit with no
+/// value, causal with the queries last.
+#[test]
+fn unit_attention_takes_in_sinks() {
+    let attention = Attention::<UnitAttentionMicrokernelSettings>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    attention.check(attention.with_sinks(|_| true));
+}

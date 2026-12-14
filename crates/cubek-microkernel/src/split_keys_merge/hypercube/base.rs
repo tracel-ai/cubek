@@ -72,8 +72,9 @@ impl HypercubeSplitKeysMergeMicrokernel {
     /// The cube that stored its partial of `slot_box`'s queries counting itself in at the box, and
     /// the last of the box's `active_cubes` cubes to count merging slots `0..active_cubes` into
     /// `out`, and into `logsumexp` where the caller asks for it, across its planes, each a strided
-    /// share of the box's queries. Run by the whole cube; its barriers span the cube, and its
-    /// storage fences order the cubes' stores at device scope.
+    /// share of the box's queries. Where there are `sinks`, one logit a query with no value laid
+    /// out as `logsumexp`, the last cube's merge takes each in once. Run by the whole cube; its
+    /// barriers span the cube, and its storage fences order the cubes' stores at device scope.
     ///
     /// # Assumptions
     ///
@@ -96,6 +97,7 @@ impl HypercubeSplitKeysMergeMicrokernel {
         slot_sum: &mut Tensor<EA>,
         out: &mut Tensor<E>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
+        sinks: &ComptimeOption<&Tensor<EA>>,
         arrivals: &[Atomic<u32>],
         active_cubes: usize,
     ) {
@@ -106,6 +108,7 @@ impl HypercubeSplitKeysMergeMicrokernel {
             slot_sum,
             out,
             logsumexp,
+            sinks,
             arrivals,
             active_cubes,
             comptime!(HypercubeSplitKeysMergeMicrokernel { plane: self.plane }),

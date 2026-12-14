@@ -71,6 +71,7 @@ impl AttentionLaunch for UnitAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        sinks: Option<TensorBinding>,
         distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
@@ -125,6 +126,10 @@ impl AttentionLaunch for UnitAttentionLaunch {
         let logsumexp = logsumexp
             .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]))
             .transpose()?;
+        // A logit a query, read by whoever holds its row.
+        let sinks = sinks
+            .map(|sinks| bound(sinks, item.sum, 1, &[B, KV, G, Q]))
+            .transpose()?;
         // A table of distances over the queries, read a cell a score.
         let distance_bias = distance_bias
             .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]))
@@ -142,6 +147,7 @@ impl AttentionLaunch for UnitAttentionLaunch {
                 value.arg(),
                 out.arg(),
                 logsumexp.map(|logsumexp| logsumexp.arg()).into(),
+                sinks.map(|sinks| sinks.arg()).into(),
                 Option::<TileTensorLaunch>::None.into(),
                 distance_bias.map(|table| table.arg()).into(),
                 lengths,
@@ -166,6 +172,7 @@ fn unit_attention_kernel<EA: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     mask: ComptimeOption<&TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     len: &Tensor<u32>,
@@ -184,6 +191,7 @@ fn unit_attention_kernel<EA: Float>(
     let value = value.tile(&partitioning);
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for unit in &partitioning {
         let visible = VisibleKeys::new(
             len,
@@ -203,6 +211,7 @@ fn unit_attention_kernel<EA: Float>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|lse| lse.at(&unit)),
+            &sinks.clone().map(|sinks| sinks.at(&unit)),
             &q.at(&unit),
             &k.at(&unit),
             &v.at(&unit),

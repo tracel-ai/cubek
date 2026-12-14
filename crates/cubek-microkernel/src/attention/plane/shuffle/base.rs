@@ -52,10 +52,11 @@ impl PlaneShuffleAttentionMicrokernel {
     /// issues no barrier.
     ///
     /// `rows` holds the plane's rows: the region the plane owns, or a cube's whose planes each take
-    /// their window of it, its walk the steps of keys; `out`, `logsumexp` and `query` are windowed
-    /// to it. The query is read in `E` and the output written in `EO`, the
-    /// keys and values in what `key` and `value` read them in, `value_dim` elements a value, each
-    /// row seeing the keys `visible` admits.
+    /// their window of it, its walk the steps of keys; `out`, `logsumexp`, `sinks` and `query` are
+    /// windowed to it. Where there are `sinks`, one logit a row with no value, each row's softmax
+    /// takes it in once, and the logsumexp counts it. The query is read in `E` and the output
+    /// written in `EO`, the keys and values in what `key` and `value` read them in, `value_dim`
+    /// elements a value, each row seeing the keys `visible` admits.
     ///
     /// # Assumptions
     ///
@@ -74,6 +75,7 @@ impl PlaneShuffleAttentionMicrokernel {
         rows: &Region,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &K,
         value: &L,
@@ -86,6 +88,7 @@ impl PlaneShuffleAttentionMicrokernel {
             rows,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,

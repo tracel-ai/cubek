@@ -19,13 +19,15 @@ struct PlaneMerge {
     hw: Hardware,
 }
 
-/// `queries` queries of `splits` slots `val_dim` wide, merged into an output of `out`.
+/// `queries` queries of `splits` slots `val_dim` wide, merged into an output of `out`, each taking
+/// in a logit with no value where `sinks`.
 #[derive(Debug, Clone, Copy)]
 struct PlaneMergeCase {
     out: ElemType,
     queries: usize,
     splits: usize,
     val_dim: usize,
+    sinks: bool,
 }
 
 impl ScopeChecker for PlaneMerge {
@@ -37,6 +39,7 @@ impl ScopeChecker for PlaneMerge {
             queries,
             splits,
             val_dim,
+            sinks,
         } = *case;
         let launch = PlaneMergeLaunch {
             merge: PlaneSplitKeysMergeMicrokernel::new(
@@ -63,10 +66,17 @@ impl ScopeChecker for PlaneMerge {
         let slot_out = tensor(slots.out, shape![1, 1, 1, queries, splits, val_dim], F32);
         let slot_max = tensor(slots.max, shape![1, 1, 1, queries, splits], F32);
         let slot_sum = tensor(slots.sum, shape![1, 1, 1, queries, splits], F32);
+        let sinks = sinks.then(|| {
+            let logits = (0..queries).map(HostSlots::sink).collect();
+            tensor(logits, shape![1, 1, 1, queries], F32)
+                .binding()
+                .into_tensor_arg()
+        });
         launch.launch(
             client,
             out.clone().binding().into_tensor_arg(),
             logsumexp.clone().binding().into_tensor_arg(),
+            sinks,
             slot_out.binding().into_tensor_arg(),
             slot_max.binding().into_tensor_arg(),
             slot_sum.binding().into_tensor_arg(),
@@ -88,7 +98,7 @@ impl ScopeChecker for PlaneMerge {
 
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
         HostSlots::new(case.queries, case.splits, case.val_dim)
-            .merged()
+            .merged(case.sinks)
             .into()
     }
 
@@ -101,13 +111,11 @@ impl ScopeChecker for PlaneMerge {
     }
 }
 
-/// A plane merges every query's slots as the host does, written in `f16` and `f32`: fewer slots
-/// than the plane's units and more, a row narrower than the plane and wider, and queries whose
-/// slots saw nothing.
-#[test]
-fn a_plane_merges_every_query_like_the_host() {
-    let hw = Hardware::from_client(&cubecl::test_device().client());
-    let cases: Vec<_> = [F16, F32]
+/// Every query count, split count and row width the plane merges, written in `f16` and `f32`:
+/// fewer slots than the plane's units and more, a row narrower than the plane and wider, and
+/// queries whose slots saw nothing.
+fn merge_cases(sinks: bool) -> Vec<PlaneMergeCase> {
+    [F16, F32]
         .into_iter()
         .flat_map(|out| {
             [(3, 4, 8), (2, 48, 128)].map(|(queries, splits, val_dim)| PlaneMergeCase {
@@ -115,10 +123,25 @@ fn a_plane_merges_every_query_like_the_host() {
                 queries,
                 splits,
                 val_dim,
+                sinks,
             })
         })
-        .collect();
-    PlaneMerge { hw }.check(cases);
+        .collect()
+}
+
+/// A plane merges every query's slots as the host does.
+#[test]
+fn a_plane_merges_every_query_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    PlaneMerge { hw }.check(merge_cases(false));
+}
+
+/// A plane takes in a logit with no value a query: a query whose slots saw nothing writes zeros
+/// and its logit.
+#[test]
+fn a_plane_merging_takes_in_sinks_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    PlaneMerge { hw }.check(merge_cases(true));
 }
 
 /// One plane's row merges on the test device.
@@ -133,7 +156,8 @@ enum RowMerge {
     Partial,
 }
 
-/// `queries` rows of `splits` slots `val_dim` wide, merged by `merge`, written in `out`.
+/// `queries` rows of `splits` slots `val_dim` wide, merged by `merge`, written in `out`, each
+/// written row taking in a logit with no value where `sinks`.
 #[derive(Debug, Clone, Copy)]
 struct PlaneMergeRowsCase {
     merge: RowMerge,
@@ -141,6 +165,7 @@ struct PlaneMergeRowsCase {
     queries: usize,
     splits: usize,
     val_dim: usize,
+    sinks: bool,
 }
 
 impl ScopeChecker for PlaneMergeRowsChecker {
@@ -153,6 +178,7 @@ impl ScopeChecker for PlaneMergeRowsChecker {
             queries,
             splits,
             val_dim,
+            sinks,
         } = *case;
         let merge = PlaneSplitKeysMergeMicrokernel::new(
             self.hw.dispatch_plane_size() as usize,
@@ -183,10 +209,15 @@ impl ScopeChecker for PlaneMergeRowsChecker {
                     out_element,
                 );
                 let logsumexp = tensor(vec![-7.0; queries], shape![1, 1, 1, queries], F32);
+                let sinks = sinks.then(|| {
+                    let logits = (0..queries).map(HostSlots::sink).collect();
+                    tensor(logits, shape![1, 1, 1, queries], F32).binding()
+                });
                 PlaneMergeRowsLaunch { merge, rows }.launch(
                     client,
                     out.clone().binding(),
                     logsumexp.clone().binding(),
+                    sinks,
                     slot_out.binding().into_tensor_arg(),
                     slot_max.binding().into_tensor_arg(),
                     slot_sum.binding().into_tensor_arg(),
@@ -224,7 +255,7 @@ impl ScopeChecker for PlaneMergeRowsChecker {
     fn reference(&self, case: &Self::Case) -> Vec<HostData> {
         let slots = HostSlots::new(case.queries, case.splits, case.val_dim);
         match case.merge {
-            RowMerge::Written(_) => slots.merged().into(),
+            RowMerge::Written(_) => slots.merged(case.sinks).into(),
             RowMerge::Partial => slots.merged_partial().into(),
         }
     }
@@ -259,6 +290,30 @@ fn plane_split_keys_merge_rows_matches_host() {
                 queries,
                 splits,
                 val_dim,
+                sinks: false,
+            })
+        })
+        .collect();
+    PlaneMergeRowsChecker { hw }.check(cases);
+}
+
+/// A plane's row merges that write their rows take in a logit with no value a row, rows whose
+/// slots saw nothing included.
+#[test]
+fn plane_split_keys_merge_rows_takes_in_sinks() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let shapes = [(3, 4, 8), (5, 2, 128)];
+    let cases: Vec<_> = [PlaneMergeRows::Rows, PlaneMergeRows::SlotRows]
+        .into_iter()
+        .flat_map(|rows| [F16, F32].map(move |out| (RowMerge::Written(rows), out)))
+        .flat_map(|(merge, out)| {
+            shapes.map(|(queries, splits, val_dim)| PlaneMergeRowsCase {
+                merge,
+                out,
+                queries,
+                splits,
+                val_dim,
+                sinks: true,
             })
         })
         .collect();

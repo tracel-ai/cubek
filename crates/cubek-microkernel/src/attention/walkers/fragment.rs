@@ -143,12 +143,27 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     }
 
     /// `plane`'s rows of the sum, divided by their softmax's normalizer, merged with the planes
-    /// sharing its rows ([`OnlineSoftmax::normalizer`]), under the values' scale.
-    pub fn normalized_sum_at(&mut self, plane: &Region) -> Tile {
+    /// sharing its rows ([`OnlineSoftmax::normalizer`]), under the values' scale. Where there are
+    /// `sinks`, the cube's window of one logit a row with no value, each row takes it in once
+    /// ([`OnlineSoftmax::normalizer_with_sinks`]), and the logsumexp read after counts it.
+    pub fn normalized_sum_at(&mut self, plane: &Region, sinks: &ComptimeOption<Tile>) -> Tile {
         let sum = self.sum_at(plane);
-        let normalizer = self.softmax.normalizer(plane);
+        let normalizer = self.normalizer_at(plane, sinks);
         self.score.at(plane).rescale::<EA>(&sum, &normalizer);
         sum
+    }
+
+    /// `plane`'s rows' normalizer, each row's logit in `sinks` taken in where there are any.
+    fn normalizer_at(&mut self, plane: &Region, sinks: &ComptimeOption<Tile>) -> Array<EA> {
+        #[comptime]
+        match sinks {
+            ComptimeOption::Some(sinks) => self.softmax.normalizer_with_sinks(
+                plane,
+                &self.score.at(plane).scores(),
+                &sinks.at(plane),
+            ),
+            ComptimeOption::None => self.softmax.normalizer(plane),
+        }
     }
 
     /// Each plane's rows' logsumexp, `max + ln(sum)` of their scaled scores, written into

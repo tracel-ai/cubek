@@ -53,10 +53,11 @@ impl CubeUnstagedAttentionMicrokernel {
     /// the planes meet nowhere.
     ///
     /// `cube` is the region the cube owns, its walk the steps of keys or the pages of them, of
-    /// which it takes the first `steps`; `out`, `logsumexp` and `query` are windowed to it. The
-    /// query is read in `E` and the output written in `EO`, the keys and values in what `key` and
-    /// `value` read them in, `value_dim` elements a value, each row seeing the keys `visible`
-    /// admits.
+    /// which it takes the first `steps`; `out`, `logsumexp`, `sinks` and `query` are windowed to
+    /// it. Where there are `sinks`, one logit a row with no value, each row's softmax takes it in
+    /// once where its keys are whole, and the logsumexp counts it. The query is read in `E` and the
+    /// output written in `EO`, the keys and values in what `key` and `value` read them in,
+    /// `value_dim` elements a value, each row seeing the keys `visible` admits.
     ///
     /// # Assumptions
     ///
@@ -74,6 +75,7 @@ impl CubeUnstagedAttentionMicrokernel {
         cube: &Region,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
         query: &Tile,
         key: &K,
         value: &L,
@@ -86,6 +88,7 @@ impl CubeUnstagedAttentionMicrokernel {
             cube,
             out,
             logsumexp,
+            sinks,
             query,
             key,
             value,

@@ -17,6 +17,7 @@ pub fn plane_shuffle_attention_microkernel<
     rows: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &K,
     value: &L,
@@ -46,5 +47,5 @@ pub fn plane_shuffle_attention_microkernel<
         seen_by_all,
         microkernel.seq_kv(),
     );
-    plane.store::<EO>(rows, out, logsumexp);
+    plane.store::<EO>(rows, out, logsumexp, sinks);
 }

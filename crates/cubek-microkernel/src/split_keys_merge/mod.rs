@@ -7,3 +7,4 @@ pub mod hypercube;
 pub mod plane;
 
 pub use base::SlotBox;
+pub(crate) use base::fold_sink;

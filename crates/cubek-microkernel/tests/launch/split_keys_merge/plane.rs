@@ -21,13 +21,15 @@ pub struct PlaneMergeLaunch {
 impl PlaneMergeLaunch {
     /// `out` `[1, 1, 1, queries, val_dim]` of `out_element` and `logsumexp` `[1, 1, 1, queries]`
     /// merged from `slot_out` `[1, 1, 1, queries, splits, val_dim]` and `slot_max` and `slot_sum`
-    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major.
+    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major. Where `sinks` is given,
+    /// `[1, 1, 1, queries]`, each query takes its logit in once.
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
         client: &Client,
         out: TensorArg,
         logsumexp: TensorArg,
+        sinks: Option<TensorArg>,
         slot_out: TensorArg,
         slot_max: TensorArg,
         slot_sum: TensorArg,
@@ -43,6 +45,7 @@ impl PlaneMergeLaunch {
                 1,
                 out,
                 Some(logsumexp).into(),
+                sinks.into(),
                 slot_out,
                 slot_max,
                 slot_sum,
@@ -58,6 +61,7 @@ impl PlaneMergeLaunch {
 fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -71,6 +75,7 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        &sinks,
         &slot_box,
         merge.splits(),
     );
@@ -107,7 +112,8 @@ pub struct PlaneMergeRowsLaunch {
 impl PlaneMergeRowsLaunch {
     /// `out` `[1, 1, 1, queries, val_dim]` of `out_element` and `logsumexp` `[1, 1, 1, queries]`
     /// merged from `slot_out` `[1, 1, 1, queries, splits, val_dim]` and `slot_max` and `slot_sum`
-    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major.
+    /// `[1, 1, 1, queries, splits]`, all of `sum`, all row-major. Where `sinks` is given,
+    /// `[1, 1, 1, queries]`, each row takes its logit in once.
     ///
     /// # Errors
     ///
@@ -118,6 +124,7 @@ impl PlaneMergeRowsLaunch {
         client: &Client,
         out: TensorBinding,
         logsumexp: TensorBinding,
+        sinks: Option<TensorBinding>,
         slot_out: TensorArg,
         slot_max: TensorArg,
         slot_sum: TensorArg,
@@ -150,6 +157,16 @@ impl PlaneMergeRowsLaunch {
             .dimensions(&[B, KV, G, Q])
             .vectorize(1)
             .build()?;
+        let sinks = sinks
+            .map(|sinks| {
+                launcher
+                    .arg(sinks, sum)
+                    .dimensions(&[B, KV, G, Q])
+                    .vectorize(1)
+                    .build()
+            })
+            .transpose()?;
+        let sinks = sinks.map(|sinks| sinks.arg());
         let (out, logsumexp) = (out.arg(), Some(logsumexp.arg()).into());
         // SAFETY: the plane reads its queries' slots and writes its rows of the output and the
         // logsumexp, which are bound through the launcher at their own extents.
@@ -161,6 +178,7 @@ impl PlaneMergeRowsLaunch {
                     launcher.cube_dim(),
                     out,
                     logsumexp,
+                    sinks.into(),
                     slot_out,
                     slot_max,
                     slot_sum,
@@ -174,6 +192,7 @@ impl PlaneMergeRowsLaunch {
                     launcher.cube_dim(),
                     out,
                     logsumexp,
+                    sinks.into(),
                     slot_out,
                     slot_max,
                     slot_sum,
@@ -237,6 +256,7 @@ impl PlaneMergeRowsPartialLaunch {
 fn plane_merge_rows_kernel<EA: Float, E: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -246,6 +266,7 @@ fn plane_merge_rows_kernel<EA: Float, E: Float>(
 ) {
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     let splits = merge.splits();
     for plane in &partitioning {
         for split in 0..splits {
@@ -255,6 +276,7 @@ fn plane_merge_rows_kernel<EA: Float, E: Float>(
                 slot_sum,
                 &o.at(&plane),
                 &lse.clone().map(|lse| lse.at(&plane)),
+                &sinks.clone().map(|sinks| sinks.at(&plane)),
                 0usize,
                 split,
             );
@@ -268,6 +290,7 @@ fn plane_merge_rows_kernel<EA: Float, E: Float>(
 fn plane_merge_slot_rows_kernel<EA: Float, E: Float>(
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    sinks: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -277,6 +300,7 @@ fn plane_merge_slot_rows_kernel<EA: Float, E: Float>(
 ) {
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
     for plane in &partitioning {
         merge.runtime().merge_slot_rows::<EA, E, Const<1>>(
             slot_out,
@@ -284,6 +308,7 @@ fn plane_merge_slot_rows_kernel<EA: Float, E: Float>(
             slot_sum,
             &o.at(&plane),
             &lse.clone().map(|lse| lse.at(&plane)),
+            &sinks.clone().map(|sinks| sinks.at(&plane)),
             0usize,
             merge.queries(),
             merge.splits(),

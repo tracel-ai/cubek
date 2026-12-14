@@ -23,11 +23,12 @@ pub struct HypercubeMergeLaunch {
 /// share of (`source_*`), the slots it stores them in, and the output and logsumexp the last cube
 /// of a box writes. `*_out` is `[1, 1, 1, queries, splits, val_dim]`, `*_max` and `*_sum`
 /// `[1, 1, 1, queries, splits]`, `out` `[1, 1, 1, queries, val_dim]`, `logsumexp`
-/// `[1, 1, 1, queries]`.
+/// `[1, 1, 1, queries]`, and `sinks`, where there are any, one logit a query likewise.
 #[derive(Clone)]
 pub struct HypercubeMergeTensors {
     pub out: TensorHandle,
     pub logsumexp: TensorHandle,
+    pub sinks: Option<TensorHandle>,
     pub source_out: TensorHandle,
     pub source_max: TensorHandle,
     pub source_sum: TensorHandle,
@@ -67,6 +68,7 @@ impl HypercubeMergeLaunch {
                 1,
                 arg(&tensors.out),
                 Some(arg(&tensors.logsumexp)).into(),
+                tensors.sinks.as_ref().map(arg).into(),
                 arg(&tensors.source_out),
                 arg(&tensors.source_max),
                 arg(&tensors.source_sum),
@@ -90,6 +92,7 @@ impl HypercubeMergeLaunch {
 fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    sinks: ComptimeOption<&Tensor<EA>>,
     source_out: &Tensor<Vector<EA, N>>,
     source_max: &Tensor<EA>,
     source_sum: &Tensor<EA>,
@@ -128,6 +131,6 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
     }
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, box_queries);
     merge.runtime().merge::<EA, E, N>(
-        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
+        &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, &sinks, arrivals, cubes,
     );
 }

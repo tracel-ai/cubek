@@ -2,6 +2,7 @@ use crate::attention::plane::{
     PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand, StepWalk,
 };
 use crate::attention::{D, G, Q, S, VisibleKeys};
+use crate::split_keys_merge::fold_sink;
 use cubecl::tile::layout::PageEntry;
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Region, Tile, Walk};
@@ -242,10 +243,22 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
     /// The teams merged (`close`), then each plane's rows of `region` divided and written into
     /// `out`, `region`'s window of the output, in `E`. Planes that split the same rows' keys are
     /// never stored this way: their walker merges them from what each leaves in slots
-    /// (`store_partial`).
-    pub fn store_normalized<E: Float>(&mut self, region: &Region, out: &Tile) {
+    /// (`store_partial`). Where there are `sinks`, `region`'s window of one logit a row with no
+    /// value, each row takes it in once before it is divided, and the logsumexp read after counts
+    /// it.
+    pub fn store_normalized<E: Float>(
+        &mut self,
+        region: &Region,
+        out: &Tile,
+        sinks: &ComptimeOption<Tile>,
+    ) {
         self.close();
         for plane in region.planes() {
+            #[comptime]
+            match sinks {
+                ComptimeOption::Some(sinks) => self.fold_sinks(&sinks.at(&plane)),
+                ComptimeOption::None => {}
+            }
             self.store_rows::<E>(&mut out.at(&plane));
         }
     }
@@ -274,8 +287,9 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         region: &Region,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
+        sinks: &ComptimeOption<Tile>,
     ) {
-        self.store_normalized::<E>(region, out);
+        self.store_normalized::<E>(region, out, sinks);
 
         #[comptime]
         match logsumexp {
@@ -380,6 +394,28 @@ impl<EA: Float, N: Size> PlaneShuffleAttention<EA, N> {
         for r in 0..rows {
             let live = self.total[r] > EA::from_int(0);
             self.max[r] = select(live, self.max[r] * ln_2, EA::min_value());
+        }
+    }
+
+    /// Takes in each closed row's logit in `sinks`, one a row ([`fold_sink`]), scaling its output
+    /// by the fold's factor.
+    fn fold_sinks(&mut self, sinks: &Tile) {
+        let microkernel = comptime!(self.microkernel);
+        let rows = microkernel.seq_q();
+        let units_per_key = microkernel.units_per_key();
+        let per_value = comptime!(self.value_lines.div_ceil(units_per_key));
+        let logits = sinks.cells::<EA>(rows);
+
+        #[unroll]
+        for r in 0..rows {
+            let folded = fold_sink::<EA>(self.max[r], self.total[r], logits[r]);
+            self.total[r] = folded.total;
+            self.max[r] = folded.max;
+
+            #[unroll]
+            for p in 0..per_value {
+                self.sum[r * per_value + p] *= Vector::cast_from(folded.factor);
+            }
         }
     }
 

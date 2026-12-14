@@ -72,6 +72,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -96,7 +97,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    store_box_rows(&mut planes, cube, out, logsumexp);
+    store_box_rows(&mut planes, cube, out, logsumexp, sinks);
 }
 
 /// The body of [`CubeStagedAttentionMicrokernel::attention_partial`]: the cube's run walked with
@@ -162,6 +163,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     run: &Walk,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     query: &Tile,
     key: &Tile,
     value: &Tile,
@@ -195,7 +197,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     );
 
     if holders == 1 {
-        store_box_rows(&mut planes, cube, out, logsumexp);
+        store_box_rows(&mut planes, cube, out, logsumexp, sinks);
     } else {
         record_shared_holder_partial::<EA, EV, E>(
             &mut planes,
@@ -203,6 +205,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
             run,
             out,
             logsumexp,
+            sinks,
             slot_out,
             slot_max,
             slot_sum,
@@ -323,8 +326,9 @@ fn store_box_rows<EA: Float, EV: Float>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
 ) {
-    store_fragment_rows(planes, cube, out);
+    store_fragment_rows(planes, cube, out, sinks);
 
     #[comptime]
     match logsumexp {
@@ -341,6 +345,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     run: &Walk,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -375,6 +380,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
             cube,
             out,
             logsumexp,
+            sinks,
             slot_out,
             slot_max,
             slot_sum,
@@ -406,6 +412,7 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
+    sinks: &ComptimeOption<Tile>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -437,6 +444,7 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
             slot_sum,
             &out.at(&plane),
             &logsumexp.clone().map(|logsumexp| logsumexp.at(&plane)),
+            &sinks.clone().map(|sinks| sinks.at(&plane)),
             plane_box.first_row,
             plane_box.seq_q,
             holders,
@@ -532,17 +540,19 @@ fn staged_walk<EA: Float, EV: Float>(
 /// the same rows' keys meet here: the softmax merges their rows' state
 /// ([`OnlineSoftmax::normalizer`](cubecl::tile::ops::softmax::OnlineSoftmax::normalizer)), and
 /// the output sums their products
-/// ([`PlanesOutput`](cubecl::tile::kind::PlanesOutput)).
+/// ([`PlanesOutput`](cubecl::tile::kind::PlanesOutput)). Where there are `sinks`, `cube`'s window
+/// of one logit a row, the merged softmax takes it in once.
 #[cube]
 fn store_fragment_rows<EA: Float, EV: Float>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     cube: &Region,
     out: &Tile,
+    sinks: &ComptimeOption<Tile>,
 ) {
     let mut output = out.planes_output::<EA>(cube);
 
     for plane in cube.planes() {
-        let sum = planes.normalized_sum_at(&plane);
+        let sum = planes.normalized_sum_at(&plane, sinks);
         output.drain(&sum, &plane);
     }
 

@@ -41,6 +41,7 @@ pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
         slot_sum,
         out,
         logsumexp,
+        &ComptimeOption::new_None(),
         &slot_box,
         merge.splits(),
     );

@@ -91,3 +91,25 @@ fn cube_unstaged_attention_adds_a_distance_bias() {
     );
     attention.check(attention.with_distance_bias(|_| true));
 }
+
+/// The staged cube attention microkernel taking in a logit with no value a query, where one plane
+/// holds a row's keys and where several split them and merge.
+#[test]
+fn cube_staged_attention_takes_in_sinks() {
+    let attention = Attention::<CubeStagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_sinks(|settings| settings.planes_along_keys.get() == 1));
+    attention.check(attention.with_sinks(|settings| settings.planes_along_keys.get() > 1));
+}
+
+/// The unstaged cube attention microkernel taking in a logit with no value a query, where one plane
+/// holds a row's keys and where several split them and merge.
+#[test]
+fn cube_unstaged_attention_takes_in_sinks() {
+    let attention = Attention::<CubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_sinks(|settings| settings.planes_along_keys.get() == 1));
+    attention.check(attention.with_sinks(|settings| settings.planes_along_keys.get() > 1));
+}
