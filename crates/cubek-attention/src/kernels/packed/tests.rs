@@ -280,8 +280,9 @@ impl PagedPool {
     }
 
     /// The attention `kind` states over the pool, as the host computes it over the decoded
-    /// vectors each query sees, each query with its sink ([`HostAttention::sink_ramp`]) where `sinks`: the
-    /// output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]` under queries end to end.
+    /// vectors each query sees, each query with its sink ([`HostAttention::sink_ramp`]) where
+    /// `sinks`: the output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]` under queries end to
+    /// end.
     fn reference(&self, kind: PagedCaseKind, sinks: bool) -> HostData {
         let packed = |words, norms, codebook| PackedVectors {
             words,
@@ -382,8 +383,8 @@ fn attention_attending(
     .expect("the case's tensors are verified")
 }
 
-/// `kernel`'s read of the paged pool `kind` states, each query with its sink ([`HostAttention::sink_ramp`])
-/// where `sinks`, against the host's attention over the vectors each query sees through the table.
+/// `kernel`'s read of the paged pool `kind` states, each query with its sink
+/// ([`HostAttention::sink_ramp`]) where `sinks`, against the host's attention over the vectors each query sees through the table.
 /// A kernel that declines on this device, and a device without the committed plane width every
 /// packed reader runs on, report a skip.
 fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel, sinks: bool) {

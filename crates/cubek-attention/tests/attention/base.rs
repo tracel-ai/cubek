@@ -602,6 +602,16 @@ pub(crate) const PROMPTS: [AttentionCase; 4] = [
 /// Every decode case a routine of single positions is checked on.
 pub(crate) const DECODES: [AttentionCase; 2] = [DECODE, DECODE_MASKED];
 
+/// `values` uploaded to `client` as a tensor of `shape` and `element`.
+fn uploaded(client: &Client, values: Vec<f32>, shape: Shape, element: ElemType) -> PlainTensor {
+    PlainTensor::from_handle(
+        TestInput::builder(client.clone(), shape)
+            .dtype(element)
+            .custom(values)
+            .generate_without_host_data(),
+    )
+}
+
 impl AttentionCase {
     fn scale(&self) -> f64 {
         1. / (self.head_dim as f64).sqrt()
@@ -805,8 +815,8 @@ impl AttentionCase {
         self.seq_kv / block_size - i
     }
 
-    /// The logits of `sinks` as `[b, h, q]` of `f32`, one a head viewed at stride zero along the
-    /// batch and the queries.
+    /// The logits of `sinks` as `[b, h, q]` of `f32`: where they are per head, one a head viewed
+    /// at stride zero along the batch and the queries.
     fn sink_logits(&self, client: &Client, sinks: SinkRows) -> PlainTensor {
         let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
         let [rows_b, rows_q] = match sinks.per_head {
@@ -817,12 +827,8 @@ impl AttentionCase {
             .flat_map(|b| (0..heads).map(move |h| (b, h)))
             .flat_map(|(b, h)| (0..rows_q).map(move |i| sinks.at([b, h, i])))
             .collect();
-        let logits = PlainTensor::from_handle(
-            TestInput::builder(client.clone(), Shape::new([rows_b, heads, rows_q]))
-                .dtype(f32::elem_type_native())
-                .custom(cells)
-                .generate_without_host_data(),
-        );
+        let shape = Shape::new([rows_b, heads, rows_q]);
+        let logits = uploaded(client, cells, shape, f32::elem_type_native());
         match sinks.per_head {
             true => logits.viewed(Metadata::new([batch, heads, queries], [0, 1, 0])),
             false => logits,
@@ -920,14 +926,7 @@ impl AttentionCase {
     fn tensors(&self, client: &Client) -> (AttentionTensors, TensorHandle, TensorHandle) {
         let query = f16::elem_type_native();
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
-        let upload = |values: Vec<f32>, shape: Shape, element| {
-            PlainTensor::from_handle(
-                TestInput::builder(client.clone(), shape)
-                    .dtype(element)
-                    .custom(values)
-                    .generate_without_host_data(),
-            )
-        };
+        let upload = |values, shape, element| uploaded(client, values, shape, element);
         let [(q, q_shape), (k, k_shape), (v, v_shape)] = self.inputs();
         let query = upload(q, Shape::new(q_shape), query);
         let side = |values: Vec<f32>, shape: [usize; 4], element| {
