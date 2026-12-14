@@ -511,11 +511,12 @@ pub(crate) const DECODES_WINDOWED_LONG_DISTANCE: [AttentionCase; 2] = [
     },
 ];
 
-/// [`VERIFY_HEAD_DIM_256`] under a distance bias: heads that share a key head each read their own
-/// row of the table.
-pub(crate) const VERIFY_HEAD_DIM_256_DISTANCE: AttentionCase = AttentionCase {
+/// A small-query step of four query heads a key head under a distance bias: heads that share keys
+/// each read their own row of the table. Its head dim leaves a multi-head box in 64 KiB.
+pub(crate) const VERIFY_DISTANCE: AttentionCase = AttentionCase {
+    seq_q: 7,
     distance_bias: Some(HUNDRED_DISTANCES),
-    ..VERIFY_HEAD_DIM_256
+    ..PROMPT_WIDE
 };
 
 /// Every prompt case a routine of many positions is checked on.
@@ -1113,10 +1114,7 @@ fn no_case_repeats_a_row_of_its_inputs() {
             "DECODES_WINDOWED_LONG_DISTANCE",
             &DECODES_WINDOWED_LONG_DISTANCE,
         ),
-        (
-            "VERIFY_HEAD_DIM_256_DISTANCE",
-            &[VERIFY_HEAD_DIM_256_DISTANCE],
-        ),
+        ("VERIFY_DISTANCE", &[VERIFY_DISTANCE]),
     ];
     for (name, cases) in every_case {
         for (index, case) in cases.iter().enumerate() {

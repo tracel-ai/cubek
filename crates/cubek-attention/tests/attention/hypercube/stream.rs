@@ -7,8 +7,7 @@ use cubek_test_utils::ScopeChecker;
 use crate::attention::{
     DECODE_WINDOWED_LONG, Forward, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
     PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_DISTANCE,
-    VERIFY_HEAD_DIM_256_FP8,
+    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead on every prompt case.
@@ -102,5 +101,5 @@ fn multi_head_hypercube_stream_adds_a_distance_bias() {
                 if settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
         )
     });
-    forward.check(forward.at(multi_head, &[VERIFY_HEAD_DIM_256_DISTANCE]));
+    forward.check(forward.at(multi_head, &[VERIFY_DISTANCE]));
 }
