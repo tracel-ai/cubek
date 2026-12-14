@@ -36,6 +36,7 @@ cubek-quant = { path = "crates/cubek-quant", version = "0.4.0-pre.3", default-fe
 cubek-random = { path = "crates/cubek-random", version = "0.4.0-pre.3", default-features = false }
 cubek-reduce = { path = "crates/cubek-reduce", version = "0.4.0-pre.3", default-features = false }
 cubek-rms-norm = { path = "crates/cubek-rms-norm", version = "0.4.0-pre.3", default-features = false }
+cubek-sort = { path = "crates/cubek-sort", version = "0.4.0-pre.3", default-features = false }
 cubek-std = { path = "crates/cubek-std", version = "0.4.0-pre.3", default-features = false }
 cubek-swiglu = { path = "crates/cubek-swiglu", version = "0.4.0-pre.3", default-features = false }
 cubek-test-utils = { path = "crates/cubek-test-utils", version = "0.4.0-pre.3", default-features = false }
