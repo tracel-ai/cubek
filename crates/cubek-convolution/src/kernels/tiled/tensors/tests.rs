@@ -4,7 +4,7 @@
 use super::ConvTensors;
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{ChannelAxis, ConvDecline, ConvGrouping, SpatialDim};
-use crate::launch::SpatialWindow;
+use crate::launch::{EndPadding, SpatialWindow};
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::std::tensor::TensorHandle;
@@ -21,11 +21,16 @@ const fn window(stride: usize, padding: usize, dilation: usize) -> SpatialWindow
         stride,
         padding,
         dilation,
+        end: EndPadding::AsBeginning,
     }
 }
 
 const SAME: [SpatialWindow; 2] = [window(1, 1, 1); 2];
 const STRIDE_2: [SpatialWindow; 2] = [window(2, 1, 1); 2];
+const CAUSAL: [SpatialWindow; 2] = [SpatialWindow {
+    end: EndPadding::Omitted,
+    ..window(1, 2, 1)
+}; 2];
 
 /// A launch of dense half precision operands to refuse, shaped as stated; `quantized` makes the
 /// lhs a quantized one, which is declined whatever else the launch states.
@@ -136,6 +141,7 @@ refusals! {
     forward_quantized_input: Forward, true, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::Quantized;
     forward_output_of_other_channels: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 16]], SAME => ConvDecline::OutChannels;
     forward_output_of_another_batch: Forward, false, [[2, 6, 6, 64], [32, 3, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::Batch;
+    forward_causal_output_of_the_padded_extent: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 8, 8, 32]], CAUSAL => ConvDecline::ForwardExtent;
     forward_output_of_another_extent: Forward, false, [[1, 6, 6, 64], [32, 3, 3, 64], [1, 5, 6, 32]], SAME => ConvDecline::ForwardExtent;
     forward_depthwise_output_of_other_channels: Forward, false, [[1, 6, 6, 16], [16, 3, 3, 1], [1, 6, 6, 32]], SAME => ConvDecline::OutChannels;
     forward_weight_of_no_taps: Forward, false, [[1, 6, 6, 64], [32, 0, 3, 64], [1, 6, 6, 32]], SAME => ConvDecline::KernelEmpty;
