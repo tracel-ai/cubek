@@ -4,7 +4,7 @@ use crate::attention::walkers::{
     PlaneShuffleAttention, row_group, split_planes_in_slots, store_plane_partials, walk_pages,
     walk_reading_ahead,
 };
-use crate::attention::{S, VisibleKeys};
+use crate::attention::{S, StepRange, VisibleKeys};
 use crate::split_keys_merge::SlotBox;
 use cubecl::tile::{Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -26,7 +26,7 @@ pub fn cube_unstaged_attention_microkernel<
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
@@ -74,11 +74,11 @@ pub fn cube_unstaged_attention_partial_microkernel<
     L: StepReads<N>,
 >(
     run: Walk,
+    cube_slot: usize,
     query: &Tile,
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
     scale: EA,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -89,7 +89,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
 ) -> SlotBox {
     let mut planes = unstaged_walk::<EA, E, N, K, L>(
         &run,
-        steps,
         query,
         key,
         value,
@@ -99,9 +98,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
         microkernel,
     );
 
-    // The cube's run starts at its step, or page, of the first `splits`: the cubes take them in
-    // turns.
-    let cube_slot = run.region(0).origin(S) / microkernel.region_keys();
     store_plane_partials::<EA, N, PlaneShuffleAttention<EA, N>>(
         &mut planes,
         &run,
@@ -115,10 +111,10 @@ pub fn cube_unstaged_attention_partial_microkernel<
     )
 }
 
-/// A cube's planes over the first `steps` regions of `walk`, its steps or its pages
-/// (`over_pages`), each plane reading its part of every step's keys
-/// and values where they lie into its rows of one head with the plane shuffle. Returns the
-/// planes' rows as the walk leaves them, for the level above to end.
+/// A cube's planes over every region of `walk`, already ranged to its visible steps or pages
+/// (`over_pages`), each plane reading its part of every step's keys and values where they lie
+/// into its rows of one head with the plane shuffle. Returns the planes' rows as the walk leaves
+/// them, for the level above to end.
 ///
 /// `query`, which spans no key, is windowed to the cube's box; `key` and `value` are where each
 /// step's lines come from ([`StepReads`]), `value_dim` elements of a value, each row seeing the
@@ -126,7 +122,6 @@ pub fn cube_unstaged_attention_partial_microkernel<
 #[cube]
 fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
     walk: &Walk,
-    steps: usize,
     query: &Tile,
     key: &K,
     value: &L,
@@ -145,30 +140,29 @@ fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>
     );
 
     let first_step = walk.region(0);
-    let seen_by_all = visible.seen_by_all(&first_step);
+    let seen_by_all = visible.seen_by_all(&first_step, microkernel.seq_q());
     let keys = microkernel.seq_kv();
 
     if microkernel.page_steps.is_some() {
         walk_pages::<EA, N, K, L>(
             &mut planes,
             walk,
-            steps,
             key,
             value,
             visible,
-            seen_by_all,
+            &seen_by_all,
             microkernel.seq_q(),
             keys,
+            microkernel.region_keys(),
         );
     } else {
         walk_reading_ahead::<EA, N, K, L>(
             &mut planes,
             walk,
-            steps,
             key,
             value,
             visible,
-            seen_by_all,
+            &seen_by_all,
             keys,
         );
     }
@@ -197,15 +191,15 @@ fn planes_on_their_rows<
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
 ) {
     if microkernel.page_steps.is_some() {
+        let walk = cube.walk().range(steps.first_step, steps.step_count);
         let mut planes = unstaged_walk::<EA, E, N, K, L>(
-            &cube.walk(),
-            steps,
+            &walk,
             query,
             key,
             value,
@@ -235,14 +229,14 @@ fn merge_plane_rows<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L:
     key: &K,
     value: &L,
     visible: &VisibleKeys,
-    steps: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
 ) {
+    let walk = cube.walk().range(steps.first_step, steps.step_count);
     let mut planes = unstaged_walk::<EA, E, N, K, L>(
-        &cube.walk(),
-        steps,
+        &walk,
         query,
         key,
         value,

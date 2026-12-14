@@ -1,5 +1,5 @@
 use crate::attention::plane::ScoreHolder;
-use crate::attention::{G, Q, S};
+use crate::attention::{G, Q, S, StepRange};
 use crate::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
 use crate::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
@@ -42,9 +42,9 @@ pub struct CubeKeyGradientMicrokernel {
 
 #[cube]
 impl CubeKeyGradientMicrokernel {
-    /// One cube's keys of one key head, over every head of the group, each head walking its steps
-    /// of queries from `first_step` on, each plane taking every stage with the plane
-    /// microkernel's step. Run by every unit of one cube together, which reads every input tile.
+    /// One cube's keys of one key head, over every head of the group, each head walking `steps` of
+    /// its queries, each plane taking every stage with the plane microkernel's step. Run by every
+    /// unit of one cube together, which reads every input tile.
     ///
     /// The cube stages its keys and values once, and each head's queries and output gradient a
     /// stage at a time for all its planes, as many stages in flight as `pipelining` says.
@@ -55,7 +55,8 @@ impl CubeKeyGradientMicrokernel {
     ///   cubes, and every tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a query past the edge
     ///   reads zero and is masked there.
-    /// - `first_step` is the first step of queries that sees any of the cube's keys.
+    /// - `cube.walk().total() > 0` and
+    ///   `steps.first_step + steps.step_count <= cube.walk().region(0).walk().total()`.
     ///
     /// # Guarantees
     ///
@@ -75,7 +76,7 @@ impl CubeKeyGradientMicrokernel {
         logsumexp: &Tile,
         delta: &Tile,
         bias: &Tile,
-        first_step: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] pipelining: Pipelining,
     ) {
@@ -91,7 +92,7 @@ impl CubeKeyGradientMicrokernel {
             logsumexp,
             delta,
             bias,
-            first_step,
+            steps,
             scale,
             comptime!(CubeKeyGradientMicrokernel {
                 plane: self.plane,
@@ -170,7 +171,7 @@ impl CubeKeyGradientMicrokernel {
         logsumexp: &Tile,
         delta: &Tile,
         bias: &Tile,
-        first_step: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] product: PlaneFragmentMatmulMicrokernel,
         #[comptime] scratch: Scratch,
@@ -188,7 +189,7 @@ impl CubeKeyGradientMicrokernel {
             logsumexp,
             delta,
             bias,
-            first_step,
+            steps,
             scale,
             comptime!(CubeKeyGradientMicrokernel {
                 plane: self.plane,

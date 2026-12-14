@@ -4,8 +4,9 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward, PROMPTS, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PER_TENSOR,
+    DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -34,4 +35,16 @@ fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_every_setting(&DECODES_WIDE_PER_TENSOR));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The cube shuffle routine over long sliding-window cases, both unpaged and paged.
+#[test]
+fn cube_shuffle_windowed_long_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_LONG,
+        PROMPT_WINDOWED_LONG_PAGED,
+        PROMPT_WINDOWED_FIRST_LONG,
+    ]));
 }

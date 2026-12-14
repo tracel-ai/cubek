@@ -3,7 +3,11 @@
 use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{AttentionCase, DECODE, DECODES, Forward, PER_TENSOR, PROMPT, PROMPTS};
+use crate::attention::{
+    AttentionCase, DECODE, DECODE_WINDOWED, DECODES, Forward, PER_TENSOR, PROMPT, PROMPTS,
+};
+use core::num::NonZeroUsize;
+use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
 /// The unit routine's lead on every prompt and decode case.
 #[test]
@@ -23,4 +27,27 @@ fn the_unit_routine_reads_a_cache_quantized_per_tensor() {
         ..case
     });
     forward.check(forward.at_its_lead(&scaled));
+}
+
+/// The unit routine over sliding-window cases with non-zero walk start.
+#[test]
+fn the_unit_routine_matches_sliding_windows() {
+    let forward = Forward::new(AttentionKernel::Unit);
+    let windowed_last = AttentionCase {
+        seq_q: 19,
+        seq_kv: 137,
+        visibility: AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(29).unwrap(),
+            queries: QueryPlacement::Last,
+        },
+        ..PROMPT
+    };
+    let windowed_first = AttentionCase {
+        visibility: AttentionVisibility::Windowed {
+            window: NonZeroUsize::new(29).unwrap(),
+            queries: QueryPlacement::First,
+        },
+        ..windowed_last
+    };
+    forward.check(forward.at_its_lead(&[DECODE_WINDOWED, windowed_last, windowed_first]));
 }

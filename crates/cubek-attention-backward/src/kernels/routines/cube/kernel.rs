@@ -53,7 +53,7 @@ pub fn cube_staged_query_gradient_kernel<EA: Float, ES: Float>(
     let bias = visible.bias::<EA>(&partitioning);
 
     for cube in &partitioning {
-        let steps = visible.steps(&cube, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
+        let steps = visible.key_steps(&cube, microkernel.seq_q(), microkernel.seq_kv());
 
         microkernel.runtime().query_gradient::<EA, ES>(
             &cube,
@@ -201,7 +201,7 @@ fn cube_staged_key_gradient_walks<EA: Float, ES: Float>(
     let bias = visible.keys_first_bias::<EA>(partitioning);
 
     for cube in partitioning {
-        let first_step = visible.first_query_step(&cube, microkernel.seq_q());
+        let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
         microkernel.runtime().key_gradient::<EA, ES>(
             &cube,
             &key_gradient.at(&cube),
@@ -213,7 +213,7 @@ fn cube_staged_key_gradient_walks<EA: Float, ES: Float>(
             &lse.at(&cube),
             &delta.at(&cube),
             &bias.at(&cube),
-            first_step,
+            steps,
             EA::cast_from(scale),
             pipelining,
         );

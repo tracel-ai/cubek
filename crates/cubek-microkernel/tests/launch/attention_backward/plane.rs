@@ -267,7 +267,7 @@ fn plane_query_gradient_kernel<EA: Float, ES: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<EA>(&partitioning);
     for plane in &partitioning {
-        let steps = visible.steps(&plane, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
+        let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
         microkernel.runtime().query_gradient::<EA, ES>(
             &plane,
             &d_q.at(&plane),
@@ -332,7 +332,7 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<EA>(&partitioning);
     for plane in &partitioning {
-        let first_step = visible.first_query_step(&plane, microkernel.seq_q());
+        let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
         microkernel.runtime().key_gradient::<EA, ES>(
             &plane,
             &d_k.at(&plane),
@@ -344,7 +344,7 @@ fn plane_key_gradient_kernel<EA: Float, ES: Float>(
             &lse.at(&plane),
             &delta.at(&plane),
             &bias.at(&plane),
-            first_step,
+            steps,
             EA::cast_from(scale),
             ring,
             1usize,

@@ -11,7 +11,7 @@ pub use microkernel::AttentionMicrokernel;
 pub use operand::{AttentionOperand, AttentionOperands, CacheLines, CacheOrder};
 pub use staging_count::AttentionStagingCount;
 pub use visibility::{AttentionVisibility, QueryPlacement};
-pub use visible_keys::{StepBias, VisibleKeys};
+pub use visible_keys::{InterleavedStepTurn, KeySpan, StepBias, StepRange, StepSplit, VisibleKeys};
 #[cfg(feature = "testing")]
 pub use work_item::AttentionRead;
 #[cfg(not(feature = "testing"))]

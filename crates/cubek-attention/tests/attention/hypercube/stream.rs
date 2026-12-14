@@ -4,7 +4,10 @@
 use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
-use crate::attention::{Forward, PROMPT_WIDE, PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR};
+use crate::attention::{
+    DECODE_WINDOWED_LONG, Forward, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
+    PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+};
 
 /// The routine's lead on every prompt case.
 #[test]
@@ -35,4 +38,16 @@ fn every_hypercube_stream_setting_reads_every_fp8_cache() {
 fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The stream routine over long sliding-window cases: its shared line spans only the window's
+/// maximum steps and each box maps its virtual slice into its global window range.
+#[test]
+fn hypercube_stream_windowed_long_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG,
+        PROMPT_WINDOWED_LONG,
+        PROMPT_WINDOWED_FIRST_LONG,
+    ]));
 }

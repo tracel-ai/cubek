@@ -2,14 +2,14 @@ use crate::attention::cube::{CubePlaneLayout, CubeStagedAttentionMicrokernelSett
 use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder};
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, B, CacheOrder, D, DV, KV, S, StepBias,
+    AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S, StepBias, StepRange,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
-use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile, Walk};
+use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -67,19 +67,21 @@ impl CubeStagedAttentionMicrokernel {
     /// split the same rows' keys, and each row's logsumexp written where the caller asks for it.
     /// The cube meets on `sync_cube`, its planes each on their own `sync_plane`.
     ///
-    /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes the first
-    /// `steps`, each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are
-    /// windowed to it.
+    /// `cube` is the region the cube owns, its walk the stages of keys, of which it takes `steps`,
+    /// each held as `storage`; `out`, `logsumexp`, `query`, `key`, `value` and `bias` are windowed
+    /// to it.
     ///
     /// # Assumptions
     ///
-    /// - `steps` is at most `cube.walk().total()`.
+    /// - `steps.first_step + steps.step_count <= cube.walk().total()`, every step of `steps`
+    ///   before its last lies wholly inside `key` and `value`'s `S` run, and every step wholly
+    ///   inside `bias.seen_by_all` is visible to every in-bounds query of `cube`.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale + bias) · value`
-    ///   over the keys of the first `steps` stages, normalized, and its row of `logsumexp`, where
-    ///   it is given, the log-sum-exp of those scores.
+    ///   over the keys of `steps`, normalized, and its row of `logsumexp`, where it is given, the
+    ///   log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, EV: Float>(
@@ -91,7 +93,7 @@ impl CubeStagedAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &StepBias,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] storage: StageStorage,
     ) {
@@ -295,7 +297,7 @@ impl CubeStagedAttentionMicrokernel {
         key: &Tile,
         value: &Tile,
         bias: &StepBias,
-        steps: usize,
+        turn: InterleavedStepTurn,
         scale: EA,
         slot_out: &mut Tensor<Vector<EA, Const<1>>>,
         slot_max: &mut Tensor<EA>,
@@ -310,7 +312,7 @@ impl CubeStagedAttentionMicrokernel {
             key,
             value,
             bias,
-            steps,
+            turn,
             scale,
             slot_out,
             slot_max,
@@ -335,9 +337,7 @@ impl CubeStagedAttentionMicrokernel {
     pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
         &self,
         cube: &Region,
-        first: usize,
-        steps: usize,
-        run: &Walk,
+        steps: StepRange,
         out: &Tile,
         logsumexp: &ComptimeOption<Tile>,
         query: &Tile,
@@ -357,9 +357,7 @@ impl CubeStagedAttentionMicrokernel {
     ) {
         microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
             cube,
-            first,
             steps,
-            run,
             out,
             logsumexp,
             query,

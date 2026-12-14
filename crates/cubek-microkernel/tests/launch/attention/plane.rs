@@ -205,7 +205,7 @@ fn plane_fragment_attention_kernel<EA: Float, ES: Float>(
         let k = key.within(S, 0, visible.attended() as usize);
         let v = value.within(S, 0, visible.attended() as usize);
         let bias = visible.bias::<EA>(&partitioning);
-        let steps = visible.steps(&plane, microkernel.seq_q(), microkernel.seq_kv(), 1usize);
+        let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
 
         microkernel.runtime().attention::<EA, ES>(
             &plane,

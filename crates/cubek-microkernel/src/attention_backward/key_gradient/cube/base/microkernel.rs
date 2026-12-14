@@ -1,6 +1,6 @@
 use super::CubeKeyGradientMicrokernel;
-use crate::attention::{Q, S};
-use crate::attention_backward::base::{ScoreWindows, walk_from};
+use crate::attention::{Q, S, StepRange};
+use crate::attention_backward::base::ScoreWindows;
 use crate::attention_backward::key_gradient::share::{QueryGradientAdder, QueryGradientSharer};
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubecl::tile::stage::Pipelining;
@@ -23,7 +23,7 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
     logsumexp: &Tile,
     delta: &Tile,
     bias: &Tile,
-    first_step: usize,
+    steps: StepRange,
     scale: EA,
     #[comptime] microkernel: CubeKeyGradientMicrokernel,
     #[comptime] sharing: Option<(PlaneFragmentMatmulMicrokernel, Scratch)>,
@@ -95,82 +95,85 @@ pub fn cube_key_gradient<EA: Float, ES: Float>(
             None,
         );
 
-        stages.walk(walk_from(queries, first_step), |slot, stage| {
-            slot.consume(|query, out_gradient| {
-                // Read through windows, the planes meet on their parts of the query's
-                // gradient; held, they add theirs by rows once every plane has stepped.
-                #[comptime]
-                let mut share = match (&sharer, &left) {
-                    (ComptimeOption::Some(share), ComptimeOption::None) => {
-                        ComptimeOption::new_Some(share.open::<EA>(stage))
-                    }
-                    _ => ComptimeOption::<QueryGradientAdder<EA>>::new_None(),
-                };
-
-                for plane in stage {
-                    let windows = ScoreWindows::held_at(&windows, &plane);
-                    let left = ScoreWindows::window_at(&left, &plane);
-                    let key = staged_key.at(&plane);
-                    plane_microkernel.runtime().step::<EA, ES>(
-                        &plane,
-                        &sums.at(&plane),
-                        &windows,
-                        &left,
-                        &key,
-                        &staged_value.at(&plane),
-                        &query.at(&plane),
-                        &out_gradient.at(&plane),
-                        &bias.at(&plane),
-                        &logsumexp.at(&plane),
-                        &delta.at(&plane),
-                        scale,
-                        microkernel.score_levels(),
-                        microkernel.score_gradient_levels(),
-                        pipelining.fragments,
-                    );
-
-                    // The step leaves the score's gradient cast in its window: its product
-                    // with the keys is this plane's part of the stage's query gradient.
+        stages.walk(
+            queries.range(steps.first_step, steps.step_count),
+            |slot, stage| {
+                slot.consume(|query, out_gradient| {
+                    // Read through windows, the planes meet on their parts of the query's
+                    // gradient; held, they add theirs by rows once every plane has stepped.
                     #[comptime]
-                    match &share {
-                        ComptimeOption::Some(share) => share.add(
+                    let mut share = match (&sharer, &left) {
+                        (ComptimeOption::Some(share), ComptimeOption::None) => {
+                            ComptimeOption::new_Some(share.open::<EA>(stage))
+                        }
+                        _ => ComptimeOption::<QueryGradientAdder<EA>>::new_None(),
+                    };
+
+                    for plane in stage {
+                        let windows = ScoreWindows::held_at(&windows, &plane);
+                        let left = ScoreWindows::window_at(&left, &plane);
+                        let key = staged_key.at(&plane);
+                        plane_microkernel.runtime().step::<EA, ES>(
                             &plane,
-                            &ScoreWindows::cast_of(&windows),
+                            &sums.at(&plane),
+                            &windows,
+                            &left,
                             &key,
+                            &staged_value.at(&plane),
+                            &query.at(&plane),
+                            &out_gradient.at(&plane),
+                            &bias.at(&plane),
+                            &logsumexp.at(&plane),
+                            &delta.at(&plane),
                             scale,
-                            microkernel.seq_q(),
+                            microkernel.score_levels(),
+                            microkernel.score_gradient_levels(),
                             pipelining.fragments,
-                        ),
+                        );
+
+                        // The step leaves the score's gradient cast in its window: its product
+                        // with the keys is this plane's part of the stage's query gradient.
+                        #[comptime]
+                        match &share {
+                            ComptimeOption::Some(share) => share.add(
+                                &plane,
+                                &ScoreWindows::cast_of(&windows),
+                                &key,
+                                scale,
+                                microkernel.seq_q(),
+                                pipelining.fragments,
+                            ),
+                            ComptimeOption::None => {}
+                        }
+                    }
+
+                    #[comptime]
+                    match share {
+                        ComptimeOption::Some(ref mut share) => share.write(),
                         ComptimeOption::None => {}
                     }
-                }
 
-                #[comptime]
-                match share {
-                    ComptimeOption::Some(ref mut share) => share.write(),
-                    ComptimeOption::None => {}
-                }
-
-                // Every plane left its part of the score's gradient in the window: each adds
-                // its rows of the stage's queries over all the cube's keys, and the window is
-                // free again once all have read it.
-                #[comptime]
-                match (&sharer, &left) {
-                    (ComptimeOption::Some(share), ComptimeOption::Some(left)) => share
-                        .share_stage::<EA>(
-                            stage,
-                            left,
-                            &staged_key,
-                            scale,
-                            microkernel.plane_count(),
-                            microkernel.seq_q(),
-                            pipelining.fragments,
-                        ),
-                    (ComptimeOption::Some(_), ComptimeOption::None) | (ComptimeOption::None, _) => {
+                    // Every plane left its part of the score's gradient in the window: each adds
+                    // its rows of the stage's queries over all the cube's keys, and the window is
+                    // free again once all have read it.
+                    #[comptime]
+                    match (&sharer, &left) {
+                        (ComptimeOption::Some(share), ComptimeOption::Some(left)) => share
+                            .share_stage::<EA>(
+                                stage,
+                                left,
+                                &staged_key,
+                                scale,
+                                microkernel.plane_count(),
+                                microkernel.seq_q(),
+                                pipelining.fragments,
+                            ),
+                        (ComptimeOption::Some(_), ComptimeOption::None)
+                        | (ComptimeOption::None, _) => {}
                     }
-                }
-            });
-        });
+                });
+            },
+        );
     }
 
     for plane in cube.planes() {

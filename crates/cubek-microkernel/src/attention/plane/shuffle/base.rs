@@ -1,10 +1,9 @@
 mod microkernel;
 
-use crate::attention::VisibleKeys;
 use crate::attention::plane::{PlaneShuffleAttentionMicrokernelSettings, StepReads};
 use crate::attention::{
     AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, CacheOrder, G, Q, S,
+    AttentionWorkItem, CacheOrder, G, Q, S, StepRange, VisibleKeys,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
@@ -46,10 +45,10 @@ pub struct PlaneShuffleAttentionMicrokernel {
 
 #[cube]
 impl PlaneShuffleAttentionMicrokernel {
-    /// One plane's rows: each step of its first `steps` read where it lies into the rows, a few
-    /// keys in flight a team, then the rows written normalized into `out`, and each row's
-    /// logsumexp where the caller asks for it. Run by one plane, whose units call it together; it
-    /// issues no barrier.
+    /// One plane's rows: each step of `steps` read where it lies into the rows, a few keys in
+    /// flight a team, then the rows written normalized into `out`, and each row's logsumexp where
+    /// the caller asks for it. Run by one plane, whose units call it together; it issues no
+    /// barrier.
     ///
     /// `rows` holds the plane's rows: the region the plane owns, or a cube's whose planes each take
     /// their window of it, its walk the steps of keys; `out`, `logsumexp` and `query` are windowed
@@ -59,14 +58,14 @@ impl PlaneShuffleAttentionMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), and `steps` is at most
-    ///   the walk's.
+    /// - The plane's rows span this microkernel's [`tiling`](Self::tiling), `query` spans a static
+    ///   `Q` extent covering `rows`, and `steps.first_step + steps.step_count <= rows.walk().total()`.
     ///
     /// # Guarantees
     ///
     /// - Each row of `out` that sees a key holds `softmax(query · keyᵀ · scale) · value` over the
-    ///   keys of the first `steps` steps that `visible` admits it, normalized, and its row of
-    ///   `logsumexp`, where it is given, the log-sum-exp of those scores.
+    ///   keys of `steps` that `visible` admits it, normalized, and its row of `logsumexp`, where
+    ///   it is given, the log-sum-exp of those scores.
     /// - Writes every row of `out`, and of `logsumexp` where it is given, and no other cell.
     #[allow(clippy::too_many_arguments)]
     pub fn attention<EA: Float, E: Float, EO: Float, N: Size, K: StepReads<N>, L: StepReads<N>>(
@@ -78,7 +77,7 @@ impl PlaneShuffleAttentionMicrokernel {
         key: &K,
         value: &L,
         visible: &VisibleKeys,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
         #[comptime] value_dim: usize,
     ) {

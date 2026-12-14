@@ -1,4 +1,4 @@
-use crate::attention::{D, DV, G, Q, S};
+use crate::attention::{D, DV, G, Q, S, StepRange};
 use crate::attention_backward::base::{HeldProduct, ProductBinder};
 use crate::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernelSettings;
 use crate::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
@@ -46,14 +46,15 @@ pub struct UnitQueryGradientMicrokernel {
 
 #[cube]
 impl UnitQueryGradientMicrokernel {
-    /// One unit's queries of one head, over the first `steps` steps of the queries' walk through
-    /// `S`, the probabilities read back from each query's `logsumexp`. Run by one unit alone,
-    /// which reads every input tile.
+    /// One unit's queries of one head, over `steps` of the queries' walk through `S`, the
+    /// probabilities read back from each query's `logsumexp`. Run by one unit alone, which reads
+    /// every input tile.
     ///
     /// # Assumptions
     ///
     /// - `queries` is the unit's region of a partitioning holding [`tiling`](Self::tiling) below
-    ///   its units, and every tile is windowed to it.
+    ///   its units, `steps.first_step + steps.step_count <= queries.walk().total()`, and every
+    ///   tile is windowed to it.
     /// - `bias` holds the masking at each score's own coordinates, and a key past the edge reads
     ///   zero and is masked there.
     /// - `logsumexp` is the forward's, and a row whose every key is masked holds its minimum.
@@ -77,7 +78,7 @@ impl UnitQueryGradientMicrokernel {
         out_gradient: &Tile,
         logsumexp: &Tile,
         bias: &Tile,
-        steps: usize,
+        steps: StepRange,
         scale: EA,
     ) {
         microkernel::unit_query_gradient::<EA>(
