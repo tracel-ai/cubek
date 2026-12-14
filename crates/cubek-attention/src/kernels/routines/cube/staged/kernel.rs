@@ -1,5 +1,5 @@
 use crate::kernels::routines::cube::packed::PackedTileRoute;
-use crate::kernels::{ScoreTables, ScoreTiles};
+use crate::kernels::{RowOperands, ScoreTables, ScoreTiles};
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernel;
@@ -53,8 +53,10 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     let value = value.tile(&partitioning);
 
     let o = out.tile_mut(&partitioning);
-    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
-    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
+    let rows = RowOperands {
+        logsumexp: logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning)),
+        sinks: sinks.map(|sinks| sinks.tile(&partitioning)),
+    };
 
     #[comptime]
     if compact {
@@ -64,8 +66,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
             &key,
             &value,
             &o,
-            &lse,
-            &sinks,
+            &rows,
             &tables,
             len,
             &query_ends,
@@ -87,8 +88,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
                     &key,
                     &value,
                     &o,
-                    &lse,
-                    &sinks,
+                    &rows,
                     &tables,
                     len,
                     &query_ends,
@@ -112,8 +112,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     o: &Tile,
-    lse: &ComptimeOption<Tile>,
-    sinks: &ComptimeOption<Tile>,
+    rows: &RowOperands,
     tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
@@ -140,8 +139,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
             key,
             value,
             o,
-            lse,
-            sinks,
+            rows,
             tables,
             len,
             query_ends,
@@ -163,8 +161,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     o: &Tile,
-    lse: &ComptimeOption<Tile>,
-    sinks: &ComptimeOption<Tile>,
+    rows: &RowOperands,
     tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
@@ -185,8 +182,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
                     key,
                     value,
                     o,
-                    lse,
-                    sinks,
+                    rows,
                     tables,
                     len,
                     query_ends,
@@ -212,8 +208,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     o: &Tile,
-    lse: &ComptimeOption<Tile>,
-    sinks: &ComptimeOption<Tile>,
+    rows: &RowOperands,
     tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
@@ -235,8 +230,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
             key,
             value,
             o,
-            lse,
-            sinks,
+            rows,
             &visible,
             scale,
             microkernel,
@@ -250,8 +244,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
             key,
             value,
             o,
-            lse,
-            sinks,
+            rows,
             &visible,
             scale,
             microkernel,
@@ -268,8 +261,7 @@ fn run_cube_staged_if_in_bounds<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     o: &Tile,
-    lse: &ComptimeOption<Tile>,
-    sinks: &ComptimeOption<Tile>,
+    rows: &RowOperands,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
@@ -283,8 +275,7 @@ fn run_cube_staged_if_in_bounds<EA: Float, EV: Float>(
             key,
             value,
             o,
-            lse,
-            sinks,
+            rows,
             visible,
             scale,
             microkernel,
@@ -301,8 +292,7 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
     key: &Tile,
     value: &Tile,
     o: &Tile,
-    lse: &ComptimeOption<Tile>,
-    sinks: &ComptimeOption<Tile>,
+    rows: &RowOperands,
     visible: &VisibleKeys,
     scale: f32,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
@@ -318,11 +308,13 @@ fn run_cube_staged_active<EA: Float, EV: Float>(
     );
     let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.seq_kv());
 
+    let window = rows.at(cube);
+
     microkernel.runtime().attention::<EA, EV>(
         cube,
         &o.at(cube),
-        &lse.clone().map(|lse| lse.at(cube)),
-        &sinks.clone().map(|sinks| sinks.at(cube)),
+        &window.logsumexp,
+        &window.sinks,
         &q.at(cube),
         &k.at(cube),
         &v.at(cube),
