@@ -1,12 +1,15 @@
 //! The cube shuffle routine: a cube's planes of shuffles reading each step's keys where they lie.
 
-use cubek_attention::AttentionKernel;
+use core::num::NonZeroUsize;
+use cubek_attention::{AttentionKernel, CubeShuffleAttentionRoutineSettings};
+use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8, DECODES_WIDE_PAGED_DISTANCE,
-    DECODES_WIDE_PER_TENSOR, Forward, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PER_TENSOR,
+    DECODE, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS, Forward, PROMPT,
+    PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WIDE_SINKS,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -58,4 +61,37 @@ fn every_cube_shuffle_setting_adds_a_distance_bias() {
 fn the_cube_shuffle_routine_reads_a_distance_bias_over_a_paged_cache() {
     let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+}
+
+/// The cube shuffle routine's lead with sinks, at every prompt and decode case, over paged and
+/// listed caches too: its planes split each head's keys and merge their rows.
+#[test]
+fn the_cube_shuffle_routine_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    let cases = [
+        PROMPTS_SINKS.as_slice(),
+        &DECODES_SINKS,
+        &PROMPTS_WIDE_SINKS,
+        &DECODES_WIDE_SINKS,
+    ]
+    .concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.assert_a_negligible_sink_changes_no_bit(&[PROMPT, DECODE]);
+}
+
+/// One plane along each head's keys takes its rows' sinks in as it stores them, over steps and
+/// over pages.
+#[test]
+fn one_plane_along_the_keys_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    let lead = CubeShuffleAttentionRoutineSettings::DEFAULT;
+    let whole = CubeShuffleAttentionRoutineSettings {
+        microkernel: CubeUnstagedAttentionMicrokernelSettings {
+            planes_along_keys: NonZeroUsize::MIN,
+            ..lead.microkernel
+        },
+        ..lead
+    };
+    let cases = [PROMPTS_SINKS.as_slice(), &PROMPTS_WIDE_SINKS].concat();
+    forward.check(forward.at([whole], &cases));
 }

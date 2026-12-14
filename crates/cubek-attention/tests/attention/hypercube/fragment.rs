@@ -5,8 +5,8 @@ use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PER_TENSOR,
+    Forward, PROMPT, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_SINKS,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WIDE_SINKS,
 };
 
 /// The routine's lead, merged, on every prompt case.
@@ -72,4 +72,14 @@ fn every_hypercube_fragment_microkernel_reads_a_cache_quantized_per_tensor() {
 fn the_hypercube_fragment_routine_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
     forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+}
+
+/// The routine's lead with sinks, its keys split across cubes and merged by a second launch,
+/// over paged and listed caches too.
+#[test]
+fn the_hypercube_fragment_routine_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let cases = [PROMPTS_SINKS.as_slice(), &PROMPTS_WIDE_SINKS].concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.assert_a_negligible_sink_changes_no_bit(&[PROMPT]);
 }

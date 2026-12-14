@@ -2,7 +2,7 @@
 //! query sees, written `[b, q, h, dv]`, and each query's `ln Σ exp(score)` over them, `[b, h, q]`,
 //! each into a caller's buffer whose axes lie in memory in another order. The cases are chosen to
 //! be awkward: no step of queries or keys divides them, the queries sit among the keys last or
-//! first, and a mask and a distance bias differ from head to head.
+//! first, and a mask, a distance bias and the sinks' logits differ from head to head.
 
 use core::f64::consts::LN_2;
 use core::fmt::Debug;
@@ -12,11 +12,12 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
+use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_attention::{
     Attention, AttentionCache, AttentionCandidate, AttentionKernel, AttentionQueries,
     AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
-    AttentionWorkspace, CacheScales, KvSource, ScoreScale,
+    AttentionWorkspace, CacheScales, KeyBlocks, KvSource, ScoreScale,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
@@ -60,10 +61,54 @@ pub(crate) struct AttentionCase {
     pub sink_exponent: Option<u32>,
     /// A distance bias, where the case has one.
     pub distance_bias: Option<DistanceTable>,
+    /// The sinks, where the case has them.
+    pub sinks: Option<SinkRows>,
+    /// The positions a block holds where each sequence reads its keys through a list naming the
+    /// blocks of its cache last first, behind one it never names. `None` where it reads every
+    /// position.
+    pub listed_block_size: Option<NonZeroUsize>,
     /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
     /// sequences. `None` where every sequence attends all `seq_kv`.
     pub lengths: Option<&'static [usize]>,
 }
+
+/// The logit with no value of query `i` of head `h` in sequence `b`: `logit([b, h, i])`, or,
+/// where the logits are one a head, `logit([0, h, 0])` for every query, bound as one value a head
+/// read at stride zero.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SinkRows {
+    pub per_head: bool,
+    pub logit: fn([usize; 3]) -> f32,
+}
+
+impl SinkRows {
+    /// The logit of `[b, h, i]`.
+    fn at(&self, [b, h, i]: [usize; 3]) -> f32 {
+        match self.per_head {
+            true => (self.logit)([0, h, 0]),
+            false => (self.logit)([b, h, i]),
+        }
+    }
+}
+
+/// Logits that differ from row to row and head to head and lie where the scores do, so a routine
+/// reading another row's is caught and every one moves the output.
+const SINK_LOGITS: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::sink_ramp,
+};
+
+/// A logit far under every score, which leaves every output as it is without one.
+const SINK_LOGITS_NEGLIGIBLE: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::negligible_sink,
+};
+
+/// A logit far over every score, which takes the whole row's weight and leaves zeros.
+const SINK_LOGITS_DOMINANT: SinkRows = SinkRows {
+    per_head: false,
+    logit: AttentionCase::dominant_sink,
+};
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
 /// score over the key `d` positions before it, for `d` below `extent`, and nothing past it.
@@ -120,6 +165,8 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     page_size: None,
     sink_exponent: None,
     distance_bias: None,
+    sinks: None,
+    listed_block_size: None,
     lengths: None,
 };
 
@@ -396,6 +443,154 @@ pub(crate) const DECODES_WIDE_PAGED_DISTANCE: [AttentionCase; 2] = paged_caches(
     ..DECODE_WIDE
 });
 
+/// The prompt with a sink a row.
+pub(crate) const PROMPT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT
+};
+
+/// Two prompt sequences, each row with its own sink.
+pub(crate) const PROMPT_BATCH_SINKS: AttentionCase = AttentionCase {
+    batch: 2,
+    ..PROMPT_SINKS
+};
+
+/// Two prompt sequences attending fewer keys than the cache holds, each its own number.
+const PROMPT_LENGTHS_SINKS: AttentionCase = AttentionCase {
+    seq_kv: 48,
+    lengths: Some(&[37, 29]),
+    ..PROMPT_BATCH_SINKS
+};
+
+/// The prompt with its queries placed first and a sink a row.
+const PROMPT_PLACED_FIRST_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT_PLACED_FIRST
+};
+
+/// The prompt with one sink a head, read at stride zero along the batch and the queries.
+const PROMPT_PER_HEAD_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SinkRows {
+        per_head: true,
+        ..SINK_LOGITS
+    }),
+    ..PROMPT_BATCH_SINKS
+};
+
+/// The prompt under sinks over every score: every row writes zeros.
+const PROMPT_DOMINANT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_DOMINANT),
+    ..PROMPT
+};
+
+/// The prompt with a sink a row under a mask hiding every key from one row: the row writes zeros
+/// and its logit as its logsumexp.
+pub(crate) const PROMPT_BLIND_ROW_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::blind_row),
+    ..PROMPT_SINKS
+};
+
+/// The prompt with a sink a row beside a mask and a distance bias.
+const PROMPT_MASKED_DISTANCE_SINKS: AttentionCase = AttentionCase {
+    hidden: Some(AttentionCase::stripes),
+    sinks: Some(SINK_LOGITS),
+    ..PROMPT_DISTANCE
+};
+
+/// A single position of two sequences, each head with its own sink.
+const DECODE_SINKS: AttentionCase = AttentionCase {
+    batch: 2,
+    sinks: Some(SINK_LOGITS),
+    ..DECODE
+};
+
+/// A single position with one sink a head, read at stride zero.
+const DECODE_PER_HEAD_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SinkRows {
+        per_head: true,
+        ..SINK_LOGITS
+    }),
+    ..DECODE_SINKS
+};
+
+/// A single position seeing its last five keys, so some cubes' runs of the keys hold none.
+const DECODE_WINDOWED_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..DECODE_WINDOWED
+};
+
+/// A single position under sinks over every score.
+const DECODE_DOMINANT_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS_DOMINANT),
+    ..DECODE
+};
+
+/// A single position with a sink a head beside a mask hiding every key from one head and a
+/// distance bias.
+const DECODE_BLIND_ROW_DISTANCE_SINKS: AttentionCase = AttentionCase {
+    sinks: Some(SINK_LOGITS),
+    ..DECODE_BLIND_ROW_DISTANCE
+};
+
+/// The wide prompt with a sink a row, over a paged cache, `f16` and `e4m3`, and over listed blocks.
+pub(crate) const PROMPTS_WIDE_SINKS: [AttentionCase; 3] = {
+    let [f16, fp8] = paged_caches(AttentionCase {
+        sinks: Some(SINK_LOGITS),
+        ..PROMPT_WIDE
+    });
+    [
+        f16,
+        fp8,
+        AttentionCase {
+            seq_kv: 192,
+            visibility: AttentionVisibility::Attended,
+            sinks: Some(SINK_LOGITS),
+            listed_block_size: NonZeroUsize::new(64),
+            ..PROMPT_WIDE
+        },
+    ]
+};
+
+/// The wide decode step with a sink a head, over a paged cache, `f16` and `e4m3`, and over listed
+/// blocks.
+pub(crate) const DECODES_WIDE_SINKS: [AttentionCase; 3] = {
+    let [f16, fp8] = paged_caches(AttentionCase {
+        sinks: Some(SINK_LOGITS),
+        ..DECODE_WIDE
+    });
+    [
+        f16,
+        fp8,
+        AttentionCase {
+            seq_kv: 192,
+            sinks: Some(SINK_LOGITS),
+            listed_block_size: NonZeroUsize::new(64),
+            ..DECODE_WIDE
+        },
+    ]
+};
+
+/// Every prompt case with sinks.
+pub(crate) const PROMPTS_SINKS: [AttentionCase; 8] = [
+    PROMPT_SINKS,
+    PROMPT_BATCH_SINKS,
+    PROMPT_LENGTHS_SINKS,
+    PROMPT_PLACED_FIRST_SINKS,
+    PROMPT_PER_HEAD_SINKS,
+    PROMPT_DOMINANT_SINKS,
+    PROMPT_BLIND_ROW_SINKS,
+    PROMPT_MASKED_DISTANCE_SINKS,
+];
+
+/// Every decode case with sinks.
+pub(crate) const DECODES_SINKS: [AttentionCase; 5] = [
+    DECODE_SINKS,
+    DECODE_PER_HEAD_SINKS,
+    DECODE_WINDOWED_SINKS,
+    DECODE_DOMINANT_SINKS,
+    DECODE_BLIND_ROW_DISTANCE_SINKS,
+];
+
 /// Every prompt case a routine of many positions is checked on.
 pub(crate) const PROMPTS: [AttentionCase; 4] = [
     PROMPT,
@@ -421,6 +616,19 @@ impl AttentionCase {
     /// A distance bias's cell, in `[-1.5, 1.5]`, that differs from head to head and query to query.
     fn ramp([batch, head, query, distance]: [usize; 4]) -> f32 {
         ((batch + 3 * head + 5 * query + 7 * distance) % 13) as f32 / 4. - 1.5
+    }
+
+    /// A sink's logit, in `[-1, 1.5]`, that differs from row to row and head to head.
+    fn sink_ramp([batch, head, query]: [usize; 3]) -> f32 {
+        ((batch + 5 * head + 3 * query) % 11) as f32 / 4. - 1.
+    }
+
+    fn negligible_sink(_: [usize; 3]) -> f32 {
+        -1e4
+    }
+
+    fn dominant_sink(_: [usize; 3]) -> f32 {
+        1e4
     }
 
     /// A mask hiding every key from query 0 of head 1.
@@ -571,6 +779,37 @@ impl AttentionCase {
         (pool, [pages, heads, size, dim])
     }
 
+    /// `values`, a side of the cache `[b, kv, s, d]`, as each sequence's blocks lie where its list
+    /// names them: a block it never names, holding what no attention may read, then its own last
+    /// first.
+    fn behind_a_list(
+        &self,
+        values: &[f32],
+        [batch, heads, seq, dim]: [usize; 4],
+        block_size: NonZeroUsize,
+    ) -> (Vec<f32>, [usize; 4]) {
+        const UNREAD: f32 = 8.0;
+        let size = block_size.get();
+        let held = seq + size;
+        let mut listed = vec![UNREAD; batch * heads * held * dim];
+        for b in 0..batch {
+            for h in 0..heads {
+                for s in 0..seq {
+                    let block = self.listed_block(s / size, block_size);
+                    let to = ((b * heads + h) * held + block * size + s % size) * dim;
+                    let from = ((b * heads + h) * seq + s) * dim;
+                    listed[to..to + dim].copy_from_slice(&values[from..from + dim]);
+                }
+            }
+        }
+        (listed, [batch, heads, held, dim])
+    }
+
+    /// The block of its cache a sequence's `i`-th listed block is.
+    fn listed_block(&self, i: usize, block_size: NonZeroUsize) -> usize {
+        self.seq_kv / block_size.get() - i
+    }
+
     /// `table`'s cells `[b, h, q, extent]`, row-major.
     fn distance_cells(&self, table: DistanceTable) -> Vec<f32> {
         let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
@@ -632,8 +871,14 @@ impl AttentionCase {
                         |j, c| value(j, c) * value_scale,
                         val_dim,
                     );
-                    // A query that sees no key holds the minimum value, as the routines write it.
-                    logsumexp[(b * heads + h) * seq_q + i] = match seen.is_empty() {
+                    let attended = match self.sinks {
+                        Some(sinks) => attended.with_sink(sinks.at([b, h, i]) as f64),
+                        None => attended,
+                    };
+                    // A query that sees no key and has no sink holds the minimum value, as the
+                    // routines write it.
+                    let blind = seen.is_empty() && self.sinks.is_none();
+                    logsumexp[(b * heads + h) * seq_q + i] = match blind {
                         true => f32::MIN,
                         false => attended.logsumexp as f32,
                     };
@@ -667,9 +912,10 @@ impl AttentionCase {
         let [(q, q_shape), (k, k_shape), (v, v_shape)] = self.inputs();
         let query = upload(q, Shape::new(q_shape), query);
         let side = |values: Vec<f32>, shape: [usize; 4], element| {
-            let (values, shape) = match self.page_size {
-                Some(page_size) => self.pooled(&values, shape, page_size),
-                None => (values, shape),
+            let (values, shape) = match (self.page_size, self.listed_block_size) {
+                (Some(page_size), _) => self.pooled(&values, shape, page_size),
+                (None, Some(block_size)) => self.behind_a_list(&values, shape, block_size),
+                (None, None) => (values, shape),
             };
             upload(values, Shape::new(shape), element)
         };
@@ -695,7 +941,17 @@ impl AttentionCase {
             key,
             value,
             scales,
-            blocks: None,
+            blocks: self.listed_block_size.map(|position_count| {
+                let blocks = self.seq_kv / position_count.get();
+                let table = (0..self.batch)
+                    .flat_map(|_| 0..blocks)
+                    .map(|i| self.listed_block(i, position_count) as f32)
+                    .collect();
+                KeyBlocks {
+                    table: upload(table, shape![self.batch, blocks], u32::elem_type_native()),
+                    position_count,
+                }
+            }),
         });
         let source = match self.page_size {
             Some(page_size) => {
@@ -769,6 +1025,28 @@ impl AttentionCase {
                     f32::elem_type_native(),
                 ))
                 .expect("the table is a row of distances a query"),
+            None => tensors,
+        };
+        let tensors = match self.sinks {
+            Some(sinks) => {
+                let (batch, heads, queries) = (self.batch, self.heads, self.seq_q);
+                let logits = |shape: [usize; 3]| {
+                    let [batch, heads, queries] = shape;
+                    let cells = (0..batch)
+                        .flat_map(|b| (0..heads).map(move |h| (b, h)))
+                        .flat_map(|(b, h)| (0..queries).map(move |i| sinks.at([b, h, i])))
+                        .collect();
+                    upload(cells, Shape::new(shape), f32::elem_type_native())
+                };
+                let logits = match sinks.per_head {
+                    true => logits([1, heads, 1])
+                        .viewed(Metadata::new([batch, heads, queries], [0, 1, 0])),
+                    false => logits([batch, heads, queries]),
+                };
+                tensors
+                    .with_sinks(logits)
+                    .expect("the logits are one a row")
+            }
             None => tensors,
         };
         (tensors, out_handle, logsumexp_handle)
@@ -869,6 +1147,42 @@ impl Forward {
             .collect()
     }
 
+    /// The kernel at its lead on each of `cases`, under sinks far under every score, writes the
+    /// bits it writes without them, the logsumexp's too: no case here has a row that sees no key.
+    #[track_caller]
+    pub(crate) fn assert_a_negligible_sink_changes_no_bit(&self, cases: &[AttentionCase]) {
+        let client = cubecl::test_device().client();
+        for case in cases {
+            let [plain, sunk] = [None, Some(SINK_LOGITS_NEGLIGIBLE)].map(|sinks| {
+                let case = ForwardCase {
+                    strategy: AttentionStrategy::Specific(self.kernel),
+                    case: AttentionCase { sinks, ..*case },
+                };
+                self.launch(&client, &case).map(|written| {
+                    written
+                        .into_iter()
+                        .map(|written| {
+                            client
+                                .read_one(written.tensor.handle)
+                                .expect("a written buffer reads back")
+                                .to_vec()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+            match (plain, sunk) {
+                (Ok(plain), Ok(sunk)) => assert!(
+                    plain == sunk,
+                    "{}: a negligible sink changed {case:?}",
+                    self.kernel
+                ),
+                (Err(decline), _) | (_, Err(decline)) => {
+                    TestOutcome::refused(case, &decline).enforce()
+                }
+            }
+        }
+    }
+
     /// The settings the kernel lists on the test device, its lead first.
     pub(crate) fn settings(&self) -> Vec<AttentionRoutineSettings> {
         AttentionCandidate::list(&self.hw)
@@ -951,7 +1265,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 23] = [
+    let every_case: [(&str, &[AttentionCase]); 27] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -975,6 +1289,10 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("DECODES_DISTANCE", &DECODES_DISTANCE),
         ("PROMPTS_WIDE_PAGED_DISTANCE", &PROMPTS_WIDE_PAGED_DISTANCE),
         ("DECODES_WIDE_PAGED_DISTANCE", &DECODES_WIDE_PAGED_DISTANCE),
+        ("PROMPTS_SINKS", &PROMPTS_SINKS),
+        ("DECODES_SINKS", &DECODES_SINKS),
+        ("PROMPTS_WIDE_SINKS", &PROMPTS_WIDE_SINKS),
+        ("DECODES_WIDE_SINKS", &DECODES_WIDE_SINKS),
     ];
     for (name, cases) in every_case {
         for (index, case) in cases.iter().enumerate() {

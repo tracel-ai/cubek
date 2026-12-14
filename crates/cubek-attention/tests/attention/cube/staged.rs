@@ -12,9 +12,10 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR,
+    AttentionCase, Forward, PROMPT, PROMPT_BATCH_SINKS, PROMPT_BLIND_ROW_SINKS,
+    PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SINKS, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_SINKS, PROMPTS_WIDE_FP8,
+    PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WIDE_SINKS,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -282,3 +283,34 @@ fn the_cube_staged_routine_reads_a_distance_bias_over_a_paged_cache() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_DISTANCE));
 }
+
+/// The cube staged routine's lead with sinks, at every prompt case, over paged and listed caches
+/// too.
+#[test]
+fn the_cube_staged_routine_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let cases = [PROMPTS_SINKS.as_slice(), &PROMPTS_WIDE_SINKS].concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.assert_a_negligible_sink_changes_no_bit(&[PROMPT, PROMPT_BATCH]);
+}
+
+/// Planes that split the same rows' keys take each row's sink in once, after merging their state.
+#[test]
+fn planes_splitting_the_keys_take_in_sinks() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let split = forward
+        .settings()
+        .into_iter()
+        .filter(|settings| {
+            matches!(settings, AttentionRoutineSettings::CubeStaged(settings)
+                if settings.microkernel.planes_along_keys.get() > 1)
+        })
+        .take(1);
+    forward.check(forward.at(
+        split,
+        &[PROMPT_SINKS, PROMPT_BATCH_SINKS, PROMPT_BLIND_ROW_SINKS],
+    ));
+}
+
+/// Two prompt sequences with no sink.
+const PROMPT_BATCH: AttentionCase = AttentionCase { batch: 2, ..PROMPT };

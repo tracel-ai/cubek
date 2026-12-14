@@ -5,8 +5,8 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
-    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, Forward,
+    DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE, DECODES_SINKS, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WIDE_SINKS, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -94,4 +94,23 @@ fn the_last_arrival_routine_adds_a_distance_bias() {
     let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
     forward.check(forward.at_its_lead(&DECODES_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+}
+
+/// The partial routine's lead with sinks, on a decode step and through a window, over paged and
+/// listed caches too: the second launch takes each query's sink in once.
+#[test]
+fn the_partial_routine_merged_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
+    let cases = [DECODES_SINKS.as_slice(), &DECODES_WIDE_SINKS].concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.assert_a_negligible_sink_changes_no_bit(&[DECODE]);
+}
+
+/// The last arrival's lead with sinks: the last cube of a box takes each query's in once.
+#[test]
+fn the_last_arrival_routine_takes_in_sinks() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalShuffle);
+    let cases = [DECODES_SINKS.as_slice(), &DECODES_WIDE_SINKS].concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.assert_a_negligible_sink_changes_no_bit(&[DECODE]);
 }
