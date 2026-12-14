@@ -431,7 +431,7 @@ impl CubeShuffleMatmulMicrokernel {
         let planes = PlaneShuffleMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneShuffleMatmulMicrokernel::candidates(hw, item, settings));
-        planes.into_iter().flatten().filter_map(move |plane| {
+        optional_candidates(planes).filter_map(move |plane| {
             let planes = match plane.blocks() {
                 None => col_weight.then_some(target)?,
                 Some(_) => target.min(plane.turns()?),
@@ -459,7 +459,7 @@ impl CubeShuffleMatmulMicrokernel {
         let planes = PlaneFragmentMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneFragmentMatmulMicrokernel::candidates(hw, item, settings));
-        planes.into_iter().flatten().filter_map(move |plane| {
+        optional_candidates(planes).filter_map(move |plane| {
             let windows = item.blocks?.k / plane.tile_extent(plane.dimensions().k);
             Some(Self {
                 plane: CubeShufflePlaneDispatch::Fragment(plane),
@@ -638,6 +638,12 @@ fn shuffle_vectors(
     float.into_iter().flatten()
 }
 
+/// A single optional iterator needs just one slot. Nested `flatten` adapters also reserve
+/// space for front and back iterators, exhausting the debug stack during matmul tuning.
+fn optional_candidates<I: Iterator>(mut candidates: Option<I>) -> impl Iterator<Item = I::Item> {
+    core::iter::from_fn(move || candidates.as_mut()?.next())
+}
+
 /// Whether a cube shuffle admits `item` ([`Microkernel::admits`]): of a float rhs on matmul's own
 /// dimensions and in cols, or of a packed rhs on its block-split space, either way its words lie,
 /// which one of its planes admits.
@@ -709,10 +715,7 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
                 (None, Some(Self::fragment_cubes(hw, item, plane, target)))
             }
         };
-        shuffle
-            .into_iter()
-            .flatten()
-            .chain(fragment.into_iter().flatten())
+        optional_candidates(shuffle).chain(optional_candidates(fragment))
     }
 
     /// Its planes read as the plane microkernel's: a col rhs's step down `K`, merged with the
@@ -806,6 +809,21 @@ mod tests {
                 "{hw:?}"
             );
         }
+    }
+
+    #[test]
+    fn candidate_iterator_fits_the_tuning_stack() {
+        // Measure the return type without first constructing it on the test thread.
+        fn iterator_size<A, B, C, I: Iterator>(_: fn(A, B, C) -> I) -> usize {
+            size_of::<I>()
+        }
+
+        // Debug builds keep several copies live alongside the tuner's own frames.
+        let bytes = iterator_size(CubeShuffleMatmulMicrokernel::candidates);
+        assert!(
+            bytes <= 64 * 1024,
+            "cube shuffle candidates take {bytes} bytes"
+        );
     }
 
     /// Software planes take the steps of `K` in turns, and their levels build: the interleaving is
