@@ -22,4 +22,5 @@ pub use cube_store::CubeStore;
 pub use encoded_destination::EncodedDestination;
 pub use owner_lines::OwnerLines;
 pub use run_share::RunShare;
+#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
 pub(crate) use run_share::run_holds_line;

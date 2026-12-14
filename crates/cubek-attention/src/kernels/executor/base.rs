@@ -304,14 +304,6 @@ impl AttentionExecutor {
         Self::keyed(hw, settings, preparer, key)
     }
 
-    /// What `prepared`'s launches for `problem` are estimated to cost.
-    pub fn estimate_prepared(
-        problem: &AttentionRoutineProblem,
-        prepared: &AttentionPrepared,
-    ) -> AttentionEstimate {
-        Self::estimated(problem, prepared)
-    }
-
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a
     /// workspace of any size, `None` where they do not serve them.
     ///

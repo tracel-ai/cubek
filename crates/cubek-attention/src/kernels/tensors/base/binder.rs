@@ -127,28 +127,24 @@ impl<'a> AttentionBinder<'a> {
         Ok(self.partial_slots(workspace, shape))
     }
 
-    /// Carves the partial-attention slots and arrival counters of `shape` out of the attached
-    /// workspace holding at least `required`.
+    /// Carves `arrival_count` arrival counters out of the attached workspace holding at least
+    /// `required`.
     ///
     /// # Errors
     ///
     /// [`Decline::Broken`] where the workspace does not hold `required`.
-    pub fn carve_arriving_slots(
+    pub fn carve_arrivals(
         &self,
         required: AttentionWorkspaceBytes,
-        shape: AttentionSlotsShape,
-    ) -> Result<AttentionArrivingSlots, Decline> {
-        let problem = &self.tensors.problem;
+        arrival_count: usize,
+    ) -> Result<PlainTensor, Decline> {
         let workspace = self.workspace_holding(required)?;
-        Ok(AttentionArrivingSlots {
-            partials: self.partial_slots(workspace, shape),
-            arrivals: carve(
-                &workspace.arrivals,
-                0,
-                vec![shape.arrival_count(problem)],
-                AttentionTensors::COUNTER,
-            ),
-        })
+        Ok(carve(
+            &workspace.arrivals,
+            0,
+            vec![arrival_count],
+            AttentionTensors::COUNTER,
+        ))
     }
 
     /// The output, the logsumexp and `slots` bound as plain tensors: what a merge that writes the

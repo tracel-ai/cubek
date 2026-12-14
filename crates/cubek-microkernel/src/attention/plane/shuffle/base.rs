@@ -103,19 +103,6 @@ impl PlaneShuffleAttentionMicrokernel {
     }
 }
 
-impl PlaneShuffleAttentionMicrokernel {
-    /// Units the plane holds: its teams, each of its units per key.
-    pub fn units(&self) -> usize {
-        self.teams * self.units_per_key
-    }
-}
-
-impl PlaneShuffleAttentionMicrokernel {
-    /// The most rows a plane holds: each row's query and output lines sit in every unit's
-    /// registers, so past this many the registers, not the keys, bound the kernel.
-    pub(crate) const MAX_ROWS: usize = 8;
-}
-
 /// Its settings.
 impl core::fmt::Display for PlaneShuffleAttentionMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -224,6 +211,11 @@ impl PlaneShuffleAttentionMicrokernel {
     /// What the routines whose cubes hold it are named after.
     pub const NAME: &'static str = "shuffle";
 
+    /// Units the plane holds: its teams, each of its units per key.
+    pub fn units(&self) -> usize {
+        self.teams * self.units_per_key
+    }
+
     /// Its rows of one head against a step of keys, the head and value dims whole. The plane's
     /// units lie over them in teams it places itself.
     pub fn tiling(&self) -> Levels {
@@ -244,6 +236,12 @@ impl PlaneShuffleAttentionMicrokernel {
     pub fn window_bytes(&self, _item: &AttentionWorkItem) -> usize {
         0
     }
+}
+
+impl PlaneShuffleAttentionMicrokernel {
+    /// The most rows a plane holds: each row's query and output lines sit in every unit's
+    /// registers, so past this many the registers, not the keys, bound the kernel.
+    pub(crate) const MAX_ROWS: usize = 8;
 }
 
 impl PlaneShuffleAttentionMicrokernel {

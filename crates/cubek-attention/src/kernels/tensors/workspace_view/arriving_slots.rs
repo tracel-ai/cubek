@@ -27,6 +27,11 @@ impl AttentionWorkspaceView for ArrivingSlotsAttentionWorkspaceView {
         binder: &AttentionBinder,
         shape: AttentionSlotsShape,
     ) -> Result<AttentionArrivingSlots, Decline> {
-        binder.carve_arriving_slots(Self::bytes(binder.tensors().problem(), shape), shape)
+        let problem = binder.tensors().problem();
+        let required = Self::bytes(problem, shape);
+        Ok(AttentionArrivingSlots {
+            partials: binder.carve_partial_slots(required, shape)?,
+            arrivals: binder.carve_arrivals(required, shape.arrival_count(problem))?,
+        })
     }
 }

@@ -80,9 +80,7 @@ impl AttentionCandidate {
         else {
             return Ok(None);
         };
-        Ok(Some(AttentionExecutor::estimate_prepared(
-            &problem, &prepared,
-        )))
+        Ok(Some(AttentionExecutor::estimated(&problem, &prepared)))
     }
 
     /// The workspace this candidate's launches keep on `tensors`, as prepared on a workspace of
