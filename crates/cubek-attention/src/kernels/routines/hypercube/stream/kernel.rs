@@ -56,7 +56,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
 
-    let keys_per_step = comptime!(microkernel.cube().seq_kv());
+    let keys_per_step = microkernel.cube().seq_kv();
 
     // The longest sequence's attended steps, a box's share of the line; one at least, so a box of
     // no key is still some run's, which leaves it empty.
@@ -88,12 +88,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         let bias = visible.step_bias::<EA>(&partitioning, &cube);
 
         // The run's steps of the box its rows see: none past them is walked.
-        let seen = visible.steps(
-            &cube,
-            comptime!(microkernel.cube().seq_q()),
-            keys_per_step,
-            1usize,
-        );
+        let seen = visible.steps(&cube, microkernel.cube().seq_q(), keys_per_step, 1usize);
 
         let mut taken = 0usize;
         if seen > from {

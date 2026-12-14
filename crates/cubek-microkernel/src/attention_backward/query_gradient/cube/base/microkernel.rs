@@ -7,7 +7,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// [`CubeQueryGradientMicrokernel::query_gradient`].
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_query_gradient<EA: Float, ES: Float>(
     cube: &Region,
     query_gradient: &Tile,
@@ -33,7 +32,7 @@ pub fn cube_query_gradient<EA: Float, ES: Float>(
 
     // The query and the output's gradient span no key: staged once for every plane, before the
     // walk.
-    let storage = comptime!(microkernel.plane.stage_storage());
+    let storage = microkernel.plane.stage_storage();
     let mut staged_query = query.stage_for(&walk, storage.clone(), None);
     staged_query.copy_from(query);
     let mut staged_out_gradient = out_gradient.stage_for(&walk, storage.clone(), None);

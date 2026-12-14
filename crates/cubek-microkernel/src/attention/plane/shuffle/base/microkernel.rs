@@ -6,7 +6,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// The body of [`PlaneShuffleAttentionMicrokernel::attention`].
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_shuffle_attention_microkernel<
     EA: Float,
     E: Float,

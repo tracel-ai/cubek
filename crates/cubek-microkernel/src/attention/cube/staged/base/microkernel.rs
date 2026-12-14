@@ -238,7 +238,7 @@ fn open_fragment_planes<EA: Float, EV: Float>(
         key,
         value,
         plane,
-        comptime!(microkernel.layout.counts().to_vec()),
+        microkernel.layout.counts().to_vec(),
         microkernel.pipelining.fragments,
     )
 }
@@ -360,7 +360,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
         slot_max,
         slot_sum,
         microkernel.layout,
-        comptime!(microkernel.planes_merge_over(value_dim)),
+        microkernel.planes_merge_over(value_dim),
         splits,
     );
 
@@ -465,7 +465,6 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
 /// steps summed with no bias ([`StepBias`]). The cube meets on the ring's `sync_cube`, its
 /// planes each on their own `sync_plane`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn staged_walk<EA: Float, EV: Float>(
     make_walk: impl Fn() -> Walk,
     run: StepRun,

@@ -54,7 +54,6 @@ pub fn contract_held<EA: Float>(
 /// the probabilities read back there from each row's `logsumexp` at `scale`, the masking read
 /// from `bias`. The plane meets once, between the two.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn window_probabilities<EA: Float>(
     scores: &Tile,
     lhs: &Tile,
@@ -82,7 +81,6 @@ pub fn window_probabilities<EA: Float>(
 /// load. The plane meets after each, so the cast lands before it is read and the probabilities are
 /// read before their window is written again.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn window_score_gradient<EA: Float>(
     scores: &Tile,
     gradients: &Tile,
@@ -115,7 +113,6 @@ pub fn window_score_gradient<EA: Float>(
 /// fragments, and the probabilities taken in place from each row's `logsumexp` at `scale`, the
 /// masking read from `bias`. Nothing passes through shared memory.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn held_probabilities<EA: Float>(
     lhs: &Tile,
     rhs: &Tile,
@@ -138,7 +135,6 @@ pub fn held_probabilities<EA: Float>(
 /// `space` and held in the plane's fragments, and the gradient against the scores taken in place
 /// from the held probabilities `scores` and each row's `delta`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn held_score_gradient<EA: Float>(
     scores: &Tile,
     lhs: &Tile,

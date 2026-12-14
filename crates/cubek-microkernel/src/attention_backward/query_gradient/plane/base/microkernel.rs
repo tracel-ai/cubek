@@ -11,7 +11,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// [`PlaneQueryGradientMicrokernel::query_gradient`].
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_query_gradient<EA: Float, ES: Float>(
     queries: &Region,
     query_gradient: &Tile,
@@ -103,7 +102,6 @@ pub fn open_sum<EA: Float>(
 /// [`PlaneQueryGradientMicrokernel::step`], through the windows where there are any, held in the
 /// fragments where there are none.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn step<EA: Float, ES: Float>(
     stage: &Region,
     sum: &Tile,
@@ -162,7 +160,6 @@ pub fn step<EA: Float, ES: Float>(
 /// [`step`] with the score and the gradient against its probabilities in the plane's windows,
 /// met on `sync_plane` around each.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn window_step<EA: Float>(
     stage: &Region,
     sum: &Tile,
@@ -223,7 +220,6 @@ fn window_step<EA: Float>(
 /// runs of its cells along the stage's keys. Nothing passes through shared memory, so the plane
 /// meets on nothing.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn held_step<EA: Float, ES: Float>(
     stage: &Region,
     sum: &Tile,

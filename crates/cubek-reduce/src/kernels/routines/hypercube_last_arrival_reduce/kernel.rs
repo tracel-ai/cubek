@@ -70,7 +70,7 @@ reduce_kernel! {
             partial_indices.map(|partial_indices| partial_indices.tile_mut(&partitioning));
     }
     {
-        let place = split_place::<N>(&cube, comptime!(microkernel.item()));
+        let place = split_place::<N>(&cube, microkernel.item());
         microkernel
             .runtime()
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(

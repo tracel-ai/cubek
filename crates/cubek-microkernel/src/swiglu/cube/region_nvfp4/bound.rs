@@ -20,8 +20,7 @@ pub enum BoundScalar {
 #[cube]
 fn nvfp4_scale_of_largest_floored(largest: f32) -> f32 {
     let packing = comptime!(Nvfp4Packing::nvfp4());
-    let unfloored =
-        f32::abs(largest) / comptime!(packing.largest_value() * packing.largest_block_scale());
+    let unfloored = f32::abs(largest) / (packing.largest_value() * packing.largest_block_scale());
     max(unfloored, f32::MIN_POSITIVE)
 }
 

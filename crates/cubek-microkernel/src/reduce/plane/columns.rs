@@ -122,7 +122,7 @@ fn plane_columns_reduce_microkernel<
     #[comptime] lanes: usize,
     #[comptime] columns: usize,
 ) {
-    let per_column = comptime!(lanes / columns);
+    let per_column = lanes / columns;
     let read = comptime!(UnitWalkReduceMicrokernel::new(item, per_column, columns))
         .runtime()
         .reduce::<In, Acc, N, C>(plane, input);

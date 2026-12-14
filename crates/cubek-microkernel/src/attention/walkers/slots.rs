@@ -75,7 +75,6 @@ impl<EA: Float, N: Size> CubeSlotPlanes<EA, N> for PlaneShuffleAttention<EA, N> 
 /// `merge` does ([`CubeSlotPlanes::store_partial`]). Returns the box as the slots hold it, `run`'s
 /// first step's. The slots lie as [`SlotBox`] states.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn store_plane_partials<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
     planes: &mut P,
     run: &Walk,
@@ -89,11 +88,7 @@ pub fn store_plane_partials<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
 ) -> SlotBox {
     let queries = merge.queries();
     let first = run.region(0);
-    let slot_box = plane_slot_box::<EA>(
-        slot_max,
-        &first,
-        comptime!(queries * layout.planes_along_queries),
-    );
+    let slot_box = plane_slot_box::<EA>(slot_max, &first, queries * layout.planes_along_queries);
 
     if layout.planes_along_keys == 1 {
         store_plane_rows::<EA, N, P>(
@@ -126,7 +121,7 @@ pub fn split_planes_in_slots<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
 ) -> (Shared<[Vector<EA, N>]>, Shared<[EA]>, Shared<[EA]>) {
     let queries = merge.queries();
     let splits = merge.splits();
-    let slots = comptime!(layout.planes() * queries);
+    let slots = layout.planes() * queries;
     let width = N::value();
 
     let mut slot_out =
@@ -181,7 +176,6 @@ pub fn row_group(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
 /// [`store_plane_partials`] where one plane holds a group of rows: each plane leaves its own rows
 /// in the cube's slot.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_plane_rows<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
     planes: &mut P,
     run: &Walk,
@@ -210,7 +204,6 @@ fn store_plane_rows<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
 /// [`store_plane_partials`] where planes split the same rows' keys: they meet in shared slots, and
 /// each merges its share of them into the cube's slot.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn merge_plane_rows<EA: Float, N: Size, P: CubeSlotPlanes<EA, N>>(
     planes: &mut P,
     run: &Walk,

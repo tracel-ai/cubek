@@ -128,7 +128,7 @@ fn quantize_eight(
             comptime!(packing.block_partner_lane_mask() as u32),
         ),
     );
-    let wanted = block_max / comptime!(packing.largest_value());
+    let wanted = block_max / packing.largest_value();
     let inner = round_up_to_dtype::<f32>(wanted * inv_coarse, ScaleDtype::UE4M3);
 
     // Factor `1 / (inner * coarse)` as `(y * inv_coarse) * (1 / inner)` so small `coarse` values
@@ -137,8 +137,8 @@ fn quantize_eight(
     let scaled = (y * Vector::new(inv_coarse)) * Vector::new(inv_inner);
     let codes_f32 = clamp(
         scaled,
-        Vector::new(comptime!(-packing.largest_value())),
-        Vector::new(comptime!(packing.largest_value())),
+        Vector::new(-packing.largest_value()),
+        Vector::new(packing.largest_value()),
     );
     let word = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(codes_f32));
 

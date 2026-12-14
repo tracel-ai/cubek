@@ -131,8 +131,8 @@ fn cube_columns_reduce_microkernel<
     #[comptime] planes: usize,
     #[comptime] columns: usize,
 ) {
-    let per_column = comptime!(lanes / columns);
-    let per_step = comptime!(lanes * planes / columns);
+    let per_column = lanes / columns;
+    let per_step = lanes * planes / columns;
     let read = comptime!(UnitWalkReduceMicrokernel::new(item, per_step, columns))
         .runtime()
         .reduce::<In, Acc, N, C>(cube, input);

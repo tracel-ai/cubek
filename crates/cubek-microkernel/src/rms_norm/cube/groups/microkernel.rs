@@ -10,7 +10,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// each unit reads its lines of the group's row, the group sums its units' partials as `sum` says,
 /// and each unit writes its lines scaled for the row through one store of the cube.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_groups_rms_norm_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
@@ -87,7 +86,7 @@ fn planes_sum(
     #[comptime] lanes: usize,
     #[comptime] groups: usize,
 ) -> f32 {
-    let planes = comptime!(units / lanes);
+    let planes = units / lanes;
     let mut slots = Shared::<[f32]>::new_slice(groups * planes);
     let first = slot * planes;
 

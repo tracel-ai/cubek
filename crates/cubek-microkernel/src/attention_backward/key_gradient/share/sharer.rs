@@ -117,7 +117,7 @@ impl QueryGradientSharer {
         // along the keys.
         let product = comptime!(self.product);
         let [(_, m), (_, n), _] = product.instruction().shape();
-        let grid = comptime!(product.grid());
+        let grid = product.grid();
         let (share, columns) = comptime!((grid.along_m.get() * m, grid.along_n.get() * n));
 
         let sum = self.sum.at(stage);

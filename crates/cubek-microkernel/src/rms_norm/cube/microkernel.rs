@@ -8,7 +8,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// slots and writes its lines of the run as `plane` does. The cube meets again once every unit has
 /// read the slots, so a cube walking a next row cannot overwrite them first.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn cube_rms_norm_microkernel<E: Float, N: Size>(
     cube: &Region,
     input: &Tile,
@@ -23,7 +22,7 @@ pub fn cube_rms_norm_microkernel<E: Float, N: Size>(
     let width = N::value();
     let run_lines = comptime!(RunShare::lines_of(plane.run(), width));
     // Its planes' equal runs make up the row.
-    let dim = comptime!(plane.run() * planes);
+    let dim = plane.run() * planes;
     let owner = plane.runtime();
 
     for run in cube {

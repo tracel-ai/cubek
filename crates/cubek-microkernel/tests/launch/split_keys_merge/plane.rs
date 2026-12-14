@@ -72,7 +72,7 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
         out,
         logsumexp,
         &slot_box,
-        comptime!(merge.splits()),
+        merge.splits(),
     );
 }
 
@@ -246,7 +246,7 @@ fn plane_merge_rows_kernel<EA: Float, E: Float>(
 ) {
     let o = out.tile_mut(&partitioning);
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
-    let splits = comptime!(merge.splits());
+    let splits = merge.splits();
     for plane in &partitioning {
         for split in 0..splits {
             merge.runtime().merge_rows::<EA, E, Const<1>>(
@@ -285,8 +285,8 @@ fn plane_merge_slot_rows_kernel<EA: Float, E: Float>(
             &o.at(&plane),
             &lse.clone().map(|lse| lse.at(&plane)),
             0usize,
-            comptime!(merge.queries()),
-            comptime!(merge.splits()),
+            merge.queries(),
+            merge.splits(),
         );
     }
 }
@@ -304,7 +304,7 @@ fn plane_merge_rows_partial_kernel<EA: Float>(
     #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
     #[define(EA)] _element: ElemType,
 ) {
-    let splits = comptime!(merge.splits());
+    let splits = merge.splits();
     for split in 0..splits {
         merge.runtime().merge_rows_partial::<EA, Const<1>>(
             slot_out,
@@ -317,7 +317,7 @@ fn plane_merge_rows_partial_kernel<EA: Float>(
             split,
             0usize,
             1usize,
-            comptime!(merge.queries()),
+            merge.queries(),
         );
     }
 }
