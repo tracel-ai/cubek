@@ -406,13 +406,23 @@ impl MatmulRoutineProblem {
     /// The product of `lhs` and `rhs` handed to a sink whose lines are counted over `layout`, each
     /// of the output's extents with its stride, in the operands' element.
     pub fn sink(lhs: &PlainTensor, rhs: &PlainTensor, layout: &Geometry) -> Self {
+        Self::sink_written_in(lhs, rhs, layout, lhs.elem())
+    }
+
+    /// [`sink`](Self::sink) whose output is written in `element`.
+    pub fn sink_written_in(
+        lhs: &PlainTensor,
+        rhs: &PlainTensor,
+        layout: &Geometry,
+        element: ElemType,
+    ) -> Self {
         Self::with_output(
             lhs,
             rhs,
             OutputLayout {
                 shape: layout.shape(),
                 strides: layout.strides(),
-                element: lhs.elem(),
+                element,
                 start_bytes: 0,
                 destination: MatmulDestination::Sink,
             },

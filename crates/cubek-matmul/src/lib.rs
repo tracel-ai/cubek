@@ -72,10 +72,10 @@ pub use kernels::{
     MatmulBatching, MatmulCandidate, MatmulIndexKey, MatmulIndexTable, MatmulKey,
     MatmulOutputBuffer, MatmulPrepared, MatmulRace, MatmulReading, MatmulRegion,
     MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared, MatmulRegionSpec,
-    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulTensors, MatmulWorkspace,
-    MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey, OperandKind, OperandLayout,
-    PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings, RowGroups,
-    StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
+    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    MatmulWorkspace, MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey, OperandKind,
+    OperandLayout, PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    RowGroups, StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
     UnitWholeKMatmulRoutineSettings,
 };
 #[cfg(feature = "tiled")]

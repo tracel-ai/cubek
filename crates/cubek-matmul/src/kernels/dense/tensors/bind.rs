@@ -6,7 +6,7 @@ use super::base::{
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulLanding, MatmulOutput, MatmulRegionBinding,
-    MatmulRegionOutput, TablePlacement,
+    MatmulRegionOutput, MatmulSinkOutput, TablePlacement,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorBinding};
@@ -39,7 +39,7 @@ pub fn bind_buffer<Mk: MatmulMicrokernel, SM>(
 }
 
 pub fn bind_sink<Mk: MatmulMicrokernel, SM>(
-    tensors: &MatmulTensors<Geometry>,
+    tensors: &MatmulTensors<MatmulSinkOutput>,
     blueprint: &MatmulBlueprint<Mk, SM>,
     grid: &Grid,
 ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
@@ -264,7 +264,7 @@ fn bind_buffer_packed<Mk: MatmulMicrokernel, SM>(
 }
 
 fn bind_sink_float<Mk: MatmulMicrokernel, SM>(
-    tensors: &MatmulTensors<Geometry>,
+    tensors: &MatmulTensors<MatmulSinkOutput>,
     lhs: &PlainTensor,
     rhs: &PlainTensor,
     blueprint: &MatmulBlueprint<Mk, SM>,
@@ -272,7 +272,7 @@ fn bind_sink_float<Mk: MatmulMicrokernel, SM>(
 ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
     let (launcher, [lhs, rhs]) = bind_operands(tensors, lhs, rhs, blueprint, grid)?;
     let out = launcher
-        .unbound(&tensors.out)
+        .unbound(tensors.out.geometry())
         .dimensions(&[M, N])
         .batches(&batch_dimensions(tensors))
         .vectorize(blueprint.widths.out)
@@ -290,7 +290,7 @@ fn bind_sink_float<Mk: MatmulMicrokernel, SM>(
 }
 
 fn bind_sink_packed<Mk: MatmulMicrokernel, SM>(
-    tensors: &MatmulTensors<Geometry>,
+    tensors: &MatmulTensors<MatmulSinkOutput>,
     blueprint: &MatmulBlueprint<Mk, SM>,
     grid: &Grid,
 ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {

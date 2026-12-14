@@ -16,6 +16,7 @@ use crate::kernels::{
     GroupedLhs, MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS, MATMUL_GROUPED_ROWS_OVER_TILED_LHS,
     MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW, MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, MatmulIndex,
     MatmulIndexTable, MatmulInputs, MatmulOutputBuffer, MatmulRegionOutput, MatmulRoutineProblem,
+    MatmulSinkOutput,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
@@ -146,13 +147,36 @@ pub fn sink(
     lhs: StoredTensor,
     rhs: StoredTensor,
     rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors<Geometry>, Decline> {
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+    sink_with_elem(client, lhs, rhs, None, rows_kind)
+}
+
+pub fn sink_written_in(
+    client: &Client,
+    lhs: StoredTensor,
+    rhs: StoredTensor,
+    out: ElemType,
+    rows_kind: MatmulRowsKind,
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
+    if !MatmulInputs::VERIFIED.contains(&out) {
+        return Err(MATMUL_OUTPUT_UNREAD);
+    }
+    sink_with_elem(client, lhs, rhs, Some(out), rows_kind)
+}
+
+fn sink_with_elem(
+    client: &Client,
+    lhs: StoredTensor,
+    rhs: StoredTensor,
+    elem: Option<ElemType>,
+    rows_kind: MatmulRowsKind,
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     match (lhs, rhs) {
         (lhs, rhs) if lhs.read() == StoredRead::Float && rhs.read() == StoredRead::Float => {
             let (lhs, rhs) = (lhs.into_values(), rhs.into_values());
-            sink_float(client, lhs, rhs, rows_kind)
+            sink_float(client, lhs, rhs, elem, rows_kind)
         }
-        (lhs, rhs) => sink_packed(client, lhs, rhs),
+        (lhs, rhs) => sink_packed(client, lhs, rhs, elem),
     }
 }
 
@@ -292,10 +316,15 @@ fn sink_float(
     client: &Client,
     lhs: PlainTensor,
     rhs: PlainTensor,
+    elem: Option<ElemType>,
     rows_kind: MatmulRowsKind,
-) -> Result<MatmulTensors<Geometry>, Decline> {
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     let operands = Operands::read(client, lhs, rhs, rows_kind)?;
-    let out = Geometry::row_major(&operands.sink_shape());
+    let geometry = Geometry::row_major(&operands.sink_shape());
+    let out = match elem {
+        Some(elem) => MatmulSinkOutput::written_in(geometry, elem),
+        None => MatmulSinkOutput::new(geometry),
+    };
     Ok(MatmulTensors {
         client: client.clone(),
         lhs: StoredTensor::plain(operands.lhs),
@@ -313,9 +342,14 @@ fn sink_packed(
     client: &Client,
     lhs: StoredTensor,
     rhs: StoredTensor,
-) -> Result<MatmulTensors<Geometry>, Decline> {
+    elem: Option<ElemType>,
+) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     let (lhs, rhs, _k) = stored_inputs(client, lhs, rhs)?;
-    let out = Geometry::row_major(&[rows_of(&lhs), rhs.extent([K, N], N)]);
+    let geometry = Geometry::row_major(&[rows_of(&lhs), rhs.extent([K, N], N)]);
+    let out = match elem {
+        Some(elem) => MatmulSinkOutput::written_in(geometry, elem),
+        None => MatmulSinkOutput::new(geometry),
+    };
     Ok(MatmulTensors {
         client: client.clone(),
         lhs,

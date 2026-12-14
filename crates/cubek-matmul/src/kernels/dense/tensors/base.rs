@@ -5,14 +5,15 @@ use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspace};
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulIndexTable, MatmulLanding, MatmulOutput,
-    MatmulOutputBuffer, MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem, MatmulView,
+    MatmulOutputBuffer, MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem,
+    MatmulSinkOutput, MatmulView,
 };
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::BufferArg;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Bound, Decline, Unbound};
-use cubecl::tile::{Dimension, Geometry, Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, StageStorage, TileTensorLaunch};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulMicrokernel, MatmulOperands, MatmulRowsKind, MatmulStage, MatmulWorkItem,
@@ -317,7 +318,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
     }
 }
 
-impl MatmulTensors<Geometry> {
+impl MatmulTensors<MatmulSinkOutput> {
     /// The product of `lhs` and `rhs`, handed to a sink the caller binds.
     pub fn sink(
         client: &Client,
@@ -326,6 +327,18 @@ impl MatmulTensors<Geometry> {
         rows_kind: MatmulRowsKind,
     ) -> Result<Self, Decline> {
         admit::sink(client, lhs, rhs, rows_kind)
+    }
+
+    /// [`sink`](Self::sink) whose output is written in `out` rather than inferred from the inputs
+    /// (for example `bf16` or `f16` when both inputs are packed).
+    pub fn sink_written_in(
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+        rows_kind: MatmulRowsKind,
+    ) -> Result<Self, Decline> {
+        admit::sink_written_in(client, lhs, rhs, out, rows_kind)
     }
 
     /// The three operands bound as `blueprint` states them, on `grid`, the output derived over the
@@ -339,14 +352,17 @@ impl MatmulTensors<Geometry> {
     }
 }
 
-impl MatmulTensors<Geometry> {
+impl MatmulTensors<MatmulSinkOutput> {
     /// Returns these sink tensors read for `rows_kind`, returning `self` unchanged when already
     /// compatible.
     pub(crate) fn into_rows_kind(self, rows_kind: MatmulRowsKind) -> Result<Self, Decline> {
         if self.is_read_for(rows_kind) {
             return Ok(self);
         }
-        let mut rebuilt = Self::sink(&self.client, self.lhs, self.rhs, rows_kind)?;
+        let mut rebuilt = match self.out.elem() {
+            Some(out) => Self::sink_written_in(&self.client, self.lhs, self.rhs, out, rows_kind)?,
+            None => Self::sink(&self.client, self.lhs, self.rhs, rows_kind)?,
+        };
         rebuilt.reading = self.reading;
         rebuilt.workspace = self.workspace;
         Ok(rebuilt)

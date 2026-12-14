@@ -7,10 +7,9 @@ use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulTensors, PlaneShuffleMatmulRoutine, TensorDequantizer,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
+    TensorDequantizer, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
-use cubecl::tile::Geometry;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
@@ -209,7 +208,10 @@ impl MatmulCandidate {
     /// # Errors
     ///
     /// As [`launch`](Self::launch).
-    pub fn prepare_sink(&self, tensors: MatmulTensors<Geometry>) -> Result<MatmulSink, Decline> {
+    pub fn prepare_sink(
+        &self,
+        tensors: MatmulTensors<MatmulSinkOutput>,
+    ) -> Result<MatmulSink, Decline> {
         let is_packed =
             tensors.lhs().read() != StoredRead::Float || tensors.rhs().read() != StoredRead::Float;
         self.group.admits(is_packed)?;

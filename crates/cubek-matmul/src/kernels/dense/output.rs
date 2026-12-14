@@ -91,21 +91,67 @@ impl MatmulLanding for MatmulOutputBuffer {
     }
 }
 
-impl MatmulOutput for Geometry {
+/// Where a product lands when a caller binds its own sink destination: the output geometry, and
+/// an optional explicit output element overriding the default inferred from the inputs (so two
+/// packed inputs can write directly into `bf16` or `f16` rather than defaulting to `f32`).
+#[derive(Debug, Clone)]
+pub struct MatmulSinkOutput {
+    pub(super) geometry: Geometry,
+    pub(super) elem: Option<ElemType>,
+}
+
+impl MatmulSinkOutput {
+    /// A sink over `geometry` whose output element is inferred from the inputs.
+    pub fn new(geometry: Geometry) -> Self {
+        Self {
+            geometry,
+            elem: None,
+        }
+    }
+
+    /// A sink over `geometry` whose output is written in `elem`.
+    pub fn written_in(geometry: Geometry, elem: ElemType) -> Self {
+        Self {
+            geometry,
+            elem: Some(elem),
+        }
+    }
+
+    /// The output geometry.
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// The output shape.
+    pub fn shape(&self) -> &[usize] {
+        self.geometry.shape()
+    }
+
+    /// The explicit output element, or `None` when inferred from the inputs.
+    pub fn elem(&self) -> Option<ElemType> {
+        self.elem
+    }
+}
+
+impl MatmulOutput for MatmulSinkOutput {
     fn addressed(&self) -> Option<&PlainTensor> {
         None
     }
 }
 
-impl MatmulLanding for Geometry {
+impl MatmulLanding for MatmulSinkOutput {
     const DESTINATION: MatmulDestination = MatmulDestination::Sink;
 
     fn problem(&self, lhs: &PlainTensor, rhs: &PlainTensor) -> MatmulRoutineProblem {
-        MatmulRoutineProblem::sink(lhs, rhs, self)
+        match self.elem {
+            Some(elem) => MatmulRoutineProblem::sink_written_in(lhs, rhs, &self.geometry, elem),
+            None => MatmulRoutineProblem::sink(lhs, rhs, &self.geometry),
+        }
     }
 
     fn element(&self, lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-        MatmulTensors::packed_output(lhs, rhs)
+        self.elem
+            .unwrap_or_else(|| MatmulTensors::packed_output(lhs, rhs))
     }
 
     fn roles(&self) -> ColumnRoles {

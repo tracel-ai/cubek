@@ -11,10 +11,10 @@ use cubek_std::Hardware;
 
 use crate::kernels::{
     MATMUL_TENSORS_READ_FOR_OTHER_ROWS, MatmulBlueprint, MatmulIndexTable, MatmulOutput,
-    MatmulRoutineProblem, MatmulTensors,
+    MatmulRoutineProblem, MatmulSinkOutput, MatmulTensors,
 };
 use cubecl::tile::{
-    Geometry, Launcher, TileTensorLaunch,
+    Launcher, TileTensorLaunch,
     kind::Write,
     launch::{Buffered, DestinationLaunch, SinkLaunch, Unbound},
 };
@@ -127,6 +127,24 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
         MatmulSinkLaunch::new(tensors, blueprint, grid)
     }
 
+    /// [`sink_launch_on`](Self::sink_launch_on) whose sink writes in `out` rather than the
+    /// element inferred from the inputs.
+    fn sink_launch_written_in_on(
+        hw: &Hardware,
+        client: &Client,
+        lhs: StoredTensor,
+        rhs: StoredTensor,
+        out: ElemType,
+        settings: &Self::Settings,
+    ) -> Result<MatmulSinkLaunch<Self, M, SM>, Decline>
+    where
+        Self: Sized,
+    {
+        let tensors = MatmulTensors::sink_written_in(client, lhs, rhs, out, Self::ROWS_KIND)?;
+        let (blueprint, grid) = Self::prepare(hw, &tensors.problem(), settings)?;
+        MatmulSinkLaunch::new(tensors, blueprint, grid)
+    }
+
     /// `lhs · rhs` on `client`'s device written into caller-allocated `out`.
     fn launch_into(
         hw: &Hardware,
@@ -187,7 +205,7 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
 
 /// A product prepared for a sink the caller builds afterwards.
 pub struct MatmulSinkLaunch<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM = ()> {
-    tensors: MatmulTensors<Geometry>,
+    tensors: MatmulTensors<MatmulSinkOutput>,
     blueprint: MatmulBlueprint<M, SM>,
     grid: Grid,
     binding: MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>,
@@ -204,7 +222,7 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, S
     /// [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`], and as [`MatmulTensors::bind`] and
     /// [`MatmulRoutine::bind_extras`].
     pub fn new(
-        tensors: MatmulTensors<Geometry>,
+        tensors: MatmulTensors<MatmulSinkOutput>,
         blueprint: MatmulBlueprint<M, SM>,
         grid: Grid,
     ) -> Result<Self, Decline> {
@@ -324,5 +342,24 @@ mod tests {
             MatmulSinkLaunch::<UnitRegistersMatmulRoutine, _>::new(sink, blueprint, grid).err();
 
         assert_eq!(declined, Some(MATMUL_TENSORS_READ_FOR_OTHER_ROWS));
+    }
+
+    #[test]
+    fn sink_written_in_overrides_output_element_and_preserves_it_across_rows_kind() {
+        let client = client();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let sink = MatmulTensors::sink_written_in(
+            &client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            bf16,
+            MatmulRowsKind::Tiled,
+        )
+        .expect("verified float output element");
+        assert_eq!(sink.problem().elements.out, bf16);
+        let whole = sink
+            .into_rows_kind(MatmulRowsKind::Whole)
+            .expect("converting rows kind preserves explicit output element");
+        assert_eq!(whole.problem().elements.out, bf16);
     }
 }
