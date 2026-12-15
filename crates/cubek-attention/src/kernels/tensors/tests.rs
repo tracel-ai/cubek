@@ -378,16 +378,19 @@ fn packed_queries_take_no_mask() {
     assert_eq!(declined, Some(ATTENTION_MASK_UNREAD));
 }
 
+/// A logsumexp of queries end to end is `[Σ q_b, h]`: the dense `[b, h, q]` declines.
 #[test]
-fn packed_queries_write_no_logsumexp() {
-    let ends = zeros(&[2], u32::elem_type_native());
-    let tensors = attend_packed_queries(ends, AttentionVisibility::Attended).expect("an attention");
+fn packed_queries_write_a_logsumexp_a_query() {
+    let f32 = f32::elem_type_native();
+    let ends = || zeros(&[2], u32::elem_type_native());
+    let tensors =
+        || attend_packed_queries(ends(), AttentionVisibility::Attended).expect("an attention");
 
-    let declined = tensors
-        .with_logsumexp(zeros(&[2, 4, 2], f32::elem_type_native()))
-        .err();
-
-    assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
+    assert!(tensors().with_logsumexp(zeros(&[2, 4], f32)).is_ok());
+    assert_eq!(
+        tensors().with_logsumexp(zeros(&[2, 4, 2], f32)).err(),
+        Some(ATTENTION_LOGSUMEXP_UNWRITTEN)
+    );
 }
 
 /// A logsumexp is `[b, h, q]` in the sum's element.

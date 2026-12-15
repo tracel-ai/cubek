@@ -13,7 +13,7 @@ default.
 `execute` allocates nothing. The caller owns every buffer:
 
 - the output, `[b, q, h, dv]` (`[Σ q_b, h, dv]` under packed queries), written at its strides;
-- where attached (`with_logsumexp`), each query's logsumexp, `[b, h, q]` at any strides;
+- where attached (`with_logsumexp`), each query's logsumexp, `[b, h, q]` (`[Σ q_b, h]` for queries end to end) at any strides;
 - the workspace (`AttentionWorkspace`, attached with `with_workspace`), sized by
   `Attention::workspace_bytes`: the partials and arrival counters of the kernels that split the
   keys across cubes, and a query converted ahead of a kernel reading another element. A kernel

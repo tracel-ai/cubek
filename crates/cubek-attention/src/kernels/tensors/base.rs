@@ -87,11 +87,11 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
           visibility to place them",
 };
 
-/// What an attention declines of a logsumexp: one over a packed cache, of queries that lie end
-/// to end, or another than `[b, h, q]` in the sum's element.
+/// What an attention declines of a logsumexp: one over a packed cache, or another than `[b, h, q]`
+/// (`[Σ q_b, h]` for queries end to end) in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
-    why: "an attention writes its logsumexp [b, h, q] in f32 over a float cache, for queries \
-          [b, h, q, d]",
+    why: "an attention writes its logsumexp [b, h, q], or [Σ q_b, h] for queries end to end, in \
+          f32 over a float cache",
 };
 
 /// What a launch declines before preparing anything: an output of another shape or element than
@@ -442,21 +442,24 @@ impl AttentionTensors {
     }
 
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores
-    /// into `logsumexp`, `[b, h, q]` at any strides in the sum's element: what a backward pass
-    /// reads its probabilities back from. A query that sees no key holds the minimum value.
+    /// into `logsumexp`, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end) at any
+    /// strides in the sum's element: what a backward pass reads its probabilities back from. A
+    /// query that sees no key holds the minimum value.
     ///
     /// # Errors
     ///
     /// [`ATTENTION_LOGSUMEXP_UNWRITTEN`]: a packed cache is read for inference, and no backward
     /// pass reads its logsumexp; and [`ATTENTION_OUTPUT_OVERLAPS`].
     pub fn with_logsumexp(mut self, logsumexp: PlainTensor) -> Result<Self, Decline> {
-        if let (AdmittedQueries::EndToEnd { .. }, _) | (_, AttentionCache::Packed(_)) =
-            (&self.queries, &self.kv.cache)
-        {
+        if let AttentionCache::Packed(_) = self.kv.cache {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         let (batch, heads, queries) = self.problem.caller_dims();
-        if logsumexp.shape().as_slice() != [batch, heads, queries]
+        let rows = match self.problem.queries {
+            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
+            QueryLayout::Dense { .. } => vec![batch, heads, queries],
+        };
+        if logsumexp.shape().as_slice() != rows.as_slice()
             || logsumexp.elem() != AttentionRoutineProblem::SUM
         {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
@@ -464,10 +467,19 @@ impl AttentionTensors {
         AttentionAdmitter::admit_unaliased(&logsumexp)?;
         // Viewed along the query dimension as the output is: a last dim one wide, then left out.
         let strides = &logsumexp.binding().strides;
-        let widened = logsumexp.viewed(Metadata::new(
-            [batch, heads, queries, 1],
-            [strides[0], strides[1], strides[2], 1],
-        ));
+        let widened = match &self.queries {
+            AdmittedQueries::Dense => logsumexp.viewed(Metadata::new(
+                [batch, heads, queries, 1],
+                [strides[0], strides[1], strides[2], 1],
+            )),
+            AdmittedQueries::EndToEnd { ends, .. } => AttentionAdmitter::end_to_end(
+                logsumexp.viewed(Metadata::new(
+                    [rows[0], heads, 1],
+                    [strides[0], strides[1], 1],
+                )),
+                ends,
+            )?,
+        };
         let group = heads / self.kv.num_kv_heads();
         let view = self
             .problem

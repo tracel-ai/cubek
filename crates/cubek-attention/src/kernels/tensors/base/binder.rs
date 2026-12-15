@@ -286,16 +286,19 @@ impl<'a> AttentionBinder<'a> {
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg(),
         )?;
-        // A value a query, written by whoever holds its row.
+        // A value a query, written by whoever holds its row, in the run of its sequence as the
+        // output is.
         let logsumexp = self
             .tensors
             .logsumexp
             .as_ref()
             .map(|view| {
-                arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
+                runs(
+                    arg(view, &[B, KV, G, Q], 1, AttentionRoutineProblem::SUM)
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)?
+                        .arg(),
+                )
             })
             .transpose()?;
         // A table read a cell a score, over the scores' dimensions, in its own element.
