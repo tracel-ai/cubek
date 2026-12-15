@@ -31,6 +31,18 @@ impl MatmulInputs {
         ElemType::Int(IntKind::I32),
     ];
 
+    pub(super) fn plain_input(elem: ElemType) -> bool {
+        elem == ElemType::Float(FloatKind::F64) || Self::VERIFIED.contains(&elem)
+    }
+
+    // Only homogeneous plain products may read or write doubles.
+    pub(super) fn plain_output(input: ElemType, output: ElemType) -> bool {
+        if input == ElemType::Float(FloatKind::F64) {
+            return input == output;
+        }
+        Self::VERIFIED.contains(&output)
+    }
+
     /// `lhs` and `rhs`, on `client`'s device, checked as every routine needs them.
     ///
     /// # Errors
@@ -38,7 +50,7 @@ impl MatmulInputs {
     /// [`MATMUL_ELEMENT_UNVERIFIED`]: what the routines decline whatever the device, and
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
     pub fn new(client: &Client, lhs: PlainTensor, rhs: PlainTensor) -> Result<Self, Decline> {
-        if lhs.elem() != rhs.elem() || !Self::VERIFIED.contains(&lhs.elem()) {
+        if lhs.elem() != rhs.elem() || !Self::plain_input(lhs.elem()) {
             return Err(MATMUL_ELEMENT_UNVERIFIED);
         }
         if !lhs.runs_on(client) {

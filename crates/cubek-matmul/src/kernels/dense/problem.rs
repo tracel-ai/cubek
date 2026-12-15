@@ -726,12 +726,11 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// The element the product sums in, whatever it reads and writes: an integer product its own
-    /// integer, which sums exactly, and a float one `f32`. An output its cubes add into is held in
-    /// it too.
+    /// Integer and double-precision products accumulate in their own element.
+    /// Lower-precision floating-point products accumulate in f32.
     pub fn sum(&self) -> ElemType {
         match self.elements.lhs {
-            integer @ ElemType::Int(_) => integer,
+            elem @ (ElemType::Int(_) | ElemType::Float(FloatKind::F64)) => elem,
             _ => ElemType::Float(FloatKind::F32),
         }
     }

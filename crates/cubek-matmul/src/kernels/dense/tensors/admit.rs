@@ -271,7 +271,7 @@ fn float_into(
     if out.is_tiled()
         || !out.is_nonoverlapping()
         || out.shape().as_slice() != out_shape.as_slice()
-        || !MatmulInputs::VERIFIED.contains(&out.elem())
+        || !MatmulInputs::plain_output(lhs.elem(), out.elem())
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
@@ -372,12 +372,12 @@ fn sink_float(
     rows_kind: MatmulRowsKind,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     if let Some(out) = elem
-        && !MatmulInputs::VERIFIED.contains(&out)
+        && !MatmulInputs::plain_output(lhs.elem(), out)
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     Operands::out_shape(&lhs, &rhs, rows_kind)?;
-    if lhs.elem() != rhs.elem() || !MatmulInputs::VERIFIED.contains(&lhs.elem()) {
+    if lhs.elem() != rhs.elem() || !MatmulInputs::plain_input(lhs.elem()) {
         return Err(MATMUL_ELEMENT_UNVERIFIED);
     }
     if let Some(out) = elem
@@ -963,6 +963,23 @@ mod tests {
         [F16, BF16]
             .into_iter()
             .find(|&elem| PlainTensor::elem_runs_on(client, elem))
+    }
+
+    #[test]
+    fn plain_f64_product_keeps_a_double_precision_sum() {
+        let client = client();
+        if !PlainTensor::elem_runs_on(&client, F64) {
+            return;
+        }
+        let product = MatmulAdmitter::admit_writing_into(
+            &client,
+            StoredTensor::plain(zeros(&client, &[2, 1, 3], F64)),
+            StoredTensor::plain(zeros(&client, &[2, 3, 8], F64)),
+            zeros(&client, &[2, 1, 8], F64),
+            MatmulRowsKind::Tiled,
+        )
+        .unwrap();
+        assert_eq!(product.problem().sum(), F64);
     }
 
     #[test]
