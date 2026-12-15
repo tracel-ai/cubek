@@ -236,7 +236,7 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
                 value,
                 binding.out,
                 binding.logsumexp.into(),
-                binding.mask.into(),
+                binding.tables,
                 binding.lengths,
                 binding.query_ends.into(),
                 binding.query_count,

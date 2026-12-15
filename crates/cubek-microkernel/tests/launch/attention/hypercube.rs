@@ -126,6 +126,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -147,6 +148,9 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             logsumexp: logsumexp
                 .is_some()
                 .then(|| zeros(&[1, 1, 1, queries], item.sum).binding()),
+            distance_bias: distance_bias
+                .as_ref()
+                .map(|table| zeros(table.shape.as_slice(), item.sum).binding()),
             lengths: TensorHandle::new_contiguous(
                 [1],
                 client.create_from_slice(u32::as_bytes(&[keys as u32])),
@@ -161,6 +165,7 @@ impl AttentionLaunch for HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            distance_bias,
             lengths,
         };
         self.dispatch(client, given, scale, visibility, &arrivals)
@@ -175,6 +180,7 @@ struct AttentionBindings {
     value: TensorBinding,
     out: TensorBinding,
     logsumexp: Option<TensorBinding>,
+    distance_bias: Option<TensorBinding>,
     lengths: TensorArg,
 }
 
@@ -195,6 +201,7 @@ impl HypercubeAttentionLaunch {
             value,
             out,
             logsumexp,
+            distance_bias,
             lengths,
         } = bindings;
         let [queries, keys] = self.seq;
@@ -245,6 +252,10 @@ impl HypercubeAttentionLaunch {
         .build()?;
         let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
         let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
+        // A table of distances over the queries, read a cell a score.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
+            .transpose()?;
         let merge = self.merge();
         let slots = [1, 1, 1, queries, merge.plane().splits()];
         let poisoned = |dims: Vec<usize>| {
@@ -275,6 +286,7 @@ impl HypercubeAttentionLaunch {
                 logsumexp
                     .map(|logsumexp| logsumexp.into_tensor_arg())
                     .into(),
+                distance_bias.map(|table| table.arg()).into(),
                 slot_out.into_arg(),
                 slot_max.into_arg(),
                 slot_sum.into_arg(),
@@ -302,6 +314,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     value: &TileTensor<'_>,
     out: &mut Tensor<E>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -316,6 +329,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     let key = TileStepReads::<E>::from_tile(&key.tile(&partitioning));
     let value = TileStepReads::<E>::from_tile(&value.tile(&partitioning));
     // The cube level's walk: this cube's run of the steps of keys.
@@ -330,7 +344,8 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
         keys,
         &ComptimeOption::new_None(),
         visibility,
-    );
+    )
+    .with_distance_bias(&distance_bias);
     let cubes = merge.plane().splits();
     let turn = visible.interleaved_key_turn(
         &first_step,
@@ -467,6 +482,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,
@@ -524,6 +540,10 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
         .build()?;
         let key = bound(key, served.elements.key, widths.key, &[B, KV, S, D]).build()?;
         let value = bound(value, served.elements.value, widths.value, &[B, KV, S, DV]).build()?;
+        // A table of distances over the queries, read a cell a score.
+        let distance_bias = distance_bias
+            .map(|table| bound(table, item.sum, 1, &[B, KV, G, Q, S]).build())
+            .transpose()?;
         let slots = [1, 1, 1, queries, CUBES.get()];
         let poisoned = |dims: Vec<usize>| {
             let cells = dims.iter().product();
@@ -557,6 +577,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                         key.arg(),
                         value.arg(),
                         shape.arg(),
+                        distance_bias.map(|table| table.arg()).into(),
                         slot_out.clone().into_arg(),
                         slot_max.clone().into_arg(),
                         slot_sum.clone().into_arg(),
@@ -611,6 +632,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                         value.arg(),
                         out.arg(),
                         logsumexp.map(|logsumexp| logsumexp.arg()).into(),
+                        distance_bias.map(|table| table.arg()).into(),
                         slot_out.into_arg(),
                         slot_max.into_arg(),
                         slot_sum.into_arg(),
@@ -640,6 +662,7 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
     out: &TileTensor<'_>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -653,6 +676,7 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     // The cube level's walk: this cube's turns of the box's stages.
     let run = partitioning.walk();
     let first_step = run.region(0);
@@ -664,7 +688,8 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
         keys,
         &ComptimeOption::new_None(),
         visibility,
-    );
+    )
+    .with_distance_bias(&distance_bias);
     let q = query.tile(&partitioning);
     let k = key
         .tile(&partitioning)
@@ -714,6 +739,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -728,6 +754,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA, ES)] _elements: [ElemType; 2],
 ) {
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
     let value = value.tile(&partitioning);
@@ -744,7 +771,8 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
                 keys,
                 &ComptimeOption::new_None(),
                 visibility,
-            );
+            )
+            .with_distance_bias(&distance_bias);
             let k = key.within(S, 0, visible.attended() as usize);
             let v = value.within(S, 0, visible.attended() as usize);
             let bias = visible.step_bias::<EA>(

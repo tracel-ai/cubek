@@ -6,8 +6,8 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     DECODE_WINDOWED_LONG, Forward, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPTS, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, VERIFY_HEAD_DIM_256,
-    VERIFY_HEAD_DIM_256_FP8,
+    PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead on every prompt case.
@@ -39,6 +39,14 @@ fn every_hypercube_stream_setting_reads_every_fp8_cache() {
 fn every_hypercube_stream_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The routine's lead under a distance bias, a box's keys on runs its cubes share.
+#[test]
+fn the_hypercube_stream_routine_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
 }
 
 /// Multi-head small-q verification (`f16` KV) at head dim 256 in the shared stream launch.
@@ -79,4 +87,19 @@ fn hypercube_stream_windowed_long_matches_the_host() {
         PROMPT_WINDOWED_LONG,
         PROMPT_WINDOWED_FIRST_LONG,
     ]));
+}
+
+/// Multi-head boxes under a distance bias: the heads share their keys and values, never a row of
+/// the table.
+#[test]
+fn multi_head_hypercube_stream_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
+    let multi_head = forward.settings().into_iter().filter(|settings| {
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeStreamFragment(settings)
+                if settings.cubes_per_worker.get() == 1 && settings.microkernel.cube.heads.get() > 1
+        )
+    });
+    forward.check(forward.at(multi_head, &[VERIFY_DISTANCE]));
 }

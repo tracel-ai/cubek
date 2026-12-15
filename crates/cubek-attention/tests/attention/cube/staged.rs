@@ -12,10 +12,11 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED,
-    PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PER_TENSOR,
+    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
+    PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
+    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -272,4 +273,21 @@ fn masked_staged_walk_matches_the_host() {
         ..PROMPT_MASKED
     };
     forward.check(forward.at(pipelined_lead_settings(), &[case]));
+}
+
+/// The cube staged routine's lead under a distance bias, causal, placed first and windowed: no
+/// step takes the unbiased walk.
+#[test]
+fn the_cube_staged_routine_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
+}
+
+/// The cube staged routine's lead under a distance bias over a paged cache, `f16` and `e4m3`.
+#[test]
+fn the_cube_staged_routine_reads_a_distance_bias_over_a_paged_cache() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_DISTANCE));
 }

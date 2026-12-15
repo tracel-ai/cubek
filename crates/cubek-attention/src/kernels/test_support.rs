@@ -168,6 +168,7 @@ pub fn storing_fp8(mut hw: Hardware) -> Hardware {
 pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
     let f16 = ElemType::Float(FloatKind::F16);
     let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
+    let biased = false;
     AttentionKey::new(
         AttentionKeyElements::one(f16),
         32,
@@ -181,6 +182,7 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
         ScoreScale::Standard,
         None,
         false,
+        biased,
         QueryLayout::Dense {
             dimension: QueryDimension::new(queries, visibility),
         },
@@ -255,9 +257,29 @@ pub fn written(
     kv: KvSource,
     scoring: AttentionScoring,
 ) -> Result<HostData, Decline> {
+    written_with(client, strategy, queries, kv, scoring, |tensors| tensors)
+}
+
+/// [`written`], over the tensors as `attach` leaves them.
+///
+/// # Errors
+///
+/// As [`written`].
+///
+/// # Panics
+///
+/// As [`written`].
+pub fn written_with(
+    client: &Client,
+    strategy: AttentionStrategy,
+    queries: AttentionQueries,
+    kv: KvSource,
+    scoring: AttentionScoring,
+    attach: impl FnOnce(AttentionTensors) -> AttentionTensors,
+) -> Result<HostData, Decline> {
     let (tensors, out) =
         attention_into(client, queries, kv, scoring).expect("the case's tensors are verified");
-    execute(strategy, tensors)?;
+    execute(strategy, attach(tensors))?;
     Ok(HostData::from_tensor_handle(client, out, HostDataType::F32))
 }
 

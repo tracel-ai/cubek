@@ -1,3 +1,4 @@
+use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
@@ -17,8 +18,8 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// window, are walked by no one, so every run but the last holds the same steps whatever the keys.
 /// A cube whose run is empty touches no box and leaves at once.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `queries`, `keys`, `scale`: as
-///   `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `tables`, `len`, `queries`,
+///   `keys`, `scale`: as `unit_attention_kernel`'s.
 /// - `slot_out`, `slot_max`, `slot_sum`, `arrivals`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -36,7 +37,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
-    mask: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -48,7 +49,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     #[comptime] storage: StageStorage,
     #[define(EA, E, ES, EV)] _elements: [ElemType; 4],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -80,13 +81,12 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
         let (from, steps) = portion.nth_steps(i);
         let (first, holders) = portion.nth_holders(i);
 
-        let visible = VisibleKeys::new(
+        let visible = tables.visible_keys(
             len,
             &ComptimeOption::new_None(),
             &cube,
             queries,
             keys,
-            &mask,
             visibility,
         );
         let k = key.within(S, 0, visible.attended() as usize);

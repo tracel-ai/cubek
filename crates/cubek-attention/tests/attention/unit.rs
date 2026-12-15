@@ -4,7 +4,9 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE, DECODE_WINDOWED, DECODES, Forward, PER_TENSOR, PROMPT, PROMPTS,
+    AttentionCase, DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE,
+    DECODES_WINDOWED_LONG_DISTANCE, Forward, PER_TENSOR, PROMPT, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use core::num::NonZeroUsize;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
@@ -27,6 +29,17 @@ fn the_unit_routine_reads_a_cache_quantized_per_tensor() {
         ..case
     });
     forward.check(forward.at_its_lead(&scaled));
+}
+
+/// The unit routine's lead under a distance bias, at every prompt and decode placement: the bias
+/// enters each seen score before the softmax, so the logsumexp holds it too.
+#[test]
+fn the_unit_routine_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::Unit);
+    let cases = [PROMPTS_DISTANCE.as_slice(), DECODES_DISTANCE.as_slice()].concat();
+    forward.check(forward.at_its_lead(&cases));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
 }
 
 /// The unit routine over sliding-window cases with non-zero walk start.

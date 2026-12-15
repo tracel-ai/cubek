@@ -142,6 +142,7 @@ mod tests {
         let visibility = AttentionVisibility::Causal {
             queries: QueryPlacement::Last,
         };
+        let biased = false;
         AttentionKey::new(
             AttentionKeyElements::one(F16),
             heads,
@@ -155,6 +156,7 @@ mod tests {
             ScoreScale::Standard,
             None,
             false,
+            biased,
             QueryLayout::Dense {
                 dimension: QueryDimension::new(seq, visibility),
             },

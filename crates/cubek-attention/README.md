@@ -26,7 +26,7 @@ default.
 Every attention goes through one entry,
 `AttentionTensors::attention(client, queries, kv, scoring, out)`. `AttentionTensors::new`,
 `paged` and `packed` are that call on one kind of source. `with_lengths`, `with_mask`,
-`with_logsumexp` and `with_workspace` attach the rest.
+`with_distance_bias`, `with_logsumexp` and `with_workspace` attach the rest.
 
 **Queries** (`AttentionQueries`), one of:
 
@@ -57,6 +57,14 @@ loaded. The attention's answer doesn't depend on where pages break or which list
 is an axis of the attention's space.
 
 **Scoring** (`AttentionScoring`): which keys a query sees, and the scale its scores take.
+
+**Distance bias** (`with_distance_bias`): a table `[b, h, q, extent]`, or `[Σ q_b, h, extent]`
+under packed queries, whose cell `d` is added to the score of its query over the key `d` positions
+before it, after the scale. A farther key takes nothing. A causal visibility places each query;
+without one only a single position of dense queries, the last, takes a bias
+(`ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED`). Listed keys have no position and take none
+(`ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS`). The logsumexp holds the bias and no backward pass
+takes it, so a backward pass that reads it computes wrong gradients.
 
 ## What the routines read
 

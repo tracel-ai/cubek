@@ -237,8 +237,112 @@ fn a_mask_of_another_shape_than_the_scores_declines() {
     assert_eq!(declined, Some(ATTENTION_MASK_UNREAD));
 }
 
+/// The causal attention of one sequence's queries, the queries its last positions.
+fn causal() -> AttentionVisibility {
+    AttentionVisibility::new(true, None, QueryPlacement::Last)
+}
+
+/// The causal attention of one sequence's three queries over float keys and values.
+fn attend_causal() -> AttentionTensors {
+    attend_over(float_kv(), causal()).expect("the attention is admitted")
+}
+
+#[test]
+fn a_distance_bias_over_the_scores_heads_and_queries_is_taken() {
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+    assert!(attend_causal().with_distance_bias(table).is_ok());
+}
+
+#[test]
+fn a_distance_bias_is_keyed_apart() {
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+    let biased = attend_causal()
+        .with_distance_bias(table)
+        .expect("a table over the scores' heads and queries");
+
+    assert_ne!(biased.key_at_depth(12), attend_causal().key_at_depth(12));
+}
+
+#[test]
+fn a_distance_bias_of_other_heads_declines() {
+    let table = zeros(&[1, 2, 3, 5], f32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_other_queries_declines() {
+    let table = zeros(&[1, 4, 2, 5], f32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_no_distance_declines() {
+    // A table of no column is a view of one cell, which no buffer holds empty.
+    let table = zeros(&[1, 4, 3, 1], f32::elem_type_native())
+        .viewed(Metadata::new([1, 4, 3, 0], [3, 1, 1, 1]));
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+/// Queries end to end are a row of the table each: a table of a batch's queries is another shape.
+#[test]
+fn a_distance_bias_of_a_batch_over_packed_queries_declines() {
+    let ends = zeros(&[2], u32::elem_type_native());
+    let tensors = attend_packed_queries(ends, causal()).expect("an attention");
+    let table = zeros(&[2, 4, 1, 5], f32::elem_type_native());
+
+    let declined = tensors.with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+#[test]
+fn a_distance_bias_of_integers_declines() {
+    let table = zeros(&[1, 4, 3, 5], u32::elem_type_native());
+
+    let declined = attend_causal().with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_UNREAD));
+}
+
+/// Several queries that no causal visibility places among the keys have no distance to them.
+#[test]
+fn a_distance_bias_over_queries_seeing_every_key_declines() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+    let declined = tensors.with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED));
+}
+
+/// A listed key's position is its slot in the list, which no distance is counted from.
+#[test]
+fn a_distance_bias_over_listed_keys_declines() {
+    let tensors = attend(&QUERY, &VALUE, one_length())
+        .expect("an attention")
+        .with_keys_listed();
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
+
+    let declined = tensors.with_distance_bias(table).err();
+
+    assert_eq!(declined, Some(ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS));
+}
+
 /// Two sequences' two queries end to end, over their float keys and values.
-fn attend_packed_queries(ends: PlainTensor) -> Result<AttentionTensors, Decline> {
+fn attend_packed_queries(
+    ends: PlainTensor,
+    visibility: AttentionVisibility,
+) -> Result<AttentionTensors, Decline> {
     let client: Client = cubecl::test_device().client();
     let f32 = f32::elem_type_native();
     let queries = AttentionQueries::Packed {
@@ -251,7 +355,7 @@ fn attend_packed_queries(ends: PlainTensor) -> Result<AttentionTensors, Decline>
         zeros(&[2, 2, 4, 8], f32),
         zeros(&[2, 2, 4, 8], f32),
     ));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(visibility);
     attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
 }
 
@@ -259,7 +363,7 @@ fn attend_packed_queries(ends: PlainTensor) -> Result<AttentionTensors, Decline>
 fn float_ends_of_packed_queries_decline() {
     let ends = zeros(&[2], f32::elem_type_native());
 
-    let declined = attend_packed_queries(ends).err();
+    let declined = attend_packed_queries(ends, AttentionVisibility::Attended).err();
 
     assert_eq!(declined, Some(ATTENTION_QUERIES_UNREAD));
 }
@@ -267,7 +371,7 @@ fn float_ends_of_packed_queries_decline() {
 #[test]
 fn packed_queries_take_no_mask() {
     let ends = zeros(&[2], u32::elem_type_native());
-    let tensors = attend_packed_queries(ends).expect("an attention");
+    let tensors = attend_packed_queries(ends, AttentionVisibility::Attended).expect("an attention");
 
     let declined = tensors.with_mask(one_length()).err();
 
@@ -277,7 +381,7 @@ fn packed_queries_take_no_mask() {
 #[test]
 fn packed_queries_write_no_logsumexp() {
     let ends = zeros(&[2], u32::elem_type_native());
-    let tensors = attend_packed_queries(ends).expect("an attention");
+    let tensors = attend_packed_queries(ends, AttentionVisibility::Attended).expect("an attention");
 
     let declined = tensors
         .with_logsumexp(zeros(&[2, 4, 2], f32::elem_type_native()))
@@ -394,19 +498,23 @@ fn packed_cache(break_value: impl FnOnce(&mut PackedAttentionOperand)) -> Packed
     PackedAttentionCache::new(operand(), value, bits, None)
 }
 
-/// The attention of one sequence's queries over `kv`.
-fn attend_over(kv: KvSource) -> Result<AttentionTensors, Decline> {
+/// The attention of one sequence's queries over `kv`, seeing its keys as `visibility` says.
+fn attend_over(kv: KvSource, visibility: AttentionVisibility) -> Result<AttentionTensors, Decline> {
     let client: Client = cubecl::test_device().client();
     let queries = AttentionQueries::Dense {
         query: zeros(&QUERY, f32::elem_type_native()),
         lengths: one_length(),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(visibility);
     attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
 }
 
 fn declined_packed(cache: PackedAttentionCache) -> Option<Decline> {
-    attend_over(KvSource::new(AttentionCache::Packed(cache))).err()
+    attend_over(
+        KvSource::new(AttentionCache::Packed(cache)),
+        AttentionVisibility::Attended,
+    )
+    .err()
 }
 
 fn float_kv() -> KvSource {
@@ -480,7 +588,7 @@ fn packed_queries_of_another_head_dim_decline() {
 #[test]
 fn a_packed_caches_logsumexp_declines() {
     let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let tensors = attend_over(kv).expect("an attention");
+    let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
 
     let declined = tensors
         .with_logsumexp(zeros(&[1, 4, 3], f32::elem_type_native()))
@@ -493,7 +601,7 @@ fn a_packed_caches_logsumexp_declines() {
 #[test]
 fn a_packed_call_is_not_keyed() {
     let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let tensors = attend_over(kv).expect("an attention");
+    let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
 
     assert_eq!(tensors.key_at_depth(3).err(), Some(ATTENTION_PACKED_UNREAD));
     assert_eq!(
@@ -526,14 +634,20 @@ fn queries_past_a_u32_decline() {
 fn a_float_page_table_declines() {
     let kv = float_kv().paged(zeros(&[1, 1], f32::elem_type_native()));
 
-    assert_eq!(attend_over(kv).err(), Some(PAGE_TABLE_UNREAD));
+    assert_eq!(
+        attend_over(kv, AttentionVisibility::Attended).err(),
+        Some(PAGE_TABLE_UNREAD)
+    );
 }
 
 #[test]
 fn a_page_table_of_other_sequences_declines() {
     let kv = float_kv().paged(zeros(&[2, 1], u32::elem_type_native()));
 
-    assert_eq!(attend_over(kv).err(), Some(PAGE_TABLE_UNREAD));
+    assert_eq!(
+        attend_over(kv, AttentionVisibility::Attended).err(),
+        Some(PAGE_TABLE_UNREAD)
+    );
 }
 
 #[test]
@@ -549,7 +663,10 @@ fn a_block_table_of_other_sequences_declines() {
         }),
     });
 
-    assert_eq!(attend_over(kv).err(), Some(PAGE_TABLE_UNREAD));
+    assert_eq!(
+        attend_over(kv, AttentionVisibility::Attended).err(),
+        Some(PAGE_TABLE_UNREAD)
+    );
 }
 
 /// A key head's positions at stride zero have no block to step.
@@ -570,7 +687,10 @@ fn listed_blocks_of_repeated_positions_decline() {
         }),
     });
 
-    assert_eq!(attend_over(kv).err(), Some(KEY_BLOCKS_UNPLACED));
+    assert_eq!(
+        attend_over(kv, AttentionVisibility::Attended).err(),
+        Some(KEY_BLOCKS_UNPLACED)
+    );
 }
 
 /// A source listing blocks of keys is keyed as the pages of one block each the routines read,

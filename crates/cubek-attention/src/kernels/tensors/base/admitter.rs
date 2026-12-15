@@ -1,6 +1,6 @@
 //! How the operands of an attention are admitted into its tensors ([`AttentionAdmitter`]).
 
-use super::{AdmittedQueries, AttentionTensors};
+use super::{AdmittedKeys, AdmittedQueries, AttentionTensors};
 use crate::kernels::{
     ATTENTION_ELEMENT_UNVERIFIED, ATTENTION_GROUP_UNEVEN, ATTENTION_LENGTHS_UNREAD,
     ATTENTION_OUTPUT_OVERLAPS, ATTENTION_OUTPUT_UNWRITTEN, ATTENTION_QUERIES_UNCOUNTED,
@@ -77,9 +77,17 @@ impl AttentionAdmitter {
         let group = Self::group(&query, kv.num_kv_heads())?;
         Self::admit_out(&query, &out, kv.val_dim(), &admitted)?;
         Self::admit_unaliased(&out)?;
+        let keys = match kv.cache {
+            AttentionCache::Float {
+                blocks: Some(_), ..
+            } => AdmittedKeys::Listed,
+            AttentionCache::Float { blocks: None, .. } | AttentionCache::Packed(_) => {
+                AdmittedKeys::Positions
+            }
+        };
         let kv = BlockPageReader::new(&self.client).read(kv, scoring.visibility)?;
         let query = (query, distinct_query_count);
-        Ok(self.assemble(query, group, kv, lengths, scoring, admitted, out))
+        Ok(self.assemble(query, group, (kv, keys), lengths, scoring, admitted, out))
     }
 
     /// `lengths` as one `u32` value per sequence, `(sequences,)`, read by stride: a `(1,)`
@@ -101,6 +109,26 @@ impl AttentionAdmitter {
             [lengths_count] if *lengths_count == sequences => Ok(lengths),
             _ => Err(ATTENTION_LENGTHS_UNREAD),
         }
+    }
+
+    /// Rows of every sequence's queries end to end, `rows` `[Σ q_b, h, x]`, the query or a table of
+    /// a row a query, viewed once for each sequence `ends` counts, `[b, h, Σ q_b, x]`, the batch at
+    /// stride zero: each sequence's run of it is placed by its entry of `ends` as the launch binds
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_QUERIES_UNREAD`].
+    pub fn end_to_end(rows: PlainTensor, ends: &PlainTensor) -> Result<PlainTensor, Decline> {
+        let (shape, strides) = (&rows.binding().shape, &rows.binding().strides);
+        if shape.len() != 3 || ends.elem() != AttentionTensors::COUNTER || ends.shape().rank() != 1
+        {
+            return Err(ATTENTION_QUERIES_UNREAD);
+        }
+        Ok(rows.viewed(Metadata::new(
+            [ends.shape()[0], shape[1], shape[0], shape[2]],
+            [0, strides[1], strides[0], strides[2]],
+        )))
     }
 
     /// Nothing, where no two cells of `tensor` lie at one address: its dims of more than one
@@ -223,7 +251,7 @@ impl AttentionAdmitter {
         &self,
         (query, distinct_query_count): (PlainTensor, usize),
         group: usize,
-        kv: KvSource,
+        (kv, keys): (KvSource, AdmittedKeys),
         lengths: PlainTensor,
         scoring: AttentionScoring,
         admitted: AdmittedQueries,
@@ -259,11 +287,13 @@ impl AttentionAdmitter {
             query,
             out_view,
             kv,
+            keys,
             lengths,
             queries: admitted,
             scoring,
             logsumexp: None,
             mask: None,
+            distance_bias: None,
             workspace: None,
             problem,
         }
@@ -364,25 +394,6 @@ impl AttentionAdmitter {
             distinct_query_count,
             workspace: None,
         }
-    }
-
-    /// Every sequence's queries end to end, `query` `[Σ q_b, h, d]`, viewed as a query of each
-    /// sequence `ends` counts, `[b, h, Σ q_b, d]`, the batch at stride zero: each sequence's run of
-    /// it is placed by its entry of `ends` as the launch binds it.
-    ///
-    /// # Errors
-    ///
-    /// [`ATTENTION_QUERIES_UNREAD`].
-    fn end_to_end(query: PlainTensor, ends: &PlainTensor) -> Result<PlainTensor, Decline> {
-        let (shape, strides) = (&query.binding().shape, &query.binding().strides);
-        if shape.len() != 3 || ends.elem() != AttentionTensors::COUNTER || ends.shape().rank() != 1
-        {
-            return Err(ATTENTION_QUERIES_UNREAD);
-        }
-        Ok(query.viewed(Metadata::new(
-            [ends.shape()[0], shape[1], shape[0], shape[2]],
-            [0, strides[1], strides[0], strides[2]],
-        )))
     }
 
     /// Float operands of elements the routines take, the keys' head dim the query's.

@@ -2,7 +2,9 @@
 //! a buffer's end.
 
 use crate::AttentionStrategy;
-use crate::kernels::test_support::{assert_past_reads_as_within, holding, random, written};
+use crate::kernels::test_support::{
+    assert_past_reads_as_within, holding, random, written, written_with,
+};
 use crate::kernels::*;
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -29,6 +31,8 @@ struct Case {
     one_length: bool,
     window: Option<usize>,
     paged: bool,
+    /// The extent of a distance bias over the queries, where the case has one.
+    distance_extent: Option<usize>,
 }
 
 const BASE: Case = Case {
@@ -38,7 +42,12 @@ const BASE: Case = Case {
     one_length: false,
     window: None,
     paged: false,
+    distance_extent: None,
 };
+
+/// Positions a distance bias reaches back over in the cases that have one: fewer than the longest
+/// sequence's queries, so some of its distances run past the extent.
+const DISTANCE_EXTENT: usize = 9;
 
 /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
 /// their runs; a sequence with no queries holds an empty run; one sequence is a run alone;
@@ -86,6 +95,24 @@ const CASES: [Case; 7] = [
 /// own length, in every case.
 #[test]
 fn packed_queries_match_a_launch_per_sequence() {
+    let failures = failures_of(&CASES);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The same under a distance bias laid over the packed queries as `[Σ q, h, extent]`: each run
+/// reads the rows of its own queries, which the launch of its sequence alone reads as
+/// `[1, h, q, extent]`.
+#[test]
+fn packed_queries_with_a_distance_bias_match_a_launch_per_sequence() {
+    let failures = failures_of(&CASES.map(|case| Case {
+        distance_extent: Some(DISTANCE_EXTENT),
+        ..case
+    }));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// What each cube routine writes for `cases` that differs from a launch per sequence.
+fn failures_of(cases: &[Case]) -> Vec<String> {
     let last_first = CubeStagedAttentionRoutineSettings {
         queries: QueryOrder::LastFirst,
         ..CubeStagedAttentionRoutineSettings::DEFAULT
@@ -104,15 +131,14 @@ fn packed_queries_match_a_launch_per_sequence() {
             AttentionStrategy::Specific(AttentionKernel::CubeShuffle),
         ),
     ];
-    let failures: Vec<String> = CASES
+    cases
         .iter()
         .flat_map(|case| {
             launches
                 .iter()
                 .filter_map(move |(name, strategy)| check(case, name, *strategy))
         })
-        .collect();
-    assert!(failures.is_empty(), "{failures:#?}");
+        .collect()
 }
 
 /// What `strategy` writes, or `None` where it declines on this device, which reports a skip. A
@@ -123,8 +149,15 @@ fn lead(
     queries: AttentionQueries,
     kv: KvSource,
     scoring: AttentionScoring,
+    distance_bias: Option<PlainTensor>,
 ) -> Option<HostData> {
-    written(client, strategy, queries, kv, scoring)
+    let attach = |tensors: AttentionTensors| match distance_bias {
+        Some(table) => tensors
+            .with_distance_bias(table)
+            .expect("the table is a row of distances a query"),
+        None => tensors,
+    };
+    written_with(client, strategy, queries, kv, scoring, attach)
         .inspect_err(|decline| TestOutcome::refused(&strategy, decline).enforce())
         .ok()
 }
@@ -214,12 +247,40 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
         longest: *case.queries.iter().max().unwrap(),
         lengths: lengths(case.lengths),
     };
+    // A cell different from its neighbours' in every dimension, by the packed query it biases.
+    let cell = |query: usize, head: usize, distance: usize| {
+        ((5 * query + 3 * head + 7 * distance) % 13) as f32 / 4. - 1.5
+    };
+    let f32 = f32::elem_type_native();
+    // The rows `[1, h, q, extent]` of the sequence whose queries are the `count` packed ones from
+    // `first`.
+    let own_table = |first: usize, count: usize| {
+        case.distance_extent.map(|extent| {
+            let mut cells = Vec::with_capacity(HEAD_COUNT * count * extent);
+            for head in 0..HEAD_COUNT {
+                for query in first..first + count {
+                    cells.extend((0..extent).map(|d| cell(query, head, d)));
+                }
+            }
+            holding(&[1, HEAD_COUNT, count, extent], f32, cells)
+        })
+    };
+    let packed_table = case.distance_extent.map(|extent| {
+        let mut cells = Vec::with_capacity(total * HEAD_COUNT * extent);
+        for query in 0..total {
+            for head in 0..HEAD_COUNT {
+                cells.extend((0..extent).map(|d| cell(query, head, d)));
+            }
+        }
+        holding(&[total, HEAD_COUNT, extent], f32, cells)
+    });
     let packed = lead(
         strategy,
         &client,
         packed,
         cache(&keys, &cached_values, sequences),
         scoring,
+        packed_table,
     )?;
 
     let mut start = 0;
@@ -242,7 +303,8 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
             lengths: lengths(&case.lengths[sequence..=sequence]),
         };
         let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
-        let dense = lead(strategy, &client, dense, kv, scoring)
+        let table = own_table(start, count);
+        let dense = lead(strategy, &client, dense, kv, scoring, table)
             .expect("what reads packed queries reads dense ones");
         for query in 0..count {
             for head in 0..HEAD_COUNT {
@@ -340,7 +402,7 @@ fn many_packed_sequences_match_a_batch() {
     for (name, kernel) in routines {
         let launch = |queries| {
             let strategy = AttentionStrategy::Specific(kernel);
-            lead(strategy, &client, queries, cache(), scoring)
+            lead(strategy, &client, queries, cache(), scoring, None)
         };
         let Some(packed) = launch(packed()) else {
             continue;

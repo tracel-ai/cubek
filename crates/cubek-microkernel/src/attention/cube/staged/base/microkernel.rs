@@ -481,8 +481,8 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
 /// When `bias.unmasked` is present, the unmasked interior runs pipelined through `stages.walk`
 /// and the short leading and trailing boundary steps run one stage at a time through
 /// [`TAIL_SLOT`], avoiding a second pipelined schedule and its duplicate step body and register
-/// buffers. When absent (under a per-cell mask or a window narrower than one stage), the whole
-/// walk carries `bias.masked` and runs pipelined.
+/// buffers. When absent (under a per-cell mask, a distance bias or a window narrower than one
+/// stage), the whole walk carries `bias.masked` and runs pipelined.
 ///
 /// `out` and `query`, which span no key, are windowed to the cube's box; `key`, `value` and
 /// `bias` are read at the walk's regions, each stage of them held as `storage`, the unmasked

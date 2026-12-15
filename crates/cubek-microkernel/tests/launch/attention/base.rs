@@ -95,8 +95,10 @@ pub trait AttentionLaunch: Debug {
     /// `key` `[1, 1, keys, head_dim]`, `value` `[1, 1, keys, val_dim]` and `out`
     /// `[1, 1, 1, queries, val_dim]`, all row-major (`[B, KV, G, Q, _]` and `[B, KV, S, _]`);
     /// `lengths` holds the one sequence's attended keys, as `u32`, of which each query sees those
-    /// `visibility` says. Where `logsumexp` is given, `[1, 1, 1, queries]` in the sum's element,
-    /// each query's `ln Σ exp(score)` over the keys it sees lands there.
+    /// `visibility` says. Where `distance_bias` is given, `[1, 1, 1, queries, extent]` in the sum's
+    /// element, the score of a query over the key `d` positions before it takes its cell `d`, and
+    /// nothing at `extent` or past it. Where `logsumexp` is given, `[1, 1, 1, queries]` in the
+    /// sum's element, each query's `ln Σ exp(score)` over the keys it sees lands there.
     ///
     /// # Errors
     ///
@@ -110,6 +112,7 @@ pub trait AttentionLaunch: Debug {
         value: TensorBinding,
         out: TensorBinding,
         logsumexp: Option<TensorBinding>,
+        distance_bias: Option<TensorBinding>,
         lengths: TensorArg,
         scale: f32,
         visibility: AttentionVisibility,

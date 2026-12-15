@@ -5,8 +5,9 @@ use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
-    CacheScales, PreparedQueryRead, QueryLayout, UnitConvertQueryAttentionBlueprint,
-    UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
+    CacheScales, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
+    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
+    UnitConvertQueryAttentionRoutine,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
@@ -297,18 +298,24 @@ impl<'a> AttentionBinder<'a> {
                     .map(Bound::arg)
             })
             .transpose()?;
-        // A cell a read: a mask broadcast over a dim lies there at stride zero.
-        let mask = self
-            .tensors
-            .mask
-            .as_ref()
-            .map(|mask| {
-                arg(mask, &[B, KV, G, Q, S], 1, mask.elem())
-                    .build()
-                    .or_broken(ADMITTED_PLAN_RUNS)
-                    .map(Bound::arg)
-            })
-            .transpose()?;
+        // A table read a cell a score, over the scores' dimensions, in its own element.
+        let score_table = |table: &Option<PlainTensor>| {
+            table
+                .as_ref()
+                .map(|table| {
+                    arg(table, &[B, KV, G, Q, S], 1, table.elem())
+                        .build()
+                        .or_broken(ADMITTED_PLAN_RUNS)
+                        .map(Bound::arg)
+                })
+                .transpose()
+        };
+        let tables = ScoreTablesLaunch::new(
+            // A cell a read: a mask broadcast over a dim lies there at stride zero.
+            score_table(&self.tensors.mask)?.into(),
+            // Read at the key's distance along `S`: one past the table's extent reads zero.
+            score_table(&self.tensors.distance_bias)?.into(),
+        );
         // The query last: one read at another element was converted into the workspace.
         let query = match query {
             AttentionQueryArg::AsStored => &self.tensors.query,
@@ -331,7 +338,7 @@ impl<'a> AttentionBinder<'a> {
             cache,
             out,
             logsumexp,
-            mask,
+            tables,
             lengths: self.tensors.lengths.binding().clone().into_tensor_arg(),
             query_ends: match &self.tensors.queries {
                 AdmittedQueries::EndToEnd { ends, .. } => {

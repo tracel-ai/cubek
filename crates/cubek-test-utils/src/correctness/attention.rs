@@ -68,7 +68,25 @@ impl HostAttention {
         value: impl Fn(usize, usize) -> f64,
         val_dim: usize,
     ) -> HostAttended {
-        let scores = self.scores(query, seen, key);
+        self.attend_biased(query, seen, key, |_| 0.0, value, val_dim)
+    }
+
+    /// [`attend`](Self::attend) with `bias(j)` added to key `j`'s score.
+    pub fn attend_biased(
+        &self,
+        query: &[f64],
+        seen: &[usize],
+        key: impl Fn(usize, usize) -> f64,
+        bias: impl Fn(usize) -> f64,
+        value: impl Fn(usize, usize) -> f64,
+        val_dim: usize,
+    ) -> HostAttended {
+        let scores: Vec<f64> = self
+            .scores(query, seen, key)
+            .into_iter()
+            .zip(seen)
+            .map(|(score, &j)| score + bias(j))
+            .collect();
         let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let weights: Vec<f64> = scores.iter().map(|score| (score - max).exp()).collect();
         let total: f64 = weights.iter().sum();
@@ -84,5 +102,48 @@ impl HostAttention {
             out,
             logsumexp: max + total.ln(),
         }
+    }
+}
+
+/// Where a sequence's queries lie among its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostQueryPlacement {
+    /// Causal, query `q` at key `q`.
+    First,
+    /// Causal, the queries at the last keys.
+    Last,
+    /// No causal order: a distance is counted from the last key.
+    Unplaced,
+}
+
+/// One sequence's queries among its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostQueries {
+    pub query_count: usize,
+    pub key_count: usize,
+    pub placement: HostQueryPlacement,
+}
+
+impl HostQueries {
+    /// The key position just past the last query.
+    pub fn end_position(&self) -> usize {
+        match self.placement {
+            HostQueryPlacement::First => self.query_count,
+            HostQueryPlacement::Last | HostQueryPlacement::Unplaced => self.key_count,
+        }
+    }
+
+    /// How many positions key `key` lies before query `query`, the cell of a distance bias their
+    /// score takes: `None` for a key past the query, or at `extent_count` distances or more.
+    pub fn biased_distance(&self, query: usize, key: usize, extent_count: usize) -> Option<usize> {
+        let position = match self.placement {
+            HostQueryPlacement::First | HostQueryPlacement::Last => {
+                (query + self.end_position()).checked_sub(self.query_count)
+            }
+            HostQueryPlacement::Unplaced => self.key_count.checked_sub(1),
+        };
+        position?
+            .checked_sub(key)
+            .filter(|&distance| distance < extent_count)
     }
 }

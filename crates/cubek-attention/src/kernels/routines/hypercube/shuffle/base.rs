@@ -2,7 +2,7 @@ use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionPartitioning,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors, AttentionWorkspaceView,
     HYPERCUBE_ONE_CUBE, HypercubeMerge, HypercubeShuffleMerge, PACKED_QUERIES_UNREAD, QueryLayout,
-    QueryOrder,
+    QueryOrder, ScoreTablesLaunch,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -48,7 +48,7 @@ pub struct HypercubeShuffleLaunch<'a> {
     pub width_scalars: usize,
     pub launcher: Launcher,
     pub query: TileTensorLaunch,
-    pub mask: Option<TileTensorLaunch>,
+    pub tables: ScoreTablesLaunch,
     pub lengths: TensorArg,
     pub slots: [TensorArg; 3],
     pub query_count: u32,
@@ -83,7 +83,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             width_scalars: blueprint.widths.query,
             launcher: binding.launcher,
             query: binding.query,
-            mask: binding.mask,
+            tables: binding.tables,
             lengths: binding.lengths,
             slots,
             query_count: problem.query_count as u32,

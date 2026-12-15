@@ -130,3 +130,28 @@ fn hypercube_staged_attention_matches_the_cpu() {
         .collect();
     attention.check(cases);
 }
+
+/// The unstaged hypercube attention microkernel at its first setting with each seen score summed
+/// with a distance bias, causal with the queries last, each cube's partial holding the bias of its
+/// own keys.
+#[test]
+fn hypercube_attention_adds_a_distance_bias() {
+    let attention = Attention::<HypercubeUnstagedAttentionMicrokernelSettings>::new(
+        Hardware::from_client(&cubecl::test_device().client()),
+    );
+    attention.check(attention.with_distance_bias(|_| true));
+}
+
+/// The staged hypercube attention microkernel at its first setting, through each task, with each
+/// seen score summed with a distance bias, causal with the queries last.
+#[test]
+fn hypercube_staged_attention_adds_a_distance_bias() {
+    let attention = Attention::<HypercubeStagedCase>::new(Hardware::from_client(
+        &cubecl::test_device().client(),
+    ));
+    let cases = [HypercubeStagedTask::Partial, HypercubeStagedTask::Shared]
+        .into_iter()
+        .flat_map(|task| attention.with_distance_bias(|case| case.task == task))
+        .collect::<Vec<_>>();
+    attention.check(cases);
+}

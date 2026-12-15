@@ -1,14 +1,15 @@
+use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, StageStorage, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S};
 
 /// Every cube walking its run of its box with plane fragments that read its stage, over the keys
 /// its queries see, each plane leaving its partial in its slot
 /// ([`HypercubeStagedAttentionMicrokernel::attention_partial`]), for the split-keys merge. The
 /// output is read for the shape of what its planes sum into.
 ///
-/// - `query`, `key`, `value`, `mask`, `len`, `queries`, `keys`, `scale`: as
+/// - `query`, `key`, `value`, `tables`, `len`, `queries`, `keys`, `scale`: as
 ///   `unit_attention_kernel`'s.
 /// - `out`: the output, read only for the shape of what the planes sum into.
 /// - `slot_out`, `slot_max`, `slot_sum`: as `hypercube_last_arrival_shuffle_attention_kernel`'s.
@@ -27,7 +28,7 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
     slot_out: &mut Tensor<Vector<EA, Const<1>>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
-    mask: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -39,19 +40,18 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
     #[comptime] storage: StageStorage,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     // The cube level's walk, this cube's run of the steps of keys: once for the staging ring,
     // once for where the slots lie.
     let run = partitioning.walk();
     let first_step = run.region(0);
-    let visible = VisibleKeys::new(
+    let visible = tables.visible_keys(
         len,
         &ComptimeOption::new_None(),
         &first_step,
         queries,
         keys,
-        &mask,
         visibility,
     );
 

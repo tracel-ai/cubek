@@ -4,9 +4,10 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PER_TENSOR, Forward,
+    DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
     PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -35,6 +36,31 @@ fn every_cube_shuffle_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_every_setting(&DECODES_WIDE_PER_TENSOR));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// The cube shuffle routine's lead under a distance bias, at every prompt placement: its planes
+/// keep their scores in log2, and take the bias in the same units.
+#[test]
+fn the_cube_shuffle_routine_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&PROMPTS_DISTANCE));
+    forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
+    forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
+}
+
+/// Every cube shuffle setting under a distance bias on a decode step, at every placement: a
+/// setting that keeps several keys in flight reads each key's own distance.
+#[test]
+fn every_cube_shuffle_setting_adds_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_every_setting(&DECODES_DISTANCE));
+}
+
+/// The cube shuffle routine's lead under a distance bias over a paged cache, `f16` and `e4m3`.
+#[test]
+fn the_cube_shuffle_routine_reads_a_distance_bias_over_a_paged_cache() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
 }
 
 /// The cube shuffle routine over long sliding-window cases, both unpaged and paged.

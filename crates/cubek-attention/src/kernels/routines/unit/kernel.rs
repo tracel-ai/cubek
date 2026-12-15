@@ -1,8 +1,9 @@
+use crate::kernels::ScoreTables;
 use cubecl::ir::ElemType;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
+use cubek_microkernel::attention::{AttentionVisibility, S};
 
 /// Every unit of the launch running its rows, and writing each row's logsumexp where the launch
 /// binds one.
@@ -11,7 +12,7 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
 /// - `key`, `value`: the keys and the values, read no further than each sequence's attended length.
 /// - `out`: the output, `[b, kv, g, q, dv]`.
 /// - `logsumexp`: each query's logsumexp, `[b, kv, g, q]`, where the launch binds one.
-/// - `mask`: which keys each query does not see, `[b, kv, g, q, s]`, where the launch binds one.
+/// - `tables`: the mask and the distance bias, each where the launch binds it ([`ScoreTables`]).
 /// - `len`: each sequence's attended length, `[b]`, read by stride.
 /// - `queries`, `keys`: queries and keys a sequence; a length past `keys` attends as `keys`.
 /// - `scale`: what each dot product is scaled by before the softmax.
@@ -22,7 +23,7 @@ pub fn unit_attention_kernel<EA: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
-    mask: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     queries: u32,
     keys: u32,
@@ -32,7 +33,7 @@ pub fn unit_attention_kernel<EA: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[define(EA)] _sum: ElemType,
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -42,13 +43,12 @@ pub fn unit_attention_kernel<EA: Float>(
     let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
 
     for unit in &partitioning {
-        let visible = VisibleKeys::new(
+        let visible = tables.visible_keys(
             len,
             &ComptimeOption::new_None(),
             &unit,
             queries,
             keys,
-            &mask,
             visibility,
         );
         let k = key.within(S, 0, visible.attended() as usize);

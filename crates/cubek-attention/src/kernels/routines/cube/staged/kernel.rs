@@ -1,4 +1,5 @@
 use crate::kernels::routines::cube::packed::PackedTileRoute;
+use crate::kernels::{ScoreTables, ScoreTiles};
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernel;
@@ -8,8 +9,8 @@ use cubek_microkernel::attention::{AttentionVisibility, B, Q, S, VisibleKeys};
 /// as `storage`, over the keys its rows see, and writing each row's logsumexp where the launch binds
 /// one.
 ///
-/// - `query`, `key`, `value`, `out`, `logsumexp`, `mask`, `len`, `keys`, `scale`: as
-///   `unit_attention_kernel`'s.
+/// - `query`, `key`, `value`, `out`, `logsumexp`, `tables`, `len`, `keys`,
+///   `scale`: as `unit_attention_kernel`'s.
 /// - `query_ends`: the cumulative counts of the sequences' queries, `[b]`, where they lie end to
 ///   end.
 /// - `queries`: the queries a sequence has, or, where they lie end to end, all of them, which caps
@@ -30,7 +31,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
-    mask: ComptimeOption<&TileTensor<'static>>,
+    tables: &ScoreTables,
     len: &Tensor<u32>,
     query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -44,7 +45,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
     #[comptime] compact: bool,
     #[define(EA, ES, EV)] _elements: [ElemType; 3],
 ) {
-    let mask = mask.map(|mask| mask.tile(&partitioning));
+    let tables = tables.tile(&partitioning);
 
     let q = query.tile(&partitioning);
     let key = key.tile(&partitioning);
@@ -62,7 +63,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
             &value,
             &o,
             &lse,
-            &mask,
+            &tables,
             len,
             &query_ends,
             queries,
@@ -84,7 +85,7 @@ pub fn cube_staged_attention_kernel<EA: Float, ES: Float, EV: Float>(
                     &value,
                     &o,
                     &lse,
-                    &mask,
+                    &tables,
                     len,
                     &query_ends,
                     queries,
@@ -108,7 +109,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -135,7 +136,7 @@ fn run_compact_staged<EA: Float, EV: Float>(
             value,
             o,
             lse,
-            mask,
+            tables,
             len,
             query_ends,
             queries,
@@ -157,7 +158,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -178,7 +179,7 @@ fn run_routed_staged<EA: Float, EV: Float>(
                     value,
                     o,
                     lse,
-                    mask,
+                    tables,
                     len,
                     query_ends,
                     queries,
@@ -204,7 +205,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    mask: &ComptimeOption<Tile>,
+    tables: &ScoreTiles,
     len: &Tensor<u32>,
     query_ends: &ComptimeOption<&Tensor<u32>>,
     queries: u32,
@@ -215,7 +216,7 @@ fn run_cube_staged<EA: Float, EV: Float>(
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
 ) {
-    let visible = VisibleKeys::new(len, query_ends, cube, queries, keys, mask, visibility);
+    let visible = tables.visible_keys(len, query_ends, cube, queries, keys, visibility);
     #[comptime]
     if check_box_in_bounds {
         run_cube_staged_if_in_bounds::<EA, EV>(
