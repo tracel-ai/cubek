@@ -3,6 +3,7 @@
 mod base;
 mod block_pages;
 mod convert_query;
+mod cube;
 mod kernel;
 
 pub use base::*;
