@@ -63,6 +63,12 @@ impl Matmul {
 
     /// Bounds the scratch buffer byte sizes required across every last-arrival setting that admits
     /// `key` on `hw`, or `None` if no last-arrival setting serves `key` on `hw`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `key`'s extents are uncapped (for shapes whose `m` exceeds `MAX_M_BUCKET_COUNT` or whose
+    ///   batch count exceeds `MAX_BATCH_BUCKET_COUNT`, use
+    ///   [`workspace_bytes_for_problem`](Self::workspace_bytes_for_problem)).
     #[cfg(feature = "tiled")]
     pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
         MatmulExecutor::workspace_bytes(hw, key)

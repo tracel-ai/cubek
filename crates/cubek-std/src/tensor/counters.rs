@@ -17,11 +17,20 @@ pub struct ArrivalCounters {
 impl ArrivalCounters {
     /// The first `count` counters of `memory`.
     ///
+    /// # Assumptions
+    ///
+    /// - `memory` starts on a 4-byte boundary and holds at least `count` words of `u32`.
+    ///
     /// # Panics
     ///
-    /// Where `memory` holds fewer than `count` words of `u32`.
+    /// Where `memory` is not 4-byte aligned or holds fewer than `count` words of `u32`.
     pub fn new(memory: Handle, count: usize) -> Self {
         let word_bytes = size_of::<u32>() as u64;
+        let start_bytes = memory.offset_start.unwrap_or(0);
+        assert!(
+            start_bytes.is_multiple_of(word_bytes),
+            "arrival counters start at byte {start_bytes}, not {word_bytes}-byte aligned"
+        );
         let held = memory.size_in_used() / word_bytes;
         assert!(count as u64 <= held, "{held} counters held, {count} asked");
         let unused_bytes = memory.size_in_used() - count as u64 * word_bytes;
@@ -79,5 +88,13 @@ mod tests {
         let client = cubecl::test_device().client();
         let memory = client.create_from_slice(u32::as_bytes(&[7; 2]));
         ArrivalCounters::new(memory.offset_end(4), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "not 4-byte aligned")]
+    fn refuses_misaligned_counter_memory() {
+        let client = cubecl::test_device().client();
+        let memory = client.create_from_slice(u32::as_bytes(&[7; 2]));
+        ArrivalCounters::new(memory.offset_start(2), 1);
     }
 }

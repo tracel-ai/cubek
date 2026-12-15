@@ -1219,9 +1219,21 @@ mod tests {
             partials_bytes: bytes.partials_bytes - 1,
             arrivals_bytes: bytes.arrivals_bytes,
             partials_start_bytes: 0,
+            arrivals_start_bytes: 0,
         });
         assert_eq!(
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &too_small, &settings).unwrap_err(),
+            MATMUL_WORKSPACE_TOO_SMALL
+        );
+
+        let misaligned = base.clone().with_workspace(MatmulWorkspaceCapacity {
+            partials_bytes: bytes.partials_bytes,
+            arrivals_bytes: bytes.arrivals_bytes,
+            partials_start_bytes: 0,
+            arrivals_start_bytes: 2,
+        });
+        assert_eq!(
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &misaligned, &settings).unwrap_err(),
             MATMUL_WORKSPACE_TOO_SMALL
         );
 

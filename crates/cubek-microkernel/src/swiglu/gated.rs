@@ -1,9 +1,17 @@
 use cubecl::{self as cubecl, cube, prelude::*};
 
+/// Gate threshold below which `(-gate).exp()` overflows `f32` to `+Inf`, so `silu(gate) = 0.0`.
+const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
+
 /// `gate · sigmoid(gate) · up` in `f32`.
 #[cube]
 pub fn silu_mul(gate: f32, up: f32) -> f32 {
-    (gate / (1.0f32 + (-gate).exp())) * up
+    let silu = select(
+        gate < SILU_UNDERFLOW_GATE,
+        0.0f32,
+        gate / (1.0f32 + (-gate).exp()),
+    );
+    silu * up
 }
 
 /// `g · sigmoid(g) · u` per element of the vector, in `f32`. The elements are walked explicitly,
@@ -44,5 +52,20 @@ mod tests {
                 "lane {lane}: {out} against {expected}"
             );
         }
+    }
+
+    /// `silu_mul(-Inf, 1.0)` returns `0.0` rather than `NaN` (`-Inf / +Inf`).
+    #[test]
+    fn gated_helper_returns_zero_for_neg_inf_gate() {
+        let gate = [-f32::INFINITY, -100.0, -88.7, 2.0];
+        let up = [1.0f32, 3.0, 1.0, 2.0];
+
+        let out = gated::harness::<TestRuntime, f32, Const<4>>(&gate, &up);
+
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert!(out[2].is_finite());
+        let expected = 2.0f32 / (1.0 + (-2.0f32).exp()) * 2.0;
+        assert!((out[3] - expected).abs() <= 1e-5);
     }
 }

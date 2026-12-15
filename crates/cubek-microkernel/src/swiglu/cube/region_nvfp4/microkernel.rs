@@ -93,6 +93,14 @@ pub fn cube_region_nvfp4_swiglu_microkernel<E: Float, G: Size, U: Size>(
     }
 }
 
+/// IEEE 754 `f32` bit pattern of `+Inf`: every non-negative finite magnitude has strictly smaller
+/// `u32` bits.
+const F32_INF_BITS: u32 = 0x7F80_0000;
+
+/// Largest finite `UE4M3` block scale (`0x7E`), used to clamp overflowed scaled block maxima so
+/// `round_up_to_dtype` never emits `0x7F` (`NaN`).
+const UE4M3_MAX_SCALE: f32 = 448.0f32;
+
 /// Gates 8 elements in `f32`, computes the 16-element block scale via lane-pair shuffle, quantizes
 /// to 1 packed `e2m1x2` `u32` word, and packs the 4 `ue4m3` block-scale bytes on lane 0.
 ///
@@ -117,7 +125,9 @@ fn quantize_eight(
     for i in 0..8usize {
         let val = silu_mul(g.extract(i), u.extract(i));
         y.insert(i, val);
-        local_max = max(local_max, f32::abs(val));
+        let abs_val = f32::abs(val);
+        let finite_abs = select(u32::reinterpret(abs_val) < F32_INF_BITS, abs_val, 0.0f32);
+        local_max = max(local_max, finite_abs);
     }
 
     // Pair lanes (0,1), (2,3), (4,5), (6,7) to get the exact 16-element block maximum.
@@ -129,7 +139,13 @@ fn quantize_eight(
         ),
     );
     let wanted = block_max / packing.largest_value();
-    let inner = round_up_to_dtype::<f32>(wanted * inv_coarse, ScaleDtype::UE4M3);
+    let scaled_wanted = wanted * inv_coarse;
+    let safe_wanted = select(
+        u32::reinterpret(scaled_wanted) < F32_INF_BITS,
+        scaled_wanted,
+        UE4M3_MAX_SCALE,
+    );
+    let inner = round_up_to_dtype::<f32>(safe_wanted, ScaleDtype::UE4M3);
 
     // Factor `1 / (inner * coarse)` as `(y * inv_coarse) * (1 / inner)` so small `coarse` values
     // never push `inner * coarse` into subnormal/zero and produce `1 / 0 = +Inf` (`0 * +Inf = NaN`).

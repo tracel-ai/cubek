@@ -113,6 +113,23 @@ fn gate_box_repacked<E: Float, G: Size, U: Size, V: Size>(
     most
 }
 
+/// IEEE 754 `f32` bit pattern of `+Inf`: every non-negative finite magnitude has strictly smaller
+/// `u32` bits.
+const F32_INF_BITS: u32 = 0x7F80_0000;
+
+#[cube]
+fn finite_abs<E: Float, V: Size>(value: Vector<E, V>) -> Vector<E, V> {
+    let abs = Vector::abs(value);
+    let mut out = Vector::<E, V>::empty();
+    #[unroll]
+    for i in 0..V::value() {
+        let elem = abs.extract(i);
+        let bits = u32::reinterpret(f32::cast_from(elem));
+        out.insert(i, select(bits < F32_INF_BITS, elem, E::new(0.0)));
+    }
+    out
+}
+
 #[cube]
 fn update_most<E: Float, V: Size>(
     most: Vector<E, V>,
@@ -124,7 +141,7 @@ fn update_most<E: Float, V: Size>(
     if masked {
         update_most_masked::<E, V>(most, value, vec_idx, bounds)
     } else {
-        max(most, Vector::abs(value))
+        max(most, finite_abs::<E, V>(value))
     }
 }
 
@@ -140,7 +157,7 @@ fn update_most_masked<E: Float, V: Size>(
     let local_row = cell / box_cols;
     let local_col = cell % box_cols;
     if bounds.row_origin + local_row < bounds.rows && bounds.col_origin + local_col < bounds.cols {
-        max(most, Vector::abs(value))
+        max(most, finite_abs::<E, V>(value))
     } else {
         most
     }
@@ -173,7 +190,7 @@ fn merge_plane_amax(plane_most: f32, cube_max: &Shared<[Atomic<u32>]>) {
 
 #[cube]
 fn raise_shared_amax(cube_max: &Shared<[Atomic<u32>]>, bits: u32) {
-    if bits > 0u32 {
+    if bits > 0u32 && bits < F32_INF_BITS {
         cube_max[0usize].fetch_max(bits);
     }
 }
@@ -187,7 +204,7 @@ fn flush_cube_amax(cube_max: &Shared<[Atomic<u32>]>, amax: &[Atomic<u32>]) {
 
 #[cube]
 fn raise_global_amax(amax: &[Atomic<u32>], bits: u32) {
-    if bits > 0u32 {
+    if bits > 0u32 && bits < F32_INF_BITS {
         amax[0usize].fetch_max(bits);
     }
 }

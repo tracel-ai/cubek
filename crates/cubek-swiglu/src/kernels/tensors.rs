@@ -156,7 +156,7 @@ impl SwigluTensors {
         out: TensorHandle,
     ) -> Result<Self, Decline> {
         let shape = SwigluInput::admit(client, &both)?;
-        let dense = is_dense(out.shape(), out.strides());
+        let dense = !out.metadata.tiling.is_tiled() && is_dense(out.shape(), out.strides());
         if !out.shape().iter().eq(shape.iter()) || out.dtype != both.elem() || !dense {
             return Err(SWIGLU_OUTPUT_UNREAD);
         }
@@ -312,7 +312,7 @@ impl<Out> SwigluBinding<Out> {
 ///
 /// [`SWIGLU_ROW_NOT_TWO_HALVES`].
 fn gated_shape(both: &PlainTensor) -> Result<Vec<usize>, Decline> {
-    let mut shape = both.binding().shape.to_vec();
+    let mut shape = both.shape().to_vec();
     match shape.last_mut() {
         Some(last) if last.is_multiple_of(2) => *last /= 2,
         _ => return Err(SWIGLU_ROW_NOT_TWO_HALVES),
@@ -481,6 +481,49 @@ mod tests {
     #[test]
     fn an_output_of_another_shape_declines() {
         let out = TensorHandle::zeros(&client(), vec![4, 8], F32);
+
+        let declined = SwigluTensors::contiguous(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[4, 8]),
+            out,
+        )
+        .err();
+
+        assert_eq!(declined, Some(SWIGLU_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn a_storage_tiled_input_uses_its_logical_shape() {
+        use cubecl::zspace::Tiling;
+
+        // Logical `[4, 8]` stored as 2x4 tiles: physical `[2, 2, 2, 4]`.
+        let tiling = Tiling::from_physical_dims(&[vec![0, 2], vec![1, 3]]).unwrap();
+        let meta = Metadata::new(vec![2, 2, 2, 4], vec![16, 8, 4, 1])
+            .with_tiling(tiling)
+            .unwrap();
+        let mut handle = TensorHandle::zeros(&client(), vec![2, 2, 2, 4], F32);
+        handle.metadata = Box::new(meta);
+        let tiled_input = PlainTensor::from_handle(handle);
+
+        let tensors = SwigluTensors::new(&client(), &Hardware::from_client(&client()), tiled_input)
+            .expect("storage-tiled input is served with its logical shape");
+        assert_eq!(tensors.problem().rows, 4);
+        assert_eq!(tensors.problem().dim, 4);
+        assert_eq!(tensors.into_out().shape().as_slice(), &[4, 4]);
+    }
+
+    #[test]
+    fn a_storage_tiled_output_declines_in_contiguous() {
+        use cubecl::zspace::Tiling;
+
+        // Physical `[2, 2, 2, 2]` tiled as logical `[4, 4]`.
+        let tiling = Tiling::from_physical_dims(&[vec![0, 2], vec![1, 3]]).unwrap();
+        let meta = Metadata::new(vec![2, 2, 2, 2], vec![8, 4, 2, 1])
+            .with_tiling(tiling)
+            .unwrap();
+        let mut out = TensorHandle::zeros(&client(), vec![2, 2, 2, 2], F32);
+        out.metadata = Box::new(meta);
 
         let declined = SwigluTensors::contiguous(
             &client(),

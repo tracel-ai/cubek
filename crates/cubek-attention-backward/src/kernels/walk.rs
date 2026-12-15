@@ -122,6 +122,24 @@ impl<M, SM> AttentionBackwardWalk<M, SM> {
         )
     }
 
+    /// Caps the vector widths of `operands` to `hw`'s vector ceiling for
+    /// [`AttentionBackwardProblem::SUM`], used when those operands bind an `f32` accumulation
+    /// buffer beside a narrower problem element.
+    pub(crate) fn cap_sum_widths(
+        mut self,
+        hw: &Hardware,
+        operands: &[AttentionBackwardOperand],
+    ) -> Self {
+        let sum_ceiling = hw.vector_ceiling(AttentionBackwardProblem::SUM);
+        self.widths = self
+            .widths
+            .map(|operand, &width| match operands.contains(&operand) {
+                true => width.min(sum_ceiling),
+                false => width,
+            });
+        self
+    }
+
     /// Where this walk places its work, without its microkernel or its shared memory: what a
     /// kernel running after it under the same planes binds on, such as a cast out of the sums the
     /// walk added into.

@@ -441,4 +441,24 @@ mod tests {
         });
         assert_eq!(both.scaled_dimensions(), [MI, KI, KI, NI]);
     }
+
+    #[test]
+    fn decoded_preserves_sink_destination() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: ElemType::Float(FloatKind::F32),
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: Some(blocks(MatmulOperands {
+                rhs: nvfp4(),
+                ..MatmulOperands::all(None)
+            })),
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Sink,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        assert_eq!(item.decoded().destination, MatmulDestination::Sink);
+    }
 }

@@ -34,9 +34,16 @@ impl HypercubeGradientSumRoutine {
         problem: &AttentionBackwardProblem,
         settings: &HypercubeKeyWalkSettings,
     ) -> Result<HypercubeKeyWalkBlueprint, Decline> {
-        key_walk(hw, problem, settings, |tiling| {
+        Ok(key_walk(hw, problem, settings, |tiling| {
             cubes_with_heads_apart(tiling, problem.group)
-        })
+        })?
+        .cap_sum_widths(
+            hw,
+            &[
+                AttentionBackwardOperand::KeyGradient,
+                AttentionBackwardOperand::ValueGradient,
+            ],
+        ))
     }
 
     /// Its cubes' walk owned by the keys, one head a cube, adding every gradient into its sum
