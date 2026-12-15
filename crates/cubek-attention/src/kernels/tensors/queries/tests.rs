@@ -52,11 +52,17 @@ const DISTANCE_EXTENT: usize = 9;
 /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
 /// their runs; a sequence with no queries holds an empty run; one sequence is a run alone;
 /// mostly empty sequences stress the compacted packed-queries grid.
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     BASE,
     Case {
         name: "a sequence with no queries",
         queries: &[5, 0, 40],
+        ..BASE
+    },
+    Case {
+        name: "a sequence whose queries see no key",
+        queries: &[5, 3, 40],
+        lengths: &[12, 0, 48],
         ..BASE
     },
     Case {
@@ -324,7 +330,9 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
                     dense_lse.get_f32(&[0, head, query]),
                     packed_lse.get_f32(&[start + query, head]),
                 );
-                if !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
+                // A query that sees no key holds the minimum value, never a NaN or an infinity.
+                let unseen = case.lengths[sequence] == 0 && !(got.is_finite() && got < -1e30);
+                if unseen || !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
                     return Some(format!(
                         "{}, {name}: sequence {sequence} query {query} head {head} logsumexp: \
                          {got}, expected {want}",
