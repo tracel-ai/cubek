@@ -6,7 +6,8 @@ use cubecl::tile::launch::VectorRequirement;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::space::PlaneOrder;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Partitioning, Space, StageStorage};
+use cubecl::tile::{Dimension, Level, Partitioning, Space, StageStorage};
+use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulDim, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
@@ -78,6 +79,18 @@ impl ConvPartitioning {
         order: PlaneOrder,
     ) -> Self {
         placed_in_registers(problem, microkernel, blocks_per_plane, order)
+    }
+
+    /// A cube for every block slot of `problem`, its batch, and every box of its columns: `planes`
+    /// of the cube each own `blocks_per_plane` of `microkernel`'s blocks along the columns, and a
+    /// cube's rows are the whole output extent of `problem`.
+    pub fn block_slots(
+        problem: &ConvProblem,
+        microkernel: &UnitRegistersMatmulMicrokernel,
+        blocks_per_plane: usize,
+        planes: MatmulPlaneLayout,
+    ) -> Self {
+        placed_in_block_slots(problem, microkernel, blocks_per_plane, planes)
     }
 
     /// The partitioning the tile engine places the kernel's cubes and planes by.
@@ -269,6 +282,39 @@ fn placed_in_registers(
         .units_distributed(dimensions.n, blocks_per_plane)
         .launch_planes(&roles.plane_dimensions().collect::<Vec<_>>(), order)
         .build();
+    unit_blocks(problem, microkernel, levels)
+}
+
+/// The partitioning of a cube for every block slot and box of columns
+/// ([`ConvPartitioning::block_slots`]).
+fn placed_in_block_slots(
+    problem: &ConvProblem,
+    microkernel: &UnitRegistersMatmulMicrokernel,
+    blocks_per_plane: usize,
+    planes: MatmulPlaneLayout,
+) -> ConvPartitioning {
+    let roles = problem.roles();
+    let dimensions = roles.dimensions();
+    let (m, n) = (dimensions.m, dimensions.n);
+    let cubes: Vec<_> = roles.free.across.into_iter().chain([n]).collect();
+    let levels = microkernel
+        .block_tiling()
+        .units_distributed(n, blocks_per_plane)
+        .planes(&[(m, planes.along_m.get()), (n, planes.along_n.get())])
+        .cubes(&cubes)
+        .build();
+    unit_blocks(problem, microkernel, levels)
+}
+
+/// The partitioning of `levels` over `problem`, each unit owning a block of the output in
+/// registers.
+fn unit_blocks(
+    problem: &ConvProblem,
+    microkernel: &UnitRegistersMatmulMicrokernel,
+    levels: Vec<Level>,
+) -> ConvPartitioning {
+    let roles = problem.roles();
+    let dimensions = roles.dimensions();
     let block = microkernel.block();
     let [rows, columns, depth] = [block.rows, block.columns, block.depth].map(NonZeroUsize::get);
     let contracted_cells = roles

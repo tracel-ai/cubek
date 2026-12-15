@@ -1,6 +1,7 @@
 use super::tensors::ConvOperands;
 use super::{
-    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
+    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, LoneChannelKind,
+    SpatialDim,
 };
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
@@ -166,6 +167,8 @@ pub struct ConvProblem {
     pub in_channel_count: usize,
     /// The output channels of one group, one for a depthwise convolution.
     pub out_channel_count: usize,
+    /// How a forward of one channel runs, which its counts alone do not state.
+    pub lone_channel: LoneChannelKind,
     /// The extents and the window of each spatial dim.
     pub spatial: Vec<SpatialDim>,
     /// The element each operand is stored in.
@@ -217,10 +220,12 @@ impl ConvProblem {
                 extents.channels_out.read(&views),
             ],
         };
+        let group_count = extents.groups.map_or(1, |groups| groups.read(&views));
         Self {
             operation: roles.operation,
             batch_count: extents.batch.read(&views),
-            group_count: extents.groups.map_or(1, |groups| groups.read(&views)),
+            group_count,
+            lone_channel: LoneChannelKind::held_by(roles.grouping, group_count),
             in_channel_count,
             out_channel_count,
             spatial: (0..window.len())
@@ -313,16 +318,45 @@ impl ConvProblem {
             let (input, output) = roles.gather.window_ends(spatial_dim);
             spatial_dim
                 .window
-                .output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
-                == output
+                .checked_output(SpatialExtent(input), TapCount(spatial_dim.tap_count))
+                == Some(output)
         };
         (!self.spatial.iter().all(states_output)).then_some(roles.extent_mismatch)
+    }
+
+    /// Why no convolution sums in `dtypes`' global output element.
+    pub fn check_sum_element(dtypes: &MatmulElems) -> Result<(), ConvDecline> {
+        match dtypes.acc_global {
+            ElemType::Float(_) => Ok(()),
+            _ => Err(ConvDecline::OutputElement),
+        }
+    }
+
+    /// Why this problem's extents, writing an output of `out_shape`, state no convolution.
+    pub fn check_extents(&self, out_shape: &[usize]) -> Result<(), ConvDecline> {
+        if let Some(declined) = self.window_mismatch() {
+            return Err(declined);
+        }
+        if !out_shape.contains(&0) && self.contracts_nothing() {
+            return Err(ConvDecline::ContractionEmpty);
+        }
+        Ok(())
     }
 
     /// This problem writing an output whose axes, as the roles view it, step by `strides`.
     pub fn with_out_strides(mut self, strides: Vec<usize>) -> Self {
         self.out_strides = Some(strides);
         self
+    }
+
+    /// The shape of a forward's output as its caller lays it out: the batch, the spatial extents
+    /// and the channels of every group.
+    pub fn forward_out_shape(&self) -> Vec<usize> {
+        [self.batch_count]
+            .into_iter()
+            .chain(self.spatial.iter().map(|dim| dim.out_cells))
+            .chain([self.group_count * self.out_channel_count])
+            .collect()
     }
 
     /// This problem with its batch and output positions flattened or not, as `flatten` says.
@@ -577,7 +611,7 @@ impl ConvProblem {
     /// channel a group, the one operation computed that way.
     fn grouping(&self) -> ConvGrouping {
         match self.operation {
-            ConvolutionOperation::Forward => ConvGrouping::of_counts(
+            ConvolutionOperation::Forward => self.lone_channel.grouping_of_counts(
                 self.group_count,
                 self.in_channel_count,
                 self.out_channel_count,

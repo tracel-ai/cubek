@@ -12,7 +12,7 @@ use cubecl::tile::{
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    LhsRunPair, LhsRuns, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
     PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
     PlaneWindowMatmulMicrokernel,
 };
@@ -423,6 +423,112 @@ impl MatmulLaunch for PlaneWindowLaunch {
             );
         }
         Ok(())
+    }
+}
+
+/// The runs a runs launch hands the microkernel: the whole lhs, and where there are three, the
+/// lhs read one and two cells further along `K`, zero past its edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SummedRuns {
+    One,
+    Three,
+}
+
+/// [`PlaneWindowLaunch`] through its runs task: `out = Σ lhs · rhs`, summed over its runs.
+#[derive(Debug, Clone)]
+pub struct RunsPlaneWindowLaunch(pub PlaneWindowLaunch, pub SummedRuns);
+
+impl MatmulLaunch for RunsPlaneWindowLaunch {
+    fn elements(&self) -> MatmulElements {
+        self.0.elements
+    }
+
+    fn shape(&self) -> [usize; 3] {
+        self.0.one_cube.shape
+    }
+
+    fn launch(
+        &self,
+        client: &Client,
+        lhs: TensorArg,
+        rhs: TensorArg,
+        out: TensorArg,
+    ) -> Result<(), Decline> {
+        let window = &self.0;
+        let launcher = window.one_cube.launcher(client, window.units)?;
+        let [lhs, rhs, out] = window.elements.bound(
+            &launcher,
+            [lhs, rhs, out],
+            self.rhs_layout(),
+            MatmulOperands::all(1),
+        );
+        // SAFETY: every operand is bound through the launcher at the problem's own extents, and
+        // the kernel indexes no buffer but through its tiles; it holds no shared memory.
+        unsafe {
+            plane_window_runs_kernel::launch_unchecked(
+                client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                lhs,
+                rhs,
+                out,
+                launcher.partitioning_arg(),
+                PlaneWindowMatmulMicrokernel::from_block(
+                    window.microkernel.software_matmul().split_edge(),
+                ),
+                self.1,
+                [window.elements.sum, window.elements.out],
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The plane's units writing their blocks of `out` as the sum over the runs of `lhs`.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    reason = "each element is defined from its operand at launch, which the kernel is compiled for"
+)]
+#[cube(launch_unchecked)]
+fn plane_window_runs_kernel<EA: Float, E: Numeric>(
+    lhs: &TileTensor<'_>,
+    rhs: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+    #[comptime] microkernel: PlaneWindowMatmulMicrokernel,
+    #[comptime] repeat: SummedRuns,
+    #[define(EA, E)] _elements: [ElemType; 2],
+) {
+    let a = lhs.tile(&partitioning);
+    let b = rhs.tile(&partitioning);
+    let c = out.tile_mut(&partitioning);
+    let runs = LhsRuns {
+        first: a.clone(),
+        rest: repeated_runs(&a, repeat),
+    };
+    for plane in &partitioning {
+        microkernel
+            .runtime()
+            .matmul_runs::<EA>(&plane, &runs, &b, &c);
+    }
+}
+
+#[cube]
+fn repeated_runs(a: &Tile, #[comptime] repeat: SummedRuns) -> ComptimeOption<LhsRunPair> {
+    #[comptime]
+    match repeat {
+        SummedRuns::One => ComptimeOption::new_None(),
+        SummedRuns::Three => ComptimeOption::new_Some(shifted_runs(a)),
+    }
+}
+
+#[cube]
+fn shifted_runs(a: &Tile) -> LhsRunPair {
+    let depth = comptime!(a.space().extent(K)).runtime();
+    let (from, one_cell, two_cells) = (0usize, 1i32, 2i32);
+    LhsRunPair {
+        second: a.rebased_along(K, from, one_cell, depth),
+        third: a.rebased_along(K, from, two_cells, depth),
     }
 }
 

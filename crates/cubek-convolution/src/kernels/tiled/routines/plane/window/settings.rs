@@ -7,8 +7,7 @@ use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 /// each form is derived from the problem when a launch is prepared, so a setting suits every form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitBlock {
-    /// The largest block the device's registers hold for the form the problem's input gives it
-    /// ([`BlockForm::largest_block`](super::block::BlockForm::largest_block)).
+    /// The largest block the device's registers hold for the form the problem's input gives it.
     Largest,
     /// One cell.
     OneCell,
@@ -24,7 +23,7 @@ impl core::fmt::Display for UnitBlock {
 }
 
 /// How a unit's block is chosen and how the planes that own the blocks are laid out. The block's
-/// depth is the device's ([`BlockDepth`](super::block::BlockDepth)).
+/// depth is the device's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneWindowConvSettings {
     pub block: UnitBlock,

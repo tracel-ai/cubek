@@ -128,18 +128,14 @@ impl SpatialWindow {
     ///
     /// # Assumptions
     ///
-    /// The stride is at least 1.
+    /// The stride is at least 1, and the padded input and the dilated taps' span fit a `usize`.
+    ///
+    /// # Panics
+    ///
+    /// Where the padded input or the taps' span overflows.
     pub fn output(&self, input: SpatialExtent, kernel: TapCount) -> usize {
-        let end = match self.end {
-            EndPadding::AsBeginning => self.padding,
-            EndPadding::Omitted => 0,
-        };
-        let padded = input.0 + self.padding + end;
-        let span = self.dilation * kernel.0.saturating_sub(1) + 1;
-        match padded.checked_sub(span) {
-            Some(room) => room / self.stride + 1,
-            None => 0,
-        }
+        self.checked_output(input, kernel)
+            .expect("the padded input and the dilated taps' span fit a usize")
     }
 
     /// The input position a forward window reads at output position `out` and tap `tap`,
@@ -205,6 +201,21 @@ impl ConvolutionInputs {
 }
 
 impl SpatialWindow {
+    /// [`output`](Self::output), `None` where the padded input or the taps' span overflows.
+    pub(crate) fn checked_output(&self, input: SpatialExtent, kernel: TapCount) -> Option<usize> {
+        let end = match self.end {
+            EndPadding::AsBeginning => self.padding,
+            EndPadding::Omitted => 0,
+        };
+        let padded = input.0.checked_add(self.padding)?.checked_add(end)?;
+        let span = self.dilation.checked_mul(kernel.0.saturating_sub(1))?;
+        let span = span.checked_add(1)?;
+        Some(match padded.checked_sub(span) {
+            Some(room) => room / self.stride + 1,
+            None => 0,
+        })
+    }
+
     /// This window with its end padding stated one way: omitting none is mirroring none, and
     /// one convolution takes one tune key.
     pub(crate) fn canonical(self) -> Self {

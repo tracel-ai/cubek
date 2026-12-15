@@ -3,10 +3,10 @@ use super::axes;
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{
     B, CO, ChannelAxis, ConvChannelOperands, ConvDecline, ConvGrouping, ConvProblem, ConvRoles,
+    LoneChannelKind,
 };
 use crate::launch::{ConvolutionInputs, SpatialWindow};
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
@@ -17,8 +17,8 @@ use cubek_std::routine::EstimatedProblem;
 
 /// The tensors of one convolution on one client, held by the role they play in the contraction:
 /// the gathered input, the rhs (the weight, or the output gradient) and the output (the
-/// activation, or the weight gradient), and a forward's bias. A grouped convolution's tensors have
-/// their channels split by group.
+/// activation, or the weight gradient), and a forward's bias. A grouped
+/// convolution's tensors have their channels split by group.
 #[derive(Clone)]
 pub struct ConvTensors {
     operation: ConvolutionOperation,
@@ -82,11 +82,18 @@ impl ConvTensors {
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::Forward;
-        let tensors = Self::checked(operation, client, [input, weight], out, window, dtypes)?;
-        match bias {
-            Some(bias) => tensors.with_bias(bias),
-            None => Ok(tensors),
-        }
+        let lone_channel = LoneChannelKind::Contracted;
+        let operands = [input, weight];
+        Self::checked(
+            operation,
+            lone_channel,
+            client,
+            operands,
+            out,
+            window,
+            dtypes,
+        )?
+        .with_any_bias(bias)
     }
 
     /// The weight gradient of `input` and `out_grad` into `weight_grad` over `window`, each
@@ -105,7 +112,15 @@ impl ConvTensors {
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::BackwardWeight;
         let operands = [input, out_grad];
-        Self::checked(operation, client, operands, weight_grad, window, dtypes)
+        Self::checked(
+            operation,
+            LoneChannelKind::Contracted,
+            client,
+            operands,
+            weight_grad,
+            window,
+            dtypes,
+        )
     }
 
     /// The data gradient of `out_grad` and `weights` into `in_grad` over `window`, each element
@@ -127,7 +142,15 @@ impl ConvTensors {
         }
         let operation = ConvolutionOperation::BackwardData;
         let operands = [out_grad, weights];
-        Self::checked(operation, client, operands, in_grad, window, dtypes)
+        Self::checked(
+            operation,
+            LoneChannelKind::Contracted,
+            client,
+            operands,
+            in_grad,
+            window,
+            dtypes,
+        )
     }
 
     /// Whether the output holds no element, so a launch has nothing to compute.
@@ -147,6 +170,35 @@ impl ConvTensors {
 }
 
 impl ConvTensors {
+    /// [`forward`](Self::forward) run depthwise at one channel too.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConvDecline`] reason, whatever the device.
+    pub(crate) fn per_channel_forward(
+        client: &Client,
+        input: InputBinding,
+        weight: InputBinding,
+        bias: Option<InputBinding>,
+        out: TensorBinding,
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        let operation = ConvolutionOperation::Forward;
+        let lone_channel = LoneChannelKind::PerChannel;
+        let operands = [input, weight];
+        Self::checked(
+            operation,
+            lone_channel,
+            client,
+            operands,
+            out,
+            window,
+            dtypes,
+        )?
+        .with_any_bias(bias)
+    }
+
     /// These tensors as the buffers they bind.
     pub(crate) fn into_operands(self) -> ConvOperands {
         self.operands
@@ -169,6 +221,7 @@ impl ConvTensors {
     /// the window states.
     fn checked(
         operation: ConvolutionOperation,
+        lone_channel: LoneChannelKind,
         client: &Client,
         [input, rhs]: [InputBinding; 2],
         out: TensorBinding,
@@ -178,9 +231,7 @@ impl ConvTensors {
         let (InputBinding::Normal(input, _), InputBinding::Normal(rhs, _)) = (input, rhs) else {
             return Err(ConvDecline::Quantized.into());
         };
-        if !matches!(dtypes.acc_global, ElemType::Float(_)) {
-            return Err(ConvDecline::OutputElement.into());
-        }
+        ConvProblem::check_sum_element(&dtypes)?;
         let rank = window.len() + 2;
         if [&input, &rhs, &out]
             .iter()
@@ -194,7 +245,7 @@ impl ConvTensors {
             rhs: &rhs.shape[..],
             out: &out.shape[..],
         };
-        let grouping = channels.grouping(&shapes)?;
+        let grouping = channels.grouping_with(lone_channel, &shapes)?;
         let roles = ConvRoles::of(operation, grouping, window)?;
         let input = axes::split(&roles, MatmulOperand::Lhs, input)?;
         let rhs = axes::split(&roles, MatmulOperand::Rhs, rhs)?;
@@ -234,13 +285,18 @@ impl ConvTensors {
             window: window.iter().map(|window| window.canonical()).collect(),
             dtypes,
         };
-        if let Some(declined) = tensors.problem().window_mismatch() {
-            return Err(declined.into());
-        }
-        if !tensors.is_empty() && tensors.problem().contracts_nothing() {
-            return Err(ConvDecline::ContractionEmpty.into());
-        }
+        tensors
+            .problem()
+            .check_extents(&tensors.operands.out.shape)?;
         Ok(tensors)
+    }
+
+    /// These tensors with `bias`, where there is one.
+    fn with_any_bias(self, bias: Option<InputBinding>) -> Result<Self, Decline> {
+        match bias {
+            Some(bias) => self.with_bias(bias),
+            None => Ok(self),
+        }
     }
 
     /// These tensors with `bias` added to every output channel.

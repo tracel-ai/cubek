@@ -58,6 +58,40 @@ impl ConvGrouping {
     }
 }
 
+/// How a forward of one channel runs: one group of one input and one output channel, whose counts
+/// state an ungrouped contraction as much as a per channel one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoneChannelKind {
+    /// A contraction over the one input channel.
+    #[default]
+    Contracted,
+    /// Depthwise, its channel a dimension of every operand, as the span convolution runs it.
+    PerChannel,
+}
+
+impl LoneChannelKind {
+    /// How a forward runs whose roles are of `grouping` over `group_count` groups.
+    pub fn held_by(grouping: ConvGrouping, group_count: usize) -> Self {
+        match (grouping, group_count) {
+            (ConvGrouping::Depthwise, 1) => Self::PerChannel,
+            _ => Self::Contracted,
+        }
+    }
+
+    /// The grouping of a forward of these counts ([`ConvGrouping::of_counts`]).
+    pub fn grouping_of_counts(
+        self,
+        group_count: usize,
+        in_channel_count: usize,
+        out_channel_count: usize,
+    ) -> ConvGrouping {
+        match (self, group_count, in_channel_count, out_channel_count) {
+            (Self::PerChannel, 1, 1, 1) => ConvGrouping::Depthwise,
+            _ => ConvGrouping::of_counts(group_count, in_channel_count, out_channel_count),
+        }
+    }
+}
+
 /// Where a tensor's channel axis is, the one a split by group cuts in two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelAxis {
@@ -65,6 +99,32 @@ pub enum ChannelAxis {
     First,
     /// An activation's channels.
     Last,
+}
+
+impl ChannelAxis {
+    /// The `shape` and `strides` of a tensor whose channels on this axis are cut into
+    /// `[group_count, channels / group_count]`.
+    ///
+    /// # Assumptions
+    ///
+    /// The tensor has the axis, and the groups divide it.
+    pub fn split(
+        self,
+        shape: &[usize],
+        strides: &[usize],
+        group_count: usize,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let axis = match self {
+            Self::First => 0,
+            Self::Last => shape.len() - 1,
+        };
+        let (extent, stride) = (shape[axis], strides[axis]);
+        let per_group = extent / group_count;
+        let (mut shape, mut strides) = (shape.to_vec(), strides.to_vec());
+        shape.splice(axis..=axis, [group_count, per_group]);
+        strides.splice(axis..=axis, [stride * per_group, stride]);
+        (shape, strides)
+    }
 }
 
 /// Which operand of an operation holds the input channels, which the output channels and which is
@@ -187,6 +247,51 @@ impl ConvChannelOperands {
     ///
     /// On a shape with no dim, against the assumption.
     pub fn grouping(&self, shapes: &MatmulOperands<&[usize]>) -> Result<ConvGrouping, ConvDecline> {
+        let counts = self.counts(shapes);
+        match GroupSplit::of(&counts) {
+            GroupSplit::Empty => Ok(ConvGrouping::Whole),
+            GroupSplit::Indivisible | GroupSplit::FiltersIndivisible => Err(ConvDecline::Groups),
+            GroupSplit::OutputIndivisible => Err(ConvDecline::OutChannels),
+            GroupSplit::Depthwise => Ok(ConvGrouping::Depthwise),
+            GroupSplit::Grouped(groups) => Ok(ConvGrouping::from_group_count(groups)),
+        }
+    }
+
+    /// [`grouping`](Self::grouping) of a forward's `shapes`, a lone channel run as `lone_channel`
+    /// says.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`grouping`](Self::grouping).
+    ///
+    /// # Errors
+    ///
+    /// As [`grouping`](Self::grouping).
+    pub fn grouping_with(
+        &self,
+        lone_channel: LoneChannelKind,
+        shapes: &MatmulOperands<&[usize]>,
+    ) -> Result<ConvGrouping, ConvDecline> {
+        let grouping = self.grouping(shapes)?;
+        let lone = matches!(
+            self.counts(shapes),
+            GroupChannels {
+                input_count: 1,
+                output_count: 1,
+                filter_count: 1,
+                per_group_count: 1,
+            }
+        );
+        Ok(match (lone_channel, lone) {
+            (LoneChannelKind::PerChannel, true) => ConvGrouping::Depthwise,
+            _ => grouping,
+        })
+    }
+}
+
+impl ConvChannelOperands {
+    /// The channel counts `shapes` state.
+    fn counts(&self, shapes: &MatmulOperands<&[usize]>) -> GroupChannels {
         let channels = |operand| {
             shapes
                 .get_ref(operand)
@@ -194,18 +299,11 @@ impl ConvChannelOperands {
                 .copied()
                 .expect("an operand has a channels dim")
         };
-        let counts = GroupChannels {
+        GroupChannels {
             input_count: channels(self.input),
             output_count: channels(self.output),
             filter_count: shapes.get_ref(self.weight)[0],
             per_group_count: channels(self.weight),
-        };
-        match GroupSplit::of(&counts) {
-            GroupSplit::Empty => Ok(ConvGrouping::Whole),
-            GroupSplit::Indivisible | GroupSplit::FiltersIndivisible => Err(ConvDecline::Groups),
-            GroupSplit::OutputIndivisible => Err(ConvDecline::OutChannels),
-            GroupSplit::Depthwise => Ok(ConvGrouping::Depthwise),
-            GroupSplit::Grouped(groups) => Ok(ConvGrouping::from_group_count(groups)),
         }
     }
 }
@@ -291,6 +389,25 @@ mod tests {
             out: &[1, 6, 6, 16][..],
         };
         assert_eq!(forward.grouping(&shapes), Ok(ConvGrouping::Depthwise));
+    }
+
+    #[test]
+    fn a_lone_channel_runs_per_channel_only_where_asked() {
+        let forward = ConvChannelOperands::of(Forward).expect("a served operation");
+        let shapes = MatmulOperands {
+            lhs: &[1, 6, 6, 1][..],
+            rhs: &[1, 3, 3, 1][..],
+            out: &[1, 6, 6, 1][..],
+        };
+        let grouping = |lone_channel| forward.grouping_with(lone_channel, &shapes);
+        assert_eq!(
+            grouping(LoneChannelKind::Contracted),
+            Ok(ConvGrouping::Whole)
+        );
+        assert_eq!(
+            grouping(LoneChannelKind::PerChannel),
+            Ok(ConvGrouping::Depthwise)
+        );
     }
 
     #[test]

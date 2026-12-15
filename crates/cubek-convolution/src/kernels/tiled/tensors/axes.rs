@@ -33,15 +33,7 @@ pub fn split_channels(
         return Ok(tensor);
     };
     refuse_tiled(&tensor)?;
-    let axis = match axis {
-        ChannelAxis::First => 0,
-        ChannelAxis::Last => tensor.shape.len() - 1,
-    };
-    let (extent, stride) = (tensor.shape[axis], tensor.strides[axis]);
-    let per_group = extent / groups;
-    let (mut shape, mut strides) = (tensor.shape.to_vec(), tensor.strides.to_vec());
-    shape.splice(axis..=axis, [groups, per_group]);
-    strides.splice(axis..=axis, [stride * per_group, stride]);
+    let (shape, strides) = axis.split(&tensor.shape, &tensor.strides, groups);
     tensor.shape = Shape::from(shape);
     tensor.strides = Strides::new(&strides);
     Ok(tensor)

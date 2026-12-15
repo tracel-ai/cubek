@@ -52,32 +52,40 @@ impl PlaneWindowConvRoutine {
             width,
         )
     }
-}
 
-impl PlaneWindowConvRoutine {
-    /// How a cube laid out as `planes` takes the tiles of `microkernel`'s blocks, `blocks` along
-    /// the columns to a plane, as `hw` runs them.
-    fn plane_deal(
+    /// The register block `settings` ask for, sized to `problem`'s form and the device's
+    /// registers, and the microkernel `hw` runs it with.
+    ///
+    /// # Errors
+    ///
+    /// Why the device runs no microkernel at that block.
+    pub fn register_block(
         hw: &Hardware,
         problem: &ConvProblem,
-        microkernel: &UnitRegistersMatmulMicrokernel,
-        blocks: usize,
-        planes: MatmulPlaneLayout,
-    ) -> PlaneDeal {
-        let roles = problem.roles();
-        let dimensions = roles.dimensions();
-        let tiles = AcrossCounts {
-            // The resolved rows, which a work item holding its rows whole sets apart from the
-            // settings'.
-            row_count: problem
-                .extent(dimensions.m)
-                .div_ceil(microkernel.block().rows.get()),
-            across_count: problem.across_extent(),
+        settings: &PlaneWindowConvSettings,
+    ) -> Result<
+        (
+            UnitRegistersMatmulRoutineSettings,
+            UnitRegistersMatmulMicrokernel,
+        ),
+        Decline,
+    > {
+        let form = BlockForm::of(&problem.roles());
+        let (rows, columns) = form.size(settings.block, hw, problem.sum);
+        let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
+        let block = UnitRegistersMatmulRoutineSettings {
+            microkernel: UnitRegistersMatmulMicrokernelSettings {
+                rows: along(rows),
+                columns: along(columns),
+                depth: along(BlockDepth::of(hw).size(hw, problem)),
+            },
+            planes: settings.planes,
+            blocks_per_plane: settings.blocks_per_plane,
+            cube_order: settings.cube_order,
         };
-        let columns = microkernel.block().columns.get() * blocks;
-        let launch_tiles =
-            tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
-        PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
+        let microkernel =
+            UnitRegistersMatmulMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
+        Ok((block, microkernel))
     }
 
     /// What the block's accesses require of every operand's width, by the dimension the operand
@@ -85,7 +93,7 @@ impl PlaneWindowConvRoutine {
     /// a vector of them, along neither one element at a time. A rhs running down the contraction is
     /// vectorized together with the input, one along the columns together with the output where
     /// that runs along them too.
-    fn vectorization(
+    pub fn vectorization(
         problem: &ConvProblem,
         microkernel: &UnitRegistersMatmulMicrokernel,
         partitioning: &ConvPartitioning,
@@ -144,6 +152,71 @@ impl PlaneWindowConvRoutine {
             vectorization.require(requirement);
         }
         vectorization
+    }
+
+    /// `partitioning` over `problem` placed with the widths `vectorization` admits, and the grid
+    /// spawning it, each cube holding `cube`. The input is read one value a line where the memory
+    /// leaf refuses the width the binding would serve.
+    ///
+    /// # Errors
+    ///
+    /// As [`ConvPlacement::new`].
+    pub fn place(
+        hw: &Hardware,
+        problem: &ConvProblem,
+        partitioning: &ConvPartitioning,
+        vectorization: Vectorization<MatmulOperand>,
+        cube: CubeResources,
+    ) -> Result<(ConvPlacement, Grid), Decline> {
+        let roles = problem.roles();
+        let placed = |vectorization| {
+            ConvPlacement::new(
+                hw,
+                problem,
+                &roles,
+                partitioning.clone(),
+                vectorization,
+                ConvStaging::Direct,
+                cube,
+            )
+        };
+        let (placement, grid) = placed(vectorization.clone())?;
+        if Self::check_lhs_vector_dimension(problem, placement.widths.lhs).is_ok() {
+            return Ok((placement, grid));
+        }
+        // The leaf serves a one-wide input in every block, so the setting never declines here.
+        let mut narrowed = vectorization;
+        narrowed.require(VectorRequirement::Elementwise {
+            operand: MatmulOperand::Lhs,
+        });
+        placed(narrowed)
+    }
+}
+
+impl PlaneWindowConvRoutine {
+    /// How a cube laid out as `planes` takes the tiles of `microkernel`'s blocks, `blocks` along
+    /// the columns to a plane, as `hw` runs them.
+    fn plane_deal(
+        hw: &Hardware,
+        problem: &ConvProblem,
+        microkernel: &UnitRegistersMatmulMicrokernel,
+        blocks: usize,
+        planes: MatmulPlaneLayout,
+    ) -> PlaneDeal {
+        let roles = problem.roles();
+        let dimensions = roles.dimensions();
+        let tiles = AcrossCounts {
+            // The resolved rows, which a work item holding its rows whole sets apart from the
+            // settings'.
+            row_count: problem
+                .extent(dimensions.m)
+                .div_ceil(microkernel.block().rows.get()),
+            across_count: problem.across_extent(),
+        };
+        let columns = microkernel.block().columns.get() * blocks;
+        let launch_tiles =
+            tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
+        PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
     }
 }
 
@@ -213,20 +286,7 @@ impl Routine for PlaneWindowConvRoutine {
         if roles.grouping.is_depthwise() && problem.bias == ConvBias::PerChannel {
             return Err(ConvDecline::Depthwise.into());
         }
-        let (rows, columns) = BlockForm::of(&roles).size(settings.block, hw, problem.sum);
-        let along = |count: usize| NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
-        let block = UnitRegistersMatmulRoutineSettings {
-            microkernel: UnitRegistersMatmulMicrokernelSettings {
-                rows: along(rows),
-                columns: along(columns),
-                depth: along(BlockDepth::of(hw).size(hw, problem)),
-            },
-            planes: settings.planes,
-            blocks_per_plane: settings.blocks_per_plane,
-            cube_order: settings.cube_order,
-        };
-        let microkernel =
-            UnitRegistersMatmulMicrokernel::best(hw, &problem.work_item(), &block.microkernel)?;
+        let (block, microkernel) = Self::register_block(hw, problem, settings)?;
         let dimensions = roles.dimensions();
         let planes = settings.planes;
         let plane_width = UnitRegistersMatmulRoutine::plane_width(hw, planes.count());
@@ -242,33 +302,13 @@ impl Routine for PlaneWindowConvRoutine {
             plane_width,
             shared_memory: 0,
         };
-        let build = |vectorization| {
-            let (placement, grid) = ConvPlacement::new(
-                hw,
-                problem,
-                &roles,
-                partitioning.clone(),
-                vectorization,
-                ConvStaging::Direct,
-                cube,
-            )?;
-            let blueprint = PlaneWindowConvBlueprint {
-                microkernel,
-                placement,
-                bounded: roles.plane_dimensions().collect(),
-            };
-            Ok((blueprint, grid))
+        let (placement, grid) = Self::place(hw, problem, &partitioning, vectorization, cube)?;
+        let blueprint = PlaneWindowConvBlueprint {
+            microkernel,
+            placement,
+            bounded: roles.plane_dimensions().collect(),
         };
-        let (blueprint, grid) = build(vectorization.clone())?;
-        if Self::check_lhs_vector_dimension(problem, blueprint.placement.widths.lhs).is_ok() {
-            return Ok((blueprint, grid));
-        }
-        // The leaf serves a one-wide input in every block, so the setting never declines here.
-        let mut narrowed = vectorization;
-        narrowed.require(VectorRequirement::Elementwise {
-            operand: MatmulOperand::Lhs,
-        });
-        build(narrowed)
+        Ok((blueprint, grid))
     }
 }
 
