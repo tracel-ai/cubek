@@ -2857,4 +2857,57 @@ mod base {
         assert_eq!(ring(2), (2, false, 24 * 1024));
         assert_eq!(ring(4), (1, true, 48 * 1024));
     }
+
+    /// Packed settings race both strip orders (`m-strips-4` and `n-strips-4`) on the wide prompt
+    /// boxes so large-`M` waves stay cache-resident, with no duplicate settings in either
+    /// `CubeStagedMatmulRoutine::packed_settings` or `HypercubeLastArrivalMatmulRoutine::packed_settings`.
+    #[test]
+    fn packed_settings_list_cube_strips_on_wide_boxes_without_duplicates() {
+        use crate::kernels::{CUBE_STRIPS, HypercubeLastArrivalMatmulRoutine};
+        use cubecl::ir::amd::AmdWmma;
+
+        let problem = nvfp4_weight(4096, 2048, 4096);
+        for hw in [
+            offering(devices::strix_halo()),
+            rocm_rdna(AmdWmma::Rdna4),
+            offering(devices::h100()),
+        ] {
+            let staged = CubeStagedMatmulRoutine::packed_settings(&hw);
+            let unique_staged: std::collections::HashSet<_> = staged.iter().collect();
+            assert_eq!(
+                unique_staged.len(),
+                staged.len(),
+                "CubeStagedMatmulRoutine::packed_settings contains duplicate entries"
+            );
+
+            for (steps, planes) in [((4, 4), (2, 4)), ((4, 2), (2, 4))] {
+                let microkernel = CubeStagedMatmulMicrokernelSettings::in_steps(
+                    steps,
+                    planes,
+                    Pipelining::DOUBLE,
+                )
+                .stage_steps(2);
+                for cube_order in CUBE_STRIPS {
+                    let setting = CubeStagedMatmulRoutineSettings {
+                        microkernel,
+                        cube_order,
+                    };
+                    assert!(
+                        staged.contains(&setting),
+                        "expected strip setting {setting} to be listed"
+                    );
+                    CubeStagedMatmulRoutine::prepare(&hw, &problem, &setting)
+                        .unwrap_or_else(|decline| panic!("{setting} should prepare: {decline:?}"));
+                }
+            }
+
+            let hypercube = HypercubeLastArrivalMatmulRoutine::packed_settings(&hw);
+            let unique_hypercube: std::collections::HashSet<_> = hypercube.iter().collect();
+            assert_eq!(
+                unique_hypercube.len(),
+                hypercube.len(),
+                "HypercubeLastArrivalMatmulRoutine::packed_settings contains duplicate entries"
+            );
+        }
+    }
 }

@@ -254,6 +254,13 @@ impl CubeStagedMatmulRoutine {
             .to_vec()
     }
 
+    /// Wide prompt boxes against a packed input raced in [`CUBE_STRIPS`] beside the grid's order:
+    /// the `128 × 256` and `128 × 128` eight-plane boxes whose waves sweep the entire `M` axis per
+    /// `N` column in row-major order and thrash last-level cache once the activation matrix outgrows
+    /// it.
+    const PACKED_STRIP_BOXES: [((usize, usize), (usize, usize)); 2] =
+        [((4, 4), (2, 4)), ((4, 2), (2, 4))];
+
     /// The settings a product against a packed input races on `hw`: the lead, the boxes several
     /// steps tall the float routine races, one, two and three stages in flight, each at every
     /// count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
@@ -266,8 +273,11 @@ impl CubeStagedMatmulRoutine {
     /// a weight laid block by block in its fill (a device whose planes decode each code repeated
     /// lays it so)
     /// and the decoded widest box beside them
-    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once, all with
-    /// their cubes in the grid's order. Last, on a device whose units load the 8-bit
+    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once with its
+    /// cubes in the grid's order; then the wide prompt boxes
+    /// ([`PACKED_STRIP_BOXES`](Self::PACKED_STRIP_BOXES), two and three stages in flight, plus the
+    /// lead stored boxes) in strips along `M` and `N` ([`CUBE_STRIPS`]) so large-`M` waves stay
+    /// cache-resident. Last, on a device whose units load the 8-bit
     /// values they contract themselves, the boxes that read the lhs where it lies
     /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one and two stages in flight
     /// ([`PACKED_IN_PLACE_PIPELININGS`](Self::PACKED_IN_PLACE_PIPELININGS)), at every count of
@@ -311,6 +321,22 @@ impl CubeStagedMatmulRoutine {
                 staged.push(candidate);
             }
         }
+        let strip_boxed = [Pipelining::DOUBLE, Pipelining::TRIPLE]
+            .into_iter()
+            .flat_map(|pipelining| {
+                Self::PACKED_STRIP_BOXES.map(|(steps, planes)| {
+                    CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
+                })
+            })
+            .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
+        let strip_stored = core::iter::once(Self::STORED[0])
+            .chain(core::iter::once(Self::STORED_WIDEST[0]).filter(|_| decodes));
+        let in_strips = strip_boxed.chain(strip_stored).flat_map(|microkernel| {
+            CUBE_STRIPS.map(|cube_order| CubeStagedMatmulRoutineSettings {
+                microkernel,
+                cube_order,
+            })
+        });
         let [along_m, _] = CUBE_STRIPS;
         let lhs_in_place = Self::PACKED_IN_PLACE_BOXES
             .into_iter()
@@ -328,11 +354,18 @@ impl CubeStagedMatmulRoutine {
                 })
             })
             .filter(|_| hw.contracts_fp8_in_registers());
-        staged
+        let mut listed = Vec::new();
+        for settings in staged
             .into_iter()
             .map(CubeStagedMatmulRoutineSettings::on_grid)
+            .chain(in_strips)
             .chain(lhs_in_place)
-            .collect()
+        {
+            if !listed.contains(&settings) {
+                listed.push(settings);
+            }
+        }
+        listed
     }
 
     /// The settings a block-scaled product read as stored races on `hw` (`block_scaled`), the
