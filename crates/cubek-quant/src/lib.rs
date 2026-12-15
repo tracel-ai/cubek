@@ -29,6 +29,14 @@ pub(crate) mod utils {
     use crate::scheme::{BlockExtent, QuantScheme, QuantStore};
     use cubecl::ir::{ElemType, UIntKind};
 
+    // Native kernels look up one scale per level at the first lane of each vector.
+    pub(crate) fn fits_scale_blocks(scheme: &QuantScheme, width: usize) -> bool {
+        scheme.levels().all(|level| match level.size.extents[0] {
+            BlockExtent::WholeAxis => true,
+            BlockExtent::Values(size) => (size.get() as usize).is_multiple_of(width),
+        })
+    }
+
     pub(crate) fn check_block_size_compat(scheme: &QuantScheme, div: usize) {
         // Validate block size compatibility
         if let BlockExtent::Values(block_size) = crate::scale::inner_level(scheme).size.extents[0] {
