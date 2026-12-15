@@ -324,7 +324,7 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
                     dense_lse.get_f32(&[0, head, query]),
                     packed_lse.get_f32(&[start + query, head]),
                 );
-                if (got - want).abs() > 5e-3 * (1. + want.abs()) {
+                if !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
                     return Some(format!(
                         "{}, {name}: sequence {sequence} query {query} head {head} logsumexp: \
                          {got}, expected {want}",
@@ -334,7 +334,7 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
                 for c in 0..HEAD_DIM {
                     let want = dense.get_f32(&[0, query, head, c]);
                     let got = packed.get_f32(&[start + query, head, c]);
-                    if (got - want).abs() > 5e-3 * (1. + want.abs()) {
+                    if !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
                         return Some(format!(
                             "{}, {name}: sequence {sequence} query {query} head {head} \
                              [{c}]: {got}, expected {want}",

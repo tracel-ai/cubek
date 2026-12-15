@@ -455,17 +455,15 @@ impl AttentionTensors {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         let (batch, heads, queries) = self.problem.caller_dims();
-        let rows = match self.problem.queries {
-            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
-            QueryLayout::Dense { .. } => vec![batch, heads, queries],
-        };
+        let rows = self.query_rows();
         if logsumexp.shape().as_slice() != rows.as_slice()
             || logsumexp.elem() != AttentionRoutineProblem::SUM
         {
             return Err(ATTENTION_LOGSUMEXP_UNWRITTEN);
         }
         AttentionAdmitter::admit_unaliased(&logsumexp)?;
-        // Viewed along the query dimension as the output is: a last dim one wide, then left out.
+        // Viewed along the query dimension as the output is, a last dim one wide that the view then
+        // leaves out.
         let strides = &logsumexp.binding().strides;
         let widened = match &self.queries {
             AdmittedQueries::Dense => logsumexp.viewed(Metadata::new(
@@ -558,14 +556,20 @@ impl AttentionTensors {
     /// The element of every count the kernels read: a length, a page, an end.
     pub(crate) const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
 
+    /// The dims a value a query lies over: `[b, h, q]`, or `[Σ q_b, h]` where the queries lie end
+    /// to end.
+    fn query_rows(&self) -> Vec<usize> {
+        let (batch, heads, queries) = self.problem.caller_dims();
+        match self.problem.queries {
+            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
+            QueryLayout::Dense { .. } => vec![batch, heads, queries],
+        }
+    }
+
     /// Whether `table` holds a row of at least one cell for each query of each head:
     /// `[b, h, q, ·]`, or `[Σ q_b, h, ·]` where the queries lie end to end.
     fn rows_a_query(&self, table: &PlainTensor) -> bool {
-        let (batch, heads, queries) = self.problem.caller_dims();
-        let rows = match self.problem.queries {
-            QueryLayout::EndToEnd { total_count } => vec![total_count, heads],
-            QueryLayout::Dense { .. } => vec![batch, heads, queries],
-        };
+        let rows = self.query_rows();
         table
             .shape()
             .as_slice()

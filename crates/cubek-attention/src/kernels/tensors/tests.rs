@@ -380,7 +380,7 @@ fn packed_queries_take_no_mask() {
 
 /// A logsumexp of queries end to end is `[Σ q_b, h]`: the dense `[b, h, q]` declines.
 #[test]
-fn packed_queries_write_a_logsumexp_a_query() {
+fn packed_queries_write_a_logsumexp_of_rows_end_to_end() {
     let f32 = f32::elem_type_native();
     let ends = || zeros(&[2], u32::elem_type_native());
     let tensors =
@@ -390,6 +390,11 @@ fn packed_queries_write_a_logsumexp_a_query() {
     assert_eq!(
         tensors().with_logsumexp(zeros(&[2, 4, 2], f32)).err(),
         Some(ATTENTION_LOGSUMEXP_UNWRITTEN)
+    );
+    let aliased = zeros(&[2, 4], f32).viewed(Metadata::new([2, 4], [1, 1]));
+    assert_eq!(
+        tensors().with_logsumexp(aliased).err(),
+        Some(ATTENTION_OUTPUT_OVERLAPS)
     );
 }
 
