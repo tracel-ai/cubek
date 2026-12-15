@@ -179,10 +179,18 @@ impl HypercubeLastArrivalMatmulRoutine {
         if !Self::runs_on(hw) {
             return Vec::new();
         }
-        CubeStagedMatmulRoutine::packed_settings(hw)
+        let mut cubes = Vec::new();
+        for cube in CubeStagedMatmulRoutine::packed_settings(hw)
             .into_iter()
             .map(|settings| settings.microkernel)
             .filter(|cube| cube.planes_along_k == NonZeroUsize::MIN)
+        {
+            if !cubes.contains(&cube) {
+                cubes.push(cube);
+            }
+        }
+        cubes
+            .into_iter()
             .flat_map(|cube| {
                 Self::PACKED_CUBES_PER_WORKER.map(|cubes| {
                     HypercubeLastArrivalMatmulRoutineSettings {
