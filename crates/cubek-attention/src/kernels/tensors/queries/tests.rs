@@ -147,6 +147,12 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `got` is further from `want` than a rounding of an `f16` operand explains; a NaN always
+/// is.
+fn differs(got: f32, want: f32) -> bool {
+    got.is_nan() || (got - want).abs() > 5e-3 * (1. + want.abs())
+}
+
 /// What `strategy` writes, its output and its logsumexp `[b, h, q]` or `[Σ q, h]`, or `None` where
 /// it declines on this device, which reports a skip. A broken launch fails.
 fn lead(
@@ -332,7 +338,7 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
                 );
                 // A query that sees no key holds the minimum value, never a NaN or an infinity.
                 let unseen = case.lengths[sequence] == 0 && !(got.is_finite() && got < -1e30);
-                if unseen || !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
+                if unseen || differs(got, want) {
                     return Some(format!(
                         "{}, {name}: sequence {sequence} query {query} head {head} logsumexp: \
                          {got}, expected {want}",
@@ -342,7 +348,7 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
                 for c in 0..HEAD_DIM {
                     let want = dense.get_f32(&[0, query, head, c]);
                     let got = packed.get_f32(&[start + query, head, c]);
-                    if !((got - want).abs() <= 5e-3 * (1. + want.abs())) {
+                    if differs(got, want) {
                         return Some(format!(
                             "{}, {name}: sequence {sequence} query {query} head {head} \
                              [{c}]: {got}, expected {want}",
