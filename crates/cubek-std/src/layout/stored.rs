@@ -446,12 +446,20 @@ impl Operand {
     ///
     /// A grouped dimension is distributed a word of scales a unit per turn
     /// ([`spread_across`](Self::spread_across)), so a group distributes it evenly
-    /// where its width divides the dimension's words of scales. `units` as they are
-    /// where they already do, where no scale groups the dimension, and where its
-    /// blocks are not whole words, which no group distributes.
+    /// where its width divides the dimension's words of scales. An ungrouped one is a run
+    /// each, so a group distributes it evenly where each unit's run is whole reads: a read
+    /// of a whole scale block over a `K` of one block is one unit's. `units` as they are
+    /// where they already do, and where no group does: where its blocks are not whole
+    /// words, or the dimension not whole reads.
     pub fn units_distributing(&self, dimension: Dimension, extent: usize, units: usize) -> usize {
         if self.grouping(dimension, extent).is_none() {
-            return units;
+            let read = self.read(dimension);
+            return (1..=units)
+                .rev()
+                .find(|&group| {
+                    units.is_multiple_of(group) && run_per_unit(extent, group).is_multiple_of(read)
+                })
+                .unwrap_or(units);
         }
         let [(_, blocks), _] = self.dimensions(dimension, extent);
         if !blocks.is_multiple_of(self.scales_per_word()) {
@@ -545,6 +553,11 @@ impl Operand {
     /// do not divide it, every unit then walking the whole of it and computing
     /// the same sum.
     ///
+    /// # Guarantees
+    ///
+    /// A walk below the units ([`Walked::Below`]) steps at least one read, and its reads cover a
+    /// unit's run exactly.
+    ///
     /// # Errors
     ///
     /// Units that do not distribute the scales' words evenly, or that leave a unit a run of an
@@ -558,13 +571,8 @@ impl Operand {
         let (groups, inside) = blocked(dimension);
         let read = self.read(dimension);
         let Some(scale) = self.grouping(dimension, extent) else {
-            let per_unit = match extent.is_multiple_of(units) {
-                true => extent / units,
-                false => extent,
-            };
-            // A unit walks its run a read at a time, so a run of no whole reads walks none of it:
-            // one scale over the whole of a `K` of 32 hands a plane of 32 units a value each,
-            // against a by-block read of 32.
+            let per_unit = run_per_unit(extent, units);
+            // The walk counts whole reads, so a remainder of a read would be left unread.
             if !per_unit.is_multiple_of(read) {
                 return Err(Decline::Unserved {
                     why: "a unit's run of the dimension is not whole reads: the units cut it \
@@ -676,6 +684,15 @@ fn read_off(
         (taken, last) = (taken * count, dimension);
     }
     Some(read)
+}
+
+/// The run of an ungrouped `extent` each of `units` units walks: a share each where they divide
+/// it, and the whole of it each where they do not, every unit then computing the same sum.
+fn run_per_unit(extent: usize, units: usize) -> usize {
+    match extent.is_multiple_of(units) {
+        true => extent / units,
+        false => extent,
+    }
 }
 
 /// The finer of the two dimensions `dimension` is split into ([`blocked`]) a buffer over
@@ -1021,6 +1038,23 @@ mod tests {
     /// NVFP4 read along `k`: eight values a word, sixteen a scale, four `ue4m3` scales a word.
     fn nvfp4() -> Operand {
         Operand::packed(K, 8, K, 16, 4)
+    }
+
+    /// A `K` of one block of 32, read a block at a time: one scale a word, which groups nothing.
+    fn one_block() -> Operand {
+        Operand::packed(K, 32, K, 32, 1)
+    }
+
+    /// A plane of 32 units would each take one value of a `K` of 32, short of the read of 32.
+    #[test]
+    fn a_unit_run_short_of_a_read_is_declined() {
+        assert!(one_block().spread_across(K, 32, 32).is_err());
+    }
+
+    /// The units an ungrouped `K` of one read takes are the one whose run is that read.
+    #[test]
+    fn an_ungrouped_dimension_goes_to_units_whose_runs_are_whole_reads() {
+        assert_eq!(one_block().units_distributing(K, 32, 32), 1);
     }
 
     /// NVFP4 laid out in `tile` as `words` asks.

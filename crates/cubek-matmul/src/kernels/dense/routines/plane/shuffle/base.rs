@@ -934,26 +934,13 @@ mod tests {
         along: Dimension,
         value: QuantValue,
     ) -> MatmulRoutineProblem {
-        packed_scaled(m, n, k, along, value, ScaleDtype::F16)
-    }
-
-    /// `m` rows against a `k × n` rhs of `value` whose words run `along`, under `scales` block
-    /// scales of 32 along the same dimension.
-    fn packed_scaled(
-        m: usize,
-        n: usize,
-        k: usize,
-        along: Dimension,
-        value: QuantValue,
-        scales: ScaleDtype,
-    ) -> MatmulRoutineProblem {
         let (block, store) = match along == K {
             true => (vec![32, 1], QuantStore::PackedU32(1)),
             false => (vec![32], QuantStore::PackedU32(0)),
         };
         let scheme = QuantScheme::default()
             .with_value(value)
-            .with_levels([BlockScale::per_block(block, scales)])
+            .with_levels([BlockScale::per_block(block, ScaleDtype::F16)])
             .with_store(store);
         let packing = Packing {
             operand: Operand::of_scheme(&scheme, along, [K, N]).expect("a packed rhs"),
@@ -1104,19 +1091,17 @@ mod tests {
         }
     }
 
-    /// By-block settings read a packed rhs a scale block of `K` at a time, so an MXFP4 rhs whose `K`
-    /// is one block of 32, which no scale groups, leaves each unit of the plane less than a read:
-    /// they decline it, and prepare once `K` holds two blocks.
+    /// A `K` of one scale block, which no scale groups, gives the plane's units runs of it, and
+    /// a by-block read takes the whole block: the plane walks it with one unit and lays the rest
+    /// along `N`, rather than cutting it finer than a read.
     #[test]
-    fn by_block_declines_a_k_of_one_scale_block() {
-        let hw = devices::rtx_pro_6000();
+    fn by_block_prepares_a_k_of_one_scale_block() {
+        let problem = packed(1, 64, 32, K, QuantValue::E2M1);
         let settings = PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK;
-        let mxfp4 = |k| packed_scaled(1, 64, k, K, QuantValue::E2M1, ScaleDtype::UE8M0);
-        assert!(matches!(
-            PlaneShuffleMatmulRoutine::prepare(&hw, &mxfp4(32), &settings),
-            Err(Decline::Unserved { .. })
-        ));
-        assert!(PlaneShuffleMatmulRoutine::prepare(&hw, &mxfp4(64), &settings).is_ok());
+        assert!(
+            PlaneShuffleMatmulRoutine::prepare(&devices::rtx_pro_6000(), &problem, &settings)
+                .is_ok()
+        );
     }
 
     /// A cube's box, the planes its order groups, holds `n` over the cubes in columns: what the
