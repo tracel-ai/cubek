@@ -54,20 +54,19 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     ));
 }
 
-/// An MXFP4 expert whose `K` is one scale block of 32, as Kimi K3's tiny release's gate and up
-/// projections are, read a block at a time: one unit of a plane walks the block, the rest of the
-/// plane takes columns. The plane once cut the block a value a unit and panicked planning a walk
-/// of no read.
+/// An MXFP4 weight whose `K` is one scale block of 32, read a block at a time: one unit of a
+/// plane walks the block, the rest of the plane takes columns. The plane once cut the block a
+/// value a unit and panicked planning a walk of no read.
 #[test]
 fn a_weight_one_scale_block_deep_answers_read_by_block() {
-    let expert = PackedProduct::of(
+    let weight = PackedProduct::of(
         Stored::Bf16,
         Stored::Packed {
             format: PackedFormat::Mxfp4,
             seed: 7,
         },
     );
-    let products = [expert.clone().m(1).n(64).k(32), expert.m(3).n(64).k(32)];
+    let products = [weight.clone().m(1).n(64).k(32), weight.m(3).n(64).k(32)];
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     plane.check_some(plane.at(
         [PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK],
