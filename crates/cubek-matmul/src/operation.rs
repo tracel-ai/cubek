@@ -54,6 +54,13 @@ impl Matmul {
         }
     }
 
+    /// Whether a last-arrival matmul routine can run on `hw` at all (device memory scope and a
+    /// known worker count), answered in O(1) without preparing every routine setting.
+    #[cfg(feature = "tiled")]
+    pub fn supports_workspace(hw: &Hardware) -> bool {
+        crate::kernels::HypercubeLastArrivalMatmulRoutine::runs_on(hw)
+    }
+
     /// Bounds the scratch buffer byte sizes required across every last-arrival setting that admits
     /// `key` on `hw`, or `None` if no last-arrival setting serves `key` on `hw`.
     #[cfg(feature = "tiled")]

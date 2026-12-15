@@ -120,6 +120,14 @@ impl HypercubeLastArrivalMatmulRoutine {
         why: "the last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 
+    /// Whether its cubes can meet on `hw`: one cube's stores reach another within a launch, and
+    /// the device says it has at least one worker, the count its grid is sized by. Where not,
+    /// every setting declines, so none is listed.
+    pub fn runs_on(hw: &Hardware) -> bool {
+        hw.properties.features.device_memory_scope
+            && hw.workers().is_some_and(|workers| workers > 0)
+    }
+
     /// Workspace bytes required by `settings` on `hw` for `problem`, or `None` if `settings` does
     /// not admit `problem` (even with an unbounded workspace).
     pub fn workspace_bytes(
@@ -249,14 +257,6 @@ impl HypercubeLastArrivalMatmulRoutine {
 
     /// Cubes a worker the low-M block-scaled split-K settings race.
     const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
-
-    /// Whether its cubes can meet on `hw`: one cube's stores reach another within a launch, and
-    /// the device says it has at least one worker, the count its grid is sized by. Where not,
-    /// every setting declines, so none is listed.
-    fn runs_on(hw: &Hardware) -> bool {
-        hw.properties.features.device_memory_scope
-            && hw.workers().is_some_and(|workers| workers > 0)
-    }
 
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.

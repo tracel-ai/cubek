@@ -1,8 +1,15 @@
 //! Caller-owned scratch workspace and lossy reading descriptors for dense matmul launches.
 
+use crate::kernels::{
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings,
+};
 use cubecl::client::Client;
 use cubecl::server::Handle;
+use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
+
+/// Minimum byte length allocated for a workspace handle so no runtime receives a zero-byte buffer.
+const MIN_WORKSPACE_BYTES: u64 = size_of::<u32>() as u64;
 
 /// Caller-explicit control over lossy input rounding during matmul contraction.
 ///
@@ -103,13 +110,37 @@ impl MatmulWorkspace {
     ///
     /// If `bytes.partials_bytes` or `bytes.arrivals_bytes` exceeds `usize::MAX`.
     pub fn allocate(client: &Client, bytes: MatmulWorkspaceBytes) -> Self {
-        let partials_len = usize::try_from(bytes.partials_bytes.max(4))
+        let partials_len = usize::try_from(bytes.partials_bytes.max(MIN_WORKSPACE_BYTES))
             .expect("workspace partials bytes fit in usize");
-        let arrivals_len = usize::try_from(bytes.arrivals_bytes.max(4))
+        let arrivals_len = usize::try_from(bytes.arrivals_bytes.max(MIN_WORKSPACE_BYTES))
             .expect("workspace arrivals bytes fit in usize");
         let partials = client.empty(partials_len);
         let arrivals = client.empty(arrivals_len);
         Self { partials, arrivals }
+    }
+
+    /// Allocates a [`MatmulWorkspace`] on `client` for `problem` only when `settings` is a
+    /// workspace-backed routine that admits `problem` on `hw`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `hw` describes `client`'s device.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `None` in O(1) without allocating GPU memory when `settings` does not use a
+    ///   workspace.
+    /// - Returns `Some(workspace)` sized for `settings` when `settings` is a last-arrival routine
+    ///   that admits `problem` on `hw`, with zeroed `arrivals`.
+    pub fn allocate_for_setting(
+        client: &Client,
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        settings: MatmulRoutineSettings,
+    ) -> Option<Self> {
+        let last_arrival = settings.last_arrival()?;
+        let bytes = HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &last_arrival)?;
+        Some(Self::allocate(client, bytes))
     }
 
     /// Capacity facts read by routine preparation.
