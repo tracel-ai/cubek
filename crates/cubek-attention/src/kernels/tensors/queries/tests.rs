@@ -12,7 +12,7 @@ use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
-use cubek_test_utils::{HostData, TestOutcome, ValidationResult};
+use cubek_test_utils::{HostData, HostDataType, TestOutcome, ValidationResult};
 
 const HEAD_COUNT: usize = 4;
 const KV_HEAD_COUNT: usize = 2;
@@ -52,11 +52,17 @@ const DISTANCE_EXTENT: usize = 9;
 /// The longest spans several boxes of queries, so the shorter sequences' later boxes lie past
 /// their runs; a sequence with no queries holds an empty run; one sequence is a run alone;
 /// mostly empty sequences stress the compacted packed-queries grid.
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     BASE,
     Case {
         name: "a sequence with no queries",
         queries: &[5, 0, 40],
+        ..BASE
+    },
+    Case {
+        name: "a sequence whose queries see no key",
+        queries: &[5, 3, 40],
+        lengths: &[12, 0, 48],
         ..BASE
     },
     Case {
@@ -141,8 +147,14 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         .collect()
 }
 
-/// What `strategy` writes, or `None` where it declines on this device, which reports a skip. A
-/// broken launch fails.
+/// Whether `got` is further from `want` than a rounding of an `f16` operand explains; a NaN always
+/// is.
+fn differs(got: f32, want: f32) -> bool {
+    got.is_nan() || (got - want).abs() > 5e-3 * (1. + want.abs())
+}
+
+/// What `strategy` writes, its output and its logsumexp `[b, h, q]` or `[Σ q, h]`, or `None` where
+/// it declines on this device, which reports a skip. A broken launch fails.
 fn lead(
     strategy: AttentionStrategy,
     client: &Client,
@@ -150,16 +162,28 @@ fn lead(
     kv: KvSource,
     scoring: AttentionScoring,
     distance_bias: Option<PlainTensor>,
-) -> Option<HostData> {
-    let attach = |tensors: AttentionTensors| match distance_bias {
-        Some(table) => tensors
-            .with_distance_bias(table)
-            .expect("the table is a row of distances a query"),
-        None => tensors,
+) -> Option<(HostData, HostData)> {
+    // The query's shape without its head dim: `[b, h, q]` or `[Σ q, h]`.
+    let (AttentionQueries::Dense { query, .. } | AttentionQueries::Packed { query, .. }) = &queries;
+    let lse_shape = query.shape().as_slice()[..query.shape().rank() - 1].to_vec();
+    let (lse_handle, lse) =
+        PlainTensor::empty_contiguous(client, lse_shape.into(), f32::elem_type_native());
+    let attach = |tensors: AttentionTensors| {
+        let tensors = tensors
+            .with_logsumexp(lse)
+            .expect("a float cache's attention writes its logsumexp");
+        match distance_bias {
+            Some(table) => tensors
+                .with_distance_bias(table)
+                .expect("the table is a row of distances a query"),
+            None => tensors,
+        }
     };
-    written_with(client, strategy, queries, kv, scoring, attach)
+    let out = written_with(client, strategy, queries, kv, scoring, attach)
         .inspect_err(|decline| TestOutcome::refused(&strategy, decline).enforce())
-        .ok()
+        .ok()?;
+    let lse = HostData::from_tensor_handle(client, lse_handle, HostDataType::F32);
+    Some((out, lse))
 }
 
 /// Where `launch` writes another value for `case`'s packed queries than for a launch per
@@ -274,7 +298,7 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
         }
         holding(&[total, HEAD_COUNT, extent], f32, cells)
     });
-    let packed = lead(
+    let (packed, packed_lse) = lead(
         strategy,
         &client,
         packed,
@@ -304,14 +328,27 @@ fn check(case: &Case, name: &str, strategy: AttentionStrategy) -> Option<String>
         };
         let kv = cache(&own_keys(&keys), &own_keys(&cached_values), 1);
         let table = own_table(start, count);
-        let dense = lead(strategy, &client, dense, kv, scoring, table)
+        let (dense, dense_lse) = lead(strategy, &client, dense, kv, scoring, table)
             .expect("what reads packed queries reads dense ones");
         for query in 0..count {
             for head in 0..HEAD_COUNT {
+                let (want, got) = (
+                    dense_lse.get_f32(&[0, head, query]),
+                    packed_lse.get_f32(&[start + query, head]),
+                );
+                // A query that sees no key holds the minimum value, never a NaN or an infinity.
+                let unseen = case.lengths[sequence] == 0 && !(got.is_finite() && got < -1e30);
+                if unseen || differs(got, want) {
+                    return Some(format!(
+                        "{}, {name}: sequence {sequence} query {query} head {head} logsumexp: \
+                         {got}, expected {want}",
+                        case.name
+                    ));
+                }
                 for c in 0..HEAD_DIM {
                     let want = dense.get_f32(&[0, query, head, c]);
                     let got = packed.get_f32(&[start + query, head, c]);
-                    if (got - want).abs() > 5e-3 * (1. + want.abs()) {
+                    if differs(got, want) {
                         return Some(format!(
                             "{}, {name}: sequence {sequence} query {query} head {head} \
                              [{c}]: {got}, expected {want}",
@@ -404,12 +441,21 @@ fn many_packed_sequences_match_a_batch() {
             let strategy = AttentionStrategy::Specific(kernel);
             lead(strategy, &client, queries, cache(), scoring, None)
         };
-        let Some(packed) = launch(packed()) else {
+        let Some((packed, packed_lse)) = launch(packed()) else {
             continue;
         };
-        let batch = launch(batch()).expect("what reads packed queries reads dense ones");
+        let (batch, batch_lse) =
+            launch(batch()).expect("what reads packed queries reads dense ones");
         for sequence in 0..SEQUENCE_COUNT {
             for head in 0..HEAD_COUNT {
+                let (want, got) = (
+                    batch_lse.get_f32(&[sequence, head, 0]),
+                    packed_lse.get_f32(&[sequence, head]),
+                );
+                assert!(
+                    (got - want).abs() <= 5e-3 * (1. + want.abs()),
+                    "{name}: sequence {sequence} head {head} logsumexp: {got}, expected {want}"
+                );
                 for c in 0..HEAD_DIM {
                     let want = batch.get_f32(&[sequence, 0, head, c]);
                     let got = packed.get_f32(&[sequence, head, c]);
