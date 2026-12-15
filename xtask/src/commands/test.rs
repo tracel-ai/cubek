@@ -30,6 +30,7 @@ pub(crate) fn handle_command(
                 "cubek-random",
                 "cubek-reduce",
                 "cubek-rms-norm",
+                "cubek-sort",
                 "cubek-std",
                 "cubek-swiglu",
                 "cubek-test-utils",
@@ -49,6 +50,17 @@ pub(crate) fn handle_command(
             None,
             None,
             &format!("Test cubek-microkernel's random family, backend {backend:?}"),
+        )?;
+
+        // The sort family's order tests live with its microkernels, which cubek-sort's tests do
+        // not run, behind a feature off by default: its unit tests alone, the family alone.
+        let sort = format!("std,sort,{backend}");
+        build_helpers::custom_crates_tests(
+            vec!["cubek-microkernel"],
+            vec!["--lib", "--no-default-features", "--features", &sort],
+            None,
+            None,
+            &format!("Test cubek-microkernel's sort family, backend {backend:?}"),
         )?;
 
         // The seam: cubek-matmul must build and pass with either architecture alone, or the

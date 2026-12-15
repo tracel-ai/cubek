@@ -7,6 +7,9 @@ pub use cubek_random as random;
 #[cfg(feature = "reduce")]
 pub use cubek_reduce as reduce;
 
+#[cfg(feature = "sort")]
+pub use cubek_sort as sort;
+
 #[cfg(feature = "rms-norm")]
 pub use cubek_rms_norm as rms_norm;
 

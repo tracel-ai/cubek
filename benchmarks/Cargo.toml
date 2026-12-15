@@ -54,6 +54,7 @@ cubek-matmul = { workspace = true, default-features = true, features = ["benchma
 cubek-pool = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-random = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-reduce = { workspace = true, default-features = true, features = ["benchmarks"] }
+cubek-sort = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-std = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-test-utils = { workspace = true, default-features = true }
 
@@ -127,3 +128,7 @@ name = "quantized_matmul"
 [[bench]]
 harness = false
 name = "random"
+
+[[bench]]
+harness = false
+name = "sort"

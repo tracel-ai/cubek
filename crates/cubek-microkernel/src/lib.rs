@@ -45,6 +45,7 @@
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
 //! - `pool`: `CubeMaxPoolMicrokernel`.
 //! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
+//! - `sort`: `sorts_before`, `SortWorkItem`, and `UnitSortMicrokernel`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
@@ -69,6 +70,8 @@ pub mod reduce;
 pub mod rms_norm;
 #[cfg(feature = "row-store")]
 pub mod row_store;
+#[cfg(feature = "sort")]
+pub mod sort;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]

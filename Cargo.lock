@@ -349,6 +349,7 @@ dependencies = [
  "cubek-pool",
  "cubek-random",
  "cubek-reduce",
+ "cubek-sort",
  "cubek-std",
  "cubek-test-utils",
  "half",
@@ -1397,6 +1398,7 @@ dependencies = [
  "cubek-random",
  "cubek-reduce",
  "cubek-rms-norm",
+ "cubek-sort",
  "cubek-std",
  "cubek-swiglu",
 ]
@@ -1568,6 +1570,17 @@ dependencies = [
  "cubek-test-utils",
  "half",
  "serde",
+]
+
+[[package]]
+name = "cubek-sort"
+version = "0.4.0-pre.3"
+dependencies = [
+ "cubecl",
+ "cubek-microkernel",
+ "cubek-std",
+ "cubek-test-utils",
+ "half",
 ]
 
 [[package]]

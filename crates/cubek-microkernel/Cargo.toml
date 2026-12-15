@@ -21,6 +21,7 @@ matmul = []
 attention = ["matmul", "split-keys-merge"]
 attention-backward = ["attention"]
 random = []
+sort = []
 # How the cubes of a split-keys attention merge their partial rows.
 split-keys-merge = []
 reduce = []
