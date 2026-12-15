@@ -72,6 +72,8 @@ pub enum ConvDecline {
     NothingAcross,
     /// A setting whose stages are not cut into tiles of the instruction.
     StageNotInTiles,
+    /// A routine that sums in the output's own element, asked for a sum wider than the output.
+    SumWiderThanOutput,
 }
 
 impl ConvDecline {
@@ -145,6 +147,9 @@ impl ConvDecline {
             }
             Self::StageNotInTiles => {
                 "the tiled convolution's stages lie in tiles of the instruction"
+            }
+            Self::SumWiderThanOutput => {
+                "the plane window sums in the output's element, which is narrower than the sum the problem asks for"
             }
         }
     }
