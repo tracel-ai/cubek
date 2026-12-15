@@ -1,6 +1,6 @@
-use crate::kernels::{RowOperands, ScoreTables};
+use crate::kernels::ScoreTables;
 use cubecl::ir::ElemType;
-use cubecl::tile::{Partitioning, TileTensor};
+use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S};
@@ -43,10 +43,8 @@ pub fn unit_attention_kernel<EA: Float>(
     let value = value.tile(&partitioning);
 
     let o = out.tile_mut(&partitioning);
-    let rows = RowOperands {
-        logsumexp: logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning)),
-        sinks: sinks.map(|sinks| sinks.tile(&partitioning)),
-    };
+    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     for unit in &partitioning {
         let visible = tables.visible_keys(
@@ -62,13 +60,11 @@ pub fn unit_attention_kernel<EA: Float>(
         let bias = visible.bias::<EA>(&partitioning);
         let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
 
-        let window = rows.at(&unit);
-
         microkernel.runtime().attention::<EA>(
             &unit,
             &o.at(&unit),
-            &window.logsumexp,
-            &window.sinks,
+            &lse.clone().map(|lse| lse.at(&unit)),
+            &sinks.clone().map(|sinks| sinks.at(&unit)),
             &q.at(&unit),
             &k.at(&unit),
             &v.at(&unit),

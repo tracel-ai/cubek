@@ -1,5 +1,5 @@
-use crate::kernels::{RowOperands, ScoreTables};
-use cubecl::tile::{Partitioning, StageStorage, TileTensor};
+use crate::kernels::ScoreTables;
+use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
@@ -57,10 +57,8 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
     let value = value.tile(&partitioning);
 
     let o = out.tile_mut(&partitioning);
-    let rows = RowOperands {
-        logsumexp: logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning)),
-        sinks: sinks.map(|sinks| sinks.tile(&partitioning)),
-    };
+    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let sinks: ComptimeOption<Tile> = sinks.map(|sinks| sinks.tile(&partitioning));
 
     let keys_per_step = microkernel.cube().seq_kv();
 
@@ -107,14 +105,12 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             .key_steps(&cube, microkernel.cube().seq_q(), keys_per_step)
             .slice(from, steps);
 
-        let window = rows.at(&cube);
-
         microkernel.runtime().attention_shared::<EA, EV, E>(
             &cube,
             taken,
             &o.at(&cube),
-            &window.logsumexp,
-            &window.sinks,
+            &lse.clone().map(|lse| lse.at(&cube)),
+            &sinks.clone().map(|sinks| sinks.at(&cube)),
             &q.at(&cube),
             &k.at(&cube),
             &v.at(&cube),
