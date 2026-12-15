@@ -8,12 +8,11 @@ use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::space::UnitCube;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
+use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
 
 /// What the block-pages routine declines of a table whose entries a `u32` does not count.
@@ -53,7 +52,7 @@ impl EstimatedProblem for UnitBlockPagesAttentionProblem {
 /// The block-pages routine's knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitBlockPagesAttentionRoutineSettings {
-    /// Units a cube holds.
+    /// Units a cube targets, capped at what the device spawns.
     pub units: NonZeroUsize,
 }
 
@@ -114,19 +113,11 @@ impl Routine for UnitBlockPagesAttentionRoutine {
         {
             return Err(BLOCK_PAGES_UNCOUNTED);
         }
-        let plane_width = hw.dispatch_plane_size();
-        let cube = UnitCube {
-            plane_unit_count: plane_width as usize,
-            plane_count: settings.units.get().div_ceil(plane_width as usize),
-        };
+        let (cube, resources) = super::super::cube::capped_unit_cube(hw, settings.units);
         let levels = Levels::leaf(&[(LISTED, 1)])
             .launch_units(&[LISTED], cube)
             .build();
         let partitioning = Partitioning::new(Space::new(&[(LISTED, entries)]), levels);
-        let resources = CubeResources {
-            plane_width,
-            shared_memory: 0,
-        };
         let cubes = partitioning.cube_count_for(&hw.properties.hardware);
         let grid = Grid::with_cube_count(hw, &partitioning, resources, cubes)?;
         Ok((UnitBlockPagesAttentionBlueprint { partitioning }, grid))
@@ -216,6 +207,23 @@ mod tests {
         let settings = UnitBlockPagesAttentionRoutineSettings::DEFAULT;
 
         assert!(UnitBlockPagesAttentionRoutine::prepare(&hw, &problem, &settings).is_ok());
+    }
+
+    /// A device whose cubes hold fewer units than the setting targets caps the cube instead of
+    /// declining.
+    #[test]
+    fn prepares_on_a_small_cube_device() {
+        let hw = devices::cpu_12();
+        let problem = UnitBlockPagesAttentionProblem {
+            sequences_count: 3,
+            listed_count: 5,
+            blocks_per_page_count: 4,
+        };
+        let settings = UnitBlockPagesAttentionRoutineSettings::DEFAULT;
+        let (_, grid) = UnitBlockPagesAttentionRoutine::prepare(&hw, &problem, &settings)
+            .expect("the cube should cap to the device");
+
+        assert_eq!(grid.launch.cube_dim.num_elems(), 12);
     }
 
     /// A table listing no block declines.

@@ -13,6 +13,7 @@ mod region;
 mod region_prepared;
 mod settings;
 mod sink;
+mod workspace_sizer;
 
 pub use candidate::*;
 pub use dense::*;

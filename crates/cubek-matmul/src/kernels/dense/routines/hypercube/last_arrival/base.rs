@@ -120,6 +120,14 @@ impl HypercubeLastArrivalMatmulRoutine {
         why: "the last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 
+    /// Whether its cubes can meet on `hw`: one cube's stores reach another within a launch, and
+    /// the device says it has at least one worker, the count its grid is sized by. Where not,
+    /// every setting declines, so none is listed.
+    pub fn runs_on(hw: &Hardware) -> bool {
+        hw.properties.features.device_memory_scope
+            && hw.workers().is_some_and(|workers| workers > 0)
+    }
+
     /// Workspace bytes required by `settings` on `hw` for `problem`, or `None` if `settings` does
     /// not admit `problem` (even with an unbounded workspace).
     pub fn workspace_bytes(
@@ -249,14 +257,6 @@ impl HypercubeLastArrivalMatmulRoutine {
 
     /// Cubes a worker the low-M block-scaled split-K settings race.
     const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
-
-    /// Whether its cubes can meet on `hw`: one cube's stores reach another within a launch, and
-    /// the device says it has at least one worker, the count its grid is sized by. Where not,
-    /// every setting declines, so none is listed.
-    fn runs_on(hw: &Hardware) -> bool {
-        hw.properties.features.device_memory_scope
-            && hw.workers().is_some_and(|workers| workers > 0)
-    }
 
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.
@@ -619,6 +619,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
     ) {
         let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
         let merge = extras.merge;
+        let arrivals = merge.arrivals.into_zeroed_arg(tensors.client());
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.
         let elements = blueprint
@@ -643,7 +644,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
                 rhs,
                 O::arg(binding.out),
                 merge.slots.arg(),
-                merge.arrivals,
+                arrivals,
                 binding.launcher.partitioning_arg(),
                 blueprint.shared_memory.walk,
                 blueprint.shared_memory.storage,

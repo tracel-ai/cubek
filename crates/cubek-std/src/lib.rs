@@ -1,6 +1,7 @@
 //! Shared kernel foundations: hardware properties ([`Hardware`]), routine and microkernel
 //! traits ([`routine`], [`microkernel`]), storage layouts ([`layout`]), launch plans ([`plan`]),
-//! and autotune key primitives ([`tune_key::KeyedExtent`], [`tune_key::LineAlignment`]).
+//! retained arrival counters ([`launch::ArrivalCounters`]), and autotune key primitives
+//! ([`tune_key::KeyedExtent`], [`tune_key::LineAlignment`]).
 
 pub mod config;
 pub mod cube_count;

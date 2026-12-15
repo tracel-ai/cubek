@@ -32,6 +32,15 @@ impl MatmulRoutineSettings {
         Self::CubeStaged(CubeStagedMatmulRoutineSettings::DEFAULT),
         Self::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT),
     ];
+
+    /// Returns the last-arrival settings when this configuration uses a
+    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
+    pub const fn last_arrival(&self) -> Option<HypercubeLastArrivalMatmulRoutineSettings> {
+        match self {
+            Self::HypercubeLastArrival(settings) => Some(*settings),
+            _ => None,
+        }
+    }
 }
 
 impl core::fmt::Display for MatmulRoutineSettings {
