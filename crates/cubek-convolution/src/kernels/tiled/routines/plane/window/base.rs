@@ -610,14 +610,19 @@ mod tests {
     }
 
     /// A device whose plane width is a range lists no cube staged setting, and the plane window
-    /// routine still serves it.
+    /// routine still serves it. The problem is `f32`, since an `f16` one sums wider than its output
+    /// and is declined.
     #[test]
     fn the_plane_window_routine_serves_a_ranged_plane_width() {
         let mut hw = nvidia();
         let device = devices::topology(&mut hw);
         (device.plane_size_min, device.plane_size_max) = (32, 64);
+        let problem = Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        };
         assert!(
-            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&dense())).is_ok()
+            PlaneWindowConvRoutine::prepare_first_served(&hw, &ConvProblem::from(&problem)).is_ok()
         );
     }
 
