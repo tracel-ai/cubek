@@ -1,6 +1,6 @@
 use crate::kernels::tiled::{
     ConvRoutine, ConvRoutineKind, ConvTensors, CubeStagedConvRoutine,
-    routines::PlaneWindowConvRoutine,
+    routines::{DenseRows, PlaneWindowConvRoutine},
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
@@ -38,7 +38,7 @@ impl ConvLauncher {
                 CubeStagedConvRoutine::launch_first_served(hw, tensors)
             }
             ConvRoutineKind::PlaneWindow => {
-                PlaneWindowConvRoutine::launch_first_served(hw, tensors)
+                PlaneWindowConvRoutine::<DenseRows>::launch_first_served(hw, tensors)
             }
         }
     }
