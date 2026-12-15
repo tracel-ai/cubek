@@ -1,6 +1,6 @@
 use super::block::{BlockDepth, BlockForm};
 use super::blueprint::PlaneWindowConvBlueprint;
-use super::deal::{AcrossCounts, PlaneDeal};
+use super::deal::PlaneDeal;
 use super::kernel::plane_window_conv_kernel;
 use super::settings::{PlaneWindowConvSettings, UnitBlock};
 use crate::kernels::tiled::{
@@ -13,7 +13,6 @@ use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::stage::Pipelining;
 use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
-use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
@@ -55,31 +54,6 @@ impl PlaneWindowConvRoutine {
 }
 
 impl PlaneWindowConvRoutine {
-    /// How a cube laid out as `planes` takes the tiles of `microkernel`'s blocks, `blocks` along
-    /// the columns to a plane, as `hw` runs them.
-    fn plane_deal(
-        hw: &Hardware,
-        problem: &ConvProblem,
-        microkernel: &UnitRegistersMatmulMicrokernel,
-        blocks: usize,
-        planes: MatmulPlaneLayout,
-    ) -> PlaneDeal {
-        let roles = problem.roles();
-        let dimensions = roles.dimensions();
-        let tiles = AcrossCounts {
-            // The resolved rows, which a work item holding its rows whole sets apart from the
-            // settings'.
-            row_count: problem
-                .extent(dimensions.m)
-                .div_ceil(microkernel.block().rows.get()),
-            across_count: problem.across_extent(),
-        };
-        let columns = microkernel.block().columns.get() * blocks;
-        let launch_tiles =
-            tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
-        PlaneDeal::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
-    }
-
     /// What the block's accesses require of every operand's width, by the dimension the operand
     /// runs along: down the contraction a vector of the block's depth, down the rows or the columns
     /// a vector of them, along neither one element at a time. A rhs running down the contraction is
@@ -231,7 +205,7 @@ impl Routine for PlaneWindowConvRoutine {
         let planes = settings.planes;
         let plane_width = UnitRegistersMatmulRoutine::plane_width(hw, planes.count());
         let blocks = block.fitted_blocks_per_plane(problem.extent(dimensions.n), plane_width);
-        let order = Self::plane_deal(hw, problem, &microkernel, blocks, planes).order(
+        let order = PlaneDeal::for_blocks(hw, problem, &microkernel, blocks, planes).order(
             &roles,
             planes.along_n.get(),
             settings.cube_order,
@@ -320,6 +294,7 @@ impl ConvRoutine for PlaneWindowConvRoutine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::deal::AcrossCounts;
     use super::*;
     use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, problems};

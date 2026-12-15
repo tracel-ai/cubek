@@ -1,8 +1,9 @@
-use crate::kernels::tiled::ConvRoles;
+use crate::kernels::tiled::{ConvProblem, ConvRoles};
 use cubecl::tile::Dimension;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
-use cubek_std::UnitDispatch;
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
+use cubek_std::{Hardware, UnitDispatch};
 
 /// A count along the rows and a count along the across dimension: of planes a cube holds, or of
 /// tiles they cover.
@@ -100,6 +101,33 @@ impl PlaneDeal {
             }
             Self::InTurns { units } => PlaneOrder::new(&[], CubeOrder::RowMajor).cubes_of(units),
         }
+    }
+}
+
+impl PlaneDeal {
+    /// How a cube laid out as `planes` takes the tiles of `microkernel`'s blocks, `blocks` along
+    /// the columns to a plane, as `hw` runs them.
+    pub fn for_blocks(
+        hw: &Hardware,
+        problem: &ConvProblem,
+        microkernel: &UnitRegistersMatmulMicrokernel,
+        blocks: usize,
+        planes: MatmulPlaneLayout,
+    ) -> Self {
+        let roles = problem.roles();
+        let dimensions = roles.dimensions();
+        let tiles = AcrossCounts {
+            // The resolved rows, which a work item holding its rows whole sets apart from the
+            // settings'.
+            row_count: problem
+                .extent(dimensions.m)
+                .div_ceil(microkernel.block().rows.get()),
+            across_count: problem.across_extent(),
+        };
+        let columns = microkernel.block().columns.get() * blocks;
+        let launch_tiles =
+            tiles.count() * problem.extent(dimensions.n).div_ceil(columns) * problem.outer_extent();
+        Self::of(hw.unit_dispatch(), tiles, launch_tiles, planes)
     }
 }
 
