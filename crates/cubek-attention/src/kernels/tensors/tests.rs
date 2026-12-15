@@ -328,19 +328,10 @@ fn a_distance_bias_over_queries_seeing_every_key_declines() {
 /// A listed key's position is its slot in the list, which no distance is counted from.
 #[test]
 fn a_distance_bias_over_listed_keys_declines() {
-    let f32 = f32::elem_type_native();
-    let kv = KvSource::new(AttentionCache::Float {
-        key: zeros(&VALUE, f32),
-        value: zeros(&VALUE, f32),
-        scales: CacheScales::default(),
-        blocks: Some(KeyBlocks {
-            table: zeros(&[1, 1], u32::elem_type_native()),
-            position_count: NonZeroUsize::MIN,
-        }),
-    });
-    let tensors =
-        attend_over(kv, AttentionVisibility::Attended).expect("listed keys, attended whole");
-    let table = zeros(&[1, 4, 3, 5], f32);
+    let tensors = attend(&QUERY, &VALUE, one_length())
+        .expect("an attention")
+        .with_keys_listed();
+    let table = zeros(&[1, 4, 3, 5], f32::elem_type_native());
 
     let declined = tensors.with_distance_bias(table).err();
 

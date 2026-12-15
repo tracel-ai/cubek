@@ -532,6 +532,16 @@ impl AttentionTensors {
     }
 }
 
+#[cfg(test)]
+impl AttentionTensors {
+    /// These tensors with their keys read through an index list, which composing the lists needs a
+    /// launch of 256 units to admit, more than some devices spawn.
+    pub(super) fn with_keys_listed(mut self) -> Self {
+        self.keys = AdmittedKeys::Listed;
+        self
+    }
+}
+
 impl AttentionTensors {
     /// The element of every count the kernels read: a length, a page, an end.
     pub(crate) const COUNTER: ElemType = ElemType::UInt(UIntKind::U32);
