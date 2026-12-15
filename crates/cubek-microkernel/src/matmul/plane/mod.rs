@@ -12,4 +12,4 @@ pub use shuffle::{
     PlaneShuffleBlocks, PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernel,
     PlaneShuffleMatmulMicrokernelSettings,
 };
-pub use window::PlaneWindowMatmulMicrokernel;
+pub use window::{LhsRunPair, LhsRuns, PlaneWindowMatmulMicrokernel};

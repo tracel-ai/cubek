@@ -72,6 +72,27 @@ pub enum ConvDecline {
     NothingAcross,
     /// A setting whose stages are not cut into tiles of the instruction.
     StageNotInTiles,
+    /// A span convolution whose weight is not one filter of one input channel for each channel.
+    SpanChannels,
+    /// A span convolution over an input of more than one batch of packed rows.
+    SpanInputBatch,
+    /// A ring that is not `[slots, columns, channels]` of the convolution's channels.
+    SpanRingShape,
+    /// A ring of fewer columns than the taps reach into the past.
+    SpanRingShorterThanPast,
+    /// Taps that reach further into the past than the rows of a cube's box, which alone read the
+    /// ring before it advances.
+    SpanBlockRows,
+    /// A span table that is not `[sequences, 4]`.
+    SpanTableShape,
+    /// Tap offsets that are not `[rows, groups, taps]`, the groups dividing the channels.
+    SpanOffsetsShape,
+    /// A span convolution holding more buffers than the device binds to one launch.
+    SpanBindings,
+    /// A span convolution over a tiled tensor, whose runs no strides place.
+    SpanTiled,
+    /// Stated extents whose window or operand size overflows.
+    ExtentOverflow,
 }
 
 impl ConvDecline {
@@ -146,6 +167,28 @@ impl ConvDecline {
             Self::StageNotInTiles => {
                 "the tiled convolution's stages lie in tiles of the instruction"
             }
+            Self::SpanChannels => {
+                "the span convolution's weight holds one filter of one input channel for each channel"
+            }
+            Self::SpanInputBatch => "the span convolution's input is one batch of packed rows",
+            Self::SpanRingShape => {
+                "the span convolution's ring is [slots, columns, channels] of its channels"
+            }
+            Self::SpanRingShorterThanPast => {
+                "the span convolution's ring holds at least the columns its taps reach into the past"
+            }
+            Self::SpanBlockRows => {
+                "the span convolution's taps reach no further into the past than the rows of a cube's box"
+            }
+            Self::SpanTableShape => "the span convolution's table is [sequences, 4]",
+            Self::SpanOffsetsShape => {
+                "the span convolution's tap offsets are [rows, groups, taps], its groups dividing the channels"
+            }
+            Self::SpanBindings => {
+                "the span convolution binds no more buffers than the device binds to one launch"
+            }
+            Self::SpanTiled => "the span convolution reads and writes tensors placed by strides",
+            Self::ExtentOverflow => "the tiled convolution's windows and operand sizes fit a usize",
         }
     }
 }

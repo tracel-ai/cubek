@@ -8,6 +8,7 @@ mod depthwise;
 mod direct;
 mod im2col;
 mod multi_level;
+mod span;
 mod split;
 mod tile;
 mod unit;

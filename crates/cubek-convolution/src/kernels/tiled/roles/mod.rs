@@ -10,6 +10,6 @@ mod views;
 pub use base::ConvRoles;
 pub use flatten::ConvFlatten;
 pub use gather::ConvGather;
-pub use groups::{ChannelAxis, ConvChannelOperands, ConvGrouping};
+pub use groups::{ChannelAxis, ConvChannelOperands, ConvGrouping, LoneChannelKind};
 pub use phases::ConvPhasing;
 pub use views::ViewOrder;

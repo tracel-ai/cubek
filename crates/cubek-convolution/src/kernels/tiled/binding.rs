@@ -66,7 +66,9 @@ impl ConvBinding {
     ///
     /// `launcher` was built by the grid prepared for `problem` and `placement`, over the
     /// partitioning and space of `placement`, on the client of `operands`, and `problem` is the
-    /// one `operands` state, flattened as `placement` was prepared.
+    /// one `operands` state, flattened as `placement` was prepared. A span's packed `[1, rows,
+    /// channels]` operands under its box problem hold: every tile of a span is rebased along the
+    /// batch and the rows, which reads zero and skips writes outside the operand.
     ///
     /// # Errors
     ///

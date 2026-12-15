@@ -3,7 +3,8 @@
 //! input, with the roles of the dimensions moved ([`ConvolutionOperation`]). The data gradient at a
 //! stride splits each strided dim into phases, one stride-1 convolution a residue of the tap. A
 //! depthwise forward is the same contraction over its taps alone, its channels a dimension of every
-//! operand.
+//! operand. A [`CausalSpanConv`] is that forward over sequences packed into one input, each reading
+//! the past of its stream from a ring.
 //!
 //! Activations are channels last and the weight and its gradient `[co, taps.., ci]`. The routines
 //! in `routines` are what runs, one folder per scope.
@@ -24,8 +25,10 @@ mod preparer;
 mod problem;
 mod roles;
 mod routines;
+mod span;
 mod spatial;
 mod staging;
+mod statement;
 mod tensors;
 
 pub use candidate::CubeStagedConvCandidate;
@@ -35,8 +38,12 @@ pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
 pub use roles::ConvFlatten;
-pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
+pub use routines::{
+    ConvRoutineKind, CubeStagedConvSettings, PlaneWindowSpanConvSettings, UnitBlock,
+};
+pub use span::{CausalSpanConv, CausalSpanConvStrategy, ConvSpanStatement, ConvSpanTensors};
 pub use spatial::SpatialDim;
+pub use statement::{ConvForwardStatement, ConvSpatialStatement, ConvTermStatement};
 pub use tensors::ConvTensors;
 
 pub(crate) use bias::{bias_tile, cube_bias_add, plane_bias_add_inside, wait_for_plane};
@@ -49,6 +56,11 @@ pub(crate) use preparer::CubeStagedConvPreparer;
 pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
+    LoneChannelKind, ViewOrder,
 };
-pub(crate) use routines::{CubeStagedConvBlueprint, CubeStagedConvRoutine};
+pub(crate) use routines::{
+    CubeStagedConvBlueprint, CubeStagedConvRoutine, PlaneWindowConvRoutine, PlaneWindowConvSettings,
+};
+pub(crate) use span::ConvSpanProblem;
 pub(crate) use staging::ConvStaging;
+pub(crate) use statement::DenseAxes;

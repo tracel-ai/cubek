@@ -34,6 +34,21 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
     /// Launch the kernel `launch`'s blueprint compiles over its binding.
     fn dispatch(launch: ConvLaunch<Self::Blueprint>);
 
+    /// `problem`, flattened as `settings` say, and what a launch at them compiles.
+    ///
+    /// # Errors
+    ///
+    /// Why `hw` cannot run the convolution at these settings.
+    fn prepare_flattened(
+        hw: &Hardware,
+        problem: ConvProblem,
+        settings: &Self::Settings,
+    ) -> Result<(ConvProblem, (Self::Blueprint, Grid)), Decline> {
+        let problem = Self::flatten_problem(problem, settings);
+        let prepared = Self::prepare(hw, &problem, settings)?;
+        Ok((problem, prepared))
+    }
+
     /// The convolution `tensors` state, prepared for `hw` at `settings` and bound, nothing launched.
     ///
     /// # Errors
@@ -44,8 +59,8 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let problem = Self::flatten_problem(tensors.problem(), settings);
-        let (blueprint, grid) = Self::prepare(hw, &problem, settings)?;
+        let (problem, (blueprint, grid)) =
+            Self::prepare_flattened(hw, tensors.problem(), settings)?;
         Self::bind_prepared(&problem, tensors, (blueprint, &grid))
     }
 

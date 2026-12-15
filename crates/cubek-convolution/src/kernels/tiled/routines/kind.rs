@@ -1,4 +1,6 @@
-use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
+use crate::kernels::tiled::{
+    ConvForwardStatement, ConvLauncher, ConvTensors, CubeStagedConvSettings,
+};
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 
@@ -26,6 +28,22 @@ impl core::fmt::Display for ConvRoutineKind {
 }
 
 impl ConvRoutineKind {
+    /// Whether this routine runs the forward `statement` states on `hw`, decided without a
+    /// buffer, nothing launched.
+    ///
+    /// # Guarantees
+    ///
+    /// The answer agrees with every decline made while stating [`ConvTensors`] over dense tensors
+    /// of `statement` and preparing their launch by [`launch_on`](Self::launch_on). A device can
+    /// still refuse an admitted launch as it binds the tensors.
+    ///
+    /// # Errors
+    ///
+    /// Why the statement is no convolution, or why the routine declines it on `hw`.
+    pub fn admit(&self, hw: &Hardware, statement: &ConvForwardStatement) -> Result<(), Decline> {
+        ConvLauncher::new(*self).admit(hw, statement.problem()?)
+    }
+
     /// `tensors` launched on `hw` by this routine, at the setting it names or finds. Nothing is
     /// launched where the output is empty.
     ///

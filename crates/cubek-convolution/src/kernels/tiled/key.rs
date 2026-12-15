@@ -1,5 +1,7 @@
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, ConvBias, ConvFlatten, ConvProblem, ConvTensors, SpatialDim};
+use crate::kernels::tiled::{
+    B, ConvBias, ConvFlatten, ConvProblem, ConvTensors, LoneChannelKind, SpatialDim,
+};
 use cubecl::ir::ElemType;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
@@ -123,6 +125,8 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
             operation: key.operation,
             batch_count: key.batch_count,
             group_count: key.group_count,
+            // The keyed routine declines a depthwise problem, so no lone channel is keyed so.
+            lone_channel: LoneChannelKind::default(),
             in_channel_count: key.in_channel_count,
             out_channel_count: key.out_channel_count,
             spatial: key.spatial.clone(),
