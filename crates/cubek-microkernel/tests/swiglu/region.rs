@@ -159,7 +159,10 @@ fn assert_swiglu_with_amax(
     let mut expected_max = 0.0f32;
     for m in 0..valid_rows {
         for j in 0..valid_cols {
-            expected_max = expected_max.max(out_host.get_f32(&[m, j]).abs());
+            let v = out_host.get_f32(&[m, j]);
+            if v.is_finite() {
+                expected_max = expected_max.max(v.abs());
+            }
         }
     }
     let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
@@ -205,6 +208,18 @@ fn cube_region_swiglu_with_amax_masks_overhanging_boxes() {
 #[test]
 fn cube_region_swiglu_with_amax_records_zero_on_all_zero_box() {
     assert_swiglu_with_amax(F32, vec![0.0f32; 32 * 2 * 32], 21, 24);
+}
+
+/// Multi-cube `swiglu_with_amax` ignores `+Inf`, `-Inf`, and `NaN` cells and records the largest
+/// finite magnitude.
+#[test]
+fn cube_region_swiglu_with_amax_ignores_non_finite_values() {
+    let mut values = overhanging_sentinel_data(32, 32, 21, 24);
+    values[0] = f32::INFINITY;
+    values[1] = f32::NAN;
+    values[2] = f32::NEG_INFINITY;
+    values[32] = 1.0;
+    assert_swiglu_with_amax(F32, values, 21, 24);
 }
 
 /// The test device's client and the units a cube takes, where it supports plane operations, a

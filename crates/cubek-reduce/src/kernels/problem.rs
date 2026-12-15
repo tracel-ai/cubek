@@ -201,6 +201,8 @@ pub struct ReduceWorkspaceCapacity {
     pub partials_start_bytes: u64,
     /// Byte offset past the backing buffer's start for `partial_indices`.
     pub partial_indices_start_bytes: u64,
+    /// Byte offset past the backing buffer's start for `arrivals`.
+    pub arrivals_start_bytes: u64,
 }
 
 impl ReduceWorkspaceCapacity {
@@ -211,13 +213,18 @@ impl ReduceWorkspaceCapacity {
         arrival_count: usize::MAX,
         partials_start_bytes: 0,
         partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
     };
 
-    /// Whether every buffer holds at least the cells `needs` asks of it.
+    /// Whether every buffer holds at least the cells `needs` asks of it, with 4-byte-aligned
+    /// arrival counters.
     pub fn holds(&self, needs: &Self) -> bool {
         self.value_count >= needs.value_count
             && self.index_count >= needs.index_count
             && self.arrival_count >= needs.arrival_count
+            && self
+                .arrivals_start_bytes
+                .is_multiple_of(size_of::<u32>() as u64)
     }
 
     /// Component-wise maximum of `self` and `other`.
@@ -228,6 +235,7 @@ impl ReduceWorkspaceCapacity {
             arrival_count: self.arrival_count.max(other.arrival_count),
             partials_start_bytes: 0,
             partial_indices_start_bytes: 0,
+            arrivals_start_bytes: 0,
         }
     }
 }

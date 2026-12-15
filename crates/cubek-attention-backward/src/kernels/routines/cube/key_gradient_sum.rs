@@ -5,8 +5,11 @@ use super::kernel::cube_staged_key_gradient_sum_kernel;
 use super::{CubeStagedKeyWalkBlueprint, CubeStagedKeyWalkSettings, key_walk, key_walk_estimate};
 use crate::kernels::routines::heads_apart::cubes_with_heads_apart;
 use crate::kernels::{
-    AttentionBackwardProblem, AttentionBackwardTensors, KeyGradientElement, KeyGradientSums,
+    ATTENTION_BACKWARD_NO_ATOMIC_ADD, AttentionBackwardProblem, AttentionBackwardTensors,
+    KeyGradientElement, KeyGradientSums,
 };
+use cubecl::features::AtomicUsage;
+use cubecl::ir::Type;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::Hardware;
@@ -24,17 +27,32 @@ impl CubeStagedKeyGradientSumRoutine {
     ///
     /// # Errors
     ///
-    /// A group of one head, which has no heads to set apart, and what the microkernel or the grid
-    /// declines.
+    /// [`ATTENTION_BACKWARD_NO_ATOMIC_ADD`] on a device without `f32` atomic adds, a group of one
+    /// head, which has no heads to set apart, and what the microkernel or the grid declines.
     pub fn prepare(
         &self,
         hw: &Hardware,
         problem: &AttentionBackwardProblem,
         settings: &CubeStagedKeyWalkSettings,
     ) -> Result<CubeStagedKeyWalkBlueprint, Decline> {
-        key_walk(hw, problem, settings, |tiling| {
+        let atomic_sum = Type::atomic(AttentionBackwardProblem::SUM);
+        if !hw
+            .properties
+            .atomic_type_usage(atomic_sum)
+            .contains(AtomicUsage::Add)
+        {
+            return Err(ATTENTION_BACKWARD_NO_ATOMIC_ADD);
+        }
+        Ok(key_walk(hw, problem, settings, |tiling| {
             cubes_with_heads_apart(tiling, problem.group)
-        })
+        })?
+        .cap_sum_widths(
+            hw,
+            &[
+                AttentionBackwardOperand::KeyGradient,
+                AttentionBackwardOperand::ValueGradient,
+            ],
+        ))
     }
 
     /// Its cubes' walk owned by the keys, one head a cube, adding the gradients into their `f32`
@@ -108,5 +126,83 @@ impl CubeStagedKeyGradientSumRoutine {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::AttentionBackwardKey;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::stage::Pipelining;
+    use cubek_microkernel::attention::AttentionVisibility;
+    use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
+    use cubek_std::devices;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    fn strix_halo_with_cmma() -> Hardware {
+        let shape = |(m, n, k)| MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: AttentionBackwardProblem::SUM,
+            m,
+            n,
+            k,
+        };
+        devices::offering_cmma(
+            devices::strix_halo(),
+            [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
+        )
+    }
+
+    fn gqa_f16_problem() -> AttentionBackwardProblem {
+        AttentionBackwardProblem::try_from(&AttentionBackwardKey::new(
+            F16,
+            8,
+            2,
+            64,
+            64,
+            64,
+            64,
+            1,
+            AttentionVisibility::Attended,
+        ))
+        .expect("valid f16 GQA problem")
+    }
+
+    fn default_settings() -> CubeStagedKeyWalkSettings {
+        CubeStagedKeyWalkSettings {
+            microkernel: CubeKeyGradientMicrokernelSettings::DEFAULT,
+            pipelining: Pipelining::SINGLE,
+        }
+    }
+
+    #[test]
+    fn declines_without_f32_atomic_add() {
+        let mut hw = strix_halo_with_cmma();
+        devices::features(&mut hw)
+            .types
+            .atomic
+            .remove(&Type::atomic(AttentionBackwardProblem::SUM));
+        let declined = CubeStagedKeyGradientSumRoutine
+            .prepare(&hw, &gqa_f16_problem(), &default_settings())
+            .expect_err("device without f32 atomic add must decline");
+        assert_eq!(declined, ATTENTION_BACKWARD_NO_ATOMIC_ADD);
+    }
+
+    #[test]
+    fn caps_key_and_value_gradient_widths_to_f32_ceiling() {
+        let hw = strix_halo_with_cmma();
+        let f16_ceiling = hw.vector_ceiling(F16);
+        let f32_ceiling = hw.vector_ceiling(AttentionBackwardProblem::SUM);
+        assert!(f16_ceiling > f32_ceiling);
+
+        let walk = CubeStagedKeyGradientSumRoutine
+            .prepare(&hw, &gqa_f16_problem(), &default_settings())
+            .expect("Strix Halo serves f16 GQA key gradient sum");
+        assert!(walk.widths.get(AttentionBackwardOperand::KeyGradient) <= f32_ceiling);
+        assert!(walk.widths.get(AttentionBackwardOperand::ValueGradient) <= f32_ceiling);
     }
 }

@@ -6,7 +6,8 @@ use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::Grid as LaunchGrid;
 use cubecl::tile::{Launcher, Partitioning, Space};
-use cubecl_environment::sync::{Arc, SyncOnceCell};
+use cubecl_common::device::ServiceId;
+use cubecl_environment::sync::{Arc, Mutex, SyncOnceCell};
 
 /// The cubes a launch spawns, the units each holds, and the shared memory each holds.
 ///
@@ -22,11 +23,47 @@ pub struct Grid {
     launcher: SettledLauncher,
 }
 
-/// A grid's launcher, built by its first launch and cloned by every later one: it reads nothing
-/// but the grid and the blueprint the grid was prepared beside, and building it settles the
-/// partitioning over the problem's extents, which costs more host time than a small product.
+/// A grid's launcher, built once per device (`ServiceId`) and cloned by every later launch on that
+/// device: it reads nothing but the grid and the blueprint the grid was prepared beside, and
+/// building it settles the partitioning over the problem's extents, which costs more host time than
+/// a small product.
 #[derive(Clone, Default)]
-struct SettledLauncher(Arc<SyncOnceCell<Result<Launcher, Decline>>>);
+struct SettledLauncher(Arc<SettledLaunchers>);
+
+#[derive(Default)]
+struct SettledLaunchers {
+    /// First device that settled this grid, checked lock-free on subsequent launches.
+    first: SyncOnceCell<(ServiceId, Result<Launcher, Decline>)>,
+    /// Arrival Usage: launchers settled for additional devices beyond `first`.
+    others: Mutex<Vec<(ServiceId, Result<Launcher, Decline>)>>,
+}
+
+impl SettledLauncher {
+    fn get_or_init(
+        &self,
+        service: ServiceId,
+        build: impl FnOnce() -> Result<Launcher, Decline>,
+    ) -> Result<Launcher, Decline> {
+        let mut build = Some(build);
+        let (first_service, first_launcher) = self.0.first.get_or_init(|| {
+            let build = build.take().expect("build invoked once");
+            (service, build())
+        });
+        if *first_service == service {
+            return first_launcher.clone();
+        }
+        if let Some((_, launcher)) = self.0.others.lock().iter().find(|(id, _)| *id == service) {
+            return launcher.clone();
+        }
+        let built = build.expect("build was not consumed by first")();
+        let mut others = self.0.others.lock();
+        if let Some((_, launcher)) = others.iter().find(|(id, _)| *id == service) {
+            return launcher.clone();
+        }
+        others.push((service, built.clone()));
+        built
+    }
+}
 
 impl core::fmt::Debug for SettledLauncher {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -65,23 +102,20 @@ impl Grid {
         client: &Client,
         settle: impl FnOnce() -> (Partitioning, Space),
     ) -> Result<Launcher, Decline> {
-        self.launcher
-            .0
-            .get_or_init(|| {
-                let (kernel, concrete) = settle();
-                Launcher::new(
-                    client,
-                    kernel,
-                    &concrete,
-                    LaunchGrid::Stated {
-                        cube_count: self.launch.cube_count.clone(),
-                        cube_dim: self.launch.cube_dim,
-                    },
-                )
-                .and_then(|launcher| launcher.holding_shared_bytes(self.shared_memory))
-                .or_broken(ADMITTED_PLAN_RUNS)
-            })
-            .clone()
+        self.launcher.get_or_init(client.service_id(), || {
+            let (kernel, concrete) = settle();
+            Launcher::new(
+                client,
+                kernel,
+                &concrete,
+                LaunchGrid::Stated {
+                    cube_count: self.launch.cube_count.clone(),
+                    cube_dim: self.launch.cube_dim,
+                },
+            )
+            .and_then(|launcher| launcher.holding_shared_bytes(self.shared_memory))
+            .or_broken(ADMITTED_PLAN_RUNS)
+        })
     }
 
     /// The grid `partitioning` distributes to on this device, each cube holding `cube`.
@@ -218,5 +252,40 @@ mod tests {
         )
         .expect_err("Z past max_cube_count should decline");
         assert!(!decline.is_broken(), "{decline:?}");
+    }
+
+    #[test]
+    fn settled_launcher_separates_distinct_service_ids() {
+        use cubecl_common::device::DeviceId;
+
+        let settled = SettledLauncher::default();
+        let first_id = ServiceId::of::<()>(DeviceId::new(0, 0));
+        let second_id = ServiceId::of::<()>(DeviceId::new(0, 1));
+        let first_err = Decline::Unserved { why: "first" };
+        let second_err = Decline::Unserved { why: "second" };
+        let mut builds = 0usize;
+
+        let got_first = settled.get_or_init(first_id, || {
+            builds += 1;
+            Err(first_err.clone())
+        });
+        let got_first_again = settled.get_or_init(first_id, || {
+            builds += 1;
+            Err(second_err.clone())
+        });
+        let got_second = settled.get_or_init(second_id, || {
+            builds += 1;
+            Err(second_err.clone())
+        });
+        let got_second_again = settled.get_or_init(second_id, || {
+            builds += 1;
+            Err(first_err.clone())
+        });
+
+        assert_eq!(builds, 2);
+        assert_eq!(got_first.err(), Some(first_err.clone()));
+        assert_eq!(got_first_again.err(), Some(first_err));
+        assert_eq!(got_second.err(), Some(second_err.clone()));
+        assert_eq!(got_second_again.err(), Some(second_err));
     }
 }

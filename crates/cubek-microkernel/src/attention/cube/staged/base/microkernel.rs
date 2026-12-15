@@ -203,6 +203,9 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
             value_dim,
         );
     }
+
+    // Every unit finishes its stores and merge before the next shared box reuses shared memory.
+    sync_cube();
 }
 
 /// Stage `query` once for every plane and open the cube's fragment planes over `walk`.
@@ -419,7 +422,9 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
         arrived[0] = arrivals[counter].fetch_add(1u32);
     }
     sync_cube();
-    arrived[0]
+    let count = arrived[0];
+    sync_cube();
+    count
 }
 
 /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's

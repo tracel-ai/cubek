@@ -11,10 +11,10 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
 use cubek_microkernel::attention::{B, KV, Q};
-use cubek_microkernel::attention_backward::AttentionBackwardWorkItem;
 use cubek_microkernel::attention_backward::key_gradient::hypercube::{
     HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings, QueryGradientMeeting,
 };
+use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
@@ -74,14 +74,10 @@ pub(super) fn key_walk(
         body_bytes: microkernel.share_bytes(&item),
     }
     .grid(hw, &partitioning)?;
-    Ok(AttentionBackwardWalk::new(
-        hw,
-        problem,
-        microkernel,
-        partitioning,
-        grid,
-        ring,
-    ))
+    Ok(
+        AttentionBackwardWalk::new(hw, problem, microkernel, partitioning, grid, ring)
+            .cap_sum_widths(hw, &[AttentionBackwardOperand::QueryGradient]),
+    )
 }
 
 /// The estimate of a hypercube walk for `problem`: its cube microkernel's walk owned by the keys

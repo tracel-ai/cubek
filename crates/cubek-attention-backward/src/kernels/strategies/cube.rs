@@ -134,14 +134,21 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
             })
             .collect::<Vec<_>>();
         // Each of those with the key walk's heads apart: where the first keys' cube, walking every
-        // head, is what the launch waits on.
-        let apart = both
-            .iter()
-            .map(|settings| Self::Settings {
-                key_heads: KeyHeads::Apart,
-                ..*settings
-            })
-            .collect::<Vec<_>>();
+        // head, is what the launch waits on, on devices with `f32` atomic adds.
+        let has_atomic_add = hw
+            .properties
+            .atomic_type_usage(cubecl::ir::Type::atomic(AttentionBackwardProblem::SUM))
+            .contains(cubecl::features::AtomicUsage::Add);
+        let apart = match has_atomic_add {
+            true => both
+                .iter()
+                .map(|settings| Self::Settings {
+                    key_heads: KeyHeads::Apart,
+                    ..*settings
+                })
+                .collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)

@@ -133,6 +133,7 @@ fn capacity_at(
         arrival_count: problem.row_box_count_at_lane_count(lane_count),
         partials_start_bytes: 0,
         partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
     }
 }
 
@@ -396,10 +397,20 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
         };
         let partial_count = blueprint.partitioning.space().extent(PARTIALS);
         let partial_shape = problem.shape_with_reduced_count(partial_count);
+        let partial_strides = partial_strides(problem, &partial_shape);
         let counter = ElemType::UInt(UIntKind::U32);
-        let partials = TensorHandle::new_contiguous(
-            partial_shape.clone(),
+        if !workspace
+            .arrivals
+            .offset_start
+            .unwrap_or(0)
+            .is_multiple_of(size_of::<u32>() as u64)
+        {
+            return Breakable::broken("reduce workspace arrivals start on a 4-byte boundary");
+        }
+        let partials = TensorHandle::new(
             workspace.partials,
+            partial_shape.clone(),
+            partial_strides.clone(),
             problem.elements.accumulator,
         );
         let row_boxes = problem.row_box_count_at_lane_count(blueprint.lane_count);
@@ -420,8 +431,12 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
             .carrier()
             .carries_indices()
             .then(|| {
-                let handle =
-                    TensorHandle::new_contiguous(partial_shape, workspace.partial_indices, counter);
+                let handle = TensorHandle::new(
+                    workspace.partial_indices,
+                    partial_shape,
+                    partial_strides,
+                    counter,
+                );
                 bind_partials(handle, counter)
             })
             .transpose()?;
@@ -441,6 +456,25 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
         );
         Ok(())
     }
+}
+
+/// Contiguous strides for `partial_shape` with the vectorized axis innermost: `PARTIALS` (at
+/// `problem.axis`) when `lines_along == REDUCED`, else the contiguous batch axis.
+fn partial_strides(problem: &ReduceRoutineProblem, partial_shape: &[usize]) -> Vec<usize> {
+    let inner = match problem.lines_along() == REDUCED {
+        true => problem.axis,
+        false => problem.contiguous.unwrap_or(partial_shape.len() - 1),
+    };
+    let mut strides = vec![0; partial_shape.len()];
+    strides[inner] = 1;
+    let mut stride = partial_shape[inner];
+    for dim in (0..partial_shape.len()).rev() {
+        if dim != inner {
+            strides[dim] = stride;
+            stride *= partial_shape[dim];
+        }
+    }
+    strides
 }
 
 #[cfg(test)]
@@ -599,6 +633,101 @@ mod tests {
         let (blueprint, _) = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
             .expect("offset partials narrow lane count");
         assert_eq!(blueprint.lane_count, 1);
+    }
+
+    #[test]
+    fn declines_misaligned_arrivals_start_offset() {
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem {
+            workspace_capacity: Some(ReduceWorkspaceCapacity {
+                arrivals_start_bytes: 2,
+                ..ReduceWorkspaceCapacity::UNBOUNDED
+            }),
+            ..ReduceRoutineProblem::dense(&[4, 4096], 1, ReduceOperation::Sum)
+        };
+        let settings = HypercubeLastArrivalReduceRoutine::settings(&hw)[0];
+        let declined = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
+            .expect_err("misaligned arrivals must decline");
+        assert_eq!(declined, PARTIALS_TOO_SHORT);
+    }
+
+    #[test]
+    fn partial_strides_places_partials_innermost_when_lines_along_reduced() {
+        let problem = ReduceRoutineProblem {
+            contiguous: Some(0),
+            ..ReduceRoutineProblem::dense(&[5000, 4], 0, ReduceOperation::Sum)
+        };
+        assert_eq!(problem.lines_along(), REDUCED);
+        assert_eq!(partial_strides(&problem, &[16, 4]), vec![1, 16]);
+    }
+
+    #[test]
+    fn transposed_non_last_axis_with_unit_stride_reduces_correctly() {
+        use crate::{ReduceOutputMode, ReduceWorkspace};
+        use cubecl::CubeElement;
+        use cubecl::zspace::metadata::Metadata;
+
+        let client = cubecl::test_device().client();
+        let hw = Hardware::from_client(&client);
+        let shape = [5000usize, 4];
+        let axis = 0;
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let elements = ReduceElements::for_operation(ReduceOperation::Sum, f32_elem, None);
+        let bytes = ReduceWorkspace::bytes_for(
+            &client,
+            &shape,
+            axis,
+            ReduceOperation::Sum,
+            elements,
+            ReduceOutputMode::Single,
+        );
+        let workspace = ReduceWorkspace {
+            partials: client.empty(bytes.partials_bytes.max(4) as usize),
+            partial_indices: client.empty(bytes.partial_indices_bytes.max(4) as usize),
+            arrivals: client.create_from_slice(u32::as_bytes(&vec![
+                0u32;
+                (bytes.arrivals_bytes as usize
+                    / 4)
+                .max(1)
+            ])),
+        };
+        // Column-major `[5000, 4]` with strides `[1, 5000]`: `axis = 0` is stride-1.
+        let mut host = vec![0.0f32; shape[0] * shape[1]];
+        for col in 0..shape[1] {
+            for row in 0..shape[0] {
+                host[col * shape[0] + row] = (col + 1) as f32;
+            }
+        }
+        let mut input = TensorHandle::new(
+            client.create_from_slice(f32::as_bytes(&host)),
+            shape.to_vec(),
+            vec![1, shape[0]],
+            f32_elem,
+        );
+        input.metadata = Box::new(Metadata::new(shape.to_vec(), vec![1, shape[0]]));
+        let out = TensorHandle::zeros(&client, vec![1, shape[1]], f32_elem);
+        let tensors = ReduceTensors::new(
+            &client,
+            input.binding(),
+            out.clone().binding(),
+            axis,
+            ReduceOperation::Sum,
+            elements,
+        )
+        .expect("transposed reduce tensors")
+        .with_workspace(workspace);
+        if let Err(refused) = launch_shortest_parts(&hw, &tensors) {
+            return TestOutcome::refused(&"transposed hypercube sum", &refused).enforce();
+        }
+        let got_bytes = client.read_one(out.handle).expect("read reduced output");
+        let got = f32::from_bytes(&got_bytes);
+        for (col, &val) in got.iter().enumerate() {
+            let expected = ((col + 1) * shape[0]) as f32;
+            assert!(
+                (val - expected).abs() <= 1e-2,
+                "col {col}: {val} != {expected}"
+            );
+        }
     }
 
     fn launch_shortest_parts(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {

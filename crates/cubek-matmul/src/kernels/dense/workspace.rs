@@ -58,6 +58,8 @@ pub struct MatmulWorkspaceCapacity {
     pub arrivals_bytes: u64,
     /// Byte offset where the partials view starts past its allocation's start.
     pub partials_start_bytes: u64,
+    /// Byte offset where the arrival-counters view starts past its allocation's start.
+    pub arrivals_start_bytes: u64,
 }
 
 impl MatmulWorkspaceCapacity {
@@ -67,13 +69,18 @@ impl MatmulWorkspaceCapacity {
             partials_bytes: bytes.partials_bytes,
             arrivals_bytes: bytes.arrivals_bytes,
             partials_start_bytes: 0,
+            arrivals_start_bytes: 0,
         }
     }
 
-    /// Whether this capacity holds at least `required` bytes in both buffers.
+    /// Whether this capacity holds at least `required` bytes in both buffers with 4-byte-aligned
+    /// arrival counters.
     pub const fn fits(self, required: MatmulWorkspaceBytes) -> bool {
         self.partials_bytes >= required.partials_bytes
             && self.arrivals_bytes >= required.arrivals_bytes
+            && self
+                .arrivals_start_bytes
+                .is_multiple_of(size_of::<u32>() as u64)
     }
 }
 
@@ -83,13 +90,15 @@ impl MatmulWorkspaceCapacity {
         partials_bytes: u64::MAX,
         arrivals_bytes: u64::MAX,
         partials_start_bytes: 0,
+        arrivals_start_bytes: 0,
     };
 }
 
 /// Caller-owned scratch buffers for last-arrival matmul launches.
 ///
-/// Sized up front via [`Matmul::workspace_bytes`](crate::Matmul::workspace_bytes) so the routine
-/// performs zero per-launch GPU allocations.
+/// Sized up front via
+/// [`Matmul::workspace_bytes_for_problem`](crate::Matmul::workspace_bytes_for_problem) so the
+/// routine performs zero per-launch GPU allocations.
 ///
 /// # Assumptions
 ///
@@ -151,6 +160,7 @@ impl MatmulWorkspace {
             partials_bytes: partials_binding.size_in_used(),
             arrivals_bytes: arrivals_binding.size_in_used(),
             partials_start_bytes: partials_binding.offset_start.unwrap_or(0),
+            arrivals_start_bytes: arrivals_binding.offset_start.unwrap_or(0),
         }
     }
 }

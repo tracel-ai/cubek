@@ -152,7 +152,7 @@ impl RmsNormInputs {
         if !input.runs_on(client) {
             return Err(ELEMENT_NOT_ON_DEVICE);
         }
-        let shape = &input.binding().shape;
+        let shape = input.shape();
         let dim = match shape.last() {
             Some(&dim) if dim > 0 => dim,
             _ => return Err(RMS_NORM_INPUT_OF_NO_DIM),
@@ -192,14 +192,10 @@ impl RmsNormInputs {
     ) -> Self {
         let dim = admitted.dim;
         let read_bytes = hw.properties.io_width() as u64 / 8;
-        let shape = input.binding().shape.to_vec();
+        let shape = input.shape().to_vec();
         let starts_on_a_read = input.start_bytes().is_multiple_of(read_bytes.max(1));
         let input = match input.as_batched_rows(dim) {
-            Some(rows)
-                if starts_on_a_read && !(admitted.one_entry && rows.binding().shape[0] > 1) =>
-            {
-                rows
-            }
+            Some(rows) if starts_on_a_read && !(admitted.one_entry && rows.shape()[0] > 1) => rows,
             _ => input
                 .make_dense_aligned(client, read_bytes)
                 .as_batched_rows(dim)
@@ -207,9 +203,9 @@ impl RmsNormInputs {
         };
         let weight = RmsNormWeight::new(weight.make_dense_aligned(client, read_bytes), dim);
         let input = match weight.rows() {
-            Some(each) if input.binding().shape[1] != each => {
+            Some(each) if input.shape()[1] != each => {
                 let dense = input.make_dense_aligned(client, read_bytes);
-                let rows = dense.binding().shape.iter().product::<usize>() / dim;
+                let rows = dense.shape().iter().product::<usize>() / dim;
                 dense.viewed(Metadata::new(
                     [rows / each, each, dim],
                     [each * dim, dim, 1],
@@ -217,7 +213,8 @@ impl RmsNormInputs {
             }
             _ => input,
         };
-        let [batch, rows, _] = input.binding().shape[..] else {
+        let input_shape = input.shape();
+        let [batch, rows, _] = input_shape[..] else {
             unreachable!("batched rows have three dims")
         };
         Self {
@@ -360,11 +357,8 @@ impl RmsNormTensors {
         out: TensorHandle,
     ) -> Result<Self, Decline> {
         let admitted = RmsNormInputs::admit(client, &input, &weight, false)?;
-        let dense = is_dense(out.shape(), out.strides());
-        if !out.shape().iter().eq(input.binding().shape.iter())
-            || out.dtype != input.elem()
-            || !dense
-        {
+        let dense = !out.metadata.tiling.is_tiled() && is_dense(out.shape(), out.strides());
+        if !out.shape().iter().eq(input.shape().iter()) || out.dtype != input.elem() || !dense {
             return Err(RMS_NORM_OUTPUT_UNREAD);
         }
         Ok(RmsNormInputs::new(client, hw, input, weight, admitted).into_contiguous(out))
@@ -588,7 +582,7 @@ impl RmsNormWeight {
     ///
     /// `weight` is whole rows of `dim` ([`rows_of`](Self::rows_of)).
     fn new(weight: PlainTensor, dim: usize) -> Self {
-        let rows = weight.binding().shape.iter().product::<usize>() / dim;
+        let rows = weight.shape().iter().product::<usize>() / dim;
         match rows {
             1 => Self::Shared(weight.viewed(Metadata::new([dim], [1]))),
             rows => Self::PerRow(weight.viewed(Metadata::new([rows, dim], [dim, 1]))),
@@ -601,7 +595,7 @@ impl RmsNormWeight {
     ///
     /// [`RMS_NORM_WEIGHT_NOT_ROWS`].
     fn rows_of(weight: &PlainTensor, dim: usize) -> Result<usize, Decline> {
-        let elements = weight.binding().shape.iter().product::<usize>();
+        let elements = weight.shape().iter().product::<usize>();
         match elements > 0 && dim > 0 && elements.is_multiple_of(dim) {
             true => Ok(elements / dim),
             false => Err(RMS_NORM_WEIGHT_NOT_ROWS),
@@ -612,7 +606,7 @@ impl RmsNormWeight {
     fn rows(&self) -> Option<usize> {
         match self {
             Self::Shared(_) => None,
-            Self::PerRow(weight) => Some(weight.binding().shape[0]),
+            Self::PerRow(weight) => Some(weight.shape()[0]),
         }
     }
 
@@ -748,6 +742,56 @@ mod tests {
     #[test]
     fn an_output_of_another_shape_declines() {
         let out = TensorHandle::zeros(&client(), vec![4, 4], F32);
+
+        let declined = RmsNormTensors::contiguous(
+            &client(),
+            &Hardware::from_client(&client()),
+            zeros(&[4, 8], F32),
+            zeros(&[8], F32),
+            out,
+        )
+        .err();
+
+        assert_eq!(declined, Some(RMS_NORM_OUTPUT_UNREAD));
+    }
+
+    #[test]
+    fn a_storage_tiled_input_uses_its_logical_shape() {
+        use cubecl::zspace::Tiling;
+
+        // Logical `[4, 8]` stored as 2x4 tiles: physical `[2, 2, 2, 4]`.
+        let tiling = Tiling::from_physical_dims(&[vec![0, 2], vec![1, 3]]).unwrap();
+        let meta = Metadata::new(vec![2, 2, 2, 4], vec![16, 8, 4, 1])
+            .with_tiling(tiling)
+            .unwrap();
+        let mut handle = TensorHandle::zeros(&client(), vec![2, 2, 2, 4], F32);
+        handle.metadata = Box::new(meta);
+        let tiled_input = PlainTensor::from_handle(handle);
+
+        let tensors = RmsNormTensors::new(
+            &client(),
+            &Hardware::from_client(&client()),
+            tiled_input,
+            zeros(&[8], F32),
+        )
+        .expect("storage-tiled input is served with its logical shape");
+        assert_eq!(tensors.problem().batch, 1);
+        assert_eq!(tensors.problem().rows, 4);
+        assert_eq!(tensors.problem().dim, 8);
+        assert_eq!(tensors.into_out().shape().as_slice(), &[4, 8]);
+    }
+
+    #[test]
+    fn a_storage_tiled_output_declines_in_contiguous() {
+        use cubecl::zspace::Tiling;
+
+        // Physical `[2, 2, 2, 4]` tiled as logical `[4, 8]`.
+        let tiling = Tiling::from_physical_dims(&[vec![0, 2], vec![1, 3]]).unwrap();
+        let meta = Metadata::new(vec![2, 2, 2, 4], vec![16, 8, 4, 1])
+            .with_tiling(tiling)
+            .unwrap();
+        let mut out = TensorHandle::zeros(&client(), vec![2, 2, 2, 4], F32);
+        out.metadata = Box::new(meta);
 
         let declined = RmsNormTensors::contiguous(
             &client(),

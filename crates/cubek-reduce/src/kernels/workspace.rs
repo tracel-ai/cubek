@@ -79,11 +79,25 @@ impl ReduceWorkspace {
             }
             ReduceOutputMode::Single => operation,
         };
+        let hw = Hardware::from_client(client);
         let problem = ReduceRoutineProblem::of_shape(shape, axis, operation, elements, output_mode);
-        let capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(
-            &Hardware::from_client(client),
-            &problem,
+        let along_reduced = ReduceRoutineProblem {
+            contiguous: Some(axis),
+            ..problem.clone()
+        };
+        let mut capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &problem).max(
+            HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &along_reduced),
         );
+        if let Some(other_axis) = (0..shape.len()).find(|&dim| dim != axis) {
+            let along_batch = ReduceRoutineProblem {
+                contiguous: Some(other_axis),
+                ..problem
+            };
+            capacity = capacity.max(HypercubeLastArrivalReduceRoutine::capacity_bound(
+                &hw,
+                &along_batch,
+            ));
+        }
         ReduceWorkspaceBytes {
             partials_bytes: capacity.value_count as u64 * elements.accumulator.size() as u64,
             partial_indices_bytes: capacity.index_count as u64 * size_of::<u32>() as u64,
@@ -102,6 +116,7 @@ impl ReduceWorkspace {
             arrival_count: (self.arrivals.size_in_used() / size_of::<u32>() as u64) as usize,
             partials_start_bytes: self.partials.offset_start.unwrap_or(0),
             partial_indices_start_bytes: self.partial_indices.offset_start.unwrap_or(0),
+            arrivals_start_bytes: self.arrivals.offset_start.unwrap_or(0),
         }
     }
 }
@@ -123,7 +138,13 @@ mod tests {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         let problem =
             ReduceRoutineProblem::of_shape(&SHAPE, AXIS, operation, max_elements(), output_mode);
-        let capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &problem);
+        let along_batch = ReduceRoutineProblem {
+            contiguous: Some(0),
+            ..problem.clone()
+        };
+        let capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &problem).max(
+            HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &along_batch),
+        );
         ReduceWorkspaceBytes {
             partials_bytes: 4 * capacity.value_count as u64,
             partial_indices_bytes: 4 * capacity.index_count as u64,
@@ -190,6 +211,7 @@ mod tests {
                 arrival_count: 2,
                 partials_start_bytes: 0,
                 partial_indices_start_bytes: 0,
+                arrivals_start_bytes: 0,
             }
         );
     }
@@ -200,10 +222,40 @@ mod tests {
         let workspace = ReduceWorkspace {
             partials: client.empty(64).offset_start(4),
             partial_indices: client.empty(32).offset_start(8),
-            arrivals: client.empty(8),
+            arrivals: client.empty(8).offset_start(2),
         };
         let capacity = workspace.capacity_in(ElemType::Float(FloatKind::F32));
         assert_eq!(capacity.partials_start_bytes, 4);
         assert_eq!(capacity.partial_indices_start_bytes, 8);
+        assert_eq!(capacity.arrivals_start_bytes, 2);
+    }
+
+    #[test]
+    fn bytes_for_covers_transposed_non_last_axis_with_unit_stride() {
+        let client = cubecl::test_device().client();
+        let hw = Hardware::from_client(&client);
+        let shape = [70001, 4];
+        let axis = 0;
+        let bytes = ReduceWorkspace::bytes_for(
+            &client,
+            &shape,
+            axis,
+            ReduceOperation::Max,
+            max_elements(),
+            ReduceOutputMode::Single,
+        );
+        let transposed = ReduceRoutineProblem {
+            contiguous: Some(axis),
+            ..ReduceRoutineProblem::of_shape(
+                &shape,
+                axis,
+                ReduceOperation::Max,
+                max_elements(),
+                ReduceOutputMode::Single,
+            )
+        };
+        let needed = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &transposed);
+        assert!(bytes.partials_bytes >= needed.value_count as u64 * 4);
+        assert!(bytes.arrivals_bytes >= needed.arrival_count as u64 * 4);
     }
 }
