@@ -389,7 +389,7 @@ fn quantize_native(
 
     let candidates = client.io_optimized_vector_sizes(input_dtype.size().max(output_dtype.size()));
     let vector_size = tensor_vector_size_parallel(
-        candidates,
+        candidates.filter(|&width| crate::utils::fits_scale_blocks(scheme, width)),
         &input.shape,
         &input.strides,
         input.shape.len() - 1,
@@ -405,9 +405,6 @@ fn quantize_native(
             store: QuantStore::Native,
             ..
         } if !scheme.value.is_index() => {
-            // We could use vector_size = block_size if it's in the supported vector sizes.. but let's keep it simple
-            check_block_size_compat(scheme, vector_size as usize);
-
             let address_type = input
                 .required_address_type(input_dtype.size())
                 .max(scale.required_address_type(scale_dtype.size()))

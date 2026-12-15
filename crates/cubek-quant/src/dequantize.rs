@@ -293,7 +293,7 @@ fn dequantize_native(
 
     let candidates = client.io_optimized_vector_sizes(input_dtype.size().max(output_dtype.size()));
     let vector_size = tensor_vector_size_parallel(
-        candidates,
+        candidates.filter(|&width| crate::utils::fits_scale_blocks(&scheme, width)),
         &input.shape,
         &input.strides,
         input.shape.len() - 1,
